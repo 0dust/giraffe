@@ -31,11 +31,12 @@ def test_main_schema_three_fixture_preserves_checks_outcome_and_conditions():
     assert [check.model_dump(mode="json") for check in saved.checks] == expected["checks"]
     assert saved.conditions == expected["conditions"]
     # Main gained seven speculative-decoding rows and the ordinary HTTP 429
-    # rate-limited row (with updated error_rate denominator copy) after this
-    # fixture was frozen. Project those additive rows out. The only changed
-    # historical measurements are character-derived pace estimates: these
-    # requests lack cumulative counts at the first/last read, so they now lack
-    # rate evidence. All other measurements, sections, verdicts and conditions
+    # rate-limited row after this fixture was frozen. Project those additive
+    # rows out. The only changed historical measurements are character-derived
+    # pace estimates: these requests lack cumulative counts at the first/last
+    # read, so they now lack rate evidence. This fixture has no saved
+    # performance, so its derived error-rate source also describes the current
+    # outcome rule. All other measurements, sections, verdicts and conditions
     # stay unchanged.
     from giraffe.performance import SPEC_DECODE_ROWS
     spec_keys = {key for key, _, _ in SPEC_DECODE_ROWS}
@@ -58,13 +59,13 @@ def test_main_schema_three_fixture_preserves_checks_outcome_and_conditions():
             summary["sections"]["outcomes"] = [
                 row for row in summary["sections"]["outcomes"] if row["id"] != "rate_limited"]
             summary["metrics"] = {key: value for key, value in summary["metrics"].items() if key not in added}
-            error_rate_source = (
-                "Failures and timeouts divided by requests, excluding cancellations, "
-                "reasoning-budget exhaustion, and ordinary HTTP 429s")
-            frozen["metrics"]["error_rate"]["source"] = error_rate_source
+            error_rate = frozen["metrics"]["error_rate"]
+            assert error_rate["source"] == "Existing outcome accounting; failures + timeouts / non-cancelled, non-reasoning-budget requests"
+            error_rate["source"] = "Invalid + failed + timeout outcomes / evaluated outcomes (ok + errors), excluding ordinary HTTP 429s"
             for row in frozen["sections"]["outcomes"]:
                 if row["id"] == "error_rate":
-                    row["source"] = error_rate_source
+                    assert row["source"] == "Existing outcome accounting; failures + timeouts / non-cancelled, non-reasoning-budget requests"
+                    row["source"] = error_rate["source"]
             sources = {
                 "generation_pace": "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads",
                 "tpot_estimate": "1000 / generation_tokens_per_second",
