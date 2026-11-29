@@ -8,7 +8,7 @@ from pathlib import Path
 from . import states
 from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
-from .summary_model import RunSummary, build_run_summary, saved_report_files
+from .summary_model import CheckLine, RunSummary, build_run_summary, check_name, saved_report_files
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
                            report_files, telemetry_sentences, telemetry_title, unavailable_rows, unselected_hint)
 
@@ -21,8 +21,14 @@ def _text(value: object) -> str:
 
 
 def write_junit(report: RunReport, path: Path) -> None:
-    """Write one testcase per selected target/check, including baseline verdicts."""
+    """Write one testcase per selected target/check, and one per target for its baseline comparison.
+
+    A baseline regression never changes a check's own testcase; its verdict is the ``baseline`` testcase, so a
+    run whose only problem is a regression still has a failing suite."""
     rows = sorted(build_run_summary(report).checks, key=lambda row: row.position)
+    rows += [CheckLine(check.target, states.CHECK_ID_BASELINE, check_name(check), check.status,
+                       " ".join(check.summary.split()), len(rows) + index)
+             for index, check in enumerate(check for check in report.checks if check.id == states.CHECK_ID_BASELINE)]
 
     def counts(selected):
         return {"tests": str(len(selected)), "failures": str(sum(row.status == states.CHECK_FAIL for row in selected)),

@@ -467,9 +467,15 @@ def test_a_baseline_regression_never_changes_a_checks_own_status(tmp_path, monke
     assert "| Endpoint response | pass |" in markdown.read_text() and "| fail |" not in markdown.read_text()
     junit = tmp_path / "junit.xml"
     write_junit(value, junit)
-    cases = ET.parse(junit).findall(".//testcase")
+    root = ET.parse(junit).getroot()
+    *cases, baseline_case = root.findall(".//testcase")
+    assert [(case.get("name"), case.get("classname")) for case in cases] == [("access", "local"), ("serving", "local")]
     assert all(case.find("failure") is None and case.find("error") is None for case in cases)
     assert "Baseline comparison" in cases[0].find("system-out").text  # annotation only
+    # The regression fails the suite through its own testcase, as the run's verdict does.
+    assert (baseline_case.get("name"), baseline_case.get("classname")) == (states.CHECK_ID_BASELINE, "local")
+    assert baseline_case.find("failure").get("message") == "One material regression"
+    assert root.get("failures") == root.find("testsuite").get("failures") == "1"
 
 
 def test_baseline_section_uses_the_run_pages_wording_without_target_prefixes(monkeypatch):

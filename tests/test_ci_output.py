@@ -75,11 +75,16 @@ def test_baseline_regression_annotates_its_selected_check_without_changing_its_s
         "change_unit": "percentage_points"}]}]}
     path = tmp_path / "junit.xml"
     write_junit(source, path)
-    cases = ET.parse(path).getroot().findall("testsuite/testcase")
-    assert len(cases) == 4
+    root = ET.parse(path).getroot()
+    cases = root.findall("testsuite/testcase")
+    assert len(cases) == 5
     assert cases[0].find("failure") is None
     assert "baseline" in cases[0].find("system-out").text.lower()
     assert cases[1].find("failure") is None
+    # The regression is its own failing testcase, so the suite fails even though every check passed.
+    assert (cases[-1].get("name"), cases[-1].get("classname")) == ("baseline", "local")
+    assert cases[-1].find("failure").get("message") == "One material regression"
+    assert root.get("failures") == root.find("testsuite").get("failures") == "1"
     summary = tmp_path / "summary.md"
     write_summary_md(source, summary, Path("runs/run-123/report.html"))
     text = summary.read_text()
@@ -116,10 +121,11 @@ def test_inconclusive_baseline_preserves_current_error_or_failure(tmp_path, stat
     junit, summary = tmp_path / 'junit.xml', tmp_path / 'summary.md'
     write_junit(compared, junit)
     root = ET.parse(junit).getroot()
-    assert root.attrib == {'tests': '1', 'failures': str(int(status == 'fail')),
+    assert root.attrib == {'tests': '2', 'failures': str(int(status == 'fail')),
                            'errors': str(int(status == 'blocked'))}
-    case, = root.findall('testsuite/testcase')
+    case, baseline_case = root.findall('testsuite/testcase')
     assert case.find('skipped') is None
+    assert baseline_case.get('name') == 'baseline' and baseline_case.find('skipped').text == comparison.summary
     assert case.find(element).get('message') == current.checks[0].summary
     assert case.find('system-out').text == 'Title: Answer correctness\nBaseline comparison: ' + comparison.summary
     write_summary_md(compared, summary, tmp_path / 'report.json')
@@ -134,9 +140,13 @@ def test_legacy_baseline_failure_and_markdown_escaping(tmp_path):
     source.baseline = {"run_id": "before", "status": "fail"}
     path = tmp_path / "junit.xml"
     write_junit(source, path)
-    case = ET.parse(path).getroot().find("testsuite/testcase")
+    root = ET.parse(path).getroot()
+    case = root.find("testsuite/testcase")
     assert case.find("failure") is None
     assert "Legacy baseline regression" in case.find("system-out").text
+    baseline_case = root.find("testsuite/testcase[@name='baseline']")
+    assert baseline_case.find("failure").get("message") == "Legacy baseline regression"
+    assert root.get("failures") == "2"  # json's own failure and the regression
     summary = tmp_path / "nested" / "summary.md"
     write_summary_md(source, summary, Path("runs/report.json"))
     text = summary.read_text()
