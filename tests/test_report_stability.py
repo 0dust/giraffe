@@ -30,24 +30,41 @@ def test_main_schema_three_fixture_preserves_checks_outcome_and_conditions():
     assert saved.overall == expected["overall"]
     assert [check.model_dump(mode="json") for check in saved.checks] == expected["checks"]
     assert saved.conditions == expected["conditions"]
-    # Main gained seven speculative-decoding rows after this fixture was
-    # frozen. Project those additive rows out. The only changed historical
-    # measurements are character-derived pace estimates: these requests lack
-    # cumulative counts at the first/last read, so they now lack rate evidence.
-    # All other measurements, sections, verdicts and conditions stay unchanged.
+    # Main gained seven speculative-decoding rows and the ordinary HTTP 429
+    # rate-limited row (with updated error_rate denominator copy) after this
+    # fixture was frozen. Project those additive rows out. The only changed
+    # historical measurements are character-derived pace estimates: these
+    # requests lack cumulative counts at the first/last read, so they now lack
+    # rate evidence. All other measurements, sections, verdicts and conditions
+    # stay unchanged.
     from giraffe.performance import SPEC_DECODE_ROWS
+    spec_keys = {key for key, _, _ in SPEC_DECODE_ROWS}
     actual = without_series(saved.performance)
     for target, frozen_target in zip(actual["targets"], expected["performance"]["targets"], strict=True):
         for window, summary in target["summaries"].items():
             frozen = frozen_target["summaries"][window]
             added = set(summary["metrics"]) - set(frozen["metrics"])
-            assert added == {key for key, _, _ in SPEC_DECODE_ROWS}
-            assert all(summary["metrics"][key]["value"] is None for key in added)
+            assert added == spec_keys | {"rate_limited"}
+            assert all(summary["metrics"][key]["value"] is None for key in spec_keys)
+            assert summary["metrics"]["rate_limited"]["value"] == 0
             original_server_rows = len(frozen["sections"]["server"])
             assert summary["sections"]["server"][original_server_rows:] == [
                 summary["metrics"][key] for key, _, _ in SPEC_DECODE_ROWS]
             summary["sections"]["server"] = summary["sections"]["server"][:original_server_rows]
+            rate_limited_row = summary["metrics"]["rate_limited"]
+            outcome_ids = [row["id"] for row in summary["sections"]["outcomes"]]
+            assert outcome_ids.index("rate_limited") == outcome_ids.index("cancelled") + 1
+            assert summary["sections"]["outcomes"][outcome_ids.index("rate_limited")] == rate_limited_row
+            summary["sections"]["outcomes"] = [
+                row for row in summary["sections"]["outcomes"] if row["id"] != "rate_limited"]
             summary["metrics"] = {key: value for key, value in summary["metrics"].items() if key not in added}
+            error_rate_source = (
+                "Failures and timeouts divided by requests, excluding cancellations, "
+                "reasoning-budget exhaustion, and ordinary HTTP 429s")
+            frozen["metrics"]["error_rate"]["source"] = error_rate_source
+            for row in frozen["sections"]["outcomes"]:
+                if row["id"] == "error_rate":
+                    row["source"] = error_rate_source
             sources = {
                 "generation_pace": "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads",
                 "tpot_estimate": "1000 / generation_tokens_per_second",
