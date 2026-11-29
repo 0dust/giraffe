@@ -96,13 +96,17 @@ def check_name(check: CheckResult) -> str:
 
 
 def unselected_check(check: CheckResult, report: RunReport) -> bool:
-    """Skipped because the run did not select it; the one definition (``unselectedCheck`` in app.js)."""
+    """Skipped because the run did not select it; the one definition (``unselectedCheck`` in app.js).
+
+    The configured check list decides when the report has one, so an explicitly selected skip stays a result.
+    Otherwise the runner's wording does: "Not selected." for checks it lists without running them, and
+    "Not selected for this run." in older reports."""
     if check.status != states.CHECK_SKIPPED:
         return False
     configured = _config(report).get("checks")
     if isinstance(configured, list):
         return check.id not in configured
-    return re.fullmatch(r"Not selected for this run\.?", check.summary or "", re.I) is not None
+    return re.fullmatch(r"Not selected(?: for this run)?\.?", check.summary or "", re.I) is not None
 
 
 def user_stopped(report: RunReport) -> bool:

@@ -163,22 +163,54 @@ def test_single_target_has_no_prefixes_and_multiple_targets_get_blocks(monkeypat
 
 @pytest.mark.parametrize("configured", [True, False])
 def test_not_selected_has_one_definition_everywhere(configured, tmp_path, monkeypatch):
-    """Config decides when it lists checks; otherwise the summary text does, exactly as the run page does."""
-    skipped = [check("json", "skipped", "Not selected for this run."), check("gpu", "skipped", "Not selected.")]
+    """Config decides when it lists checks; otherwise the runner's wording does, exactly as the run page does."""
+    skipped = [check("json", "skipped", "Not selected for this run."),
+               check("gpu", "skipped", "Not selected.", required=False)]
     value = report([check("access", "pass"), *skipped], selected=["access"] if configured else None)
     if not configured:
         del value.manifest["config"]["checks"]
-    unselected = {"json", "gpu"} if configured else {"json"}
     summary = build_run_summary(value)
-    assert {check_id for check_id, _ in summary.unselected} == unselected
-    assert {line.id for line in summary.checks} == ({"access"} if configured else {"access", "gpu"})
+    assert {check_id for check_id, _ in summary.unselected} == {"json", "gpu"}
+    assert [line.id for line in summary.checks] == ["access"] and summary.selected_ids == ["access"]
+    assert summary.headline == "Selected acceptance checks passed"
     junit, markdown = tmp_path / "junit.xml", tmp_path / "summary.md"
     write_junit(value, junit)
     write_summary_md(value, markdown, None)
-    assert {case.get("name") for case in ET.parse(junit).findall(".//testcase")} == {line.id for line in summary.checks}
-    assert ("GPU metrics" in markdown.read_text().split("### Not selected")[0]) is (not configured)
+    assert [case.get("name") for case in ET.parse(junit).findall(".//testcase")] == ["access"]
+    assert "GPU metrics" not in markdown.read_text().split("### Not selected")[0]
     text, _ = render_summary(value, monkeypatch=monkeypatch)
-    assert ("GPU metrics (gpu)" in text) is configured
+    assert "GPU metrics (gpu)" in text and "need attention" not in text
+    assert "--checks access,<check id>" in text
+
+
+def test_an_explicitly_selected_skip_stays_a_result_whatever_its_wording(tmp_path):
+    value = report([check("access", "pass"), check("gpu", "skipped", "Not selected.")], selected=["access", "gpu"])
+    summary = build_run_summary(value)
+    assert summary.unselected == [] and [line.id for line in summary.checks] == ["gpu", "access"]
+    junit = tmp_path / "junit.xml"
+    write_junit(value, junit)
+    assert ET.parse(junit).find(".//testcase[@name='gpu']/skipped") is not None
+
+
+def test_unselected_checks_match_the_run_detail_page():
+    from giraffe.summary_model import unselected_check
+
+    reports = []
+    for summary in ("Not selected.", "Not selected for this run.", "not selected", "Not selected for this target.",
+                    "Metrics unavailable"):
+        for selected in (None, ["access"], ["access", "gpu"]):
+            value = report([check("access", "pass"), check("gpu", "skipped", summary, required=False)], selected=selected)
+            if selected is None:
+                del value.manifest["config"]["checks"]
+            reports.append(value)
+    cases = [{"report": value.model_dump(mode="json"), "expected": [unselected_check(item, value) for item in value.checks]}
+             for value in reports]
+    assert {tuple(case["expected"]) for case in cases} == {(False, True), (False, False)}
+    run_render_checks(f"""
+const cases={json.dumps(cases)};
+for(const item of cases)assert.deepEqual(item.report.checks.map(c=>unselectedCheck(c,item.report)),item.expected,
+  JSON.stringify(item.report.checks[1].summary));
+""")
 
 
 def test_optional_measurements_only_when_unavailable(monkeypatch):
