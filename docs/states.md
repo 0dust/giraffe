@@ -365,9 +365,16 @@ with the blocking activity code on their 409 responses; other 409s are outside t
 | `compare` | `run_active` |
 | `recovery` | `run_active`, `run_starting`, `run_stopping` |
 
-Test-connection and tokenizer preview are allowed while the previous run is stopping because neither starts another measurement run.
+Activity meanings:
+
+- `run_active`: the server holds an active run. This includes the run API state `stopping`: after `POST /api/runs/{id}/cancel` returns `state: stopping` with `terminal: false`, every operation in the table gets 409 `run_active`.
+- `run_starting`: a run start has been received and is waiting for, or holding, the start lock while it validates and prepares. It is reserved before the start waits behind cleanup or comparison, so a later connection test cannot overtake an earlier start.
+- `run_stopping`: worker wind-down. The server has released the active run, so its API state is already terminal, but the previous run's worker thread is still finishing.
+- `connection_test_running`: a connection test is in flight.
+
+Test-connection and tokenizer preview are allowed during worker wind-down (`run_stopping`) because neither starts another measurement run. They are not allowed during the API `stopping` state, which is still `run_active`.
 Tokenizer preview is allowed during a connection test: the UI resolves the tokenizer automatically while the user may be testing the connection, and both only read.
-Test-connection is allowed during storage cleanup and saved-report comparison because neither touches targets.
+Test-connection is allowed during storage cleanup and saved-report comparison when no run start is waiting, because neither touches targets.
 
 ## Scale-down command outcomes
 

@@ -286,3 +286,87 @@ async def test_stopping_blocks_start_but_allows_read_only_probes(tmp_path, monke
             assert preview.status_code == 200, preview.text
         finally:
             release.set()
+
+
+async def hold_storage(client, tmp_path, monkeypatch, operation):
+    """Start cleanup or comparison holding start_lock until the returned event is set."""
+    entered, release = threading.Event(), threading.Event()
+    original = web.apply_cleanup if operation == "cleanup" else web.compare_baseline
+
+    def held(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    if operation == "cleanup":
+        monkeypatch.setattr(web, "apply_cleanup", held)
+        path, body = "/api/storage/cleanup", {"ids": []}
+    else:
+        for identifier in ("before", "after"):
+            value = report(RunConfig.model_validate(config()))
+            value.run_id = identifier
+            write_report(value, tmp_path / identifier)
+        saved = await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})
+        assert saved.status_code == 201, saved.text
+        monkeypatch.setattr(web, "compare_baseline", held)
+        path, body = "/api/runs/after/compare", {"baseline_id": saved.json()["id"]}
+    storage = asyncio.create_task(client.post(path, json=body))
+    assert await asyncio.to_thread(entered.wait, 2)
+    return storage, release
+
+
+async def queued(task):
+    # Let the request reach the start_lock wait without letting it finish.
+    for _ in range(20):
+        await asyncio.sleep(.01)
+    assert not task.done()
+
+
+@pytest.mark.parametrize("operation", ["cleanup", "compare"])
+async def test_waiting_start_is_not_overtaken_by_probe(tmp_path, monkeypatch, connection_ok, operation):
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    async with browser(tmp_path) as client:
+        storage, release = await hold_storage(client, tmp_path, monkeypatch, operation)
+        beginning = asyncio.create_task(client.post("/api/runs", json={"config": config()}))
+        try:
+            await queued(beginning)
+            conflict(await connection(client), "run_starting",
+                     "A run is active. Wait for it to finish or stop it before testing another connection.")
+        finally:
+            release.set()
+            assert (await storage).status_code == 200
+            response = await beginning
+        assert response.status_code == 202, response.text
+        await finished(client, response.json()["id"])
+        assert (await connection(client)).status_code == 200
+
+
+async def test_start_cancelled_while_waiting_for_lock_releases_reservation(tmp_path, monkeypatch, connection_ok):
+    async with browser(tmp_path) as client:
+        storage, release = await hold_storage(client, tmp_path, monkeypatch, "cleanup")
+        beginning = asyncio.create_task(client.post("/api/runs", json={"config": config()}))
+        try:
+            await queued(beginning)
+            beginning.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await beginning
+            assert (await connection(client)).status_code == 200
+        finally:
+            release.set()
+            assert (await storage).status_code == 200
+
+
+async def test_waiting_start_that_fails_validation_releases_reservation(tmp_path, monkeypatch, connection_ok):
+    values = config()
+    values["custom_fixtures"] = "/missing/admission-fixtures.json"
+    values["checks"] = ["correctness"]
+    async with browser(tmp_path) as client:
+        storage, release = await hold_storage(client, tmp_path, monkeypatch, "cleanup")
+        beginning = asyncio.create_task(client.post("/api/runs", json={"config": values}))
+        try:
+            await queued(beginning)
+        finally:
+            release.set()
+            assert (await storage).status_code == 200
+        assert (await beginning).status_code == 422
+        assert (await connection(client)).status_code == 200

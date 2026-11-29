@@ -1043,7 +1043,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     start_lock = asyncio.Lock()
     recovery_pause = threading.Event()
     download_lock = asyncio.Lock()
-    starting = False
+    # Starts that have been admitted to the queue for start_lock (waiting or
+    # holding it). Reserved before awaiting the lock so a later probe cannot
+    # overtake an earlier start while cleanup or comparison holds the lock.
+    starting = 0
     connection_pending = False
     unsaved_metadata: dict[str, dict] = {}
     metadata_lock = storage_metadata_lock
@@ -1284,10 +1287,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def server_activities() -> frozenset[str]:
         return frozenset(code for code, present in (
             (states.SERVER_RUN_ACTIVE, bool(active)),
-            (states.SERVER_RUN_STARTING, starting),
+            (states.SERVER_RUN_STARTING, starting > 0),
             (states.SERVER_RUN_STOPPING, run_loop.busy()),
             (states.SERVER_CONNECTION_TEST, connection_pending),
         ) if present)
+
+    @asynccontextmanager
+    async def start_reservation():
+        # Entered without yielding to the event loop; released on success,
+        # failure, and cancellation while waiting for start_lock.
+        nonlocal starting
+        starting += 1
+        try:
+            yield
+        finally:
+            starting -= 1
 
     def admit(operation: str) -> None:
         code = states.admission_conflict(operation, server_activities())
@@ -2518,65 +2532,63 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.post("/api/runs", status_code=202)
     async def start_run(body: StartRun):
-        nonlocal active, starting
-        async with start_lock:
+        nonlocal active
+        # The reservation is taken before awaiting start_lock, so a probe that
+        # arrives while this start waits behind storage work sees run_starting.
+        async with start_reservation(), start_lock:
             # Recovery cooperatively stops at the next journal line; admission
             # never waits for parsing. The idle retry clears this pause.
             recovery_pause.set()
             admit("start_run")
-            starting = True
+            config, baseline = await run_in_threadpool(prepare_run, body)
+            if "load" in config.checks:
+                windows = await probe_context_windows(config)
+                config._preflight_context_windows = {**cached_context_windows(config), **windows}
+            _validated_plan(config)
+            guard = open_file_guard(config, raise_limit=True, web=True)
+            if guard["errors"]:
+                raise HTTPException(422, detail=guard["errors"])
             try:
-                config, baseline = await run_in_threadpool(prepare_run, body)
-                if "load" in config.checks:
-                    windows = await probe_context_windows(config)
-                    config._preflight_context_windows = {**cached_context_windows(config), **windows}
-                _validated_plan(config)
-                guard = open_file_guard(config, raise_limit=True, web=True)
-                if guard["errors"]:
-                    raise HTTPException(422, detail=guard["errors"])
-                try:
-                    await run_in_threadpool(check_start, root, limits)
-                except ValueError as error:
-                    raise HTTPException(507, str(error)) from None
-                from giraffe.local_tokenizer import TokenizerUnavailable, ensure_tokenizers
-                try:
-                    await ensure_tokenizers(config)
-                except TokenizerUnavailable as error:
-                    raise HTTPException(422, detail=[{
-                        "loc": ["targets", error.target_index, "tokenizer"],
-                        "msg": str(error), "type": "tokenizer_unavailable",
-                    }]) from None
-                identifier = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
-                directory = _directory(root, identifier)
-                await run_in_threadpool(directory.mkdir, parents=True)
-                meta = {"id": identifier, "state": states.RUN_RUNNING, "started_at": _now(), "heartbeat_at": _now(), "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
-                        "config": safe_config(config.model_dump(mode="json")), "baseline_id": body.baseline_id,
-                        **stopping_fields(None)}
-                await run_in_threadpool(save_metadata, directory, meta)
-                waiting = planned_conditions(config)[:MAX_LIVE_CONDITIONS]
-                condition_index = ConditionRequestIndex()
-                for summary in waiting:
-                    condition_index.summary(summary)
-                active = dict(id=identifier, state=states.RUN_RUNNING, directory=directory, meta=meta,
-                              open_files=guard, stop=stopping_fields(None),
-                              progress={}, request_counts=None, slot_invariant_log=slot_invariant_log,
-                              events=[], requests=OrderedDict(), live_preparations=OrderedDict(),
-                              live_timeout_warnings=OrderedDict(),
-                              conditions={(row["target"], row["condition_id"]): row for row in waiting},
-                              condition_requests=condition_index,
-                              condition_plans={(row["target"], row["condition_id"]): row for row in waiting}, phases=[],
-                              live_request_summary={"evicted": 0, "through_slot": None, "statuses": {}},
-                              live_request_count=0, evicted_running=set(), checks={}, seq=0, deltas=[], changed=asyncio.Event())
-                active["worker"] = _RunThread(None, owner=run_loop)
-                active["future"] = active["worker"].future
-                feeds[identifier] = active
-                while len(feeds) > 4:
-                    feeds.popitem(last=False)
-                active["task"] = asyncio.create_task(execute(active, config, baseline))
-                return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False, "migration_notes": config._migration_notes, "migration_warnings": config._migration_warnings,
-                        "live_conditions": waiting}
-            finally:
-                starting = False
+                await run_in_threadpool(check_start, root, limits)
+            except ValueError as error:
+                raise HTTPException(507, str(error)) from None
+            from giraffe.local_tokenizer import TokenizerUnavailable, ensure_tokenizers
+            try:
+                await ensure_tokenizers(config)
+            except TokenizerUnavailable as error:
+                raise HTTPException(422, detail=[{
+                    "loc": ["targets", error.target_index, "tokenizer"],
+                    "msg": str(error), "type": "tokenizer_unavailable",
+                }]) from None
+            identifier = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
+            directory = _directory(root, identifier)
+            await run_in_threadpool(directory.mkdir, parents=True)
+            meta = {"id": identifier, "state": states.RUN_RUNNING, "started_at": _now(), "heartbeat_at": _now(), "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+                    "config": safe_config(config.model_dump(mode="json")), "baseline_id": body.baseline_id,
+                    **stopping_fields(None)}
+            await run_in_threadpool(save_metadata, directory, meta)
+            waiting = planned_conditions(config)[:MAX_LIVE_CONDITIONS]
+            condition_index = ConditionRequestIndex()
+            for summary in waiting:
+                condition_index.summary(summary)
+            active = dict(id=identifier, state=states.RUN_RUNNING, directory=directory, meta=meta,
+                          open_files=guard, stop=stopping_fields(None),
+                          progress={}, request_counts=None, slot_invariant_log=slot_invariant_log,
+                          events=[], requests=OrderedDict(), live_preparations=OrderedDict(),
+                          live_timeout_warnings=OrderedDict(),
+                          conditions={(row["target"], row["condition_id"]): row for row in waiting},
+                          condition_requests=condition_index,
+                          condition_plans={(row["target"], row["condition_id"]): row for row in waiting}, phases=[],
+                          live_request_summary={"evicted": 0, "through_slot": None, "statuses": {}},
+                          live_request_count=0, evicted_running=set(), checks={}, seq=0, deltas=[], changed=asyncio.Event())
+            active["worker"] = _RunThread(None, owner=run_loop)
+            active["future"] = active["worker"].future
+            feeds[identifier] = active
+            while len(feeds) > 4:
+                feeds.popitem(last=False)
+            active["task"] = asyncio.create_task(execute(active, config, baseline))
+            return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False, "migration_notes": config._migration_notes, "migration_warnings": config._migration_warnings,
+                    "live_conditions": waiting}
 
     @app.get("/api/runs/{identifier}")
     async def get_run(identifier: str):
