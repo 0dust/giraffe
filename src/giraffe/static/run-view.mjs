@@ -13,3 +13,903 @@ export const human = (name) => String(name).replaceAll('_',' ').replace(/\b\w/, 
 export const runPath = (id) => `/api/runs/${encodeURIComponent(id)}`;
 export const linkRun = (id) => `#runs/${encodeURIComponent(id)}`;
 export const notice = (message, kind='') => `<div class="notice ${kind}">${escape(message)}</div>`;
+export function performanceNumber(value) {
+  if(!finitePerformance(value))return '—';
+  const magnitude=Math.abs(value);
+  if(magnitude>0&&magnitude<.000001)return value.toExponential(1);
+  const digits=magnitude>0&&magnitude<1?Math.max(2,1-Math.floor(Math.log10(magnitude))):2;
+  return number(value,digits);
+}
+export const finitePerformance=value=>typeof value==='number'&&Number.isFinite(value);
+export function minMaxDecimate(points,buckets=160) {
+  if(points.length<=2*buckets+2)return points;
+  const first=points[0],last=points.at(-1),span=last.x-first.x||1,groups=new Map();
+  points.forEach((point,index)=>{
+    const bucket=Math.min(buckets-1,Math.floor((point.x-first.x)/span*buckets));
+    const group=groups.get(bucket)||{min:index,max:index};
+    if(point.y<points[group.min].y)group.min=index;
+    if(point.y>points[group.max].y)group.max=index;
+    groups.set(bucket,group);
+  });
+  const indices=new Set([0,points.length-1]);
+  for(const group of groups.values()){indices.add(group.min);indices.add(group.max);}
+  return [...indices].sort((a,b)=>a-b).map(index=>points[index]);
+}
+// Presentation only: retain recorded fields, with bounded previews for large ledgers.
+export function performanceEvidenceLabel(key) {
+  return ({first_output_ms:'First useful output limit',first_token_ms:'Client TTFT limit',elapsed_ms:'Elapsed time',
+    local_drops:'Local drops',dropped_local:'Local drops',late_drops:'Late',dropped_late:'Late',
+    not_offered:'Not offered',timing_violations:'Timing violations',missing_timing:'Missing timing'})[key]||human(key);
+}
+export function performanceStructuredValue(metric) {
+  const rows=[],limit=40;
+  let truncated=false;
+  const text=(value,key='')=>{
+    if(key==='acceptance_ratio'&&finitePerformance(value))return performanceNumber(value*100)+'%';
+    let result=value==null?'Unknown':typeof value==='boolean'?(value?'Yes':'No'):finitePerformance(value)?performanceNumber(value)+(key.endsWith('_ms')?' ms':''):(['first_output_ms','first_token_ms'].includes(value)?performanceEvidenceLabel(value):/^[a-z]+(?:_[a-z0-9]+)+$/.test(String(value))?human(String(value)):String(value));
+    if(result.length>240){result=result.slice(0,240)+'…';truncated=true;}
+    return result;
+  };
+  const visit=(value,path='',key='',depth=0)=>{
+    if(rows.length>=limit){truncated=true;return;}
+    if(depth>6){rows.push([path,'Nested values (preview depth limit)']);truncated=true;return;}
+    if(Array.isArray(value)){
+      if(value.every(item=>item==null||typeof item!=='object')){
+        rows.push([path||'Values',value.length?value.slice(0,12).map(item=>text(item)).join(', '):'None']);
+        if(value.length>12)truncated=true;
+      }else for(let i=0;i<Math.min(value.length,limit+1);i++)visit(value[i],path?`${path} · ${i+1}`:`Measurement ${i+1}`,'',depth+1);
+      if(value.length>limit+1)truncated=true;
+    }else if(value&&typeof value==='object'){
+      const entries=Object.entries(value);
+      if(!entries.length)rows.push([path||'Values','None']);
+      for(const [field,item] of entries.slice(0,limit+1))visit(item,path?`${path} · ${performanceEvidenceLabel(field)}`:performanceEvidenceLabel(field),field,depth+1);
+      if(entries.length>limit+1)truncated=true;
+    }else rows.push([path||'Value',text(value,key)]);
+  };
+  visit(metric.value);
+  let summary=rows.slice(0,3).map(([key,value])=>`${key}: ${value}`).join(' · ');
+  if(metric.id==='drops'){
+    const values=Array.isArray(metric.value)?metric.value:[metric.value];
+    summary=values.slice(0,3).map((item,index)=>{
+      const counts=[['Local drops',item.local_drops??item.dropped_local],['Late',item.late_drops??item.dropped_late],['Not offered',item.not_offered]];
+      return (values.length>1?`Measurement ${index+1}: `:'')+counts.map(([label,value])=>`${label} ${text(value)}`).join(' · ');
+    }).join('; ')+(values.length>3?` · ${values.length} entries`:'');
+  }
+  return `<span class="performance-structured-summary">${escape(summary)}</span><details class="performance-evidence"><summary>Underlying values</summary><table><thead><tr><th>Recorded field</th><th>Value</th></tr></thead><tbody>${rows.map(([key,value])=>`<tr><th scope="row">${escape(key.slice(0,160))}</th><td>${escape(value)}</td></tr>`).join('')}</tbody></table>${truncated?'<p>Preview limited to 40 fields, 12 items per list and 240 characters per value. Complete values are included in the JSON export.</p>':''}</details>`;
+}
+export function performanceDisplay(metric,{seconds=false}={}) {
+  if(metric?.value==null)return '—';
+  let value=metric.value,unit=metric.unit||'';
+  if(finitePerformance(value)){
+    if(seconds&&unit==='ms'){value/=1000;unit='s';}
+    if(['ratio','fraction'].includes(unit)){value*=100;unit='%';}
+    return `${performanceNumber(value)}${unit?' <small class="performance-unit">'+escape(unit)+'</small>':''}`;
+  }
+  if(typeof value==='object')return performanceStructuredValue(metric);
+  return escape(value);
+}
+export function performanceInfo(metric,key,{availability=null}={}) {
+  const shared=performanceSharesAvailability(metric,availability);
+  const id=`performance-info-${key}`;
+  return `<span class="performance-info-wrap"><button type="button" class="performance-info" data-performance-info="${escape(key)}" aria-label="Definition of ${escape(metric.label)}" aria-describedby="${id}" aria-expanded="false">i</button><span id="${id}" class="performance-info-popover" role="tooltip"><b>${escape(metric.label)}</b><span>${escape(metric.source||'Origin not recorded.')}</span><span>Unit: ${escape(metric.unit||'not specified')} · ${escape(!shared&&metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}.</span><span>${escape(human(metric.state||'not_measured'))}${!shared&&metric.reason?': '+escape(metric.reason):''}</span>${!shared&&metric.action?`<span>Next step: ${escape(metric.action)}</span>`:''}${!shared&&metric.detail?`<span>${escape(metric.detail)}</span>`:''}<span>Window: ${escape(metric.window||'selected window')} · Target: ${escape(metric.target||'selected target')}</span></span></span>`;
+}
+export function performanceCard(metric,key,{seconds=false,note='',emptyLabel='',availability=null}={}) {
+  if(!metric)return '';
+  const available=metric.value!=null,shared=performanceSharesAvailability(metric,availability),subtext=!available?[metric.reason||'',metric.display_note].filter(Boolean).join(' '):note||metric.display_note||(metric.p95!=null?`Median · P95 ${performanceNumber(metric.p95*(seconds&&metric.unit==='ms'?.001:1))} ${seconds&&metric.unit==='ms'?'s':metric.unit||''}`:available?`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'observations'}`:metric.reason||'');
+  return `<article class="performance-kpi ${available?'':'unavailable'}" data-live-key="kpi-${escape(key)}"><div class="performance-card-label"><h3>${escape(metric.label)}</h3>${performanceInfo(metric,key,{availability})}</div><strong>${emptyLabel&&!available?escape(emptyLabel):performanceDisplay(metric,{seconds})}</strong>${metric.state==='estimated'?'<span class="performance-estimate">ESTIMATE</span>':''}<span class="metric-state ${escape(metric.state)}">${escape(human(metric.state))}</span>${shared?'':`<p>${escape(subtext)}</p>`}${!shared&&!available&&metric.action?`<p class="performance-collect">${escape(metric.action)}</p>`:''}${!shared&&metric.partial?'<p class="performance-coverage">Partial usage / measurement coverage; known observations only.</p>':''}</article>`;
+}
+export function performanceSharesAvailability(metric,availability) {
+  return !!availability&&!!metric&&metric.value==null&&['cause','reason','action'].every(key=>metric[key]===availability[key]);
+}
+export function performanceAvailabilityNote(rows,availability) {
+  return rows.some(metric=>performanceSharesAvailability(metric,availability))?`<p class="hint">${escape(availability.reason||'')} ${escape(availability.action||'')}</p>`:'';
+}
+export function performanceMetricTable(rows,title='',availability=null,{showNote=true}={}) {
+  rows=rows||[];
+  return `${title?`<h3 class="performance-table-heading">${escape(title)}</h3>`:''}${showNote?performanceAvailabilityNote(rows,availability):''}<div class="metric-table performance-metric-table"><table><thead><tr><th>Metric</th><th>Value</th><th>Definition / availability</th></tr></thead><tbody>${rows.map(metric=>{const shared=performanceSharesAvailability(metric,availability);return `<tr class="${metric.value==null?'missing':''}"><th scope="row">${escape(metric.label)}</th><td class="performance-metric-value">${performanceDisplay(metric)}${metric.state==='estimated'?'<small class="performance-estimate">ESTIMATE</small>':''}<small class="availability">${escape(human(metric.state))}</small></td><td>${shared?'':`${escape(metric.reason||metric.source)}${metric.reason&&metric.source?`<small>${escape(metric.source)}</small>`:''}${metric.action?`<small>Next step: ${escape(metric.action)}</small>`:''}`}<small>${escape(metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}${metric.partial?' · partial coverage':''}</small></td></tr>`;}).join('')}</tbody></table></div>`;
+}
+export function performanceIntegerTicks(min,max,divisions=4) {
+  if(min===max)return [min];
+  const span=max-min,step=Math.max(1,Math.round((span+(min>0?1:0))/divisions)),ticks=[min];
+  for(let value=min+step;value<max&&ticks.length<divisions;value+=step)ticks.push(value);
+  if(ticks.at(-1)!==max)ticks.push(max);
+  return ticks;
+}
+export function performanceNiceTicks(min,max,divisions=4,integer=false) {
+  const raw=(max-min||Math.abs(max)||1)/divisions,power=10**Math.floor(Math.log10(raw));
+  const choices=integer&&raw<1?[1]:[1,2,2.5,5,10].map(value=>value*power).filter(value=>!integer||Number.isInteger(value));
+  const step=choices.reduce((best,value)=>Math.abs(value-raw)<Math.abs(best-raw)?value:best);
+  const first=Math.ceil(min/step-1e-10),last=Math.max(first+Number(max===min),Math.ceil(max/step-1e-10));
+  const ticks=Array.from({length:last-first+1},(_,index)=>Number(((first+index)*step).toPrecision(12)));
+  return {min,max:ticks.at(-1),step,ticks};
+}
+export function performanceAxes(xmin,xmax,ymax,{xlabel='Request number · dispatch order',ylabel='seconds',width=900,integerX=false,integerY=false}={}) {
+  const divisions=width<500?2:4,xaxis=integerX?{min:xmin,max:xmax,ticks:performanceIntegerTicks(xmin,xmax,divisions)}:performanceNiceTicks(xmin,xmax,divisions),yaxis=performanceNiceTicks(0,ymax,4,integerY);
+  const left=58,right=width-20,bottom=238,sx=x=>xaxis.min===xaxis.max?(left+right)/2:left+(x-xaxis.min)/(xaxis.max-xaxis.min)*(right-left),sy=y=>bottom-y/yaxis.max*204;
+  const ticks=xaxis.ticks,yticks=yaxis.ticks;
+  const grid=yticks.map(y=>`<line x1="${left}" x2="${right}" y1="${sy(y)}" y2="${sy(y)}" class="performance-gridline"/><text data-axis-tick="y" x="${left-9}" y="${sy(y)+4}" text-anchor="end">${integerY?number(y):performanceNumber(y)}</text>`).join('');
+  return {sx,sy,width,left,right,bottom,xmin:xaxis.min,xmax:xaxis.max,ymax:yaxis.max,xticks:ticks,yticks,html:`${grid}<line x1="${left}" x2="${right}" y1="238" y2="238" class="performance-axis"/>${ticks.map(x=>`<text data-axis-tick="x" x="${sx(x)}" y="257" text-anchor="middle">${integerX?number(x):performanceNumber(x)}</text>`).join('')}<text x="${(left+right)/2}" y="282" text-anchor="middle">${escape(xlabel)}</text><text x="${left}" y="17">${escape(ylabel)}</text>`};
+}
+export function performanceStepValue(series,x) {
+  const points=series.points||[];let low=0,high=points.length;
+  while(low<high){const middle=Math.floor((low+high)/2);if(points[middle].x<=x)low=middle+1;else high=middle;}
+  return low?points[low-1].y:null;
+}
+export function measurementLabel(window) {
+  const bounds=window.start_ms==null?'bounds unavailable':`${number(window.start_ms/1000,2)}–${number(window.end_ms/1000,2)} s`;
+  return window.selection_label||`${window.label||'Full request window'} · ${bounds} · ${number(window.request_count)} requests`;
+}
+export function performanceWindowOptions(target,selected) {
+  const groups=new Map();
+  for(const item of target?.windows||[]){const cohort=target.cohorts?.find(cohort=>cohort.id===item.cohort_id);if(cohort?.measurement_scope===false&&![target.default_window,target.selected_window,selected?.id].includes(item.id))continue;const label=item.workload_label||cohort?.label||'Recorded workload';if(!groups.has(label))groups.set(label,[]);groups.get(label).push(item);}
+  return [...groups].map(([label,windows])=>`<optgroup label="${escape(label)}">${windows.map(item=>`<option value="${escape(item.id)}" ${selected?.id===item.id?'selected':''}>${escape(measurementLabel(item))}</option>`).join('')}</optgroup>`).join('')||'<option>Full request window · not yet measured</option>';
+}
+export function answerExcerpt(value) {
+  const text=value===undefined?'Not recorded':typeof value==='string'?value:JSON.stringify(value);
+  return text.length>130?`<details class="answer-excerpt"><summary>${escape(text.slice(0,130))}…</summary><pre>${escape(text)}</pre></details>`:escape(text);
+}
+export function metric(label,value,detail=''){return `<div class="metric"><dt>${escape(label)}</dt><dd>${escape(value)}</dd>${detail?`<small>${escape(detail)}</small>`:''}</div>`;}
+export function renderGpuSnapshots(snapshots){return snapshots.map(snapshot=>`<div class="metric-table"><h3>${escape(human(snapshot.phase))} <span class="hint">${date(snapshot.collected_at)}</span></h3>${snapshot.reason?`<p class="hint" style="margin:12px 0">${escape(snapshot.reason)}</p>`:''}${snapshot.unavailable?.length?`<p class="hint" style="margin:12px 0">Unavailable: ${snapshot.unavailable.map(human).map(escape).join(', ')}</p>`:''}${snapshot.samples?.length?`<table><thead><tr><th>Metric</th><th>Value</th><th>Freshness</th></tr></thead><tbody>${snapshot.samples.map(s=>`<tr><td>${escape(s.name)}<small>${escape(s.labels)}</small></td><td class="mono">${number(s.value,3)}</td><td>${s.stale?'Stale':s.age_seconds==null?'Scrape only':`${number(s.age_seconds,1)}s old`}</td></tr>`).join('')}</tbody></table>`:''}</div>`).join('');}
+export function loadAcceptanceChangeLabel(change, status) {
+  if(change===undefined)return `Recorded: ${human(status||'inconclusive')}`;
+  return ({gained:'Newly accepted',lost:'Lost',unchanged_accepted:'Still accepted',unchanged_not_accepted:'Still not accepted',not_established_in_baseline:'Not established in baseline',accepted_baseline_not_established:'Accepted now; not established in baseline',not_established_in_current:'Not established in current',not_established:'Not established',not_tested_in_baseline:'Not tested in baseline',not_tested_in_current:'Not tested in current',work_changed:'Requested work changed'})[change]||human(change||'inconclusive');
+}
+export function isProbe(r){return ['client_cancel','client_deadline','deadline_probe'].includes(r.scenario)||/intentional cancellation/i.test(r.error || '');}
+export function comparisonOutputs(target) {
+  if(target.observed_outputs)return target.observed_outputs;
+  const seen=new Set(),rows=[];
+  const recordedWork=work=>work&&typeof work==='object'&&!Array.isArray(work)&&Object.keys(work).length>0;
+  for(const row of target.comparisons||[]){
+    const key=JSON.stringify([row.check,comparisonCohort(row)]),work=row.output_work;
+    if(seen.has(key)||!recordedWork(work?.current)||!recordedWork(work?.baseline))continue;
+    seen.add(key);
+    for(const [metric,valueKey,countKey] of [['output_tokens','reported_output_tokens_p50','reported_token_samples'],['output_chars','output_chars_p50','valid_completions']])rows.push({metric,check:row.check,scenario:row.scenario,load_point:row.load_point,baseline:work.baseline[valueKey],current:work.current[valueKey],baseline_samples:work.baseline[countKey],current_samples:work.current[countKey],descriptive:true,aggregation:'median'});
+  }
+  return rows;
+}
+export function comparisonChange(row) {
+  if(row.metric==='attribution_outcome'||(row.metric==='policy_acceptance'&&row.check==='gateway_access')){
+    return row.status==='inconclusive'?'Not comparable':row.current===row.baseline?'Same outcome':'Outcome changed';
+  }
+  if(row.metric==='policy_acceptance')return row.current===row.baseline?'Same qualification':'Qualification changed';
+  if(row.current==null||row.baseline==null)return 'Not measured';
+  const delta=row.current-row.baseline;
+  if(delta===0)return 'No change';
+  if(row.metric.endsWith('_rate'))return `${delta>0?'+':''}${number(delta*100,1)} percentage points`;
+  if(row.baseline===0)return `${delta>0?'+':''}${comparisonValue(row,delta)} · from zero`;
+  const percent=delta*100/row.baseline;
+  return `${percent>0?'+':''}${number(percent,1)}%`;
+}
+export function comparisonMetricLabel(row) {
+  return ({attribution_outcome:'Attribution outcome',correctness_rate:'Correct answers',valid_completion_rate:'Completed valid responses',error_rate:'Request errors',latency_ms:'Full response time',latency_p95_ms:'Full response time · p95',first_output_ms:'First useful output',first_output_p95_ms:'First useful output · p95',max_stream_gap_ms:'Longest pause per response',max_stream_gap_p95_ms:'Longest pause per response · p95',output_tokens_per_second:'Output rate, including initial wait',generation_tokens_per_second:'Generation pace',output_tokens:'Answer length · tokens',output_chars:'Answer length · characters'})[row.metric]||human(row.metric);
+}
+export function comparisonWarnings(row) {
+  return row.warnings?.length?row.warnings.map(w=>w.message):row.status==='inconclusive'?[row.reason||'Insufficient evidence to interpret this change.']:[];
+}
+export function comparisonCategory(row){if(row.metric==='attribution_outcome')return 'gateway-attribution-outcomes';if(row.check==='gateway_access')return 'gateway-access-decisions';if(row.check==='gateway_policy'&&row.metric==='policy_acceptance')return 'gateway-policy-outcomes';return ['correctness_rate','output_tokens','output_chars'].includes(row.metric)?'answers':['valid_completion_rate','error_rate'].includes(row.metric)?'delivery':'timing';}
+export function comparisonWarningSummary(row) {
+  const notes=[];
+  for(const warning of row.warnings||[]){
+    if(warning.code==='output_work_changed'){
+      const key=row.aggregation==='p95'?'reported_output_tokens_p95':'reported_output_tokens_p50';
+      const before=row.output_work?.baseline?.[key],after=row.output_work?.current?.[key];
+      notes.push(before!=null&&after!=null&&before!==after?`Answer length changed${row.aggregation==='p95'?' (p95)':''}: ${number(before)} → ${number(after)} tokens.`:'Answer lengths differ.');
+    }else if(warning.code==='client_delayed'){
+      for(const [name,q] of Object.entries(row.timing_quality||{}))if(q.status==='client_delayed')notes.push(q.scope==='legacy_run_maximum'?`${name} recorded a run-wide Giraffe delay; request-level overlap was not recorded.`:`Giraffe delays affected ${q.affected_requests}/${q.total_requests} ${name.toLowerCase()} requests.`);
+    }else if(warning.code==='sample_uncertainty')notes.push('Sample uncertainty limits this assessment.');
+    else if(warning.code==='input_work_changed')notes.push('Input workload differs.');
+    else if(warning.code==='missing_timing')notes.push('Some response timings are missing.');
+    else if(warning.code==='timing_version')notes.push('Timing measurement methods differ.');
+    else notes.push(warning.message);
+  }
+  return [...new Set(notes.length?notes:comparisonWarnings(row))];
+}
+export function comparisonPolicyOutcomes(outcomes) {
+  if(!Array.isArray(outcomes))return '';
+  return outcomes.map(user=>`<div><small>${escape(user.identity)} · ${number(user.admitted)} admitted · ${number(user.rejected)} rejected</small></div>`).join('');
+}
+export function comparisonTable(rows) {
+  return `<div class="comparison-values">${rows.map(row=>{
+    const warnings=comparisonWarnings(row),shortWarnings=comparisonWarningSummary(row),commonWindow=row.aggregation==='common_window';
+    const showReason=row.check==='gateway_policy'&&row.metric==='policy_acceptance'&&['fail','inconclusive'].includes(row.status)&&typeof row.reason==='string'&&row.reason.trim()&&!warnings.some(warning=>typeof warning==='string'&&warning.trim()===row.reason.trim());
+    const aggregation=commonWindow?'Common window':row.aggregation==='observed'?(row.metric==='attribution_outcome'?'Observed outcome':'Policy evidence'):({mean:'Rate',p95:'P95'}[row.aggregation]||'Median');
+    let label;
+    if(row.aggregation==='observed')label=row.status==='fail'?'Observed failure':warnings.length?'Unverified':'Observed';
+    else if(commonWindow)label=row.status==='fail'?'Observed decrease':warnings.length?'Warning':'Observed';
+    else if(row.descriptive)label='Observed';
+    else label=row.status==='fail'?'Regression detected':warnings.length?'Warning':'No material regression';
+    return `<article class="comparison-measurement"${row.evidenceId?` id="${escape(row.evidenceId)}" tabindex="-1"`:''} data-metric="${escape(row.metric)}"><div class="comparison-measurement-heading"><h4>${escape(comparisonMetricLabel(row))}</h4><small>${aggregation} · ${escape(label)}</small></div><dl class="comparison-value-grid"><div><dt>Baseline</dt><dd>${comparisonValue(row,row.baseline)}</dd><small>n=${number(row.baseline_samples)}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.baseline_outcomes):''}</div><div><dt>Current</dt><dd>${comparisonValue(row,row.current)}</dd><small>n=${number(row.current_samples)}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.current_outcomes):''}</div><div><dt>Change</dt><dd>${comparisonChange(row)}</dd></div></dl>${showReason?`<p class="hint">${escape(row.reason)}</p>`:''}${commonWindow&&row.method?`<p class="hint">${escape(row.method)}</p>`:''}${warnings.length?`<div class="comparison-brief-warning">${shortWarnings.map(w=>`<p>${escape(w)}</p>`).join('')}<details class="comparison-support"><summary>Why this warning?</summary><ul>${warnings.map(w=>`<li>${escape(w)}</li>`).join('')}</ul></details></div>`:''}${row.worsening_interval_95?`<details class="comparison-statistics"><summary>Statistical details</summary><p>95% interval for worsening: ${row.worsening_interval_95.map(v=>number(v,1)).join(' to ')} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Threshold: ${number(row.threshold,1)} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Warnings still apply.</p></details>`:''}</article>`;
+  }).join('')}</div>`;
+}
+export function comparisonCohort(row){return row.load_point?['source','type','workload','shape','pattern','level','rate','bursts','phase','role'].map(name=>row.load_point[name]):row.scenario;}
+export function comparisonValue(row,value){if(value==null)return '—';if(typeof value!=='number')return escape(typeof value==='string'?value:JSON.stringify(value));if(row.metric==='accepted_arrival_rate')return `${number(value,2)} req/s`;if(row.metric.endsWith('_rate'))return `${number(value*100,1)}%`;if(row.metric.endsWith('_ms'))return ms(value);return `${number(value,2)}${row.metric.endsWith('tokens_per_second')?' tok/s':row.metric==='output_tokens'?' tokens':row.metric==='output_chars'?' chars':''}`;}
+export function renderDeploymentChange(diff) {
+  if(!diff)return '';
+  const changed=(diff.fields||[]).filter(row=>row.change!=='no_observed_change').map(row=>row.field),intended=diff.intended_change;
+  let summary=changed.length?`Deployment change: ${changed.join(', ')}`:'No observed deployment changes.';
+  const launch=diff.launch_comparison||{},warnings=[...(launch.warnings||[])];
+  if(changed.length&&intended&&!diff.confounded&&launch.status!=='unverified')summary+=' (one intended change)';
+  const fields=Array.isArray(intended)?intended:[intended];
+  const wholeFieldWarning='The whole serving.launch_arguments field was declared intended; additional changes within that field are not checked separately.';
+  if(fields.includes('serving.launch_arguments')&&!warnings.includes(wholeFieldWarning))warnings.push(wholeFieldWarning);
+  const settings=(launch.settings||[]).map(row=>`<li>${escape(`${row.flag} (${row.source}): ${JSON.stringify(row.baseline)} → ${JSON.stringify(row.current)} (${row.change}; ${row.change==='unverified'?'equivalence unverified':row.intended?'intended':'additional change'})`)}</li>`).join('');
+  return `<p class="deployment-change">${escape(summary)}</p>${launch.status==='unverified'?'<p><strong>Launch setting comparison unverified.</strong></p>':''}${warnings.map(warning=>`<p class="hint">${escape(warning)}</p>`).join('')}${settings?`<ul>${settings}</ul>`:''}${diff.confounded?`<p><strong>Confounded: multiple unrelated changes.</strong></p>${intended?`<p class="hint">Intended change: ${escape(fields.join(', '))}</p>`:''}`:''}${diff.unknown_baseline?'<p class="hint">Baseline deployment configuration was not recorded.</p>':''}${diff.interpretation?`<p class="hint">${escape(diff.interpretation)}</p>`:''}`;
+}
+export function renderLogprobEvidence(record) {
+  return record.logprob_evidence?`<h3>Token log probabilities</h3><pre>${escape(JSON.stringify(record.logprob_evidence,null,2))}</pre>`:'';
+}
+export function renderActualToolCalls(record) {
+  if(!record.tool_evaluation&&!record.evaluation?.tool_expectation&&!record.tool_calls?.length)return '';
+  return `<h3>Actual tool calls</h3>${record.tool_calls?.length?`<div class="body-output"><pre>${escape(JSON.stringify(record.tool_calls,null,2))}</pre></div>`:'<p class="body-not-retained">No tool-call body retained or recorded. See the tool-call outcome for what was checked.</p>'}`;
+}
+export function renderResponseEvents(record) {
+  if(!record.response_events?.length&&!record.response_events_truncated)return '';
+  return `<details class="response-events"><summary>Response event sequence</summary><p class="hint">Bounded protocol metadata in arrival order. Text and arguments are not included.${record.response_events_truncated?' The event list was truncated.':''}</p><pre>${escape(JSON.stringify(record.response_events || [],null,2))}</pre></details>`;
+}
+export function memorySize(value,resources={}) {
+  if(typeof value!=='number')return ['unavailable','not measured on this platform'].includes(resources.memory_measurement)||resources.measurement_available===false?'not measured on this platform':'not recorded';
+  return value>=1024**3?`${number(value/1024**3,2)} GiB`:`${number(value/1024**2,1)} MiB`;
+}
+export function requestFilterStatus(record) {
+  if(['timeout','timed_out'].includes(record.status))return 'timed_out';
+  if(['running','cancelled','failed'].includes(record.status))return record.status;
+  if(['queued','reserved','skipped'].includes(record.status))return 'not_started';
+  if(record.score===false||record.valid===false)return 'failed';
+  return record.score===true?'passed':'unscored';
+}
+export const conditionStatusClass=status=>({passed:'pass',failed:'fail',waiting:'idle',stopped:'cancelled',timed_out:'timeout',not_started:'idle',unscored:'inconclusive'}[status] || status);
+// Sites start on a staggered grid, are jittered, then relaxed once so spots are even.
+export function coatPolygons(sites,width,height,inset=0,reach=Infinity) {
+  return sites.map(([x,y],index)=>{
+    let polygon=[[inset,inset],[width-inset,inset],[width-inset,height-inset],[inset,height-inset]];
+    for(let j=0;j<sites.length&&polygon.length;j++){
+      if(j===index)continue;
+      const [px,py]=sites[j],a=px-x,b=py-y;
+      if(Math.abs(a)>reach||Math.abs(b)>reach)continue;
+      const c=(px*px+py*py-x*x-y*y)/2-inset*Math.hypot(a,b),clipped=[];
+      for(let k=0;k<polygon.length;k++){
+        const p=polygon[k],q=polygon[(k+1)%polygon.length],dp=a*p[0]+b*p[1]-c,dq=a*q[0]+b*q[1]-c;
+        if(dp<=0)clipped.push(p);
+        if((dp<0&&dq>0)||(dp>0&&dq<0)){const t=dp/(dp-dq);clipped.push([p[0]+t*(q[0]-p[0]),p[1]+t*(q[1]-p[1])]);}
+      }
+      polygon=clipped;
+    }
+    return polygon;
+  });
+}
+export function coatGeometry(count,width,height,{seed=count,columns,inset=4.5,jitter=.55,relax=true,stagger=.25}={}) {
+  let state32=(seed*2654435761)>>>0;
+  const random=()=>{state32=(state32+0x6D2B79F5)>>>0;let t=state32;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return ((t^t>>>14)>>>0)/4294967296;};
+  columns ||= Math.max(1,Math.round(Math.sqrt(count*width/height)));
+  const rows=Math.ceil(count/columns),dx=width/columns,dy=height/rows;
+  // Spread sites evenly across rows so a short final row never stretches into slabs.
+  const perRow=Array.from({length:rows},(_,row)=>Math.floor(count/rows)+(row<count%rows?1:0));
+  let sites=perRow.flatMap((n,row)=>Array.from({length:n},(_,column)=>{
+    const step=width/n,shift=row%2?stagger:-stagger;
+    return [Math.min(width-1,Math.max(1,(column+.5+shift+(random()-.5)*jitter)*step)),Math.min(height-1,Math.max(1,(row+.5+(random()-.5)*jitter)*dy))];
+  }));
+  // One Lloyd step: move each site to its cell centroid.
+  const reach=4*Math.max(dx,dy);
+  if(relax)sites=coatPolygons(sites,width,height,0,reach).map((polygon,i)=>{
+    if(polygon.length<3)return sites[i];
+    let area=0,cx=0,cy=0;
+    for(let k=0;k<polygon.length;k++){const [x0,y0]=polygon[k],[x1,y1]=polygon[(k+1)%polygon.length],cross=x0*y1-x1*y0;area+=cross;cx+=(x0+x1)*cross;cy+=(y0+y1)*cross;}
+    return area?[cx/(3*area),cy/(3*area)]:sites[i];
+  });
+  const outlines=coatPolygons(sites,width,height,0,reach),inner=coatPolygons(sites,width,height,inset,reach);
+  return sites.map((site,i)=>({site,points:(inner[i].length>2?inner[i]:outlines[i]).map(([x,y])=>`${x.toFixed(2)},${y.toFixed(2)}`).join(' ')}));
+}
+// Source: src/giraffe/states.py.
+export const RUN={QUEUED:'queued',RUNNING:'running',STOPPING:'stopping',COMPLETED:'completed',INTERRUPTED:'interrupted',ERROR:'error'};
+export const RUN_IN_PROGRESS_STATES = [RUN.RUNNING,RUN.QUEUED,RUN.STOPPING];
+export const RUN_TERMINAL_STATES = [RUN.COMPLETED,RUN.INTERRUPTED,RUN.ERROR];
+export const activeState = (run) => run && RUN_IN_PROGRESS_STATES.includes(run.state);
+export const statusLabels = {not_applicable:'Not applicable',measured:'Measured',warmup:'Warmup',pass:'Passed',fail:'Failed',failed:'Failed',timeout:'Timed out',inconclusive:'Inconclusive',skipped:'Not run',idle:'Unused',blocked:'Blocked',running:'Running',queued:'Queued',reserved:'Reserved',stopping:'Stopping',error:'Runner error',completed:'Finished',stopped:'Stopped',cancelled:'Cancelled',interrupted:'Interrupted'};
+export const statusIcons = {pass:'✓',fail:'×',failed:'×',timeout:'◷',inconclusive:'?',skipped:'–',idle:'○',blocked:'!',running:'·',queued:'○',reserved:'○',stopping:'·',error:'×',completed:'✓',stopped:'⊘',cancelled:'⊘',interrupted:'!'};
+export function spotGlyph(points,status) {
+  const vertices=points.split(' ').map(point=>point.split(',').map(Number)),x=vertices.reduce((sum,p)=>sum+p[0],0)/vertices.length,y=vertices.reduce((sum,p)=>sum+p[1],0)/vertices.length;
+  return `<text class="spot-glyph" x="${x.toFixed(2)}" y="${y.toFixed(2)}" aria-hidden="true">${statusIcons[status] || '?'}</text>`;
+}
+
+// Renderers that read the injected run source (and later view state and adapters).
+// The body is not indented so moved template literals keep their exact markup.
+export const inProgress=status=>[RUN.RUNNING,RUN.QUEUED,'reserved',RUN.STOPPING].includes(status);
+export function orderedRequests(report) {
+  return [...report.requests].sort((a,b)=>{
+    if(Number.isFinite(a.dispatch_ms)&&Number.isFinite(b.dispatch_ms))return a.dispatch_ms-b.dispatch_ms;
+    return (Date.parse(a.started_at)||0)-(Date.parse(b.started_at)||0);
+  });
+}
+export const conditionStatusNames={passed:'Passed',failed:'Failed',inconclusive:'Inconclusive',running:'Running',waiting:'Waiting',skipped:'Not run',stopped:'Stopped',cancelled:'Cancelled',timed_out:'Timed out',not_started:'Not started',unscored:'Unscored'};
+export const conditionStatusGlyphs={passed:'✓',failed:'✕',inconclusive:'!',running:'·',waiting:'○',skipped:'–',stopped:'■',cancelled:'■',timed_out:'◷',not_started:'○',unscored:'!'};
+export function requestFilterOptions(filter,statuses=[]) {
+  const values=[...new Set(['running','passed','failed','timed_out','not_started',...statuses,...(filter!=='all'?[filter]:[])])];
+  return `<option value="all"${filter==='all'?' selected':''}>All statuses</option>${values.map(status=>`<option value="${escape(status)}"${filter===status?' selected':''}>${escape(conditionStatusNames[status] || human(status))}</option>`).join('')}`;
+}
+export function conditionProgress(view) {
+  const {summary:s}=view,total=s.planned,done=s.completed||0,active=s.running||0;
+  return `${number(done)}${total==null?'':` of ${s.planned_kind==='upper_bound'?'up to ':''}${number(total)}`} requests finished · ${number(active)} active${s.not_started>0?` · ${number(s.not_started)} not started`:''}`;
+}
+export function conditionIdentity(view) {
+  return `Condition #${String(view.number).padStart(2,'0')}${view.summary.planned_condition===false?' · Additional recorded condition':''}`;
+}
+export function conditionDescription(condition,summary) {
+  const point=loadPointIdentity(condition.id || '');
+  if(point){
+    const level=condition.parameters?.concurrency ?? condition.level ?? point.level,rate=condition.parameters?.rate_rps ?? condition.rate_rps ?? point.rate;
+    const pattern={constant:'Constant arrivals',poisson:'Poisson arrivals',bursts:'Bursts',interference:'Short-answer comparison'}[point.pattern];
+    const delivery=rate!=null?`${number(rate,2)} requests/s`:level!=null?`${number(level)} at once`:'';
+    return [pattern,delivery,point.bursts&&point.pattern!=='bursts'?'with bursts':''].filter(Boolean).join(' · ') || 'Concurrency not recorded';
+  }
+  if(summary.concurrency_description)return summary.concurrency_description;
+  const p=condition.parameters || {},rate=p.rate_rps ?? condition.rate_rps,recordedLevel=String(condition.id||'').match(/(?:^|_)c(\d+)(?:_|\.|$)/),level=p.concurrency ?? condition.level ?? (recordedLevel?Number(recordedLevel[1]):null);
+  return rate!=null?`${number(rate,2)} requests/s`:level!=null?`${number(level)} at once`:'Concurrency not recorded';
+}
+export function isSetupCondition(condition) {
+  const id=String(condition.id || ''),p=condition.parameters || {};
+  return [condition.load_type,condition.kind,condition.phase,condition.cohort,p.cohort,p.phase].some(value=>/^(setup|preparation|priming|calibration|warmup|warm_up|warm-up)$/i.test(String(value || '')))
+    || /^(?:warm|warmup|warm_up|warm-up|recovery_prime)$|^(?:setup|warmup|warm_up)(?:_|$)|(?:^|_)calibration(?:_|$)/.test(id);
+}
+export function conditionDisplayName(condition,summary) {
+  const point=loadPointIdentity(condition.id || ''),p=condition.parameters || {};
+  if(point?.shape)return loadShapeLabel(point.shape).replace(' → ',' / ').replace(/\/ ([A-Z])/,(_,letter)=>'/ '+letter.toLowerCase());
+  if(point?.type==='mixed')return 'Mixed traffic';
+  if(point?.type==='stress')return {input:'Large-input stress',output:'Large-output stress',large_input:'Large-input stress',large_output:'Large-output stress'}[point.workload] || 'Token stress';
+  if(point?.type==='interference')return /\.baseline(?:\.|$)/.test(condition.id)?'Short answers alone':'Short answers with a long request';
+  const input=condition.input || p.input_shape,output=condition.output || p.output_shape;
+  if(input&&output)return `${human(input)} input / ${String(output).toLowerCase()} output`;
+  const name=summary.name || condition.label || phaseName(condition.id);
+  return name.replace(/\s*[·→]?\s*(?:at )?[\d,]+ (?:at once|concurrent requests?)$/i,'').replace(/\s*·\s*$/,'');
+}
+export const phaseNames={"gateway_access":"Gateway access policy","scale_down_baseline":"Scale-down baseline","scale_down_long":"Active answers during removal","scale_down_followup":"Traffic during and after removal","initial":"First request","readiness":"Readiness","warm":"Warm-up","short":"Short requests","long":"Long requests","generation":"Generation speed","context":"Long-context recall","correctness":"Answer correctness","json":"Structured JSON","sustained":"Sustained load","recovery":"Recovery check","recovery_baseline":"Recovery baseline","recovery_prime":"Recovery preparation","limits":"Output limits","stop_control":"Stop-sequence baseline","client_cancel":"Client cancellation","client_deadline":"Client deadline","backend_cancel":"Server cancellation","backend_cancel_control":"Server cancellation baseline","backend_cancel_followup":"Server cancellation follow-up","cancellation_probe":"Cancellation probes","cancellation_baseline":"Cancellation baseline","fairness":"Mixed long/short fairness","fairness_baseline":"Short requests alone","fairness_short":"Short requests with competing load","fairness_long":"Competing long requests","pack_control":"Quiet baseline","pack_loaded":"Your questions under load","request_pack":"Your questions","arrival":"Scheduled arrivals","mixed_control":"Short-request baseline","prefix_shared":"Shared prefix","prefix_independent":"Independent prefixes","prefix_history":"Growing conversation history","consistency":"Repeated-request consistency","judging":"AI evaluation","connection":"Connection","deadline_probe":"Client deadline","gateway_attribution":"Gateway usage attribution"};
+export const phasePurposes={"concurrency":"Measures response quality, timing and evidenced concurrency for each duration-based test point.","access":"Checks that the server is reachable and can answer a request.","serving":"Checks that the server returns valid answers reliably.","generation":"Measures how quickly the server generates an answer.","context":"Checks whether the model can recall facts from a long input.","correctness":"Checks answers against the expected answers for different questions.","json":"Checks whether answers follow the required JSON structure.","recovery":"Checks whether normal answers return after sustained heavy traffic.","cancellation":"Checks request limits, cancellation, and the server's ability to keep serving afterwards.","fairness":"Checks whether competing long requests delay short answers.","mixed":"Checks whether a heavy partner delays a short request before or during its answer.","prefix":"Compares serving behavior when requests share an input prefix or use independent prefixes.","arrivals":"Checks whether the server keeps up with requests sent on a fixed schedule.","capacity":"Measures how many requests the server can handle at the configured arrival rate.","buckets":"Checks serving speed and reliability for this input size, output cap, and number of simultaneous requests.","token_stress":"Checks serving behavior with a large input or a long generated answer under load.","consistency":"Checks whether repeated copies of each prompt produce consistent answers under load.","sessions":"Checks whether answers stay correct as conversation history grows across turns.","tools":"Checks whether the model selects tools and uses their results correctly.","judging":"Asks an AI evaluator to check a recorded answer against its expected answer."};
+export const phaseChecks={"initial":"access","readiness":"access","warm":"serving","short":"serving","long":"serving","generation":"generation","context":"context","correctness":"correctness","json":"json","sustained":"recovery","recovery":"recovery","recovery_baseline":"recovery","recovery_prime":"recovery","limits":"cancellation","stop_control":"cancellation","client_cancel":"cancellation","client_deadline":"cancellation","backend_cancel":"cancellation","backend_cancel_control":"cancellation","backend_cancel_followup":"cancellation","cancellation_probe":"cancellation","cancellation_baseline":"cancellation","fairness":"fairness","fairness_baseline":"fairness","fairness_short":"fairness","fairness_long":"fairness","pack_control":"correctness","pack_loaded":"correctness","request_pack":"correctness","arrival":"arrivals","mixed_control":"mixed","prefix_shared":"prefix","prefix_independent":"prefix","prefix_history":"prefix","consistency":"consistency","judging":"judging","connection":"access","deadline_probe":"cancellation"};
+export const plainName=value=>String(value).replaceAll('_',' ').replaceAll('-',' ').toLowerCase().replace(/^./,c=>c.toUpperCase());
+export function phaseName(id,workload={}) {
+  const comparison=/^load_(?:primary|legacy_.+?)_interference_c(\d+)\.(baseline|probe)(?:\.|$)/.exec(String(id));
+  if(comparison)return `${comparison[2]==='baseline'?'Short answers alone':'Short answers with a long request'} at ${counted(Number(comparison[1]),'concurrent request')}`;
+  id=String(id || 'requests').replace(/^load_interference_c(\d+)\.(short_stream|short_probe|long_probe)$/,(_,level,role)=>`load_interference_${role==='long_probe'?'probe':'control'}_c${level}`);
+  id=String(id || 'requests');let m;
+  if(m=/^load_combo_(short|medium|long)_(short|medium|long)_c(\d+)$/.exec(id))return `${plainName(m[1])} input → ${plainName(m[2])} output at ${counted(Number(m[3]),'concurrent request')}`;
+  if(m=/^load_mixed_c(\d+)(?:\.(?:short|medium|long)_(?:short|medium|long))?$/.exec(id))return `Mixed load at ${counted(Number(m[1]),'concurrent request')}`;
+  if(m=/^load_(interference|stress)_(control|probe|input|output)_c(\d+)$/.exec(id))return `${{control:'Short-only control',probe:'Long input during short streams',input:'Large-input stress',output:'Large-output stress'}[m[2]]} at ${counted(Number(m[3]),'concurrent request')}`;
+  if(m=/^load_calibration_(short|medium|long)_(short_answer|long_output)$/.exec(id))return `Calibrating ${plainName(m[1])} input tokens (${m[2]==='long_output'?'long-output':'short-answer'} prompt)`;
+  if(m=/^bucket_c(\d+)_(short|medium|long)_(short|medium|long)$/.exec(id))return `${plainName(m[2])} input / ${m[3]} output · ${Number(m[1])} at once`;
+  if(m=/^consistency_c(\d+)_(.+?)(?:_p\d+)?$/.exec(id))return `${plainName(m[2])} input consistency · ${Number(m[1])} at once`;
+  if(m=/^mixed_(?:(?:short|heavy)_)?(.+)_(before_output|active_stream)$/.exec(id))return `${plainName(m[1])} interference · ${m[2]==='before_output'?'before output':'during output'}`;
+  if(m=/^session_(.+?)(?:_turn\d+)?$/.exec(id))return `${plainName(m[1])} sessions`;
+  if(m=/^tools(?:_(.+))?_(auto|forced|required|none|named)_(complete|stream)$/.exec(id))return `${m[1]?plainName(m[1])+' tool calls':'Tool calls'} · ${{auto:'automatic',forced:'forced',required:'required',none:'no tools',named:'named tool'}[m[2]]} · ${m[3]==='stream'?'streaming':'non-streaming'}`;
+  if(m=/^tools_(.+)_(complete|stream)(?:_turn\d+)?$/.exec(id))return `${plainName(m[1])} conversation · ${m[2]==='stream'?'streaming':'non-streaming'}`;
+  if(m=/^stress_(.+)_c(\d+)$/.exec(id))return `${plainName(m[1])} · ${Number(m[2])} at once`;
+  if(id.startsWith('stress_calibration_'))return `Input calibration · ${plainName(id.slice(19)).toLowerCase()}`;
+  if(id==='arrival'){const rate=['requests_per_second','rate_rps','arrival_rate_rps','rate'].map(key=>workload[key]).find(value=>value!=null);if(typeof rate==='number'&&rate>0)return `Arrivals · ${rate} per second`;}
+  if(/^traffic_stage_\d+$/.test(id)){const rate=workload.rate_rps ?? workload.traffic_rate_rps;return rate==null?'Capacity traffic':`${rate} requests/s`;}
+  if(m=/^(correctness|json)_c(\d+)$/.exec(id))return `${phaseNames[m[1]]} · ${Number(m[2])} at once`;
+  return phaseNames[id] || plainName(id);
+}
+export function fallbackConditionId(scenario) {
+  scenario=String(scenario || 'requests').replace(/^load_interference_c(\d+)\.(short_stream|short_probe|long_probe)$/,(_,level,role)=>`load_interference_${role==='long_probe'?'probe':'control'}_c${level}`);
+  return String(scenario || 'requests').replace(/^(consistency_c\d+_.+?)_p\d+$/,'$1').replace(/^mixed_(?:short|heavy)_(.+)_(before_output|active_stream)$/,'mixed_$1_$2').replace(/^(load_mixed_c\d+)\..+$/,'$1').replace(/^(session_.+)_turn\d+$/,'$1').replace(/^(tools_.+_(?:complete|stream))_turn\d+$/,'$1');
+}
+export function fallbackCheck(scenario) {
+  if(scenario.startsWith('load_'))return 'concurrency';
+  if(phaseChecks[scenario])return phaseChecks[scenario];
+  for(const [prefix,check] of [['bucket_','buckets'],['stress_','token_stress'],['mixed_','mixed'],['session_','sessions'],['traffic_stage_','capacity']])if(scenario.startsWith(prefix))return check;
+  return ['consistency','tools','prefix','context','correctness','json'].find(key=>scenario.startsWith(key+'_')) || 'serving';
+}
+export function requestPositions(records) {
+  const groups=new Map(),positions=new Map();
+  for(const record of records){const key=JSON.stringify([record.target,record.condition_id || fallbackConditionId(record.scenario)]);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(record);}
+  for(const peers of groups.values()){
+    peers.sort((a,b)=>Number.isFinite(a.slot)&&Number.isFinite(b.slot)?a.slot-b.slot:Number.isFinite(a.dispatch_ms)&&Number.isFinite(b.dispatch_ms)?a.dispatch_ms-b.dispatch_ms:(Date.parse(a.started_at)||0)-(Date.parse(b.started_at)||0));
+    peers.forEach((record,index)=>positions.set(record,{index:index+1,total:peers.length}));
+  }
+  return positions;
+}
+export function renderRequestTermination(record) {
+  const labels={request_timeout:'Request timeout reached',user_stop:'Stopped by user',run_duration_limit:'Run traffic duration limit reached',memory_limit:'Memory guardrail reached',error_threshold:'Error threshold reached',rate_limit_threshold:'HTTP 429 rate limit threshold',intentional_deadline:'Intentional deadline probe'};
+  const reason=record.termination_reason,limit=record.termination_limit_seconds,timeout=record.request_timeout_seconds;
+  if(reason==null&&limit==null&&timeout==null)return '';
+  return `<section class="request-termination"><h3>Request limits &amp; stop reason</h3><dl class="metrics-grid">${metric('Configured request timeout',timeout==null?'Not recorded':elapsed(timeout))}${reason?metric('Stop reason',labels[reason] || human(reason)):''}${limit!=null?metric('Effective deadline',elapsed(limit),'May be shortened by the remaining run duration or an intentional probe'):''}</dl>${record.error?`<p class="hint">${escape(record.error)}</p>`:''}</section>`;
+}
+export const checkGroups=[
+  {id:'answers',title:'Answers',blurb:'Is the output right?',checks:['access','serving','correctness','json','context','tools']},
+  {id:'speed',title:'Speed & load',blurb:'How fast, and under how much load?',checks:['first_output','generation','load','multi_user']},
+  {id:'reliability',title:'Reliability',blurb:'Does it hold up over time?',checks:['recovery','sessions','consistency','scale_down']},
+  {id:'server',title:'Diagnostics',blurb:'Evidence from the server itself.',checks:['cancellation','prefix','gpu','gateway_access','gateway_attribution','gateway_policy']},
+];
+export const checkGuide={
+  gateway_access:{name:'Gateway access policy',purpose:'Check declared allow and deny behavior for existing test identities.',sends:'One bounded chat-completion request per case, using environment references.',shows:'Expected and observed decisions; incomplete or unsupported evidence remains unverified.',needs:'LiteLLM endpoint and existing test identities'},
+  gateway_policy:{name:'Gateway quotas & priorities',purpose:'Exercise a declared admission policy for separate test identities.',sends:'Bounded identical requests per identity through LiteLLM; no gateway configuration changes.',shows:'Affected-user rejections, continued peer service, actual work and evidence qualifications.'},
+  gateway_attribution:{name:'Gateway usage attribution',purpose:'Compare each test identity’s final usage with gateway request logs.',sends:'Bounded marked requests using selected identities, followed by read-only evidence requests.',shows:'Matched, mismatched or unverified identity and token counts. Missing evidence stays inconclusive.',needs:'LiteLLM spend logs and identity environment-variable references'},
+  multi_user:{name:'Multi-user',purpose:'See which users become slow or fail while sharing one endpoint.',sends:'Repeated user work, matched noisy neighbors or selected-user cancellation; all share the request limits.',shows:'Per-user delivery and qualified interference or cancellation observations.'},
+  scale_down:{name:'Scale-down continuity',purpose:'Observe active answers during an external replica removal.',sends:'A long streaming cohort and bounded follow-up traffic.',shows:'Client-visible continuity, backend drain semantics and remaining capacity separately.',needs:'Streaming, at least two replicas, and read-only lifecycle evidence'},
+  load:{name:'Load test',purpose:'Workloads, request rates and bursts in one place.',sends:'Selected workloads under maintained concurrency, arrivals and bursts.',shows:'Delivery, per-response criteria and highest tested accepted load.'},
+  access:{name:'Endpoint response',purpose:'Can this endpoint return an answer?',sends:'One short generated request, shared with timing checks.',shows:'Whether the endpoint, authentication and model produce a valid answer.'},
+  serving:{name:'Response validity',purpose:'Look for errors, empty answers and broken streams.',help:'Checks for errors, empty answers and broken streams. Wrong answers are checked separately. Some failures from other tests also count.'},
+  correctness:{name:'Answer correctness',purpose:'Compare model answers with the answers you expect.',help:'Built-in mode repeats known questions. My questions runs an individual-question pass and the applicable repeated traffic. Missing scores can make the result inconclusive.'},
+  json:{name:'JSON correctness',purpose:'Check that JSON answers have the right fields, types and values.',sends:'Generated questions requesting a defined JSON structure.',shows:'Valid JSON, required fields, expected types and known values.'},
+  context:{name:'Context recall',purpose:'Find out whether facts survive inside long questions.',sends:'Known facts placed at different positions and lengths in generated questions.',shows:'Recall at the exercised lengths. Use your server’s configured context limit.',needs:'Check the server context limit'},
+  tools:{name:'Tool-call correctness',purpose:'Check tool calls and any required assistant text. Nothing is run.',sends:'Configured fixtures can require none, auto, required or a named tool. The built-in weather check uses automatic selection. Optional legacy forced-choice diagnostics run separately.',shows:'Separate protocol, choice compliance, argument schema, task and assistant text outcomes against configured expectations.',needs:'Tool-capable model and endpoint'},
+  first_output:{name:'First answer',purpose:'Measure how long users wait before useful answer text arrives.',sends:'One initial request and repeated short requests, shared with response-health checks.',shows:'Initial and subsequent answer delays, separate from reasoning text.',needs:'Streaming enabled'},
+  generation:{name:'Generation',purpose:'Measure completion speed and interruptions in streamed answers.',sends:'Repeated requests to reproduce a generated passage.',shows:'Response time, stream pauses and client-observed generation pace when streamed token counts support it.',needs:'Streaming for pauses; compatible cumulative usage for generation pace'},
+  capacity:{name:'Capacity under load',purpose:'See when increasing request rates causes slow, incorrect or dropped answers.',sends:'New requests at each configured rate, using generated examples or your own questions.',shows:'Correct answers, latency and drops at each tested rate. Set a time target to judge acceptable capacity for this workload.'},
+  concurrency:{name:'Concurrent load',purpose:'Compare request shapes and interference at sustained concurrency levels.',sends:'Selected load types replenish individual request slots for each configured sending window.',shows:'A verdict per test point, delivered and evidenced concurrency, timing, throughput and actual token lengths.'},
+  buckets:{name:'Request sizes',purpose:'Compare short and long questions and answers at different loads.',sends:'Nine question-length and answer-cap combinations at every concurrency level.',shows:'Response quality and timing for each size and load. Caps do not guarantee answer length.'},
+  arrivals:{name:'Arrival traffic',purpose:'Compare steady traffic with sudden bursts.',sends:'A fixed number of scheduled requests, evenly spaced or grouped into bursts.',shows:'Actual start times, queueing and requests left undispatched by limits.'},
+  fairness:{name:'Stream fairness',purpose:'See if long questions interrupt a short answer already streaming.',sends:'Short responses with and without competing long questions.',shows:'Slowdown and pauses during competing work; long requests start only while the short answer streams.',needs:'Streaming and at least 2 in flight'},
+  mixed:{name:'Short-request slowdown',purpose:'See if long requests slow down short requests beside them.',sends:'Short requests alongside a configurable mix of long-question and long-answer requests.',shows:'How short requests behave with and without heavy neighboring work.'},
+  recovery:{name:'Recovery after load',purpose:'Check whether normal responses return after sustained traffic.',sends:'Sustained traffic followed by bounded health-check requests.',shows:'Post-load errors, correctness and response timing. Shared limits can shorten the load period.'},
+  sessions:{name:'Concurrent conversations',purpose:'Check several multi-turn conversations at the same time.',sends:'Conversation turns with prepared history, earlier model replies, or both.',shows:'Completion and turn behavior across concurrent conversations.'},
+  consistency:{name:'Answer consistency',purpose:'Check that repeated questions get matching answers under load.',sends:'Repeated generated questions at the chosen sizes and loads.',shows:'Whether these answers agree under exact or whitespace-normalized comparison.'},
+  cancellation:{name:'Cancellation & timeouts',purpose:'Check stopped requests, output limits and service health afterward.',sends:'Output/stop controls, intentional cancellation, short deadlines and follow-up health requests.',shows:'Client behavior and recovery. Server-side proof needs supported logs or traces.'},
+  prefix:{name:'Prompt cache evidence',purpose:'See if the server reuses work when prompts start the same way.',sends:'Requests with shared opening text and conversation history, plus comparisons.',shows:'Cache evidence when available. Faster responses alone do not prove cache reuse.'},
+  gpu:{name:'GPU metrics',purpose:'Read GPU stats your server already publishes.',sends:'Reads your metrics URL; adds no inference requests.',shows:'Available GPU measurements and their freshness. Missing data remains unknown.',needs:'Existing metrics endpoint'},
+};
+export function catalogTitle(id) {return checkGuide[id]?.name || human(id);}
+export const scaleDownLabels={continuity:'Client-visible continuity',drain:'Backend drain semantics',capacity:'Remaining capacity'};
+export const loadSizes=['short','medium','long'];
+export const loadShapes=loadSizes.flatMap(input=>loadSizes.map(output=>`${input}_${output}`));
+export const loadTitles={combinations:'Input → output combinations',mixed:'Mixed traffic',interference:'Long input during an active short stream',stress:'Token stress · large input and output'};
+export function loadInterferenceTitle(mode) {return mode==='short_during_long'?'Short request during an active long answer':loadTitles.interference;}
+export function loadShapeLabel(shape) {const [input,output]=shape.split('_');return `${human(input)} input → ${human(output)} output`;}
+export function loadElapsed(seconds) {return `${Math.floor(seconds/60)}m ${Math.round(seconds%60)}s`;}
+export function loadPointIdentity(id) {
+  const match=/^load_(primary|legacy_.+?)_(combinations|mixed|stress)_([a-z_]+?)_(concurrent|constant|poisson|bursts)(_bursts)?_(?:c([0-9]+)|r([0-9.e+-]+)|only)(?:\.|$)/.exec(id);
+  if(match)return {id,source:match[1],type:match[2],workload:match[3],shape:loadShapes.includes(match[3])?match[3]:null,pattern:match[4],bursts:Boolean(match[5])||match[4]==='bursts',level:match[6]?Number(match[6]):null,rate:match[7]?Number(match[7]):null};
+  const comparison=/^load_(primary|legacy_.+?)_interference_c([0-9]+)(?:\.|$)/.exec(id);
+  return comparison?{id,source:comparison[1],type:'interference',workload:'interference',pattern:'interference',level:Number(comparison[2])}:null;
+}
+export function loadPointLabel(point) {
+  const traffic={concurrent:'Maintain concurrent requests',constant:'Constant',poisson:'Poisson',bursts:'Bursts only',interference:'Short-answer comparison'}[point.pattern]||human(point.pattern);
+  return `${point.type==='interference'?loadInterferenceTitle(point.interference_mode||point.interference?.mode):loadTitles[point.type]||human(point.type)}${point.shape?' · '+loadShapeLabel(point.shape):''} · ${traffic}${point.bursts&&point.pattern!=='bursts'?' + bursts':''}${point.level!=null?' · '+counted(point.level,'concurrent request'):point.rate!=null?' · '+point.rate+' requests/second':''}${point.source&&point.source!=='primary'?' · '+human(point.source):''}`;
+}
+export function renderAcceptedLoad(metrics) {
+  if(!Object.hasOwn(metrics,'highest_accepted'))return '';
+  const key=row=>JSON.stringify([row.source||'primary',row.type,row.workload,row.pattern,Boolean(row.bursts)]),accepted=new Map((metrics.highest_accepted||[]).map(row=>[key(row),row]));
+  const scopes=new Map((metrics.points||[]).filter(point=>['concurrent','constant','poisson'].includes(point.pattern)).map(point=>[key(point),point]));
+  for(const row of metrics.highest_accepted||[])if(!scopes.has(key(row)))scopes.set(key(row),row);
+  return [...scopes].map(([id,scope])=>{const row=accepted.get(id),label=scope.pattern==='concurrent'?'Highest accepted concurrency':'Highest accepted request rate';return `<p class="highest-accepted"><strong>${label} (tested): ${row?number(row.value,2):'Unconfirmed'}</strong> · ${escape(loadPointLabel({...scope,level:null,rate:null}))}<small>${escape(row?.qualification||'No complete, accepted result established this value; maximum capacity unknown.')}</small></p>`;}).join('');
+}
+export function loadOutputCoverage(coverage) {
+  if(!coverage)return 'not required';
+  const thresholds=[...new Set(Object.values(coverage.threshold_tokens_by_request||{}))].sort((a,b)=>a-b);
+  const threshold=coverage.threshold_tokens!=null?`at least ${number(coverage.threshold_tokens)} tokens`:`per-request sent-cap thresholds (${thresholds.map(n=>number(n)).join(', ')} tokens)`;
+  const configured=coverage.profile_output_cap!=null&&coverage.threshold_tokens!=null?` (${number(coverage.min_output_percent)}% of Long output cap ${number(coverage.profile_output_cap)}); actual sent budgets: ${(coverage.sent_budgets||[]).map(n=>number(n)).join(', ')} tokens`:'';
+  return `${number(coverage.output_covered)} / ${number(coverage.required)} ${threshold}${configured}; ${number(coverage.input_verified)} input verified`;
+}
+export function renderLoadGroupQualification(group) {
+  const q=group.input_qualification,budgets=group.saved_question_budgets||[];
+  if(!q&&!budgets.length)return '';
+  return `<section class="load-group-qualification" data-live-key="qualification:${escape(group.id)}"><h4>${escape(loadShapeLabel(group.shape))}</h4>${q?`<p>Input shape qualification: ${number(q.in_class)} / ${number(q.known_valid)} known-length valid responses in ${escape(human(q.size))} class; ${number(q.out_of_class)} outside; ${number(q.unknown_valid)} unknown-length valid responses.</p><p>${escape(q.reason||'Input class exercised.')}</p>`:''}${budgets.map(row=>`<p>${escape(row.note)}</p>`).join('')}</section>`;
+}
+export function renderGatewayPolicyResults(data) {
+  return `<section class="multi-user-results"><h3>Gateway policy · ${escape(data.qualification)}</h3><p>${escape(data.interpretation)}</p><div class="metric-table" tabindex="0" role="region" aria-label="Gateway policy identity outcomes"><table><thead><tr><th>Identity / tier</th><th>RPM</th><th>Admitted</th><th>Rejected</th><th>Completed / cap</th><th>Actual input tokens</th><th>Actual output tokens (including reasoning)</th></tr></thead><tbody>${data.users.map(u=>`<tr><td>${escape(u.identity)}<small>${escape(u.priority||'')}</small></td><td>${number(u.declared_rpm)}</td><td>${number(u.admitted)}</td><td>${number(u.rejected)}</td><td>${number(u.completed)} / ${number(u.planned)}</td><td>${escape(u.input_tokens.map(v=>v??'unknown').join(', '))}</td><td>${escape((u.completion_tokens||u.output_tokens).map(v=>v??'unknown').join(', '))}</td></tr>`).join('')}</tbody></table></div><p>Peer continuation: ${data.peer_continuation?'observed':'unverified'} · Overlap: ${data.overlap_observed?'observed':'unverified'} · Comparable work: ${data.comparable_actual_work?'observed':'unverified'}</p><details><summary>Policy settings and qualification</summary><pre>${escape(JSON.stringify(data,null,2))}</pre></details></section>`;
+}
+export function renderSessionResults(performance) {
+  const rate=value=>value==null?'Unmeasured':`${number(value,1)} tok/s`;
+  const columns=row=>`<td>${row.completed ?? 0} / ${row.attempted ?? 0}</td><td>${rate(row.generation_tokens_per_second_mean)}</td><td>${rate(row.generation_tokens_per_second_p50)}</td><td>${rate(row.generation_tokens_per_second_p10)}</td><td>${ms(row.first_output_p95_ms)}</td><td>${ms(row.p95_ms)}</td><td>${ms(row.max_stream_gap_ms)}</td><td>${row.unmeasured_generation_requests ?? 0}</td><td>${row.capped_responses ?? 0}</td>`;
+  const header='<th>Completed / sent</th><th>Mean tok/s</th><th>Median tok/s</th><th>p10 tok/s</th><th>First output p95</th><th>Response p95</th><th>Longest pause</th><th>Unmeasured rate</th><th>Capped replies</th>';
+  return `<section class="check-observations"><h3>Conversation performance</h3><dl class="metrics-grid">${metric('Average generation speed per user',rate(performance.mean_user_generation_tokens_per_second),`Equal weight for ${performance.users_with_measured_generation} measured users; excludes first-output waiting and inter-turn pauses`)}${metric('Conversation completion',`${performance.completed_conversations} / ${performance.planned_conversations}`,'All planned turns completed; output caps and answer quality are reported separately')}${metric('Concurrent requests observed',`${performance.achieved_request_overlap} / ${performance.configured_concurrency}`,'Observed client overlap / configured conversation concurrency; users may pause between turns')}${metric('Total output throughput',rate(performance.aggregate_output_tokens_per_second),'All measured users combined over the recorded workload window, including pauses')}</dl><p class="hint">Raw client-observed estimates; see client timing quality above. p10 describes slower responses. Capped replies are not quality-certified.</p>
+  ${performance.sampling?`<details><summary>Sampled pauses and lengths · seed ${number(performance.sampling.seed)}</summary><p class="hint">${number(performance.attempted)} sent / ${number(performance.planned_turns)} planned turns. Input target and locally prepared tokens cover only the new user message; server input usage covers the whole conversation. Inputs are prepared before traffic; pauses include dispatch wait. Output caps do not guarantee answer lengths.</p><div class="metric-table"><table><thead><tr><th>Conversation / turn</th><th>Pause requested / actual (s)</th><th>Input target / local new message</th><th>Server input / output tokens</th><th>Output cap</th></tr></thead><tbody>${(performance.sampled_requests||[]).map(row=>`<tr><td>${escape(row.session_id)} · ${number(row.turn)}</td><td>${number(row.requested_pause_seconds,3)} / ${number(row.actual_pause_seconds,3)}</td><td>${number(row.input_target_tokens)} / ${number(row.input_preparation?.input_tokens)}</td><td>${number(row.actual_input_tokens)} / ${number(row.actual_output_tokens)}</td><td>${number(row.output_cap_tokens)}</td></tr>`).join('')}</tbody></table></div></details>`:''}
+  <h3>By task type</h3><div class="metric-table"><table><thead><tr><th>Task</th>${header}</tr></thead><tbody>${performance.tasks.map(row=>`<tr><td>${escape(row.task_type)}<small>${escape(row.mode)}</small></td>${columns(row)}</tr>`).join('')}</tbody></table></div>
+  <details><summary>By conversation turn</summary><div class="metric-table"><table><thead><tr><th>Task / turn</th>${header}</tr></thead><tbody>${performance.turns.map(row=>`<tr><td>${escape(row.task_type)} · turn ${row.turn}<small>${escape(row.mode)}</small></td>${columns(row)}</tr>`).join('')}</tbody></table></div></details>
+  <details><summary>Each user's results</summary><div class="metric-table"><table><thead><tr><th>User / task</th>${header}<th>Conversation</th></tr></thead><tbody>${performance.users.map(row=>`<tr><td>${escape(row.session_id)}<small>${escape(row.task_type)}</small></td>${columns(row)}<td>${row.conversation_completed?'Completed':escape(row.stop_reason || 'Incomplete')}</td></tr>`).join('')}</tbody></table></div></details></section>`;
+}
+export function summaryReport(detail){return {checks:detail.summary?.checks||[],requests:detail.live_requests||[],abort_reason:detail.abort_reason};}
+export function reportSummary(report){const summary=report.observations?.summary;return typeof summary==='string'?summary.trim():'';}
+export function knownCounts(value) {
+  const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+  const count=value=>Number.isSafeInteger(value)&&value>=0;
+  const validTarget=value=>object(value)&&['sent','budget_counted','budget_counted_unsent','budget_exempt','saved_observations'].every(key=>count(value[key]))&&object(value.budget_exempt_by_reason)&&Object.entries(value.budget_exempt_by_reason).every(([reason,value])=>['preflight','restart_readiness'].includes(reason)&&count(value));
+  return object(value)&&value.available===true&&typeof value.complete==='boolean'&&validTarget(value)&&object(value.targets)&&Object.values(value.targets).every(validTarget)?value:null;
+}
+export function shortReason(reason) {
+  const text=String(reason || '').replace(/To conclude,\s*/gi,'').trim();
+  const sentences=(text.match(/[\s\S]+?(?:[.!?]+(?=\s|$)|$)/g)||[text])
+    .map(sentence=>sentence.replace(/^(\s*["'“‘(\[{]*)(\p{L})/u,(_,prefix,letter)=>prefix+letter.toUpperCase()));
+  const summary=sentences.slice(0,2).join('').trim();
+  return {summary,rest:sentences.slice(2).join('').trim()};
+}
+export function storageOmission(report) {
+  const storage=report.manifest?.storage;if(!storage||!storage.response_bodies_omitted&&!storage.limit_exceeded)return '';
+  return notice(`Storage limit on disk: ${number(storage.response_bodies_omitted)} response ${storage.response_bodies_omitted===1?'body':'bodies'} omitted. ${storage.reason || 'Request metadata, scores and timing were preserved.'}${storage.limit_exceeded?' Request metadata alone exceeds the configured limit on disk.':''}`,'warning');
+}
+export function checkViolationIds(check,report) {
+  const ids=new Set();
+  const visit=value=>{
+    if(!value||typeof value!=='object')return;
+    for(const [key,items] of Object.entries(value)){
+      if(key==='timing_violations'){
+        // Load groups partition qualified IDs from unattributed IDs before reporting.
+        const qualifiedLoad=check.id==='load'&&Array.isArray(value.unattributed_timing_violations);
+        const clientDelayed=value.timing_quality?.status==='client_delayed'||check.metrics?.timing_quality?.status==='client_delayed';
+        if(Array.isArray(value.qualified_timing_violations)||(!qualifiedLoad&&clientDelayed))continue;
+      }
+      if(['violations','timing_violations','qualified_timing_violations'].includes(key)&&Array.isArray(items)){
+        for(const item of items){const id=typeof item==='string'?item:item?.request_id||item?.id;if(id)ids.add(id);}
+      }else if(typeof items==='object')visit(items);
+    }
+  };
+  visit(check.metrics);
+  const conditions=report.conditions||Object.values(report.observations?.targets||{}).flatMap(target=>target.conditions||[]);
+  for(const condition of conditions)if((!condition.target||condition.target===check.target)&&(condition.check_id===check.id||condition.check_ids?.includes(check.id)))visit(condition);
+  return ids;
+}
+export function isFailingRequest(record,violations=null) {
+  if(record.evaluation_error||record.status==='evaluation_error'||violations?.has(record.id))return true;
+  return !record.intentional&&!isProbe(record)&&(record.score===false||record.valid===false||['failed','timeout','timed_out'].includes(record.status));
+}
+export function requestPriority(record,violations=null) {return record.score===false?-2:isFailingRequest(record,violations)?-1:0;}
+export function findingRequests(check,report) {
+  const violations=checkViolationIds(check,report),ids=new Set([...(check.evidence_ids||[]),...violations]);
+  const records=report.requests.filter(r=>ids.has(r.id));
+  return check.status==='pass'?records:records.sort((a,b)=>requestPriority(a,violations)-requestPriority(b,violations));
+}
+export function checkHasFailingRequests(check,report) {
+  const violations=checkViolationIds(check,report);
+  return findingRequests(check,report).some(record=>isFailingRequest(record,violations));
+}
+export function renderGatewayAttributionResults(metrics){
+  if(!metrics.identities?.length)return '';
+  return `<div class="metric-table"><h3>Per-identity attribution</h3><p class="hint">Missing, delayed or incomplete evidence remains unverified. Token totals include matched requests only.</p><table><thead><tr><th>Identity</th><th>Matched</th><th>Mismatched</th><th>Unverified</th><th>Matched input / output tokens</th></tr></thead><tbody>${metrics.identities.map(row=>`<tr><td>${escape(row.identity)}</td><td>${number(row.matched_requests)}</td><td>${number(row.mismatched_requests)}</td><td>${number(row.unverified_requests)}</td><td>${number(row.prompt_tokens)} / ${number(row.completion_tokens)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+export function comparisonLoadLabel(point) {
+  const shape=point.shape||point.workload,shortDuringLong=point.interference_mode==='short_during_long';
+  const workload=shortDuringLong?loadInterferenceTitle(point.interference_mode):loadShapes.includes(shape)?loadShapeLabel(shape):loadTitles[point.type]||human(shape||point.type);
+  const traffic=point.pattern==='concurrent'?`maintained concurrency${point.level!=null?' '+number(point.level):''}`:({constant:'constant arrivals',poisson:'Poisson arrivals',bursts:'bursts',interference:'short-answer comparison'})[point.pattern]||human(point.pattern);
+  const phase=point.pattern==='interference'?(shortDuringLong?(point.role==='long_stream'?'Long-answer background':({baseline:'Short-only control',probe:'During a long answer'})[point.phase]):(point.role==='probe'?'Long-input probe':({baseline:'Short-only control',probe:'During long-input probe'})[point.phase])):null;
+  return `${workload} · ${traffic}${point.rate!=null?' · '+number(point.rate,2)+' requests/second':''}${point.bursts&&point.pattern!=='bursts'?' + bursts':''}${point.source&&point.source!=='primary'?' · '+human(point.source):''}${phase?' · '+phase:''}`;
+}
+
+export function createRunView(context) {
+const {source}=context;
+function displayStatus(status,run=source.detail) {
+  // Legacy saved runs can still have the cancelled lifecycle state.
+  if(run?.state&&!activeState(run)&&[RUN.RUNNING,RUN.QUEUED,'reserved',RUN.STOPPING].includes(status))return status===RUN.QUEUED?'skipped':['cancelled',RUN.INTERRUPTED].includes(run.state)?'cancelled':'inconclusive';
+  return status;
+}
+const badge = (status, label, run=source.detail) => {const shown=displayStatus(status,run);return `<span class="status ${escape(shown)}" data-state="${escape(shown)}"><span class="status-icon" aria-hidden="true">${statusIcons[shown] || '·'}</span>${escape(shown===status&&label || statusLabels[shown] || shown)}</span>`;};
+function probeCondition(record,report=source.detail?.report) {
+  if(record.scenario!=='performance_evidence_probe')return null;
+  const rows=[...(source.detail?.live_conditions || []),...(report?.conditions || []),...Object.entries(report?.observations?.targets || {}).flatMap(([target,obs])=>(obs.conditions || []).map(row=>({...row,target})))];
+  return rows.find(row=>row.target===record.target&&(row.condition_id || row.condition?.id)==='performance_evidence_probe') || record.condition_summary || null;
+}
+function probePassed(record) {
+  const row=probeCondition(record);
+  return ['passed','pass'].includes(row?.aggregate_status || row?.condition_verdict || row?.status);
+}
+function renderProbeReason(record) {
+  if(record.scenario!=='performance_evidence_probe')return '';
+  const reason=probeCondition(record)?.reason || source.detail?.report?.observations?.targets?.[record.target]?.token_evidence?.reason;
+  return reason?`<p class="${probePassed(record)?'hint':'notice warning'}">${escape(reason)}</p>`:'';
+}
+function requestStatus(record) {
+  if(record.scenario==='performance_evidence_probe'&&record.status==='completed')return probePassed(record)?'pass':'inconclusive';
+  return [RUN.RUNNING,RUN.QUEUED,'reserved',RUN.STOPPING,'timeout','cancelled','skipped'].includes(record.status)?displayStatus(record.status):requestOutcome(record);
+}
+// Request glyphs describe request evidence, not the parent check's verdict.
+function requestOutcome(record) {
+  if(record.scenario==='performance_evidence_probe'&&record.status==='completed')return probePassed(record)?'pass':'inconclusive';
+  if(record.status==='running')return 'running';
+  if(record.intentional||isProbe(record))return 'inconclusive';
+  if(record.status==='cancelled')return 'inconclusive';
+  if(['failed','timeout'].includes(record.status)||record.score===false||record.valid===false)return 'fail';
+  if(record.status==='completed'&&record.valid===true&&record.score===true)return 'pass';
+  return 'inconclusive';
+}
+function renderCancellationResults(metrics){
+  const results=metrics.cancellation_results;
+  if(!results)return notice('This older report has no separate server-stop and answer verdicts. Rerun Limits and cancellation to record them.');
+  return ['server_stopped','answer'].map(key=>{
+    const result=results[key],count=key==='answer'?`${result.correct} / ${result.scored} answers correct`:`${result.verified} / ${result.attempted} native aborts verified`;
+    return `<section class="check-detail-head" aria-label="${escape(result.title)}"><div class="check-detail-heading"><h3>${escape(result.title)}</h3>${badge(result.status)}</div><p>${escape(result.summary)}</p><p class="hint">${escape(count)}</p></section>`;
+  }).join('');
+}
+function renderTrafficStages(stages,pack=null){
+  const quietFailed=pack?.control_status==='fail';
+  const goodputLabel=pack?(pack.all_cases_scored?'Correct goodput':'Scored-subset correct goodput'):'Cohort goodput';
+  return `<div class="traffic-summary"><h3>Continuous arrival stages</h3><p class="hint">Arrival latency includes local dispatch delay. Server queue time is not measured. ${pack?'Valid throughput counts valid completions. '+goodputLabel+' counts correct, valid completions within all configured limits.':'Cohort goodput counts correct, valid answers within all configured limits.'} Rates include completions during drain per second of the arrival window.</p></div><div class="metric-table traffic-stage-table"><table><thead><tr><th>Offered rate</th><th>Scheduled / sent</th><th>Failures / timeouts</th><th>Local drops</th><th>Arrival latency · p95</th>${pack?'<th>Valid throughput</th>':''}<th>${goodputLabel}</th><th>${quietFailed?'Loaded result · quiet failed':'Result'}</th></tr></thead><tbody>${stages.map(stage=>`<tr><td class="mono">${number(stage.rate_rps,2)} req/s<small>${number(stage.duration_seconds,1)}s arrival window</small></td><td>${number(stage.scheduled)} / ${number(stage.started)}<small>${number(stage.not_offered || 0)} not offered</small></td><td>${number(stage.failed)} / ${number(stage.timed_out)}<small>${stage.correctness==null?'Unscored':`${number(stage.correctness*100,1)}% correct`}</small></td><td>${number(stage.dropped_local || 0)} at limit<small>${number(stage.dropped_late || 0)} late · dispatch p95 ${ms(stage.dispatch_lag_p95_ms)}</small></td><td class="mono">${ms(stage.arrival_latency_p95_ms)}<small>First answer ${ms(stage.arrival_first_output_p95_ms)}</small></td>${pack?`<td class="mono">${number(stage.valid_throughput_rps,2)} req/s</td>`:''}<td class="mono">${number(pack?stage.scored_subset_correct_goodput_rps:stage.goodput_rps,2)} req/s<small>${number(stage.good)} good · ${stage.good_fraction==null?'No arrivals':`${number(stage.good_fraction*100,1)}% of arrivals`}</small></td><td>${quietFailed&&stage.status==='pass'?'<span>Loaded pass · quiet failed</span>':badge(stage.status)}<small>${escape((stage.reasons || []).join('; '))}</small></td></tr>`).join('')}</tbody></table></div>${stages.some(s=>s.windows?.length)?`<details class="check-observations"><summary>Waiting and failures through each stage</summary>${stages.map(stage=>`<div class="metric-table"><h3>${number(stage.rate_rps,2)} requests/s</h3><table><thead><tr><th>Arrival window</th><th>Pending at end</th><th>Arrival latency · p95</th><th>Failures</th><th>Local drops</th></tr></thead><tbody>${(stage.windows || []).map(w=>`<tr><td>${number(w.from_seconds,1)}–${number(w.to_seconds,1)}s</td><td>${number(w.pending_at_end)}</td><td>${ms(w.arrival_latency_p95_ms)}</td><td>${w.error_rate==null?'—':`${number(w.error_rate*100,1)}%`}</td><td>${number((w.dropped_local || 0)+(w.dropped_late || 0))}</td></tr>`).join('')}</tbody></table></div>`).join('')}</details>`:''}`;
+}
+function renderTrafficComparison(capacity){
+  const rate=value=>value==null?'Unconfirmed':`${number(value,2)} req/s`;
+  return `<div class="traffic-summary"><h3>Tested arrival capacity ${badge(capacity.status)}</h3><p class="hint">${escape(capacity.reason || '')}</p><dl class="metrics-grid"><div class="metric"><dt>Baseline accepted rate</dt><dd>${rate(capacity.baseline_highest_acceptable_rate_rps)}</dd></div><div class="metric"><dt>Current accepted rate</dt><dd>${rate(capacity.current_highest_acceptable_rate_rps)}</dd></div><div class="metric"><dt>Capacity change</dt><dd>${capacity.delta_rps==null?'Unconfirmed':`${capacity.delta_rps>0?'+':''}${number(capacity.delta_rps,2)} req/s`}</dd><small>${capacity.change_percent==null?'Matching, complete stages required':`${capacity.change_percent>0?'+':''}${number(capacity.change_percent,1)}%`}</small></div></dl></div>${capacity.stages?.length?`<div class="metric-table"><table><thead><tr><th>Rate</th><th>Baseline goodput</th><th>Current goodput</th><th>Capacity evidence</th></tr></thead><tbody>${capacity.stages.map(stage=>`<tr><td>${rate(stage.rate_rps)}</td><td>${rate(stage.baseline?.goodput_rps)}</td><td>${rate(stage.current?.goodput_rps)}</td><td>${badge(stage.status)}<small>${escape(stage.reason || '')}</small>${stage.timing_comparable===false?`<small>${escape(stage.timing_comparison_reason || '')}</small>`:''}</td></tr>`).join('')}</tbody></table></div>`:''}`;
+}
+function renderJudgement(judgement) {
+  if(!judgement)return '';
+  const votes=judgement.votes || [],yes=votes.filter(vote=>vote.verdict===true).length,no=votes.filter(vote=>vote.verdict===false).length;
+  const incomplete=!votes.length||votes.some(vote=>vote.status!=='completed'||typeof vote.verdict!=='boolean');
+  const explanation=incomplete?'Incomplete panel · answer unscored':yes===no?'Tie · answer unscored':`${yes} accept · ${no} reject`;
+  return `<section class="judge-evidence"><h3>AI evaluation ${badge(judgement.status)}</h3><p class="hint">${explanation}${yes&&no?' · Disagreement among judges':''}</p>${votes.map(vote=>`<article class="judge-vote"><div class="statline"><strong>${escape(vote.judge)}</strong>${vote.verdict===true?badge('pass','Accept'):vote.verdict===false?badge('fail','Reject'):badge('inconclusive','No verdict')}</div><p class="hint">${escape(vote.model)}${vote.observed_model&&vote.observed_model!==vote.model?` · observed ${escape(vote.observed_model)}`:''} · ${escape(vote.url)}</p>${vote.error_category?`<p class="hint">Evaluation error: ${escape(vote.error_category)}</p>`:''}${vote.reason?`<p class="judge-reason">${escape(vote.reason)}</p>`:'<p class="hint">Reason not retained or unavailable.</p>'}</article>`).join('')}</section>`;
+}
+function renderToolEvaluation(record) {
+  const evaluation=record.tool_evaluation;if(!evaluation)return '';
+  const components=[['protocol','Response protocol'],['content','Assistant text'],...(evaluation.choice?[['choice','Tool choice'],['arguments','Argument schemas'],['task','Task expectations']]:[['calls','Tool calls']])];
+  return `<section class="tool-evaluation"><h3>Tool response checks</h3>${evaluation.support?`<p class="hint">Support: ${escape(evaluation.support)}</p>`:''}${components.map(([key,label])=>{
+    const result=evaluation[key];if(!result)return '';
+    return `<div class="statline"><strong>${label}</strong>${badge(result.status,result.status==='not_checked'?'Not checked':undefined)}</div><p class="hint">${escape(result.message || '')}</p>`;
+  }).join('')}${record.tool_conversation?`<h3>Tool-result conversation</h3><pre>${escape(JSON.stringify(record.tool_conversation,null,2))}</pre>`:''}</section>`;
+}
+function conditionStatus(summary,{live=false,failed=0,started=0,completed=0,passed=0,verdict}={}) {
+  const aliases={pass:'passed',fail:'failed',blocked:'inconclusive',timeout:'timed_out',completed:'inconclusive',finished:'inconclusive'};
+  let status=summary?.aggregate_status;
+  if(!status&&conditionStatusNames[summary?.status])status=summary.status;
+  if(!status){
+    if(live&&(summary?.running>0||summary?.status==='running'))status='running';
+    else if(live&&summary?.status==='waiting')status='waiting';
+    else if(verdict)status=aliases[verdict] || verdict;
+    else if(failed)status='failed';
+    else if(summary?.reason)status=started?'stopped':'skipped';
+    else if(completed&&passed===completed)status='passed';
+    else status=live&&!started?'waiting':'inconclusive';
+  }
+  if(!live&&[RUN.RUNNING,'waiting'].includes(status))status=source.detail?.state==='cancelled'?'cancelled':'inconclusive';
+  return aliases[status] || status;
+}
+function conditionLimits(view) {
+  const p=view.condition.parameters || {},config=source.detail?.config || reportConfig(source.detail?.report || {});
+  const timeout=p.request_timeout_seconds ?? view.summary.request_timeout_seconds;
+  const duration=p.duration_seconds ?? p.window_seconds ?? view.summary.duration_seconds;
+  return [timeout!=null?`Request timeout: ${elapsed(timeout)}`:'Request timeout: not recorded',duration!=null?`Send new requests for: ${elapsed(duration)}`:'',config.max_duration_seconds!=null?`Maximum duration: ${elapsed(config.max_duration_seconds)}`:''].filter(Boolean).join(' · ');
+}
+function conditionInfo(record,report=source.detail?.report) {
+  const scenario=record.scenario || record.condition_id || 'requests',config=source.detail?.config || reportConfig(report || {}),workload={...record.workload};
+  if(/^traffic_stage_\d+$/.test(scenario))workload.rate_rps ??=record.traffic_rate_rps ?? config.traffic?.rates?.[Number(scenario.slice(14))];
+  if(scenario==='arrival')workload.requests_per_second ??=config.arrivals?.requests_per_second;
+  const id=record.condition_id || (scenario==='arrival'&&workload.requests_per_second?`arrival_r${workload.requests_per_second}`:fallbackConditionId(scenario));
+  const summaries=[...(source.detail?.live_conditions || []),...Object.entries(report?.observations?.targets || {}).flatMap(([target,obs])=>(obs.conditions || []).map(row=>({...row,target})))];
+  const summary=scenario==='performance_evidence_probe'?probeCondition(record,report):record.condition_summary || summaries.find(row=>(record.target==null||row.target===record.target)&&row.condition?.id===id);
+  const loadPoint=record.load_point||loadPointIdentity(id);
+  const check=record.check_ids?.[0] || (loadPoint?'load':fallbackCheck(scenario));
+  return {check,...summary?.condition,id,label:(loadPoint&&/\.(baseline|probe)(?:\.|$)/.test(scenario)?phaseName(scenario,workload):loadPoint?loadPointLabel(loadPoint):summary?.condition?.label || phaseName(scenario,workload)),purpose:summary?.condition?.purpose || phasePurposes[check],parameters:summary?.condition?.parameters || {},summary};
+}
+function testLabel(record,report){return conditionInfo(record,report).label;}
+function scenarioLabel(record,report) {
+  const label=testLabel(record,report),scenario=String(record.scenario || '');let detail='';
+  const mixed=/^mixed_(short|heavy)_/.exec(scenario),turn=/_turn(\d+)$/.exec(scenario),prompt=/^consistency_.+_p(\d+)$/.exec(scenario);
+  if(mixed)detail=mixed[1]==='short'?'short request':'heavy partner';
+  else if(turn&&/^(session|tools)_/.test(scenario))detail=`turn ${Number(turn[1])+1}`;
+  else if(prompt)detail=`prompt ${Number(prompt[1])+1}`;
+  return detail?`${label} · ${detail}`:label;
+}
+function requestIdentity(record,records=source.detail?.live_requests || source.detail?.report?.requests || [],condition=conditionInfo(record),positions=requestPositions(records)) {
+  const position=positions.get(record) || {index:1,total:1};
+  return `Request ${position.index} of ${condition.summary?.planned ?? position.total}`;
+}
+function requestTiming(record) {return record.elapsed_ms==null?(inProgress(requestStatus(record))?'Timing pending':'No timing recorded'):ms(record.elapsed_ms);}
+function requestLabel(record,records,condition=conditionInfo(record),positions) {return `${condition.label}. ${requestIdentity(record,records,condition,positions)} · ${statusLabels[requestStatus(record)] || record.status} · ${requestTiming(record)}`;}
+function requestIdentityContent(record,records) {
+  const workload=record.workload;
+  let identity='';
+  if(workload?.user_id){
+    const {conversation_sequence:conversation,turn_id:turn}=workload;
+    identity=`${escape(workload.user_id)} · ${number(workload.population)} users · `;
+    if(Number.isInteger(conversation)&&conversation>0&&Number.isInteger(turn)&&turn>=0){
+      identity+=`Conversation ${number(conversation)} · Turn ${number(turn+1)} · `;
+    }
+  }
+  return `${identity}${escape(requestIdentity(record,records))} · <span class="mono">${escape(record.id || (inProgress(requestStatus(record))?'Request ID pending':'Request ID not recorded'))}</span> · ${escape(statusLabels[requestStatus(record)] || record.status)} · ${requestTiming(record)}`;
+}
+function renderRequestContext(record,records) {
+  const condition=conditionInfo(record),p=condition.parameters,value=v=>Array.isArray(v)?v.map(n=>number(n)).join('–'):v==null?'Not recorded':number(v),chars=record.input_chars>0?record.input_chars:(p.input_chars ?? record.input_chars),tokens=record.requested_input_tokens ?? record.workload?.requested_input_tokens ?? (typeof chars==='number'?Math.ceil(chars/4):p.input_tokens_approx),cap=record.requested_max_tokens || p.output_tokens;
+  return `<p class="request-identity">${requestIdentityContent(record,records)}</p>${renderProbeReason(record)}<section class="request-sent"><h3>What was sent</h3><dl class="metrics-grid">${metric('Prompt size',`${value(chars)} characters · ~${value(tokens)} tokens`,'Approximate tokens; not server-reported usage')}${metric('Output cap',`${value(cap)} tokens`)}${metric('Concurrency',p.concurrency==null?'Not recorded':`${value(p.concurrency)} at once`)}${metric('Same prompt',(condition.summary?.planned===1||(condition.summary?.planned==null&&condition.summary?.started===1))?'Single request':p.same_prompt===true?'Yes · repeated across this test':p.same_prompt===false?(p.repetitions_per_prompt?`Different prompts · each repeated ${value(p.repetitions_per_prompt)} times`:'No · inputs vary across this test'):'Not recorded in this legacy report')}</dl>${record.evaluation?.messages?.some(message=>typeof message.content==='string'&&message.content.trim())?'<p><button type="button" class="text-button" data-action="request-input">View input messages</button></p>':''}</section><p class="hint request-internal"><small>Internal ID: <span class="mono">${escape(record.scenario || '')}${record.fixture_id?` · ${escape(record.fixture_id)}`:''}</span></small></p>`;
+}
+function renderPhases(events) {
+  const phases=[];
+  for(const e of events){
+    if(e.event==='scenario_started')phases.push({key:`${e.target}:${e.scenario}`,title:e.scenario,target:e.target,record:e,start:e.elapsed_seconds,end:null});
+    if(e.event==='scenario_finished'){
+      const phase=phases.findLast(p=>p.key===`${e.target}:${e.scenario}`&&p.end===null);
+      if(phase)phase.end=e.elapsed_seconds;
+      else phases.push({key:`${e.target}:${e.scenario}`,title:e.scenario,target:e.target,record:e,start:null,end:e.elapsed_seconds});
+    }
+  }
+  // Back-to-back repeats of one phase (e.g. many sustained-load rounds) read as one line with a round count.
+  const groups=[];
+  for(const p of phases){
+    const last=groups.at(-1);
+    if(last&&last.key===p.key&&last.end!==null&&last.start!==null&&p.start!==null){last.rounds++;last.end=p.end;last.busy+=p.end===null?0:p.end-p.start;last.running=p.end===null;continue;}
+    groups.push({...p,rounds:1,busy:p.end===null||p.start===null?0:p.end-p.start,running:p.end===null});
+  }
+  for(const phase of groups)phase.running=phase.running&&displayStatus('running')==='running';
+  const row=p=>`<li data-live-key="${escape(JSON.stringify([p.key,p.start]))}" class="${p.running?'running':'finished'}" title="${escape(conditionInfo(p.record).purpose)}"><span class="phase-mark">${p.running?'·':'✓'}</span><div><strong>${escape(scenarioLabel(p.record))}</strong><small>${escape(p.target)}${p.rounds>1?` · ${number(p.rounds)} rounds`:''}</small></div><span class="mono">${p.start===null?'Start unavailable':p.running?'Running':elapsed(p.rounds>1?p.end-p.start:p.end-p.start)}</span></li>`;
+  const visible=groups.slice(-6),earlier=groups.slice(0,-6);
+  return `<section class="phase-timeline"><h2>Phases</h2>${groups.length?`${earlier.length?`<details class="phase-earlier"><summary>${number(earlier.length)} earlier ${earlier.length===1?'phase':'phases'}</summary><ol>${earlier.map(row).join('')}</ol></details>`:''}<ol>${visible.map(row).join('')}</ol>`:'<p class="hint">Waiting for scenario events.</p>'}</section>`;
+}
+function renderScaleDownResults(check,report) {
+  const evidence=report.observations?.targets?.[check.target]?.scale_down||{},records=new Map((report.requests||[]).map(record=>[record.id,record])),links=ids=>(ids||[]).map(id=>records.has(id)?`<button type="button" class="text-button" data-request="${escape(id)}">${escape(id)}</button>`:`${escape(id)} (no client record)`).join(' ');
+  const rows=Object.entries(scaleDownLabels).map(([key,label])=>{const result=check.metrics?.results?.[key]||{},summary=result.status==='pass'?(result.summary||'No result recorded.'):(result.limitations||[]).reduce((text,value)=>text.split(value).join(' '),result.summary||'No result recorded.').replace(/\s+/g,' ').trim();return `<section class="check-detail-head"><div class="check-detail-heading"><h3>${label}</h3>${badge(result.status||'inconclusive')}</div>${summary?`<p>${escape(summary)}</p>`:''}${result.status!=='pass'&&result.limitations?.length?`<p class="hint">${result.status==='inconclusive'?'Not established:':'Also unverified:'}</p><ul>${result.limitations.map(value=>`<li>${escape(value)}</li>`).join('')}</ul>`:''}<p>${links(result.request_ids)}</p>${result.evidence_ids?.length?`<p class="hint">Evidence IDs: ${escape(result.evidence_ids.join(', '))}</p>`:''}</section>`;}).join('');
+  const marker=evidence.marker,seen=new Set(),offset=value=>value!=null?ms(value):'unknown';
+  const snapshots=(evidence.snapshots||[]).map(snapshot=>{const source=snapshot.export||{},events=(source.events||[]).filter(event=>{const key=JSON.stringify([source.source,source.clock_id,event]);if(seen.has(key))return false;seen.add(key);return true;});return `<section><h4>${escape(source.source)} · clock ${escape(source.clock_id)}</h4><p class="hint">Collected at runner offsets ${escape(snapshot.collected_start_ms)}–${escape(snapshot.collected_end_ms)} ms · mapped capture ${escape(snapshot.capture_start_ms??'unknown')}–${escape(snapshot.capture_end_ms??'unknown')} ms · source capture ${escape(source.captured_at??'unknown')} · uncertainty ${escape(source.clock_uncertainty_ms??'unknown')} ms</p><ul>${events.map(event=>`<li>${escape(event.event_id)} · ${escape(human(event.kind))} · sequence ${escape(event.sequence)} · source time ${offset(event.time_ms)} · replica ${escape(event.replica_id)}${event.request_id?` · ${links([event.request_id])} · attempt ${escape(event.attempt_id)} · ${escape(event.outcome||'')}`:''}</li>`).join('')}</ul><details><summary>Inventory and coverage</summary><pre>${escape(JSON.stringify({inventories:source.inventories,coverage:source.coverage},null,2))}</pre></details></section>`;}).join('');
+  const timings=(report.requests||[]).filter(record=>record.target===check.target&&record.check_ids?.includes('scale_down')).map(record=>`<tr><td>${links([record.id])}</td><td>${escape(record.status)} · ${escape(record.finish_reason||'no finish reason')}</td><td>${ms(record.dispatch_ms)}</td><td>${ms(evidence.answer_started_ms?.[record.id])}</td><td>${ms(record.completed_ms)}</td></tr>`).join('');
+  return `<div class="scale-down-results">${rows}<details><summary>Event timeline and request cohorts</summary><p>Operator intent is not backend confirmation. Runner offsets and source clocks are separate; rows do not establish ordering across clocks.</p>${marker?`<p>Marker ${escape(marker.event_id)} · ${escape(marker.source)} · intended replica ${escape(marker.replica_id||'unspecified')} · operator time ${escape(marker.operator_at||'not supplied')} · runner receipt ${offset(evidence.marker_received_ms)} · accepted ${offset(evidence.marker_accepted_ms)}</p>`:'<p>No accepted operator marker recorded.</p>'}<p>Runner offsets: armed ${offset(evidence.armed_ms)}; post window ${offset(evidence.post_started_ms)}–${offset(evidence.post_ended_ms)}.</p>${[['baseline_request_ids','Baseline'],['long_request_ids','Active answer cohort'],['followup_request_ids','Follow-up traffic']].map(([key,label])=>`<p>${label}: ${links(evidence[key])}</p>`).join('')}${timings?`<div class="request-table-scroll"><table><thead><tr><th>Request</th><th>Outcome</th><th>Dispatch offset</th><th>First answer offset</th><th>Completion offset</th></tr></thead><tbody>${timings}</tbody></table></div>`:''}${snapshots}<p>${escape((evidence.limitations||[]).join('; '))}</p></details></div>`;
+}
+function renderLoadResults(metrics) {
+  const reported=(value,digits=1)=>value==null?'not reported':number(value,digits),rate=value=>value==null?'not reported':number(value,2),ratio=value=>value==null?'not reported':`${number(value,2)}×`;
+  const distribution=values=>values?.median==null?'not reported':`${number(values.median,1)} (${reported(values.min)}–${reported(values.max)})`;
+  const lengths=(point,kind)=>Object.entries(point.token_lengths || {}).map(([shape,row])=>`<div><small>${escape(loadShapeLabel(shape))}</small>${escape(distribution(row[kind]))} / ${number(row[kind==='input_tokens'?'input_target':'output_cap'])}</div>`).join('') || 'not reported';
+  const pointName=point=>point.type==='stress'?`${point.workload==='input'?'Large-input stress':'Large-output stress'} at ${counted(point.level,'concurrent request')}`:point.shape?loadShapeLabel(point.shape):point.type==='mixed'?'Mixed load':'Short control / long probe';
+  const extra=point=>{
+    let html='';
+    if(point.observed_mix)html+=`<h4>Requested vs observed mix · ${counted(point.level,'concurrent request')}</h4><div class="metric-table"><table><thead><tr><th>Shape</th><th>Requested share</th><th>Sent requests</th><th>Observed by sent requests</th><th>In-flight time</th><th>Observed by in-flight time</th></tr></thead><tbody>${Object.entries(point.observed_mix).map(([shape,row])=>`<tr><th scope="row">${escape(loadShapeLabel(shape))}</th><td>${reported(row.requested_percent)}%</td><td>${number(row.sent)}</td><td>${reported(row.sent_percent)}%</td><td>${reported(row.inflight_seconds)} s</td><td>${reported(row.inflight_percent)}%</td></tr>`).join('')}</tbody></table></div><p class="hint">Requested shares are request frequency. Observed in-flight time includes drain.</p>`;
+    if(point.interference){const value=point.interference;html+=`<h4>Matched interference groups · ${counted(point.level,'concurrent request')}</h4><p>${escape(value.allocation || '')}</p><div class="metric-table"><table><thead><tr><th>Matched short streams</th><th>Matched count</th><th>Decode median</th><th>Response median</th><th>Longest stream pause</th></tr></thead><tbody>${[['control','Short-only control'],['probe','Long-input probe']].map(([key,title])=>{const row=value[key] || {};return `<tr><th scope="row">${title}</th><td>${number(row.matched_count)}</td><td>${ms(row.decode_median_ms)}</td><td>${ms(row.response_median_ms)}</td><td>${ms(row.longest_stream_pause_ms)}</td></tr>`;}).join('')}</tbody></table></div><p>Slowdown: ${ratio(value.slowdown)} · response-time ratio: ${ratio(value.response_time_ratio)}</p><p class="hint">Trigger latency median / min / max: ${escape(distribution(value.trigger_latency_ms))} ms · probes never triggered: ${number(value.probes_never_triggered)}${value.buffered_stream?' · stream is buffered; interruption cannot be measured':''}</p><p class="hint">Short-stream concurrency mean / peak / server-evidenced: ${reported(point.short_stream_mean_inflight)} / ${reported(point.short_stream_peak_inflight)} / ${reported(point.short_stream_evidenced_concurrency)}. Buffered short streams: ${reported(value.buffered_short_streams)} / ${reported(value.valid_short_streams)}; excluded from matching. Ambiguous A/B overlaps excluded from both groups: ${reported(value.ambiguous_short_streams)}.</p>`;}
+    if(point.coverage)html+=`<p class="load-coverage">Large-output coverage at ${counted(point.level,'concurrent request')}: ${number(point.coverage.covered_valid_responses)} / ${number(point.coverage.required)} required valid responses generated at least ${counted(point.coverage.threshold_tokens,'token')}. Length coverage alone never establishes a pass.</p>`;
+    if(point.type==='stress'&&point.workload==='input')html+=`<p class="load-coverage">Large-input coverage at ${counted(point.level,'concurrent request')}: ${point.reason_code==='input_not_verified'?'input length not verified':point.input_not_calibrated?'input length not calibrated':'Actual input lengths and targets are shown above.'}</p>`;
+    return html;
+  };
+  const groups=Object.entries(metrics.load_types || {}),passed=groups.flatMap(([,group])=>group.points || []).filter(point=>point.status==='pass');
+  return `<div class="concurrent-load-results"><p>Configured load time: ${escape(loadElapsed(metrics.configured_load_seconds || 0))} per endpoint.</p>${passed.length?`<p>Highest observed among tested settings: ${counted(Math.max(...passed.map(point=>point.level)),'concurrent request')}.</p>`:''}${metrics.migration_notes?.length?`<details><summary>Configuration migration notes</summary><ul>${metrics.migration_notes.map(note=>`<li>${escape(note)}</li>`).join('')}</ul></details>`:''}${groups.map(([type,group])=>`<section class="check-observations concurrent-result" data-load-result="${escape(type)}"><h3>${escape(group.title || loadTitles[type])} ${group.status?badge(group.status):''}</h3><div class="metric-table load-results-table" tabindex="0" role="region" aria-label="${escape(group.title || loadTitles[type])} test-point measurements"><table><thead><tr>${['Workload','Level (requested concurrency)','Sending window (delivered / configured)','Sent / completed','Errors (failed / timeouts)','Valid / required','Correct (%)','Client-delivered concurrency (mean / peak)','Server-evidenced concurrency','First-output p95','Response p95','Requests/s','Output tokens/s','Input tokens actual (median, min–max) / target','Output tokens actual (median, min–max) / cap','Status / reason'].map(title=>`<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${(group.points || []).map(point=>`<tr data-load-point="${escape(point.id)}"><th scope="row">${escape(pointName(point))}</th><td>${number(point.requested_concurrency ?? point.level)}</td><td>${reported(point.delivered_window_seconds)} / ${reported(point.configured_window_seconds)} s<small>Drain ${reported(point.drain_seconds)} s${point.cut_short?' · cut short':''}${point.not_run?' · not run':''}</small></td><td>${number(point.sent)} / ${number(point.completed)}</td><td>${number(point.failed)} / ${number(point.timed_out)}<small>Cancelled ${number(point.cancelled)} · reasoning budget exhausted ${number(point.reasoning_budget_exhausted)}</small></td><td>${number(point.valid)} / ${number(point.required)}</td><td>${point.correctness_applicable===false?'not applicable':reported(point.correct_percent)}<small>${number(point.correct)} correct / ${number(point.scored)} scored</small></td><td>${reported(point.client_mean_inflight)} / ${reported(point.client_peak_inflight)}</td><td>${reported(point.server_evidenced_concurrency)}<small>${escape(point.concurrency_reason || (point.load_qualified?'Load qualified':'Load not qualified'))}</small></td><td>${ms(point.first_output_p95_ms)}</td><td>${ms(point.response_p95_ms)}</td><td>${rate(point.requests_per_second)}</td><td>${rate(point.output_tokens_per_second)}${point.throughput_warning?`<small>${escape(point.throughput_warning)}</small>`:''}</td><td>${lengths(point,'input_tokens')}</td><td>${lengths(point,'output_tokens')}</td><td>${badge(point.status || 'running')}<small>${escape(point.reason || 'Measurements pending')}</small></td></tr>`).join('')}</tbody></table></div>${(group.points || []).map(extra).join('')}<details><summary>All test-point measurements and evidence IDs</summary><pre>${escape(JSON.stringify(group.points,null,2))}</pre></details></section>`).join('')}<details class="load-measurement-note" open><summary>How these are measured</summary><p>Each sending window replenishes individual slots until its duration ends or a run limit stops it. In-flight requests drain afterward and remain in the measured population. Client-delivered concurrency is the time-weighted mean and peak in-flight during the sending window; server-evidenced concurrency requires overlapping output. Requested concurrency is a setting, not proof of server delivery. Interference qualifies its N−1 continuous short streams plus enough matched probes in both groups; probe trigger idle time does not count against short-stream load. Throughput covers first completion to sending-end; short windows can be unreliable. With few samples, p95 is effectively the maximum. Missing token counts are not reported, never assumed to be zero. Input lengths are targets; output lengths are caps and answers can finish earlier.</p></details>${metrics.calibrations?.length?`<details><summary>Local input preparation</summary><pre>${escape(JSON.stringify(metrics.calibrations,null,2))}</pre></details>`:''}</div>`;
+}
+function renderLoadTestResults(metrics) {
+  const reported=(n,digits=1)=>n==null?'not reported':number(n,digits),distribution=row=>row?.median==null?'not reported':`${reported(row.median)} (${reported(row.min)}–${reported(row.max)})`;
+  const table=(head,rows,label)=>`<div class="metric-table load-results-table" tabindex="0" role="region" aria-label="${escape(label)}"><table><thead><tr>${head.map(text=>`<th scope="col">${escape(text)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+  return `<div class="load-test-results">${renderAcceptedLoad(metrics)}${metrics.migration_notes?.length?`<details><summary>Configuration migration notes</summary><ul>${metrics.migration_notes.map(note=>`<li>${escape(note)}</li>`).join('')}</ul></details>`:''}${metrics.workload_source?`<p class="hint">Workload source: ${escape(metrics.workload_source)}. ${escape(metrics.context_note||'')}</p>`:''}${(metrics.points||[]).map(point=>`<article class="check-observations load-test-point" data-load-point="${escape(point.id)}" data-live-key="point:${escape(point.id)}"><div class="check-detail-heading"><h3>${escape(loadPointLabel(point))}</h3>${badge(point.status||'running')}</div><p>${escape(point.reason||'Measurements pending')}</p><p class="hint">${point.windows===2?'Baseline and probe sending windows':'Sending window'}: ${reported(point.delivered_window_seconds)} seconds delivered · ${reported(point.configured_window_seconds)} seconds configured per window · finish: ${reported(point.drain_seconds)} seconds · timing starts at ${escape(point.timing_clock||'not reported')}${point.cut_short?' · Stopped early':''}.</p>
+  ${table(['Result group','Requested / scheduled / dispatched','Local not-sent / late / not offered','Completed / valid / required','Failures / timeouts / cancellations','Correct / scored / unknown','Client concurrency mean / peak / server-evidenced','Requested / observed request share','Status / reason'],(point.groups||[]).map(group=>`<tr data-live-key="group:${escape(group.id)}"><th scope="row">${escape(loadShapeLabel(group.shape))}</th><td>${group.requested==null?'Unknown':number(group.requested)} / ${number(group.scheduled)} / ${number(group.dispatched)}</td><td>${number(group.local_drops)} / ${number(group.late_arrivals)} / ${number(group.not_offered)}<small>${number(group.not_sent)} total not sent; excluded from endpoint errors</small></td><td>${number(group.completed)} / ${number(group.valid)} / ${number(group.required)}</td><td>${number(group.failed)} / ${number(group.timed_out)} / ${number(group.cancelled)}<small>${reported(group.error_percent)}% errors; ${escape(group.error_denominator_description||'')}</small></td><td>${number(group.correct)} / ${number(group.scored)} / ${number(group.unscored)}<small>${reported(group.correct_percent)}% correct</small></td><td>${reported(group.client_mean_inflight)} / ${reported(group.client_peak_inflight)} / ${reported(group.server_evidenced_concurrency)}</td><td>${reported(group.requested_share_percent)}% / ${reported(group.observed_request_share_percent)}%</td><td>${badge(group.status||'running')}<small>${escape(group.reason||'Measurements pending')}</small></td></tr>`),'Load test result groups')}
+  ${table(['Request type','First answer p50 / p95','Completion p50 / p95','Longest streamed pause','Generation tokens/sec median (min–max)','Dispatch delay median (min–max)','Timing evidence'],(point.groups||[]).map(group=>`<tr data-live-key="timing:${escape(group.id)}"><th scope="row">${escape(loadShapeLabel(group.shape))}</th><td>${ms(group.first_answer_p50_ms)} / ${ms(group.first_answer_p95_ms)}</td><td>${ms(group.completion_p50_ms)} / ${ms(group.completion_p95_ms)}</td><td>${ms(group.longest_stream_pause_ms)}</td><td>${distribution(group.generation_tokens_per_second)}<small>${escape(group.lengths?.generation_speed_method||'Client-observed estimate after first output')}</small></td><td>${distribution(group.dispatch_delay_ms)}${group.dispatch_delay_ms?.median==null?'':' ms'}</td><td>${escape(group.timing_clock||'not reported')}<small>${escape(group.timing_quality?.status||'not reported')} · ${number(group.timing_violations?.length)} attributed timing violations · ${number(group.unattributed_timing_violations?.length)} unattributed · ${escape((group.missing_timing||[]).join(', '))}</small></td></tr>`),'Response timing and generation speed')}
+  ${table(['Request type','Actual input median (min–max) / target','Actual output median (min–max) / cap','Unknown input / output lengths','Required length coverage','Completed requests/second','Aggregate output tokens/second','Correct work meeting limits','Throughput window'],(point.groups||[]).map(group=>{const lengths=group.lengths||{},coverage=group.coverage;return `<tr data-live-key="throughput:${escape(group.id)}"><th scope="row">${escape(loadShapeLabel(group.shape))}</th><td>${distribution(lengths.input_tokens)} / ${reported(lengths.input_target)}<small>${escape(lengths.input_method||'')} · shortfall tokens: ${escape((lengths.input_shortfall_tokens||[]).slice(0,6).map(n=>n==null?'unknown':number(n)).join(', ')||'not reported')}${lengths.input_shortfall_tokens?.length>6?' …':''}</small></td><td>${distribution(lengths.output_tokens)} / ${reported(lengths.output_cap)}<small>${escape(lengths.output_method||'')}</small></td><td>${number(lengths.unknown_input_count)} / ${number(lengths.unknown_output_count)}</td><td>${loadOutputCoverage(coverage)}${group.case_coverage?`<small>${escape(JSON.stringify(group.case_coverage))}</small>`:''}</td><td>${reported(group.completed_requests_per_second,2)}</td><td>${reported(group.aggregate_output_tokens_per_second,2)}</td><td>${number(group.correct_work_meeting_limits)} · ${reported(group.correct_work_per_second,2)}/s</td><td>${reported(group.throughput_window_seconds)} s observation / ${reported(group.sending_window_seconds)} s sending<small>${number(group.completed_during_finish)} completions after sending stops; ${number(group.completed_in_sending_window)} during sending. ${escape(group.throughput_description||'')}</small></td></tr>`;}),'Token coverage and throughput')}
+  ${(point.groups||[]).map(renderLoadGroupQualification).join('')}
+  ${point.observed_mix&&Object.keys(point.observed_mix).length?table(['Requested vs observed mix','Requested share','Dispatched','Observed share'],Object.entries(point.observed_mix).map(([shape,mix])=>`<tr data-live-key="mix:${escape(shape)}"><th scope="row">${escape(loadShapeLabel(shape))}</th><td>${reported(mix.requested_percent)}%</td><td>${number(mix.dispatched)}</td><td>${reported(mix.observed_percent)}%</td></tr>`),'Requested vs observed request mix'):''}
+  ${point.interference?`<section class="load-comparison" data-live-key="comparison:${escape(point.id)}"><h4>Short-only vs long-request comparison</h4>${table(['Matched windows','Matched short answers',...(point.interference.mode==='short_during_long'?['First-answer median']:[]),'Completion median','Longest stream pause'],['baseline','probe'].map(phase=>{const row=point.interference[phase]||{};return `<tr><th scope="row">${phase==='baseline'?'Short answers alone':point.interference.mode==='short_during_long'?'During a long answer':'With a long request'}</th><td>${number(row.matched_count)}</td>${point.interference.mode==='short_during_long'?`<td>${ms(row.first_answer_median_ms)}</td>`:''}<td>${ms(row.completion_median_ms)}</td><td>${ms(row.longest_stream_pause_ms)}</td></tr>`;}),'Interference comparison')}<p>${point.interference.mode==='short_during_long'?`First-answer slowdown: ${reported(point.interference.first_answer_slowdown,2)}× · `:''}Slowdown: ${reported(point.interference.slowdown,2)}× · extra pause: ${ms(point.interference.extra_pause_ms)} · ${number(point.interference.matched_measurement_windows?.length)} matched measurement windows · ${number(point.interference.actual_overlap_request_ids?.length)} actual overlapping requests · trigger ${point.interference.triggered?'exercised':'not exercised'}.</p><p class="hint">${escape(point.interference.comparison_metric||'')} · ${escape(point.interference.timing_quality?.status||'Timing evidence not reported')}</p></section>`:''}
+  ${point.burst_delivery?.length?`<section data-live-key="bursts:${escape(point.id)}"><h4>Burst delivery and degradation</h4>${table(['Burst','Scheduled / dispatched / not sent','Dispatch spread','Completion p50'],point.burst_delivery.map(row=>`<tr><th scope="row">${number(row.index)}</th><td>${number(row.scheduled)} / ${number(row.dispatched)} / ${number(row.not_sent)}</td><td>${ms(row.spread_ms)}</td><td>${ms(row.completion_p50_ms)}</td></tr>`),'Burst delivery')}${table(['Traffic origin','Dispatched','Completion p50','Failures'],Object.entries(point.response_by_origin||{}).map(([origin,row])=>`<tr><th scope="row">${escape(origin)}</th><td>${number(row.dispatched)}</td><td>${ms(row.completion_p50_ms)}</td><td>${number(row.failed)}</td></tr>`),'Arrival and burst response degradation')}</section>`:''}
+  <details data-live-key="evidence:${escape(point.id)}"><summary>All result-group measurements and evidence IDs</summary><pre>${escape(JSON.stringify({...point,offers:undefined},null,2))}</pre></details></article>`).join('')}<p class="hint">p95 is a descriptive metric. Acceptance limits apply per response. Local not-sent offers and cancellations are separate from endpoint failures. Completions after sending stops are included in both the completion count and the observation window used for throughput. Missing measurements stay unknown.</p></div>`;
+}
+function renderConcurrentResults(metrics) {
+  if(metrics.load_types)return renderLoadResults(metrics);
+  const tokenRange=values=>values?.length?`${Math.min(...values)}–${Math.max(...values)}`:'Unmeasured';
+  return Object.entries(metrics.scenarios || {}).map(([name,scenario])=>{
+    const m=scenario.metrics || {};
+    const cells=m.buckets?`<div class="metric-table"><table><thead><tr><th>Size / concurrency</th><th>Completed / sent</th><th>Correct / scored</th><th>Observed overlap</th><th>Input / output tokens</th><th>First output p95</th><th>Response p95</th><th>Coverage</th></tr></thead><tbody>${Object.entries(m.buckets).map(([key,row])=>`<tr><td>${escape(scenarioLabel({scenario:key,workload:row.workload}))}</td><td>${number(row.completed)} / ${number(row.attempted)}</td><td>${number(row.correct)} / ${number(row.scored)}</td><td>${number(row.achieved_overlap)}</td><td>${tokenRange(row.actual_input_tokens)} / ${tokenRange(row.actual_output_tokens)}</td><td>${ms(row.first_output_p95_ms)}</td><td>${ms(row.p95_ms)}</td><td>${escape((row.coverage_gaps || []).join(' ') || 'Recorded; see scenario verdict')}</td></tr>`).join('')}</tbody></table></div>`:'';
+    const pairs=m.comparisons?`<div class="metric-table"><table><thead><tr><th>Pair / starting order</th><th>Short-only p50</th><th>Mixed p50 / p95</th><th>Slowdown</th><th>Overlap / sample coverage</th></tr></thead><tbody>${m.comparisons.map(row=>`<tr><td>${escape(scenarioLabel(row))}</td><td>${ms(row.short_only?.p50_ms)}</td><td>${ms(row.mixed_short?.p50_ms)} / ${ms(row.mixed_short?.p95_ms)}</td><td>${row.latency_ratio==null?'Unmeasured':`${number(row.latency_ratio,2)}×`}</td><td>${row.overlap_observed?'Observed':'Unverified'} / ${row.samples_and_overlap_qualified?'Sufficient':'Insufficient'}</td></tr>`).join('')}</tbody></table></div>`:'';
+    const cases=m.cases?Object.values(m.cases).map(item=>`<div class="check-observations"><h4>${escape(item.title)} ${badge(item.status)}</h4><p>Requested input/output: ${item.requested_input_tokens==null?'Short prompt':number(item.requested_input_tokens)} / ${number(item.requested_output_tokens)} tokens. Minimum output: ${number(item.minimum_output_tokens)}.</p><p>Observed input: ${tokenRange(item.actual_input_tokens)}; output: ${tokenRange(item.actual_output_tokens)}. ${item.calibration_requests.length} input-sizing requests.</p>${item.coverage_gaps.length?`<p class="hint">${escape(item.coverage_gaps.join(' '))}</p>`:''}<details><summary>Each concurrency level and all measurements</summary><pre>${escape(JSON.stringify(item.levels,null,2))}</pre></details></div>`).join(''):'';
+    return `<section class="check-observations concurrent-result" data-concurrent-scenario="${escape(name)}"><h3>${escape(scenario.title)} ${badge(scenario.status)}</h3><p>${escape(scenario.summary)}</p><dl class="metrics-grid">${metric('Completed / sent',`${number(m.completed)} / ${number(m.attempted)}`)}${metric('Failures / timeouts',`${number(m.failed)} / ${number(m.timed_out)}`)}${metric('Correct / scored',`${number(m.correct)} / ${number(m.scored)}`)}${metric('First output p95',ms(m.first_output_p95_ms))}${metric('Response p95',ms(m.p95_ms))}${metric('Longest stream pause',ms(m.max_stream_gap_ms))}${name==='streaming_fairness'?metric('Mixed / short-only latency',m.latency_ratio==null?'Unmeasured':`${number(m.latency_ratio,2)}×`)+metric('Observed streaming overlap',`${m.overlaps ?? 0} / ${m.pairs ?? 0}`):''}</dl>${cells?`<details><summary>${name==='size_matrix'?'Request shapes and concurrency cells':'Request groups'} (${Object.keys(m.buckets).length})</summary>${cells}</details>`:''}${pairs?`<details><summary>Interference comparisons (${m.comparisons.length})</summary>${pairs}</details>`:''}${cases}<details><summary>All scenario measurements and evidence IDs</summary><pre>${escape(JSON.stringify(scenario,null,2))}</pre></details></section>`;
+  }).join('');
+}
+function renderGatewayAccessResults(value) {
+  return `<section class="gateway-access-results"><h3>Declared access cases</h3><div class="metric-table"><table><thead><tr><th>Case / identity</th><th>Expected</th><th>Observed</th><th>HTTP</th><th>Outcome</th></tr></thead><tbody>${(value.cases||[]).map(row=>`<tr><td>${escape(row.name)}<small>${escape(row.identity)}</small></td><td>${escape(row.expected)}</td><td>${escape(row.observed)}</td><td>${escape(row.http_status??'—')}</td><td>${badge(row.status)}<small>${escape(human(row.reason))}</small></td></tr>`).join('')}</tbody></table></div><p class="hint">${escape(value.qualification)}</p></section>`;
+}
+function renderMultiUserScenarioResults(window) {
+  const links=ids=>(ids||[]).map(id=>`<button type="button" class="text-button" data-request="${escape(id)}">${escape(id)}</button>`).join(' ');
+  let markup='';
+  if(window.offer_accounting){
+    const counts=window.offer_accounting,bursts=window.burst_offer_accounting;
+    const burstSummary=bursts?`<p>Burst offers: ${Object.entries(bursts).map(([key,value])=>escape(human(key))+': '+number(value)).join(' · ')}.</p>`:'';
+    markup+=`<h5>Scheduled and achieved traffic</h5><p>${Object.entries(counts).map(([key,value])=>escape(human(key))+': '+number(value)).join(' · ')}. Peak in flight: ${number(window.peak_in_flight)}.</p>${burstSummary}<p class="hint">Planned = offered + not offered. Offered = dispatched + local drops + late drops + unissued. Local admission is not server queue time.</p><div class="metric-table" tabindex="0" role="region" aria-label="User offer accounting"><table><thead><tr><th>User / cohort</th><th>Scheduled / observed activation</th><th>Offer accounting</th></tr></thead><tbody>${(window.users||[]).map(user=>`<tr><th>${escape(user.user_id)} / ${escape(user.cohort)}</th><td>${ms(user.scheduled_activation_ms)} / ${ms(user.activated_ms)}</td><td>${Object.entries(user.offer_accounting||{}).map(([key,value])=>escape(human(key))+': '+number(value)).join(' · ')}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+  if(window.recovery){
+    markup+=`<h5>Matched per-user recovery ${badge(window.recovery.status)}</h5><div class="metric-table" tabindex="0" role="region" aria-label="Per-user recovery"><table><thead><tr><th>User / qualification</th><th>Matched samples / slowdown</th><th>Control → lighter completion</th><th>Actual work / requests</th></tr></thead><tbody>${window.recovery.users.map(user=>`<tr><th>${escape(user.user_id)} ${badge(user.status)}<small>${escape(user.reasons.join(' '))}</small></th><td>${number(user.matched_samples)} / ${user.slowdown==null?'Unknown':number(user.slowdown,2)+'×'}</td><td>${ms(user.phases.control.completion_ms)} → ${ms(user.phases.lighter.completion_ms)}</td><td><details><summary>Work and request evidence</summary><pre>${escape(JSON.stringify(user.phases,null,2))}</pre><p>Control: ${links(user.control_request_ids)}</p><p>Sustained: ${links(user.sustained_request_ids)}</p><p>Lighter: ${links(user.lighter_request_ids)}</p></details></td></tr>`).join('')}</tbody></table></div>`;
+  }
+  if(window.interference){
+    const evidence=window.interference;
+    markup+=`<h5>Matched noisy-neighbor comparison ${badge(evidence.status)}</h5><p>${escape(evidence.trigger)} · ${escape(loadShapeLabel(evidence.heavy_profile))} · heavy users: ${escape(evidence.heavy_user_ids?.join(', ')||'None')}. ${escape(evidence.reasons?.join(' ')||'')}</p><div class="metric-table" tabindex="0" role="region" aria-label="Matched short-user interference"><table><thead><tr><th>Short user / qualification</th><th>Matched samples / slowdown</th><th>First answer / completion / stream gap change</th><th>Actual input / output medians (control → probe)</th><th>Output change / request evidence</th></tr></thead><tbody>${(evidence.users||[]).map(user=>`<tr><th scope="row">${escape(user.user_id)} ${badge(user.status)}<small>${escape(user.reasons?.join(' ')||'Qualified comparison')}</small></th><td>${number(user.matched_samples)} / ${user.slowdown==null?'Unknown':number(user.slowdown,2)+'×'}</td><td>${ms(user.first_answer_change_ms)} / ${ms(user.completion_change_ms)} / ${ms(user.stream_gap_change_ms)}</td><td>${number(user.control_input_median_tokens)} → ${number(user.probe_input_median_tokens)} / ${number(user.control_output_median_tokens)} → ${number(user.probe_output_median_tokens)}<br>Heavy input / output medians: ${number(user.heavy_input_median_tokens)} / ${number(user.heavy_output_median_tokens)} tokens</td><td>${number(user.output_tokens_change)} tokens<details><summary>Matched requests</summary><p>Control: ${links(user.control_request_ids)}</p><p>Probe: ${links(user.probe_request_ids)}</p><p>Heavy: ${links(user.heavy_request_ids)}</p></details></td></tr>`).join('')}</tbody></table></div>`;
+  }
+  if(window.cancellation){
+    const evidence=window.cancellation;
+    markup+=`<h5>Selected request cancellation · ${escape(evidence.selected_user_id)} ${badge(evidence.status)}</h5>${[['cancellation','Selected request cancellation'],['peer_continuation','Peer continuation'],['followup','Same-user follow-up']].map(([key,label])=>{const item=evidence[key]||{};return `<p><strong>${label}</strong> ${badge(item.status||'inconclusive')} · ${escape(item.reasons?.join(' ')||'')} ${links(item.request_ids)}</p>`;}).join('')}<p class="hint">Backend compute and memory release: unverified. Follow-up success only establishes client-observed service.</p>`;
+  }
+  return markup;
+}
+function renderMultiUserResults(summary) {
+  const rate=value=>value==null?'Unknown':`${number(value,2)} tok/s`,worst=summary.worst_user;
+  return `<section class="check-observations multi-user-results"><h3>Persistent users</h3>${worst?`<p><strong>Worst served user: ${escape(worst.user_id)}</strong> · ${number(worst.population)} users · ${badge(worst.status)} · ${rate(worst.output_tokens_per_second)}</p>${worst.reasons?.length?`<p class="hint">${escape(worst.reasons.join(' '))}</p>`:''}`:''}<p class="hint">${escape(summary.interpretation)}</p>${(summary.windows||[]).map(window=>{
+    if(window.phase!=='measurement')return `<details><summary>${number(window.population)} users · warmup</summary><p>${elapsed(window.duration_seconds)} observed; excluded from measurement. ${escape(window.reason||window.drain_reason||'')}</p></details>`;
+    return `<section class="check-observations"><h4>${number(window.population)} users · ${escape([window.scenario,window.role,window.trigger,window.heavy_profile].filter(Boolean).join(" · "))} ${badge(window.status)}</h4>${renderMultiUserScenarioResults(window)}<p>Common measurement window: ${elapsed(window.duration_seconds)} actual / ${elapsed(window.planned_duration_seconds)} planned. Drain: ${elapsed(window.drain_seconds)}. ${escape(window.reason||window.drain_reason||'')}</p>${window.fairness?`<p><strong>Observed delivery fairness</strong> ${badge(window.fairness.status)} · median / worst ratio: ${number(window.fairness.ratio)} · limit: ${number(window.fairness.threshold)}. Eligible users: ${escape(window.fairness.eligible_user_ids?.join(', ')||'None')} / ${number(window.fairness.compared_user_ids?.length)} compared.</p><p class="hint">${escape(window.fairness.reasons?.join(' ')||'Comparable work and exposure with qualified overlap.')}</p>`:''}<div class="metric-table" tabindex="0" role="region" aria-label="Individual outcomes at ${number(window.population)} users"><table><caption class="sr-only">Individual outcomes at ${number(window.population)} users</caption><thead><tr><th>User / profile</th><th>Completed / sent</th><th>Errors</th><th>Shared-window output</th><th>First answer p95</th><th>Completion p95</th><th>Coverage / outcome</th><th>Request evidence</th></tr></thead><tbody>${(window.users||[]).map(user=>`<tr><th scope="row">${escape(user.user_id)}<small>${escape(user.profile?.startsWith('conversation:')?'Conversation · '+human(user.profile.slice(13)):loadShapeLabel(user.profile))}</small></th><td>${number(user.outcomes?.completed)} / ${number(user.outcomes?.attempted)}</td><td>${number(user.outcomes?.errors)}</td><td>${rate(user.output_tokens_per_second)}<small>${number(user.known_output_tokens)} known tokens · ${number(user.missing_usage_count)} missing usage</small></td><td>${ms(user.latency?.ready_first_answer_ms?.p95)}</td><td>${ms(user.latency?.ready_completion_ms?.p95)}</td><td>${badge(user.status)}<small>${escape(user.coverage?.status)} · ${number(user.coverage?.valid_samples)} / ${number(user.coverage?.required_samples)} valid samples</small>${user.reasons?.length?`<small>${escape(user.reasons.join(' '))}</small>`:''}${user.pending_wait?`<small>Pending admission wait: ${ms(user.pending_wait.wait_ms)} · ${escape(user.pending_wait.status.replaceAll('_',' '))}</small>`:''}</td><td>${user.request_ids?.length?`<details><summary>${counted(user.request_ids.length,'request')}</summary><div class="actions">${user.request_ids.map((id,index)=>`<button type="button" class="text-button" data-request="${escape(id)}">Request ${index+1}</button>`).join(' ')}</div></details>`:'No request dispatched'}${user.conversations?.length?`<details><summary>${counted(user.conversations.length,'conversation')}</summary>${user.conversations.map(item=>`<p>${escape(item.id)} · ${escape(item.mode)} · ${number(item.turns.length)} / ${number(item.planned_turns)} turns. ${escape(item.stop_reason||'Completed')}</p><div class="actions">${item.turns.map((id,index)=>`<button type="button" class="text-button" data-request="${escape(id)}">Turn ${index+1}</button>`).join(' ')}</div>`).join('')}</details>`:''}<details><summary>Timing and coverage</summary><p>Dispatch-to-completion p95: ${ms(user.latency?.dispatch_completion_ms?.p95)}. Local admission wait p95: ${ms(user.latency?.client_wait_ms?.p95)}.</p><p>Late output: ${number(user.late_output_tokens)} known tokens (${number(user.late_missing_usage_count)} missing usage). Partial output: ${number(user.partial_output_tokens)} known tokens (${number(user.partial_missing_usage_count)} missing usage).</p><pre>${escape(JSON.stringify({criteria:user.criteria,coverage:user.coverage,lengths:user.lengths,finish_reasons:user.finish_reasons},null,2))}</pre></details></td></tr>`).join('')}</tbody></table></div></section>`;
+  }).join('')}</section>`;
+}
+function renderPackResults(pack) {
+  const rows=(pack.cases || []).map(item=>{
+    const stages=(item.stages || []).map(stage=>`<div>${number(stage.rate_rps,2)} req/s: ${number(stage.correct)} / ${number(stage.scored)} scored · ${number(stage.valid)} valid<small>${number(stage.offered)} / ${number(stage.planned)} offered · ${number((stage.dropped_local || 0)+(stage.dropped_late || 0))} dropped${!stage.valid||!stage.scored?' · insufficient evidence':''}</small></div>`).join('');
+    const loaded=item.loaded;
+    const evidence=stages || (loaded?.attempted>0?`<div>${badge(loaded.status || 'inconclusive')}<small>${number(loaded.correct)} / ${number(loaded.scored)} scored · ${number(loaded.completed)} valid</small><small>${number(loaded.completed)} / ${number(loaded.attempted)} completed${loaded.completed<loaded.attempted||loaded.scored<loaded.attempted?' · insufficient evidence':''}</small></div>`:'No loaded evidence');
+    return `<tr><td>${escape(item.case_id)}</td><td>${badge(item.quiet?.status || 'inconclusive')}<small>${number(item.quiet?.correct)} / ${number(item.quiet?.scored)} scored · ${number(item.quiet?.valid)} valid</small></td><td>${evidence}</td></tr>`;
+  }).join('');
+  return `<div class="traffic-summary"><h3>Request pack · quiet and loaded evidence</h3><p class="hint">Missing scored completions are insufficient evidence.</p>${pack.control_status?`<p>Quiet control ${badge(pack.control_status)}</p>`:''}</div><div class="metric-table"><table><thead><tr><th>Case</th><th>Quiet</th><th>Loaded · correct / scored, valid</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+function reportConfig(report){return report?.manifest?.config || source.detail?.config || {};}
+function mainFinding(report) {
+  if(userStopped(report))return 'Stopped by you';
+  if(report.abort_reason==='run cancelled')return 'Stopped';
+  const summary=reportSummary(report);if(/could not connect|no checks could run/i.test(summary))return shortReason(summary).summary;
+  const checks=report.checks.filter(c=>c.id!=='baseline'),failed=checks.find(c=>c.status==='fail');
+  if(!checks.length)return 'No checks ran';
+  if(failed){if(failed.metrics?.scored&&failed.metrics.correct<failed.metrics.scored)return `${checkGuide[failed.id]?.name || failed.title}: ${failed.metrics.correct} of ${failed.metrics.scored} correct`;return `${checkGuide[failed.id]?.name || failed.title} failed`;}
+  if(report.abort_reason)return 'Run stopped with partial results';
+  const interrupted=report.observations?.resources?.memory_interrupted_checks || [];
+  const uncertain=checks.find(c=>c.required!==false&&['blocked','inconclusive'].includes(c.status)&&!(c.required===false&&interrupted.some(item=>item.target===c.target&&item.id===c.id)));
+  if(uncertain)return `${checkGuide[uncertain.id]?.name || uncertain.title} is ${uncertain.status}`;
+  if(report.baseline?.status==='fail')return 'A material regression was detected';
+  if(report.baseline?.status==='inconclusive')return 'The baseline comparison is inconclusive';
+  if(checks.some(c=>c.required!==false&&c.status==='skipped'&&!unselectedCheck(c,report)))return 'Some selected checks did not run';
+  if(checks.length&&checks.every(c=>c.status==='skipped'))return 'No checks ran';
+  if(report.overall==='pass')return 'Selected acceptance checks passed';
+  return 'Review the recorded acceptance results';
+}
+function unselectedCheck(check,report) {
+  if(check.status!=='skipped')return false;
+  const configured=reportConfig(report).checks;
+  return Array.isArray(configured)?!configured.includes(check.id):/^Not selected(?: for this run)?\.?$/i.test(check.summary || '');
+}
+function userStopped(report) {
+  const detail=source.detail || {};
+  return [report?.abort_reason,detail.abort_reason,detail.progress?.abort_reason].some(reason=>typeof reason==='string'&&/^cancel(?:l)?ed by user$/i.test(reason));
+}
+function bestKnownCounts(report,detail=source.detail) {
+  for(const source of [report?.observations?.request_counts,detail?.summary?.request_counts,detail?.progress?.request_counts]){
+    const counts=knownCounts(source);if(counts)return counts;
+  }
+  return null;
+}
+function countedRequests(report,detail=source.detail) {
+  return bestKnownCounts(report,detail)?.budget_counted ?? null;
+}
+function resultGuidance(report) {
+  const checks=report.checks.filter(check=>check.id!=='baseline');
+  if(report.overall==='pass'&&checks.some(check=>check.status==='pass')&&checks.every(check=>check.status==='pass'||unselectedCheck(check,report)))return 'The recorded checks met their configured limits. Save a baseline to compare your next change. This result applies to the endpoint and traffic tested here.';
+  return '';
+}
+function keyMetric(check,report){if(check.status==='skipped')return report&&unselectedCheck(check,report)?'Not selected':check.summary || 'No result recorded';const m=check.metrics || {};if(check.id==='gateway_attribution')return `${human(m.state || 'unverified')} · ${number(m.matched_requests || 0)} / ${number(m.observed_requests || 0)} matched`;if(check.id==='load')return counted(m.points?.length||0,'load test');if(check.id==='concurrency'&&m.load_types)return `${counted(Object.values(m.load_types).reduce((total,group)=>total+(group.points?.length || 0),0),'test point')} · ${counted(Object.keys(m.load_types).length,'load type')}`;if(check.id==='cancellation'&&m.cancellation_results)return `Server stopped: ${human(m.cancellation_results.server_stopped.status)} · Answer: ${human(m.cancellation_results.answer.status)}`;if(['context','correctness','json'].includes(check.id)&&m.scored)return `${m.correct} / ${m.scored} correct`;if(check.id==='capacity'&&Object.hasOwn(m,'highest_acceptable_rate_rps'))return m.highest_acceptable_rate_rps==null?'Arrival capacity unconfirmed':`${number(m.highest_acceptable_rate_rps,2)} requests/s ${m.request_pack?.control_status==='fail'?'loaded · quiet failed':'accepted'}`;if(check.id==='capacity'&&m.highest_tested_acceptable_concurrency!=null)return `Concurrency ${m.highest_tested_acceptable_concurrency} accepted`;if(check.id==='first_output')return `${ms(m.first_output_p95_ms)} p95 · ${m.attempted || 0} requests`;if(check.id==='generation')return `${ms(m.p95_ms)} p95 · ${m.attempted || 0} requests`;return m.attempted!=null?`${number(m.attempted)} requests · ${check.target}`:check.target;}
+function timingFailureReason(record,check,report,violations) {
+  if(!violations.has(record.id))return '';
+  if(check.status==='pass')return check.id==='capacity'?'Over limit (stage above accepted rate)':'Over configured limit';
+  const measured=check.id==='capacity'?{...record,first_output_ms:record.arrival_first_output_ms??record.first_output_ms,elapsed_ms:record.arrival_elapsed_ms??record.elapsed_ms}:record;
+  const config=reportConfig(report),limits=report.manifest?.effective_checks?.[check.id]?.limits||{...config.limits,...config.test_options?.[check.id]?.limits};
+  const timings=[['first_token_ms','first_token_ms','TTFT'],['first_output_ms','first_output_ms','first output'],['elapsed_ms','latency_ms','response time'],['max_stream_gap_ms','stream_gap_ms','stream pause']];
+  const reasons=timings.filter(([field,limit])=>(check.id!=='first_output'||field==='first_output_ms')&&(check.id!=='generation'||field!=='first_output_ms')&&Number.isFinite(measured[field])&&Number.isFinite(limits[limit])&&measured[field]>limits[limit])
+    .map(([field,limit,label])=>`${label} ${number(measured[field]/1000,2)} s > ${number(limits[limit]/1000,2)} s`);
+  if(Number.isFinite(record.generation_tokens_per_second)&&Number.isFinite(limits.min_output_tokens_per_second)&&record.generation_tokens_per_second<limits.min_output_tokens_per_second)reasons.push(`generation ${number(record.generation_tokens_per_second,2)} tok/s < ${number(limits.min_output_tokens_per_second,2)} tok/s`);
+  return reasons.length?`Too slow: ${reasons.join(' · ')}`:`Timing limit exceeded: ${shortReason(check.summary).summary}`;
+}
+function inlineAnswerRequests(check,report) {
+  if(check.status==='pass'||unselectedCheck(check,report))return [];
+  return findingRequests(check,report).filter(r=>r.score===false||r.evaluation||r.evaluation_error||['correctness','json','context','tools'].includes(check.id)).slice(0,3);
+}
+function responseSavingNote(record,report) {
+  const text=record.output||'',calls=record.tool_calls||[],policy=reportConfig(report).retention||'failures';
+  if(text&&record.output_chars>[...text].length)return 'Response truncated';
+  if(text||calls.length)return '';
+  if(['failed','timeout','timed_out'].includes(record.status)&&!(record.output_chars>0))return `No response received${record.error?': '+record.error:''}`;
+  if(policy==='none'&&record.valid===false&&record.output_chars===0)return '';
+  if(policy==='none')return 'Response not saved (retention: none)';
+  const omitted=report?.manifest?.storage?.response_bodies_omitted;
+  if(omitted&&(record.output_chars>0||record.valid||record.tool_evaluation))return 'Response not saved (storage limit)';
+  if(omitted&&(record.evaluation?.scorer==='tool'||record.evaluation?.tool_expectation))return 'Response evidence unavailable (storage limit)';
+  if(record.output_chars>0||record.answer_chars>0||(policy==='failures'&&record.valid))return `Response not saved (retention: ${policy})`;
+  return '';
+}
+function requestAnswerDifference(record) {
+  const evaluation=record.evaluation || {},tool=evaluation.tool_expectation;
+  const schema=evaluation.schema ?? evaluation.schema_,rubric=evaluation.rubric;
+  const expected=tool?.expected_calls!=null?{...(tool.expected_content?{text:tool.expected_content.value}:{}),tool_calls:tool.expected_calls}:tool?.expected_content?.value ?? (evaluation.expected_provided===false?undefined:evaluation.expected);
+  const hasExpected=tool?.expected_calls!=null||tool?.expected_content!=null||evaluation.expected_provided===true||(evaluation.expected_provided!==false&&evaluation.expected!==undefined);
+  const requirement=hasExpected?`<strong>Expected:</strong> ${answerExcerpt(expected)}`:schema?`<strong>Schema:</strong> ${answerExcerpt(schema)}`:rubric?`<strong>Rubric:</strong> ${answerExcerpt(rubric)}`:'<strong>Expected:</strong> No fixed answer configured';
+  const received=tool?.expected_calls!=null?{...(record.output?{text:record.output}:{}),tool_calls:record.tool_calls||[]}:record.tool_calls?.length&&!record.output?record.tool_calls:record.output;
+  const note=responseSavingNote(record,source.detail?.report),hasBody=Boolean(record.output||record.tool_calls?.length);
+  const body=hasBody?answerExcerpt(received)+(note?`<small class="hint">${escape(note)}</small>`:''):`<span class="hint">${escape(note||(record.output===undefined?'Open request for response evidence':record.status==='completed'?'Empty response':'No response recorded'))}</span>`;
+  return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span></span>`;
+}
+function renderLoadAcceptance(targets,sectionPrefix='results') {
+  const tested=targets.map((target,index)=>({target,index})).filter(({target})=>target.load_test||target.load_exclusions?.length);
+  if(!tested.length)return '';
+  return `<section id="${sectionPrefix}-load-acceptance" class="comparison-section load-acceptance"><h3>Tested load acceptance</h3>${tested.map(({target,index})=>{
+    const load=target.load_test||{},key=point=>JSON.stringify([point.source||'primary',point.type,point.workload,point.pattern,Boolean(point.bursts)]);
+    const previous=new Map((load.baseline_highest_accepted||[]).map(point=>[key(point),point])),current=new Map((load.current_highest_accepted||[]).map(point=>[key(point),point]));
+    const scopes=new Map((load.points||[]).map(row=>row.current||row.baseline).filter(point=>point&&['concurrent','constant','poisson'].includes(point.pattern)).map(point=>[key(point),point]));
+    for(const point of [...previous.values(),...current.values()])if(!scopes.has(key(point)))scopes.set(key(point),point);
+    const highest=(points,id,point)=>points.has(id)?`${number(points.get(id).value,2)}${point.pattern==='concurrent'?'':' requests/second'}`:'Not established';
+    const pointStatus=point=>{
+      if(!point)return 'Not tested';
+      const status=point.not_run?'Not run':point.cut_short?'Cut short':statusLabels[point.status]||human(point.status||'inconclusive');
+      const samples=[point.dispatched!=null?`${number(point.dispatched)} dispatched`:null,point.required!=null?`${number(point.required)} required`:null].filter(Boolean);
+      const concurrency=[point.server_evidenced_concurrency!=null?`Server concurrency ${number(point.server_evidenced_concurrency,2)}`:null,point.client_mean_inflight!=null?`Client inflight ${number(point.client_mean_inflight,2)}`:null].filter(Boolean);
+      return `${escape(status)}${point.valid!=null?` · ${number(point.valid)} valid`:''}${samples.length?`<small>${escape(samples.join(' · '))}</small>`:''}${concurrency.length?`<small>${escape(concurrency.join(' · '))}</small>`:''}`;
+    };
+    return `<div class="load-acceptance-target"${!load.points?.length?` id="${sectionPrefix}-comparison-load-${index}" tabindex="-1"`:""}><h4>${escape(target.target||target.name||'Target')} ${load.status?badge(load.status):''}</h4>${load.reason?`<p class="hint">${escape(load.reason)}</p>`:''}${[...scopes].map(([id,point])=>`<div class="load-acceptance-highest"><h5>${escape(comparisonLoadLabel({...point,level:null,rate:null}))}</h5><p>Highest accepted ${point.pattern==='concurrent'?'concurrency':'request rate'} (tested) · Baseline: <strong>${highest(previous,id,point)}</strong> · Current: <strong>${highest(current,id,point)}</strong></p></div>`).join('')}${load.points?.length?`<div class="metric-table load-acceptance-table" tabindex="0" role="region" aria-label="${escape(target.target||target.name||'Target')} tested load acceptance"><table><thead><tr><th scope="col">Tested load</th><th scope="col">Baseline</th><th scope="col">Current</th><th scope="col">Change</th><th scope="col">Reason</th></tr></thead><tbody>${load.points.map((row,pointIndex)=>`<tr id="${sectionPrefix}-comparison-load-${index}-${pointIndex}" tabindex="-1"><th scope="row">${escape(comparisonLoadLabel(row.current||row.baseline||{}))}</th><td>${pointStatus(row.baseline)}</td><td>${pointStatus(row.current)}</td><td><strong>${escape(loadAcceptanceChangeLabel(row.acceptance_change,row.status))}</strong></td><td>${escape(row.reason||'')}</td></tr>`).join('')}</tbody></table></div>`:''}${target.load_exclusions?.length?`<div class="load-comparison-exclusions"><h5>Load measurements not compared</h5><ul>${target.load_exclusions.map(row=>`<li><strong>${escape(row.load_point?comparisonLoadLabel(row.load_point):row.scenario||'Tested load')}</strong><span>${escape(row.reason||'')}</span></li>`).join('')}</ul></div>`:''}</div>`;
+  }).join('')}</section>`;
+}
+function renderLogprobResults(value) {
+  const records=source.detail?.report?.requests || [],positions=requestPositions(records),byId=new Map(records.map(record=>[record.id,record]));
+  const requestName=id=>{const record=byId.get(id);return record?`${testLabel(record)} · ${requestIdentity(record,records,undefined,positions)}`:'Request evidence';};
+  const cohorts=[...(value.conditions || []),...(value.cross_conditions || [])];
+  return `<section class="tool-evaluation"><h3>Token probability consistency · ${escape(value.status)}</h3><p>${escape(value.interpretation)}</p><p>Tolerance: ${escape(value.tolerance ?? 'diagnostic')} logprob units · ${number(value.repetitions)} rounds · ${number(value.priming_rounds)} priming rounds</p><div class="metric-table"><table><thead><tr><th>Condition</th><th>Coverage</th><th>Maximum difference</th><th>Token divergence / top-k changes</th><th>Outcome</th></tr></thead><tbody>${cohorts.map(c=>`<tr><td>${(c.levels || [c.level]).map(level=>escape(testLabel({scenario:`consistency_c${level}_${c.shape}`}))).join(' vs ')}</td><td>${c.issued_requests ?? '—'} / ${c.planned_requests ?? '—'} requests<small>${number(c.compared_token_pairs)} token pairs</small></td><td>${escape(c.max_absolute_delta ?? 'unknown')}</td><td>${number(c.token_divergences)} / ${number(c.top_k_membership_changes)}</td><td>${escape(c.status)}</td></tr>`).join('')}</tbody></table></div>${cohorts.flatMap(c=>c.examples || []).map(e=>`<p>${escape(e.kind)} at position ${number(e.position)} · ${escape(e.absolute_delta ?? 'unknown')} ${e.request_ids.map(id=>`<button class="text-button" data-request="${escape(id)}">${escape(requestName(id))}</button>`).join(' ')}</p>`).join('')}</section>`;
+}
+return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderTrafficStages,renderTrafficComparison,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadResults,renderLoadTestResults,renderConcurrentResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults};
+}

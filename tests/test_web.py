@@ -364,7 +364,8 @@ async def test_frontend_assets_require_revalidation_without_losing_validators(tm
 
 @pytest.mark.parametrize("path,expected_text", [
     ("/", "<title>Giraffe · Endpoint checks</title>"),
-    ("/static/app.js", "pass:'✓'"),
+    ("/static/app.js", "Go to…"),
+    ("/static/run-view.mjs", "pass:'✓'"),
 ])
 async def test_frontend_text_assets_use_utf8_with_a_non_utf8_locale(
     tmp_path, monkeypatch, path, expected_text,
