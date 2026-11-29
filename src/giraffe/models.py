@@ -49,7 +49,13 @@ CHECK_NAMES = {
     "consistency": "Answer consistency",
     "tools": "Tool-call correctness",
 }
-LOAD_CHECK_ALIASES = dict.fromkeys(("concurrency", "capacity", "arrivals"), "load")
+LEGACY_CONCURRENT_LOAD_CHECKS = {
+    "fairness": "streaming_fairness",
+    "buckets": "size_matrix",
+    "mixed": "mixed_interference",
+    "token_stress": "token_stress",
+}
+LOAD_CHECK_ALIASES = dict.fromkeys((*LEGACY_CONCURRENT_LOAD_CHECKS, "concurrency", "capacity", "arrivals"), "load")
 CATALOGUE_NAMES = INTERNAL_CHECK_NAMES = CHECK_NAMES
 # These checks compare their own declared workload and evidence.
 SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attribution", "gateway_policy"})
@@ -577,7 +583,7 @@ def migrate_load_test(value):
     value = deepcopy(value)
     notes, warnings, earlier_warnings = [], [], []
     old_checks = list(value.get("checks", []))
-    older = {"fairness", "buckets", "mixed", "token_stress"}.intersection(old_checks)
+    older = set(LEGACY_CONCURRENT_LOAD_CHECKS).intersection(old_checks)
     if older or value.get("concurrent_workloads") is not None or value.get("buckets") is not None:
         value, earlier_notes, earlier_warnings = migrate_concurrent_load(value)
         notes.extend(earlier_notes)
@@ -913,7 +919,7 @@ def migrate_run_limits(value):
                     workload["max_tokens"] = cap
                     notes.append(f"sessions workload {workload.get('name')!r} max_tokens={old} preserved as {cap}, clipped to legacy max_output_tokens={cap}.")
             value["sessions"] = own
-    legacy_load = {"concurrent_workloads", "buckets"}.intersection(value) or set(checks).intersection({"fairness", "buckets", "mixed", "token_stress"})
+    legacy_load = {"concurrent_workloads", "buckets"}.intersection(value) or set(checks).intersection(LEGACY_CONCURRENT_LOAD_CHECKS)
     if "concurrency" in checks and not legacy_load:
         load = value.get("concurrent_load") or {}
         load = load.model_dump(exclude_unset=True) if isinstance(load, BaseModel) else load
@@ -1020,8 +1026,7 @@ def migrate_concurrent_load(value):
     if "test_options" in value:
         _LegacyOptionsInput.model_validate({"test_options": value["test_options"]})
 
-    legacy_checks = {"fairness": "streaming_fairness", "buckets": "size_matrix",
-                     "mixed": "mixed_interference", "token_stress": "token_stress"}
+    legacy_checks = LEGACY_CONCURRENT_LOAD_CHECKS
     checks = value.get("checks")
     legacy = "concurrent_workloads" in value or "buckets" in value or any(c in legacy_checks for c in checks or [])
     options = value.get("test_options") or {}

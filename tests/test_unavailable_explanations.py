@@ -294,11 +294,11 @@ def test_recorded_load_and_legacy_aliases_are_authoritative():
     assert 'not selected' not in rows['drops']['reason']
     facts = WindowFacts(value, {}, value.requests, value.requests, value.requests, [], 1, value.requests)
     assert facts.ran('load')
-    alias_report = issue_report(selected=('access', 'capacity', 'concurrency', 'arrivals'))
+    alias_report = issue_report(selected=('access', 'fairness', 'buckets', 'mixed', 'token_stress', 'capacity', 'concurrency', 'arrivals'))
     facts = WindowFacts(alias_report, {}, alias_report.requests, alias_report.requests, [], [], 1, [])
     hint = facts.checks_flag('load').split()[1].split(',')
     assert hint.count('load') == 1
-    assert not {'capacity', 'concurrency', 'arrivals'}.intersection(hint)
+    assert not {'fairness', 'buckets', 'mixed', 'token_stress', 'capacity', 'concurrency', 'arrivals'}.intersection(hint)
 
 
 @pytest.mark.parametrize('key', ['input_tokens', 'input_throughput', 'input_length', 'total_tokens', 'total_throughput'])
@@ -1181,3 +1181,139 @@ def test_unattributed_cancellation_does_not_prove_run_stop(termination):
     value = report([r], abort_reason=states.STOP_REQUEST_BUDGET, limits_reached=['max_requests'])
     row = summary(value)['metrics']['response_latency']
     assert 'request budget' not in row['reason']
+
+
+@pytest.mark.parametrize('legacy_check,scenario,held,interference', [
+    ('buckets', 'bucket_c2_short_short', True, False),
+    ('fairness', 'fairness_short', True, True),
+    ('mixed', 'mixed_short_c2', True, True),
+    ('token_stress', 'stress_long_input_c2', True, False),
+    ('concurrency', 'load_c2_short_short', True, False),
+    ('capacity', 'traffic_stage_0', False, False),
+    ('arrivals', 'arrival_r2', False, False),
+])
+def test_all_legacy_load_checks_are_recognized_and_never_suggest_legacy_flags(
+    legacy_check, scenario, held, interference
+):
+    from giraffe.models import LOAD_CHECK_ALIASES
+    rows_in = [
+        record('a', start=0, end=500, scenario=scenario, check_ids=[legacy_check],
+               stream=True, timing_schema=1, first_output_ms=20, last_output_ms=400, answer_reads=2),
+        record('b', start=500, end=1000, scenario=scenario, check_ids=[legacy_check],
+               stream=True, timing_schema=1, first_output_ms=25, last_output_ms=450, answer_reads=2),
+    ]
+    config = {'targets': [{'name': 't'}], 'checks': [legacy_check], 'stream': True}
+    if legacy_check == 'arrivals':
+        config['arrivals'] = {'mode': 'steady', 'requests': 2, 'requests_per_second': 2}
+    value = report(rows_in, config=config)
+    value.manifest['effective_checks'] = {legacy_check: {}}
+    perf = build_performance(value)
+    target = perf['targets'][0]
+    assert target['cohorts'][0]['performance_workload'] is True
+    win = target['windows'][0]
+    assert win['check_ids'] == ['load']
+    metrics = target['summaries'][target['default_window']]['metrics']
+    for key in ('goodput', 'offered_rate', 'drops', 'latency_attainment', 'highest_acceptable_rate',
+                'sampled_concurrency', 'decode_interference', 'response_interference', 'workload_occupancy'):
+        assert metrics[key]['cause'] != 'check_not_selected', (legacy_check, key, metrics[key])
+        assert 'not selected' not in metrics[key]['reason'], (legacy_check, key, metrics[key])
+    for row in _all_rows(perf):
+        action = row.get('action') or ''
+        if '--checks ' in action:
+            checks = re.search(r'--checks ([a-z_,]+)', action).group(1).split(',')
+            assert not set(LOAD_CHECK_ALIASES).intersection(checks), (legacy_check, row)
+            assert all(check in CHECK_NAMES for check in checks), (legacy_check, row)
+            assert checks[-1] != 'load', (legacy_check, row)
+    if held:
+        for key in ('offered_rate', 'drops', 'highest_acceptable_rate', 'arrival_first_output', 'arrival_completion'):
+            assert metrics[key]['cause'] == 'not_applicable', (legacy_check, key, metrics[key])
+            assert 'holds a fixed concurrency' in metrics[key]['reason']
+            assert '--checks' not in (metrics[key]['action'] or '')
+        assert metrics['goodput']['cause'] == 'not_configured'
+        assert metrics['latency_attainment']['cause'] == 'not_configured'
+    expected_interference = 'not_applicable' if interference else 'not_configured'
+    assert metrics['decode_interference']['cause'] == expected_interference
+    assert metrics['response_interference']['cause'] == expected_interference
+    # Hints for unselected checks keep canonical 'load', never the legacy id.
+    assert '--checks load,correctness' in metrics['correctness']['action']
+
+
+def test_legacy_arrivals_burst_and_capacity_poisson_preserve_migrated_pattern_and_limits():
+    burst_row = record('a', start=0, end=500, scheduled_ms=0, scenario='arrival_r2', check_ids=['arrivals'],
+                       stream=True, timing_schema=1, first_output_ms=20)
+    burst_report = report(
+        [burst_row],
+        config={'targets': [{'name': 't'}], 'checks': ['arrivals'],
+                'arrivals': {'mode': 'burst', 'requests': 4, 'burst_size': 2, 'interval_seconds': 1},
+                'limits': {'latency_ms': 2000}},
+    )
+    burst_metrics = summary(burst_report)['metrics']
+    assert burst_metrics['offered_rate']['cause'] == 'not_applicable'
+    assert 'Bursts do not define a single steady arrival rate' in burst_metrics['offered_rate']['reason']
+    assert burst_metrics['latency_attainment']['cause'] == 'data_missing'
+
+    burst_no_limits = report(
+        [burst_row],
+        config={'targets': [{'name': 't'}], 'checks': ['arrivals'],
+                'arrivals': {'mode': 'burst', 'requests': 4, 'burst_size': 2, 'interval_seconds': 1}},
+    )
+    assert summary(burst_no_limits)['metrics']['latency_attainment']['cause'] == 'not_configured'
+
+    cap_row = record('c', start=0, end=500, scenario='traffic_stage_0', check_ids=['capacity'],
+                     stream=True, timing_schema=1, first_output_ms=20)
+    cap_report = report(
+        [cap_row],
+        config={'targets': [{'name': 't'}], 'checks': ['capacity'],
+                'traffic': {'arrival': 'poisson', 'rates': [5], 'duration_seconds': 5}},
+    )
+    cap_metrics = summary(cap_report)['metrics']
+    assert 'holds a fixed concurrency' not in cap_metrics['offered_rate']['reason']
+    assert cap_metrics['sampled_concurrency']['cause'] == 'not_applicable'
+
+
+def test_legacy_buckets_with_short_duration_implicit_blocks_and_unknown_check_ids():
+    bucket_row = record('a', start=0, end=500, scenario='bucket_c2_short_short', check_ids=['buckets'],
+                        stream=True, timing_schema=1, first_output_ms=20)
+    # Even when max_duration_seconds=1 causes v2 migration to drop concurrency,
+    # the saved report still reflects that Load ran.
+    short_report = report(
+        [bucket_row],
+        config={'targets': [{'name': 't'}], 'checks': ['access', 'buckets'], 'max_duration_seconds': 1},
+    )
+    short_metrics = summary(short_report)['metrics']
+    assert short_metrics['goodput']['cause'] == 'not_configured'
+    assert 'holds a fixed concurrency' in short_metrics['offered_rate']['reason']
+    assert '--checks access,load,correctness' in short_metrics['correctness']['action']
+
+    # Pre-v2 config with omitted checks and an explicit buckets block.
+    implicit_report = report([record('s', scenario='warm', check_ids=['serving'])],
+                             config={'targets': [{'name': 't'}], 'buckets': {}})
+    implicit_metrics = summary(implicit_report)['metrics']
+    assert implicit_metrics['goodput']['cause'] == 'not_applicable'
+    assert 'Measurement menu' in implicit_metrics['goodput']['action']
+
+    # Unknown historical/retired check IDs never leak into runnable --checks hints.
+    retired_report = report([record('s', scenario='warm', check_ids=['serving'])],
+                            config={'targets': [{'name': 't'}], 'checks': ['serving', 'retired_check']})
+    action = summary(retired_report)['metrics']['goodput']['action']
+    assert '--checks serving,load' in action
+    assert 'retired_check' not in action
+
+
+def test_legacy_combined_buckets_and_capacity_report_keeps_per_cohort_patterns():
+    b_row = record('b', start=0, end=500, scenario='bucket_c2_short_short', check_ids=['buckets'],
+                   stream=True, timing_schema=1, first_output_ms=20)
+    c_row = record('c', start=500, end=1000, scenario='traffic_stage_0', check_ids=['capacity'],
+                   stream=True, timing_schema=1, first_output_ms=20)
+    combined = report(
+        [b_row, c_row],
+        config={'targets': [{'name': 't'}], 'checks': ['buckets', 'capacity'],
+                'traffic': {'arrival': 'poisson', 'rates': [5], 'duration_seconds': 5}},
+    )
+    perf = build_performance(combined)
+    windows = {w['cohort_check']: w['id'] for w in perf['targets'][0]['windows']}
+    bucket_metrics = summary(combined, window=windows['buckets'])['metrics']
+    cap_metrics = summary(combined, window=windows['capacity'])['metrics']
+    assert 'holds a fixed concurrency' in bucket_metrics['offered_rate']['reason']
+    assert 'holds a fixed concurrency' not in cap_metrics['offered_rate']['reason']
+    assert cap_metrics['sampled_concurrency']['cause'] == 'not_applicable'

@@ -17,6 +17,7 @@ import re
 
 from . import states
 from .availability import window_check_ids
+from .models import LOAD_CHECK_ALIASES
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
 
 PERFORMANCE_SCHEMA = 1
@@ -113,7 +114,7 @@ def completion_buckets(records, start_ms, end_ms):
             "partial_bucket_disclosure": "Final bucket uses its actual duration; counts are not requests/s."}
 
 
-_PERFORMANCE_CHECKS = {"load", "concurrency", "capacity", "arrivals", "sessions", "multi_user", "buckets"}
+_PERFORMANCE_CHECKS = {"load", "sessions", "multi_user", *LOAD_CHECK_ALIASES}
 
 _FORMER_CHECK_NAMES = {
     "access": ("Endpoint access",), "serving": ("Invalid responses",),
