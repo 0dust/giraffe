@@ -286,9 +286,8 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
 
 
 def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None, *,
-                      verbose: bool = False, quiet: bool = False, lead_blank: bool = False,
-                      stream: TextIO | None = None) -> None:
-    """Print the summary; ``lead_blank`` separates it from header or progress lines printed before it."""
+                      verbose: bool = False, quiet: bool = False, stream: TextIO | None = None) -> None:
+    """Print the summary; its first line is always the verdict line scripts read."""
     stream = sys.stdout if stream is None else stream
     term = Terminal(stream)
     if quiet:
@@ -304,7 +303,7 @@ def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None
     else:
         json_path, written_html, directory = saved_report_files(json_path, html_path)
         summary = build_run_summary(report, json_path=json_path, html_path=written_html, directory=directory)
-        lines = ([""] if lead_blank else []) + summary_lines(summary, term, verbose=verbose)
+        lines = summary_lines(summary, term, verbose=verbose)
     print(term.render(lines), file=stream)
 
 

@@ -1477,10 +1477,13 @@ def _ci_outputs(report: RunReport, args: argparse.Namespace, report_path: Path |
 
 def _print_result(report: RunReport, json_path: Path, html_path: Path | None,
                   resources: dict, *, verbose: bool = False, quiet: bool = False, after_progress: bool = False) -> None:
-    """``after_progress``: the run printed its header and progress on stderr, so a blank line precedes the summary."""
+    """``after_progress``: the run printed its header and progress on stderr. The blank line that separates them
+    from the summary goes there too, so stdout still starts with the verdict line."""
     from .terminal_summary import print_run_summary
 
-    print_run_summary(report, json_path, html_path, verbose=verbose, quiet=quiet, lead_blank=after_progress)
+    if after_progress and not quiet:
+        _console().write([""])
+    print_run_summary(report, json_path, html_path, verbose=verbose, quiet=quiet)
     if verbose and not quiet:
         _print_memory(resources)
 

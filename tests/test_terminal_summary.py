@@ -393,6 +393,19 @@ def test_blank_lines_separate_warnings_header_progress_and_summary(tmp_path):
     assert lines[first_stage - 1] == "" and lines[first_stage - 2].startswith("  Ctrl-C")
     last_stage = max(i for i, line in enumerate(lines) if re.match(r" +[0-9.]+s  ", line))
     assert lines[last_stage + 1] == "" and lines[last_stage + 2].split("  ")[0] in {"PASS", "FAIL", "INCONCLUSIVE"}
+    # The separating blank line is on stderr; scripts reading stdout get the verdict on line 1.
+    assert result.stderr.endswith("\n\n") and re.match(r"(PASS|FAIL|INCONCLUSIVE)  \S", result.stdout)
+
+
+def test_a_passing_run_prints_its_verdict_on_the_first_line_of_stdout(tmp_path):
+    with FakeEndpoint(mode="healthy") as endpoint:
+        result = subprocess.run(
+            [sys.executable, "-c", "from giraffe.cli import main; raise SystemExit(main())", "run", "--url", endpoint.url,
+             "--model", "fake-model", "--checks", "access", "--output", str(tmp_path / "run")],
+            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"\d+s  ", result.stderr)  # progress was printed before the summary
+    assert result.stdout.startswith("PASS  ")
 
 
 def test_giraffe_report_prints_no_leading_blank_line(tmp_path, capsys):
@@ -590,9 +603,7 @@ def test_real_run_prints_sections_in_order(tmp_path, capsys):
         assert main(["run", "--url", endpoint.url, "--checks", "access,serving", "--output", str(tmp_path / "run")]) == 0
     captured = capsys.readouterr()
     lines = captured.out.splitlines()
-    assert lines[0] == ""  # the header and progress were printed first
-    lines = lines[1:]
-    assert lines[0] == "PASS  Selected acceptance checks passed"
+    assert lines[0] == "PASS  Selected acceptance checks passed"  # the separating blank line went to stderr
     headings = [line for line in lines if line and not line.startswith(" ") and not line.startswith("PASS")]
     assert headings[0] == "Checks" and headings[-2:] == ["Not selected", "Report"]
     assert headings.index("Performance · Warm-up") > headings.index("Checks")

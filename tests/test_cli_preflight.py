@@ -408,8 +408,7 @@ def test_run_surfaces_optional_overall_summary(summary, output_format, tmp_path,
             assert "summary" not in result
     else:
         lines = [line.strip() for line in output.splitlines()]
-        assert lines[0] == "" and lines[1].startswith("BLOCKED  ")  # a blank line follows the header
-        lines = lines[1:]
+        assert lines[0].startswith("BLOCKED  ")  # the blank line after the header is on stderr
         assert lines[1:4] == ["tiny · http://server", "Requests: not recorded for this report", "Stopped: stopped"]
         if summary:
             assert summary in lines[0] or lines[4] == summary
@@ -558,7 +557,7 @@ def test_cli_prints_the_retained_check_summary(policy, retained, tmp_path, monke
     captured = capsys.readouterr()
     saved = json.loads((directory / "report.json").read_text())
     assert " ".join(saved["checks"][0]["summary"].split()) in " ".join(captured.out.split())
-    assert captured.out.startswith("\nFAIL  Answer correctness failed\n")
+    assert captured.out.startswith("FAIL  Answer correctness failed\n")  # the separating blank line is on stderr
     assert "RAM" not in captured.out
     for secret in ["EXPECTED_SECRET", "RECEIVED_SECRET"]:
         assert (secret in captured.out) == retained
