@@ -209,7 +209,7 @@ def test_synthetic_thousand_preserves_full_dataset_and_reconciles():
 def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     from giraffe.reporting import _render, write_report
     from giraffe.cli import load_report
-    from giraffe.performance import cli_summary
+    from giraffe.performance import default_window_summaries
     from giraffe.report_stream import expanded_report_chunks
 
     value = report([record(output="private answer", reasoning="private thought", input_tokens=10, completion_tokens=2, output_tokens=2)])
@@ -224,9 +224,9 @@ def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     assert "private answer" not in json.dumps(saved.performance)
     assert "private thought" not in json.dumps(saved.performance)
     assert all(row["value"] is None or row["state"] in {"measured", "estimated"} for row in summary(saved)["metrics"].values())
-    lines = cli_summary(saved)
-    assert "Request throughput: 1 req/s" in '\n'.join(lines)
-    assert "Not available:" in '\n'.join(lines)
+    entry, = default_window_summaries(saved)
+    assert ("Request throughput", "1 req/s") in entry.rows
+    assert entry.unavailable and all(group.state and group.metrics and group.reason for group in entry.unavailable)
     # The standalone report renders the same KPI as a card, with its unit in
     # separate markup, rather than the Phase A placeholder's CLI-style line.
     rendered = _render(saved)

@@ -11,8 +11,18 @@ STRICT_TRANSITIONS = False
 
 
 # Check / run verdict: report.json overall/checks[].status and CLI JSON outcome (models.Status).
-CHECK_STATUSES: Final = ("pass", "fail", "inconclusive", "skipped", "blocked")
-PROBLEM_STATUSES: Final = frozenset({"fail", "inconclusive", "blocked"})
+CHECK_PASS: Final = "pass"
+CHECK_FAIL: Final = "fail"
+CHECK_INCONCLUSIVE: Final = "inconclusive"
+CHECK_SKIPPED: Final = "skipped"
+CHECK_BLOCKED: Final = "blocked"
+CHECK_STATUSES: Final = (CHECK_PASS, CHECK_FAIL, CHECK_INCONCLUSIVE, CHECK_SKIPPED, CHECK_BLOCKED)
+PROBLEM_STATUSES: Final = frozenset({CHECK_FAIL, CHECK_INCONCLUSIVE, CHECK_BLOCKED})
+# Report check id of the baseline comparison verdict, and request scenarios the CLI names specially.
+CHECK_ID_BASELINE: Final = "baseline"
+SCENARIO_INITIAL: Final = "initial"
+SCENARIO_WARM: Final = "warm"
+PREPARATION_RUNTIME_METRICS_DISCOVERY: Final = "runtime_metrics_discovery"
 EXIT_CODES: Final = {"pass": 0, "fail": 1, "inconclusive": 2, "blocked": 3}
 EXIT_CODE_BLOCKED: Final = EXIT_CODES["blocked"]
 EXIT_CODE_DEFAULT: Final = 2

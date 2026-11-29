@@ -21,7 +21,7 @@ def test_text_and_html_accounting(tmp_path, capsys):
     value = report()
     expected = "Requests: 2 sent · 1 counted toward the limit · 1 exempt · 0 saved observations"
     assert request_count_lines(value) == [expected, "Exempt: 1 restart readiness probe"]
-    _print_result(value, tmp_path / "report.json", None, tmp_path, {}, quiet=True)
+    _print_result(value, tmp_path / "report.json", None, {}, quiet=True)
     assert expected in capsys.readouterr().out
     html = _render(value)
     assert expected in html
@@ -31,8 +31,10 @@ def test_text_and_html_accounting(tmp_path, capsys):
     path.write_text(value.model_dump_json())
     assert main(["report", str(path)]) == 0
     output = capsys.readouterr().out.splitlines()
-    assert output[0] == f"PASS  0 checks passed · 2 requests sent · report: {path}"
-    assert output[1:3] == [expected, "Exempt: 1 restart readiness probe"]
+    assert output[0] == "PASS  No checks ran"
+    assert output[1] == "      " + expected
+    assert "Exempt:" not in "\n".join(output)
+    assert str(path) in "\n".join(output)
 
 
 def test_saved_observations_counts_only_present_measurements():
@@ -52,16 +54,20 @@ def test_saved_observations_counts_only_present_measurements():
 async def test_live_progress_uses_charged_budget_and_forwards_preflight(monkeypatch, capsys):
     async def run(config, *, progress, stop_event, preflight_counts):
         assert preflight_counts == {"local": 1}
-        progress({"target": "local", "scenario": "initial", "completed": 8,
-                  "request_counts": report().observations["request_counts"]})
+        counts = report().observations["request_counts"]
+        progress({"event": "request_started", "target": "local", "scenario": "initial", "completed": 8,
+                  "request_counts": counts})
+        progress({"event": "request_completed", "target": "local", "scenario": "initial", "completed": 8,
+                  "request_counts": counts})
         return report()
 
     monkeypatch.setattr("giraffe.runner.run_suite", run)
+    monkeypatch.setattr("giraffe.terminal_summary.HEARTBEAT_SECONDS", 0)
     config = RunConfig(targets=[Target(name="local", url="http://server", model="tiny")], max_requests=2)
     await _run(config, preflight_counts={"local": 1})
     output = capsys.readouterr().err
-    assert "1 of 2 counted requests · 1 exempt" in output
-    assert "8 of 2" not in output
+    assert "     0.00s    still running · 1 of 2 counted requests" in output
+    assert "8 of 2" not in output and "exempt" not in output
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -199,10 +205,10 @@ def test_report_command_prints_run_summary_with_check_lines(tmp_path, capsys):
     path.write_text(value.model_dump_json())
     assert main(["report", str(tmp_path)]) == 0
     output = capsys.readouterr().out
-    assert output.startswith(f"FAIL  0 checks passed · 2 requests sent · report: {path}\n")
-    assert request_count_lines(value)[0] in output
-    assert "Exempt: 1 restart readiness probe" in output
-    assert "  local / access: fail — No answer." in output
+    assert output.startswith("FAIL  Endpoint response failed\n")
+    assert f"      {request_count_lines(value)[0]}\n" in output
+    assert "Checks · 1 need attention\n  ✗ Endpoint response   No answer.\n" in output
+    assert str(path) in output
 
 
 @pytest.mark.parametrize("html", [False, True])
@@ -215,14 +221,14 @@ def test_report_summary_uses_selected_artifact_path(tmp_path, capsys, html):
         args.extend(["--html", "--output", str(destination)])
     assert main(args) == 0
     expected = destination if html else source
-    assert f"report: {expected}" in capsys.readouterr().out
+    assert str(expected.resolve()) in capsys.readouterr().out
     assert expected.is_file()
 
 
 @pytest.mark.parametrize("counts", [None, {"available": False}, {"available": True, "budget_counted": 1}])
 async def test_cli_progress_omits_count_clause_when_accounting_unknown(monkeypatch, capsys, counts):
     async def run(config, *, progress, stop_event):
-        progress({"target": "local", "scenario": "initial", "budget_used": 99,
+        progress({"event": "request_started", "target": "local", "scenario": "initial", "budget_used": 99,
                   "sent": 101, "budget_exempt": 2, "request_counts": counts})
         return report()
 

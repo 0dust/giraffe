@@ -7,7 +7,10 @@ from pathlib import Path
 
 from . import states
 from .deployment import redact_url
-from .models import CHECK_NAMES, CheckResult, RunReport, known_request_counts, unavailable_request_counts
+from .models import RunReport, known_request_counts, unavailable_request_counts
+from .summary_model import RunSummary, build_run_summary, saved_report_files
+from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
+                           report_files, telemetry_sentences, telemetry_title, unavailable_rows, unselected_hint)
 
 
 _XML_CONTROL = re.compile(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
@@ -17,70 +20,21 @@ def _text(value: object) -> str:
     return _XML_CONTROL.sub("", str(value))
 
 
-def _rows(report: RunReport) -> list[tuple[CheckResult, str, str]]:
-    config = report.manifest.get("config", {})
-    selected = config.get("checks")
-    checks = [check for check in report.checks if check.id != "baseline" and (
-        check.id in selected if isinstance(selected, list)
-        else check.required or check.summary != "Not selected."
-    )]
-    if report.overall == "blocked" and isinstance(selected, list):
-        present = {(check.target, check.id) for check in checks}
-        for target in config.get("targets", []):
-            for check_id in selected:
-                if (target["name"], check_id) not in present:
-                    checks.append(CheckResult(id=check_id, target=target["name"],
-                        title=CHECK_NAMES.get(check_id, check_id), status="blocked",
-                        summary=report.abort_reason or "Run blocked before this check could execute."))
-    overrides: dict[tuple[str, str], tuple[str, str]] = {}
-    baseline = report.baseline or {}
-    for comparison in report.checks:
-        if comparison.id != "baseline" or comparison.status not in states.PROBLEM_STATUSES:
-            continue
-        target_checks = [check for check in checks if check.target == comparison.target]
-        if not target_checks:
-            continue
-        target = next((target for target in baseline.get("targets", [])
-                       if target.get("target") == comparison.target), {})
-        regressed = {row.get("check") for row in target.get("comparisons", []) if row.get("status") == "fail"}
-        for key, check_id, points in (("traffic_capacity", "capacity", "stages"), ("load_test", "load", "points")):
-            if any(row.get("status") == "fail" for row in (target.get(key) or {}).get(points, [])):
-                regressed.add(check_id)
-        affected = [check for check in target_checks if check.id in regressed]
-        # Legacy comparison records may not identify a check. Preserve their
-        # verdict on a real testcase rather than inventing a synthetic check.
-        if not affected:
-            affected = target_checks[:1]
-        for check in affected:
-            overrides[check.target, check.id] = (
-                comparison.status, f"Baseline comparison: {comparison.summary}")
-    rows = []
-    for check in checks:
-        override = overrides.get((check.target, check.id))
-        status, reason = check.status, check.summary
-        if override:
-            if status not in {"fail", "blocked"}:
-                status = override[0]
-            reason += " " + override[1]
-        rows.append((check, status, reason))
-    return rows
-
-
 def write_junit(report: RunReport, path: Path) -> None:
     """Write one testcase per selected target/check, including baseline verdicts."""
-    rows = _rows(report)
+    rows = sorted(build_run_summary(report).checks, key=lambda row: row.position)
 
     def counts(selected):
-        return {"tests": str(len(selected)), "failures": str(sum(status == "fail" for _, status, _ in selected)),
-                "errors": str(sum(status == "blocked" for _, status, _ in selected)),
-                "skipped": str(sum(status in {"skipped", "inconclusive"} for _, status, _ in selected))}
+        return {"tests": str(len(selected)), "failures": str(sum(row.status == states.CHECK_FAIL for row in selected)),
+                "errors": str(sum(row.status == states.CHECK_BLOCKED for row in selected)),
+                "skipped": str(sum(row.status in {states.CHECK_SKIPPED, states.CHECK_INCONCLUSIVE} for row in selected))}
 
     totals = counts(rows)
     # The common Jenkins JUnit XSD does not allow skipped on testsuites.
     root = ET.Element("testsuites", {key: value for key, value in totals.items() if key != "skipped"})
     targets = {target.get("name"): target for target in report.manifest.get("config", {}).get("targets", [])}
-    for target_name in dict.fromkeys(check.target for check, _, _ in rows):
-        selected = [row for row in rows if row[0].target == target_name]
+    for target_name in dict.fromkeys(row.target for row in rows):
+        selected = [row for row in rows if row.target == target_name]
         suite = ET.SubElement(root, "testsuite", {"name": _text(target_name), **counts(selected)})
         properties = ET.SubElement(suite, "properties")
         target = targets.get(target_name, {})
@@ -100,15 +54,19 @@ def write_junit(report: RunReport, path: Path) -> None:
             for name in ("sent", "budget_counted", "budget_exempt", "saved_observations"):
                 ET.SubElement(properties, "property", name=f"requests.{name}",
                               value=_text(target_counts[name]))
-        for check, status, reason in selected:
-            case = ET.SubElement(suite, "testcase", name=_text(check.id), classname=_text(check.target))
-            if status in {"fail", "blocked"}:
-                element = ET.SubElement(case, "failure" if status == "fail" else "error",
-                                        message=_text(reason), type="GiraffeCheckFailure" if status == "fail" else "GiraffeBlocked")
-                element.text = _text(reason)
-            elif status in {"skipped", "inconclusive"}:
-                ET.SubElement(case, "skipped").text = _text(reason)
-            ET.SubElement(case, "system-out").text = "Title: " + _text(check.title)
+        for row in selected:
+            # Id and target are the stable identity CI history keys on; the display name is a property.
+            case = ET.SubElement(suite, "testcase", name=_text(row.id), classname=_text(row.target))
+            ET.SubElement(ET.SubElement(case, "properties"), "property", name="title", value=_text(row.name))
+            if row.status in {states.CHECK_FAIL, states.CHECK_BLOCKED}:
+                failed = row.status == states.CHECK_FAIL
+                element = ET.SubElement(case, "failure" if failed else "error", message=_text(row.finding),
+                                        type="GiraffeCheckFailure" if failed else "GiraffeBlocked")
+                element.text = _text(row.finding)
+            elif row.status in {states.CHECK_SKIPPED, states.CHECK_INCONCLUSIVE}:
+                ET.SubElement(case, "skipped").text = _text(row.finding)
+            if row.baseline_note:
+                ET.SubElement(case, "system-out").text = _text(row.baseline_note)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(root)
@@ -116,52 +74,70 @@ def write_junit(report: RunReport, path: Path) -> None:
 
 
 def _md(value: object, *, table_cell: bool = False) -> str:
-    text = _text(value).replace("\r", " ").replace("\n", " ").replace("`", r"\`")
-    text = re.sub(r"^(\s*)([#>*_~+\-\[!])", r"\1\\\2", text)
+    """Markdown-safe text: no raw HTML, no line breaks, no accidental block syntax."""
+    text = _text(value).replace("\r", " ").replace("\n", " ").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("`", r"\`")
+    text = re.sub(r"^(\s*)([#*_~+\-\[!])", r"\1\\\2", text)
     text = re.sub(r"^(\s*\d{1,9})([.)])(?=\s)", r"\1\\\2", text)
     return text.replace("|", r"\|") if table_cell else text
 
 
-def _baseline_delta(report: RunReport) -> str:
-    baseline = report.baseline
-    if not baseline:
-        return "Baseline delta: not requested."
-    changes = []
-    for target in baseline.get("targets", []):
-        for row in target.get("comparisons", []):
-            worsening = row.get("worsening")
-            if not isinstance(worsening, (int, float)) or row.get("status") not in {"pass", "fail"}:
-                continue
-            worsening = worsening or 0.0
-            unit = "percentage points" if row.get("change_unit") == "percentage_points" else "%"
-            changes.append(f"{target.get('target', '')}/{row.get('check', '')} "
-                           f"{row.get('metric', '')}: {worsening:+.3g} {unit} worsening")
-        for key, label in (("traffic_capacity", "traffic rate"), ("load_test", "tested load")):
-            comparison = target.get(key) or {}
-            if comparison:
-                changes.append(f"{target.get('target', '')} {label}: {comparison.get('status', 'inconclusive')}")
-    detail = "; ".join(changes[:8]) or "no comparable metric delta"
-    if len(changes) > 8:
-        detail += f"; {len(changes) - 8} more in the report"
-    return f"Baseline delta vs {baseline.get('name') or baseline.get('run_id', 'unknown')}: {baseline.get('status', 'inconclusive')}; {detail}."
+def _md_lines(summary: RunSummary) -> list[str]:
+    """Markdown for exactly the sections the terminal shows by default, in the same order."""
+    lines = [f"## {_md(summary.status.upper())} · {_md(summary.headline)}", ""]
+    details = [identity(summary), *summary.request_lines[:1]]
+    if summary.abort_reason:
+        details.append(f"Stopped: {summary.abort_reason}")
+    if summary.note and summary.note != summary.headline:
+        details.append(summary.note)
+    for line in filter(None, details):
+        lines.extend([_md(line), ""])
+    for target in summary.targets:
+        selected = [check for check in summary.checks if check.target == target]
+        if selected:
+            lines.extend([f"### {_md(checks_title(summary, target))}", "", "| Check | Result | Finding |", "| --- | --- | --- |"])
+            lines.extend(f"| {_md(check.name, table_cell=True)} | {_md(check.status, table_cell=True)} | "
+                         f"{_md(check.finding, table_cell=True)} |" for check in selected)
+            lines.append("")
+    for target in summary.targets:
+        found = [item for item in summary.optional if item.target == target]
+        if found:
+            lines.extend([f"### {_md(optional_title(summary, target))}", ""])
+            lines.extend(f"- {_md(item.name + ': ' + item.reason if item.reason else item.name)}" for item in found)
+            lines.extend(["", _md(OPTIONAL_NOTE), ""])
+    for block in summary.performance:
+        lines.extend([f"### {_md(performance_title(summary, block))}", "", "| Metric | Value |", "| --- | --- |"])
+        lines.extend(f"| {_md(label, table_cell=True)} | {_md(value, table_cell=True)} |" for label, value in block.rows)
+        if block.unavailable:
+            lines.extend(["", "| State | Metrics | Why, and what to try next |", "| --- | --- | --- |"])
+            lines.extend(f"| {_md(state, table_cell=True)} | {_md(', '.join(metrics), table_cell=True)} | "
+                         f"{'<br>'.join(_md(hint, table_cell=True) for hint in hints)} |"
+                         for state, metrics, hints in unavailable_rows(block))
+        lines.append("")
+    for extra in summary.sections:
+        title, section_lines = extra_section(summary, extra)
+        lines.extend([f"### {_md(title)}", ""])
+        lines.extend(f"{'  ' * depth}- {_md(text)}" for depth, text in section_lines)
+        lines.append("")
+    for target in summary.targets:
+        if target in summary.telemetry:
+            lines.extend([f"### {_md(telemetry_title(summary, target))}", ""])
+            lines.extend(f"- {_md(sentence)}" for sentence in telemetry_sentences(summary.telemetry[target]))
+            lines.append("")
+    if summary.unselected:
+        names = ", ".join(f"{name} ({check_id})" for check_id, name in summary.unselected)
+        lines.extend(["### Not selected", "", _md(names), "", _md(unselected_hint(summary)), ""])
+    if files := report_files(summary):
+        lines.extend(["### Report", ""])
+        lines.extend(f"- {label}: {_md(value)}" for label, value in files)
+        lines.append("")
+    return lines
 
 
 def write_summary_md(report: RunReport, path: Path, report_path: Path | None) -> None:
     """Write a concise summary suitable for GitHub step summaries and comments."""
-    from .reporting import request_count_lines
-
-    lines = [f"## Giraffe: **{_md(report.overall.upper())}**", "", f"Run: {_md(report.run_id)}", ""]
-    for line in request_count_lines(report):
-        lines.extend([_md(line), ""])
-    lines.extend(["| Target | Check | Verdict | Reason |", "| --- | --- | --- | --- |"])
-    for check, status, reason in _rows(report):
-        lines.append(f"| {_md(check.target, table_cell=True)} | {_md(check.id, table_cell=True)} | "
-                     f"{_md(status, table_cell=True)} | {_md(reason, table_cell=True)} |")
-    if report.abort_reason:
-        lines.extend(["", "Reason: " + _md(report.abort_reason)])
-    report_line = (f"Report: {_md(report_path)}" if report_path is not None
-                   else "No report (run blocked before start)")
-    lines.extend(["", _md(_baseline_delta(report)), "", report_line, ""])
+    json_path, html_path, directory = saved_report_files(report_path)
+    lines = _md_lines(build_run_summary(report, json_path=json_path, html_path=html_path, directory=directory))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")

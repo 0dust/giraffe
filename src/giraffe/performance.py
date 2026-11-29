@@ -12,6 +12,7 @@ retain all observations, including failures. Rendering/decimation belongs to UI.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 import math
 import re
 
@@ -1082,37 +1083,55 @@ def refresh_performance(report, *, force=False):
     return report
 
 
-def cli_summary(report):
+@dataclass(frozen=True)
+class UnavailableKpis:
+    """KPIs without a value that share one state and one explanation."""
+    state: str  # display state, e.g. "not measured"; "unavailable" when a shared precondition spans states
+    metrics: list[str]  # KPI labels
+    reason: str | None  # why they have no value
+    action: str | None  # what to try next
+    shared: bool = False  # the window-level precondition explains every one of them
+
+
+@dataclass(frozen=True)
+class DefaultWindowSummary:
+    """One target's default measurement window as the terminal and CI summaries show it."""
+    target: str
+    window: str
+    workload_label: str | None
+    rows: list[tuple[str, str]]  # KPI label, "value unit"
+    unavailable: list[UnavailableKpis]  # shared precondition first, then one group per state and explanation
+
+
+def _state_text(state):
+    return (state or "unavailable").replace("_", " ")
+
+
+def default_window_summaries(report) -> list[DefaultWindowSummary]:
     performance = report.performance or build_performance(report)
-    lines = []
+    entries = []
     for entry in performance["available_targets"]:
         target = (performance if entry["target"] == performance["selected_target"] else
                   build_performance(report, target=entry["target"]))["targets"][0]
         wid = target["default_window"]
         summary = target["summaries"][wid]
-        rows = summary["metrics"]
-        available, unavailable, shared = [], [], []
         availability = summary.get("availability")
+        window = next((item for item in target["windows"] if item["id"] == wid), {})
+        rows, shared, groups = [], [], {}
         for key in KPI_IDS:
-            row = rows[key]
+            row = summary["metrics"][key]
             if row["value"] is not None:
-                available.append(f"{row['label']}: {row['value']:.3g} {row['unit']}" + (" (estimate)" if row["state"] == "estimated" else ""))
-            elif availability and all(row.get(field) == availability.get(field)
-                                      for field in ("cause", "reason", "action")):
+                rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (" (estimate)" if row["state"] == "estimated" else "")))
+            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
                 shared.append(row)
             else:
-                unavailable.append(f"    {row['label']}: {row['state'].replace('_', ' ')} - {row['reason']}"
-                                   + (f" Next: {row['action']}" if row.get("action") else ""))
+                group = (_state_text(row["state"]), row.get("reason"), row.get("action"))
+                groups.setdefault(group, []).append(row["label"])
+        unavailable = [UnavailableKpis(state, labels, reason, action) for (state, reason, action), labels in groups.items()]
         if shared:
-            labels = ", ".join(row["label"] for row in shared)
-            states = {row["state"] for row in shared}
-            state = next(iter(states)).replace("_", " ") if len(states) == 1 else "unavailable"
-            unavailable.insert(0, f"    {labels}: {state} - {availability['reason']}"
-                               + (f" Next: {availability['action']}" if availability.get("action") else ""))
-        lines.append(f"Performance · {target['target']} · {wid}")
-        if available:
-            lines.append("  " + " · ".join(available))
-        if unavailable:
-            lines.append("  Not available:")
-            lines.extend(unavailable)
-    return lines
+            row_states = {row["state"] for row in shared}
+            state = _state_text(next(iter(row_states))) if len(row_states) == 1 else "unavailable"
+            unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared], availability.get("reason"),
+                                                  availability.get("action"), shared=True))
+        entries.append(DefaultWindowSummary(target["target"], wid, window.get("workload_label"), rows, unavailable))
+    return entries

@@ -6,6 +6,7 @@ import pytest
 
 from giraffe.ci_output import write_junit, write_summary_md
 from giraffe.models import CheckResult, RunReport
+from tests.summary_fixtures import check as make_check, report as make_report_with
 
 
 def report() -> RunReport:
@@ -40,7 +41,7 @@ def test_junit_schema_counts_identity_reasons_and_url_redaction(tmp_path):
     assert cases[1].find("failure").get("message") == "Invalid <JSON> & syntax"
     assert cases[2].find("skipped").text == "No comparable samples"
     properties = {p.get("name"): p.get("value") for p in suite.findall("properties/property")}
-    assert cases[0].find("system-out").text == "Title: Endpoint access"
+    assert cases[0].find("system-out") is None
     assert properties == {"model": "test-model", "url":
                           "https://[::1]:8000/v1[redacted]", "run_id": "run-123", "requests.available": "false"}
     assert all(secret not in path.read_text() for secret in ("user", "p'ass", "SECRET", "TOKEN"))
@@ -62,7 +63,7 @@ def test_junit_status_mapping_and_legacy_selection(tmp_path, status, element):
     assert "\x00" not in path.read_text()
 
 
-def test_baseline_regression_fails_its_selected_check_without_extra_testcase(tmp_path):
+def test_baseline_regression_annotates_its_selected_check_without_changing_its_status(tmp_path):
     source = report()
     source.overall = "fail"
     source.checks[1].status = "pass"
@@ -76,16 +77,16 @@ def test_baseline_regression_fails_its_selected_check_without_extra_testcase(tmp
     write_junit(source, path)
     cases = ET.parse(path).getroot().findall("testsuite/testcase")
     assert len(cases) == 4
-    assert "baseline" in cases[0].find("failure").get("message").lower()
+    assert cases[0].find("failure") is None
+    assert "baseline" in cases[0].find("system-out").text.lower()
     assert cases[1].find("failure") is None
     summary = tmp_path / "summary.md"
     write_summary_md(source, summary, Path("runs/run-123/report.html"))
     text = summary.read_text()
-    assert "**FAIL**" in text
-    assert "Baseline delta" in text and "before" in text and "10" in text
-    assert "percentage points" in text
+    assert text.startswith("## FAIL · ")
+    assert "### Baseline comparison vs " in text and "Baseline delta" not in text
     assert "runs/run-123/report.html" in text
-    assert "Not selected" not in text
+    assert "### Not selected\n\nContext recall (context)" in text
 
 
 def test_equal_baseline_rates_do_not_print_negative_zero(tmp_path):
@@ -96,7 +97,7 @@ def test_equal_baseline_rates_do_not_print_negative_zero(tmp_path):
     path = tmp_path / "summary.md"
     write_summary_md(source, path, None)
     assert "-0 percentage points" not in path.read_text()
-    assert "+0 percentage points" in path.read_text()
+    assert "Baseline delta" not in path.read_text()
 
 
 @pytest.mark.parametrize('status,element', [('blocked', 'error'), ('fail', 'failure')])
@@ -119,10 +120,10 @@ def test_inconclusive_baseline_preserves_current_error_or_failure(tmp_path, stat
                            'errors': str(int(status == 'blocked'))}
     case, = root.findall('testsuite/testcase')
     assert case.find('skipped') is None
-    reason = current.checks[0].summary + ' Baseline comparison: ' + comparison.summary
-    assert case.find(element).get('message') == reason
+    assert case.find(element).get('message') == current.checks[0].summary
+    assert case.find('system-out').text == 'Baseline comparison: ' + comparison.summary
     write_summary_md(compared, summary, tmp_path / 'report.json')
-    assert f'| local | correctness | {status} | {reason} |' in summary.read_text()
+    assert f'| Answer correctness | {status} | {current.checks[0].summary} |' in summary.read_text()
 
 
 def test_legacy_baseline_failure_and_markdown_escaping(tmp_path):
@@ -134,12 +135,12 @@ def test_legacy_baseline_failure_and_markdown_escaping(tmp_path):
     path = tmp_path / "junit.xml"
     write_junit(source, path)
     case = ET.parse(path).getroot().find("testsuite/testcase")
-    assert "Legacy baseline regression" in case.find("failure").get("message")
+    assert case.find("failure") is None
+    assert "Legacy baseline regression" in case.find("system-out").text
     summary = tmp_path / "nested" / "summary.md"
     write_summary_md(source, summary, Path("runs/report.json"))
     text = summary.read_text()
-    assert "\\|" in text and "<script>" in text
-    assert "&lt;" not in text and "&gt;" not in text
+    assert "\\|" in text and "<script>" not in text and "&lt;script&gt;" in text
     assert "SECRET" not in text
 
 
@@ -158,9 +159,9 @@ def test_junit_common_xsd_shape(tmp_path):
         for case in suite.findall('testcase'):
             assert {'name', 'classname'} <= case.attrib.keys()
             assert set(case.attrib) <= {'name', 'classname', 'assertions', 'time', 'status'}
-            order = {'skipped': 0, 'error': 1, 'failure': 2, 'system-out': 3, 'system-err': 4}
+            order = {'properties': -1, 'skipped': 0, 'error': 1, 'failure': 2, 'system-out': 3, 'system-err': 4}
             assert [order[c.tag] for c in case] == sorted(order[c.tag] for c in case)
-            assert case.find('properties') is None
+            assert [(p.get('name'), bool(p.get('value'))) for p in case.findall('properties/property')] == [('title', True)]
             for skipped in case.findall('skipped'):
                 assert not skipped.attrib and skipped.text
 
@@ -176,8 +177,8 @@ def test_junit_target_properties_are_unambiguous(tmp_path):
     for suite in suites:
         properties = {p.get('name'): p.get('value') for p in suite.findall('properties/property')}
         cases = suite.findall('testcase')
-        assert len({case.get('classname') for case in cases}) == 1
-        if cases[0].get('classname') == 'other':
+        assert len({case.get('classname').split('.')[0] for case in cases}) == 1
+        if cases[0].get('classname').startswith('other.'):
             assert properties['model'] == 'second' and properties['url'] == 'http://other/v1'
 
 
@@ -199,15 +200,14 @@ def test_markdown_summary_preserves_comparisons_and_escapes_by_context(tmp_path)
     path = tmp_path / 'summary.md'
     write_summary_md(source, path, Path('runs/a|b/report.json'))
     text = path.read_text()
-    assert r'| local | access | pass | \# correctness 0.0% < allowed 100.0% > reference & stable \| \`limit\` |' in text
-    assert 'Run: run|one' in text
-    assert r'Reason: \- partial < > & | \`reason\`' in text
-    assert 'Report: runs/a|b/report.json' in text
-    assert all(entity not in text for entity in ('&lt;', '&gt;', '&amp;'))
+    assert r'| Endpoint response | pass | \# correctness 0.0% &lt; allowed 100.0% &gt; reference &amp; stable \| \`limit\` |' in text
+    assert 'run|one' not in text  # the terminal summary does not show the run id either
+    assert r'Stopped: - partial &lt; &gt; &amp; | \`reason\`' in text
+    assert f"JSON: {Path('runs/a|b/report.json').resolve()}" in text
 
 
 @pytest.mark.parametrize('reason,escaped', [
-    ('> quoted', r'\> quoted'), ('* item', r'\* item'),
+    ('> quoted', r'&gt; quoted'), ('* item', r'\* item'),
     ('1. item', r'1\. item'), ('``code``', r'\`\`code\`\`'),
 ])
 def test_markdown_summary_escapes_leading_controls(tmp_path, reason, escaped):
@@ -215,7 +215,7 @@ def test_markdown_summary_escapes_leading_controls(tmp_path, reason, escaped):
     source.checks[0].summary = reason
     path = tmp_path / 'summary.md'
     write_summary_md(source, path, None)
-    assert f'| local | access | pass | {escaped} |' in path.read_text()
+    assert f'| Endpoint response | pass | {escaped} |' in path.read_text()
 
 
 @pytest.mark.parametrize("complete", [True, False])
@@ -237,8 +237,9 @@ def test_request_accounting_in_ci_artifacts(tmp_path, complete):
     }
     summary = tmp_path / "summary.md"
     write_summary_md(source, summary, None)
-    for line in request_count_lines(source):
-        assert line in summary.read_text()
+    # Like the terminal, the summary carries the headline count line; the exempt breakdown is a verbose detail.
+    assert request_count_lines(source)[0] in summary.read_text()
+    assert "Exempt:" not in summary.read_text()
     assert ("(recovered; may be incomplete)" in summary.read_text()) is not complete
 
 
@@ -289,3 +290,13 @@ def test_junit_does_not_invent_missing_target_counts(tmp_path):
              for item in ET.parse(path).getroot().findall("testsuite/properties/property")
              if item.get("name").startswith("requests.")}
     assert props == {"requests.available": "false", "requests.complete": "true"}
+
+
+def test_markdown_and_junit_name_checks_from_the_same_model(tmp_path):
+    source = make_report_with([make_check("correctness", "fail", "Wrong answer"), make_check("access", "pass")], overall="fail")
+    markdown, junit = tmp_path / "summary.md", tmp_path / "junit.xml"
+    write_summary_md(source, markdown, None)
+    write_junit(source, junit)
+    titles = [case.find("properties/property").get("value") for case in ET.parse(junit).findall(".//testcase")]
+    assert titles == ["Answer correctness", "Endpoint response"]
+    assert all(f"| {title} |" in markdown.read_text() for title in titles)

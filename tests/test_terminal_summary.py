@@ -1,0 +1,594 @@
+"""The terminal, Markdown and JUnit views of a run come from one summary model."""
+import json
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from giraffe import states
+from giraffe.ci_output import write_junit, write_summary_md
+from giraffe.cli import _print_result, _say, _warn, main
+from giraffe.display_format import display_width, elapsed, number
+from giraffe.models import CHECK_NAMES, CheckResult, RunConfig, RunReport
+from giraffe.summary_model import build_run_summary, run_headline
+from giraffe.terminal_summary import (Console, ProgressLines, Terminal, aligned_rows, run_header_lines,
+                                      summary_lines, wrap)
+from tests.fake_endpoint import FakeEndpoint
+from tests.summary_fixtures import (Stream, baseline_regression_report, check, full_report, render_summary, report,
+                                    with_unavailable_probe)
+from tests.test_ux_results import run_render_checks
+
+ESCAPE = "\x1b"
+HOSTILE = "bad\x1b]0;PWNED\x07\x1b[2J text\x9b31m"
+
+
+def progress_console(config, clock=None, **options):
+    """A ProgressLines writing to a list after a header line, and that list."""
+    lines = []
+    console = Console(Terminal(Stream(), {}), lambda text: lines.extend(text.split("\n")), Stream())
+    console.write(["Giraffe · header"])
+    return ProgressLines(console, config, clock=clock, **options), lines
+
+
+class Clock:
+    now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+# --- layout primitives ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("width", [60, 100, 120])
+def test_prose_wraps_with_hanging_indent_and_never_splits_paths(width):
+    path = "/very/" + "long/" * 30 + "report.json"
+    lines = wrap(f"Finding {path} " + "word " * 60, width, "      ", "        ")
+    assert all(display_width(line) <= width for line in lines if path not in line)
+    assert any(path in line for line in lines)
+    assert lines[0].startswith("      F") and all(line.startswith("        ") for line in lines[1:])
+
+
+def test_width_is_clamped(monkeypatch):
+    for columns, expected in (("20", 60), ("500", 120), ("90", 90)):
+        monkeypatch.setenv("COLUMNS", columns)
+        assert Terminal(Stream()).width == expected
+
+
+def test_wrapping_and_alignment_count_display_columns(monkeypatch):
+    finding = "日本語のテキスト 😀 " * 12
+    value = report([check("access", "pass", finding), check("serving", "pass", "plain")])
+    text, term = render_summary(value, monkeypatch=monkeypatch, width=60)
+    rows = [line for line in text.splitlines() if re.match(r"  ✓ ", line)]
+    assert rows and all(display_width(line) <= 60 for line in text.splitlines() if "日本語" in line)
+    continuation = [line for line in text.splitlines() if "日本語" in line and not line.startswith("  ✓")]
+    assert continuation and all(display_width(line[:len(line) - len(line.lstrip())]) == 24 for line in continuation)
+    assert display_width("日本") == 4 and display_width("é") == 1
+    assert aligned_rows(term, [("日本", "x"), ("ab", "y")])[1].index("y") == 2 + 4 + 3
+
+
+@pytest.mark.parametrize("tty,env,colored", [
+    (False, {"TERM": "xterm"}, False), (True, {"TERM": "xterm", "NO_COLOR": "1"}, False),
+    (True, {"TERM": "dumb"}, False), (True, {"TERM": "xterm"}, True), (True, {"TERM": "xterm", "NO_COLOR": ""}, True),
+])
+def test_colour_only_for_a_capable_tty(tty, env, colored):
+    term = Terminal(Stream(tty), env)
+    value = report([check("access", "pass"), check("serving", "fail")], overall="fail")
+    summary = build_run_summary(value, json_path=Path("/r/report.json"), directory=Path("/r"))
+    assert (ESCAPE in term.render(summary_lines(summary, term))) is colored
+
+
+def test_ascii_fallback_for_streams_that_cannot_encode_glyphs():
+    assert Terminal(Stream(encoding="ascii"), {}).render(["✓ ✗ – a · b →"]) == "+ x - a . b ->"
+    assert Terminal(Stream(encoding="utf-8"), {}).render(["✓ · →"]) == "✓ · →"
+
+
+# --- hostile text --------------------------------------------------------------------------------
+
+def assert_inert(text):
+    assert ESCAPE not in text and "\x07" not in text and "\x9b" not in text
+    assert "\\x1b" in text
+
+
+@pytest.mark.parametrize("tty", [False, True])
+def test_terminal_controls_in_server_text_never_reach_the_stream(tty, tmp_path, monkeypatch):
+    value = report([check("access", "fail", f"Finding {HOSTILE}")], overall="fail",
+                   abort_reason=f"stopped {HOSTILE}", observations={"summary": f"note {HOSTILE}"})
+    text, term = render_summary(value, tty=tty, monkeypatch=monkeypatch, directory=tmp_path / f"run{HOSTILE}",
+                                html=tmp_path / f"run{HOSTILE}" / "report.html")
+    assert "PWNED" in text
+    plain = Terminal(Stream(), {"TERM": "xterm"}).render(["x" + HOSTILE])
+    assert_inert(plain)
+    assert not re.search(r"\x1b\](?!8;;)", text) and "\x1b[2J" not in text
+    # Only styling and hyperlinks that Terminal itself wrote survive on a TTY.
+    stripped = re.sub(r"\x1b\[[0-9;]*m|\x1b\]8;;[^\x1b]*\x1b\\", "", text)
+    assert ESCAPE not in stripped and "\x07" not in stripped
+
+
+def test_progress_titles_and_warnings_are_neutralised(monkeypatch, capsys):
+    config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}])
+    progress, lines = progress_console(config, verbose=True)
+    progress({"event": "request_started", "target": "local", "scenario": f"scenario{HOSTILE}", "elapsed_seconds": 1})
+    assert lines and all(ESCAPE not in line and "\x07" not in line for line in lines) and "\\x1b" in lines[-1]
+    _warn(f"Server says {HOSTILE}")
+    _say(f"Using model {HOSTILE} (only model served)")
+    assert_inert(capsys.readouterr().err)
+
+
+def test_markdown_does_not_pass_raw_html(tmp_path):
+    value = report([check("access", "fail", "<img src=x onerror=alert(1)> <details> & more")], overall="fail",
+                   abort_reason="<script>x</script>")
+    path = tmp_path / "summary.md"
+    write_summary_md(value, path, tmp_path)
+    text = path.read_text()
+    assert "<img" not in text and "<details" not in text and "<script" not in text
+    assert "&lt;img src=x onerror=alert(1)&gt; &lt;details&gt; &amp; more" in text
+
+
+# --- structure and content ----------------------------------------------------------------------
+
+def test_sections_are_ordered_and_separated_by_one_blank_line(monkeypatch):
+    value = with_unavailable_probe(report([check("access", "pass"), check("serving", "pass"),
+                                           check("json", "skipped", "Not selected.")], selected=["access", "serving"]))
+    value.observations["targets"]["local"]["serving_telemetry"] = {"snapshots": [{"status": "endpoint_absent"}]}
+    text, _ = render_summary(value, monkeypatch=monkeypatch)
+    headings = [line for line in text.splitlines() if line and not line.startswith((" ", "PASS"))]
+    assert headings == ["Checks", "Optional measurements unavailable", "Performance · No requests", "Serving telemetry",
+                        "Not selected", "Report"]
+    assert "\n\n\n" not in text and not text.endswith("\n")
+    assert text.splitlines()[:2] == ["PASS  Selected acceptance checks passed", "      tiny · http://local/v1 · 5.5s"]
+
+
+def test_attention_checks_come_first_with_ui_names(monkeypatch):
+    value = report([check("access", "pass"), check("serving", "skipped"), check("first_output", "inconclusive"),
+                    check("correctness", "fail"), check("json", "blocked")], overall="fail",
+                   selected=["access", "serving", "first_output", "correctness", "json"])
+    text, _ = render_summary(value, monkeypatch=monkeypatch)
+    names = [re.match(r"  \S (.+?)   ", line)[1].strip() for line in text.splitlines() if re.match(r"  [✓✗!–] ", line)]
+    assert names == ["Answer correctness", "JSON correctness", "First answer", "Response validity", "Endpoint response"]
+    assert "Checks · 4 need attention" in text
+
+
+def test_single_target_has_no_prefixes_and_multiple_targets_get_blocks(monkeypatch):
+    single, _ = render_summary(report([check("access", "pass")]), monkeypatch=monkeypatch)
+    assert "local /" not in single and "Checks · local" not in single
+    two = report([check("access", "pass"), CheckResult(id="access", target="other", title="Access", status="fail", summary="No.")],
+                 overall="fail", targets=("local", "other"))
+    text, _ = render_summary(two, monkeypatch=monkeypatch)
+    assert "Checks · local\n" in text and "Checks · other · 1 need attention\n" in text
+    assert text.splitlines()[1].strip() == "2 targets · 5.5s"
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_not_selected_has_one_definition_everywhere(configured, tmp_path, monkeypatch):
+    """Config decides when it lists checks; otherwise the summary text does, exactly as the run page does."""
+    skipped = [check("json", "skipped", "Not selected for this run."), check("gpu", "skipped", "Not selected.")]
+    value = report([check("access", "pass"), *skipped], selected=["access"] if configured else None)
+    if not configured:
+        del value.manifest["config"]["checks"]
+    unselected = {"json", "gpu"} if configured else {"json"}
+    summary = build_run_summary(value)
+    assert {check_id for check_id, _ in summary.unselected} == unselected
+    assert {line.id for line in summary.checks} == ({"access"} if configured else {"access", "gpu"})
+    junit, markdown = tmp_path / "junit.xml", tmp_path / "summary.md"
+    write_junit(value, junit)
+    write_summary_md(value, markdown, None)
+    assert {case.get("name") for case in ET.parse(junit).findall(".//testcase")} == {line.id for line in summary.checks}
+    assert ("GPU metrics" in markdown.read_text().split("### Not selected")[0]) is (not configured)
+    text, _ = render_summary(value, monkeypatch=monkeypatch)
+    assert ("GPU metrics (gpu)" in text) is configured
+
+
+def test_optional_measurements_only_when_unavailable(monkeypatch):
+    shown, _ = render_summary(with_unavailable_probe(report([check("access", "pass")])), monkeypatch=monkeypatch)
+    assert ("Optional measurements unavailable\n  Streamed token and usage support: The stream did not provide "
+            "token boundaries (logprobs.content).\n  Unsupported measurements stay unknown; this does not establish a workload failure.") in shown
+    passed = report([check("access", "pass")])
+    passed.observations["targets"] = {"local": {"preparations": {states.SETUP_PROBE_PERFORMANCE_EVIDENCE: {
+        "scenario": states.SETUP_PROBE_PERFORMANCE_EVIDENCE, "step": "x", "status": "completed", "reason": "ok"}}}}
+    passed.conditions = [{"target": "local", "condition_id": states.SETUP_PROBE_PERFORMANCE_EVIDENCE, "status": "passed"}]
+    assert "Optional measurements" not in render_summary(passed, monkeypatch=monkeypatch)[0]
+    inconclusive = report([check("access", "pass")])
+    inconclusive.conditions = [{"target": "local", "condition_id": states.SETUP_PROBE_PERFORMANCE_EVIDENCE,
+                                "status": "inconclusive", "reason": "No usage counts."}]
+    assert "Streamed token and usage support: No usage counts." in render_summary(inconclusive, monkeypatch=monkeypatch)[0]
+
+
+def test_unavailable_metrics_are_one_row_per_reason(monkeypatch):
+    value = full_report()
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    rows = [line for line in text.splitlines() if re.match(r"  (Insufficient evidence|Not measured|Not collected) ", line)]
+    assert rows and all(line.split("   ")[0].strip() in {"Insufficient evidence", "Not measured", "Not collected"} for line in rows)
+    assert not any(" · " in line and ":" in line for line in rows)
+
+
+def test_not_selected_lists_ids_and_hint_uses_selected_checks(monkeypatch):
+    value = report([check("access", "pass"), check("json", "skipped", "Not selected."), check("gpu", "skipped", "Not selected.")],
+                   selected=["access"])
+    text, _ = render_summary(value, monkeypatch=monkeypatch)
+    assert "  JSON correctness (json), GPU metrics (gpu)\n  To add checks, rerun with --checks access,<check id>." in text
+    assert "Not selected" not in render_summary(report([check("access", "pass")]), monkeypatch=monkeypatch)[0]
+
+
+@pytest.mark.parametrize("status", states.TELEMETRY_SNAPSHOT_STATUSES)
+def test_every_telemetry_status_reads_as_a_sentence_and_only_read_telemetry_is_qualified(status, monkeypatch):
+    value = report([check("access", "pass")])
+    value.observations["targets"] = {"local": {"serving_telemetry": {"snapshots": [{"status": status}]}}}
+    text, _ = render_summary(value, monkeypatch=monkeypatch)
+    sentences = " ".join(text.split("Serving telemetry\n")[1].split("\n\n")[0].split())
+    assert sentences[0].isupper() and sentences.endswith(".")
+    assert ("qualified in report.json" in sentences) == (status in states.TELEMETRY_USABLE_STATUSES)
+
+
+def test_unknown_telemetry_status_falls_back_to_plain_words(monkeypatch):
+    value = report([check("access", "pass")])
+    value.observations["targets"] = {"local": {"serving_telemetry": {"snapshots": [{"status": "odd_state"}]}}}
+    assert "Odd state." in render_summary(value, monkeypatch=monkeypatch)[0]
+
+
+def test_report_rows_are_always_one_line_and_link_the_html_on_a_tty(monkeypatch, tmp_path):
+    long_dir = tmp_path / ("deeply" + "/nested" * 20)
+    value = report([check("access", "pass")])
+    plain, _ = render_summary(value, monkeypatch=monkeypatch, width=60, directory=long_dir, html=long_dir / "report.html")
+    assert f"  JSON   {long_dir / 'report.json'}" in plain.splitlines()
+    assert f"  HTML   {long_dir / 'report.html'}" in plain.splitlines() and ESCAPE not in plain
+    command, _ = render_summary(value, monkeypatch=monkeypatch, directory=Path("/runs/r"))
+    assert "  HTML   giraffe report /runs/r --html" in command.splitlines()
+    linked, _ = render_summary(value, tty=True, monkeypatch=monkeypatch, html=Path("/runs/r/report.html"))
+    assert "\x1b]8;;file:///runs/r/report.html\x1b\\/runs/r/report.html\x1b]8;;\x1b\\" in linked
+
+
+def test_report_command_shows_an_existing_html_and_hides_the_command(tmp_path, capsys):
+    (tmp_path / "report.json").write_text(report([check("access", "pass")]).model_dump_json())
+    assert main(["report", str(tmp_path)]) == 0
+    assert f"  HTML   giraffe report {tmp_path} --html" in capsys.readouterr().out
+    (tmp_path / "report.html").write_text("<html></html>")
+    assert main(["report", str(tmp_path)]) == 0
+    written = capsys.readouterr().out
+    assert f"  HTML   {tmp_path / 'report.html'}" in written and "giraffe report" not in written
+
+
+def test_quiet_keeps_the_machine_line_and_request_counts(tmp_path, capsys):
+    value = report([check("access", "pass")])
+    _print_result(value, tmp_path / "report.json", None, {}, quiet=True)
+    assert capsys.readouterr().out.splitlines() == [
+        f"PASS  1 checks passed · report: {tmp_path / 'report.json'}", "Requests: not recorded for this report"]
+
+
+def test_numbers_and_durations_read_as_the_run_page_writes_them(monkeypatch, tmp_path):
+    counts = {"sent": 15014, "budget_counted": 15013, "budget_counted_unsent": 0, "budget_exempt": 1,
+              "saved_observations": 15012, "budget_exempt_by_reason": {"preflight": 1}, "available": True, "complete": True}
+    value = report([check("access", "pass")], observations={"request_counts": {**counts, "targets": {"local": counts}}})
+    value.finished_at = "2026-11-29T10:03:01+00:00"
+    text, _ = render_summary(value, monkeypatch=monkeypatch)
+    assert "Requests: 15,014 sent · 15,013 counted toward the limit · 1 exempt · 15,012 saved observations" in text
+    assert "tiny · http://local/v1 · 3m 1s" in text
+    markdown = tmp_path / "summary.md"
+    write_summary_md(value, markdown, None)
+    assert "3m 1s" in markdown.read_text() and "15,014 sent" in markdown.read_text()
+
+
+def test_number_and_elapsed_match_the_run_page():
+    numbers = [(0, 0), (1234.5, 1), (1234567.891, 1), (0.05, 1), (2.25, 1), (3.0, 1), (99999.96, 1), (15014, 0)]
+    spans = [0, 0.04, 5.5, 5.96, 59.9, 60, 61, 181, 3601, 7322.5]
+    cases = {"numbers": [[value, digits, number(value, digits)] for value, digits in numbers],
+             "elapsed": [[seconds, elapsed(seconds)] for seconds in spans]}
+    run_render_checks(f"""
+const cases={json.dumps(cases)};
+for(const [value,digits,expected] of cases.numbers)assert.equal(number(value,digits),expected,String(value));
+for(const [seconds,expected] of cases.elapsed)assert.equal(elapsed(seconds),expected,String(seconds));
+""")
+
+
+# --- progress, warnings and the header ----------------------------------------------------------
+
+def test_progress_prints_stage_changes_and_a_sparse_heartbeat_without_exempt_noise():
+    config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}], max_requests=5000)
+    clock = Clock()
+    progress, lines = progress_console(config, clock)
+    counts = {"budget_counted": 1200, "budget_exempt": 1}
+    load = "load_primary_combinations_short_short_concurrent_c4"
+    for now, kind, scenario in [(0, "request_started", "initial"),
+                                (1, "scenario_started", "load_test"),
+                                (1.2, "preparation_started", "load_preparation_short_short_answer"),
+                                (1.5, "scenario_started", "gpu"), (1.6, "scenario_finished", "gpu"),
+                                (2, "request_started", load), (3, "request_started", load),
+                                (20, "request_completed", load), (33, "request_completed", load),
+                                (40, "request_completed", load), (64, "request_completed", load),
+                                (65, "condition_planned", "load_primary_combinations_long_short_concurrent_c1")]:
+        clock.now = now
+        progress({"event": kind, "target": "local", "scenario": scenario, "elapsed_seconds": now, "request_counts": counts})
+    # The bare "Load test" start is replaced by its first specific stage; "GPU metrics" has none, so it stays.
+    assert lines[1:] == ["",
+                     "     0.00s  Connection check",
+                     "     1.20s  Load test · Preparing test traffic",
+                     "     1.50s  GPU metrics",
+                     "     2.00s  Load test · Short input / short output · 4 concurrent",
+                     "       33s    still running · 1,200 of 5,000 counted requests",
+                     "     1m 4s    still running · 1,200 of 5,000 counted requests"]
+    assert not any("exempt" in line for line in lines) and len(set(lines)) == len(lines)
+
+
+def test_heartbeat_omits_the_limit_when_unset():
+    config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}])
+    clock = Clock()
+    progress, lines = progress_console(config, clock)
+    for now in (0, 31):
+        clock.now = now
+        progress({"event": "request_started", "target": "local", "scenario": "warm", "elapsed_seconds": now,
+                  "request_counts": {"budget_counted": 7}})
+    assert lines[-1] == "       31s    still running · 7 counted requests"
+
+
+async def test_a_held_stage_line_is_flushed_when_the_run_raises(monkeypatch, capsys):
+    from giraffe.cli import _run
+
+    async def run(config, *, progress, stop_event):
+        progress({"event": "scenario_started", "target": "local", "scenario": "gpu", "elapsed_seconds": 2})
+        raise RuntimeError("endpoint exploded")
+
+    monkeypatch.setattr("giraffe.runner.run_suite", run)
+    with pytest.raises(RuntimeError):
+        await _run(RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}]))
+    assert "     2.00s  GPU metrics" in capsys.readouterr().err
+
+
+def test_header_lists_facts_and_only_differing_timeouts():
+    config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}],
+                       checks=["access", "load"], request_timeout_seconds=100, max_requests=2000)
+    text = "\n".join(run_header_lines(config, Terminal(Stream(), {})))
+    assert text.splitlines()[0] == "Giraffe · tiny at http://x/v1"
+    assert "  Checks     Endpoint response, Load test" in text
+    assert "Requests 2,000 · Simultaneous not set · Duration not set" in text
+    assert "  Requests   100s timeout · 128 output tokens max (checks override some values)" in text
+    assert "  Timeouts   load/primary 300s (saved requests may override these)" in text
+    plain = "\n".join(run_header_lines(RunConfig(
+        targets=[{"name": name, "url": "http://x/v1", "model": "tiny"} for name in ("a", "b")], checks=["access"]),
+        Terminal(Stream(), {})))
+    assert plain.splitlines()[0] == "Giraffe · 2 targets" and "Timeouts" not in plain
+
+
+def test_warnings_wrap_under_the_text_after_the_label(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "60")
+    message = "Short input to Short output needs " + "many tokens and " * 10 + "stops."
+    _warn(message)
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[0].startswith("Warning: Short input") and len(lines) > 2
+    assert all(len(line) <= 60 and line.startswith(" " * 9) for line in lines[1:])
+    assert " ".join(" ".join(lines).split()) == "Warning: " + message
+
+
+async def test_in_run_timeout_warnings_wrap_like_the_others(monkeypatch, capsys):
+    from giraffe.cli import _run
+    from tests.test_cli_timeout_warning import warning
+
+    async def run(config, *, progress, stop_event):
+        progress(warning(3))
+        return RunReport(run_id="r", started_at="now", finished_at="now", overall="pass", manifest={})
+
+    monkeypatch.setenv("COLUMNS", "60")
+    monkeypatch.setattr("giraffe.runner.run_suite", run)
+    await _run(RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}]))
+    lines = capsys.readouterr().err.splitlines()
+    warning_lines = lines[:next(i for i, line in enumerate(lines) if "Press Ctrl+C" in line)]
+    assert warning_lines[0].startswith("Warning: ") and len(warning_lines) > 1
+    assert all(len(line) <= 60 for line in warning_lines) and all(line.startswith(" " * 9) for line in warning_lines[1:])
+
+
+def test_blank_lines_separate_warnings_header_progress_and_summary(tmp_path):
+    with FakeEndpoint(mode="healthy") as endpoint:
+        result = subprocess.run(
+            [sys.executable, "-c", "from giraffe.cli import main; raise SystemExit(main())", "run", "--url", endpoint.url,
+             "--model", "fake-model", "--checks", "access,serving,correctness", "--max-requests", "5",
+             "--output", str(tmp_path / "run")],
+            capture_output=True, text=True, timeout=120)
+    # What the user sees with 2>&1: stderr first, then the summary the process printed last.
+    lines = (result.stderr + result.stdout).splitlines()
+    assert "\n\n\n" not in "\n".join(lines)
+    header = next(i for i, line in enumerate(lines) if line.startswith("Giraffe · "))
+    assert lines[header - 1] == "" and "Warning:" in "\n".join(lines[:header - 1])
+    first_stage = next(i for i, line in enumerate(lines) if re.match(r" +[0-9.]+s  ", line))
+    assert lines[first_stage - 1] == "" and lines[first_stage - 2].startswith("  Ctrl-C")
+    last_stage = max(i for i, line in enumerate(lines) if re.match(r" +[0-9.]+s  ", line))
+    assert lines[last_stage + 1] == "" and lines[last_stage + 2].split("  ")[0] in {"PASS", "FAIL", "INCONCLUSIVE"}
+
+
+def test_giraffe_report_prints_no_leading_blank_line(tmp_path, capsys):
+    (tmp_path / "report.json").write_text(report([check("access", "pass")]).model_dump_json())
+    assert main(["report", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.startswith("PASS  ")
+
+
+def test_json_output_stays_pure_and_json_progress_is_untouched(tmp_path, capsys):
+    with FakeEndpoint(mode="healthy") as endpoint:
+        assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access,serving",
+                     "--output", str(tmp_path / "run"), "--output-format", "json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["outcome"] == "pass"
+    assert "Checks" not in captured.out and "Performance" not in captured.out
+    with FakeEndpoint(mode="healthy") as endpoint:
+        assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access",
+                     "--output", str(tmp_path / "run2"), "--json"]) == 0
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert events and all("event" in event for event in events)
+
+
+# --- parity with the run page -------------------------------------------------------------------
+
+def parity_reports():
+    connect = report([check("access", "blocked")], overall="blocked",
+                     observations={"summary": "could not connect to local (ConnectError); no checks could run. Check the URL."})
+    return [
+        report([check("access", "pass"), check("json", "skipped", "Not selected.")], selected=["access"]),
+        report([check("correctness", "fail", metrics={"scored": 5, "correct": 3})], overall="fail"),
+        report([check("correctness", "fail")], overall="fail"),
+        report([check("access", "inconclusive")], overall="inconclusive"),
+        report([check("serving", "blocked")], overall="blocked"),
+        report([check("access", "pass")], overall="inconclusive", abort_reason="cancelled by user"),
+        report([check("access", "pass")], abort_reason="maximum run duration reached"),
+        report([check("access", "pass")], abort_reason="run cancelled"),
+        report([check("access", "pass")], overall="fail", baseline={"status": "fail"}),
+        report([check("access", "pass")], overall="inconclusive", baseline={"status": "inconclusive"}),
+        report([check("access", "pass"), check("serving", "skipped")], selected=["access", "serving"], overall="inconclusive"),
+        report([check("access", "skipped"), check("serving", "skipped")], selected=["access", "serving"], overall="inconclusive"),
+        report([], overall="inconclusive"),
+        connect,
+        report([check("access", "pass", required=False), check("serving", "inconclusive", required=False)]),
+    ]
+
+
+def test_headline_matches_the_run_detail_page():
+    cases = [{"report": value.model_dump(mode="json"), "expected": run_headline(value)} for value in parity_reports()]
+    assert len({case["expected"] for case in cases}) >= 10
+    run_render_checks(f"""
+const cases={json.dumps(cases)};
+for(const item of cases)assert.equal(mainFinding(item.report),item.expected);
+""")
+
+
+def test_check_names_match_the_run_detail_page():
+    run_render_checks(f"""
+const names={json.dumps(CHECK_NAMES)};
+for(const [id,name] of Object.entries(names))assert.equal(checkGuide[id].name,name,id);
+""")
+
+
+def test_a_baseline_regression_never_changes_a_checks_own_status(tmp_path, monkeypatch):
+    value = baseline_regression_report()
+    summary = build_run_summary(value, json_path=tmp_path / "report.json", directory=tmp_path)
+    assert summary.headline == "A material regression was detected"
+    assert [(row.name, row.status) for row in summary.checks] == [("Endpoint response", "pass"), ("Response validity", "pass")]
+    text, _ = render_summary(value, monkeypatch=monkeypatch)
+    assert "  ✓ Endpoint response" in text and "  ✓ Response validity" in text and "✗" not in text
+    markdown = tmp_path / "summary.md"
+    write_summary_md(value, markdown, tmp_path)
+    assert "| Endpoint response | pass |" in markdown.read_text() and "| fail |" not in markdown.read_text()
+    junit = tmp_path / "junit.xml"
+    write_junit(value, junit)
+    cases = ET.parse(junit).findall(".//testcase")
+    assert all(case.find("failure") is None and case.find("error") is None for case in cases)
+    assert "Baseline comparison" in cases[0].find("system-out").text  # annotation only
+
+
+def test_baseline_section_uses_the_run_pages_wording_without_target_prefixes(monkeypatch):
+    value = baseline_regression_report(launch_comparison={"status": "unverified", "settings": []},
+                                       unknown_baseline=True, interpretation="Changes are context, not proof.")
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    section = text.split("Baseline comparison vs before\n")[1].split("\n\n")[0]
+    assert "  Deployment\n    Deployment change: serving.launch_arguments" in section
+    assert "    Launch setting comparison unverified." in section
+    assert "    Baseline deployment configuration was not recorded." in section
+    assert "    Changes are context, not proof." in section
+    assert "confounded=" not in section and "causality unverified" not in section
+    assert "local /" not in section and "(local ·" not in section
+    confounded = baseline_regression_report(confounded=True)
+    assert "    Confounded: multiple unrelated changes.\n    Intended change: serving.launch_arguments" in render_summary(
+        confounded, monkeypatch=monkeypatch)[0]
+
+
+def test_markdown_and_terminal_show_the_same_sections_in_the_same_order(tmp_path, monkeypatch):
+    value = full_report()
+    (tmp_path / "report.json").write_text("{}")
+    terminal, _ = render_summary(value, monkeypatch=monkeypatch, directory=tmp_path)
+    markdown = tmp_path / "summary.md"
+    write_summary_md(value, markdown, tmp_path)
+    terminal_sections = ["headline"] + [line for line in terminal.splitlines()
+                                        if line and not line.startswith(" ") and not line.startswith(("FAIL", "PASS"))]
+    markdown_sections = ["headline"] + [line[4:] for line in markdown.read_text().splitlines() if line.startswith("### ")]
+    assert terminal_sections == markdown_sections and len(terminal_sections) >= 7
+    text = markdown.read_text()
+    assert "Baseline delta" not in text and "Exempt:" not in text and "Run:" not in text
+
+
+# --- extra sections -----------------------------------------------------------------------------
+
+def gateway_report():
+    policy = {"settings": {"capability": "key_rpm"}, "qualification": "observed", "interpretation": "Quotas were observed.",
+              "users": [{"identity": "alice", "admitted": 3, "rejected": 1, "completed": 3, "planned": 4, "declared_rpm": 60}]}
+    attribution = {"state": "verified", "matched_requests": 2, "observed_requests": 2,
+                   "identities": [{"identity": "alice", "matched_requests": 2, "mismatched_requests": 0, "unverified_requests": 0}]}
+    access = {"qualification": "Declared cases only.", "cases": [{
+        "name": "allow", "identity": "alice", "expected": "allow", "observed": "allow", "status": "pass",
+        "http_status": 200, "reason": "Accepted."}]}
+    return report([check("gateway_policy", "pass", metrics={"gateway_policy": policy}),
+                   check("gateway_attribution", "pass", metrics=attribution),
+                   check("gateway_access", "pass", metrics={"gateway_access": access})])
+
+
+def test_gateway_sections_render_in_the_terminal_and_markdown(tmp_path, monkeypatch):
+    value = gateway_report()
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    assert "Gateway policy · key_rpm · observed\n  alice: 3 admitted, 1 rejected, 3 completed / 4 offered cap; declared 60 RPM\n  Quotas were observed." in text
+    assert "Gateway attribution · verified · 2 matched / 2 observed requests\n  alice · 2 matched · 0 mismatched · 0 unverified" in text
+    assert "Gateway access policy\n  allow / alice: expected allow, observed allow · pass · HTTP 200 · Accepted.\n  Declared cases only." in text
+    markdown = tmp_path / "summary.md"
+    write_summary_md(value, markdown, None)
+    assert "### Gateway policy · key_rpm · observed\n\n- alice: 3 admitted" in markdown.read_text()
+
+
+def test_multi_user_section_keeps_its_nesting(tmp_path, monkeypatch):
+    from tests.test_multi_user_reporting import user_report
+
+    value = user_report(missing=True)
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    body = text.split("Multi-user · shared-window delivered output\n")[1].split("\n\n")[0].splitlines()
+    assert any(line.startswith("  ") and not line.startswith("   ") and "users ·" in line for line in body)
+    assert any(line.startswith("    ") and "user-05" in line for line in body) or "user-05" in "\n".join(body)
+    markdown = tmp_path / "summary.md"
+    write_summary_md(value, markdown, None)
+    assert "### Multi-user · shared-window delivered output" in markdown.read_text()
+
+
+# --- exports ------------------------------------------------------------------------------------
+
+def test_markdown_renders_the_same_model(tmp_path):
+    value = with_unavailable_probe(report([check("access", "pass"), check("correctness", "fail", "Wrong | answer")],
+                                          overall="fail", selected=["access", "correctness"]))
+    (tmp_path / "report.json").write_text("{}")
+    (tmp_path / "report.html").write_text("")
+    path = tmp_path / "summary.md"
+    write_summary_md(value, path, tmp_path)
+    text = path.read_text()
+    assert text.startswith("## FAIL · Answer correctness failed\n\ntiny · http://local/v1 · 5.5s\n")
+    assert text.index("| Answer correctness | fail | Wrong \\| answer |") < text.index("| Endpoint response | pass |")
+    assert text.index("### Optional measurements unavailable") > text.index("| Check | Result | Finding |")
+    assert f"- HTML: {tmp_path / 'report.html'}" in text and f"- JSON: {tmp_path / 'report.json'}" in text
+
+
+def test_markdown_lists_unavailable_metrics_by_state(tmp_path):
+    path = tmp_path / "summary.md"
+    write_summary_md(full_report(), path, None)
+    text = path.read_text()
+    assert "| State | Metrics | Why, and what to try next |\n| --- | --- | --- |\n| Insufficient evidence | " in text
+    assert "| Not collected | Server TTFT | This saved run has no runtime telemetry collection evidence.<br>Next: " in text
+    assert "Not available" not in text
+
+
+def test_junit_keeps_the_stable_identity_and_carries_the_display_name(tmp_path):
+    value = report([check("correctness", "fail", "Wrong answer"), check("access", "pass")], overall="fail")
+    path = tmp_path / "junit.xml"
+    write_junit(value, path)
+    cases = ET.parse(path).findall(".//testcase")
+    assert [(c.get("name"), c.get("classname")) for c in cases] == [("correctness", "local"), ("access", "local")]
+    assert [c.find("properties/property").attrib for c in cases] == [
+        {"name": "title", "value": "Answer correctness"}, {"name": "title", "value": "Endpoint response"}]
+    assert cases[0].find("failure").get("message") == "Wrong answer"
+
+
+# --- end to end ---------------------------------------------------------------------------------
+
+def test_real_run_prints_sections_in_order(tmp_path, capsys):
+    with FakeEndpoint(mode="healthy") as endpoint:
+        assert main(["run", "--url", endpoint.url, "--checks", "access,serving", "--output", str(tmp_path / "run")]) == 0
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    assert lines[0] == ""  # the header and progress were printed first
+    lines = lines[1:]
+    assert lines[0] == "PASS  Selected acceptance checks passed"
+    headings = [line for line in lines if line and not line.startswith(" ") and not line.startswith("PASS")]
+    assert headings[0] == "Checks" and headings[-2:] == ["Not selected", "Report"]
+    assert headings.index("Performance · Warm-up") > headings.index("Checks")
+    assert any(line.startswith("Giraffe · fake-model at http://127.0.0.1:") for line in captured.err.splitlines())
+    assert any(re.match(r" +[0-9.]+s  Connection check$", line) for line in captured.err.splitlines())

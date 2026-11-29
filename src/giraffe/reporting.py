@@ -28,6 +28,7 @@ from .caps import (MAX_HTML_PREVIEW_CHARS, MAX_HTML_JSON_PREVIEW_CHARS,
                    DEFAULT_HTML_REQUEST_DETAILS, MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import deployment_diff, safe_config, sanitize
+from .display_format import number as format_number
 from .launch_settings import comparison_warnings, setting_change_text
 from .report_inputs import input_ref as _input_ref
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
@@ -4198,18 +4199,18 @@ def request_count_lines(report: RunReport) -> list[str]:
             return ["Requests: not recorded for this report"]
         saved = unavailable["saved_observations"]
         noun = "saved observation" if saved == 1 else "saved observations"
-        return [f"Requests: counts unavailable for this recovered run · {saved} {noun}"]
+        return [f"Requests: counts unavailable for this recovered run · {format_number(saved)} {noun}"]
     saved = counts["saved_observations"]
     saved_label = "saved observation" if saved == 1 else "saved observations"
-    lines = [f"Requests: {counts['sent']} sent · {counts['budget_counted']} counted toward the limit"
-             f" · {counts['budget_exempt']} exempt · {saved} {saved_label}"]
+    lines = [f"Requests: {format_number(counts['sent'])} sent · {format_number(counts['budget_counted'])} counted toward the limit"
+             f" · {format_number(counts['budget_exempt'])} exempt · {format_number(saved)} {saved_label}"]
     if counts.get("budget_counted_unsent", 0):
-        lines[0] += f" · {counts['budget_counted_unsent']} counted but not sent"
+        lines[0] += f" · {format_number(counts['budget_counted_unsent'])} counted but not sent"
     if counts.get("complete") is False:
         lines[0] += " (recovered; may be incomplete)"
     if counts["budget_exempt"]:
         labels = {states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT: "connection preflight", states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS: "restart readiness probe"}
-        reasons = [f"{count} {labels[reason]}{'s' if count != 1 else ''}"
+        reasons = [f"{format_number(count)} {labels[reason]}{'s' if count != 1 else ''}"
                    for reason, count in counts["budget_exempt_by_reason"].items() if count]
         lines.append("Exempt: " + ", ".join(reasons))
     return lines

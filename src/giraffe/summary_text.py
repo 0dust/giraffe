@@ -1,0 +1,302 @@
+"""Words for a run: every title, sentence and line of text the terminal and CI summaries share.
+
+``summary_model`` holds the facts; this module turns them into text, so the renderers differ only in layout.
+Section lines carry a depth (0 is the section's own level) and each renderer indents them its own way.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+from . import states
+from .conditions import condition_display_name, condition_for
+from .display_format import elapsed
+from .launch_settings import comparison_warnings, setting_change_text
+from .models import CHECK_NAMES
+
+if TYPE_CHECKING:  # annotations only
+    from .summary_model import ExtraSection, PerformanceBlock, RunSummary
+
+SectionLine = tuple[int, str]
+OPTIONAL_NOTE = "Unsupported measurements stay unknown; this does not establish a workload failure."
+TELEMETRY_QUALIFIER = "Freshness and other traffic are qualified in report.json."
+TELEMETRY_SENTENCES = {
+    states.TELEMETRY_AVAILABLE: "Metrics endpoint read.",
+    states.TELEMETRY_STALE_SAMPLES: "Metrics endpoint returned only stale samples.",
+    states.TELEMETRY_ABSENT_FAMILIES: "Metrics endpoint read, but the expected metric families were absent.",
+    states.TELEMETRY_UNSUPPORTED_FORMAT: "Metrics format or runtime profile not recognized.",
+    states.TELEMETRY_EMPTY_RESPONSE: "Metrics endpoint returned no usable statistics.",
+    states.TELEMETRY_CONNECTION_FAILURE: "Metrics endpoint could not be reached.",
+    states.TELEMETRY_RUN_STOPPED: "Metrics collection stopped with the run.",
+    states.TELEMETRY_AUTHENTICATION_DENIED: "Metrics endpoint denied access.",
+    states.TELEMETRY_ENDPOINT_ABSENT: "No metrics endpoint found at the server.",
+    states.TELEMETRY_RESPONSE_LIMIT: "Metrics response was too large to read.",
+}
+
+
+def titled(*parts: str) -> str:
+    return " · ".join(part for part in parts if part)
+
+
+def identity(summary: RunSummary) -> str:
+    """Model and endpoint (or the target count), then how long the run took."""
+    where = [f"{len(summary.targets)} targets"] if summary.multi else [*filter(None, [summary.model, summary.endpoint])]
+    return titled(*where, elapsed(summary.duration_seconds) if summary.duration_seconds is not None else "")
+
+
+def checks_title(summary: RunSummary, target: str) -> str:
+    attention = sum(check.status != states.CHECK_PASS for check in summary.checks if check.target == target)
+    return titled("Checks", target if summary.multi else "", f"{attention} need attention" if attention else "")
+
+
+def optional_title(summary: RunSummary, target: str) -> str:
+    return titled("Optional measurements unavailable", target if summary.multi else "")
+
+
+def telemetry_title(summary: RunSummary, target: str) -> str:
+    return titled("Serving telemetry", target if summary.multi else "")
+
+
+def performance_title(summary: RunSummary, block: PerformanceBlock, *, verbose: bool = False) -> str:
+    return titled("Performance", block.target if summary.multi else "", performance_label(block, verbose=verbose))
+
+
+def performance_label(block: PerformanceBlock, *, verbose: bool) -> str:
+    """The window's workload name; verbose shows the raw window id."""
+    if verbose:
+        return block.window
+    return block.workload_label or stage_name(block.window.removeprefix("full:")) or block.window
+
+
+def unavailable_rows(block: PerformanceBlock) -> list[tuple[str, list[str], list[str]]]:
+    """Metrics without a value, one row per state and explanation: (``Not measured``, [metrics], [hints]).
+
+    Hints are the explanation and, when there is one, ``Next: <what to try>``."""
+    rows = []
+    for group in block.unavailable:
+        hints = [text for text in (group.reason, f"Next: {group.action}" if group.action else None) if text]
+        rows.append((group.state[:1].upper() + group.state[1:], group.metrics, hints))
+    return rows
+
+
+def telemetry_sentences(statuses: list[str]) -> list[str]:
+    """One sentence per snapshot status; the freshness caveat only where telemetry was actually read."""
+    sentences = [TELEMETRY_SENTENCES.get(status) or status.replace("_", " ").capitalize() + "." for status in statuses]
+    if any(status in states.TELEMETRY_USABLE_STATUSES for status in statuses):
+        sentences.append(TELEMETRY_QUALIFIER)
+    return sentences
+
+
+def unselected_hint(summary: RunSummary) -> str:
+    return "To add checks, rerun with --checks " + ",".join([*summary.selected_ids, "<check id>"]) + "."
+
+
+def report_files(summary: RunSummary) -> list[tuple[str, str]]:
+    """Where the saved report is; the HTML row is the command that writes it when it was not written."""
+    files = []
+    if summary.json_path:
+        files.append(("JSON", str(summary.json_path.resolve())))
+    if summary.html_path:
+        files.append(("HTML", str(summary.html_path.resolve())))
+    elif summary.directory:
+        files.append(("HTML", f"giraffe report {summary.directory.resolve()} --html"))
+    return files
+
+
+def stage_name(scenario: str, config=None) -> str | None:
+    """Plain name of the stage a scenario belongs to; ``None`` for setup probes."""
+    if scenario == states.SCENARIO_INITIAL:
+        return "Connection check"
+    if scenario == states.SCENARIO_WARM:
+        return "Warm-up"
+    for check, title in CHECK_NAMES.items():
+        if scenario == check or scenario.startswith(check + "_"):
+            return title
+    if scenario in {states.PREPARATION_RUNTIME_METRICS_DISCOVERY, states.SETUP_PROBE_PERFORMANCE_EVIDENCE}:
+        return None
+    label = condition_for(scenario, config=config)["label"]
+    if label != scenario and not label.startswith(("load_", "traffic_", "pack_", "client_")):
+        return label
+    return "Running checks"
+
+
+def progress_stage_title(scenario: str, config=None, *, preparing: bool = False) -> str | None:
+    """Stage name plus what distinguishes this condition within its check."""
+    title = stage_name(scenario, config)
+    if title is None or scenario in {states.SCENARIO_INITIAL, states.SCENARIO_WARM}:
+        return title
+    if preparing:
+        return f"{title} · Preparing test traffic"
+    condition = condition_for(scenario, config=config)
+    detail = condition_display_name(scenario)
+    parts = [title]
+    if detail not in {title, scenario}:
+        parts.append(detail)
+    if (concurrency := condition["parameters"].get("concurrency")) is not None:
+        parts.append(f"{concurrency} concurrent")
+    elif (rate := condition.get("rate_rps")) is not None:
+        parts.append(f"{rate:g} req/s")
+    return " · ".join(parts)
+
+
+def extra_section(summary: RunSummary, section: ExtraSection) -> tuple[str, list[SectionLine]]:
+    """Title and depth-tagged lines of a gateway, multi-user or baseline section."""
+    if section.kind == "baseline":
+        return _baseline_section(summary, section.data)
+    return _SECTIONS[section.kind](section.data, section.target if summary.multi else "")
+
+
+def _gateway_policy(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
+    title = titled("Gateway policy", target, policy["settings"].get("capability", "not configured"), policy["qualification"])
+    lines = [(0, f"{user['identity']}: {user['admitted']} admitted, {user['rejected']} rejected, "
+                 f"{user['completed']} completed / {user['planned']} offered cap; declared {user['declared_rpm']} RPM")
+             for user in policy["users"]]
+    return title, [*lines, (0, policy["interpretation"])]
+
+
+def _gateway_attribution(data: dict, target: str) -> tuple[str, list[SectionLine]]:
+    title = titled("Gateway attribution", target, data.get("state", states.GATEWAY_ATTRIBUTION_UNVERIFIED),
+                   f"{data.get('matched_requests', 0)} matched / {data.get('observed_requests', 0)} observed requests")
+    return title, [(0, f"{row['identity']} · {row['matched_requests']} matched · "
+                       f"{row['mismatched_requests']} mismatched · {row['unverified_requests']} unverified")
+                   for row in data.get("identities", [])]
+
+
+def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
+    lines = [(0, f"{case['name']} / {case['identity']}: expected {case['expected']}, observed {case['observed']}"
+                 f" · {case['status']} · HTTP {case['http_status'] or 'not observed'} · {case['reason']}")
+             for case in policy.get("cases", [])]
+    return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
+
+
+def _multi_user(users: dict, target: str) -> tuple[str, list[SectionLine]]:
+    out: list[SectionLine] = []
+
+    def add(depth: int, text: str) -> None:
+        out.append((depth, text))
+
+    worst = users.get("worst_user")
+    if worst:
+        add(0, f"Worst served user: {worst['user_id']} at {worst['population']} users · {worst['status']}")
+    for window in users.get("windows", []):
+        if window.get("phase") != "measurement":
+            continue
+        add(0, f"{window['population']} users · {window.get('duration_seconds', 0):.3g} / {window['planned_duration_seconds']:g} planned seconds")
+        if window.get("role"):
+            add(1, " · ".join(str(window[key]) for key in ("scenario", "role", "trigger", "heavy_profile") if window.get(key)))
+        if counts := window.get("offer_accounting"):
+            add(1, "Scheduled and achieved traffic: " + " · ".join(f"{key}: {value}" for key, value in counts.items()))
+            if bursts := window.get("burst_offer_accounting"):
+                add(1, "Burst offers: " + " · ".join(f"{key}: {value}" for key, value in bursts.items()))
+            for user in window["users"]:
+                add(2, f"{user['user_id']} / {user.get('cohort')} · scheduled/observed activation "
+                       f"{user.get('scheduled_activation_ms')} / {user.get('activated_ms')} ms · "
+                       + " · ".join(f"{key}: {value}" for key, value in user.get("offer_accounting", {}).items()))
+        if evidence := window.get("recovery"):
+            add(1, f"Matched per-user recovery: {evidence['status']}")
+            for user in evidence["users"]:
+                add(2, f"{user['user_id']}: {user['status']} · {user['matched_samples']} matched samples · "
+                       f"slowdown {user['slowdown']} · {' '.join(user['reasons'])}")
+                for label, values in user["phases"].items():
+                    add(3, f"{label}: {values} · requests: {', '.join(user.get(label+'_request_ids', []))}")
+        if evidence := window.get("interference"):
+            add(1, f"Matched noisy-neighbor comparison: {evidence['status']}")
+            for reason in evidence.get("reasons", []):
+                add(2, f"{reason}")
+            for user in evidence.get("users", []):
+                add(2, f"{user['user_id']}: {user['status']} · {user.get('matched_samples', 0)} matched samples · "
+                       f"slowdown {user.get('slowdown')} · first/completion/gap change "
+                       f"{user.get('first_answer_change_ms')} / {user.get('completion_change_ms')} / "
+                       f"{user.get('stream_gap_change_ms')} ms · output change {user.get('output_tokens_change')} tokens")
+                add(3, f"Actual input medians {user.get('control_input_median_tokens')} → {user.get('probe_input_median_tokens')}; "
+                       f"output medians {user.get('control_output_median_tokens')} → {user.get('probe_output_median_tokens')}")
+                add(3, f"Heavy input / output medians: {user.get('heavy_input_median_tokens')} / "
+                       f"{user.get('heavy_output_median_tokens')} tokens")
+                for reason in user.get("reasons", []):
+                    add(3, f"{reason}")
+                for name in ("control_request_ids", "probe_request_ids", "heavy_request_ids"):
+                    add(3, f"{name}: {', '.join(user.get(name, [])) or 'none'}")
+        if evidence := window.get("cancellation"):
+            add(1, f"Selected user: {evidence.get('selected_user_id')} · {evidence['status']}")
+            for key, label in (("cancellation", "Selected request cancellation"),
+                                ("peer_continuation", "Peer continuation"), ("followup", "Same-user follow-up")):
+                item = evidence.get(key, {})
+                add(2, f"{label}: {item.get('status', 'inconclusive')} · "
+                       f"{' '.join(item.get('reasons', []))} · requests: {', '.join(item.get('request_ids', [])) or 'none'}")
+            add(2, "Backend compute and memory release: unverified")
+        fairness = window.get("fairness")
+        if fairness:
+            ratio = fairness.get("ratio")
+            status = "not applicable" if fairness["status"] == "not_applicable" else fairness["status"]
+            add(1, f"Observed delivery fairness: {status} · "
+                   f"median / worst ratio {ratio if ratio is not None else 'undefined'} · "
+                   f"limit {fairness.get('threshold')} · "
+                   f"eligible users {', '.join(fairness.get('eligible_user_ids', [])) or 'none'} / "
+                   f"{len(fairness.get('compared_user_ids', []))} compared")
+            for reason in fairness.get("reasons", []):
+                add(2, f"{reason}")
+        for user in window.get("users", []):
+            rate = user.get("output_tokens_per_second")
+            delivery = f"{rate:.3g} tok/s" if rate is not None else "unknown tok/s"
+            outcome = user.get("outcomes", {})
+            latency = user.get("latency", {})
+            first = latency.get("ready_first_answer_ms", {}).get("p95")
+            completion = latency.get("ready_completion_ms", {}).get("p95")
+            timing = " / ".join(f"{value:.3g}" if value is not None else "unknown" for value in (first, completion))
+            add(1, f"{user['user_id']} · {user['profile']} · {user['status']} · {delivery} · "
+                   f"{outcome.get('completed', 0)}/{outcome.get('attempted', 0)} completed · "
+                   f"{outcome.get('errors', 0)} errors · ready first/completion p95 {timing} ms · "
+                   f"{user.get('coverage', {}).get('status', 'unknown')}")
+            for item in user.get("conversations", []):
+                add(2, f"Conversation {item['id']} · {item['mode']} · "
+                       f"{len(item['turns'])}/{item['planned_turns']} turns · "
+                       f"{item.get('stop_reason') or 'completed'}")
+                for turn, request_id in enumerate(item["turns"]):
+                    add(3, f"Turn {turn + 1}: {request_id}")
+    return titled("Multi-user", target, "shared-window delivered output"), out
+
+
+def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
+    """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
+    comparison = data["summary"]
+    verdict = {"pass": "No material regression", "fail": "Regression detected",
+               "inconclusive": "Inconclusive"}.get(comparison["comparison_status"], "Inconclusive")
+    lines: list[SectionLine] = [(0, f"{verdict}; current acceptance: {comparison['current_acceptance']}")]
+    for row in comparison["rows"]:
+        scope = row["scope"]
+        if not summary.multi:
+            scope = next((scope.removeprefix(name + " · ") for name in summary.targets if scope.startswith(name + " · ")), scope)
+        others = f" [also {row['other_scopes']} other scopes]" if row.get("other_scopes") else ""
+        lines.append((0, f"{row['label']} ({scope}): {row['baseline']} -> {row['current']} ({row['change']}); {row['verdict']}{others}"))
+    if comparison["omitted_rows"]:
+        lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
+    for target in data["targets"]:
+        diff = target.get("configuration_diff")
+        if not diff:
+            continue
+        lines.append((0, titled(target.get("target") or "" if summary.multi else "", "Deployment")))
+        changed = [row["field"] for row in diff.get("fields", []) if row["change"] != "no_observed_change"]
+        intended, launch = diff.get("intended_change"), diff.get("launch_comparison") or {}
+        text = f"Deployment change: {', '.join(changed)}" if changed else "No observed deployment changes."
+        if changed and intended and not diff.get("confounded") and launch.get("status") != "unverified":
+            text += " (one intended change)"
+        lines.append((1, text))
+        if launch.get("status") == "unverified":
+            lines.append((1, "Launch setting comparison unverified."))
+        lines.extend((1, warning) for warning in comparison_warnings(diff))
+        lines.extend((1, setting_change_text(setting)) for setting in launch.get("settings", []))
+        if diff.get("confounded"):
+            lines.append((1, "Confounded: multiple unrelated changes."))
+            if intended:
+                fields = intended if isinstance(intended, list) else [intended]
+                lines.append((1, f"Intended change: {', '.join(fields)}"))
+        if diff.get("unknown_baseline"):
+            lines.append((1, "Baseline deployment configuration was not recorded."))
+        if diff.get("interpretation"):
+            lines.append((1, diff["interpretation"]))
+    return f"Baseline comparison vs {comparison['reference']['name']}", lines
+
+
+_SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
+    "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
+    "gateway_access": _gateway_access, "multi_user": _multi_user}

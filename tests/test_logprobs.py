@@ -428,7 +428,7 @@ def test_cli_example_and_execution(tmp_path, capsys):
         assert main(['run', '--config', str(path), '--output', str(tmp_path/'run')]) == 1
     stored = json.loads((tmp_path/'run'/'report.json').read_text())
     assert next(c for c in stored['checks'] if c['id'] == 'consistency')['metrics']['logprobs']['status'] == 'fail'
-    assert 'local / consistency: fail' in capsys.readouterr().out
+    assert '✗ Answer consistency' in capsys.readouterr().out
 
 
 def test_form_edits_enable_disable_and_preserve_invalid_draft():

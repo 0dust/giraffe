@@ -353,7 +353,7 @@ def test_policy_reports_exports_ui_and_baseline(tmp_path, capsys, monkeypatch):
     assert exported["gateway_policy"]["proxy"]["settings"]["capability"] == "priority_rpm"
     assert exported["gateway_policy"]["proxy"]["settings"]["window_state"] == "isolated_fresh_single_counter"
     assert "limited-secret" not in json.dumps(exported)
-    _print_result(report, json_path, html_path, tmp_path, {})
+    _print_result(report, json_path, html_path, {})
     assert "limited: 2 admitted, 3 rejected" in capsys.readouterr().out
     matched = compare_baseline(report, report.model_copy(deep=True))
     assert matched.baseline["status"] == "pass", matched.baseline

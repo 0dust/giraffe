@@ -14,14 +14,12 @@ import secrets
 import ipaddress
 import importlib.util
 import sys
-import time
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import states
-from .states import PROBLEM_STATUSES
 
 REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken")
 
@@ -44,7 +42,7 @@ if _required_modules_available():
     from giraffe.stop_cause import cause_of, finished_fields, stopping_fields
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
-    from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, ConfigDraft, RunConfig, RunReport, is_legacy_config,
+    from giraffe.models import (CHECK_NAMES, ConfigDraft, RunConfig, RunReport, is_legacy_config,
                                known_request_counts, migrate_concurrent_load, migrate_load_test, migrate_run_limits, migration_limit_notes, merge_migration_warnings)
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size, parse_size
     from giraffe.resources import PhaseSampler, SAMPLING
@@ -428,17 +426,17 @@ def _configuration_notes(config, notes, warnings, *, startup=False, verbose=Fals
     config._migration_notes = list(dict.fromkeys([*notes, *config._migration_notes]))
     config._migration_warnings = merge_migration_warnings(warnings, config._migration_warnings)
     for warning in config._migration_warnings:
-        print(f"Warning: {warning['msg']}", file=sys.stderr)
+        _warn(warning["msg"])
     visible = migration_limit_notes(config._migration_notes)
     details = [note for note in config._migration_notes if note not in visible]
     for note in (visible if startup and not verbose else config._migration_notes):
-        print(f"Migration: {note}", file=sys.stderr)
+        _say(f"Migration: {note}")
     if startup and not verbose and details:
         settings = "setting was" if len(details) == 1 else "settings were"
         summary = f"Migration: {len(details)} other {settings} converted from an earlier Giraffe version."
         if path is not None:
             summary += f" Run giraffe preview --config {path} to list them."
-        print(summary, file=sys.stderr)
+        _say(summary)
     return config
 
 
@@ -561,25 +559,8 @@ def _discover_model(args: argparse.Namespace, values: dict | None = None, target
     if not models:
         raise ModelSelectionError("No model could be discovered. Provide --model with the served model name.")
     if not getattr(args, "quiet", False):
-        print(f"Using model {models[0]} (only model served)", file=sys.stderr)
+        _say(f"Using model {models[0]} (only model served)")
     return models[0]
-
-
-def _stage_name(scenario: str, config=None) -> str | None:
-    if scenario == "initial":
-        return "Connection check"
-    if scenario == "warm":
-        return "Warm-up"
-    for check, title in CATALOGUE_NAMES.items():
-        if scenario == check or scenario.startswith(check + "_"):
-            return title
-    if scenario in {"runtime_metrics_discovery", states.SETUP_PROBE_PERFORMANCE_EVIDENCE}:
-        return None
-    from giraffe.conditions import condition_for
-    label = condition_for(scenario, config=config)["label"]
-    if label != scenario and not label.startswith(("load_", "traffic_", "pack_", "client_")):
-        return label
-    return "Running checks"
 
 
 async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool = False, quiet: bool = False,
@@ -605,8 +586,6 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
             installed.append((sig, previous))
         except (NotImplementedError, RuntimeError):
             pass
-    last = (None, None)
-    last_update = 0.0
     timeout_warning_counts: dict[str, int] = {}
     timeout_warning_lines: dict[str, str] = {}
     latest_timeout_warnings: dict[str, dict] = {}
@@ -618,11 +597,15 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
         if writer is not None:
             writer.record_stop_cause(cause)
 
+    stage_lines = None
+    if not (quiet or json_progress):
+        from .terminal_summary import ProgressLines
+
+        stage_lines = ProgressLines(_console(), config, verbose=verbose)
+
     def progress(event: dict) -> None:
-        nonlocal last, last_update
-        counts = known_request_counts(event.get("request_counts"))
         if "request_counts" in event:
-            event = {**event, "request_counts": counts}
+            event = {**event, "request_counts": known_request_counts(event["request_counts"])}
         if writer is not None:
             writer.progress(event)
         if event.get("event") == "run_finished":
@@ -641,27 +624,13 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
             previous = timeout_warning_counts.get(key)
             if previous is None or count >= previous * 2:
                 line = format_timeout_warning(payload)
-                _progress_print("Warning: " + line)
+                _warn(line)
                 timeout_warning_lines[key] = line
                 if not timeout_warning_counts:
                     _progress_print("  Press Ctrl+C to stop; completed results are kept.")
                 timeout_warning_counts[key] = count
             return
-        current = (event.get("target"), event.get("scenario"))
-        if current == last and time.monotonic() - last_update < 5:
-            return
-        title = (current[1] if verbose else _stage_name(current[1], config)) if current[1] else None
-        if title:
-            parts = [f"  {current[0]}: {title}"]
-            if counts is not None:
-                if config.max_requests is not None:
-                    parts.append(f"{counts['budget_counted']} of {config.max_requests} counted requests")
-                if counts["budget_exempt"]:
-                    parts.append(f"{counts['budget_exempt']} exempt")
-            parts.append(f"{event.get('elapsed_seconds', 0):g}s")
-            _progress_print(" · ".join(parts))
-            last = current
-            last_update = time.monotonic()
+        stage_lines(event)
 
     try:
         stop_cause_token = stop_cause_sink.set(record_cause)
@@ -690,6 +659,8 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                 report.observations["request_counts"] = counts
             raise
     finally:
+        if stage_lines is not None:
+            stage_lines.close()
         try:
             try:
                 if adapter is not None:
@@ -730,7 +701,7 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
         for key, payload in latest_timeout_warnings.items():
             line = format_timeout_warning(payload)
             if line != timeout_warning_lines.get(key):
-                _progress_print("Warning: " + line)
+                _warn(line)
     if interrupted:
         # Include stops during journal finalization on the partial-report export path.
         error = asyncio.CancelledError()
@@ -895,7 +866,7 @@ def _main(argv: list[str] | None = None) -> int:
                     ("target url ", "metrics_url ", "host_metrics_url ")
                 ):
                     location = ""
-                print(f"giraffe: {location + ': ' if location else ''}{error['message']}", file=sys.stderr)
+                _say(f"giraffe: {location + ': ' if location else ''}{error['message']}")
         return states.EXIT_CODE_USAGE
 
     try:
@@ -1114,7 +1085,7 @@ def _main(argv: list[str] | None = None) -> int:
             _ci_outputs(report, args, args.run_dir)
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
             json_path = args.run_dir if args.run_dir.is_file() else directory / "report.json"
-            _print_result(report, json_path, html_path, directory, {})
+            _print_result(report, json_path, html_path, {})
             return 0
         if args.command in {"export", "inspect"}:
             from giraffe.reporting import reproduction_export, _retained
@@ -1195,19 +1166,19 @@ def _main(argv: list[str] | None = None) -> int:
             guard = open_file_guard(config, raise_limit=True)
             if guard["errors"]:
                 message = guard["errors"][0]["msg"]
-                print(f"giraffe: {message}", file=sys.stderr)
+                _say(f"giraffe: {message}")
                 _blocked_outputs(config, args, directory, message)
                 if json_output:
                     emit("blocked", states.EXIT_CODE_BLOCKED, message=message, errors=guard["errors"])
                 return states.EXIT_CODE_BLOCKED
             warnings.extend(item["msg"] for item in guard["warnings"])
             for item in guard["warnings"]:
-                print(f"Warning: {item['msg']}", file=sys.stderr)
+                _warn(item["msg"])
         from giraffe.local_tokenizer import TokenizerUnavailable, ensure_tokenizers
         try:
             asyncio.run(ensure_tokenizers(config))
         except TokenizerUnavailable as error:
-            print(f"giraffe: {error}", file=sys.stderr)
+            _say(f"giraffe: {error}")
             _blocked_outputs(config, args, directory, str(error))
             if json_output:
                 emit("blocked", states.EXIT_CODE_BLOCKED, message=str(error))
@@ -1233,13 +1204,13 @@ def _main(argv: list[str] | None = None) -> int:
                             return target.name, str(error).rstrip(". ") + ". Use --skip-preflight to run anyway."
                         warning = f"preflight for {target.name}: {str(error).rstrip('. ')}; continuing."
                         warnings.append(warning)
-                        print(f"Warning: {warning}", file=sys.stderr)
+                        _warn(warning)
                 return None
 
             blocked = asyncio.run(preflight())
             if blocked:
                 target, message = blocked
-                print(f"giraffe: preflight failed for {target}: {message}", file=sys.stderr)
+                _say(f"giraffe: preflight failed for {target}: {message}")
                 _blocked_outputs(config, args, directory, message)
                 if json_output:
                     emit("blocked", states.EXIT_CODE_BLOCKED, target=target, message=message)
@@ -1251,7 +1222,7 @@ def _main(argv: list[str] | None = None) -> int:
             plan = request_plan(config, observations=load_observations(runs_root, config), context_windows=windows)
         planning_warnings = plan["warnings"]
         for warning in planning_warnings:
-            print(f"Warning: {warning}", file=sys.stderr)
+            _warn(warning)
         warnings = planning_warnings + warnings
         directory.mkdir(parents=True, exist_ok=True)
         started_at = datetime.now(timezone.utc).isoformat()
@@ -1285,25 +1256,11 @@ def _main(argv: list[str] | None = None) -> int:
                 last_saved_state = state
 
         save_state(states.RUN_RUNNING)
-        requests = f"{config.max_requests:,}" if config.max_requests is not None else "Not set"
-        simultaneous = f"{config.concurrency:,}" if config.concurrency is not None else "Not set"
-        duration = f"{config.max_duration_seconds:,g}s" if config.max_duration_seconds is not None else "Not set"
         if not getattr(args, "quiet", False):
-            print(f"Giraffe: {len(config.targets)} target(s), Maximum requests: {requests}, "
-                  f"Simultaneous limit: {simultaneous}, Maximum duration: {duration}, "
-                  f"Request timeout: {config.request_timeout_seconds:g}s, Maximum output tokens: {config.max_output_tokens}. "
-                  "Check and saved-request overrides apply. Ctrl-C saves a partial report.", file=sys.stderr, flush=True)
-        timeouts = []
-        for check_id in config.checks:
-            if check_id == "load":
-                from giraffe.load_test import settings_sets
-                timeouts.extend(f"load/{name}={settings.request_timeout_seconds:g}s"
-                                for name, settings in settings_sets(config.load_test))
-            elif (timeout := config.effective_check(check_id).get("request_timeout_seconds")) is not None:
-                timeouts.append(f"{check_id}={timeout:g}s")
-        if timeouts and not getattr(args, "quiet", False):
-            print("Per-check request timeouts: " + ", ".join(timeouts)
-                  + ". Saved requests may override these.", file=sys.stderr, flush=True)
+            from .terminal_summary import run_header_lines
+
+            console = _console()
+            console.write(run_header_lines(config, console.term), separate=True)
         from giraffe.reporting import _retained, compare_baseline, html_failure_warning, save_failure_summary, write_report
 
         warning = None
@@ -1382,7 +1339,7 @@ def _main(argv: list[str] | None = None) -> int:
                         warning = html_failure_warning(error)
                         warnings.append(warning)
                         json_path, html_path = directory / "report.json", None
-                        print(f"Warning: {warning}", file=sys.stderr)
+                        _warn(warning)
                     else:
                         stop_heartbeat()
                         message = save_failure_summary(report, directory, error)
@@ -1396,7 +1353,7 @@ def _main(argv: list[str] | None = None) -> int:
                             emit("error", states.EXIT_CODE_USAGE, run_id=report.run_id, message=message, request_counts=report.observations.get("request_counts"), resources=resources,
                                  **finished_fields(cause_of(report), report.abort_reason))
                         else:
-                            print(f"giraffe: {message}", file=sys.stderr)
+                            _say(f"giraffe: {message}")
                             if getattr(args, "verbose", False) and not getattr(args, "quiet", False):
                                 _print_memory(resources)
                         return states.EXIT_CODE_USAGE
@@ -1425,12 +1382,12 @@ def _main(argv: list[str] | None = None) -> int:
             except OSError as error:
                 warning = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
                 warnings.append(warning)
-                print(f"Warning: {warning}", file=sys.stderr)
+                _warn(warning)
             from giraffe.runner import model_identity_warnings
             model_warnings = model_identity_warnings(config, report.requests)
             for item in model_warnings:
                 if item not in warnings:
-                    print(f"Warning: {item}", file=sys.stderr)
+                    _warn(item)
             warnings = list(dict.fromkeys([*warnings, *model_warnings]))
             report = _retained(report)
             exit_code = states.EXIT_CODE_CANCELLED if cancelled is not None else states.EXIT_CODES.get(report.overall, states.EXIT_CODE_DEFAULT)
@@ -1450,7 +1407,7 @@ def _main(argv: list[str] | None = None) -> int:
                     (report.overall == "inconclusive" and policy in {"fail", "never"})
                     or (report.overall == "fail" and policy == "never")):
                 exit_code = 0
-                print(f"Note: {report.overall} verdict accepted by --fail-on {policy}.", file=sys.stderr)
+                _say(f"Note: {report.overall} verdict accepted by --fail-on {policy}.")
             summary = report.observations.get("summary")
             if json_output:
                 emit("interrupted" if interrupted["requested"] else report.overall, exit_code, warnings=warnings, run_id=report.run_id, request_counts=report.observations.get("request_counts"),
@@ -1459,13 +1416,14 @@ def _main(argv: list[str] | None = None) -> int:
                      **({"summary": summary} if summary else {}),
                      report_paths={"json": str(json_path.resolve()), "html": str(html_path.resolve()) if html_path else None})
             else:
-                _print_result(report, json_path, html_path, directory, resources, verbose=getattr(args, "verbose", False), quiet=getattr(args, "quiet", False))
+                _print_result(report, json_path, html_path, resources, verbose=getattr(args, "verbose", False),
+                              quiet=getattr(args, "quiet", False), after_progress=_console().printed)
             sys.stdout.flush()
             return states.EXIT_CODE_CANCELLED if interrupted["requested"] else exit_code
     except (KeyboardInterrupt, asyncio.CancelledError):
         return finish_interruption()
     except ModelSelectionError as error:
-        print(f"giraffe: {error}", file=sys.stderr)
+        _say(f"giraffe: {error}")
         if json_output:
             emit("inconclusive", 2, message=str(error))
         return 2
@@ -1517,199 +1475,13 @@ def _ci_outputs(report: RunReport, args: argparse.Namespace, report_path: Path |
         write_summary_md(report, args.summary_md, report_path)
 
 
-def _print_request_counts(report: RunReport) -> None:
-    from giraffe.reporting import request_count_lines
-
-    for line in request_count_lines(report):
-        print(line)
-
-
 def _print_result(report: RunReport, json_path: Path, html_path: Path | None,
-                  directory: Path, resources: dict, *, verbose: bool = False, quiet: bool = False) -> None:
-    from giraffe.performance import cli_summary
+                  resources: dict, *, verbose: bool = False, quiet: bool = False, after_progress: bool = False) -> None:
+    """``after_progress``: the run printed its header and progress on stderr, so a blank line precedes the summary."""
+    from .terminal_summary import print_run_summary
 
-    passed = sum(check.status == "pass" for check in report.checks)
-    report_path = html_path or json_path
-    counts = known_request_counts(report.observations.get("request_counts"))
-    requests = ""
-    if counts is not None:
-        noun = "request" if counts["sent"] == 1 else "requests"
-        requests = f" · {counts['sent']} {noun} sent"
-    print(f"{report.overall.upper()}  {passed} checks passed{requests} · report: {report_path}")
-    _print_request_counts(report)
-    if quiet:
-        return
-    for check in report.checks:
-        if check.status in PROBLEM_STATUSES:
-            print(f"  {check.target} / {check.id}: {check.status} — {' '.join(check.summary.split())}")
-    if report.abort_reason:
-        print(f"Stopped: {report.abort_reason}")
-    if summary := report.observations.get("summary"):
-        print(summary)
-    for line in cli_summary(report):
-        if not verbose and line.startswith("Performance · "):
-            _, target_name, window_id = line.split(" · ", 2)
-            window = next((window for target in (report.performance or {}).get("targets", [])
-                           if target["target"] == target_name for window in target.get("windows", [])
-                           if window["id"] == window_id), {})
-            label = window.get("workload_label") or _stage_name(window_id.removeprefix("full:"))
-            line = f"Performance · {target_name} · {label}"
-        print(line)
-    for check in report.checks:
-        policy = check.metrics.get("gateway_policy") if check.id == "gateway_policy" else None
-        if policy:
-            print(f"Gateway policy · {check.target} · {policy['settings'].get('capability', 'not configured')} · {policy['qualification']}")
-            for user in policy["users"]:
-                print(f"  {user['identity']}: {user['admitted']} admitted, {user['rejected']} rejected, "
-                      f"{user['completed']} completed / {user['planned']} offered cap; declared {user['declared_rpm']} RPM")
-            print("  " + policy["interpretation"])
-        if check.id == "gateway_attribution" and check.metrics.get("state") != states.GATEWAY_ATTRIBUTION_NOT_SELECTED:
-            data = check.metrics
-            print(f"Gateway attribution · {check.target} · {data.get('state', states.GATEWAY_ATTRIBUTION_UNVERIFIED)} · "
-                  f"{data.get('matched_requests', 0)} matched / {data.get('observed_requests', 0)} observed requests")
-            for row in data.get("identities", []):
-                print(f"  {row['identity']} · {row['matched_requests']} matched · "
-                      f"{row['mismatched_requests']} mismatched · {row['unverified_requests']} unverified")
-        users = check.metrics.get("multi_user") if check.id == "multi_user" else None
-        policy = check.metrics.get("gateway_access") if check.id == "gateway_access" else None
-        if policy:
-            print(f"Gateway access policy · {check.target}")
-            for case in policy.get("cases", []):
-                print(f"  {case['name']} / {case['identity']}: expected {case['expected']}, observed {case['observed']}"
-                      f" · {case['status']} · HTTP {case['http_status'] or 'not observed'} · {case['reason']}")
-            print("  " + policy["qualification"])
-        if not users:
-            continue
-        print(f"Multi-user · {check.target} · shared-window delivered output")
-        worst = users.get("worst_user")
-        if worst:
-            print(f"  Worst served user: {worst['user_id']} at {worst['population']} users · {worst['status']}")
-        for window in users.get("windows", []):
-            if window.get("phase") != "measurement":
-                continue
-            print(f"  {window['population']} users · {window.get('duration_seconds', 0):.3g} / {window['planned_duration_seconds']:g} planned seconds")
-            if window.get("role"):
-                print("    " + " · ".join(str(window[key]) for key in ("scenario", "role", "trigger", "heavy_profile") if window.get(key)))
-            if counts := window.get("offer_accounting"):
-                print("    Scheduled and achieved traffic: " + " · ".join(f"{key}: {value}" for key, value in counts.items()))
-                if bursts := window.get("burst_offer_accounting"):
-                    print("    Burst offers: " + " · ".join(f"{key}: {value}" for key, value in bursts.items()))
-                for user in window["users"]:
-                    print(f"      {user['user_id']} / {user.get('cohort')} · scheduled/observed activation "
-                          f"{user.get('scheduled_activation_ms')} / {user.get('activated_ms')} ms · "
-                          + " · ".join(f"{key}: {value}" for key, value in user.get("offer_accounting", {}).items()))
-            if evidence := window.get("recovery"):
-                print(f"    Matched per-user recovery: {evidence['status']}")
-                for user in evidence["users"]:
-                    print(f"      {user['user_id']}: {user['status']} · {user['matched_samples']} matched samples · "
-                          f"slowdown {user['slowdown']} · {' '.join(user['reasons'])}")
-                    for label, values in user["phases"].items():
-                        print(f"        {label}: {values} · requests: {', '.join(user.get(label+'_request_ids', []))}")
-            if evidence := window.get("interference"):
-                print(f"    Matched noisy-neighbor comparison: {evidence['status']}")
-                for reason in evidence.get("reasons", []):
-                    print(f"      {reason}")
-                for user in evidence.get("users", []):
-                    print(f"      {user['user_id']}: {user['status']} · {user.get('matched_samples', 0)} matched samples · "
-                          f"slowdown {user.get('slowdown')} · first/completion/gap change "
-                          f"{user.get('first_answer_change_ms')} / {user.get('completion_change_ms')} / "
-                          f"{user.get('stream_gap_change_ms')} ms · output change {user.get('output_tokens_change')} tokens")
-                    print(f"        Actual input medians {user.get('control_input_median_tokens')} → {user.get('probe_input_median_tokens')}; "
-                          f"output medians {user.get('control_output_median_tokens')} → {user.get('probe_output_median_tokens')}")
-                    print(f"        Heavy input / output medians: {user.get('heavy_input_median_tokens')} / "
-                          f"{user.get('heavy_output_median_tokens')} tokens")
-                    for reason in user.get("reasons", []):
-                        print(f"        {reason}")
-                    for name in ("control_request_ids", "probe_request_ids", "heavy_request_ids"):
-                        print(f"        {name}: {', '.join(user.get(name, [])) or 'none'}")
-            if evidence := window.get("cancellation"):
-                print(f"    Selected user: {evidence.get('selected_user_id')} · {evidence['status']}")
-                for key, label in (("cancellation", "Selected request cancellation"),
-                                   ("peer_continuation", "Peer continuation"), ("followup", "Same-user follow-up")):
-                    item = evidence.get(key, {})
-                    print(f"      {label}: {item.get('status', 'inconclusive')} · "
-                          f"{' '.join(item.get('reasons', []))} · requests: {', '.join(item.get('request_ids', [])) or 'none'}")
-                print("      Backend compute and memory release: unverified")
-            fairness = window.get("fairness")
-            if fairness:
-                ratio = fairness.get("ratio")
-                status = "not applicable" if fairness["status"] == "not_applicable" else fairness["status"]
-                print(f"    Observed delivery fairness: {status} · "
-                      f"median / worst ratio {ratio if ratio is not None else 'undefined'} · "
-                      f"limit {fairness.get('threshold')} · "
-                      f"eligible users {', '.join(fairness.get('eligible_user_ids', [])) or 'none'} / "
-                      f"{len(fairness.get('compared_user_ids', []))} compared")
-                for reason in fairness.get("reasons", []):
-                    print(f"      {reason}")
-            for user in window.get("users", []):
-                rate = user.get("output_tokens_per_second")
-                delivery = f"{rate:.3g} tok/s" if rate is not None else "unknown tok/s"
-                outcome = user.get("outcomes", {})
-                latency = user.get("latency", {})
-                first = latency.get("ready_first_answer_ms", {}).get("p95")
-                completion = latency.get("ready_completion_ms", {}).get("p95")
-                timing = " / ".join(f"{value:.3g}" if value is not None else "unknown" for value in (first, completion))
-                print(f"    {user['user_id']} · {user['profile']} · {user['status']} · {delivery} · "
-                      f"{outcome.get('completed', 0)}/{outcome.get('attempted', 0)} completed · "
-                      f"{outcome.get('errors', 0)} errors · ready first/completion p95 {timing} ms · "
-                      f"{user.get('coverage', {}).get('status', 'unknown')}")
-                for item in user.get("conversations", []):
-                    print(f"      Conversation {item['id']} · {item['mode']} · "
-                          f"{len(item['turns'])}/{item['planned_turns']} turns · "
-                          f"{item.get('stop_reason') or 'completed'}")
-                    for turn, request_id in enumerate(item["turns"]):
-                        print(f"        Turn {turn + 1}: {request_id}")
-    unselected = []
-    for check in report.checks:
-        if check.status == "skipped" and check.summary.rstrip(".") in {"Not selected", "Not selected for this run"}:
-            if check.id not in unselected:
-                unselected.append(check.id)
-        elif check.status in {"pass", "skipped"}:
-            print(f"  {check.target} / {check.id}: {check.status} — {' '.join(check.summary.split())}")
-    if unselected:
-        print("Not selected: " + ", ".join(unselected))
-    for name, observation in report.observations.get("targets", {}).items():
-        probe = next((row for row in report.conditions if row.get("target") == name
-                      and row.get("condition_id") == states.SETUP_PROBE_PERFORMANCE_EVIDENCE), None)
-        if probe:
-            status = (states.CONDITION_AGGREGATE_PASSED if probe.get("status") == states.CONDITION_AGGREGATE_PASSED
-                      else states.CONDITION_AGGREGATE_INCONCLUSIVE)
-            reason = probe.get("reason") or observation.get("token_evidence", {}).get("reason", "")
-            print(f"  {name} / streamed token and usage support: {status} — {reason}")
-        telemetry = observation.get("serving_telemetry", {})
-        snapshot_statuses = sorted({s.get("status", "unknown") for s in telemetry.get("snapshots", [])})
-        print(f"  {name} / serving telemetry: {', '.join(snapshot_statuses)}; source freshness and other traffic remain qualified in JSON.")
-    if report.baseline:
-        from .launch_settings import comparison_warnings, setting_change_text
-
-        for target in report.baseline["targets"]:
-            diff = target["configuration_diff"]
-            changes = [row["field"] for row in diff["fields"] if row["change"] != "no_observed_change"]
-            print(f"  {target['target']} / deployment changes: {', '.join(changes) or 'none observed; unknowns remain'}; confounded={diff['confounded']}; causality unverified")
-            launch = diff.get("launch_comparison") or {}
-            if launch.get("status") == "unverified":
-                print("    Launch setting comparison unverified.")
-            for warning in comparison_warnings(diff):
-                print(f"    {warning}")
-            for setting in launch.get("settings", []):
-                print(f"    {setting_change_text(setting)}")
-        from .reporting import comparison_summary
-
-        summary = comparison_summary(report)
-        verdict = {"pass": "No material regression", "fail": "Regression detected",
-                   "inconclusive": "Inconclusive"}.get(summary["comparison_status"], "Inconclusive")
-        print(f"Baseline comparison vs {summary['reference']['name']}: {verdict}; current acceptance: {summary['current_acceptance']}")
-        for row in summary["rows"]:
-            others = f" [also {row['other_scopes']} other scopes]" if row.get("other_scopes") else ""
-            print(f"  {row['label']} ({row['scope']}): {row['baseline']} -> {row['current']} ({row['change']}); {row['verdict']}{others}")
-        if summary["omitted_rows"]:
-            print(f"  {summary['omitted_rows']} more comparisons in the full report.")
-    print(f"JSON: {json_path.resolve()}")
-    if html_path:
-        print(f"HTML: {html_path.resolve()}")
-    else:
-        print(f"Export HTML: giraffe report {directory.resolve()} --html")
-    if verbose:
+    print_run_summary(report, json_path, html_path, verbose=verbose, quiet=quiet, lead_blank=after_progress)
+    if verbose and not quiet:
         _print_memory(resources)
 
 
@@ -1741,6 +1513,28 @@ class _PipeSafeStream:
 
     def flush(self):
         return self._call("flush")
+
+
+_CONSOLE = None
+
+
+def _console():
+    """The error stream's block printer; one per stream, so it knows what was already printed."""
+    global _CONSOLE
+    if _CONSOLE is None or _CONSOLE.stream is not sys.stderr:
+        from .terminal_summary import Console, Terminal
+
+        _CONSOLE = Console(Terminal(sys.stderr), _progress_print, sys.stderr)
+    return _CONSOLE
+
+
+def _warn(message: str) -> None:
+    _console().warn(message)
+
+
+def _say(message: str) -> None:
+    """A notice or error on the error stream, with text from servers and models neutralised."""
+    _console().write(message.split("\n"))
 
 
 def _progress_print(message):

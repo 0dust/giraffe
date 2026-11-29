@@ -106,7 +106,7 @@ def test_cli_preview_prints_removal_as_warning(tmp_path, capsys, command):
     assert result['migration_notes'] == expected
     assert result['migration_limit_notes'] == expected[:1]
     stderr = captured.err
-    assert 'Warning: ' + REMOVED_LOAD in stderr
+    assert 'Warning: ' + REMOVED_LOAD in ' '.join(stderr.split())
     assert 'Migration: ' + REMOVED_LOAD not in stderr
     assert [line for line in stderr.splitlines() if line.startswith('Migration:')] == [
         f'Migration: {note}' for note in expected]
@@ -197,7 +197,7 @@ def test_ui_startup_prints_warning_and_passes_explicit_severity(tmp_path, monkey
     monkeypatch.setattr(uvicorn.Server, 'run', lambda *args, **kwargs: None)
     assert main(['ui', '--config', str(source), '--runs-dir', str(tmp_path)]) == 0
     stderr = capsys.readouterr().err
-    assert 'Warning: ' + REMOVED_LOAD in stderr
+    assert 'Warning: ' + REMOVED_LOAD in ' '.join(stderr.split())
     assert [line for line in stderr.splitlines() if line.startswith('Migration:')] == [
         'Migration: ' + captured['migration_notes'][0],
         f'Migration: 11 other settings were converted from an earlier Giraffe version. Run giraffe preview --config {source} to list them.',
@@ -223,7 +223,7 @@ def test_cli_run_prints_removal_as_warning(tmp_path, monkeypatch, capsys, verbos
     assert cli.main(['run', '--config', str(source), '--skip-preflight', '--output', str(tmp_path / 'output'),
                      *(['--verbose'] if verbose else [])]) == 0
     stderr = capsys.readouterr().err
-    assert 'Warning: ' + REMOVED_LOAD in stderr
+    assert 'Warning: ' + REMOVED_LOAD in ' '.join(stderr.split())
     lines = [line for line in stderr.splitlines() if line.startswith('Migration:')]
     assert lines == ([f'Migration: {note}' for note in expected] if verbose else [
         f'Migration: {expected[0]}',
