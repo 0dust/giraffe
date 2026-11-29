@@ -366,6 +366,7 @@ details > summary:hover { color: var(--text); }
   .hero-coat.is-entering polygon:nth-child(9n+4) { animation: spot-in .9s var(--ease) both, spot-breathe 7s ease-in-out infinite; animation-delay: calc(var(--x) * 900ms + var(--y) * 300ms), calc(var(--i) * -0.37s); }
 }
 main:has(.new-run-layout:not(.connecting)) .hero-coat { opacity: .35; height: 360px; }
+main:has(> #run-setup-content[hidden]) > .hero-coat { display: none; }
 
 .setup-page-heading { flex-direction: column; align-items: flex-start; gap: 0; margin-bottom: 26px; }
 .setup-page-heading h1 { font-size: 34px; letter-spacing: -.035em; }
