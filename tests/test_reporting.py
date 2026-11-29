@@ -2008,7 +2008,9 @@ def test_written_request_counts_are_explicit_and_match_cli_summaries(tmp_path, c
     expected = f"Requests: {count} sent · {count} counted toward the limit · 0 exempt · {count} saved observation"
     if count != 1:
         expected += "s"
-    assert expected in live and expected in replay and expected in html_path.read_text()
+    html = html_path.read_text()
+    assert expected in live and expected in replay and expected in html
+    assert 'aria-label="Request count definitions"' in html
     assert f"{count} {'request' if count == 1 else 'requests'} sent" in live
 
 
@@ -2024,7 +2026,7 @@ def test_unavailable_recovered_counts_render_without_inventing_totals(tmp_path, 
     }
     line = "Requests: counts unavailable for this recovered run · 1 saved observation"
     assert request_count_lines(report) == [line]
-    assert line in _request_counts_html(report)
+    assert _request_counts_html(report) == f'<div class="muted">{line}</div>'
     _print_result(report, tmp_path / "report.json", None, tmp_path, {}, quiet=True)
     output = capsys.readouterr().out
     assert line in output
@@ -2041,7 +2043,7 @@ def test_missing_or_invalid_request_counts_are_explicit(counts):
         source.observations["request_counts"] = counts
     refresh_saved_observations(source)
     assert request_count_lines(source) == ["Requests: not recorded for this report"]
-    assert "Requests: not recorded for this report" in _request_counts_html(source)
+    assert _request_counts_html(source) == '<div class="muted">Requests: not recorded for this report</div>'
 
 
 def test_saved_observations_does_not_invent_missing_target_accounting():

@@ -4217,8 +4217,9 @@ def request_count_lines(report: RunReport) -> list[str]:
 
 def _request_counts_html(report: RunReport) -> str:
     lines = request_count_lines(report)
-    if not lines:
-        return ""
+    summary = '<div class="muted">' + _e(lines[0])
+    if known_request_counts(report.observations.get("request_counts")) is None:
+        return summary + '</div>'
     explanation = ("Sent counts inference requests sent to the endpoint (including attempts that failed to connect). Counted requests use the "
                    "shared maximum request budget; scheduled requests may use budget without being sent. "
                    "Connection preflight and readiness probes after a cold-start restart are exempt. Saved "
@@ -4226,7 +4227,7 @@ def _request_counts_html(report: RunReport) -> str:
                    "Evidence dropped counts refer to journal drops, not report.json records.")
     if len(lines) > 1:
         explanation += " " + lines[1] + "."
-    return ('<div class="muted">' + _e(lines[0])
+    return (summary
             + ' <details class="html-info"><summary aria-label="Request count definitions">i</summary><span>'
             + _e(explanation) + '</span></details></div>')
 
