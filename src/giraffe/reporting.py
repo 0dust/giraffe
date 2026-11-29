@@ -28,7 +28,7 @@ from .caps import (MAX_HTML_PREVIEW_CHARS, MAX_HTML_JSON_PREVIEW_CHARS,
                    DEFAULT_HTML_REQUEST_DETAILS, MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import deployment_diff, safe_config, sanitize
-from .display_format import number as format_number
+from .display_format import number as _format_number
 from .launch_settings import comparison_warnings, setting_change_text
 from .report_inputs import input_ref as _input_ref
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
@@ -4189,8 +4189,11 @@ def refresh_saved_observations(report: RunReport) -> RunReport:
     return report
 
 
-def request_count_lines(report: RunReport) -> list[str]:
-    """Format recorded inference accounting without inventing missing evidence."""
+def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]:
+    """Format recorded inference accounting without inventing missing evidence.
+
+    ``grouped=False`` keeps plain digits (15014), the format the machine-read ``--quiet`` output keeps."""
+    format_number = _format_number if grouped else str
     raw_counts = report.observations.get("request_counts")
     counts = known_request_counts(raw_counts)
     if counts is None:

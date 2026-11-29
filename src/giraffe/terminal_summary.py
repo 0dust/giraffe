@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import TextIO
 
 from . import states
+from .conditions import condition_for
 from .deployment import redact_url
 from .display_format import display_width, elapsed, number, pad
 from .load_test import settings_sets
 from .models import CHECK_NAMES, RunReport, known_request_counts
-from .conditions import condition_for
+from .reporting import request_count_lines
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
                            Hint, progress_stage_title, report_files, telemetry_sentences, telemetry_title, unavailable_rows,
@@ -295,15 +296,14 @@ def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None
     stream = sys.stdout if stream is None else stream
     term = Terminal(stream)
     if quiet:
-        # Scripts read this single line; it keeps the report path and check count.
+        # Scripts read these lines; they keep the report path, check count and plain, ungrouped numbers.
         passed = sum(check.status == states.CHECK_PASS for check in report.checks)
         counts = known_request_counts(report.observations.get("request_counts"))
         sent = ""
         if counts is not None:
-            sent = f" · {number(counts['sent'])} {'request' if counts['sent'] == 1 else 'requests'} sent"
-        summary = build_run_summary(report)
+            sent = f" · {counts['sent']} {'request' if counts['sent'] == 1 else 'requests'} sent"
         lines = [f"{report.overall.upper()}  {passed} checks passed{sent} · report: {html_path or json_path}",
-                 *summary.request_lines]
+                 *request_count_lines(report, grouped=False)]
     else:
         summary = build_run_summary(report, json_path=json_path, html_path=html_path,
                                     directory=Path(json_path).parent if directory is None else directory)

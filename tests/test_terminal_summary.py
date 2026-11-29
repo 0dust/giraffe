@@ -280,6 +280,23 @@ def test_quiet_keeps_the_machine_line_and_request_counts(tmp_path, capsys):
         f"PASS  1 checks passed · report: {tmp_path / 'report.json'}", "Requests: not recorded for this report"]
 
 
+def test_quiet_keeps_plain_digits_for_counts_above_999(tmp_path, capsys):
+    """--quiet is read by scripts: counts stay ungrouped, as before, while the full summary groups them."""
+    counts = {"sent": 15014, "budget_counted": 15013, "budget_counted_unsent": 1200, "budget_exempt": 1001,
+              "saved_observations": 15012, "budget_exempt_by_reason": {"preflight": 1001}, "available": True,
+              "complete": True}
+    value = report([check("access", "pass")], observations={"request_counts": {**counts, "targets": {"local": counts}}})
+    _print_result(value, tmp_path / "report.json", None, {}, quiet=True)
+    assert capsys.readouterr().out.splitlines() == [
+        f"PASS  1 checks passed · 15014 requests sent · report: {tmp_path / 'report.json'}",
+        "Requests: 15014 sent · 15013 counted toward the limit · 1001 exempt · 15012 saved observations"
+        " · 1200 counted but not sent",
+        "Exempt: 1001 connection preflights"]
+    value.observations["request_counts"] = {"available": False, "complete": False, "saved_observations": 1234}
+    _print_result(value, tmp_path / "report.json", None, {}, quiet=True)
+    assert capsys.readouterr().out.splitlines()[1] == "Requests: counts unavailable for this recovered run · 1234 saved observations"
+
+
 def test_numbers_and_durations_read_as_the_run_page_writes_them(monkeypatch, tmp_path):
     counts = {"sent": 15014, "budget_counted": 15013, "budget_counted_unsent": 0, "budget_exempt": 1,
               "saved_observations": 15012, "budget_exempt_by_reason": {"preflight": 1}, "available": True, "complete": True}
