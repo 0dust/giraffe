@@ -6,6 +6,7 @@ Section lines carry a depth (0 is the section's own level) and each renderer ind
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from . import states
@@ -68,13 +69,33 @@ def performance_label(block: PerformanceBlock, *, verbose: bool) -> str:
     return block.workload_label or stage_name(block.window.removeprefix("full:")) or block.window
 
 
-def unavailable_rows(block: PerformanceBlock) -> list[tuple[str, list[str], list[str]]]:
+@dataclass(frozen=True)
+class Hint:
+    """One hint line: prose, and the commands inside it that must never be split."""
+    text: str
+    commands: tuple[str, ...] = ()
+
+    def parts(self) -> list[tuple[str, bool]]:
+        """(text, is_command) segments in reading order."""
+        parts, rest = [], self.text
+        for command in self.commands:
+            before, found, rest = rest.partition(command)
+            if not found:
+                rest = before
+                continue
+            parts += [(before, False), (command, True)]
+        return [part for part in (*parts, (rest, False)) if part[0]]
+
+
+def unavailable_rows(block: PerformanceBlock) -> list[tuple[str, list[str], list[Hint]]]:
     """Metrics without a value, one row per state and explanation: (``Not measured``, [metrics], [hints]).
 
     Hints are the explanation and, when there is one, ``Next: <what to try>``."""
     rows = []
     for group in block.unavailable:
-        hints = [text for text in (group.reason, f"Next: {group.action}" if group.action else None) if text]
+        hints = [Hint(group.reason)] if group.reason else []
+        if group.action:
+            hints.append(Hint(f"Next: {group.action}", group.commands))
         rows.append((group.state[:1].upper() + group.state[1:], group.metrics, hints))
     return rows
 

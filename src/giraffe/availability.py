@@ -17,6 +17,19 @@ FORBIDDEN_TEXT = ("No eligible observations in this scope.", "Collect eligible o
     "No fresh compatible observations or nonzero measurement population.",
     "Collect at least two fresh compatible exporter samples during the workload.")
 LIMITS = {"reason": 200, "action": 170}
+# Multi-word commands that fixed action texts contain; ``--checks`` commands are recorded as they are built.
+# Renderers keep each one whole, so a hint never splits a flag from its value.
+ACTION_COMMANDS = ("--retention all", "giraffe run --baseline REPORT")
+
+
+def action_commands(action, issued=()):
+    """The commands an action text contains, in reading order."""
+    if not action:
+        return []
+    found = {command for command in (*issued, *ACTION_COMMANDS) if command in action}
+    # A command inside a longer recorded command is part of it, not a second one.
+    found = {command for command in found if not any(command != other and command in other for other in found)}
+    return sorted(found, key=action.index)
 
 
 @dataclass(frozen=True)
@@ -277,7 +290,9 @@ class WindowFacts:
 
     def checks_flag(self, add):
         add = canonical_check(add)
-        return "--checks " + ",".join(dict.fromkeys((*self.hint_checks, add)))
+        command = "--checks " + ",".join(dict.fromkeys((*self.hint_checks, add)))
+        self.__dict__.setdefault("issued_commands", set()).add(command)
+        return command
 
     def add_check(self, check):
         suffix = "" if self.hint_checks else " (added to your selected checks)"
@@ -774,6 +789,9 @@ def explain_window(metrics, distributions, facts):
     common = with_stop(common, common_rule, facts)
     availability = ({name: getattr(common, name) for name in ("cause", "reason", "action")}
                     if common else None)
+
+    def issued():
+        return facts.__dict__.get("issued_commands", ())
     for key, row in metrics.items():
         if row["value"] is not None:
             continue
@@ -797,7 +815,12 @@ def explain_window(metrics, distributions, facts):
                 state = "not_measured"
             row.update(cause=explanation.cause, reason=explanation.reason, action=explanation.action,
                        detail=explanation.detail, state=state)
+        if row.get("action") and "action_commands" not in row and (commands := action_commands(row["action"], issued())):
+            row["action_commands"] = commands
         if key in distributions and distributions[key]["value"] is None:
-            distributions[key].update({field: row.get(field) for field in ("cause", "reason", "action", "detail", "state")})
+            distributions[key].update({field: row[field] for field in
+                                       ("cause", "reason", "action", "action_commands", "detail", "state") if field in row})
+    if availability and (commands := action_commands(availability["action"], issued())):
+        availability["action_commands"] = commands
 
     return availability

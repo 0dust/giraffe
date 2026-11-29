@@ -633,3 +633,56 @@ def test_baseline_row_other_scopes_use_the_run_pages_wording():
     assert comparison_scope(single, row) == "Answer correctness · Warm-up · same result in 1 other scope"
     multi = build_run_summary(report([check("access", "pass")], targets=("alpha", "beta")))
     assert comparison_scope(multi, {"scope": "alpha · Answer correctness · Answer correctness"}) == "alpha · Answer correctness"
+
+
+@pytest.mark.parametrize("width", [60, 100])
+def test_url_mid_sentence_wraps_the_words_around_it(width):
+    url = "http://127.0.0.1:65004/metrics"
+    text = ("The metrics exporter at " + url + " does not expose a TTFT histogram (profile vllm-v1), "
+            "so server-side first-token timing stays unknown for this run.")
+    lines = wrap(text, width, "    ")
+    assert len(lines) > 1 and all(display_width(line) <= width for line in lines)
+    assert sum(url in line for line in lines) == 1
+    assert " ".join(" ".join(lines).split()) == text
+
+
+def test_only_a_token_wider_than_the_line_overflows():
+    url = "https://example.com/" + "a" * 80
+    lines = wrap(f"See {url} for the exporter route.", 60, "  ")
+    assert lines == ["  See", "  " + url, "  for the exporter route."]
+
+
+def test_long_checks_command_is_never_split():
+    command = "--checks access,serving,correctness,first_output,generation,json,context,cancellation"
+    for width in (60, 100, 120):
+        lines = wrap(f"Next: Add Generation, which requests a longer answer: {command}.", width, " " * 30, keep=[command])
+        assert sum(command + "." in line for line in lines) == 1
+        assert not any(line.rstrip().endswith("--checks") for line in lines)
+
+
+def test_hint_commands_come_from_the_availability_data(monkeypatch):
+    from tests.test_unavailable_explanations import issue_report
+
+    value = issue_report()
+    target = value.performance["targets"][0]
+    row = target["summaries"][target["default_window"]]["metrics"]["output_throughput"]
+    command, = row["action_commands"]
+    assert command.startswith("--checks ") and command in row["action"]
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=60)
+    assert any(command in line for line in text.split("\n"))
+
+
+def test_markdown_hint_puts_commands_in_backticks(tmp_path):
+    from tests.test_unavailable_explanations import issue_report
+
+    value = issue_report()
+    target = value.performance["targets"][0]
+    command = target["summaries"][target["default_window"]]["metrics"]["output_throughput"]["action_commands"][0]
+    path = tmp_path / "summary.md"
+    write_summary_md(value, path, None)
+    assert f"`{command}`" in path.read_text()
+
+
+def test_punctuation_touching_a_command_stays_attached():
+    lines = wrap("set Keep response text to All (--retention all) to see reasoning timing.", 60, "", keep=["--retention all"])
+    assert "(--retention all)" in " ".join(lines) and "( --retention" not in " ".join(lines)

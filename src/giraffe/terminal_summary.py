@@ -23,7 +23,7 @@ from .load_test import settings_sets
 from .models import CHECK_NAMES, RunReport, known_request_counts
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary, saved_report_files
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
-                           progress_stage_title, report_files, telemetry_sentences, telemetry_title, unavailable_rows,
+                           Hint, progress_stage_title, report_files, telemetry_sentences, telemetry_title, unavailable_rows,
                            unselected_hint)
 
 # Composed with these glyphs; Terminal.render maps them for streams whose encoding cannot represent them.
@@ -83,12 +83,28 @@ class Terminal:
         return text.translate(_ASCII_GLYPHS).encode(self.encoding, "replace").decode(self.encoding)
 
 
-def wrap(text: str, width: int, indent: str = "", hanging: str | None = None) -> list[str]:
-    """Wrap prose at word boundaries; paths, URLs and other long tokens are never split."""
+def wrap(text: str, width: int, indent: str = "", hanging: str | None = None,
+         keep: Sequence[str] = ()) -> list[str]:
+    """Wrap prose at word boundaries. A word (a path or URL) is never split; it overflows only when it alone is
+    wider than the line. Each ``keep`` substring (a command) is one unbreakable unit, moved whole to the next line."""
     hanging = indent if hanging is None else hanging
+    words: list[str] = []
+    rest = text
+    for unit in keep:
+        before, found, after = rest.partition(unit)
+        if not found:
+            continue
+        # Text touching the command on either side, such as "(" or ").", stays attached to it.
+        head = before.split()
+        lead = head.pop() if head and not before[-1].isspace() else ""
+        words += head
+        tail, _, after = after.partition(" ") if after and not after[0].isspace() else ("", "", after)
+        words.append(lead + unit + tail)
+        rest = after
+    words += rest.split()
     lines: list[str] = []
     line = ""
-    for word in text.split():
+    for word in words:
         if not line:
             line = indent + word
         elif display_width(line) + 1 + display_width(word) <= width:
@@ -128,7 +144,7 @@ def pack(packed: Packed, width: int, indent: str) -> list[str]:
 
 
 def aligned_rows(term: Terminal, pairs: Sequence[tuple[str, str | Packed]], *, indent: int = 2, gap: int = 3,
-                 whole: bool = False, notes: Sequence[Sequence[str]] = ()) -> list[str]:
+                 whole: bool = False, notes: Sequence[Sequence[Hint]] = ()) -> list[str]:
     """Label/value rows. With ``whole`` a value (a path or command) is never wrapped or moved below its label.
 
     ``notes[i]`` are hint texts wrapped under row ``i``'s value, indented two further columns."""
@@ -147,7 +163,7 @@ def aligned_rows(term: Terminal, pairs: Sequence[tuple[str, str | Packed]], *, i
         else:
             lines += [pad(" " * indent + label, column) + body[0][column:], *body[1:]]
         for note in notes[index] if index < len(notes) else ():
-            lines += wrap(note, term.width, value_indent + "  ")
+            lines += wrap(note.text, term.width, value_indent + "  ", keep=note.commands)
     return lines
 
 
@@ -205,7 +221,7 @@ def _optional_block(term: Terminal, summary: RunSummary, target: str) -> list[st
 
 def _performance_block(term: Terminal, summary: RunSummary, block: PerformanceBlock, *, verbose: bool) -> list[str]:
     pairs: list[tuple[str, str | Packed]] = list(block.rows)
-    notes: list[list[str]] = [[] for _ in pairs]
+    notes: list[list[Hint]] = [[] for _ in pairs]
     for state, metrics, hints in unavailable_rows(block):
         pairs.append((state, Packed(metrics, ", ")))
         notes.append(hints)

@@ -9,7 +9,7 @@ from . import states
 from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
 from .summary_model import RunSummary, build_run_summary, saved_report_files
-from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
+from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
                            report_files, telemetry_sentences, telemetry_title, unavailable_rows, unselected_hint)
 
 
@@ -83,6 +83,12 @@ def _md(value: object, *, table_cell: bool = False) -> str:
     return text.replace("|", r"\|") if table_cell else text
 
 
+def _md_hint(hint: Hint) -> str:
+    """A hint for a table cell, each command in backticks so it reads, and copies, as one unit."""
+    return "".join(f"`{_text(text)}`" if command else _md(text, table_cell=True)
+                   for text, command in hint.parts())
+
+
 def _md_lines(summary: RunSummary) -> list[str]:
     """Markdown for exactly the sections the terminal shows by default, in the same order."""
     lines = [f"## {_md(summary.status.upper())} · {_md(summary.headline)}", ""]
@@ -112,7 +118,7 @@ def _md_lines(summary: RunSummary) -> list[str]:
         if block.unavailable:
             lines.extend(["", "| State | Metrics | Why, and what to try next |", "| --- | --- | --- |"])
             lines.extend(f"| {_md(state, table_cell=True)} | {_md(', '.join(metrics), table_cell=True)} | "
-                         f"{'<br>'.join(_md(hint, table_cell=True) for hint in hints)} |"
+                         f"{'<br>'.join(_md_hint(hint) for hint in hints)} |"
                          for state, metrics, hints in unavailable_rows(block))
         lines.append("")
     for extra in summary.sections:

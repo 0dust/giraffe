@@ -1090,7 +1090,8 @@ class UnavailableKpis:
     metrics: list[str]  # KPI labels
     reason: str | None  # why they have no value
     action: str | None  # what to try next
-    shared: bool = False  # the window-level precondition explains every one of them
+    shared: bool = False
+    commands: tuple[str, ...] = ()  # commands inside ``action``, each to be shown whole  # the window-level precondition explains every one of them
 
 
 @dataclass(frozen=True)
@@ -1125,13 +1126,15 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
             elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
                 shared.append(row)
             else:
-                group = (_state_text(row["state"]), row.get("reason"), row.get("action"))
+                group = (_state_text(row["state"]), row.get("reason"), row.get("action"), tuple(row.get("action_commands") or ()))
                 groups.setdefault(group, []).append(row["label"])
-        unavailable = [UnavailableKpis(state, labels, reason, action) for (state, reason, action), labels in groups.items()]
+        unavailable = [UnavailableKpis(state, labels, reason, action, commands=commands)
+                       for (state, reason, action, commands), labels in groups.items()]
         if shared:
             row_states = {row["state"] for row in shared}
             state = _state_text(next(iter(row_states))) if len(row_states) == 1 else "unavailable"
             unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared], availability.get("reason"),
-                                                  availability.get("action"), shared=True))
+                                                  availability.get("action"), shared=True,
+                                                  commands=tuple(availability.get("action_commands") or ())))
         entries.append(DefaultWindowSummary(target["target"], wid, window.get("workload_label"), rows, unavailable))
     return entries
