@@ -177,7 +177,7 @@ def _card(row, availability=None):
             + '<details class="html-info"><summary aria-label="Definition">i</summary><span>' + _e(info)
             + '</span></details></h3><div class="html-value">' + _value(row) + '</div>' + estimate
             + '<p>' + (missing.rstrip('. ') if shared else missing + (' ' + note if row.get("display_note") else '') if missing else note)
-            + ('<span class="html-next html-note"><br>' + _e(row['action']) + '</span>'
+            + ('<br>' + _e(row['action'])
                if row.get('value') is None and row.get('action') and not shared else '')
             + (' · Partial usage coverage' if row.get("partial") and not shared else '') + '</p></article>')
 

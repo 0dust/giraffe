@@ -180,7 +180,7 @@ def test_unavailable_card_next_step_is_visible_and_detail_stays_in_info():
     info = re.search(r'<details class="html-info">.*?</details>', html).group()
     visible = html.replace(info, '')
     assert row['reason'] in visible
-    assert '<span class="html-next html-note"><br>' + row['action'] + '</span>' in visible
+    assert '<br>' + row['action'] in visible
     assert row['action'] not in info
     assert 'Long &lt;evidence&gt;' in info
     assert 'Long &lt;evidence&gt;' not in visible
