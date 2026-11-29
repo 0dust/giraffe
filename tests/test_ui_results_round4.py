@@ -57,7 +57,7 @@ def test_async_performance_baseline_reveal_runs_once_for_current_route_only(leav
 (async()=>{
  fetch=()=>{};clearPoll=schedulePoll=updateNav=()=>{};let finish,focuses=0;
  const originalFocus=Object.getPrototypeOf($('#main')).focus;Object.getPrototypeOf($('#main')).focus=function(...args){if(this.closest('#performance-baseline'))focuses++;return originalFocus.apply(this,args);};
- const original=renderPerformance;renderPerformance=()=>reportView.performance?original():'<section id="report-performance" role="tabpanel" aria-labelledby="tab-performance">Loading</section>';
+ const original=renderPerformance;renderPerformance=()=>runViewState.reportView.performance?original():'<section id="report-performance" role="tabpanel" aria-labelledby="tab-performance">Loading</section>';
  api=async path=>path.includes('/performance')?new Promise(resolve=>finish=resolve):({id:'B',state:'completed',report:report([check('access','pass')])});
  location.hash='#runs/B/performance/baseline';await route();assert.equal(focuses,0);
  if(LEAVE){location.hash='#runs/B/results';await route();}
@@ -86,14 +86,14 @@ def test_performance_navigation_fetches_once_but_explicit_refresh_can_queue(entr
  assert.equal(paths.length,1);
  responses[0](performanceFixture());await Promise.all(tasks.slice());
  assert.equal(paths.length,1,'navigation must not queue a duplicate performance request');
- assert.equal(reportView.pending,false);assert(!reportView.again);
+ assert.equal(runViewState.reportView.pending,false);assert(!runViewState.reportView.again);
  renderDetail();await route();assert.equal(paths.length,1,'rendering and the settled route do not refetch');
  const refresh=loadPerformance({force:true});assert.equal(paths.length,2);
  await loadPerformance({force:true});assert.equal(paths.length,2,'explicit refresh stays serial while pending');
  responses[1](performanceFixture());await refresh;
  assert.equal(paths.length,3,'explicit refresh queued while pending is retained');
  responses[2](performanceFixture());await Promise.all(tasks.slice());
- assert.equal(reportView.pending,false);assert.equal(reportView.again,false);
+ assert.equal(runViewState.reportView.pending,false);assert.equal(runViewState.reportView.again,false);
 })()
 """.replace('ENTRY', repr(entry)), dom=True)
 
@@ -116,15 +116,15 @@ def test_saved_comparison_invalidates_selected_performance_without_duplicate_fet
  detail(value);chooseReportTab('performance');assert.equal(responses.length,1);
  if(!PENDING){responses[0](performanceFixture());await Promise.all(tasks.slice());}
  await openComparisonDialog();await compareSavedRun({preventDefault(){},target:dialog.querySelector('form')});
- assert.equal(reportView.tab,'results');assert.equal(responses.length,1,'saving comparison does not fetch hidden performance');
+ assert.equal(runViewState.reportView.tab,'results');assert.equal(responses.length,1,'saving comparison does not fetch hidden performance');
  if(PENDING){responses[0](performanceFixture());await Promise.all(tasks.slice());}
- assert.equal(reportView.performance,null,'a pre-comparison summary cannot restore invalidated data');
- assert.equal(reportView.pending,false);
+ assert.equal(runViewState.reportView.performance,null,'a pre-comparison summary cannot restore invalidated data');
+ assert.equal(runViewState.reportView.pending,false);
  await listeners.click({target:$('#tab-performance'),preventDefault(){}});await route();
  assert.equal(responses.length,2,'reopening Performance requests one fresh comparison summary');
  const latest=performanceFixture();latest.targets[0].summaries.full.metrics.throughput.value=88;
  responses[1](latest);await Promise.all(tasks.slice());
- assert.equal(responses.length,2);assert.equal(reportView.pending,false);
+ assert.equal(responses.length,2);assert.equal(runViewState.reportView.pending,false);
  assert.equal(selectedPerformance().summary.metrics.throughput.value,88);
 })()
 """.replace('PENDING', str(pending).lower()), dom=True)

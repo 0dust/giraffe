@@ -174,7 +174,7 @@ state.detail={id:'live',config:{targets:[{name:'local'}]},live_conditions:condit
 let html=renderTests([],{conditions,live:true});
 assert.equal((html.match(/class="condition-spot request-spot /g)||[]).length,7);
 assert.equal((html.match(/class="condition-mosaic"/g)||[]).length,1);
-const views=()=>[...conditionViews.values()];
+const views=()=>[...runViewState.conditionViews.values()];
 for(const name of ['Short-only control','Long input during short streams','Large-output stress'])assert(views().some(view=>view.name===name),name);
 assert.equal(views().filter(view=>view.name==='Mixed load').length,2);
 assert(views().some(view=>view.name==='Mixed load'&&view.description==='8 at once'));
@@ -196,7 +196,7 @@ const savedConditions=conditions.map(({load_point_result,...condition})=>({...co
 html=renderTests([],{conditions:savedConditions,report:completed});
 assert.match(html.match(/<g class="condition-spot[\s\S]*?<\/g>/)[0],/data-state="fail"/);
 const calibration=[{target:'local',condition:{id:'load_calibration_long_long_output',check:'concurrency',load_type:'calibration',label:phaseName('load_calibration_long_long_output')}}];
-html=renderTests([],{conditions:calibration,live:true});assert.equal(conditionViews.size,0);assert.doesNotMatch(html,/condition-spot|Input token calibration/);
+html=renderTests([],{conditions:calibration,live:true});assert.equal(runViewState.conditionViews.size,0);assert.doesNotMatch(html,/condition-spot|Input token calibration/);
 assert.equal(phaseName(calibration[0].condition.id),'Calibrating Long input tokens (long-output prompt)'); // Inspection labels still exist.
 ''')
 

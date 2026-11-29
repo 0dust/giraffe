@@ -943,9 +943,9 @@ api=()=>new Promise(done=>resolve=done);
 const snapshot=validatedSnapshot();state.configRevision++;
 resolve({{config:current.config}});await assert.rejects(snapshot,/changed during validation/);
 // New-run keyboard tabs are scoped and never mutate the result tab selection.
-state.tab='baseline';state.configView='json';state.jsonDraft=state.jsonBase;
+runViewState.tab='baseline';state.configView='json';state.jsonDraft=state.jsonBase;
 listeners.keydown({{key:'Home',preventDefault(){{}},target:{{closest(q){{return q==='[data-config-tab]'?{{}}:null;}}}}}});
-assert.equal(state.configView,'form');assert.equal(state.tab,'baseline');
+assert.equal(state.configView,'form');assert.equal(runViewState.tab,'baseline');
 // The shared review action updates whichever configuration view is visible.
 state.configView='json';state.jsonDraft=state.jsonBase;
 form.elements.max_requests={{value:'1'}};

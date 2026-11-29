@@ -32,12 +32,12 @@ def test_extended_chart_domains_preserve_metrics_raw_rows_and_pointer_inspection
     render_assertions(performance, r"""
 const before=JSON.stringify(summary),last=summary.actual_concurrency.points.at(-1).elapsed_s;
 draw();
-const concurrency=performanceCharts.get('concurrency');assert(concurrency.xmax>=last);
+const concurrency=runViewState.performanceCharts.get('concurrency');assert(concurrency.xmax>=last);
 const svg=$('[data-performance-chart="concurrency"]');
 svg.getBoundingClientRect=()=>({left:0,width:concurrency.width});
 handlePerformancePointer({target:svg,clientX:concurrency.right,clientY:100});
 assert.match($('#performance-inspection-concurrency').textContent,/Elapsed/);
-const completions=performanceCharts.get('completions');
+const completions=runViewState.performanceCharts.get('completions');
 assert(completions.xmax>=summary.completion_buckets.buckets.at(-1).end_s);
 assert.equal(JSON.stringify(summary),before);
 """)

@@ -173,14 +173,16 @@ assert.match(markup,/data-check="local:access"/);assert.match(markup,/data-check
 assert.doesNotMatch(markup,/result-check-strip/);
 assert.match(markup,/data-check="local:tools"/);assert.doesNotMatch(markup,/data-check="local:baseline"/);
 assert.match(markup,/>[^<]*staging &lt;b&gt;/);
-nodes['#result-content']={};let selected;
-renderCheck=(value)=>{selected=value;return 'Evidence for '+value.target;};
+nodes['#result-content']={};
 let focused=false;
 nodes['.check-detail h2']={setAttribute(){},focus(){focused=true;}};
 const clicked={dataset:{check:'local:access'},closest:q=>q==='.result-check-strip'?{}:null};
 await listeners.click({target:{closest:q=>q==='[data-check]'?clicked:null}});
-assert.equal(runViewState.selectedCheck,'local:access');assert.equal(selected.target,'local');
-assert.match(nodes['#result-content'].innerHTML,/Evidence for local/);assert(focused);
+assert.equal(runViewState.selectedCheck,'local:access');
+// The expanded evidence belongs to the clicked target's check, not the same check on the other target.
+const expanded=nodes['#result-content'].innerHTML,finding=key=>expanded.split('data-finding="').find(part=>part.startsWith(key+'"'))||'';
+assert.match(finding('local:access'),/class="finding-expanded check-detail"/);assert.doesNotMatch(finding('staging &lt;b&gt;:access'),/finding-expanded/);
+assert.match(finding('local:access'),/data-check="local:access" aria-pressed="true"/);assert(focused);
 """)
 
 

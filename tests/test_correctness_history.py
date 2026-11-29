@@ -377,6 +377,6 @@ await page.run(`let opened=[];openRequest=async id=>opened.push(id);init()`);
 await page.run(`
 assert.equal(location.hash,'#runs/previous%2Frun/requests/bad%2Fid');
 assert.equal(state.detail.id,'previous/run');assert.equal(opened[0],'bad/id');
-assert.equal(reportView.tab,'results');
+assert.equal(runViewState.reportView.tab,'results');
 `);
 """)

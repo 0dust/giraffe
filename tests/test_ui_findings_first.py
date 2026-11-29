@@ -9,11 +9,11 @@ from tests.test_ux_results import run_render_checks
 def test_finished_reports_open_results_and_keep_performance_deep_links():
     run_render_checks(r"""
 for(const overall of ['pass','fail','inconclusive']){
- reportView.id=null;location.hash='#runs/saved-run';detail(report([check('access',overall)],{overall}));
- assert.equal(reportView.tab,'results');
+ runViewState.reportView.id=null;location.hash='#runs/saved-run';detail(report([check('access',overall)],{overall}));
+ assert.equal(runViewState.reportView.tab,'results');
  assert($('#tab-results').parentNode.innerHTML.indexOf('tab-results')<$('#tab-results').parentNode.innerHTML.indexOf('tab-performance'));
 }
-reportView.id=null;location.hash='#runs/saved-run/performance';detail(report([check('access','pass')]));assert.equal(reportView.tab,'performance');
+runViewState.reportView.id=null;location.hash='#runs/saved-run/performance';detail(report([check('access','pass')]));assert.equal(runViewState.reportView.tab,'performance');
 """, dom=True)
 
 
@@ -149,7 +149,7 @@ assert.equal(evidence.getAttribute('href'),'#runs/saved-run/results/timing');
 await listeners.click({target:evidence,preventDefault(){}});
 await route();
 assert.equal(runViewState.comparisonFilter,'all');assert.equal(runViewState.comparisonCheck,'all');
-assert.equal(reportView.tab,'results');assert($('#report-baseline-reference').open);
+assert.equal(runViewState.reportView.tab,'results');assert($('#report-baseline-reference').open);
 assert.match($('#results-timing').textContent,/Too few samples/);
 assert.equal(document.activeElement,$('#results-comparison-metric-0-1'));
 assert.equal(document.activeElement.getAttribute('data-metric'),'latency_ms');
@@ -205,7 +205,7 @@ const action=$('[data-comparison-summary-evidence="'+expected.id+'"]');assert(ac
 await listeners.click({target:action,preventDefault(){}});await route();
 const destination=$('#results-'+expected.id);assert(destination);
 assert.equal(runViewState.comparisonFilter,'all');assert.equal(runViewState.comparisonCheck,'all');
-assert.equal(reportView.tab,'results');
+assert.equal(runViewState.reportView.tab,'results');
 assert($('#report-baseline-reference').open,'metric navigation must open the comparison disclosure');
 assert.equal(destination.closest('details:not([open])'),null,'metric evidence must be revealed');
 assert.equal(destination.closest('[hidden]'),null);assert(destination.getClientRects().length);
@@ -402,7 +402,7 @@ def test_routes_rail_clicks_and_palette_follow_current_run_and_focus_heading():
  location.hash='#runs/B/results';await route();assertCurrent('B');
  await listeners.click({target:$('#tab-performance'),preventDefault(){}});await route();
  assert.equal($('#report-sections').hidden,false);assert.equal($('#report-sections').querySelectorAll('a').length,9);
- await listeners.click({target:$('#report-sections a'),preventDefault(){}});await route();assert.equal(state.detail.id,'B');assert.equal(reportView.tab,'performance');
+ await listeners.click({target:$('#report-sections a'),preventDefault(){}});await route();assert.equal(state.detail.id,'B');assert.equal(runViewState.reportView.tab,'performance');
  const dialog=document.createElement('dialog');dialog.setAttribute('id','command-dialog');document.body.insertBefore(dialog,null);
  dialog.showModal=function(){this.open=true;$('#command-search').focus=()=>{};};
  state.runs=[{id:'A',targets:[{model:'same-model'}]},{id:'B',targets:[{model:'same-model'}]}];openCommands();

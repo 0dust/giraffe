@@ -103,7 +103,7 @@ def test_performance_baseline_route_focuses_only_the_visible_panel():
  clearPoll=schedulePoll=updateNav=()=>{};
  const value=report([check('access','pass')],{performance:performanceFixture(),baseline:{run_id:'old',targets:[]}});
  api=async()=>({id:'B',state:'completed',report:value});location.hash='#runs/B/performance/baseline';await route();
- const focused=document.activeElement;assert.equal(reportView.tab,'performance');assert($('#report-performance').contains(focused));assert.equal(focused.closest('[hidden]'),null);assert.equal(focused.closest('details:not([open])'),null);
+ const focused=document.activeElement;assert.equal(runViewState.reportView.tab,'performance');assert($('#report-performance').contains(focused));assert.equal(focused.closest('[hidden]'),null);assert.equal(focused.closest('details:not([open])'),null);
  assert($('#performance-baseline').contains(focused));
  location.hash='#runs/B/results/baseline';await route();assert($('#report-results').contains(document.activeElement));assert.equal(document.activeElement.closest('[hidden]'),null);
 })()

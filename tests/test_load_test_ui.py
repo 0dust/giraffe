@@ -166,7 +166,7 @@ for(const text of ['Highest accepted request rate (tested): 10','Long input → 
 assert.match(renderLoadTestResults({points:[rate],highest_accepted:[]}),/Highest accepted request rate \(tested\): Unconfirmed/);
 const conditions=[{target:'local',condition:{id:'load_primary_combinations_long_short_poisson_bursts_r10',check:'load'}},{target:'local',condition:{id:'load_primary_combinations_long_short_constant_r10',check:'load'}}];
 html=renderTests([],{conditions,live:true});
-const views=[...conditionViews.values()];assert.equal(views.length,2);
+const views=[...runViewState.conditionViews.values()];assert.equal(views.length,2);
 assert(views.every(view=>view.name==='Long input / short output'));
 assert.equal(views[0].description,'Poisson arrivals · 10 requests/s · with bursts');
 assert.equal(views[1].description,'Constant arrivals · 10 requests/s');
