@@ -310,7 +310,9 @@ async def test_retained_terminal_feed_and_restart_recover_last_journal_cause(tmp
     monkeypatch.setattr(web, "run_suite", interrupted)
     monkeypatch.setattr(web, "write_report", lambda *args, **kwargs: write(
         *args, **{**kwargs, "preserve_evidence": True}))
-    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
+    # The idle sweep runs for the server lifetime (#223); keep it from recovering
+    # before the restart this test exercises.
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 60.0)
     app = web.create_app(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
         async with app.router.lifespan_context(app):
@@ -324,6 +326,7 @@ async def test_retained_terminal_feed_and_restart_recover_last_journal_cause(tmp
             previous_event = dict(feed["events"][-1])
         # Restart this server instance to exercise recovery with its retained
         # feed, rather than testing only a fresh reset response.
+        monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
         async with app.router.lifespan_context(app):
             for _ in range(300):
                 if (tmp_path / identifier / "report.json").exists():

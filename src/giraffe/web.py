@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import hashlib
 import json
@@ -33,6 +34,7 @@ from email.utils import formatdate
 from functools import lru_cache
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Literal
 from time import perf_counter, time_ns
 from urllib.parse import urlsplit
@@ -81,13 +83,15 @@ from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
                              is_giraffe_run, run_alive, run_size, set_kept, storage_summary,
-                             Heartbeat, write_metadata, metadata_lock as storage_metadata_lock)
+                             Heartbeat, write_metadata, metadata_lock as storage_metadata_lock,
+                             derived_run_metadata, update_metadata_if, run_lock, _read as read_saved_metadata)
 
 
 logger = logging.getLogger(__name__)
 _EVENT_WAIT_SECONDS = 10.0
 _SCALE_DOWN_ACK_SECONDS = 5.0
 _RECOVERY_SECONDS = 5.0
+_STATUS_UNSAVED_WARNING = "Run status could not be saved to disk."
 _FINALIZE_SECONDS = 12.0
 _PARTIAL_REPORT_SECONDS = 30.0
 _DELTA_WINDOW = 16384
@@ -1426,7 +1430,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         return resources
 
     def save_metadata(directory: Path, meta: dict) -> None:
-        with metadata_lock:
+        # Cross-process lock; never creates a deleted run directory (R-a, R-f).
+        with run_lock(directory):
             meta = dict(meta)
             try:
                 saved = _read(directory / ".web.json")
@@ -1449,11 +1454,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             unsaved_metadata.pop(directory.name, None)
 
     def record_download_resources(directory: Path, sampler: PhaseSampler) -> None:
-        with metadata_lock:
-            path = directory / ".web.json"
-            # A download never adopts a legacy directory or invents lifecycle state.
-            if path.is_symlink() or not path.is_file():
-                return
+        path = directory / ".web.json"
+        # A download never adopts a legacy directory or invents lifecycle state.
+        if path.is_symlink() or not path.is_file():
+            return
+        with run_lock(directory):
             try:
                 meta = _read(path)
             except (OSError, ValueError):
@@ -1467,6 +1472,156 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 _write(path, meta)
             except OSError:
                 pass  # Resource-only failures never cache a possibly stale lifecycle state.
+
+    def derived_metadata(directory: Path, meta: dict, **options) -> tuple[dict, tuple[str, ...]]:
+        _, changes, remove = derived_run_metadata(directory, meta=meta, **options)
+        return changes, remove
+
+    def commit_metadata(directory: Path, base: dict, compute) -> None:
+        """Compare-and-set .web.json from ``base`` (R-a); never a whole-dict overwrite.
+
+        ``compute(current)`` returns ``(changes, remove)`` or None to skip. On a
+        concurrent change (set_kept, ``giraffe report``) it re-reads and recomputes
+        from the newer metadata. A vanished directory is never recreated (R-f).
+        OSError from the write propagates; the next sweep re-derives from the files.
+        """
+        current = base
+        for _ in range(3):
+            result = compute(current)
+            if result is None:
+                return
+            changes, remove = result
+            changes = {key: value for key, value in changes.items()
+                       if key not in current or current[key] != value}
+            remove = tuple(key for key in remove if key in current and key not in changes)
+            if not changes and not remove:
+                return
+            if not directory.is_dir() or update_metadata_if(directory, current, changes, remove):
+                return
+            current = read_saved_metadata(directory / ".web.json")
+            if not current:
+                return
+
+    def flush_unsaved(directory: Path) -> bool:
+        """Persist a cached final status once the disk accepts it again (F10)."""
+        # run_lock before metadata_lock: a stalled run lock never holds the global lock.
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(run_lock(directory))
+            except OSError:
+                pass  # A vanished directory is handled below.
+            stack.enter_context(metadata_lock)
+            cached = unsaved_metadata.get(directory.name)
+            if cached is None:
+                return True
+            payload = dict(cached)
+            if payload.get("error_kind") == states.ERROR_KIND_STATUS_UNSAVED:
+                for key in states.RUN_ERROR_KEYS:
+                    payload.pop(key, None)
+            elif payload.get("error"):
+                payload["error"] = payload["error"].removesuffix(_STATUS_UNSAVED_WARNING).strip()
+            if not directory.is_dir():
+                unsaved_metadata.pop(directory.name, None)
+                return True
+            try:
+                save_metadata(directory, payload)
+            except OSError:
+                return False
+            unsaved_metadata.pop(directory.name, None)
+        reconcile_feed(directory.name, {**payload, "error": payload.get("error"),
+                                        "error_id": payload.get("error_id")})
+        return True
+
+    def recover_directory(directory: Path) -> bool:
+        """Reconcile one run with its files, recovering its journal if needed; True if pending."""
+        meta = read_saved_metadata(directory / ".web.json")
+        if not meta or not is_giraffe_run(directory, meta):
+            return False
+        alive = run_alive(directory, meta)
+        if meta.get("state") in states.RUN_OWNED_STATES and alive:
+            return True
+        try:
+            saved = _report(directory / "report.json")
+        except HTTPException:
+            saved = None
+        now = _now()
+
+        def derived(current, report=saved):
+            return derived_metadata(directory, current, report=report, alive=False, now=now)
+
+        changes, remove = derived(meta)
+        effective = {key: value for key, value in (meta | changes).items() if key not in remove}
+        journal = directory / "evidence.jsonl"
+        if (saved is not None or not journal.is_file() or journal.is_symlink()
+                or effective.get("state") != states.RUN_INTERRUPTED):
+            commit_metadata(directory, meta, derived)
+            return False
+        if meta.get("recovery_retry_at", 0) > time.time():
+            commit_metadata(directory, meta, derived)
+            return True
+        work = dict(effective)
+        if meta.get("state") in states.RUN_OWNED_STATES:
+            work.update(error=states.ERROR_WRITER_STOPPED, error_kind=states.ERROR_KIND_WRITER_STOPPED)
+        try:
+            recovered = recover_evidence(directory, work, pause=recovery_pause)
+            if recovery_pause.is_set():
+                return True
+            if recovered is None:
+                commit_metadata(directory, meta, lambda current: (
+                    {**derived(current)[0], **({"error": states.ERROR_WRITER_STOPPED,
+                                                "error_kind": states.ERROR_KIND_WRITER_STOPPED}
+                                               if current.get("state") in states.RUN_OWNED_STATES else {})},
+                    derived(current)[1]))
+                return False
+            if not directory.is_dir():
+                return False  # Cleaned up meanwhile; write_report would recreate it (R-f).
+            try:
+                write_report(recovered, directory, max_run_storage=max_run_storage)
+            except OSError as error:
+                if not getattr(error, "json_complete", False):
+                    raise
+                # report.json is durably published; only cleanup after it failed (F4, F5).
+                logger.warning("Recovered report saved for %s, but cleanup failed (%s)",
+                               directory.name, type(error).__name__)
+        except Exception as error:
+            error_id = uuid.uuid4().hex[:8]
+            with run_logging(directory):
+                if not meta.get("recovery_attempts"):
+                    logger.exception("Could not recover evidence [error %s]", error_id)
+                else:
+                    logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
+                                   meta["recovery_attempts"] + 1, type(error).__name__, error_id)
+            reason = ("disk full" if getattr(error, "errno", None) == 28 else type(error).__name__)
+            outcome = {}
+
+            def failed(current):
+                if (current.get("state") not in (*states.RUN_OWNED_STATES, states.RUN_INTERRUPTED)
+                        or (directory / "report.json").is_file()):
+                    return None  # Someone else resolved it; the next sweep re-derives.
+                attempts = current.get("recovery_attempts", 0) + 1
+                outcome["terminal"] = attempts >= 5
+                return ({"state": states.RUN_ERROR if attempts >= 5 else states.RUN_INTERRUPTED,
+                         "finished_at": current.get("finished_at") or now,
+                         "error_id": error_id, "error_kind": states.ERROR_KIND_RECOVERY_FAILED,
+                         "recovery_attempts": attempts,
+                         "recovery_retry_at": time.time() + _RECOVERY_SECONDS * 2 ** (attempts - 1),
+                         "error": f"Recovery failed: {reason} (attempt {attempts}/5). [error {error_id}]"}, ())
+
+            commit_metadata(directory, meta, failed)
+            return not outcome.get("terminal", False)
+        try:
+            (directory / "summary.json").unlink(missing_ok=True)  # The rebuilt report supersedes it (F14).
+        except OSError:
+            pass
+        stop = {"run_id": recovered.run_id, **finished_fields(cause_of(recovered), recovered.abort_reason)}
+
+        def published(current):
+            changes, remove = derived(current, recovered)  # report_unsaved is resolved by the report.
+            return {**stop, **changes}, remove
+
+        # Same metadata as `giraffe report` recovery: no error once the report is saved (R-d).
+        commit_metadata(directory, meta, published)
+        return False
 
     def recover_interrupted(active_id=None) -> bool:
         if (active_id is not None or states.admission_conflict("recovery", server_activities()) is not None
@@ -1482,68 +1637,30 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return True
             if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
                 continue
-            meta = metadata(directory)
-            interrupted = meta.get("state") == states.RUN_INTERRUPTED and (directory / "evidence.jsonl").is_file()
-            if (meta.get("state") not in states.RUN_OWNED_STATES and not interrupted
-                    or not is_giraffe_run(directory, meta) or directory.name == active_id):
-                continue
-            if not interrupted and run_alive(directory, meta):
-                pending = True
-                continue
-            if meta.get("recovery_retry_at", 0) > time.time():
+            if directory.name in unsaved_metadata and not flush_unsaved(directory):
                 pending = True
                 continue
             try:
-                saved = _report(directory / "report.json")
-            except HTTPException:
-                if (directory / "summary.json").is_file():
-                    continue  # A final verdict summary owns this run's outcome.
-                meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(),
-                            error="The writer stopped before a complete report was saved.")
-                try:
-                    recovered = recover_evidence(directory, meta, pause=recovery_pause)
-                    if recovery_pause.is_set():
-                        return True
-                    if recovered is not None:
-                        write_report(recovered, directory, max_run_storage=max_run_storage)
-                        meta.update(run_id=recovered.run_id, error=recovered.abort_reason,
-                                    **finished_fields(cause_of(recovered), recovered.abort_reason))
-                except Exception as error:
-                    attempts = meta.get("recovery_attempts", 0) + 1
-                    terminal = attempts >= 5
-                    pending = pending or not terminal
-                    error_id = uuid.uuid4().hex[:8]
-                    with run_logging(directory):
-                        if attempts == 1:
-                            logger.exception("Could not recover evidence [error %s]", error_id)
-                        else:
-                            logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
-                                           attempts, type(error).__name__, error_id)
-                    reason = ("disk full" if getattr(error, "errno", None) == 28 else type(error).__name__)
-                    meta.update(error_id=error_id, recovery_attempts=attempts,
-                        recovery_retry_at=time.time() + _RECOVERY_SECONDS * 2 ** (attempts - 1),
-                        error=f"Recovery failed: {reason} (attempt {attempts}/5). [error {error_id}]")
-                    if terminal:
-                        meta["state"] = states.RUN_ERROR
-            else:
-                state = states.RUN_INTERRUPTED if saved.observations.get("interrupted") else states.RUN_COMPLETED
-                meta.update(state=state, finished_at=saved.finished_at, run_id=saved.run_id,
-                            **finished_fields(cause_of(saved), saved.abort_reason))
-                meta.pop("error", None)
-            try:
-                save_metadata(directory, meta)
-            except OSError:
+                pending = recover_directory(directory) or pending
+            except OSError as error:
+                logger.warning("Could not reconcile run metadata for %s (%s)", directory.name, type(error).__name__)
                 pending = True
-                unsaved_metadata[directory.name] = meta
+            if recovery_pause.is_set():
+                return True
         return pending
 
-    async def retry_recovery(pending):
-        while pending:
+    async def retry_recovery():
+        # The idle sweep runs for the server's lifetime: CLI runs that die or finish
+        # after startup still reconcile (F8, F9), and cached statuses flush (F10).
+        while True:
             await asyncio.sleep(_RECOVERY_SECONDS)
             # Cleanup also holds start_lock and must not overlap recovery.
             if states.admission_conflict("recovery", server_activities()) is None and not start_lock.locked():
                 recovery_pause.clear()
-                pending = await run_in_threadpool(recover_interrupted)
+                try:
+                    await run_in_threadpool(recover_interrupted)
+                except Exception:
+                    logger.exception("Recovery sweep failed")
 
     def reconcile_feed(identifier, meta, *, request_counts=None):
         feed = feeds.get(identifier)
@@ -1583,8 +1700,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        pending = await run_in_threadpool(recover_interrupted)
-        recovery = asyncio.create_task(retry_recovery(pending))
+        await run_in_threadpool(recover_interrupted)
+        recovery = asyncio.create_task(retry_recovery())
         try:
             yield
         finally:
@@ -1732,6 +1849,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                             result[key] = value
                         elif key == "observations":
                             result["stop_kind"] = stop_kind_of(value)
+                            result["interrupted"] = bool(value.get("interrupted"))
                             result["request_counts"] = (known_request_counts(value.get("request_counts"))
                                                         or unavailable_request_counts(value.get("request_counts")))
                         elif key == "checks":
@@ -1762,8 +1880,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             state = metadata(directory).get("state")
         if journal_present is None:
             journal_present = (directory / "evidence.jsonl").is_file()
-        if (directory / "summary.json").is_file() if summary_available is None else summary_available:
-            return False  # Recovery leaves a final verdict summary in charge.
+        # An intact journal outranks summary.json: recovery rebuilds the report (F14).
         if state == states.RUN_INTERRUPTED and journal_present and report_available is None:
             # A listing summary does not validate the full report accepted by recovery.
             try:
@@ -1782,16 +1899,38 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # produce a snapshot with neither report nor journal.
         journal_present = (directory / "evidence.jsonl").is_file()
         meta = metadata(directory)
-        meta_state = meta.get("state")
+        live_row = snapshot is not None and snapshot.get("id") == identifier
         report_path = directory / "report.json"
+        if meta and not live_row and directory.name not in unsaved_metadata:
+            # Show what the files imply before the sweep commits it; GET never writes.
+            listed = listing_report(str(report_path), *_file_revision(report_path)) if (
+                report_path.is_file() and not report_path.is_symlink()) else None
+            try:
+                stand_in = None if listed is None else SimpleNamespace(
+                    run_id=listed.get("run_id"), finished_at=listed.get("finished_at"),
+                    observations={"interrupted": listed.get("interrupted", False)})
+                # A finished row has no writer, whatever its owner PID is doing now.
+                alive = meta.get("state") in states.RUN_IN_PROGRESS_STATES and run_alive(directory, meta)
+                changes, remove = derived_metadata(directory, meta, report=stand_in, alive=alive) if (
+                    stand_in is not None or not report_path.is_file()) else ({}, ())
+                if stand_in is not None and (changes or remove):
+                    # The listing header does not validate the report; recovery requires a valid one.
+                    _report(report_path)
+            except (OSError, HTTPException):
+                changes, remove = {}, ()
+            if changes or remove:
+                meta = {key: value for key, value in (meta | changes).items() if key not in remove}
+        meta_state = meta.get("state")
         summary_path = directory / "summary.json"
         summary = None
         summary_present = summary_path.is_file()
         if summary_present and not summary_path.is_symlink():
             try:
                 summary = deepcopy(saved_summary(str(summary_path), *_file_revision(summary_path)))
-                meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
-                        or "The report could not be saved. Only check summaries are available."}
+                # An intact journal of a run with its own metadata is still recoverable (F14).
+                if not journal_present or not meta:
+                    meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
+                            or "The report could not be saved. Only check summaries are available."}
             except (OSError, ValueError):
                 pass
         if not meta and not report_path.is_file():
@@ -2018,6 +2157,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     error_id = uuid.uuid4().hex[:8]
                     logger.exception("Run finalization failed [error %s]", error_id)
                     job["meta"].update(state=states.RUN_ERROR, finished_at=_now(), error_id=error_id,
+                        error_kind=states.ERROR_KIND_FINALIZATION_FAILED,
                         error=f"Run finalization failed ({type(error).__name__}). [error {error_id}]")
         finally:
             # No await may separate terminal publication from releasing the run.
@@ -2095,10 +2235,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except OSError as error:
                 logger.exception("Report export failed [error %s]", export_error_id)
                 if getattr(error, "json_complete", False):
-                    result = dict(state=states.RUN_COMPLETED, finished_at=_now(), error=html_failure_warning(error))
+                    result = dict(state=states.RUN_COMPLETED, finished_at=_now(), error=html_failure_warning(error),
+                                  error_kind=states.ERROR_KIND_HTML_EXPORT
+                                  if getattr(error, "failed_file", "report.html") == "report.html"
+                                  else states.ERROR_KIND_REPORT_CLEANUP)
                 else:
                     message = save_failure_summary(report, job["directory"], error)
-                    result = dict(state=states.RUN_ERROR, finished_at=_now(), error=message)
+                    result = dict(state=states.RUN_ERROR, finished_at=_now(), error=message,
+                                  error_kind=states.ERROR_KIND_REPORT_UNSAVED)
                 result["error_id"] = export_error_id
                 result["error"] += f" [error {export_error_id}]"
             else:
@@ -2216,12 +2360,13 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         pass
                     except Exception:
                         logger.exception("Run failed while stopping %s", job["id"])
-            meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(),
+            meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(), error_kind=states.ERROR_KIND_SERVER_STOPPED,
                         error="The local server stopped before a report was saved. Recorded evidence will be recovered on the next start.")
         except Exception as error:
             error_id = uuid.uuid4().hex[:8]
             logger.exception("Run could not finish [error %s]", error_id)
             meta.update(state=states.RUN_ERROR, finished_at=_now(), error_id=error_id,
+                        error_kind=states.ERROR_KIND_RUN_FAILED,
                         error=f"Run could not finish ({type(error).__name__}). Review the configuration and retry. [error {error_id}]")
         finally:
             async def finalize():
@@ -2250,12 +2395,22 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     else:
                         for key in stopping_fields(None):
                             meta.setdefault(key, _job_stop(job)[key])
-                    warning = "Run status could not be saved to disk."
-                    with metadata_lock:
+                    warning = _STATUS_UNSAVED_WARNING
+                    with contextlib.ExitStack() as stack:
+                        try:
+                            stack.enter_context(run_lock(job["directory"]))
+                        except OSError:
+                            pass  # save_metadata below reports the failure.
+                        stack.enter_context(metadata_lock)
                         payload = dict(meta)
                         if status_warning_added:
+                            # The warning describes only this unsaved copy; a prior error
+                            # keeps its own kind, and the warning alone is status_unsaved.
                             error = (payload.get("error") or "").removesuffix(warning).strip()
-                            if error:
+                            if payload.get("error_kind") == states.ERROR_KIND_STATUS_UNSAVED:
+                                payload.pop("error", None)
+                                payload.pop("error_kind", None)
+                            elif error:
                                 payload["error"] = error
                             else:
                                 payload.pop("error", None)
@@ -2264,6 +2419,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         except OSError:
                             logger.exception("Could not save final status for %s", job["id"])
                             if warning not in (meta.get("error") or ""):
+                                if not meta.get("error"):
+                                    meta["error_kind"] = states.ERROR_KIND_STATUS_UNSAVED
                                 meta["error"] = ((meta.get("error") or "") + " " + warning).strip()
                                 status_warning_added = True
                             unsaved_metadata[job["id"]] = dict(meta)
@@ -2597,7 +2754,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             directory = _directory(root, identifier)
             path = directory / "report.json"
             meta = metadata(directory)
+            # A cached unsaved status is not part of the file revision key (R-b).
             if (snapshot.get("id") != identifier and path.is_file() and not path.is_symlink()
+                    and identifier not in unsaved_metadata
                     and meta.get("state") not in states.RUN_IN_PROGRESS_STATES):
                 def revision(name):
                     try:
@@ -2606,6 +2765,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         return None
                 key = ("detail-wire", str(path), _file_revision(path),
                        revision(".web.json"), revision("summary.json"), revision(".keep"),
+                       revision("evidence.jsonl"), revision("report.html"),
                        revision(".scale-down-status.json"))
                 if path.stat().st_size >= _ISOLATED_REPORT_BYTES and not _IN_REPORT_PROCESS:
                     status, body = _report_cache.get(key, _helper_response_cost,

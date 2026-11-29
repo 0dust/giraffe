@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import contextvars
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -19,6 +20,11 @@ import threading
 import time
 from typing import Any, Callable
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX hosts keep the in-process lock only
+    fcntl = None
+
 from . import states
 from . import models
 
@@ -26,7 +32,7 @@ from . import models
 DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3,
                   "max_run_storage": 256 * 1024 ** 2}
 # HTML remains recognized for legacy runs and explicit CLI exports.
-_FILES = {"report.json", "report.html", ".web.json", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
+_FILES = {"report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
           ".scale-down-event.json", ".scale-down-status.json"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 logger = logging.getLogger(__name__)
@@ -48,8 +54,57 @@ def fsync_directory(directory: Path | str) -> None:
         os.close(descriptor)
 
 
+_file_locks: dict[str, list] = {}
+
+
+_run_locks_guard = threading.Lock()
+_run_locks: dict[str, threading.RLock] = {}
+
+
+@contextlib.contextmanager
+def _run_lock(directory: Path):
+    """Hold one run's metadata transaction across threads and processes.
+
+    A per-run RLock serializes this process's threads; an flock on
+    ``<dir>/.web.json.lock`` serializes processes. Neither touches the global
+    ``metadata_lock``, so a stalled lock on one run never blocks another run's
+    writers or heartbeat. Reentrant per thread. Opening the lock file never creates
+    a missing run directory: a deleted run raises FileNotFoundError.
+    Lock order: run_lock before metadata_lock, never the reverse.
+    """
+    key = os.path.realpath(directory)
+    with _run_locks_guard:
+        thread_lock = _run_locks.setdefault(key, threading.RLock())
+    with thread_lock:
+        if fcntl is None:
+            yield
+            return
+        held = _file_locks.get(key)
+        if held is not None:
+            held[1] += 1
+            try:
+                yield
+            finally:
+                held[1] -= 1
+            return
+        descriptor = os.open(Path(directory) / ".web.json.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            _file_locks[key] = [descriptor, 1]
+            try:
+                yield
+            finally:
+                del _file_locks[key]
+        finally:
+            os.close(descriptor)  # closing releases the flock
+
+
+# Public: hold this around any read-modify-write of an existing run's .web.json.
+run_lock = _run_lock
+
+
 def _write_metadata(directory: Path, values: dict) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
+    """Publish .web.json into an existing run directory; never creates it."""
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".web.json.",
@@ -66,25 +121,72 @@ def _write_metadata(directory: Path, values: dict) -> None:
 
 
 def write_metadata(directory: Path | str, values: dict) -> None:
-    """The single publisher for web metadata, shared with report and timer writers."""
-    with _metadata_lock:
-        _write_metadata(Path(directory), values)
+    """The single publisher for web metadata, shared with report and timer writers.
+
+    The only metadata writer that may create the run directory (a run's first write).
+    Every update of an existing run (update_metadata, write_metadata_unless,
+    update_metadata_if, update_own_metadata, reconcile_run_metadata) never creates it.
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with _run_lock(directory):
+        _write_metadata(directory, values)
 
 
 def write_metadata_unless(directory: Path | str, values: dict,
                           predicate: Callable[[dict], bool]) -> bool:
-    """Replace metadata unless its current contents match, in one transaction."""
-    with _metadata_lock:
-        directory = Path(directory)
+    """Replace metadata unless its current contents match, in one cross-process transaction."""
+    directory = Path(directory)
+    with _run_lock(directory):
         if predicate(_read(directory / ".web.json")):
             return False
         _write_metadata(directory, values)
         return True
 
 
+def update_metadata_if(directory: Path | str, expected: dict, changes: dict,
+                       remove: tuple[str, ...] = ()) -> bool:
+    """Compare-and-set: apply ``changes``/``remove`` only if .web.json still equals ``expected``.
+
+    Returns False, writing nothing, when another thread or process changed it (or the run
+    directory is gone). Replaces whole-dict overwrites that could drop concurrent fields.
+    """
+    directory = Path(directory)
+    try:
+        lock = _run_lock(directory)
+        lock.__enter__()
+    except FileNotFoundError:
+        return False
+    try:
+        current = _read(directory / ".web.json")
+        if current != expected:
+            return False
+        if "state" in changes:
+            states.check_run_transition(current.get("state"), changes["state"])
+        values = {key: value for key, value in (current | changes).items() if key not in remove}
+        _write_metadata(directory, values)
+        return True
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def update_own_metadata(directory: Path | str, changes: dict) -> bool:
+    """Merge ``changes`` only into a run's own .web.json (id == directory name), never in
+    ``.baselines`` or a directory without metadata. Returns whether it wrote."""
+    directory = Path(directory)
+    if ".baselines" in directory.parts or not (directory / ".web.json").is_file():
+        return False
+    with _run_lock(directory):
+        values = _read(directory / ".web.json")
+        if values.get("id") != directory.name:
+            return False
+        _write_metadata(directory, values | changes)
+        return True
+
+
 def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = ()) -> dict:
-    with _metadata_lock:
-        directory = Path(directory)
+    directory = Path(directory)
+    with _run_lock(directory):
         values = _read(directory / ".web.json")
         if "state" in changes:
             states.check_run_transition(values.get("state"), changes["state"])
@@ -93,6 +195,134 @@ def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, 
             values.pop(key, None)
         _write_metadata(directory, values)
         return values
+
+
+def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | None", summary: dict | None,
+                        journal: bool, html: bool, alive: bool,
+                        now: str | None = None) -> tuple[dict, tuple[str, ...]]:
+    """Derive the metadata the files on disk imply; pure, so callers can use it read-only.
+
+    ``name`` is the run directory's name, ``report`` the parsed valid report.json (or None),
+    ``summary`` the parsed summary.json (or None), ``journal`` whether an intact
+    evidence.jsonl exists, ``html`` whether report.html exists and ``alive`` whether the
+    writer may still own the run. ``now`` fills a missing ``finished_at`` when a dead
+    writer left nothing. Returns ``(changes, remove)`` to apply to ``meta``; both are
+    empty when nothing differs, when ``meta`` is missing or not this directory's
+    (legacy and ``.baselines`` rows are never adopted), or while a live writer owns it.
+    State changes are limited to transitions ``states.RUN_TRANSITIONS`` declares.
+    """
+    if not meta or meta.get("id") != name:
+        return {}, ()
+    state = meta.get("state")
+    if state in states.RUN_IN_PROGRESS_STATES and alive:
+        return {}, ()
+    kind = meta.get("error_kind")
+    target: dict = {}
+    drop: set[str] = set()
+
+    def move(new: str) -> bool:
+        if states.run_transition_allowed(state, new) and new in states.RUN_TRANSITIONS:
+            target["state"] = new
+            return True
+        return False
+
+    if report is not None:
+        new = (states.RUN_COMPLETED if state == states.RUN_COMPLETED
+               else states.RUN_INTERRUPTED if report.observations.get("interrupted") else states.RUN_COMPLETED)
+        # error -> completed is undeclared: a failed finalization keeps its error state.
+        move(new)
+        for key, value in (("run_id", report.run_id), ("finished_at", report.finished_at)):
+            if not meta.get(key) and value:
+                target[key] = value
+        drop.update(states.RUN_RECOVERY_KEYS)
+        if kind in states.ERROR_KINDS_RESOLVED_BY_REPORT or kind == states.ERROR_KIND_HTML_EXPORT and html:
+            drop.update(states.RUN_ERROR_KEYS)
+    elif journal:
+        # The journal stays authoritative over summary.json (F14). A live writer may
+        # still extend it, and a given-up recovery waits for an explicit retry.
+        # Only an error whose report could not be saved (summary.json) returns to recovery;
+        # given-up recoveries, failed runs and finalizations keep their error state.
+        if alive or state == states.RUN_ERROR and kind != states.ERROR_KIND_REPORT_UNSAVED:
+            return {}, ()
+        if move(states.RUN_INTERRUPTED) and not meta.get("finished_at") and now:
+            target["finished_at"] = now
+    elif summary is not None:
+        if move(states.RUN_ERROR):
+            target["error"] = summary.get("error") or meta.get("error")
+            target["error_kind"] = states.ERROR_KIND_REPORT_UNSAVED
+            for key in ("run_id", "finished_at"):
+                if not meta.get(key) and summary.get(key):
+                    target[key] = summary[key]
+            drop.update(states.RUN_RECOVERY_KEYS)
+    elif state in states.RUN_OWNED_STATES:
+        move(states.RUN_INTERRUPTED)
+        target.update(error=states.ERROR_WRITER_STOPPED, error_kind=states.ERROR_KIND_WRITER_STOPPED)
+        drop.add("error_id")
+        if not meta.get("finished_at") and now:
+            target["finished_at"] = now
+    changes = {key: value for key, value in target.items() if key not in meta or meta[key] != value}
+    remove = tuple(sorted(key for key in drop if key in meta and key not in target))
+    return changes, remove
+
+
+def _valid_report(path: Path) -> "models.RunReport | None":
+    if path.is_symlink():
+        return None
+    try:
+        return models.RunReport.model_validate_json(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
+                         report: "models.RunReport | None" = None, alive: bool | None = None,
+                         now: str | None = None) -> tuple[dict, dict, tuple[str, ...]]:
+    """Read-only: return ``(meta, changes, remove)`` for a run directory (GET paths).
+
+    ``report`` skips re-reading report.json when the caller already holds it;
+    ``alive`` defaults to ``run_alive``. Nothing is written.
+    """
+    directory = Path(directory)
+    meta = _read(directory / ".web.json") if meta is None else meta
+    if (not meta or meta.get("id") != directory.name or ".baselines" in directory.parts
+            or directory.is_symlink() or not directory.is_dir()):
+        return meta, {}, ()
+    if report is None:
+        report = _valid_report(directory / "report.json")
+    summary_path = directory / "summary.json"
+    summary = (_read(summary_path) or None) if summary_path.is_file() else None
+    journal_path = directory / "evidence.jsonl"
+    journal = journal_path.is_file() and not journal_path.is_symlink()
+    html = (directory / "report.html").is_file()
+    alive = run_alive(directory, meta) if alive is None else alive
+    changes, remove = derive_run_metadata(meta, name=directory.name, report=report, summary=summary,
+                                          journal=journal, html=html, alive=alive, now=now)
+    return meta, changes, remove
+
+
+RECONCILE_ATTEMPTS = 3
+
+
+def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | None" = None, *,
+                           alive: bool | None = None, now: str | None = None) -> dict | None:
+    """Commit the metadata the files on disk imply, idempotently; only .web.json is written.
+
+    Compare-and-set: the write is skipped when .web.json changed since it was read (or
+    the directory vanished, so a cleaned-up run is never recreated) and the derivation
+    is retried up to ``RECONCILE_ATTEMPTS`` times. Returns the resulting metadata, or
+    None when the directory has no own metadata (legacy, foreign or ``.baselines``) or
+    every attempt lost a race. Raises OSError when the write itself fails.
+    """
+    directory = Path(directory)
+    for _ in range(RECONCILE_ATTEMPTS):
+        meta, changes, remove = derived_run_metadata(directory, report=report, alive=alive, now=now)
+        if not meta or meta.get("id") != directory.name or ".baselines" in directory.parts:
+            return None
+        if not changes and not remove:
+            return meta
+        if update_metadata_if(directory, meta, changes, remove):
+            return {key: value for key, value in (meta | changes).items() if key not in remove}
+    return None
 
 
 class Heartbeat:
@@ -113,7 +343,7 @@ class Heartbeat:
     def _run(self):
         while not self._stop.is_set():
             try:
-                with _metadata_lock:
+                with _run_lock(self.directory):
                     values = _read(self.directory / ".web.json")
                     if values.get("state") not in states.RUN_OWNED_STATES:
                         return

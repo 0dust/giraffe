@@ -166,6 +166,7 @@ async def test_recoverable_is_reported_beside_terminal(tmp_path, monkeypatch, st
         (directory / ".web.json").write_text(json.dumps({"id": "saved", "state": state}))
         if journal:
             (directory / "evidence.jsonl").write_text("")
+        # Like running/stopping, a queued row whose writer may be alive is not derived (#223).
         expected = journal and state == "interrupted"
         assert (await client.get("/api/runs/saved")).json()["recoverable"] is expected
         assert (await client.get("/api/runs/saved/events")).json()["recoverable"] is expected
@@ -195,7 +196,9 @@ async def test_recoverable_distinguishes_valid_report_from_retained_journal(tmp_
         for endpoint in ("/api/runs/saved", "/api/runs/saved/events"):
             result = (await client.get(endpoint)).json()
             # Unreadable reports retain their existing error presentation.
-            assert result["state"] == ("error" if saved_report in {"unreadable", "invalid_schema"} else "interrupted")
+            # A complete, non-interrupted report owns the run (F7): it reads as completed.
+            assert result["state"] == ("error" if saved_report in {"unreadable", "invalid_schema"}
+                                       else "completed" if saved_report == "valid" else "interrupted")
             assert result["recoverable"] is (saved_report != "valid")
         row = next(row for row in (await client.get("/api/runs")).json()["runs"] if row["id"] == "saved")
         # The listing parser can read a summary from a schema-invalid report;
@@ -205,7 +208,8 @@ async def test_recoverable_distinguishes_valid_report_from_retained_journal(tmp_
 
 @pytest.mark.parametrize("saved_report", ["absent", "unreadable"])
 @pytest.mark.parametrize("final_summary", ["valid", "unreadable", "symlink"])
-async def test_final_summary_owns_interrupted_journal_recovery(tmp_path, saved_report, final_summary):
+async def test_intact_journal_outranks_final_summary(tmp_path, saved_report, final_summary):
+    """F14: while evidence.jsonl is intact, summary.json does not block recovery."""
     from giraffe.storage import write_metadata
 
     async with browser(tmp_path) as client:
@@ -224,9 +228,9 @@ async def test_final_summary_owns_interrupted_journal_recovery(tmp_path, saved_r
                                     if final_summary == "valid" else "invalid JSON")
         for endpoint in ("/api/runs/saved", "/api/runs/saved/events"):
             result = (await client.get(endpoint)).json()
-            assert result["terminal"] is True and result["recoverable"] is False
+            assert result["terminal"] is True and result["recoverable"] is True
         row = next(row for row in (await client.get("/api/runs")).json()["runs"] if row["id"] == "saved")
-        assert row["terminal"] is True and row["recoverable"] is False
+        assert row["terminal"] is True and row["recoverable"] is True
 
 
 @pytest.mark.parametrize("cleanup", ["unlink_failure", "crash_before_unlink"])

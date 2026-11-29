@@ -460,7 +460,7 @@ def interrupted_cli_run(tmp_path, monkeypatch):
     writer.close()
     with (tmp_path / 'evidence.jsonl').open('a') as stream:
         stream.write('{"type":"record",')
-    meta = {'state': 'running', 'owner_host': socket.gethostname(), 'owner_pid': 12345,
+    meta = {'id': tmp_path.name, 'state': 'running', 'owner_host': socket.gethostname(), 'owner_pid': 12345,
             'heartbeat_at': datetime.now(timezone.utc).isoformat()}
     (tmp_path / '.web.json').write_text(json.dumps(meta))
 
@@ -525,7 +525,15 @@ def test_report_does_not_recover_possible_live_writer(interrupted_cli_run, monke
     assert not (directory / 'report.json').exists()
 
 
-@pytest.mark.parametrize('saved', ['complete', 'corrupt', 'summary'])
+def test_intact_journal_outranks_summary(interrupted_cli_run, capsys):
+    # F14 (#223): summary.json does not block rebuilding the report from an intact journal.
+    directory = interrupted_cli_run
+    (directory / 'summary.json').write_text('{"overall":"fail"}')
+    assert main(['report', str(directory), '--html']) == 0
+    assert (directory / 'report.json').is_file() and not (directory / 'summary.json').exists()
+
+
+@pytest.mark.parametrize('saved', ['complete', 'corrupt'])
 def test_report_keeps_final_artifacts_authoritative(interrupted_cli_run, monkeypatch, capsys, saved):
     directory = interrupted_cli_run
     if saved == 'complete':

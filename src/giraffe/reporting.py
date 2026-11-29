@@ -39,7 +39,7 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      migrate_concurrent_load, migrate_run_limits, is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import DEFAULT_LIMITS, format_size, fsync_directory, update_metadata, write_metadata
+from .storage import DEFAULT_LIMITS, format_size, fsync_directory, update_own_metadata, write_metadata
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 
@@ -4845,10 +4845,21 @@ def _atomic_write_chunks(path: Path, chunks) -> None:
             file.flush()
             os.fsync(file.fileno())
         temporary.replace(path)
-        fsync_directory(path.parent)
+        temporary = None
+        try:
+            fsync_directory(path.parent)
+        except OSError as error:
+            raise PublishedWriteError(error) from error
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+class PublishedWriteError(OSError):
+    """A failure after the atomic rename: ``path`` already holds the complete new contents."""
+
+    def __init__(self, error: OSError):
+        super().__init__(error.errno, error.strerror, error.filename)
 
 
 def _atomic_write(path: Path, contents: str) -> None:
@@ -4905,7 +4916,13 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
         raise ValueError("max_run_storage must be a non-negative integer")
     directory = Path(directory)
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        if preserve_evidence:
+            # Recovery and journal-preserving exports update an existing run; a run
+            # cleanup deleted meanwhile must not be recreated.
+            if not directory.is_dir():
+                raise FileNotFoundError(errno.ENOENT, "Run directory no longer exists", str(directory))
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         raise ReportWriteError(error, "report.json", json_complete=False) from error
     retained = refresh_saved_observations(_retained(report))
@@ -4919,7 +4936,7 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     from .latency import latency_summary
 
     try:
-        update_metadata(directory, {"latency_summary": latency_summary(report)})
+        update_own_metadata(directory, {"latency_summary": latency_summary(report)})
     except Exception as error:
         logger.exception("Could not save latency summary for %s", report.run_id)
         reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
@@ -4930,6 +4947,9 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     _storage_limited(retained, max_run_storage)
     try:
         _atomic_write_chunks(json_path, _report_json_chunks(retained))
+    except PublishedWriteError as error:
+        # report.json is durably renamed into place; only the directory fsync failed.
+        raise ReportWriteError(error, "report.json", json_complete=True) from error
     except OSError as error:
         raise ReportWriteError(error, "report.json", json_complete=False) from error
     # The completed, durably published report now owns the evidence. A crash
@@ -4965,9 +4985,11 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
     from .runner import cause_of, finished_fields
 
     reason = _write_failure_reason(error)
-    prefix = (f"Report could not be saved ({reason}). Request evidence for "
-              f"{len(report.requests)} requests was lost; ")
     directory = Path(directory)
+    # An intact journal still holds the evidence; recovery rebuilds the report from it.
+    kept = (directory / "evidence.jsonl").is_file() and not (directory / "evidence.jsonl").is_symlink()
+    prefix = (f"Report could not be saved ({reason}). Request evidence for "
+              f"{len(report.requests)} requests was {'kept for recovery' if kept else 'lost'}; ")
     for name in ("report.json", "report.html"):
         try:
             (directory / name).unlink(missing_ok=True)
@@ -4983,7 +5005,6 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
                                else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]")}
                           for check in report.checks]}
     try:
-        directory.mkdir(parents=True, exist_ok=True)
         _atomic_write(directory / "summary.json", json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
     except OSError:
         return prefix + "no summary could be saved."

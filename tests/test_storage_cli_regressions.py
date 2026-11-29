@@ -83,7 +83,7 @@ def test_cli_heartbeat_refreshes_during_traffic_and_export_then_stops(tmp_path, 
     monkeypatch.setattr(giraffe.storage, "_write_metadata", publish)
 
     def wait_for_heartbeat():
-        with giraffe.storage.metadata_lock:
+        with giraffe.storage.run_lock(directory):  # the heartbeat's transaction lock
             refreshed.clear()
             os.utime(path, (1, 1))
         assert refreshed.wait(1)
@@ -203,7 +203,8 @@ def test_cli_state_publication_holds_heartbeat_transaction_lock(tmp_path, monkey
     states = []
     def publish(path, content):
         if path.name == '.web.json':
-            assert storage.metadata_lock._is_owned()
+            # Publication holds the run's transaction lock shared with the heartbeat.
+            assert storage._run_locks[os.path.realpath(path.parent)]._is_owned()
             states.append(json.loads(content)['state'])
         return original(path, content)
     async def run(configuration, **kwargs):

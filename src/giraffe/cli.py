@@ -373,12 +373,33 @@ def load_report(path: Path) -> RunReport:
         raise
 
 
+def _reconcile(path: Path, report: RunReport | None = None, **options) -> None:
+    """Commit the metadata the files on disk imply; OSError propagates (exit 4)."""
+    if path.is_dir():
+        from giraffe.storage import reconcile_run_metadata
+
+        reconcile_run_metadata(path, report, **options)
+
+
+def _report_published(directory: Path | None, report: RunReport) -> bool:
+    """Whether this run's report.json is already durable (an interrupt hit after its rename)."""
+    try:
+        return directory is not None and load_report(directory).run_id == report.run_id
+    except (OSError, ValueError):
+        return False
+
+
 def _report_for_render(path: Path) -> RunReport:
     try:
-        return load_report(path)
+        report = load_report(path)
     except FileNotFoundError:
-        if (not path.is_dir() or not (path / "evidence.jsonl").is_file()
-                or (path / "summary.json").exists()):
+        # An intact journal outranks summary.json: it is rebuilt into a report (F14).
+        if not path.is_dir() or not (path / "evidence.jsonl").is_file():
+            if path.is_dir():
+                try:
+                    _reconcile(path)  # e.g. a summary.json run left running (R-e)
+                except OSError:
+                    pass
             raise
         from giraffe.evidence import recover_evidence
         from giraffe.reporting import write_report
@@ -386,7 +407,9 @@ def _report_for_render(path: Path) -> RunReport:
 
         meta = _read(path / ".web.json")
         pid = meta.get("owner_pid")
-        if (meta.get("owner_host") == socket.gethostname()
+        if meta and meta.get("state") not in states.RUN_OWNED_STATES:
+            alive = False  # A finished run has no writer, whatever its owner PID is doing now.
+        elif (meta.get("owner_host") == socket.gethostname()
                 and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
             # Stricter than run_alive: recovery reads a journal a live writer may
             # still append to, so an indeterminate probe counts as alive here.
@@ -399,12 +422,21 @@ def _report_for_render(path: Path) -> RunReport:
         if recovered is None:
             raise
         write_report(recovered, path, preserve_evidence=True)
-        update_metadata(path, {"state": states.RUN_INTERRUPTED, "run_id": recovered.run_id,
-                               **finished_fields(cause_of(recovered), recovered.abort_reason)},
-                        remove=("recovery_attempts", "recovery_retry_at", "error", "error_id"))
+        try:
+            (path / "summary.json").unlink(missing_ok=True)  # The rebuilt report supersedes it (F14).
+        except OSError:
+            pass
+        stop = finished_fields(cause_of(recovered), recovered.abort_reason)
+        if (meta.get("id") == path.name and ".baselines" not in path.parts
+                and any(meta.get(key) != value for key, value in stop.items())):
+            # Stop fields first (no state change); the state follows from the files.
+            update_metadata(path, stop)
+        _reconcile(path, recovered, alive=False)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
         return recovered
+    _reconcile(path, report)
+    return report
 
 
 def load_configuration(path: Path) -> dict:
@@ -777,6 +809,7 @@ def _main(argv: list[str] | None = None) -> int:
     latest_cause = None
     live_stop_fields = stopping_fields(None)
     interruption_finalized = False
+    published = False  # report.json is durable; an interruption must not mark it interrupted (F7).
 
     def remember_cause(cause, *, finished=None):
         nonlocal latest_cause, live_stop_fields
@@ -843,8 +876,15 @@ def _main(argv: list[str] | None = None) -> int:
                     pass
             if save_state is not None and last_saved_state not in states.RUN_TERMINAL_STATES:
                 try:
-                    save_state(states.RUN_INTERRUPTED, preserve_terminal=True,
-                               finished_at=datetime.now(timezone.utc).isoformat(), **fields)
+                    if report is not None and (published or _report_published(directory, report)):
+                        recovered = bool(report.observations.get("interrupted"))
+                        save_state(states.RUN_INTERRUPTED if recovered
+                                   else states.RUN_COMPLETED, preserve_terminal=True,
+                                   run_id=report.run_id, finished_at=report.finished_at, **fields,
+                                   **({"error": warning, "error_kind": warning_kind} if warning else {}))
+                    else:
+                        save_state(states.RUN_INTERRUPTED, preserve_terminal=True,
+                                   finished_at=datetime.now(timezone.utc).isoformat(), **fields)
                 except (OSError, KeyboardInterrupt, asyncio.CancelledError):
                     pass
             try:
@@ -1090,6 +1130,7 @@ def _main(argv: list[str] | None = None) -> int:
                 if refusal := html_write_refusal(output, args.run_dir, report.run_id, default=args.output is None):
                     raise ValueError(refusal)
                 _atomic_write(output, _render(report))
+                _reconcile(args.run_dir, report)  # A regenerated report.html clears its warning (F11).
                 print(f"HTML: {output.resolve()}")
                 html_path = output
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
@@ -1253,9 +1294,9 @@ def _main(argv: list[str] | None = None) -> int:
         def save_state(state: str, *, preserve_terminal: bool = False, **details) -> None:
             nonlocal last_saved_state
             from giraffe.reporting import _atomic_write
-            from giraffe.storage import metadata_lock, write_metadata_unless
+            from giraffe.storage import run_lock, write_metadata_unless
 
-            with metadata_lock:
+            with run_lock(directory):
                 try:
                     saved = json.loads((directory / ".web.json").read_text())
                 except (OSError, ValueError):
@@ -1285,7 +1326,7 @@ def _main(argv: list[str] | None = None) -> int:
             console.write(run_header_lines(config, console.term), separate=True)
         from giraffe.reporting import _retained, compare_baseline, html_failure_warning, save_failure_summary, write_report
 
-        warning = None
+        warning = warning_kind = None
         cancelled = None
 
         async def run_with_partial_report():
@@ -1334,6 +1375,7 @@ def _main(argv: list[str] | None = None) -> int:
                     try:
                         save_state(states.RUN_ERROR, finished_at=datetime.now(timezone.utc).isoformat(),
                                    error=f"Run could not finish ({type(error).__name__}).",
+                                   error_kind=states.ERROR_KIND_RUN_FAILED,
                                    **finished_fields(cause, reason))
                     except OSError:
                         pass
@@ -1354,11 +1396,16 @@ def _main(argv: list[str] | None = None) -> int:
                         json_path, html_path = write_report(report, directory, max_run_storage=args.max_run_storage,
                                                            html=getattr(args, "html", False),
                                                            **({"preserve_evidence": True} if "scale_down" in config.checks else {}))
+                    published = True
                 except OSError as error:
                     logger.exception("CLI report export failed")
                     export_resources()
                     if getattr(error, "json_complete", False):
+                        published = True
                         warning = html_failure_warning(error)
+                        warning_kind = (states.ERROR_KIND_HTML_EXPORT
+                                        if getattr(error, "failed_file", "report.html") == "report.html"
+                                        else states.ERROR_KIND_REPORT_CLEANUP)
                         warnings.append(warning)
                         json_path, html_path = directory / "report.json", None
                         _warn(warning)
@@ -1366,7 +1413,7 @@ def _main(argv: list[str] | None = None) -> int:
                         stop_heartbeat()
                         message = save_failure_summary(report, directory, error)
                         try:
-                            save_state(states.RUN_ERROR, error=message, run_id=report.run_id, finished_at=report.finished_at,
+                            save_state(states.RUN_ERROR, error=message, error_kind=states.ERROR_KIND_REPORT_UNSAVED, run_id=report.run_id, finished_at=report.finished_at,
                                        progress={"completed": len(report.requests)}, resources=resources,
                                        **finished_fields(cause_of(report), report.abort_reason))
                         except OSError:
@@ -1398,7 +1445,7 @@ def _main(argv: list[str] | None = None) -> int:
             try:
                 save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
                            **({"auto_cleanup": cleanup_result, "auto_cleanup_policy": policy} if policy else {}),
-                           **({"error": warning} if warning else {}), resources={
+                           **({"error": warning, "error_kind": warning_kind} if warning else {}), resources={
                     "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
                     "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})
             except OSError as error:
