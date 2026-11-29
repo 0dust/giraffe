@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from . import states
 from .caps import MAX_SANITIZE_ITEMS
-from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
+from .models import MAX_SCALE_DOWN_SNAPSHOTS, check_title, CheckResult, RequestRecord, RunReport, known_request_counts
 from .storage import fsync_directory
 from .timeout_warning import format_timeout_warning
 
@@ -373,11 +373,11 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
             if check_id == "scale_down" and target["name"] != (config.get("scale_down") or {}).get("target"):
                 continue
             checks.setdefault((target["name"], check_id), CheckResult(id=check_id, target=target["name"],
-                title=CHECK_NAMES.get(check_id, check_id), status="inconclusive", summary=""))
+                title=check_title(check_id), status="inconclusive", summary=""))
     for record in records.values():
         for check_id in record.check_ids:
             checks.setdefault((record.target, check_id), CheckResult(id=check_id, target=record.target,
-                title=CHECK_NAMES.get(check_id, check_id), status="inconclusive", summary=""))
+                title=check_title(check_id), status="inconclusive", summary=""))
     reason = f"Giraffe stopped before this run finished; {len(records)} requests recorded."
     for check in checks.values():
         check.status, check.summary = "inconclusive", reason

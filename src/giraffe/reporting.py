@@ -33,7 +33,7 @@ from .report_inputs import input_ref as _input_ref
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
-from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
+from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, canonical_check_id, check_title, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
                      GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
                      migrate_concurrent_load, migrate_run_limits, is_supported_schema, CURRENT_SCHEMA)
@@ -223,7 +223,7 @@ def _mixed_gateway_run(report: RunReport) -> bool:
     checks = report.manifest.get("config", {}).get("checks")
     if not isinstance(checks, list):
         return False
-    selected = {check for check in checks if isinstance(check, str)}
+    selected = {canonical_check_id(check) for check in checks if isinstance(check, str)}
     return (bool(selected & SHARED_BASELINE_EXCLUDED_WORKLOADS)
             and any(check in CHECK_NAMES for check in selected - SHARED_BASELINE_EXCLUDED_WORKLOADS - {"gpu"}))
 
@@ -2621,13 +2621,16 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                ("correctness", "json", "context", "tools", "consistency")},
         }
         request_paths = ((set(CHECK_NAMES) - non_request_checks)
-                         | {"capacity", "concurrency", "fairness", "arrivals", "buckets", "mixed", "token_stress"}
                          | {check for check, _ in set(current_groups) | set(old_groups)})
+        # Coverage is keyed by raw ids: rows carry raw record.check_ids, traffic stages cover
+        # legacy "capacity" and load points cover "load". Canonicalizing this set would make a
+        # covered legacy check look missing or let one legacy check's evidence cover another.
         selected_checks = {check.id for check in report.checks
                            if check.target == name and check.id != "baseline" and check.required
                            and check.status != "skipped"
                            and (check.id not in non_verdict_checks or check.id in SHARED_BASELINE_EXCLUDED_WORKLOADS)
-                           and check.id in config.get("checks", []) and check.id in request_paths}
+                           and canonical_check_id(check.id) in {canonical_check_id(c) for c in config.get("checks", [])}
+                           and canonical_check_id(check.id) in request_paths}
         covered = {row["check"] for row in assessed
                    if row["metric"] in verdict_metrics.get(row["check"], {row["metric"]})}
         if current_access and (current_access.status != "pass"
@@ -3747,7 +3750,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                 label += " · median"
             display = {"target": target.get("target"), "check": check, "metric": metric,
                          "scope": " · ".join(str(value) for value in
-                             (target.get("target"), CHECK_NAMES.get(check, check), scope) if value),
+                             (target.get("target"), check_title(check), scope) if value),
                          "label": label, "baseline": _summary_measurement(row, row.get("baseline")),
                          "current": _summary_measurement(row, row.get("current")),
                          "change": _summary_change(row), "change_html": _summary_change_html(row),
@@ -3990,7 +3993,7 @@ def _baseline_table_html(baseline: dict[str, Any], report: RunReport | None = No
         context = ((_comparison_load_label(row['load_point']) if row.get('load_point') else row.get('scenario_label'))
                    or _condition_label(row.get('condition_id') or row.get('scenario') or row.get('check') or condition[2] or 'Run comparison',
                                        target=condition[0], report=report))
-        label = ' · '.join(str(value) for value in (condition[0], CHECK_NAMES.get(condition[1], condition[1]), context) if value)
+        label = ' · '.join(str(value) for value in (condition[0], check_title(condition[1]), context) if value)
         parts.append(f'<div class="baseline-condition"><h3>{_e(label or "Run comparison")}</h3>')
         for verdict, title in (("Worse", "Worse"), ("Better", "Better"),
                                ("Interpretation limited", "Warnings"), ("No material change", "Unchanged"),
@@ -4082,7 +4085,7 @@ def _answer_findings_html(check: CheckResult, records: list[RequestRecord], repo
         excerpt = (f'{criterion}: {expected[:160]}{"…" if len(expected) > 160 else ""} · '
                    f'Received: {received[:160]}{"…" if len(received) > 160 else ""}')
         reason = record.evaluation_error or record.score_message
-        check_name = CHECK_NAMES.get(check.id, check.id)
+        check_name = check_title(check.id)
         condition = _condition_label(record.scenario, target=record.target, report=report, workload=record.workload)
         if condition != check_name:
             condition = f'{check_name} · {condition}'
@@ -4277,7 +4280,7 @@ def _render(report: RunReport) -> str:
     parts.append('<div id="html-results" aria-label="Results"><section id="findings"><h2>Findings</h2>')
     findings = [check for check in report.checks if check.status in states.PROBLEM_STATUSES]
     for check in findings:
-        parts.append(f'<article class="card"><strong>{_e(CHECK_NAMES.get(check.id, check.id))}</strong> · {_e(check.target)}'
+        parts.append(f'<article class="card"><strong>{_e(check_title(check.id))}</strong> · {_e(check.target)}'
                      f'<p>{_e(check.summary)}</p>{_answer_findings_html(check, report.requests, report)}</article>')
     if not findings:
         parts.append('<p>All selected checks passed.</p>' if report.overall == "pass"
@@ -4315,7 +4318,7 @@ def _render(report: RunReport) -> str:
         elif check.id == "correctness" and "capacity" not in config.get("checks", []):
             parts.append(_pack_table(check))
     selected_checks = set(config.get("checks", []))
-    missing = [*report.warnings, *(f'{CHECK_NAMES.get(check.id, check.id)}: {check.summary}' for check in report.checks
+    missing = [*report.warnings, *(f'{check_title(check.id)}: {check.summary}' for check in report.checks
                 if check.status in {"blocked", "skipped"}
                 and (check.required or check.id in selected_checks))]
     if missing:
@@ -4359,7 +4362,7 @@ def _render(report: RunReport) -> str:
                                for field, label in timing.get(check.id, []) if applied.get(field) is not None)
         if limit_text:
             metrics = f'<p>{_e(limit_text)}</p>' + metrics
-        parts.append(f'<tr><td>{_e(check.target)}<br><strong>{_e(CHECK_NAMES.get(check.id, check.id))}</strong>'
+        parts.append(f'<tr><td>{_e(check.target)}<br><strong>{_e(check_title(check.id))}</strong>'
                      f'<br>{"Required" if check.required else "Optional"}</td>'
                      f'<td>{_badge(check.status)}</td><td>{_e(check.summary)}'
                      f'{metrics}<div>{evidence}</div></td></tr>')
@@ -4380,7 +4383,7 @@ def _render(report: RunReport) -> str:
                              f'output: {_e(case["actual_output_tokens"])}. '
                              f'{_e("; ".join(case["coverage_gaps"]))}</td></tr>')
     # A partially selected suite must not look like complete coverage.
-    seen = {check.id for check in report.checks}
+    seen = {canonical_check_id(check.id) for check in report.checks}
     absent = [title for check_id, title in CHECK_NAMES.items() if check_id not in seen]
     parts.append("</table></div>")
     if absent:

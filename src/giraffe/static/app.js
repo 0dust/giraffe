@@ -14,6 +14,7 @@ function nextLiveRunState(previous, incoming, {stopRequested=false}={}) {
 
 // Connection-test values from src/giraffe/preflight.py, plus the local pending state.
 const DISCOVERY={PENDING:'pending',CONNECTED:'connected',UNVERIFIED:'unverified',NEEDS_MODEL:'needs_model',ERROR:'error'};
+const LOAD_CHECK_ALIASES={fairness:'load',buckets:'load',mixed:'load',token_stress:'load',concurrency:'load',capacity:'load',arrivals:'load'};
 const DISCOVERY_USABLE=[DISCOVERY.CONNECTED,DISCOVERY.UNVERIFIED];
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -3492,7 +3493,7 @@ function selectedCheckPlan(config,plan) {
   const aliases={pack_control:'correctness',pack_loaded:'correctness',context_first_batch:'context',recovery_prime:'recovery',recovery_baseline:'recovery',sustained:'recovery','limits.stop_control':'cancellation',backend_cancellation:'cancellation'};
   for(const row of plan.rows||[]){
     let owner=row.id==='initial'?first(['access','serving','first_output','generation']):row.id==='warm'?first(['serving','first_output']):selected.has(row.id)?row.id:aliases[row.id]||(row.id.startsWith('load_')?'load':row.id.startsWith('multi_user_')?'multi_user':null);
-    if(!selected.has(owner)&&selected.has('load')&&['capacity','arrivals','buckets','concurrency','fairness','mixed','token_stress'].includes(row.id))owner='load';
+    if(!selected.has(owner)&&selected.has('load')&&LOAD_CHECK_ALIASES[row.id]==='load')owner='load';
     const group=selected.get(owner)||groups[0];if(!group)continue;
     if(row.id==='restart_readiness'){group.setup.push(row);continue;}
     group.rows.push(row);owners.set(row.id,{owner:group.id,row});

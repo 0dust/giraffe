@@ -444,3 +444,15 @@ def test_quiet_failure_cannot_claim_accepted_baseline_capacity(failed_run, tmp_p
     html = _traffic_baseline_html({"target": "local", "traffic_capacity": capacity})
     assert "Previously acceptable tested arrival rates remain acceptable" not in html
     assert "not established" in html
+
+
+def test_legacy_coverage_is_keyed_by_raw_check_id():
+    current, old = traffic_report(), traffic_report("baseline")
+    result = compare_baseline(current, old)
+    assert result.baseline["status"] == "pass" and "selected check(s)" not in result.checks[-1].summary
+    for report in (current, old):
+        report.manifest["config"]["checks"] = ["capacity", "arrivals"]
+        report.checks.append(CheckResult(id="arrivals", target="local", title="Arrivals", required=True,
+                                         status="pass", summary="Scheduled arrivals"))
+    summary = next(c for c in compare_baseline(current, old).checks if c.id == "baseline").summary
+    assert "selected check(s): arrivals." in summary

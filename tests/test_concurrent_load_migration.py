@@ -374,3 +374,52 @@ def test_python_implicit_arrivals_keeps_historical_default_selection():
     assert config.checks == ['access', 'serving', 'first_output', 'generation', 'load',
                              'context', 'correctness', 'cancellation', 'recovery']
     assert config._migration_warnings == []
+
+
+_LOCAL = {"name": "local", "url": "http://localhost/v1", "model": "test"}
+
+
+@pytest.mark.parametrize("legacy,source", [("buckets", "concurrency"), ("token_stress", "concurrency"),
+                                           ("concurrency", "concurrency"), ("capacity", "capacity"), ("arrivals", "arrivals")])
+def test_explicit_load_stays_primary_beside_legacy_check(legacy, source):
+    from giraffe.models import LoadTest
+    alone = RunConfig.model_validate({"targets": [_LOCAL], "checks": [legacy]})
+    both = RunConfig.model_validate({"targets": [_LOCAL], "checks": [legacy, "load"]})
+    assert both.model_dump(mode="json") != alone.model_dump(mode="json")
+    assert both.load_test.model_copy(update={"migrated_tests": []}) == LoadTest()
+    assert [t.source for t in both.load_test.migrated_tests] == [source]
+
+
+def test_explicit_load_keeps_every_legacy_test_separate():
+    from giraffe.models import LoadTestSettings
+    config = RunConfig.model_validate({"targets": [_LOCAL], "checks": ["capacity", "arrivals", "load"]})
+    assert [t.source for t in config.load_test.migrated_tests] == ["capacity", "arrivals"]
+    assert config.load_test.schedule == LoadTestSettings().schedule and config.load_test.legacy_source is None
+
+
+def test_explicit_load_settings_survive_legacy_migration():
+    config = RunConfig.model_validate({"targets": [_LOCAL], "checks": ["buckets", "load"],
+                                       "load_test": {"request_timeout_seconds": 7}})
+    assert config.load_test.request_timeout_seconds == 7 and len(config.load_test.migrated_tests) == 1
+
+
+def test_legacy_check_alone_still_becomes_primary():
+    config = RunConfig.model_validate({"targets": [_LOCAL], "checks": ["capacity"]})
+    assert config.load_test.legacy_source == "capacity" and config.load_test.migrated_tests == []
+
+
+def test_disabled_legacy_workload_beside_load_leaves_default_load():
+    from giraffe.models import LoadTest
+    raw = {"targets": [_LOCAL], "checks": ["fairness", "load"]}
+    _, _, warnings = migrate_load_test(raw)
+    assert all(w.get("removed_check") != "load" for w in warnings)
+    config = RunConfig.model_validate(raw)
+    assert config.checks == ["load"] and config.load_test == LoadTest()
+
+
+@pytest.mark.parametrize("load_test", [None, []])
+def test_invalid_explicit_load_test_beside_legacy_check_is_a_validation_error(load_test):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError) as error:
+        RunConfig.model_validate({"targets": [_LOCAL], "checks": ["capacity", "load"], "load_test": load_test})
+    assert [e["loc"] for e in error.value.errors()] == [("load_test",)]

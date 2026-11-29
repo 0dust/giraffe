@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from giraffe.models import CheckResult, RequestRecord, RunConfig, RunReport, Target
+from giraffe.models import CheckResult, RequestRecord, RunConfig, RunReport, Target, check_title
 from giraffe.reporting import _compare_metric, compare_baseline, write_report
 
 
@@ -2060,3 +2060,66 @@ def test_saved_observations_does_not_invent_missing_target_accounting():
     assert counts["saved_observations"] == 1
     assert counts["targets"] == {"other": row}
     assert counts["targets"]["other"]["saved_observations"] == 0
+
+
+_LEGACY_LOAD_IDS = ["buckets", "fairness", "mixed", "token_stress", "concurrency", "capacity", "arrivals"]
+
+
+@pytest.mark.parametrize("legacy", _LEGACY_LOAD_IDS)
+def test_saved_legacy_load_check_is_reported_as_load(legacy):
+    from giraffe.reporting import _render
+    report = make_report()
+    def absent(html):
+        return (re.search(r"Not included in this run: ([^<]*)", html) or [None, ""])[1]
+    assert "Load test" in absent(_render(report))
+    report.checks.append(CheckResult(id=legacy, target="local", title="Old", status="pass", summary="ok"))
+    html = _render(report)
+    assert "Load test" not in absent(html)
+    assert f"<strong>{check_title(legacy)}</strong>" in html and f"<strong>{legacy}</strong>" not in html
+
+
+@pytest.mark.parametrize("legacy", [*_LEGACY_LOAD_IDS, "load"])
+def test_legacy_load_check_makes_mixed_gateway_run(legacy):
+    from giraffe.reporting import _mixed_gateway_run
+    report = make_report()
+    report.manifest["config"]["checks"] = ["gateway_access", legacy]
+    assert _mixed_gateway_run(report)
+    report.manifest["config"]["checks"] = ["gateway_access"]
+    assert not _mixed_gateway_run(report)
+
+
+@pytest.mark.parametrize("legacy", ["capacity", "concurrency"])
+def test_legacy_selected_load_id_requires_load_coverage(legacy):
+    def summary(selected):
+        runs = [make_report("current"), make_report("previous")]
+        for run in runs:
+            run.manifest["config"]["checks"] = ["correctness", selected]
+            run.checks.append(CheckResult(id="load", target="local", title="Load test", required=True,
+                                          status="pass", summary="ok"))
+        return baseline_check(compare_baseline(*runs)).summary
+    assert "selected check(s): load" in summary("load")
+    assert summary(legacy) == summary("load")
+
+
+def test_check_title_names_legacy_load_checks_distinctly():
+    from giraffe.models import CHECK_NAMES, LEGACY_LOAD_CHECK_TITLES
+    titles = [check_title(check) for check in LEGACY_LOAD_CHECK_TITLES]
+    assert len(set(titles)) == 7 and all(title.startswith("Load test · ") for title in titles)
+    assert all(check_title(check) == title for check, title in CHECK_NAMES.items())
+    assert check_title("unknown_check") == "unknown_check"
+
+
+def test_two_legacy_load_checks_keep_distinct_labels():
+    from giraffe.reporting import _render
+    report = make_report()
+    for legacy in ("capacity", "arrivals"):
+        report.checks.append(CheckResult(id=legacy, target="local", title="Old", status="pass", summary="ok"))
+    html = _render(report)
+    assert "Load test · Arrival traffic capacity" in html and "Load test · Scheduled arrivals" in html
+
+
+def test_app_js_load_aliases_match_models():
+    from giraffe.models import LOAD_CHECK_ALIASES
+    source = (Path(__file__).parents[1] / "src/giraffe/static/app.js").read_text()
+    body = re.search(r"const LOAD_CHECK_ALIASES=\{([^}]*)\};", source)[1]
+    assert dict(re.findall(r"(\w+):'(\w+)'", body)) == LOAD_CHECK_ALIASES

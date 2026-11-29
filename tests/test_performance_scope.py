@@ -234,7 +234,7 @@ def test_legacy_bucket_levels_are_windows_of_the_same_shape():
     target, data = selected(report(rows))
     assert len(target['cohorts']) == 1
     assert data['window']['request_count'] == 2
-    assert data['window']['workload_label'] == 'Concurrency · Short input / short output'
+    assert data['window']['workload_label'] == 'Load test · Concurrent load · Short input / short output'
 
 
 def test_legacy_traffic_sweep_is_one_workload_without_inventing_stage_timing():

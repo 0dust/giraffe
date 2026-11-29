@@ -55,7 +55,28 @@ LEGACY_CONCURRENT_LOAD_CHECKS = {
     "mixed": "mixed_interference",
     "token_stress": "token_stress",
 }
-LOAD_CHECK_ALIASES = dict.fromkeys((*LEGACY_CONCURRENT_LOAD_CHECKS, "concurrency", "capacity", "arrivals"), "load")
+# Load check ids from earlier versions, which saved reports and configs still use.
+# The titles are the names those versions showed, so legacy rows stay distinguishable.
+LEGACY_LOAD_CHECK_TITLES = {
+    "fairness": "Mixed long/short fairness", "buckets": "Input/output and concurrency coverage",
+    "mixed": "Mixed workload interference", "token_stress": "Token stress cases",
+    "concurrency": "Concurrent load", "capacity": "Arrival traffic capacity", "arrivals": "Scheduled arrivals",
+}
+LOAD_CHECK_ALIASES = dict.fromkeys(LEGACY_LOAD_CHECK_TITLES, "load")
+
+
+def canonical_check_id(check_id: str) -> str:
+    """Return the current check id that a saved, possibly legacy, check id now runs as."""
+    return LOAD_CHECK_ALIASES.get(check_id, check_id)
+
+
+def check_title(check_id: str) -> str:
+    """Return the display title, keeping legacy Load checks distinguishable under Load test."""
+    if check_id in LEGACY_LOAD_CHECK_TITLES:
+        return f"{CHECK_NAMES['load']} · {LEGACY_LOAD_CHECK_TITLES[check_id]}"
+    return CHECK_NAMES.get(check_id, check_id)
+
+
 CATALOGUE_NAMES = INTERNAL_CHECK_NAMES = CHECK_NAMES
 # These checks compare their own declared workload and evidence.
 SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attribution", "gateway_policy"})
@@ -538,7 +559,7 @@ def merge_migration_warnings(*groups: list[MigrationWarning]) -> list[MigrationW
 
 
 def _finish_migration_warnings(value: dict, warnings: list[MigrationWarning]) -> list[MigrationWarning]:
-    names = list(dict.fromkeys(CHECK_NAMES.get(LOAD_CHECK_ALIASES.get(check, check), check) for check in value.get("checks", [])))
+    names = list(dict.fromkeys(CHECK_NAMES.get(canonical_check_id(check), check) for check in value.get("checks", [])))
     remaining = " and ".join([", ".join(names[:-1]), names[-1]]) if len(names) > 1 else "".join(names)
     for warning in warnings:
         if warning["removed_check"] and remaining:
@@ -693,8 +714,12 @@ def migrate_load_test(value):
                 if old_key in limits:
                     settings["pass_criteria"][new_key] = limits[old_key]*100
         converted.append({"source": check, "settings": settings})
-    if converted and ("load_test" not in value or "load" not in old_checks):
+    if converted and "load" not in old_checks:
         value["load_test"] = converted.pop(0)["settings"]
+    elif converted and "load_test" not in value:
+        value["load_test"] = LoadTestSettings().model_dump()
+    elif not isinstance(value.get("load_test"), (dict, BaseModel)):
+        converted = []  # Leave an invalid explicit load_test for model validation to report.
     if isinstance(value.get("load_test"), BaseModel):
         value["load_test"] = value["load_test"].model_dump()
     if converted:

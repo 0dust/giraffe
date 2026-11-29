@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import states
 from .deployment import redact_url
-from .models import CHECK_NAMES, CheckResult, RunReport, known_request_counts, unavailable_request_counts
+from .models import check_title, CheckResult, RunReport, known_request_counts, unavailable_request_counts
 
 
 _XML_CONTROL = re.compile(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
@@ -30,7 +30,7 @@ def _rows(report: RunReport) -> list[tuple[CheckResult, str, str]]:
             for check_id in selected:
                 if (target["name"], check_id) not in present:
                     checks.append(CheckResult(id=check_id, target=target["name"],
-                        title=CHECK_NAMES.get(check_id, check_id), status="blocked",
+                        title=check_title(check_id), status="blocked",
                         summary=report.abort_reason or "Run blocked before this check could execute."))
     overrides: dict[tuple[str, str], tuple[str, str]] = {}
     baseline = report.baseline or {}

@@ -30,8 +30,8 @@ class Explanation:
 
 
 def canonical_check(check):
-    from .models import LOAD_CHECK_ALIASES
-    return LOAD_CHECK_ALIASES.get(check, check)
+    from .models import canonical_check_id
+    return canonical_check_id(check)
 
 
 def _migrated_manifest_config(config):

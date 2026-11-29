@@ -210,12 +210,13 @@ def _cohort(record):
 
 def _cohort_label(group, observation):
     from .conditions import condition_for
-    from .models import CHECK_NAMES
+    from .models import check_title
 
     first = group[0]
     point = first.load_point or {}
     check = next((name for name in first.check_ids if name in _PERFORMANCE_CHECKS), first.check_ids[0] if first.check_ids else "serving")
-    check_label = CHECK_NAMES.get(check, check.replace("_", " ").capitalize())
+    label = check_title(check)
+    check_label = label if label != check else check.replace("_", " ").capitalize()
     if check == "multi_user" and first.workload.get("role"):
         return check, condition_for(first.scenario, first.workload)["label"]
     if point:

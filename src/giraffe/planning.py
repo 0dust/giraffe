@@ -23,7 +23,7 @@ from giraffe.concurrent_load import context_window as observed_context_window, p
 from giraffe.identities import gateway_identities_only
 from giraffe.logprob_workload import corpus_width, sample_count
 from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, settings_sets, saved_shape_warnings
-from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, MAX_PLANNED_ARRIVALS,
+from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, check_title, CHECK_OPTION_FIELDS, CORE_CHECKS, MAX_PLANNED_ARRIVALS,
                             SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
 from giraffe.workloads import fixed_session_turns, label_prompt, prefix_admitted
@@ -1303,7 +1303,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
 
     def add(identifier: str, count: int | None, summary: str, *,
             source: str = "generated examples", kind: str = "exact", title: str | None = None):
-        rows.append({"id": identifier, "title": title or CHECK_NAMES.get(identifier, identifier),
+        rows.append({"id": identifier, "title": title or check_title(identifier),
                      "requests_per_target": count, "kind": kind, "source": source,
                      "summary": summary})
 
