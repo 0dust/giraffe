@@ -339,3 +339,13 @@ Performance values retain a state; unavailable values also give a cause, a reaso
 | `collector_unavailable` | The collector could not provide usable evidence. |
 | `not_observed` | An event did not occur; this may be a healthy outcome. |
 | `unknown` | No specific cause could be determined from the recorded evidence. |
+
+## Request accounting
+
+`REQUEST_BUDGET_EXEMPTIONS` declares `preflight` and `restart_readiness`: sent
+inference traffic that does not charge the request limit.
+`SETUP_PROBE_SCENARIOS` declares `readiness` and `performance_evidence_probe`:
+setup records excluded from saved measurement observations. Exemption follows the
+explicit `budget_exemption` argument, not its scenario name. Both declared
+vocabularies are included in the `states` block from `giraffe describe` and
+GET `/api/capabilities`.
