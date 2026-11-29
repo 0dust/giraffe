@@ -258,8 +258,14 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
     blocks.append(_unselected_block(term, summary))
     blocks.append(_report_block(term, summary))
     lines: list[str] = []
-    for block in filter(None, blocks):
-        lines += ([""] if lines else []) + block
+    for block in blocks:
+        # Exactly one blank line between sections, whatever a block's own edges hold.
+        while block and not block[-1].strip():
+            block = block[:-1]
+        while block and not block[0].strip():
+            block = block[1:]
+        if block:
+            lines += ([""] if lines else []) + block
     return lines
 
 

@@ -572,8 +572,8 @@ def test_junit_keeps_the_stable_identity_and_carries_the_display_name(tmp_path):
     write_junit(value, path)
     cases = ET.parse(path).findall(".//testcase")
     assert [(c.get("name"), c.get("classname")) for c in cases] == [("correctness", "local"), ("access", "local")]
-    assert [c.find("properties/property").attrib for c in cases] == [
-        {"name": "title", "value": "Answer correctness"}, {"name": "title", "value": "Endpoint response"}]
+    assert all(c.find("properties") is None for c in cases)
+    assert [c.find("system-out").text for c in cases] == ["Title: Answer correctness", "Title: Endpoint response"]
     assert cases[0].find("failure").get("message") == "Wrong answer"
 
 
@@ -592,3 +592,44 @@ def test_real_run_prints_sections_in_order(tmp_path, capsys):
     assert headings.index("Performance · Warm-up") > headings.index("Checks")
     assert any(line.startswith("Giraffe · fake-model at http://127.0.0.1:") for line in captured.err.splitlines())
     assert any(re.match(r" +[0-9.]+s  Connection check$", line) for line in captured.err.splitlines())
+
+
+def test_multi_target_sections_are_separated_by_exactly_one_blank_line(tmp_path, capsys):
+    with FakeEndpoint(mode="healthy") as endpoint:
+        config = tmp_path / "giraffe.json"
+        config.write_text(json.dumps({"checks": ["access", "serving"], "targets": [
+            {"name": "alpha", "url": endpoint.url, "model": "fake-model"},
+            {"name": "beta", "url": endpoint.url, "model": "fake-model"}]}))
+        main(["run", "--config", str(config), "--output", str(tmp_path / "run")])
+    out = capsys.readouterr().out
+    lines = out.split("\n")
+    beta = lines.index("Checks · beta")
+    assert lines[beta - 1] == "" and lines[beta - 2].startswith("  ")
+    assert "\n\n\n" not in out
+    titles = [index for index, line in enumerate(lines) if line and not line.startswith(" ") and index]
+    assert all(lines[index - 1] == "" and lines[index - 2] != "" for index in titles[1:])
+
+
+def test_baseline_row_names_each_scope_part_once_like_the_run_page(tmp_path):
+    value = baseline_regression_report()
+    value.baseline["targets"][0]["comparisons"] = [
+        {"check": "correctness", "metric": "correctness_rate", "status": "fail", "baseline": 1.0, "current": 0.5}]
+    from giraffe.reporting import comparison_summary
+    assert comparison_summary(value)["rows"][0]["scope"] == "local · Answer correctness · Answer correctness"
+    text = " ".join(render_summary(value)[0].split())
+    assert "Correct answers (Answer correctness): 100.0% -> 50.0%" in text
+    assert "Answer correctness · Answer correctness" not in text
+    path = tmp_path / "summary.md"
+    write_summary_md(value, path, None)
+    assert "- Correct answers (Answer correctness): 100.0% -&gt; 50.0%" in path.read_text()
+    assert "Answer correctness · Answer correctness" not in path.read_text()
+
+
+def test_baseline_row_other_scopes_use_the_run_pages_wording():
+    from giraffe.summary_text import comparison_scope
+
+    single = build_run_summary(report([check("access", "pass")]))
+    row = {"scope": "local · Answer correctness · Warm-up", "other_scopes": 1}
+    assert comparison_scope(single, row) == "Answer correctness · Warm-up · same result in 1 other scope"
+    multi = build_run_summary(report([check("access", "pass")], targets=("alpha", "beta")))
+    assert comparison_scope(multi, {"scope": "alpha · Answer correctness · Answer correctness"}) == "alpha · Answer correctness"

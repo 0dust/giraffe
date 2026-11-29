@@ -55,9 +55,9 @@ def write_junit(report: RunReport, path: Path) -> None:
                 ET.SubElement(properties, "property", name=f"requests.{name}",
                               value=_text(target_counts[name]))
         for row in selected:
-            # Id and target are the stable identity CI history keys on; the display name is a property.
+            # Id and target are the stable identity CI history keys on; the display name goes in system-out,
+            # since the Jenkins JUnit XSD allows no properties inside a testcase.
             case = ET.SubElement(suite, "testcase", name=_text(row.id), classname=_text(row.target))
-            ET.SubElement(ET.SubElement(case, "properties"), "property", name="title", value=_text(row.name))
             if row.status in {states.CHECK_FAIL, states.CHECK_BLOCKED}:
                 failed = row.status == states.CHECK_FAIL
                 element = ET.SubElement(case, "failure" if failed else "error", message=_text(row.finding),
@@ -65,8 +65,9 @@ def write_junit(report: RunReport, path: Path) -> None:
                 element.text = _text(row.finding)
             elif row.status in {states.CHECK_SKIPPED, states.CHECK_INCONCLUSIVE}:
                 ET.SubElement(case, "skipped").text = _text(row.finding)
-            if row.baseline_note:
-                ET.SubElement(case, "system-out").text = _text(row.baseline_note)
+            # The XSD allows one system-out per testcase: the title first, then any baseline verdict.
+            ET.SubElement(case, "system-out").text = "\n".join(
+                _text(text) for text in ("Title: " + row.name, row.baseline_note) if text)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(root)

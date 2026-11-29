@@ -256,6 +256,19 @@ def _multi_user(users: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Multi-user", target, "shared-window delivered output"), out
 
 
+def comparison_scope(summary: RunSummary, row: dict) -> str:
+    """The row's scope as the run-detail page shows it (``comparison-summary-scope`` in app.js), each part once.
+
+    A single-target run drops the target name; a check whose condition is the check itself is named once."""
+    parts = [part for part in row["scope"].split(" · ") if part]
+    if not summary.multi and parts and parts[0] in summary.targets:
+        parts = parts[1:]
+    scope = " · ".join(dict.fromkeys(parts))
+    if count := row.get("other_scopes"):
+        scope += f" · same result in {count} other scope{'' if count == 1 else 's'}"
+    return scope
+
+
 def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
@@ -263,11 +276,8 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
                "inconclusive": "Inconclusive"}.get(comparison["comparison_status"], "Inconclusive")
     lines: list[SectionLine] = [(0, f"{verdict}; current acceptance: {comparison['current_acceptance']}")]
     for row in comparison["rows"]:
-        scope = row["scope"]
-        if not summary.multi:
-            scope = next((scope.removeprefix(name + " · ") for name in summary.targets if scope.startswith(name + " · ")), scope)
-        others = f" [also {row['other_scopes']} other scopes]" if row.get("other_scopes") else ""
-        lines.append((0, f"{row['label']} ({scope}): {row['baseline']} -> {row['current']} ({row['change']}); {row['verdict']}{others}"))
+        lines.append((0, f"{row['label']} ({comparison_scope(summary, row)}): {row['baseline']} -> {row['current']} "
+                         f"({row['change']}); {row['verdict']}"))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
     for target in data["targets"]:

@@ -242,7 +242,7 @@ def test_final_block_prints_compact_baseline_comparison(with_baseline, tmp_path,
     if with_baseline:
         assert "\nBaseline comparison vs Before upgrade\n  Regression detected; current acceptance: pass\n" in output
         text = " ".join(output.split())
-        assert "Full response time (Answer correctness · Warm-up): 200.0 ms -> 260.0 ms (+30%); Regression detected [also 2 other scopes]" in text
+        assert "Full response time (Answer correctness · Warm-up · same result in 2 other scopes): 200.0 ms -> 260.0 ms (+30%); Regression detected" in text
         assert "2 more comparisons in the full report." in text
     else:
         assert "Baseline comparison vs" not in output

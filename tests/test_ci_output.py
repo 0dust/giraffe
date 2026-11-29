@@ -41,7 +41,7 @@ def test_junit_schema_counts_identity_reasons_and_url_redaction(tmp_path):
     assert cases[1].find("failure").get("message") == "Invalid <JSON> & syntax"
     assert cases[2].find("skipped").text == "No comparable samples"
     properties = {p.get("name"): p.get("value") for p in suite.findall("properties/property")}
-    assert cases[0].find("system-out") is None
+    assert cases[0].find("system-out").text == "Title: Endpoint response"
     assert properties == {"model": "test-model", "url":
                           "https://[::1]:8000/v1[redacted]", "run_id": "run-123", "requests.available": "false"}
     assert all(secret not in path.read_text() for secret in ("user", "p'ass", "SECRET", "TOKEN"))
@@ -121,7 +121,7 @@ def test_inconclusive_baseline_preserves_current_error_or_failure(tmp_path, stat
     case, = root.findall('testsuite/testcase')
     assert case.find('skipped') is None
     assert case.find(element).get('message') == current.checks[0].summary
-    assert case.find('system-out').text == 'Baseline comparison: ' + comparison.summary
+    assert case.find('system-out').text == 'Title: Answer correctness\nBaseline comparison: ' + comparison.summary
     write_summary_md(compared, summary, tmp_path / 'report.json')
     assert f'| Answer correctness | {status} | {current.checks[0].summary} |' in summary.read_text()
 
@@ -159,9 +159,10 @@ def test_junit_common_xsd_shape(tmp_path):
         for case in suite.findall('testcase'):
             assert {'name', 'classname'} <= case.attrib.keys()
             assert set(case.attrib) <= {'name', 'classname', 'assertions', 'time', 'status'}
-            order = {'properties': -1, 'skipped': 0, 'error': 1, 'failure': 2, 'system-out': 3, 'system-err': 4}
+            order = {'skipped': 0, 'error': 1, 'failure': 2, 'system-out': 3, 'system-err': 4}
             assert [order[c.tag] for c in case] == sorted(order[c.tag] for c in case)
-            assert [(p.get('name'), bool(p.get('value'))) for p in case.findall('properties/property')] == [('title', True)]
+            assert case.find('properties') is None and len(case.findall('system-out')) == 1
+            assert case.find('system-out').text.startswith('Title: ')
             for skipped in case.findall('skipped'):
                 assert not skipped.attrib and skipped.text
 
@@ -297,6 +298,6 @@ def test_markdown_and_junit_name_checks_from_the_same_model(tmp_path):
     markdown, junit = tmp_path / "summary.md", tmp_path / "junit.xml"
     write_summary_md(source, markdown, None)
     write_junit(source, junit)
-    titles = [case.find("properties/property").get("value") for case in ET.parse(junit).findall(".//testcase")]
+    titles = [case.find("system-out").text.removeprefix("Title: ") for case in ET.parse(junit).findall(".//testcase")]
     assert titles == ["Answer correctness", "Endpoint response"]
     assert all(f"| {title} |" in markdown.read_text() for title in titles)
