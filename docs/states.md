@@ -350,7 +350,33 @@ POST `/api/runs/{id}/cancel` includes `result`:
 | `already_finished` | The run is terminal. |
 | `not_owned` | The run is in progress but this server does not own it. |
 
-Start conflicts keep their HTTP 409 status and detail text. `X-Giraffe-Error-Code` identifies `run_active`, `run_stopping` or `connection_test_running`.
+## Server admission
+
+Server activities are `run_active`, `run_starting`, `run_stopping` and `connection_test_running`.
+The first listed blocker wins. HTTP admission conflicts listed in this table carry `X-Giraffe-Error-Code`
+with the blocking activity code on their 409 responses; other 409s are outside this contract, and existing status and detail text stay the same.
+`recovery` is the background recovery pass, not an HTTP endpoint. It never gets a 409: while any of its blockers is present it skips the pass and keeps the run pending, and the retry loop recovers the run once the server is idle.
+
+| Operation | Ordered blockers |
+| --- | --- |
+| `start_run` | `run_active`, `run_stopping`, `connection_test_running` |
+| `test_connection` | `run_active`, `run_starting`, `connection_test_running` |
+| `tokenizer_preview` | `run_active` |
+| `compare` | `run_active` |
+| `recovery` | `run_active`, `run_starting`, `run_stopping` |
+
+Activity meanings:
+
+- `run_active`: the server holds an active run. This includes the run API state `stopping`: after `POST /api/runs/{id}/cancel` returns `state: stopping` with `terminal: false`, every HTTP operation in the table gets 409 `run_active`, and background recovery is deferred until the server is idle.
+- `run_starting`: a run start has been received and is waiting for, or holding, the start lock while it validates and prepares. It is reserved before the start waits behind cleanup or comparison, so a later connection test cannot overtake an earlier start.
+- `run_stopping`: worker wind-down. The server has released the active run, so its API state is already terminal, but the previous run's worker thread is still finishing.
+- `connection_test_running`: a connection test is in flight.
+
+Test-connection and tokenizer preview are allowed during worker wind-down (`run_stopping`) because neither starts another measurement run. They are not allowed during the API `stopping` state, which is still `run_active`.
+Tokenizer preview is allowed during a connection test: the UI resolves the tokenizer automatically while the user may be testing the connection, and both only read.
+Test-connection is allowed during storage cleanup and saved-report comparison when no run start is waiting, because neither touches targets.
+
+## Scale-down command outcomes
 
 `mark-scale-down` has its own outcomes and exit codes: `accepted` exits 0, `rejected` exits 1, and `submitted_without_acknowledgment` exits 2.
 
