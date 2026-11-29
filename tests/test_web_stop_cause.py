@@ -226,3 +226,150 @@ async def test_web_live_export_uses_runner_finished_fields(tmp_path, client, mon
             assert (await finished(api, identifier))["stop_kind"] == "request_budget"
     finally:
         release.set()
+
+
+async def test_events_poll_paused_across_recovery_stays_consistent(tmp_path, client, monkeypatch):
+    import httpx
+    from giraffe import runner
+    from giraffe.evidence import recover_evidence
+
+    suite, write = runner.run_suite, web.write_report
+
+    async def interrupted(cfg, *, progress, stop_event, **kwargs):
+        def stop(event):
+            if event["event"] not in {"run_stopping", "run_finished"}:
+                progress(event)
+            if event["event"] == "request_started":
+                stop_event.set()
+        await suite(cfg, progress=stop, stop_event=stop_event, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "run_suite", interrupted)
+    monkeypatch.setattr(web, "write_report", lambda *args, **kwargs: write(
+        *args, **{**kwargs, "preserve_evidence": True}))
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 60.0)
+    app = web.create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            detail = await finished(api, identifier)
+            assert detail["state"] == "interrupted" and detail["recoverable"]
+            feed = (await api.get(f"/api/runs/{identifier}/events")).json()
+            assert feed["stop_kind"] is None and feed["recoverable"]
+            cursor = feed["seq"]
+            directory = tmp_path / identifier
+            assert not (directory / "report.json").exists()
+
+            def complete_recovery():
+                meta = json.loads((directory / ".web.json").read_text())
+                recovered = recover_evidence(directory, meta)
+                assert recovered is not None
+                write(recovered, directory, html=False, preserve_evidence=True)
+                meta.update(runner.finished_fields(runner.cause_of(recovered), recovered.abort_reason))
+                write_metadata(directory, meta)
+
+            original_threadpool = web.run_in_threadpool
+            recovered_once = False
+
+            async def pause_across_recovery(func, *args, **kwargs):
+                nonlocal recovered_once
+                result = await original_threadpool(func, *args, **kwargs)
+                if not recovered_once:
+                    recovered_once = True
+                    # Complete recovery immediately after the first threadpool read returns.
+                    complete_recovery()
+                return result
+
+            monkeypatch.setattr(web, "run_in_threadpool", pause_across_recovery)
+            poll = (await api.get(f"/api/runs/{identifier}/events?after={cursor}")).json()
+            assert recovered_once
+            assert poll["terminal"] is True
+            if poll["recoverable"]:
+                assert poll["events"] == [] and poll["stop_kind"] is None
+                next_poll = (await api.get(f"/api/runs/{identifier}/events?after={cursor}")).json()
+                assert not next_poll["recoverable"]
+                assert next_poll["stop_kind"] == "user"
+                assert next_poll["seq"] == cursor + 1
+                assert len(next_poll["events"]) == 1
+                assert next_poll["events"][0]["event"] == "run_finished"
+                assert next_poll["events"][0]["stop_kind"] == "user"
+            else:
+                assert poll["stop_kind"] == "user"
+                assert poll["seq"] == cursor + 1
+                assert len(poll["events"]) == 1
+                assert poll["events"][0]["event"] == "run_finished"
+                assert poll["events"][0]["stop_kind"] == "user"
+
+
+@pytest.mark.parametrize("kind,reason", [
+    (None, None),
+    ("user", "cancelled by user"),
+])
+async def test_cli_listing_uses_metadata_stop_fields_without_reading_journal(tmp_path, monkeypatch, kind, reason):
+    directory = tmp_path / "cli"
+    directory.mkdir()
+    write_metadata(directory, {"id": directory.name, "state": "running",
+        "stop_kind": kind, "abort_reason": reason,
+        "heartbeat_at": datetime.now(timezone.utc).isoformat(),
+        "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
+    journal = directory / "evidence.jsonl"
+    journal.write_text("".join(
+        json.dumps({"type": "record", "request_slot": idx,
+                    "record": {"id": f"req-{idx}", "target": "service", "status": "completed"}}) + "\n"
+        for idx in range(50)
+    ))
+    tracked = []
+    original_track = web._track_live_request
+    monkeypatch.setattr(web, "_track_live_request", lambda *a, **kw: (tracked.append(a), original_track(*a, **kw))[1])
+    opened = []
+    original_open = type(journal).open
+
+    def watch_open(self, *args, **kwargs):
+        if self == journal:
+            opened.append(self)
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(journal), "open", watch_open)
+    async with browser(tmp_path) as api:
+        row = (await api.get("/api/runs")).json()["runs"][0]
+        assert row["stop_kind"] == kind
+        assert row["abort_reason"] == reason
+        assert tracked == []
+        assert opened == []
+
+
+async def test_cli_listing_journal_fallback_reads_bounded_tail_without_parsing_records(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "_JOURNAL_STOP_TAIL_BYTES", 4096)
+    directory = tmp_path / "cli"
+    directory.mkdir()
+    write_metadata(directory, {"id": directory.name, "state": "running",
+        "heartbeat_at": datetime.now(timezone.utc).isoformat(),
+        "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
+    padding = "x" * 2048
+    lines = [
+        json.dumps({"type": "record", "request_slot": idx,
+                    "record": {"id": f"req-{idx}", "target": "service", "status": "completed", "output": padding}}) + "\n"
+        for idx in range(30)
+    ]
+    lines.append(json.dumps({"type": "stop_cause",
+                             "stop_cause": {"kind": "user", "text": "cancelled by user", "scope": None}}) + "\n")
+    (directory / "evidence.jsonl").write_text("".join(lines))
+    tracked = []
+    original_track = web._track_live_request
+    monkeypatch.setattr(web, "_track_live_request", lambda *a, **kw: (tracked.append(a), original_track(*a, **kw))[1])
+    parsed_records = []
+    original_loads = web.json.loads
+
+    def watch_loads(raw, *args, **kwargs):
+        value = original_loads(raw, *args, **kwargs)
+        if isinstance(value, dict) and value.get("type") == "record":
+            parsed_records.append(value)
+        return value
+
+    monkeypatch.setattr(web.json, "loads", watch_loads)
+    async with browser(tmp_path) as api:
+        row = (await api.get("/api/runs")).json()["runs"][0]
+        assert row["stop_kind"] == "user"
+        assert row["abort_reason"] == "cancelled by user"
+        assert tracked == []
+        assert parsed_records == []
