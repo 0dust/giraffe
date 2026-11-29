@@ -22,13 +22,12 @@ def test_first_run_goals_sizes_and_confirmed_live_plan():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from {json.dumps((static / 'form-config.mjs').as_uri())};
+const {{appModules,appSource}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={{'#request-plan':{{innerHTML:''}},'#request-pack-preview':{{innerHTML:''}}}},listeners={{}},timers=[];
-const context={{assert,structuredClone,...formConfig,nodes,listeners,timers,
+const context={{assert,structuredClone,...appModules,nodes,listeners,timers,
   setTimeout(fn){{timers.push(fn);return timers.length;}},clearTimeout(){{}},
   document:{{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn}},window:{{addEventListener(){{}}}}}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 context.bootstrap={json.dumps(capabilities())};
 context.config={json.dumps(RunConfig(targets=[{'name':'local','url':'http://localhost/v1','model':'test'}],checks=['access','load'],concurrency=8,load_test={'patterns':{'concurrent':{'levels':[1,4,8]}}}).model_dump(mode='json'))};
 await vm.runInNewContext(source+`
@@ -149,7 +148,7 @@ def test_setup_presets_render_one_control_per_value_and_keep_real_form_state(cap
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from {json.dumps((static / 'form-config.mjs').as_uri())};
+const {{appModules,appSource}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={{}},controls=[],listeners={{}},snapshots=[];
 const decode=value=>(value || '').replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
 const attr=(tag,key)=>decode(tag.match(new RegExp('(?:^|\\s)'+key+'="([^"]*)"'))?.[1]);
@@ -176,10 +175,10 @@ class FormValues {{
   has(name){{return this.values.has(name);}}
   keys(){{return this.values.keys();}}
 }}
-const context={{assert,structuredClone,...formConfig,nodes,form,controls,listeners,snapshots,FormData:FormValues,location:{{hash:'#new'}},
+const context={{assert,structuredClone,...appModules,nodes,form,controls,listeners,snapshots,FormData:FormValues,location:{{hash:'#new'}},
  document:{{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn}},window:{{addEventListener(){{}}}},
  setTimeout(){{}},clearTimeout(){{}},console}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 context.bootstrap={json.dumps(capabilities())};context.config={json.dumps(config.model_dump(mode='json'))};
 await vm.runInNewContext(source+`
 (async()=>{{
@@ -314,11 +313,11 @@ def test_field_help_preserves_labels_and_escapes_details():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {{appModules,appSource}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {{optionDefault,optionValue,limitValue,sameConfig,effectiveProfileDefaults,loadTestSettings,loadFieldName,multiUserSettings,gatewayPolicySettings}} from {json.dumps((static / 'form-config.mjs').as_uri())};
-const context={{structuredClone,optionDefault,optionValue,limitValue,sameConfig,effectiveProfileDefaults,loadTestSettings,loadFieldName,multiUserSettings,gatewayPolicySettings,
+const context={{...appModules,structuredClone,optionDefault,optionValue,limitValue,sameConfig,effectiveProfileDefaults,loadTestSettings,loadFieldName,multiUserSettings,gatewayPolicySettings,
   document:{{addEventListener(){{}}}},window:{{addEventListener(){{}}}}}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\\n/,'').replace(/\\ninit\\(\\);\\s*$/,'');
+const source=appSource();
 vm.runInNewContext(source,context);
 const html=vm.runInNewContext(`field('concurrency','Maximum in-flight requests',8)`,context);
 assert.match(html,/<label for="field-concurrency">Maximum in-flight requests<\\/label>/);
@@ -624,6 +623,7 @@ def test_form_inheritance_and_capacity_comparison_rendering():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {{appModules,appSource}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {{optionDefault}} from {json.dumps((static / 'form-config.mjs').as_uri())};
 const elements={{}};
 for(const [name,value] of Object.entries({{
@@ -635,11 +635,10 @@ for(const [name,value] of Object.entries({{
 elements.test_correctness_samples.dataset.inherited='false';
 elements.test_capacity_limit_first_output_ms.dataset.inherited='false';
 const form={{elements}};
-const context={{structuredClone,optionDefault,elements,assert,
+const context={{...appModules,structuredClone,optionDefault,elements,assert,
   document:{{querySelector:()=>form,addEventListener:()=>{{}}}},
   window:{{addEventListener:()=>{{}}}}}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 vm.runInNewContext(source+`
 state.config={{samples:6,default_concurrency:3,concurrency:4,limits:{{latency_ms:1000,first_output_ms:null}}}};
 state.bootstrap={{checks:[
@@ -699,6 +698,7 @@ def test_compact_test_editors_preserve_drafts_and_reveal_invalid_fields():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {{appModules,appSource}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {{optionDefault, optionValue, limitValue, sameConfig}} from {json.dumps((static / 'form-config.mjs').as_uri())};
 const listeners={{}}, elements={{}}, cards={{}};
 const checks=[{{id:'correctness',title:'Known answers',description:'Check answers',option_fields:['samples'],limit_fields:[],defaults:{{samples:6}}}},
@@ -737,9 +737,8 @@ const document={{addEventListener:(kind,fn)=>listeners[kind]=fn,querySelectorAll
   const card=q.match(/^\[data-test-card="(.*?)"\]$/);if(card)return cards[card[1]];
   const trigger=q.match(/^\[data-configure-test="(.*?)"\]$/);if(trigger)return cards[trigger[1]].trigger;
 }}}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-const context={{structuredClone,optionDefault,optionValue,limitValue,sameConfig,
+const source=appSource();
+const context={{...appModules,structuredClone,optionDefault,optionValue,limitValue,sameConfig,
   document,window:{{addEventListener(){{}}}},assert,checks,traffic,cards,elements,form,samples,latency,rates,levels,listeners}};
 vm.runInNewContext(source+`
 state.bootstrap={{checks,config:{{traffic}},concurrent_load:{{defaults:{json.dumps(ConcurrentLoad().model_dump())}}},option_schema:{{properties:{{samples:{{type:'integer',minimum:1}}}}}},
@@ -844,6 +843,7 @@ def test_form_json_views_validate_one_snapshot_and_preserve_unapplied_drafts():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {{appModules,appSource}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {{positiveBoundErrors}} from {json.dumps((static / 'form-config.mjs').as_uri())};
 const nodes={{}},listeners={{}},downloads=[];
 for(const id of ['config-tab-form','config-tab-json','config-panel-form','config-panel-json',
@@ -855,11 +855,10 @@ nodes['#new-run-form']=form;
 nodes['[data-action="use-request-budget"]']={{disabled:false}};
 const document={{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn,
   createElement:()=>({{click(){{this.clicked=true;}}}})}};
-const context={{positiveBoundErrors,structuredClone,document,window:{{addEventListener(){{}}}},location:{{hash:'#new'}},assert,nodes,form,listeners,
+const context={{...appModules,positiveBoundErrors,structuredClone,document,window:{{addEventListener(){{}}}},location:{{hash:'#new'}},assert,nodes,form,listeners,
   Blob,URL:{{createObjectURL(blob){{downloads.push(blob);return 'blob:config';}},revokeObjectURL(){{}}}},
   navigator:{{clipboard:{{async writeText(){{throw new Error('denied');}}}}}},setTimeout(){{}},clearTimeout(){{}},downloads}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 await vm.runInNewContext(source+`
 state.bootstrap={json.dumps(capabilities())};
 (async()=>{{
@@ -984,12 +983,13 @@ def test_request_pack_import_preview_revision_guards_and_run_snapshot():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {positiveBoundErrors} from MODULE_PATH;
 const nodes={},listeners={};
 for(const id of ['request-pack-preview','config-error','start-run','form-error','request-pack-file'])nodes['#'+id]={hidden:true,innerHTML:'',textContent:'',click(){this.clicked=true;}};
 const form={elements:{request_source:{value:'builtin'}}};nodes['#new-run-form']=form;
-const context={assert,positiveBoundErrors,structuredClone,nodes,form,fetch:async()=>({ok:false,status:404,json:async()=>({detail:'Not Found'})}),document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},window:{addEventListener(){}},location:{hash:'#new'}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const context={...appModules,assert,positiveBoundErrors,structuredClone,nodes,form,fetch:async()=>({ok:false,status:404,json:async()=>({detail:'Not Found'})}),document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},window:{addEventListener(){}},location:{hash:'#new'}};
+const source=appSource();
 await vm.runInNewContext(source+`
 state.bootstrap=BOOTSTRAP;
 (async()=>{
@@ -1159,6 +1159,7 @@ assert.equal(requests.length,0);
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {configureJudging} from FORM_PATH;
 const config={request_source:'request_pack',request_pack:{version:1,cases:[{fixture_id:'refund',scorer:'judge',expected:'30 days',rubric:'Preserve eligibility',messages:[{role:'user',content:'Refund?'}]}]},judging:{judges:[{name:'reviewer',url:'http://localhost:9000/v1',model:'judge-model',api_key_env:null,headers_env:{'X-Auth':'JUDGE_HEADER'}}],concurrency:2,request_timeout_seconds:30,max_duration_seconds:300,max_output_tokens:256,proxy:'http://localhost:3128',ca_bundle:'/cert.pem'}};
 const values=new FormData();
@@ -1175,8 +1176,8 @@ assert.deepEqual(configureJudging({...draft,request_source:'builtin'},new FormDa
 values.set('judging_concurrency','bad');assert.throws(()=>configureJudging(config,values),/finite number/);
 assert.equal(configureJudging(config,values,{allowInvalid:true}).judging.concurrency,'bad');
 const nodes={'#main':{innerHTML:''},'#request-pack-preview':{innerHTML:''},'#config-error':{hidden:true},'#request-dialog':{innerHTML:'',showModal(){this.shown=true;}}};
-const context={assert,structuredClone,nodes,config,draft,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},location:{hash:'#new'}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const context={...appModules,assert,structuredClone,nodes,config,draft,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},location:{hash:'#new'}};
+const source=appSource();
 context.bootstrap=BOOTSTRAP;
 vm.runInNewContext(source+`
 state.bootstrap=bootstrap;
@@ -1217,6 +1218,7 @@ def test_dataset_editor_preserves_canonical_cases_and_stages_imports():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {datasetCaseFromValues,changeDatasetScorer,limitValue} from FORM_PATH;
 const original={fixture_id:'conversation',messages:[{role:'system',content:'Return JSON'},{role:'user',content:'Nothing'}],scorer:'json',schema:{type:'null'},expected:null,weight:2,max_tokens:null,options:{temperature:0,response_format:{type:'json_object'}}};
 const values=new FormData();
@@ -1239,8 +1241,8 @@ nodes['#dataset-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},c
 nodes['#new-run-form']={elements:{request_source:{value:'builtin'}}};
 nodes['#dataset-import-form']={elements:{input_field:{value:'question'},expected_field:{value:'answer'},import_scorer:{value:'judge'}}};
 nodes['#dataset-try-form']={elements:{try_target:{value:'secondary'},save_try_output:{checked:true}}};
-const context={assert,structuredClone,nodes,listeners,datasetCaseFromValues,changeDatasetScorer,limitValue,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},window:{addEventListener(){}},location:{hash:'#new'}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const context={...appModules,assert,structuredClone,nodes,listeners,datasetCaseFromValues,changeDatasetScorer,limitValue,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},window:{addEventListener(){}},location:{hash:'#new'}};
+const source=appSource();
 await vm.runInNewContext(source+`
 (async()=>{
 state.bootstrap=BOOTSTRAP;
@@ -1327,6 +1329,7 @@ def test_scorer_conversion_sample_and_request_evidence():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {convertExpectedAnswer,datasetCaseFromValues} from FORM_PATH;
 assert.equal(convertExpectedAnswer('"Paris"','json','text'),'Paris');
 assert.equal(convertExpectedAnswer('Paris','text','json'),'"Paris"');
@@ -1339,8 +1342,8 @@ assert.throws(()=>convertExpectedAnswer('{broken','json','text'),/Fix the JSON r
 const nodes={};
 for(const id of ['example-expected-label','example-rubric-label','example-schema-label','example-expected-hint','dataset-error'])nodes['#'+id]={hidden:false,textContent:''};
 nodes['#dataset-example-form']={elements:{example_scorer:{value:'json'},example_expected:{value:'"Paris"'}}};
-const context={assert,nodes,structuredClone,convertExpectedAnswer,datasetCaseFromValues,FormData,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const context={...appModules,assert,nodes,structuredClone,convertExpectedAnswer,datasetCaseFromValues,FormData,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
+const source=appSource();
 await vm.runInNewContext(source+`
 (async()=>{
 const form=nodes['#dataset-example-form'];
@@ -1390,15 +1393,16 @@ def test_dataset_readiness_and_contextual_controls():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={
   '#form-error':{hidden:true},'#start-run':{},
   '[data-action="manage-questions"]':{focus(){this.focused=true;}},
   '[data-action="configure-evaluator"]':{focus(){this.focused=true;}},
 };
-const context={assert,nodes,structuredClone,
+const context={...appModules,assert,nodes,structuredClone,
   document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},
   window:{addEventListener(){}},location:{hash:'#new'}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 context.bootstrap=BOOTSTRAP;
 await vm.runInNewContext(source+`
 (async()=>{
@@ -1457,8 +1461,8 @@ def test_cancellation_ui_renders_independent_verdicts(server_status, answer_stat
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const source=fs.readFileSync({json.dumps(str(app))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const {{appModules,appSource}}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const source=appSource();
 vm.runInNewContext(source+`
 const outcomes={json.dumps(outcomes)};
 const check={{id:'cancellation',title:'Limits and cancellation',status:'fail',required:true,
@@ -1474,7 +1478,7 @@ assert.ok(sections[1].includes('class="status '+outcomes.answer.status+'"'));
 assert.ok(keyMetric(check).includes('Server stopped:'));
 assert.ok(keyMetric(check).includes('Answer:'));
 assert.match(renderCancellationResults({{}}),/older report/);
-`,{{assert,structuredClone,document:{{addEventListener(){{}}}},window:{{addEventListener(){{}}}}}});
+`,{{...appModules,assert,structuredClone,document:{{addEventListener(){{}}}},window:{{addEventListener(){{}}}}}});
 """
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

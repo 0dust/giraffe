@@ -22,16 +22,15 @@ def run_render_checks(
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from FORM_PATH;
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {browserDOM} from DOM_PATH;
 const bootstrap=BOOTSTRAP;
 const nodes={'#main':{innerHTML:''},'#run-filter':{value:'all'}},listeners={},warnings=[];
-const context={assert,structuredClone,...formConfig,bootstrap,nodes,listeners,warnings,console:{warn:(...args)=>warnings.push(args)},
+const context={assert,structuredClone,...appModules,bootstrap,nodes,listeners,warnings,console:{warn:(...args)=>warnings.push(args)},
   document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},
   window:{addEventListener(kind,fn){listeners['window:'+kind]=fn;}}};
 if(USE_DOM){context.document=browserDOM(listeners);context.location={hash:'#runs/live'};context.setTimeout=()=>{};context.clearTimeout=()=>{};context.window.innerWidth=1280;context.window.innerHeight=800;context.window.matchMedia=()=>({matches:false});nodes['#main']=context.document.querySelector('#main');}
-const source=fs.readFileSync(APP_PATH,'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 vm.runInNewContext((STRICT_MODE ? "'use strict';" : '')+source+`
 state.bootstrap=bootstrap;
 function requestCounts(values={}) {

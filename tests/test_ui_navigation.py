@@ -23,8 +23,8 @@ def run_browser_script(script):
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from FORM_PATH;
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const source=appSource();
 const defaults=CONFIG;
 const storage=new Map();
 function browser(config=defaults,hash='#new'){
@@ -32,7 +32,7 @@ function browser(config=defaults,hash='#new'){
   for(const id of ['main','connection-error','suite-version','runner-location','active-run-link','run-count','nav-runs','nav-new','breadcrumb']){
     nodes['#'+id]={innerHTML:'',textContent:'',classList:{toggle(){}},setAttribute(){},querySelectorAll:()=>[]};
   }
-  const context={assert,structuredClone,...formConfig,nodes,listeners,windowListeners,paths,
+  const context={assert,structuredClone,...appModules,nodes,listeners,windowListeners,paths,
     location:{hash},setTimeout(){},clearTimeout(){},
     sessionStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     document:{body:{dataset:{}},querySelector:q=>nodes[q]||null,querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},

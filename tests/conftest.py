@@ -248,3 +248,7 @@ def giraffe_web_client_auth(monkeypatch, web_auto_auth):
     monkeypatch.setattr(httpx.AsyncClient, "__init__", authenticated_init(httpx.AsyncClient.__init__))
 
     monkeypatch.setattr(TestClient, "__init__", authenticated_test_client)
+
+
+# Node-vm UI tests load app.js and its imported modules through one shared loader.
+os.environ.setdefault("GIRAFFE_TEST_APP_VM", (Path(__file__).with_name("app_vm.mjs")).as_uri())
