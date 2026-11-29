@@ -125,11 +125,12 @@ class EvidenceWriter:
         """Coalesce immutable counter snapshots outside the bounded evidence queue."""
         self._record_snapshot("request_counts", counts)
 
-    def _snapshot_lines(self, *, force: bool = False) -> tuple[list[str], dict]:
+    def _snapshot_lines(self, *, force: bool = False, closing: bool = False) -> tuple[list[str], dict]:
         with self._snapshots_lock:
             snapshots = {kind: self._latest_snapshots[kind]
                          for kind in ("request_counts", "stop_cause")
-                         if kind in self._latest_snapshots and (force or kind in self._dirty_snapshots)}
+                         if kind in self._latest_snapshots and (kind in self._dirty_snapshots
+                             or (force if kind == "request_counts" else closing))}
         lines = [_json_line({"type": kind, **(value if kind == "request_counts" else {kind: value})})
                  for kind, value in snapshots.items()]
         return lines, snapshots
@@ -231,11 +232,11 @@ class EvidenceWriter:
                         snapshots_pending = bool(self._dirty_snapshots)
                     sync = (pending or snapshots_pending) and (pending >= self.fsync_records
                             or time.monotonic() - last_sync >= self.fsync_seconds)
-                    # Keep each batch and its latest counts/cause in one write.
-                    # Repeat snapshots at sync and close, even if already clean.
-                    snapshot_lines, snapshots = self._snapshot_lines(force=has_records or sync or closing)
-                    lines.extend(snapshot_lines)
-                    pending += len(snapshot_lines)
+                    snapshots = {}
+                    if has_records or sync or closing:
+                        snapshot_lines, snapshots = self._snapshot_lines(
+                            force=has_records or sync or closing, closing=closing)
+                        lines.extend(snapshot_lines)
                     if lines:
                         stream.write("".join(lines))
                         self._snapshots_written(snapshots)

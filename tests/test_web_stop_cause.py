@@ -314,7 +314,7 @@ async def test_cli_listing_uses_metadata_stop_fields_without_reading_journal(tmp
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
     journal = directory / "evidence.jsonl"
     journal.write_text("".join(
-        json.dumps({"type": "record", "request_slot": idx,
+        json.dumps({"type": "record", "request_slot": idx, "budget_request_slot": idx,
                     "record": {"id": f"req-{idx}", "target": "service", "status": "completed"}}) + "\n"
         for idx in range(50)
     ))
@@ -347,7 +347,7 @@ async def test_cli_listing_journal_fallback_reads_bounded_tail_without_parsing_r
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
     padding = "x" * 2048
     lines = [
-        json.dumps({"type": "record", "request_slot": idx,
+        json.dumps({"type": "record", "request_slot": idx, "budget_request_slot": idx,
                     "record": {"id": f"req-{idx}", "target": "service", "status": "completed", "output": padding}}) + "\n"
         for idx in range(30)
     ]
@@ -461,7 +461,7 @@ async def test_cli_listing_journal_fallback_finds_stop_cause_before_large_reques
         json.dumps({"type": "stop_cause",
                     "stop_cause": {"kind": "user", "text": "cancelled by user", "scope": None}}) + "\n",
         *[
-            json.dumps({"type": "record", "request_slot": idx,
+            json.dumps({"type": "record", "request_slot": idx, "budget_request_slot": idx,
                         "record": {"id": f"req-{idx}", "target": "service", "status": "completed",
                                    "output": padding}}) + "\n"
             for idx in range(3)

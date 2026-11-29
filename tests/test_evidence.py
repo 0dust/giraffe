@@ -3,6 +3,7 @@ import json
 import errno
 import os
 from pathlib import Path
+import queue
 import socket
 import threading
 import time
@@ -606,7 +607,7 @@ def test_recovery_adds_only_preflight_not_in_the_snapshot(tmp_path):
     assert counts["targets"]["local"]["budget_exempt_by_reason"] == {"preflight": 1}
 
 
-def test_request_counts_flush_without_completed_records(tmp_path, monkeypatch):
+def test_snapshots_flush_without_completed_records(tmp_path, monkeypatch):
     durable = threading.Event()
     real_fsync = os.fsync
 
@@ -626,6 +627,69 @@ def test_request_counts_flush_without_completed_records(tmp_path, monkeypatch):
         assert writer.dropped_count == 0
     finally:
         writer.close()
+
+
+def test_snapshot_writes_follow_record_sync_and_close_cadence(tmp_path, monkeypatch):
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+    monkeypatch.setattr("giraffe.evidence.time.monotonic", lambda: 0)
+    real_fdopen = os.fdopen
+    monkeypatch.setattr(os, "fdopen", lambda *a, **kw: real_fdopen(*a, buffering=1, **kw))
+    syncs = []
+    real_fsync = os.fsync
+
+    def sync(descriptor):
+        syncs.append(descriptor)
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    writer = EvidenceWriter(tmp_path, fsync_records=4, fsync_seconds=60)
+    budget = {"kind": "request_budget", "text": "maximum request budget reached", "scope": None}
+    user = {"kind": "user", "text": "cancelled by user", "scope": None}
+
+    def rows():
+        return [json.loads(line) for line in (tmp_path / "evidence.jsonl").read_text().splitlines()]
+
+    def iterations():
+        writer.request_counts_snapshot({"sent": 1})
+        writer.record_stop_cause(budget)
+        yield "progress", {"event": "check_started"}
+        assert [row["type"] for row in rows()] == ["header", "progress"]
+        yield None  # A queue-wait timeout must leave dirty snapshots coalesced.
+        assert [row["type"] for row in rows()] == ["header", "progress"]
+        initial_syncs = len(syncs)
+        for index in range(3):
+            writer.request_counts_snapshot({"sent": index + 1})
+            if index == 2:
+                writer.record_stop_cause(user)
+            yield "record", record(index)
+            journal = rows()
+            assert [row["sent"] for row in journal if row["type"] == "request_counts"] == list(range(1, index + 2))
+            assert [row["stop_cause"] for row in journal if row["type"] == "stop_cause"] == (
+                [budget, user] if index == 2 else [budget])
+            assert len(syncs) == initial_syncs + (index == 2)
+        yield "record", record(3)  # Clean counts repeat with records; the cause does not.
+        assert [row["type"] for row in rows()][-2:] == ["record", "request_counts"]
+        assert [row["stop_cause"] for row in rows() if row["type"] == "stop_cause"] == [budget, user]
+        writer._stop.set()
+        yield None
+
+    steps = iterations()
+
+    def get(timeout):
+        item = next(steps)
+        if item is None:
+            raise queue.Empty
+        return item
+
+    def empty():
+        raise queue.Empty
+
+    monkeypatch.setattr(writer._queue, "get", get)
+    monkeypatch.setattr(writer._queue, "get_nowait", empty)
+    writer._write()
+    assert writer._error is None
+    assert [row["type"] for row in rows()][-2:] == ["request_counts", "stop_cause"]
+    assert [row["stop_cause"] for row in rows() if row["type"] == "stop_cause"] == [budget, user, user]
 
 
 def test_each_record_batch_ends_with_fresh_counts_and_recovers_before_close(tmp_path, monkeypatch):
