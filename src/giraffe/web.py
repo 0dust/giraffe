@@ -989,6 +989,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     observation_cache: dict = {}
     live_journals: OrderedDict = OrderedDict()
     live_journal_lock = threading.Lock()
+    live_journal_stops: OrderedDict = OrderedDict()
+    live_journal_stop_lock = threading.Lock()
     # Microsecond epoch remains exact in JavaScript numbers. Allocate cursors
     # across journal generations so replacement/reopened files invalidate clients.
     journal_cursor = time_ns() // 1000
@@ -1100,30 +1102,83 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return {}
 
     def journal_stop_fields(directory: Path) -> dict:
-        """Read the latest journaled stop cause from a bounded tail without parsing request rows."""
+        """Find the latest journaled stop cause incrementally without parsing request rows."""
         path = directory / "evidence.jsonl"
         if path.is_symlink():
             return {}
-        try:
-            stat = path.stat()
-            start = max(0, stat.st_size - _JOURNAL_STOP_TAIL_BYTES)
-            with path.open("rb") as stream:
-                if start:
-                    stream.seek(start)
-                    stream.readline()  # Discard a partial line at the tail boundary.
-                fields = finished_fields(None, None)
-                while line := stream.readline():
-                    if not line.endswith(b"\n") or b'"stop_cause"' not in line:
-                        continue
-                    try:
-                        value = json.loads(line)
-                    except (ValueError, UnicodeError):
-                        continue
-                    if isinstance(value, dict) and value.get("type") == "stop_cause":
-                        fields = stopping_fields(cause_of(value))
-            return fields
-        except OSError:
-            return {}
+        needle = b'"stop_cause"'
+        overlap = len(needle) - 1
+        max_cause_line = 65536
+        with live_journal_stop_lock:
+            try:
+                stat = path.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                cached = live_journal_stops.get(directory.name)
+                if cached is None or cached["identity"] != identity or stat.st_size < cached["offset"]:
+                    cached = {"identity": identity, "offset": 0, "fields": finished_fields(None, None)}
+                start_offset = cached["offset"]
+                with path.open("rb") as stream:
+                    # Only advance through complete newline-terminated lines.
+                    complete_end = stat.st_size
+                    if complete_end > start_offset:
+                        stream.seek(complete_end - 1)
+                        if stream.read(1) != b"\n":
+                            probe = complete_end
+                            complete_end = start_offset
+                            while probe > start_offset:
+                                probe_start = max(start_offset, probe - _JOURNAL_STOP_TAIL_BYTES)
+                                stream.seek(probe_start)
+                                tail = stream.read(probe - probe_start)
+                                nl = tail.rfind(b"\n")
+                                if nl != -1:
+                                    complete_end = probe_start + nl + 1
+                                    break
+                                probe = probe_start
+                    pos = complete_end
+                    found = None
+                    while pos > start_offset and found is None:
+                        read_start = max(start_offset, pos - _JOURNAL_STOP_TAIL_BYTES)
+                        read_end = min(complete_end, pos + overlap)
+                        stream.seek(read_start)
+                        buf = stream.read(read_end - read_start)
+                        idx = buf.rfind(needle)
+                        while idx != -1:
+                            ls = buf.rfind(b"\n", 0, idx)
+                            if ls != -1:
+                                line_start = read_start + ls + 1
+                            elif read_start == start_offset:
+                                line_start = start_offset
+                            else:
+                                # Find the newline before a stop_cause line that straddles read_start.
+                                back_start = max(start_offset, read_start - max_cause_line)
+                                stream.seek(back_start)
+                                prefix = stream.read(read_start - back_start)
+                                pls = prefix.rfind(b"\n")
+                                line_start = back_start + pls + 1 if pls != -1 else (
+                                    start_offset if back_start == start_offset else -1)
+                            if line_start != -1:
+                                stream.seek(line_start)
+                                line = stream.readline(max_cause_line)
+                                if line.endswith(b"\n") and line_start + len(line) <= complete_end:
+                                    try:
+                                        value = json.loads(line)
+                                    except (ValueError, UnicodeError):
+                                        value = None
+                                    if isinstance(value, dict) and value.get("type") == "stop_cause":
+                                        found = stopping_fields(cause_of(value))
+                                        break
+                            idx = buf.rfind(needle, 0, idx)
+                        pos = read_start
+                if found is not None:
+                    cached["fields"] = found
+                cached["offset"] = complete_end
+                live_journal_stops[directory.name] = cached
+                live_journal_stops.move_to_end(directory.name)
+                while len(live_journal_stops) > 16:
+                    live_journal_stops.popitem(last=False)
+                return dict(cached["fields"])
+            except OSError:
+                return {}
     context_window_cache: dict[tuple[str, str, str], tuple[dict, float]] = {}
 
     def live_snapshot() -> dict:
@@ -1544,9 +1599,13 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return None
 
     def pending_recovery(directory: Path, *, report_available: bool | None = None,
-                         summary_available: bool | None = None) -> bool:
-        state = metadata(directory).get("state")
-        journal_present = (directory / "evidence.jsonl").is_file()
+                         summary_available: bool | None = None,
+                         journal_present: bool | None = None,
+                         state: str | None = None) -> bool:
+        if state is None:
+            state = metadata(directory).get("state")
+        if journal_present is None:
+            journal_present = (directory / "evidence.jsonl").is_file()
         if (directory / "summary.json").is_file() if summary_available is None else summary_available:
             return False  # Recovery leaves a final verdict summary in charge.
         if state == states.RUN_INTERRUPTED and journal_present and report_available is None:
@@ -1562,7 +1621,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def run_detail(identifier: str, *, listing: bool = False, snapshot: dict | None = None,
                    journal_after: int | None = None) -> dict:
         directory = _directory(root, identifier)
+        # Check journal existence before report/summary reads so concurrent
+        # recovery (which writes report.json then removes evidence.jsonl) cannot
+        # produce a snapshot with neither report nor journal.
+        journal_present = (directory / "evidence.jsonl").is_file()
         meta = metadata(directory)
+        meta_state = meta.get("state")
         report_path = directory / "report.json"
         summary_path = directory / "summary.json"
         summary = None
@@ -1658,7 +1722,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 "terminal": state in states.RUN_TERMINAL_STATES,
                 "recoverable": pending_recovery(directory,
                     report_available=None if listing else persisted is not None,
-                    summary_available=summary_present),
+                    summary_available=summary_present,
+                    journal_present=journal_present,
+                    state=meta_state),
                 "phases": live.get("phases", meta.get("phases", [])),
                 "config": meta.get("config") or (persisted or {}).get("manifest", {}).get("config") or journal.get("config", {}),
                 "baseline_id": ((persisted or {}).get("baseline") or {}).get("saved_baseline_id", meta.get("baseline_id")),

@@ -373,3 +373,124 @@ async def test_cli_listing_journal_fallback_reads_bounded_tail_without_parsing_r
         assert row["abort_reason"] == "cancelled by user"
         assert tracked == []
         assert parsed_records == []
+
+
+async def test_events_poll_paused_after_report_lookup_across_journal_removal(tmp_path, client, monkeypatch):
+    import httpx
+    from pathlib import Path
+    from giraffe import runner
+    from giraffe.evidence import recover_evidence
+
+    suite, write = runner.run_suite, web.write_report
+
+    async def interrupted(cfg, *, progress, stop_event, **kwargs):
+        def stop(event):
+            if event["event"] not in {"run_stopping", "run_finished"}:
+                progress(event)
+            if event["event"] == "request_started":
+                stop_event.set()
+        await suite(cfg, progress=stop, stop_event=stop_event, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "run_suite", interrupted)
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 60.0)
+    app = web.create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            detail = await finished(api, identifier)
+            assert detail["state"] == "interrupted" and detail["recoverable"]
+            feed = (await api.get(f"/api/runs/{identifier}/events")).json()
+            assert feed["stop_kind"] is None and feed["recoverable"]
+            cursor = feed["seq"]
+            directory = tmp_path / identifier
+            report_path = directory / "report.json"
+            journal_path = directory / "evidence.jsonl"
+            assert not report_path.exists() and journal_path.is_file()
+
+            def complete_standard_recovery():
+                meta = json.loads((directory / ".web.json").read_text())
+                recovered = recover_evidence(directory, meta)
+                assert recovered is not None
+                # Standard web recovery writes report.json and removes evidence.jsonl.
+                write(recovered, directory, html=False)
+                assert report_path.is_file() and not journal_path.exists()
+                meta.update(runner.finished_fields(runner.cause_of(recovered), recovered.abort_reason))
+                write_metadata(directory, meta)
+
+            original_is_file = Path.is_file
+            triggered = False
+
+            def pause_after_report_lookup(self):
+                nonlocal triggered
+                result = original_is_file(self)
+                if not triggered and self == report_path and not result:
+                    triggered = True
+                    complete_standard_recovery()
+                return result
+
+            monkeypatch.setattr(Path, "is_file", pause_after_report_lookup)
+            poll = (await api.get(f"/api/runs/{identifier}/events?after={cursor}")).json()
+            assert triggered
+            assert poll["terminal"] is True
+            if poll["recoverable"]:
+                assert poll["events"] == [] and poll["stop_kind"] is None
+                next_poll = (await api.get(f"/api/runs/{identifier}/events?after={cursor}")).json()
+                assert not next_poll["recoverable"]
+                assert next_poll["stop_kind"] == "user"
+                assert next_poll["seq"] == cursor + 1
+                assert len(next_poll["events"]) == 1
+                assert next_poll["events"][0]["event"] == "run_finished"
+                assert next_poll["events"][0]["stop_kind"] == "user"
+            else:
+                assert poll["stop_kind"] == "user"
+                assert poll["seq"] == cursor + 1
+                assert len(poll["events"]) == 1
+                assert poll["events"][0]["event"] == "run_finished"
+                assert poll["events"][0]["stop_kind"] == "user"
+
+
+async def test_cli_listing_journal_fallback_finds_stop_cause_before_large_request_tail(tmp_path, monkeypatch):
+    directory = tmp_path / "cli"
+    directory.mkdir()
+    write_metadata(directory, {"id": directory.name, "state": "running",
+        "heartbeat_at": datetime.now(timezone.utc).isoformat(),
+        "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
+    padding = "x" * (100 * 1024)
+    lines = [
+        json.dumps({"type": "stop_cause",
+                    "stop_cause": {"kind": "user", "text": "cancelled by user", "scope": None}}) + "\n",
+        *[
+            json.dumps({"type": "record", "request_slot": idx,
+                        "record": {"id": f"req-{idx}", "target": "service", "status": "completed",
+                                   "output": padding}}) + "\n"
+            for idx in range(3)
+        ],
+    ]
+    journal = directory / "evidence.jsonl"
+    journal.write_text("".join(lines))
+    assert journal.stat().st_size > web._JOURNAL_STOP_TAIL_BYTES
+    tracked = []
+    original_track = web._track_live_request
+    monkeypatch.setattr(web, "_track_live_request", lambda *a, **kw: (tracked.append(a), original_track(*a, **kw))[1])
+    parsed_records = []
+    original_loads = web.json.loads
+
+    def watch_loads(raw, *args, **kwargs):
+        value = original_loads(raw, *args, **kwargs)
+        if isinstance(value, dict) and value.get("type") == "record":
+            parsed_records.append(value)
+        return value
+
+    monkeypatch.setattr(web.json, "loads", watch_loads)
+    async with browser(tmp_path) as api:
+        row = (await api.get("/api/runs")).json()["runs"][0]
+        assert row["stop_kind"] == "user"
+        assert row["abort_reason"] == "cancelled by user"
+        assert tracked == []
+        assert parsed_records == []
+        # Detail and events agree with the list row.
+        detail = (await api.get("/api/runs/cli")).json()
+        feed = (await api.get("/api/runs/cli/events?after=0")).json()
+        assert detail["stop_kind"] == feed["stop_kind"] == "user"
+        assert detail["abort_reason"] == feed["abort_reason"] == "cancelled by user"
