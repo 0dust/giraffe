@@ -44,7 +44,7 @@ async def test_cli_listing_does_not_copy_request_rows(tmp_path, monkeypatch):
     write_metadata(directory, {"id": directory.name, "state": "running",
         "heartbeat_at": datetime.now(timezone.utc).isoformat(),
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
-    (directory / "evidence.jsonl").write_text(json.dumps({"type": "record", "request_slot": 0,
+    (directory / "evidence.jsonl").write_text(json.dumps({"type": "record", "request_slot": 0, "budget_request_slot": 0,
         "record": {"id": "request-sentinel", "target": "service", "status": "completed"}}) + "\n")
     original = web.deepcopy
     copied = []

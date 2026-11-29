@@ -96,7 +96,7 @@
         "service",
         "serving",
         "inconclusive",
-        "Request budget reached before this check finished. Raise max_requests (or --max-requests) to at least 5, or select fewer checks. The plan needs at least 5 fixed requests; adaptive traffic may need more.",
+        "Request budget reached before this check finished. Raise max_requests (or --max-requests) to at least 5, or select fewer checks. The plan has 5 known planned requests; adaptive traffic may need more.",
         "Request budget reached before this check finished.",
         "{\"action\": \"set_limit\", \"limit\": \"max_requests\", \"minimum\": 5}",
         "unfinished"

@@ -330,6 +330,9 @@ async def test_retained_terminal_feed_and_restart_recover_last_journal_cause(tmp
                     break
                 await asyncio.sleep(.01)
             poll = (await api.get(f"/api/runs/{identifier}/events?after={cursor}")).json()
+            recovered_counts = json.loads((tmp_path / identifier / "report.json").read_text())["observations"]["request_counts"]
+            assert poll["progress"]["request_counts"] == recovered_counts
+            assert recovered_counts["available"] is True and recovered_counts["complete"] is False
             assert poll["seq"] == cursor + 1 and not poll["reset"]
             assert len(poll["events"]) == 1
             delta = poll["events"][0]

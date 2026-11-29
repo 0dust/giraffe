@@ -415,6 +415,11 @@ def test_recovered_timeout_warning_uses_latest_update_once(tmp_path):
 
 
 def test_final_stop_cause_survives_saturated_evidence_queue(tmp_path, monkeypatch):
+    from giraffe.models import RunConfig, Target
+    from giraffe.runner import _Run
+
+    run = _Run(RunConfig(targets=[Target(name="local", model="m", url="http://local/v1")],
+                         checks=["access"]), None, None)
     entered, release = threading.Event(), threading.Event()
     retained = EvidenceWriter._retained
 
@@ -429,7 +434,10 @@ def test_final_stop_cause_survives_saturated_evidence_queue(tmp_path, monkeypatc
         assert entered.wait(2)
         writer.record_stop_cause({"kind": "request_budget", "text": "maximum request budget reached", "scope": None})
         for index in range(100):
+            assert run.reserve_offer("local")
+            run.note_sent("local")
             writer.record_finished(record(index))
+            writer.request_counts_snapshot(run.request_counts())
         cause = {"kind": "user", "text": "cancelled by user", "scope": "gateway"}
         writer.record_stop_cause(cause)
         assert writer.dropped_count == 99
@@ -438,7 +446,15 @@ def test_final_stop_cause_survives_saturated_evidence_queue(tmp_path, monkeypatc
         writer.close()
     rows = [json.loads(line) for line in (tmp_path / "evidence.jsonl").read_text().splitlines()]
     assert rows[-1] == {"type": "stop_cause", "stop_cause": cause}
-    assert recover_evidence(tmp_path, {}).observations["stop_cause"] == cause
+    # A crash before the newline must not supersede the last complete cause.
+    with (tmp_path / "evidence.jsonl").open("a") as stream:
+        stream.write(json.dumps({"type": "stop_cause", "stop_cause": None}))
+    recovered = recover_evidence(tmp_path, {})
+    assert recovered.observations["stop_cause"] == cause
+    counts = recovered.observations["request_counts"]
+    assert counts["available"] is True and counts["complete"] is False
+    assert counts["sent"] == counts["budget_counted"] == 100
+    assert counts["saved_observations"] == 1
 
 
 def test_failed_writer_counts_unwritten_stop_cause(tmp_path, monkeypatch):
@@ -494,3 +510,257 @@ def test_writer_failure_counts_accepted_unwritten_cause(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="journal unavailable"):
         writer.close()
     assert writer.dropped_count == 1
+
+
+def test_recovery_uses_one_snapshot_including_inflight_requests(tmp_path):
+    from giraffe.runner import _Run
+    from giraffe.models import RunConfig, Target
+
+    config = RunConfig(targets=[Target(name=name, model="m", url=f"http://{name}/v1")
+                               for name in ("local", "other")], checks=["access"])
+    run = _Run(config, None, None)
+    writer = EvidenceWriter(tmp_path, {"config": {"retention": "all"}})
+    writer.request_counts_start({"local": 1})
+    run.note_sent("local", "preflight")
+    run.note_sent("local", "restart_readiness")
+    readiness = record(1).model_copy(update={"scenario": "readiness", "sent": True})
+    readiness._budget_exempt = True
+    readiness._budget_exemption = "restart_readiness"
+    writer.record_finished(readiness)
+    for target in ("local", "other"):
+        assert run.reserve_offer(target)
+        run.note_sent(target)  # Neither request has finished when the process dies.
+    assert run.reserve_offer("other")  # Charged, not yet sent.
+    writer.request_counts_snapshot(run.request_counts())
+    writer.close()
+    journal = [json.loads(line) for line in (tmp_path / "evidence.jsonl").read_text().splitlines()]
+    assert journal[1] == {"type": "request_counts_start", "preflight": {"local": 1}}
+    assert len([row for row in journal if row["type"] == "record"]) == 1
+    report = recover_evidence(tmp_path, {})
+    counts = report.observations["request_counts"]
+    assert counts["available"] is True and counts["complete"] is False
+    assert counts["sent"] == 4 and counts["budget_counted"] == 3
+    assert counts["budget_exempt"] == 2 and counts["budget_counted_unsent"] == 1
+    assert counts["saved_observations"] == 0
+    assert counts["budget_exempt_by_reason"] == {"preflight": 1, "restart_readiness": 1}
+    for row in [counts, *counts["targets"].values()]:
+        assert row["sent"] == row["budget_counted"] - row["budget_counted_unsent"] + row["budget_exempt"]
+    for key in ("sent", "budget_counted", "budget_counted_unsent", "budget_exempt", "saved_observations"):
+        assert counts[key] == sum(value[key] for value in counts["targets"].values())
+
+
+def test_recovery_without_snapshot_does_not_invent_traffic_counts(tmp_path):
+    writer = EvidenceWriter(tmp_path)
+    writer.request_counts_start({"local": 1})
+    writer.record_finished(record().model_copy(update={"sent": True}))
+    writer.progress({"event": "check_finished", "budget_used": 3,
+                     "request_counts": {"sent": 2}})
+    writer.close()
+    counts = recover_evidence(tmp_path, {}).observations["request_counts"]
+    assert counts == {"complete": False, "available": False, "saved_observations": 1}
+    journal = [json.loads(line) for line in (tmp_path / "evidence.jsonl").read_text().splitlines()]
+    assert all("request_counts" not in row.get("progress", {}) for row in journal)
+
+
+def test_request_count_snapshots_coalesce_outside_the_bounded_queue(tmp_path, monkeypatch):
+    release = threading.Event()
+    original = EvidenceWriter._write
+
+    def held_write(self):
+        release.wait(5)
+        original(self)
+
+    monkeypatch.setattr(EvidenceWriter, "_write", held_write)
+    writer = EvidenceWriter(tmp_path, queue_size=1000, fsync_records=1000, fsync_seconds=60)
+    try:
+        for index in range(100):
+            writer.record_finished(record(index))
+            for update in range(20):
+                writer.request_counts_snapshot({"sent": index + 1, "update": update})
+            # Ordinary live events must not consume the evidence queue.
+            writer.progress({"event": "request_completed", "budget_used": index + 1,
+                             "request_counts": {"sent": index + 1}})
+    finally:
+        release.set()
+        writer.close()
+    journal = [json.loads(line) for line in (tmp_path / "evidence.jsonl").read_text().splitlines()]
+    snapshots = [row for row in journal if row["type"] == "request_counts"]
+    records = [row for row in journal if row["type"] == "record"]
+    assert len(records) == 100 and 0 < len(snapshots) < len(records) / 10
+    assert snapshots[-1]["sent"] == 100 and snapshots[-1]["update"] == 19
+    assert writer.dropped_count == 0
+
+
+def test_recovery_adds_only_preflight_not_in_the_snapshot(tmp_path):
+    from giraffe.runner import _Run
+    from giraffe.models import RunConfig, Target
+
+    run = _Run(RunConfig(targets=[Target(name="local", model="m", url="http://local/v1")],
+                         checks=["access"]), None, None)
+    writer = EvidenceWriter(tmp_path)
+    writer.request_counts_start({"local": 1})
+    writer.request_counts_snapshot(run.request_counts())
+    writer.close()
+    counts = recover_evidence(tmp_path, {}).observations["request_counts"]
+    assert counts["sent"] == counts["budget_exempt"] == 1
+    assert counts["targets"]["local"]["budget_exempt_by_reason"] == {"preflight": 1}
+
+
+def test_request_counts_flush_without_completed_records(tmp_path, monkeypatch):
+    durable = threading.Event()
+    real_fsync = os.fsync
+
+    def sync(descriptor):
+        real_fsync(descriptor)
+        path = tmp_path / "evidence.jsonl"
+        text = path.read_text() if path.exists() else ""
+        if all(f'"type":"{kind}"' in text.replace(" ", "") for kind in ("request_counts", "stop_cause")):
+            durable.set()
+
+    monkeypatch.setattr(os, "fsync", sync)
+    writer = EvidenceWriter(tmp_path, fsync_seconds=0.01)
+    try:
+        writer.request_counts_snapshot({"sent": 1})
+        writer.record_stop_cause({"kind": "user", "text": "cancelled by user", "scope": None})
+        assert durable.wait(2), "in-flight traffic snapshot was not flushed"
+        assert writer.dropped_count == 0
+    finally:
+        writer.close()
+
+
+def test_each_record_batch_ends_with_fresh_counts_and_recovers_before_close(tmp_path, monkeypatch):
+    from collections import Counter
+    from giraffe.models import RunConfig, Target
+    from giraffe.runner import _Run
+
+    writes = []
+    real_fdopen = os.fdopen
+    real_fsync = os.fsync
+    initial_durable, records_durable = threading.Event(), threading.Event()
+
+    class CapturedStream:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def write(self, text):
+            writes.append(text)
+            return self.stream.write(text)
+
+    def sync(descriptor):
+        real_fsync(descriptor)
+        rows = [json.loads(line) for line in (tmp_path / "evidence.jsonl").read_text().splitlines()]
+        if any(row["type"] == "request_counts" for row in rows):
+            initial_durable.set()
+        if sum(row["type"] == "record" for row in rows) == 3:
+            records_durable.set()
+
+    monkeypatch.setattr(os, "fdopen", lambda *args, **kwargs: CapturedStream(real_fdopen(*args, **kwargs)))
+    monkeypatch.setattr(os, "fsync", sync)
+    config = RunConfig(targets=[Target(name=name, model="m", url=f"http://{name}/v1")
+                               for name in ("local", "other")], checks=["access"])
+    run = _Run(config, None, None)
+    writer = EvidenceWriter(tmp_path, fsync_records=1, fsync_seconds=0.01)
+    run.request_counts_sink = writer.request_counts_snapshot
+    try:
+        run.note_sent("local", "preflight")
+        assert initial_durable.wait(2), "old snapshot was not flushed before record traffic"
+        for index, target in enumerate(("local", "other", "local")):
+            assert run.reserve_offer(target)
+            run.note_sent(target)
+            writer.record_finished(record(index).model_copy(update={"target": target, "sent": True}))
+        assert records_durable.wait(2)
+        # Read the durable journal before normal close/final report, as after a kill.
+        recovered = recover_evidence(tmp_path, {})
+        counts = recovered.observations["request_counts"]
+        assert counts["complete"] is False and counts["available"] is True
+        assert counts["saved_observations"] == 3
+        assert counts["saved_observations"] <= counts["sent"] - counts["budget_exempt"]
+        assert writer.dropped_count == 0
+    finally:
+        writer.close()
+    sent = Counter()
+    batches = 0
+    for text in writes:
+        rows = [json.loads(line) for line in text.splitlines()]
+        records = [row for row in rows if row["type"] == "record"]
+        if not records:
+            continue
+        batches += 1
+        for row in records:
+            sent[row["record"]["target"]] += row["sent"]
+        assert rows[-1]["type"] == "request_counts"
+        assert sum(row["type"] == "request_counts" for row in rows) == 1
+        for target, total in sent.items():
+            assert rows[-1]["targets"][target]["sent"] >= total
+    assert batches == 3
+
+
+def test_recovery_does_not_fabricate_missing_target_counters():
+    from giraffe.evidence import _recovered_request_counts
+    from giraffe.models import RunConfig, Target
+    from giraffe.runner import _Run
+    run = _Run(RunConfig(targets=[Target(name="local", model="m", url="http://local/v1")],
+                         checks=["access"]), None, None)
+    saved = record().model_copy(update={"target": "missing"})
+    counts = _recovered_request_counts([saved], {"missing": 1}, run.request_counts())
+    assert counts["saved_observations"] == 1
+    assert "missing" not in counts["targets"]
+    assert counts["targets"]["local"]["saved_observations"] == 0
+    assert counts["sent"] == counts["budget_exempt"] == 1
+    assert counts["budget_exempt_by_reason"] == {"preflight": 1}
+
+
+@pytest.mark.parametrize("snapshot", [{"sent": 3}, {"available": True, "complete": True,
+    "sent": "3"}, {"available": True, "complete": True, "sent": True}])
+def test_recovery_rejects_partial_or_invalid_snapshots(snapshot):
+    from giraffe.evidence import _recovered_request_counts
+    assert _recovered_request_counts([record()], {}, snapshot) == {
+        "available": False, "complete": False, "saved_observations": 1}
+
+
+def test_recovery_and_writer_preserve_unknown_sent_status(tmp_path):
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    base = record(0).model_dump(mode="json")
+    base.pop("sent", None)
+    lines = [
+        {"type": "header", "run_id": "legacy", "started_at": "2026-10-01T00:00:00+00:00",
+         "manifest": {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}}},
+        {"type": "record", "record": {**base, "id": "legacy-missing", "http_status": 200, "valid": True}},
+        {"type": "record", "sent": None, "record": {**base, "id": "envelope-null"}},
+        {"type": "record", "sent": "invalid", "record": {**base, "id": "envelope-bad"}},
+        {"type": "record", "sent": True, "record": {**base, "id": "explicit-sent", "sent": True}},
+        {"type": "record", "sent": False, "record": {**base, "id": "explicit-unsent", "status": "failed", "valid": False, "sent": False}},
+    ]
+    (legacy_dir / "evidence.jsonl").write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    recovered = recover_evidence(legacy_dir, {})
+    by_id = {row.id: row for row in recovered.requests}
+    for unknown_id in ("legacy-missing", "envelope-null", "envelope-bad"):
+        assert by_id[unknown_id].sent is None
+        assert "sent" not in by_id[unknown_id].model_dump(mode="json")
+    assert by_id["explicit-sent"].sent is True
+    assert by_id["explicit-unsent"].sent is False
+
+    writer_dir = tmp_path / "writer"
+    writer_dir.mkdir()
+    writer = EvidenceWriter(writer_dir,
+                            {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}},
+                            run_id="writer", started_at="2026-10-01T00:00:00+00:00")
+    try:
+        writer.record_finished(record(10))  # sent defaults to None
+        writer.record_finished(record(11).model_copy(update={"sent": False}))
+    finally:
+        writer.close()
+    written = [json.loads(line) for line in (writer_dir / "evidence.jsonl").read_text().splitlines()
+               if json.loads(line).get("type") == "record"]
+    assert "sent" not in written[0] and "sent" not in written[0]["record"]
+    assert written[1]["sent"] is False and written[1]["record"]["sent"] is False
