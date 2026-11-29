@@ -64,17 +64,19 @@ from giraffe.fixtures import load_custom_fixtures
 from giraffe.latency import load_observations
 from giraffe.models import (ConfigDraft, CleanupCriteria, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker,
                             migrate_concurrent_load, migrate_load_test, migrate_run_limits, migration_limit_notes, MigrationWarning, merge_migration_warnings)
+from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
 from giraffe.preflight import APIKeyInput, ConnectionTest, ModelDiscovery, PreflightError, TokenizerSelection, attach_api_key
 from giraffe.preflight import check_connection as _check_connection, discover_models as _discover_models
-from giraffe.reporting import (_render, compare_baseline, comparison_summary, html_failure_warning, reproduction_export,
+from giraffe.reporting import (refresh_saved_observations, _render, compare_baseline, comparison_summary, html_failure_warning, reproduction_export,
                                save_baseline_report, save_failure_summary, write_comparison_report, write_report)
 from giraffe.report_stream import expanded_report_chunks
 from giraffe.request_pack import pack_preview
 from giraffe.resources import PhaseSampler, SAMPLING
 from giraffe.runner import run_suite
-from giraffe.runner import record_sink
+from giraffe.runner import (record_sink, request_counts_sink, stop_cause_sink, StopCause, cause_of, stop_kind_of,
+                            stopping_fields, finished_fields, latch_report_cancellation)
 from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
@@ -91,6 +93,7 @@ _PARTIAL_REPORT_SECONDS = 30.0
 _DELTA_WINDOW = 16384
 _REPORT_CACHE_BYTES = 256 * 1024 * 1024
 _ISOLATED_REPORT_BYTES = 256 * 1024
+_JOURNAL_STOP_TAIL_BYTES = 256 * 1024
 _IN_REPORT_PROCESS = False
 BROWSER_DEFAULT_RUN_LIMITS = {"max_requests": 50_000, "max_duration_seconds": 7200, "concurrency": 128}
 
@@ -535,14 +538,44 @@ ConfigDraftInput = Annotated[ConfigDraft, WrapValidator(_config_input)]
 
 
 
-def _track_live_request(job: dict, event: dict, max_requests: int | None) -> None:
+def _job_stop(job: dict) -> dict:
+    """Initialize announced fields for new and reconstructed jobs alike."""
+    return job.setdefault("stop", {key: job.get("meta", {}).get(key) for key in stopping_fields(None)})
+
+
+def _valid_budget_slot(slot, max_requests: int | None, *, source: str, run: dict) -> int | None:
+    """Apply the same slot invariant at every live evidence boundary."""
+    if type(slot) is not int or slot < 0:
+        return None
+    if max_requests is not None and slot >= max_requests:
+        # The app owns this registry; rebuilding or evicting a feed cannot
+        # reset a run's warning history. Standalone trackers have no registry.
+        violations, lock = run.get("slot_invariant_log", (OrderedDict(), threading.Lock()))
+        with lock:
+            key = (run.get("id"), source)
+            if key not in violations:
+                violations[key] = None
+                if len(violations) > 4096:
+                    violations.popitem(last=False)
+                logger.error("Request budget slot invariant violated (%s): slot %s exceeds limit %s",
+                             source, slot, max_requests)
+        return None
+    return slot
+
+
+def _track_live_request(job: dict, event: dict, max_requests: int | None, *, source="live") -> None:
     """Keep a bounded slot window and count completed requests evicted while running."""
-    slot = event.get("request_slot")
-    if (not isinstance(slot, int) or slot < 0
-            or max_requests is not None and slot >= max_requests):
-        return
     kind = event["event"]
     if kind not in {"request_started", "request_completed"}:
+        return
+    slot = event.get("budget_request_slot")
+    if kind == "request_completed" and slot is None:
+        # Local preparation failures never owned a budget traffic slot.
+        return
+    if event.get("request_budget_exempt"):
+        return
+    slot = _valid_budget_slot(slot, max_requests, source=source, run=job)
+    if slot is None:
         return
     requests = job["requests"]
     summary = job["live_request_summary"]
@@ -589,11 +622,38 @@ def _track_live_request(job: dict, event: dict, max_requests: int | None) -> Non
 
 
 
-def _track_live_progress(job: dict, event: dict, max_requests: int | None) -> None:
+def _public_progress(event: dict) -> dict:
+    """Expose accounting only through one validated request_counts object."""
+    event = {key: value for key, value in event.items() if key not in {
+        "performance", "budget_used", "sent", "budget_exempt", "attempted", "dropped_offers"}}
+    if "request_counts" in event:
+        counts = known_request_counts(event["request_counts"]) or unavailable_request_counts(event["request_counts"])
+        if counts is None:
+            event.pop("request_counts")
+        else:
+            event["request_counts"] = counts
+    return event
+
+
+def _remember_request_counts(job: dict, counts: dict | None) -> None:
+    """Keep the latest known snapshot independently of replaceable progress."""
+    if counts is not None and counts["available"] is True:
+        job["request_counts"] = counts
+
+
+def _progress_snapshot(job: dict) -> dict:
+    progress = dict(job.get("progress", {}))
+    if job.get("request_counts") is not None:
+        progress["request_counts"] = job["request_counts"]
+    return progress
+
+
+def _track_live_progress(job: dict, event: dict, max_requests: int | None) -> dict:
     """Bound live web metadata independently of the configured arrival count."""
     # Derived performance is requested separately, never copied into polling
     # progress/events (including events from third-party runner integrations).
-    event = {key: value for key, value in event.items() if key != "performance"}
+    event = _public_progress(event)
+    _remember_request_counts(job, event.get("request_counts"))
     if event.get("event") == "timeout_warning" and isinstance(event.get("timeout_warning"), dict):
         warning = deepcopy(event["timeout_warning"])
         warnings = job.setdefault("live_timeout_warnings", OrderedDict())
@@ -615,8 +675,8 @@ def _track_live_progress(job: dict, event: dict, max_requests: int | None) -> No
         if not event["event"].startswith("check_") and event["event"] != "run_finished":
             if "partial_report_deadline" in job:
                 event.update(phase="saving_partial_report", message="Saving partial report…")
-            job["progress"] = event
-        job["events"].append(event)
+            job["progress"] = {key: value for key, value in event.items() if key != "request_counts"}
+        job["events"].append({key: value for key, value in event.items() if key != "request_counts"})
         del job["events"][:-MAX_LIVE_EVENTS]
     index = job.get("condition_requests")
     if index is None:
@@ -647,6 +707,7 @@ def _track_live_progress(job: dict, event: dict, max_requests: int | None) -> No
         job["phases"].append({key: event.get(key) for key in
             ("event", "target", "scenario", "elapsed_seconds")})
         del job["phases"][:-MAX_LIVE_PHASES]
+    return event
 
 
 def _validated_plan(config: RunConfig | ConfigDraft, *, pack_details: dict | None = None) -> dict:
@@ -810,7 +871,8 @@ def _merged_condition_rows(planned: list[dict], observed: list[dict], *, termina
                        reason=reason or "Work was not completed before the run ended.")
             # A stale running aggregate is never a terminal passing verdict.
             row.pop("aggregate_status", None)
-        verdict = {"passed": "pass", "failed": "fail"}.get(row.get("aggregate_status"), row.get("aggregate_status"))
+        verdict = {states.CONDITION_AGGREGATE_PASSED: "pass", states.CONDITION_AGGREGATE_FAILED: "fail"}.get(
+            row.get("aggregate_status"), row.get("aggregate_status"))
         result.append(condition_aggregate(row, verdict=verdict))
     return result
 
@@ -825,9 +887,16 @@ def _api_report(report: RunReport) -> dict:
               "output_chars", "stream", "finish_reason", "input_tokens", "output_tokens", "evaluation_error",
               "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
               "traffic_stage", "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms", "load_point", "workload"}
-    result.update(request_count=len(report.requests), requests_compact=True,
+    counts = (known_request_counts(report.observations.get("request_counts"))
+              or unavailable_request_counts(report.observations.get("request_counts")))
+    if counts is None:
+        result["observations"].pop("request_counts", None)
+    else:
+        result["observations"]["request_counts"] = counts
+    result.update(request_counts=counts, requests_compact=True,
                   requests=[{**row.model_dump(mode="json", include=fields, exclude_defaults=True),
-                             "valid": row.valid, "elapsed_ms": row.elapsed_ms, "output_chars": row.output_chars,
+                             "valid": row.valid, **({"sent": False} if row.sent is False else {}),
+                             "elapsed_ms": row.elapsed_ms, "output_chars": row.output_chars,
                              "generation_tokens_per_second": row.generation_tokens_per_second}
                             for row in report.requests])
     return result
@@ -981,6 +1050,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     observation_cache: dict = {}
     live_journals: OrderedDict = OrderedDict()
     live_journal_lock = threading.Lock()
+    live_journal_stops: OrderedDict = OrderedDict()
+    live_journal_stop_lock = threading.Lock()
+    slot_invariant_log = (OrderedDict(), threading.Lock())
     # Microsecond epoch remains exact in JavaScript numbers. Allocate cursors
     # across journal generations so replacement/reopened files invalidate clients.
     journal_cursor = time_ns() // 1000
@@ -998,9 +1070,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 cached = live_journals.get(directory.name)
                 if cached is None or cached["identity"] != identity or stat.st_size < cached["offset"]:
                     journal_cursor += 1
-                    cached = {"identity": identity, "offset": 0, "warnings": OrderedDict(),
-                              "seq": journal_cursor, "reset_after": journal_cursor, "config": {},
-                              "request_versions": OrderedDict(),
+                    cached = {"id": directory.name, "slot_invariant_log": slot_invariant_log,
+                              "identity": identity, "offset": 0, "warnings": OrderedDict(),
+                              "seq": journal_cursor, "reset_after": journal_cursor,
+                              "config": metadata(directory).get("config", {}),
+                              **finished_fields(None, None),
+                              "request_versions": OrderedDict(), "progress": {},
                               "requests": OrderedDict(), "live_request_count": 0,
                               "live_request_summary": {"evicted": 0, "through_slot": None, "statuses": {}},
                               "evicted_running": set()}
@@ -1022,6 +1097,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                             if isinstance(config, dict):
                                 cached["config"] = config
                             continue
+                        if isinstance(value, dict) and value.get("type") == "stop_cause":
+                            cause = cause_of(value)
+                            cached.update(stopping_fields(cause))
+                            continue
                         if isinstance(value, dict) and value.get("type") == "record":
                             record = value.get("record")
                             if isinstance(record, dict) and record.get("status") in {"completed", "failed", "timeout", "cancelled"}:
@@ -1038,28 +1117,47 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
                                     "reasoning_tokens", "cached_prompt_tokens", "finish_reason",
                                     "input_chars", "requested_max_tokens", "requested_input_tokens") if key in record}
-                                slot = value.get("request_slot")
-                                if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
-                                    slot = cached["live_request_count"]
+                                if type(value.get("sent")) is bool:
+                                    request["sent"] = value["sent"]
+                                elif type(record.get("sent")) is bool:
+                                    request["sent"] = record["sent"]
+                                budget_slot = value.get("budget_request_slot")
+                                if (value.get("budget_exempt") or not isinstance(budget_slot, int)
+                                        or isinstance(budget_slot, bool) or budget_slot < 0):
+                                    continue
                                 through = cached["live_request_summary"]["through_slot"]
-                                late = through is not None and slot <= through
+                                late = through is not None and budget_slot <= through
                                 # The runner writes one terminal record per slot; the
                                 # append cursor consumes it once, including late outcomes.
                                 _track_live_request(cached, {"event": "request_completed",
                                     "uncounted_evicted_completion": late,
-                                    "request_slot": slot, "request": request,
+                                    "request_slot": value.get("request_slot"), "budget_request_slot": budget_slot,
+                                    "request_budget_exempt": value.get("budget_exempt", False),
+                                    "request": request,
                                     "intentional": record.get("intentional", False),
                                     **{key: record.get(key) for key in (
-                                        "input_chars", "requested_max_tokens", "requested_input_tokens")}}, None)
+                                        "input_chars", "requested_max_tokens", "requested_input_tokens")}},
+                                    cached["config"].get("max_requests"), source="replay")
                                 versions = cached["request_versions"]
-                                if slot in cached["requests"]:
-                                    versions[slot] = cached["seq"]
+                                if not value.get("budget_exempt") and budget_slot in cached["requests"]:
+                                    versions[budget_slot] = cached["seq"]
                                 for evicted_slot in list(versions):
                                     if evicted_slot not in cached["requests"]:
                                         cached["reset_after"] = max(cached["reset_after"], versions.pop(evicted_slot))
                             continue
+                        if isinstance(value, dict) and value.get("type") == "request_counts":
+                            counts = known_request_counts({key: child for key, child in value.items() if key != "type"})
+                            _remember_request_counts(cached, counts)
+                            continue
                         event = value.get("progress", {}) if isinstance(value, dict) else {}
-                        if not isinstance(event, dict) or event.get("event") != "timeout_warning":
+                        if not isinstance(event, dict):
+                            continue
+                        # Journal progress carries request bodies and condition state in
+                        # other fields; replay only explicit accounting and timing.
+                        cached["progress"].update({key: event[key] for key in (
+                            "completed", "max_requests", "planned_total", "elapsed_seconds")
+                            if key in event and (event[key] is None or type(event[key]) in (int, float))})
+                        if event.get("event") != "timeout_warning":
                             continue
                         warning = event.get("timeout_warning")
                         if not isinstance(warning, dict) or not isinstance(warning.get("key"), str):
@@ -1077,11 +1175,91 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 requests = {slot: row for slot, row in cached["requests"].items()
                             if after is None or reset or cached["request_versions"][slot] > after}
                 return {"seq": cached["seq"], "reset": reset, "config": deepcopy(cached["config"]),
+                        **{key: cached[key] for key in stopping_fields(None)},
                         "idle": after == cached["seq"] and not reset,
                         "timeout_warnings": deepcopy(list(cached["warnings"].values())),
-                        "requests": deepcopy(requests),
+                        "requests": deepcopy(requests), "progress": deepcopy(_progress_snapshot(cached)),
                         "live_request_count": cached["live_request_count"],
                         "live_request_summary": deepcopy(cached["live_request_summary"])}
+            except OSError:
+                return {}
+
+    def journal_stop_fields(directory: Path) -> dict:
+        """Find the latest journaled stop cause incrementally without parsing request rows."""
+        path = directory / "evidence.jsonl"
+        if path.is_symlink():
+            return {}
+        needle = b'"stop_cause"'
+        overlap = len(needle) - 1
+        max_cause_line = 65536
+        with live_journal_stop_lock:
+            try:
+                stat = path.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                cached = live_journal_stops.get(directory.name)
+                if cached is None or cached["identity"] != identity or stat.st_size < cached["offset"]:
+                    cached = {"identity": identity, "offset": 0, "fields": finished_fields(None, None)}
+                start_offset = cached["offset"]
+                with path.open("rb") as stream:
+                    # Only advance through complete newline-terminated lines.
+                    complete_end = stat.st_size
+                    if complete_end > start_offset:
+                        stream.seek(complete_end - 1)
+                        if stream.read(1) != b"\n":
+                            probe = complete_end
+                            complete_end = start_offset
+                            while probe > start_offset:
+                                probe_start = max(start_offset, probe - _JOURNAL_STOP_TAIL_BYTES)
+                                stream.seek(probe_start)
+                                tail = stream.read(probe - probe_start)
+                                nl = tail.rfind(b"\n")
+                                if nl != -1:
+                                    complete_end = probe_start + nl + 1
+                                    break
+                                probe = probe_start
+                    pos = complete_end
+                    found = None
+                    while pos > start_offset and found is None:
+                        read_start = max(start_offset, pos - _JOURNAL_STOP_TAIL_BYTES)
+                        read_end = min(complete_end, pos + overlap)
+                        stream.seek(read_start)
+                        buf = stream.read(read_end - read_start)
+                        idx = buf.rfind(needle)
+                        while idx != -1:
+                            ls = buf.rfind(b"\n", 0, idx)
+                            if ls != -1:
+                                line_start = read_start + ls + 1
+                            elif read_start == start_offset:
+                                line_start = start_offset
+                            else:
+                                # Find the newline before a stop_cause line that straddles read_start.
+                                back_start = max(start_offset, read_start - max_cause_line)
+                                stream.seek(back_start)
+                                prefix = stream.read(read_start - back_start)
+                                pls = prefix.rfind(b"\n")
+                                line_start = back_start + pls + 1 if pls != -1 else (
+                                    start_offset if back_start == start_offset else -1)
+                            if line_start != -1:
+                                stream.seek(line_start)
+                                line = stream.readline(max_cause_line)
+                                if line.endswith(b"\n") and line_start + len(line) <= complete_end:
+                                    try:
+                                        value = json.loads(line)
+                                    except (ValueError, UnicodeError):
+                                        value = None
+                                    if isinstance(value, dict) and value.get("type") == "stop_cause":
+                                        found = stopping_fields(cause_of(value))
+                                        break
+                            idx = buf.rfind(needle, 0, idx)
+                        pos = read_start
+                if found is not None:
+                    cached["fields"] = found
+                cached["offset"] = complete_end
+                live_journal_stops[directory.name] = cached
+                live_journal_stops.move_to_end(directory.name)
+                while len(live_journal_stops) > 16:
+                    live_journal_stops.popitem(last=False)
+                return dict(cached["fields"])
             except OSError:
                 return {}
     context_window_cache: dict[tuple[str, str, str], tuple[dict, float]] = {}
@@ -1096,15 +1274,33 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             result[key] = list(active[key])
         return result
 
+    async def persist_stop(job):
+        try:
+            await run_in_threadpool(save_metadata, job["directory"], job["meta"])
+        except OSError:
+            logger.exception("Could not save announced stop cause for %s", job["id"])
+
     def publish(job: dict, event: dict, max_requests: int | None) -> None:
         # Called exclusively on the server loop, including worker progress.
         if job is not active or job.get("terminal"):
             return
-        _track_live_progress(job, event, max_requests)
+        if event.get("event") in {"run_stopping", "run_finished"}:
+            kind = event.get("stop_kind")
+            fields = finished_fields(StopCause(kind, "") if kind else None, event.get("abort_reason"))
+            changed = fields != _job_stop(job)
+            job["stop"] = fields
+            job["meta"].update(fields)
+            if changed:
+                saves = job.setdefault("stop_saves", set())
+                task = asyncio.create_task(persist_stop(job))
+                saves.add(task)
+                task.add_done_callback(saves.discard)
+            event = {**event, **fields}
+        event = _track_live_progress(job, event, max_requests)
         if "scale_down_control" in event:
             job["scale_down_control"] = deepcopy(event["scale_down_control"])
         job["seq"] += 1
-        event = {key: value for key, value in event.items() if key != "performance"}
+        event = {key: value for key, value in event.items() if key not in {"performance", "request_counts"}}
         event["seq"] = job["seq"]
         job["deltas"].append(event)
         del job["deltas"][:-_DELTA_WINDOW]
@@ -1152,12 +1348,24 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(422, detail=plan["errors"])
         return plan
 
+    @lru_cache(maxsize=64)
+    def saved_metadata(path: str, modified: int, size: int, inode: int, changed: int) -> dict:
+        value = _read(Path(path))
+        if isinstance(value.get("progress"), dict):
+            value["progress"] = _public_progress(value["progress"])
+            _remember_request_counts(value, value["progress"].get("request_counts"))
+        if isinstance(value.get("events"), list):
+            value["events"] = [{key: child for key, child in _public_progress(event).items()
+                                if key != "request_counts"} for event in value["events"]]
+        return value
+
     def metadata(directory: Path) -> dict:
         with metadata_lock:
             if directory.name in unsaved_metadata:
                 return unsaved_metadata[directory.name]
             try:
-                return _read(directory / ".web.json")
+                path = directory / ".web.json"
+                return deepcopy(saved_metadata(str(path), *_file_revision(path)))
             except (OSError, ValueError):
                 return {}
 
@@ -1229,7 +1437,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
                 continue
             meta = metadata(directory)
-            interrupted = meta.get("state") == "interrupted" and (directory / "evidence.jsonl").is_file()
+            interrupted = meta.get("state") == states.RUN_INTERRUPTED and (directory / "evidence.jsonl").is_file()
             if (meta.get("state") not in states.RUN_OWNED_STATES and not interrupted
                     or not is_giraffe_run(directory, meta) or directory.name == active_id):
                 continue
@@ -1244,7 +1452,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except HTTPException:
                 if (directory / "summary.json").is_file():
                     continue  # A final verdict summary owns this run's outcome.
-                meta.update(state="interrupted", finished_at=_now(),
+                meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(),
                             error="The writer stopped before a complete report was saved.")
                 try:
                     recovered = recover_evidence(directory, meta, pause=recovery_pause)
@@ -1252,7 +1460,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         return True
                     if recovered is not None:
                         write_report(recovered, directory, max_run_storage=max_run_storage)
-                        meta.update(run_id=recovered.run_id, error=recovered.abort_reason)
+                        meta.update(run_id=recovered.run_id, error=recovered.abort_reason,
+                                    **finished_fields(cause_of(recovered), recovered.abort_reason))
                 except Exception as error:
                     attempts = meta.get("recovery_attempts", 0) + 1
                     terminal = attempts >= 5
@@ -1269,10 +1478,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         recovery_retry_at=time.time() + _RECOVERY_SECONDS * 2 ** (attempts - 1),
                         error=f"Recovery failed: {reason} (attempt {attempts}/5). [error {error_id}]")
                     if terminal:
-                        meta["state"] = "error"
+                        meta["state"] = states.RUN_ERROR
             else:
-                state = "interrupted" if saved.observations.get("interrupted") else "completed"
-                meta.update(state=state, finished_at=saved.finished_at, run_id=saved.run_id)
+                state = states.RUN_INTERRUPTED if saved.observations.get("interrupted") else states.RUN_COMPLETED
+                meta.update(state=state, finished_at=saved.finished_at, run_id=saved.run_id,
+                            **finished_fields(cause_of(saved), saved.abort_reason))
                 meta.pop("error", None)
             try:
                 save_metadata(directory, meta)
@@ -1288,20 +1498,40 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 recovery_pause.clear()
                 pending = await run_in_threadpool(recover_interrupted)
 
+    def reconcile_feed(identifier, meta, *, request_counts=None):
+        feed = feeds.get(identifier)
+        if feed is None or not feed.get("terminal"):
+            return
+        fields = {key: meta.get(key) for key in stopping_fields(None)}
+        counts_changed = (request_counts is not None and request_counts["available"] is True
+                          and request_counts != feed.get("request_counts"))
+        changed = (fields != _job_stop(feed) or counts_changed
+                   or any(feed["meta"].get(key) != value for key, value in meta.items()))
+        feed["meta"].update(meta)
+        _remember_request_counts(feed, request_counts)
+        if not changed:
+            return
+        feed["stop"] = fields
+        feed["seq"] += 1
+        feed["deltas"].append({"event": "run_finished", "state": feed["state"], **fields,
+                               "error": meta.get("error"), "error_id": meta.get("error_id"), "seq": feed["seq"]})
+        del feed["deltas"][:-_DELTA_WINDOW]
+        feed["changed"].set()
+
     def saving_partial(job):
         # One deadline covers shutdown and execute cancellation; retries must
         # neither shorten report construction nor restart the waiting window.
         if "partial_report_deadline" not in job:
             count = max(job.get("live_request_count", 0), job.get("progress", {}).get("completed", 0))
             job["partial_report_deadline"] = time.monotonic() + _PARTIAL_REPORT_SECONDS + min(90, count / 1000)
-        job["state"] = job["meta"]["state"] = "stopping"
+        job["state"] = job["meta"]["state"] = states.RUN_STOPPING
         # Preserve run counters without replaying a stale request/condition event.
         job["progress"] = {key: value for key, value in job["progress"].items()
-                           if key in {"completed", "attempted", "elapsed_seconds"}}
+                           if key in {"completed", "elapsed_seconds", "max_requests", "request_counts"}}
         job["progress"].update(event="saving_partial_report", phase="saving_partial_report",
-                               message="Saving partial report…", state="stopping")
+                               message="Saving partial report…", state=states.RUN_STOPPING)
         publish(job, job["progress"], None)
-        job["meta"]["progress"] = job["progress"]
+        job["meta"]["progress"] = _progress_snapshot(job)
         return max(0, job["partial_report_deadline"] - time.monotonic())
 
     @asynccontextmanager
@@ -1442,16 +1672,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def listing_report(path: str, modified: int, size: int, inode: int, changed: int) -> dict | None:
         try:
             from .report_stream import _Reader
-            result, count = {}, 0
+            result = {}
             with Path(path).open(encoding="utf-8") as stream:
                 reader = _Reader(stream)
                 for key in reader.members():
                     if key == "requests":
-                        count = sum(1 for _ in reader.requests())
+                        for _ in reader.requests():
+                            pass
                     else:
                         value = reader.value()
                         if key in {"run_id", "overall", "started_at", "finished_at", "abort_reason"}:
                             result[key] = value
+                        elif key == "observations":
+                            result["stop_kind"] = stop_kind_of(value)
+                            result["request_counts"] = (known_request_counts(value.get("request_counts"))
+                                                        or unavailable_request_counts(value.get("request_counts")))
                         elif key == "checks":
                             result[key] = [{"status": check["status"]} for check in value]
                         elif key == "manifest":
@@ -1461,16 +1696,28 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                 value and "saved_baseline_id" in value) else None
                 if reader.peek() or not result.get("run_id") or "overall" not in result:
                     raise ValueError("Invalid report summary")
-            return {**result, "request_count": count}
+            return result
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
-    def pending_recovery(directory: Path, *, report_available: bool | None = None) -> bool:
-        state = metadata(directory).get("state")
-        journal_present = (directory / "evidence.jsonl").is_file()
-        if (directory / "summary.json").is_file():
+    @lru_cache(maxsize=64)
+    def saved_summary(path: str, modified: int, size: int, inode: int, changed: int) -> dict:
+        value = _read(Path(path))
+        value["request_counts"] = (known_request_counts(value.get("request_counts"))
+                                   or unavailable_request_counts(value.get("request_counts")))
+        return value
+
+    def pending_recovery(directory: Path, *, report_available: bool | None = None,
+                         summary_available: bool | None = None,
+                         journal_present: bool | None = None,
+                         state: str | None = None) -> bool:
+        if state is None:
+            state = metadata(directory).get("state")
+        if journal_present is None:
+            journal_present = (directory / "evidence.jsonl").is_file()
+        if (directory / "summary.json").is_file() if summary_available is None else summary_available:
             return False  # Recovery leaves a final verdict summary in charge.
-        if state == "interrupted" and journal_present and report_available is None:
+        if state == states.RUN_INTERRUPTED and journal_present and report_available is None:
             # A listing summary does not validate the full report accepted by recovery.
             try:
                 _report(directory / "report.json")
@@ -1483,14 +1730,20 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def run_detail(identifier: str, *, listing: bool = False, snapshot: dict | None = None,
                    journal_after: int | None = None) -> dict:
         directory = _directory(root, identifier)
+        # Check journal existence before report/summary reads so concurrent
+        # recovery (which writes report.json then removes evidence.jsonl) cannot
+        # produce a snapshot with neither report nor journal.
+        journal_present = (directory / "evidence.jsonl").is_file()
         meta = metadata(directory)
+        meta_state = meta.get("state")
         report_path = directory / "report.json"
         summary_path = directory / "summary.json"
         summary = None
-        if summary_path.is_file() and not summary_path.is_symlink():
+        summary_present = summary_path.is_file()
+        if summary_present and not summary_path.is_symlink():
             try:
-                summary = _read(summary_path)
-                meta = {**meta, "state": "error", "error": summary.get("error") or meta.get("error")
+                summary = deepcopy(saved_summary(str(summary_path), *_file_revision(summary_path)))
+                meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
                         or "The report could not be saved. Only check summaries are available."}
             except (OSError, ValueError):
                 pass
@@ -1506,10 +1759,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 else:
                     persisted = dict(api_report(str(report_path), *_file_revision(report_path)))
             except (HTTPException, FileNotFoundError, NotADirectoryError):
-                meta = {**meta, "state": "error", "error": "Saved report is unreadable."}
+                meta = {**meta, "state": states.RUN_ERROR, "error": "Saved report is unreadable."}
         snapshot = snapshot or {}
         live = snapshot if snapshot.get("id") == identifier else {}
-        state = live.get("state", meta.get("state", "completed"))
+        state = live.get("state", meta.get("state", states.RUN_COMPLETED))
         control = live.get("scale_down_control", meta.get("scale_down_control"))
         if control is None and not live and not listing:
             from .scale_down_control import MAX_STATUS_BYTES, STATUS_FILE, _read as read_control
@@ -1538,18 +1791,38 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             meta = {**meta, "error": meta["error"] + f' [error {meta["error_id"]}]'}
         timeout_warnings = list(live["live_timeout_warnings"].values()) if "live_timeout_warnings" in live else meta.get("live_timeout_warnings", [])
         journal = {}
-        if not live and not listing and state in states.RUN_IN_PROGRESS_STATES:
-            journal = journal_live_state(directory, journal_after)
-            timeout_warnings = journal.get("timeout_warnings") or timeout_warnings
+        if not live and state in states.RUN_IN_PROGRESS_STATES:
+            if not listing:
+                journal = journal_live_state(directory, journal_after)
+                timeout_warnings = journal.get("timeout_warnings") or timeout_warnings
+            elif persisted is None and summary is None and ("stop_kind" not in meta or "abort_reason" not in meta):
+                journal = journal_stop_fields(directory)
         request_feed = live or journal
+        if persisted is not None:
+            stop_kind = persisted.get("stop_kind") if listing else stop_kind_of(persisted)
+            abort_reason = persisted.get("abort_reason")
+        elif summary is not None:
+            stop_kind = summary.get("stop_kind")
+            abort_reason = summary.get("abort_reason")
+        elif live:
+            stop_kind = _job_stop(live)["stop_kind"]
+            abort_reason = _job_stop(live)["abort_reason"]
+        else:
+            stop_kind = meta.get("stop_kind", journal.get("stop_kind"))
+            abort_reason = meta.get("abort_reason", journal.get("abort_reason"))
+        progress = _progress_snapshot(meta)
+        progress.update(_progress_snapshot(journal))
+        if live:
+            progress = _progress_snapshot(live)
         return {"id": identifier, "state": state,
                 **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                    if journal_after is not None else {}),
                 "timeout_warnings": timeout_warnings,
-                "abort_reason": (persisted or summary or {}).get("abort_reason") or meta.get("abort_reason"),
+                "abort_reason": abort_reason,
+                "stop_kind": stop_kind,
                 "error": meta.get("error"), "error_id": meta.get("error_id"),
                 "seq": request_feed.get("seq", meta.get("seq", 0)),
-                "progress": live.get("progress", meta.get("progress", {})),
+                "progress": progress,
                 "scale_down_control": control,
                 "events": live.get("events", meta.get("events", [])),
                 "live_preparations": list(live["live_preparations"].values()) if "live_preparations" in live else meta.get("live_preparations", []),
@@ -1561,7 +1834,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
                 "terminal": state in states.RUN_TERMINAL_STATES,
                 "recoverable": pending_recovery(directory,
-                    report_available=None if listing else persisted is not None),
+                    report_available=None if listing else persisted is not None,
+                    summary_available=summary_present,
+                    journal_present=journal_present,
+                    state=meta_state),
                 "phases": live.get("phases", meta.get("phases", [])),
                 "config": meta.get("config") or (persisted or {}).get("manifest", {}).get("config") or journal.get("config", {}),
                 "baseline_id": ((persisted or {}).get("baseline") or {}).get("saved_baseline_id", meta.get("baseline_id")),
@@ -1647,17 +1923,26 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def saved_condition_requests(path: str, modified: int, size: int, inode: int, changed: int) -> ConditionRequestIndex:
         return ConditionRequestIndex.from_report(_report(Path(path)))
 
+    def detail_request_counts(detail: dict) -> dict | None:
+        # These sources were normalised at report/summary/event ingestion.
+        sources = ((detail["report"] or {}).get("observations", {}).get("request_counts"),
+                   (detail["report"] or {}).get("request_counts"),
+                   (detail["summary"] or {}).get("request_counts"),
+                   detail["progress"].get("request_counts"))
+        return next((value for value in sources if value is not None and value["available"] is True),
+                    next((value for value in sources if value is not None), None))
+
     def run_summary(detail: dict) -> dict:
         report = detail["report"] or detail["summary"] or {}
         counts = dict.fromkeys(states.CHECK_STATUSES, 0)
         for check in report.get("checks", []):
             counts[check["status"]] += 1
-        return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "error", "abort_reason", "progress", "baseline_id",
+        request_counts = detail_request_counts(detail)
+        return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
                                              "started_at", "finished_at", "bytes", "kept")} | {
             "run_id": report.get("run_id"), "overall": report.get("overall"),
             "targets": _targets(detail["config"]), "check_counts": counts,
-            "request_count": report.get("request_count", len(report.get("requests", []))) if report else
-            detail["progress"].get("completed", 0)}
+            "request_counts": request_counts}
 
     def saved_baselines() -> list[dict]:
         if not baseline_root.exists():
@@ -1677,6 +1962,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     async def execute(job: dict, config: RunConfig, baseline: RunReport | None) -> None:
         nonlocal active
+        _job_stop(job)
         try:
             with run_logging(job["directory"]):
                 try:
@@ -1684,19 +1970,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 except Exception as error:
                     error_id = uuid.uuid4().hex[:8]
                     logger.exception("Run finalization failed [error %s]", error_id)
-                    job["meta"].update(state="error", finished_at=_now(), error_id=error_id,
+                    job["meta"].update(state=states.RUN_ERROR, finished_at=_now(), error_id=error_id,
                         error=f"Run finalization failed ({type(error).__name__}). [error {error_id}]")
         finally:
             # No await may separate terminal publication from releasing the run.
             # A second cancellation cannot strand the next POST behind a 409.
             if job["meta"].get("state") in states.RUN_OWNED_STATES:
-                job["meta"] = {**job["meta"], "state": "interrupted", "finished_at": _now()}
+                job["meta"] = {**job["meta"], "state": states.RUN_INTERRUPTED, "finished_at": _now()}
             job["state"] = job["meta"]["state"]
             try:
                 if job is active:
                     try:
+                        kind = job["meta"].get("stop_kind", _job_stop(job)["stop_kind"])
                         publish(job, {"event": "run_finished", "state": job["state"],
-                                      "abort_reason": job["meta"].get("abort_reason"),
+                                      **finished_fields(StopCause(kind, "") if kind else None,
+                                                        job["meta"].get("abort_reason", _job_stop(job)["abort_reason"])),
                                       "error": job["meta"].get("error"), "error_id": job["meta"].get("error_id")}, config.max_requests)
                     except Exception:
                         logger.exception("Could not publish final status for %s", job["id"])
@@ -1705,8 +1993,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     if identifier != job["id"] and feed.get("terminal"):
                         del feeds[identifier]
                 feeds[job["id"]] = {key: job[key] for key in (
-                    "id", "state", "meta", "seq", "deltas", "changed", "terminal", "checks",
-                    "progress", "phases", "live_preparations", "live_timeout_warnings", "live_request_count", "live_request_summary")}
+                    "id", "state", "meta", "stop", "seq", "deltas", "changed", "terminal", "checks",
+                    "progress", "request_counts", "slot_invariant_log", "phases", "live_preparations", "live_timeout_warnings", "live_request_count", "live_request_summary")}
             except Exception:
                 logger.exception("Could not retain terminal feed for %s", job["id"])
             finally:
@@ -1760,15 +2048,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except OSError as error:
                 logger.exception("Report export failed [error %s]", export_error_id)
                 if getattr(error, "json_complete", False):
-                    result = dict(state="completed", finished_at=_now(), error=html_failure_warning(error))
+                    result = dict(state=states.RUN_COMPLETED, finished_at=_now(), error=html_failure_warning(error))
                 else:
                     message = save_failure_summary(report, job["directory"], error)
-                    result = dict(state="error", finished_at=_now(), error=message)
+                    result = dict(state=states.RUN_ERROR, finished_at=_now(), error=message)
                 result["error_id"] = export_error_id
                 result["error"] += f" [error {export_error_id}]"
             else:
-                result = dict(state="completed", finished_at=_now())
-            result.update(run_id=report.run_id, abort_reason=report.abort_reason, resources={
+                result = dict(state=states.RUN_COMPLETED, finished_at=_now())
+            result.update(run_id=report.run_id, **finished_fields(cause_of(report), report.abort_reason), resources={
                 "sampled_peak_rss_bytes": dict(sampler.peaks),
                 "memory_measurement": "unavailable" if sampler.peaks.get("export") is None else "sampled process RSS",
                 "sampling": SAMPLING})
@@ -1783,9 +2071,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             async def measured(stop):
                 nonlocal writer_close_attempted
                 token = record_sink.set(writer.record_finished)
+                cause_token = stop_cause_sink.set(writer.record_stop_cause)
+                counts_token = None
                 report = None
                 cancellation = None
                 try:
+                    counts_token = request_counts_sink.set(writer.request_counts_snapshot)
                     with _measurement_gc() as pauses:
                         try:
                             report = await run_suite(config, progress=progress, stop_event=stop,
@@ -1796,6 +2087,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                             if report is None:
                                 raise
                             cancellation = error
+                    # Defensive fallback for runners that attach a partial report
+                    # without latching a cause before propagating cancellation.
+                    if cancellation is not None and not report.abort_reason:
+                        latch_report_cancellation(report, replace_soft=False)
+                        writer.record_stop_cause(report.observations["stop_cause"])
                     report.observations.setdefault("client_timing_health", {}).update(pauses)
                     for check in report.checks:
                         progress({"event": "check_finished", "target": check.target,
@@ -1803,7 +2099,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     # Pass the exception as data: asyncio may replace a task's
                     # CancelledError when it crosses a Future/loop boundary.
                 finally:
+                    stop_cause_sink.reset(cause_token)
                     record_sink.reset(token)
+                    if counts_token is not None:
+                        request_counts_sink.reset(counts_token)
                     # The producer owns the journal through terminal request
                     # handling and report construction. Server timeout must not
                     # close it while this engine can still append records.
@@ -1820,9 +2119,17 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
             async def finish_report(report):
                 nonlocal condition_rows, export_error_id
+                if cancelled is not None and not report.abort_reason:
+                    latch_report_cancellation(report, replace_soft=False)
+                    try:
+                        await run_in_threadpool(writer.append_final_stop_cause, report.observations["stop_cause"])
+                    except (OSError, TimeoutError):
+                        logger.exception("Could not journal cancellation received while closing evidence")
+                        report.warnings.append("The final stop cause could not be written to the evidence journal.")
                 report.observations["evidence_dropped_count"] = writer.dropped_count
                 if writer.dropped_count:
                     report.warnings.append(f"{writer.dropped_count} evidence records not written to evidence.jsonl")
+                refresh_saved_observations(report)
                 condition_rows = list(job["conditions"].values())
                 export_error_id = uuid.uuid4().hex[:8]
                 meta.update(await run_in_threadpool(export, report))
@@ -1838,7 +2145,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 stop_wait_attempted = True
                 worker.request_stop(cancel=True)
                 remaining = saving_partial(job)
-                meta.update(state="stopping", progress=job["progress"])
+                meta.update(state=states.RUN_STOPPING, progress=_progress_snapshot(job))
                 await run_in_threadpool(save_metadata, job["directory"], meta)
                 # Validators may synchronously build a large partial report.
                 done, _ = await asyncio.wait({waiting}, timeout=remaining)
@@ -1846,8 +2153,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     raise
                 report, engine_cancel = waiting.result()
             cancelled = engine_cancel or cancelled
-            if cancelled is not None and not report.abort_reason:
-                report.abort_reason = states.STOP_RUN_CANCELLED
             # Export has one owner even if shutdown cancels execute during disk
             # I/O. Finish that export before finalizing metadata and re-raising.
             _, export_cancel = await _finish_shielded(asyncio.create_task(finish_report(report)))
@@ -1864,12 +2169,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         pass
                     except Exception:
                         logger.exception("Run failed while stopping %s", job["id"])
-            meta.update(state="interrupted", finished_at=_now(),
+            meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(),
                         error="The local server stopped before a report was saved. Recorded evidence will be recovered on the next start.")
         except Exception as error:
             error_id = uuid.uuid4().hex[:8]
             logger.exception("Run could not finish [error %s]", error_id)
-            meta.update(state="error", finished_at=_now(), error_id=error_id,
+            meta.update(state=states.RUN_ERROR, finished_at=_now(), error_id=error_id,
                         error=f"Run could not finish ({type(error).__name__}). Review the configuration and retry. [error {error_id}]")
         finally:
             async def finalize():
@@ -1882,7 +2187,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         logger.exception("Could not close evidence writer for %s", job["id"])
                 if writer is not None:
                     meta["evidence_dropped_count"] = writer.dropped_count
-                meta.update(progress=job["progress"], events=job["events"], phases=job["phases"],
+                meta.update(progress=_progress_snapshot(job), events=job["events"], phases=job["phases"],
                             live_preparations=list(job.get("live_preparations", {}).values()),
                             live_timeout_warnings=list(job.get("live_timeout_warnings", {}).values()),
                             conditions=list(job["conditions"].values()),
@@ -1893,6 +2198,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
                 def persist_final():
                     nonlocal status_warning_added
+                    if "run_id" not in meta:
+                        meta.update(_job_stop(job))
+                    else:
+                        for key in stopping_fields(None):
+                            meta.setdefault(key, _job_stop(job)[key])
                     warning = "Run status could not be saved to disk."
                     with metadata_lock:
                         payload = dict(meta)
@@ -2027,7 +2337,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         connection_pending = True
         try:
             result = await check_connection(body)
-            if result.get("status") in {"connected", "unverified"}:
+            if result.get("status") in states.CONNECTION_USABLE_STATUSES:
                 from giraffe.client import models_url
                 try:
                     key = (models_url(body.url), result["model"], body.deployment.discovery)
@@ -2036,7 +2346,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         context_window_cache[key] = (result["context_window"], time.time())
                         if len(context_window_cache) > 64:
                             context_window_cache.pop(next(iter(context_window_cache)))
-                    elif result.get("context_window_reason") == "no_window":
+                    elif result.get("context_window_reason") == states.CONNECTION_CONTEXT_NO_WINDOW:
                         context_window_cache.pop(key, None)
                 except httpx.InvalidURL:
                     pass
@@ -2219,16 +2529,18 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             identifier = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
             directory = _directory(root, identifier)
             await run_in_threadpool(directory.mkdir, parents=True)
-            meta = {"id": identifier, "state": "running", "started_at": _now(), "heartbeat_at": _now(), "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
-                    "config": safe_config(config.model_dump(mode="json")), "baseline_id": body.baseline_id}
+            meta = {"id": identifier, "state": states.RUN_RUNNING, "started_at": _now(), "heartbeat_at": _now(), "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+                    "config": safe_config(config.model_dump(mode="json")), "baseline_id": body.baseline_id,
+                    **stopping_fields(None)}
             await run_in_threadpool(save_metadata, directory, meta)
             waiting = planned_conditions(config)[:MAX_LIVE_CONDITIONS]
             condition_index = ConditionRequestIndex()
             for summary in waiting:
                 condition_index.summary(summary)
-            active = dict(id=identifier, state="running", directory=directory, meta=meta,
-                          open_files=guard,
-                          progress={}, events=[], requests=OrderedDict(), live_preparations=OrderedDict(),
+            active = dict(id=identifier, state=states.RUN_RUNNING, directory=directory, meta=meta,
+                          open_files=guard, stop=stopping_fields(None),
+                          progress={}, request_counts=None, slot_invariant_log=slot_invariant_log,
+                          events=[], requests=OrderedDict(), live_preparations=OrderedDict(),
                           live_timeout_warnings=OrderedDict(),
                           conditions={(row["target"], row["condition_id"]): row for row in waiting},
                           condition_requests=condition_index,
@@ -2241,7 +2553,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             while len(feeds) > 4:
                 feeds.popitem(last=False)
             active["task"] = asyncio.create_task(execute(active, config, baseline))
-            return {"id": identifier, "state": "running", "terminal": False, "migration_notes": config._migration_notes, "migration_warnings": config._migration_warnings,
+            return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False, "migration_notes": config._migration_notes, "migration_warnings": config._migration_warnings,
                     "live_conditions": waiting}
 
     @app.get("/api/runs/{identifier}")
@@ -2273,6 +2585,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     async def run_events(identifier: str, after: int = Query(0, ge=0)):
         _directory(root, identifier)
         deadline = asyncio.get_running_loop().time() + _EVENT_WAIT_SECONDS
+        recoverable = False
         while True:
             feed = feeds.get(identifier)
             if feed is None:
@@ -2286,17 +2599,27 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         return {"seq": detail["seq"], "reset": detail["journal_reset"], "idle": detail["journal_idle"],
                                 "events": [], "records": detail["live_requests"], "checks": [], "state": detail["state"],
                                 "terminal": detail["terminal"], "recoverable": detail["recoverable"],
+                                "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                                 "scale_down_control": detail.get("scale_down_control"),
-                                "timeout_warnings": detail["timeout_warnings"],
+                                "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
                                 "live_request_summary": detail["live_request_summary"],
                                 "live_request_count": detail["live_request_count"]}
                 return {"seq": detail["seq"], "reset": True, "events": [], "records": [], "checks": [],
                         "state": detail["state"], "error": detail.get("error"),
                         "terminal": detail["terminal"], "recoverable": detail["recoverable"],
+                        "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                         "scale_down_control": detail.get("scale_down_control"),
-                        "timeout_warnings": detail["timeout_warnings"],
+                        "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
                         "live_request_summary": detail["live_request_summary"],
                         "live_request_count": detail["live_request_count"]}
+            recoverable = False
+            if feed.get("terminal") and feed["state"] == states.RUN_INTERRUPTED:
+                detail = await run_in_threadpool(run_detail, identifier)
+                recoverable = detail["recoverable"]
+                if not recoverable:
+                    reconcile_feed(identifier, {key: detail.get(key) for key in (
+                        "abort_reason", "stop_kind", "error", "error_id")},
+                        request_counts=detail_request_counts(detail))
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1
             reset = after < oldest - 1 or after > seq
@@ -2320,8 +2643,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 check = {key: value for key, value in event.items() if key in {"target", "status", "title", "summary", "metrics", "required"}}
                 check["id"] = event["check_id"]
                 checks[("check", check.get("target"), check["id"])] = check
-            slot = event.get("request_slot")
-            if slot is not None:
+            slot = event.get("budget_request_slot")
+            limit = feed.get("meta", {}).get("config", {}).get("max_requests")
+            slot = _valid_budget_slot(slot, limit, source="delta", run=feed)
+            if not event.get("request_budget_exempt") and slot is not None:
                 record = feed.get("requests", {}).get(slot)
                 if record is None and event.get("request"):
                     record = {**event["request"], "slot": slot}
@@ -2334,17 +2659,17 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             elif event.get("event", "").startswith("condition_") and event.get("condition"):
                 key = (event.get("target"), event["condition"]["id"])
                 checks[key] = feed.get("conditions", {}).get(key, event)
-        recoverable = await run_in_threadpool(pending_recovery, _directory(root, identifier))
         return {"seq": seq, "reset": reset, "events": events, "records": list(records.values()),
                 "checks": list(checks.values()), "state": feed["state"],
                 "terminal": feed["state"] in states.RUN_TERMINAL_STATES,
                 "recoverable": recoverable,
-                "progress": feed["progress"], "live_request_count": feed["live_request_count"],
+                "progress": _progress_snapshot(feed), "live_request_count": feed["live_request_count"],
                 "scale_down_control": feed.get("scale_down_control", feed["meta"].get("scale_down_control")),
                 "live_request_summary": feed["live_request_summary"],
                 "live_preparations": list(feed["live_preparations"].values()),
                 "timeout_warnings": list(feed["live_timeout_warnings"].values()),
-                "phases": feed["phases"], "abort_reason": feed["meta"].get("abort_reason"),
+                "phases": feed["phases"], "abort_reason": feed["stop"]["abort_reason"],
+                "stop_kind": feed["stop"]["stop_kind"],
                 "error": feed["meta"].get("error"),
                 "error_id": feed["meta"].get("error_id")}
 
@@ -2378,7 +2703,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if active:
                 raise HTTPException(409, "Wait for the active run to finish before comparing saved reports")
             detail = run_detail(identifier)
-            if detail["state"] != "completed" or detail["report"] is None:
+            if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
                 raise HTTPException(409, "Wait for a completed report before comparing")
             reference = next((item for item in saved_baselines() if item["id"] == body.baseline_id), None)
             if reference is None:
@@ -2473,16 +2798,17 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     async def cancel_run(identifier: str):
         if active.get("id") == identifier:
             job = active
-            result = "already_stopping" if job["state"] == "stopping" else "stopping"
-            job["state"] = "stopping"
-            job["meta"]["state"] = "stopping"
+            result = "already_stopping" if job["state"] == states.RUN_STOPPING else "stopping"
+            job["state"] = states.RUN_STOPPING
+            job["meta"]["state"] = states.RUN_STOPPING
             job["worker"].request_stop()
-            publish(job, {"event": "run_stopping", "state": "stopping"}, None)
+            announced = dict(_job_stop(job))
+            publish(job, {"event": "run_stopping", "state": states.RUN_STOPPING, **announced}, None)
             try:
                 await run_in_threadpool(save_metadata, job["directory"], dict(job["meta"]))
             except OSError:
                 pass  # Stopping traffic must not depend on available disk space.
-            return {"id": identifier, "state": "stopping", "terminal": False, "result": result}
+            return {"id": identifier, "state": states.RUN_STOPPING, "terminal": False, "result": result, **announced}
         detail = await run_in_threadpool(run_detail, identifier)
         return {"id": identifier, "state": detail["state"], "terminal": detail["terminal"],
                 "result": "already_finished" if detail["terminal"] else "not_owned"}
@@ -2519,7 +2845,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if not name:
             raise HTTPException(422, "Choose a baseline name")
         detail = run_detail(body.run_id, snapshot=snapshot)
-        if detail["state"] != "completed" or detail["report"] is None:
+        if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
             raise HTTPException(409, "Wait for the run report before saving a baseline")
         existing = next((item for item in saved_baselines() if item["name"] == name), None)
         if existing and not body.replace:

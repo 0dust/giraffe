@@ -78,6 +78,45 @@ does not increase that budget. AI evaluator calls use separate limits.
 Use `--simultaneous-limit` and `--default-concurrency` to set the two CLI controls
 independently.
 
+### Which requests count
+
+`max_requests` limits inference requests charged across all targets. Reports expose
+`observations.request_counts` with totals and the same counts under `targets`:
+
+- `sent`: inference requests sent to the endpoint (including attempts that failed
+  to connect), after local preparation succeeds; includes charged and exempt traffic.
+- `budget_counted`: requests charged toward the limit, net of refunds; scheduled
+  offers can use budget without being sent to the endpoint.
+- `budget_counted_unsent`: charged offers not sent to the endpoint, including
+  pending reservations and dropped offers without a refund; the report adds
+  “counted but not sent” when this count is nonzero.
+- `budget_exempt`: sent inference requests outside the limit, grouped in
+  `budget_exempt_by_reason` as `preflight` (the connection preflight) or
+  `restart_readiness` (the readiness probe after a cold-start restart).
+- `saved_observations`: measurement records present in the written report.json
+  `requests` list, excluding the `readiness` and `performance_evidence_probe` setup
+  probes. `evidence_dropped_count` covers journal drops; a record dropped from
+  evidence.jsonl still counts here if retained in report.json.
+- `complete`: true for a normally finalized run; false for a recovered run whose
+  counts may be incomplete.
+- `available`: true when request counters are available; false for a recovered
+  journal without a request-count snapshot.
+
+GET-only model discovery and health polls are not inference requests. Judge
+(AI evaluation) traffic and the web UI’s separate **Test connection** action are
+not part of a run’s counts, even when they use the same endpoint. The optional
+performance-evidence probe is charged, but is not a saved observation.
+
+Available counts reconcile as `sent = budget_counted - budget_counted_unsent +
+budget_exempt`. Recovery uses one consistent snapshot, including in-flight requests,
+and labels the counts “recovered; may be incomplete”. If no snapshot was journaled,
+the report says “counts unavailable for this recovered run” and shows only the saved
+observation count.
+
+The planner's `known_total` is the number of known planned requests: charged
+requests it can count in advance across all targets. It excludes exempt probes,
+the optional performance-evidence reserve and adaptive traffic.
+
 ## Load test
 
 Select `checks: [load]` and configure `load_test`. Workload selection and traffic
@@ -326,7 +365,11 @@ stream-gap sanity default. The first-output sanity bound applies only to the
 First-output and generation checks use ordinary serial requests; loaded timing
 belongs to the corresponding load check. Serving excludes sustained recovery traffic.
 Other stress traffic exempts timeouts and intentional cancellations, but non-timeout
-HTTP and protocol failures still enter serving checks and `stop_after_errors`.
+HTTP and protocol failures still enter serving checks and `stop_after_errors`. HTTP 429 responses
+are tracked separately. Giraffe pauses ordinary dispatch to that target for `Retry-After` (one second
+if missing or invalid). It skips scheduled offers during the pause and does not replay rejected requests.
+Consecutive 429s on ordinary requests stop the run with a rate-limit reason when they reach
+`stop_after_errors`.
 Recognized context-length rejections are excluded from serving errors; the context
 check applies the size-evidence rule described above. ConnectTimeout and ConnectError
 are transport failures for access; a response timeout remains a
@@ -347,7 +390,7 @@ its next request as soon as its previous one completes, within the shared ceilin
 This parallelism comes from `test_options.recovery.concurrency` or
 `default_concurrency`, bounded by the run's Simultaneous limit. Here, `concurrency`
 in the completion formula means that effective worker count.
-Sustained traffic reserves planned fixed requests of later checks plus post-load
+Sustained traffic reserves known planned requests of later checks plus post-load
 probes. A half-remaining-quota cap applies only when later checks are selected.
 The phase completes when its duration elapses with observed configured concurrency,
 or its allowance is consumed after at least `max(min_samples, concurrency * 2)`
@@ -847,17 +890,55 @@ max_requests: 32
 The declaration belongs in the target configuration, not the imported metadata
 file. Existing string declarations remain valid. A list must contain 1–256
 nonempty strings, each at most 8,192 characters. Paths match complete deployment
-diff field names exactly; they do not expand wildcards, prefixes or nested keys.
+diff field names exactly; they do not expand wildcards, prefixes or arbitrary nested keys.
 Other observed additions, removals or changes still mark the experiment as
 confounded. For example, changed `extension.arm`, `extension.note` or
 `extension.status` fields remain confounders unless explicitly declared.
 
-Declarations apply to whole recorded fields: `serving.launch_arguments` includes
-all recorded launch arguments, so additional flag changes within that field are
-not distinguished. Inspect the complete diff before grouping fields. The report
-retains all differences, unknown fields and continuity qualifications; grouping
-is the user's declaration of intent, not verification that only one setting
-changed. Differences are context, not causality, and a non-confounded comparison
+For an individual launch setting, use one of these explicit selectors instead of
+declaring the whole command:
+
+| Intended setting selector | Equivalent metadata field |
+| --- | --- |
+| `serving.launch_arguments.--speculative-config` | `extension.requested_speculative_config` |
+| `serving.launch_arguments.--max-num-seqs` | `serving.max_num_seqs` |
+| `serving.launch_arguments.--max-num-batched-tokens` | `serving.max_num_batched_tokens` |
+
+For example, `intended_change: serving.launch_arguments.--speculative-config`
+declares the speculative-decoding switch. A simultaneous change from
+`--max-num-seqs 16` to `--max-num-seqs 32`, or another added/removed option, is
+shown separately and confounds that comparison. A list can combine individual
+selectors with other exact field paths. Equivalent metadata is covered only when
+the baseline and current values match the corresponding launch setting and their
+evidence context has not changed.
+
+Individual comparison supports bounded `vllm serve MODEL ...` argument lists or
+quoted command strings, with `--flag value` and `--flag=value` forms. The supported
+speculative JSON representation contains only `method` (`eagle`, `eagle3`,
+`ngram`, `mtp` or `draft_model`) and a positive integer `num_speculative_tokens`.
+The equivalent extension metadata can use `k` instead of `num_speculative_tokens`.
+Other speculative representations, including values containing model paths or
+unknown keys, remain redacted and unverified. No commands are executed.
+See [vLLM's speculative-decoding configuration](https://docs.vllm.ai/en/stable/features/speculative_decoding/)
+for the runtime's full configuration; Giraffe's comparison covers the bounded
+subset above, not runtime defaults or resolved server state.
+
+Duplicate or competing flags, unknown options, redacted/unsupported values, configuration-file
+merging and changed relative argument order make the individual comparison
+unverified. In particular, `launch_command` imports redact the positional model
+operand, so its equivalence remains unverified even when the supported option
+values match. A redacted value does not establish a separate setting change;
+observable option additions/removals and supported additional changes are still
+shown. The JSON
+`launch_comparison` records the status, setting changes, evidence source and
+warnings; the app, HTML and CLI display them beside the comparison.
+
+Existing whole-field declarations keep their meaning: `serving.launch_arguments`
+accepts all recorded arguments. Reports explicitly warn that additional changes
+within that field are not checked separately, including when viewing older
+reports. Grouping declares intent; it does not verify that only one setting
+changed. All field differences, unknowns and continuity qualifications remain
+available. Differences are context, not causality, and a non-confounded comparison
 does not establish a performance effect.
 
 ## Serving statistics
