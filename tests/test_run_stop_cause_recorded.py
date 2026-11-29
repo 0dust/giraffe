@@ -3,7 +3,6 @@ import pytest
 
 from giraffe import states
 from giraffe.run_evidence import run_stop_cause
-from giraffe.models import RunReport
 from tests.test_reporting import dead_endpoint_report
 
 FREE_TEXT = "Giraffe stopped before this run finished; 3 requests were recorded."
