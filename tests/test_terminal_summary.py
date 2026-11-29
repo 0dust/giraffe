@@ -311,6 +311,41 @@ def test_progress_prints_stage_changes_and_a_sparse_heartbeat_without_exempt_noi
     assert not any("exempt" in line for line in lines) and len(set(lines)) == len(lines)
 
 
+@pytest.mark.parametrize("verbose", [False, True])
+def test_interleaved_requests_of_two_active_conditions_print_one_line_each(verbose):
+    config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}])
+    clock = Clock()
+    progress, lines = progress_console(config, clock, verbose=verbose)
+    short, long = ("load_primary_combinations_short_short_concurrent_c4", "load_primary_combinations_long_short_concurrent_c4")
+    progress({"event": "condition_started", "target": "local", "scenario": short, "elapsed_seconds": 0,
+              "condition": {"id": short}})
+    for step in range(1, 9):
+        clock.now = step / 10
+        scenario = (short, long)[step % 2]
+        progress({"event": "request_started", "target": "local", "scenario": scenario, "condition_id": scenario,
+                  "elapsed_seconds": clock.now})
+    stages = lines[2:]
+    assert len(stages) == 2 and len(set(stages)) == 2, stages
+
+
+def test_session_turns_are_one_condition_with_one_line():
+    """Turns of interleaved sessions are one condition; announcing each turn repeated them all run long."""
+    config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}], checks=["sessions"],
+                       sessions={"sessions": 12, "concurrency": 3, "modes": ["fixed"],
+                                 "turns": ["Remember the name.", "Repeat it.", "Again."]})
+    clock = Clock()
+    progress, lines = progress_console(config, clock)
+    progress({"event": "scenario_started", "target": "local", "scenario": "sessions", "elapsed_seconds": 0})
+    progress({"event": "condition_started", "target": "local", "scenario": "session_fixed_turn0", "elapsed_seconds": 0,
+              "condition": {"id": "session_fixed"}})
+    for wave in range(12):  # four rounds of three sessions, each through three turns
+        clock.now = wave / 10
+        for _ in range(3):
+            progress({"event": "request_started", "target": "local", "scenario": f"session_fixed_turn{wave % 3}",
+                      "condition_id": "session_fixed", "elapsed_seconds": clock.now})
+    assert lines[2:] == ["     0.00s  Concurrent conversations", "     0.00s  Fixed sessions · 3 concurrent"]
+
+
 def test_heartbeat_omits_the_limit_when_unset():
     config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}])
     clock = Clock()

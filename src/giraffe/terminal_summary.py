@@ -21,6 +21,7 @@ from .deployment import redact_url
 from .display_format import display_width, elapsed, number, pad
 from .load_test import settings_sets
 from .models import CHECK_NAMES, RunReport, known_request_counts
+from .conditions import condition_for
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary, saved_report_files
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
                            Hint, progress_stage_title, report_files, telemetry_sentences, telemetry_title, unavailable_rows,
@@ -330,10 +331,12 @@ def _elapsed_column(seconds: float) -> str:
 
 
 class ProgressLines:
-    """Elapsed time, then the stage, whenever a target starts new work; a heartbeat while it keeps going.
+    """Elapsed time, then the stage, once per condition a target starts; a heartbeat while it keeps going.
 
     Only events that begin work name a stage; planning and completion events of other
-    conditions arrive around them and would otherwise make the stage flicker. A check-level
+    conditions arrive around them and would otherwise make the stage flicker. A condition is
+    announced once, by its first start or request event, however its requests interleave with
+    those of other active conditions (session turns, concurrent load points). A check-level
     start (``scenario_started``) is held back until the next event shows whether it is only the
     container of a more specific stage, which then replaces it; planning and other events in
     between do not decide that.
@@ -346,7 +349,8 @@ class ProgressLines:
     def __init__(self, console: Console, config, *, verbose: bool = False, clock: Callable[[], float] | None = None):
         self.console, self.config, self.verbose = console, config, verbose
         self.clock = clock or time.monotonic
-        self.stage: dict[str, str] = {}
+        self.stage: dict[str, str] = {}  # last title printed per target
+        self.announced: dict[str, set[tuple[str, str]]] = {}  # stage instances already printed per target
         self.last: dict[str, float] = {}
         self.held: tuple[str, str, float] | None = None
         self.started = False
@@ -357,6 +361,17 @@ class ProgressLines:
 
     def _where(self, target: str) -> str:
         return f"{target} · " if len(self.config.targets) > 1 and target else ""
+
+    def _instance(self, kind: str, scenario: str, event: dict) -> tuple[str, str]:
+        """What one stage line stands for: a preparation, a check-level start, or a condition."""
+        if kind in {"preparation_started", "scenario_started"}:
+            return kind, scenario
+        if self.verbose:
+            return "scenario", scenario
+        condition = event.get("condition") if isinstance(event.get("condition"), dict) else {}
+        summary = event.get("condition_summary") if isinstance(event.get("condition_summary"), dict) else {}
+        found = event.get("condition_id") or condition.get("id") or summary.get("condition_id")
+        return "condition", found or condition_for(scenario, config=self.config)["id"]
 
     def _release_held(self) -> None:
         if self.held:
@@ -371,22 +386,26 @@ class ProgressLines:
     def __call__(self, event: dict) -> None:
         target, scenario, kind = event.get("target") or "", event.get("scenario"), event.get("event")
         now, seconds = self.clock(), event.get("elapsed_seconds", 0)
-        title = None
+        title = instance = None
         if kind in self.STAGE_EVENTS and scenario:
             title = scenario if self.verbose else progress_stage_title(scenario, self.config, preparing=kind == "preparation_started")
+            instance = self._instance(kind, scenario, event)
         if self.held and (title or kind in self.END_EVENTS):
             held_target, held_title, _ = self.held
             if not (title and held_target == target and title.startswith(held_title + " · ")):
                 self._release_held()
             else:
                 self.held = None
-        if title and self.stage.get(target) != title:
-            self.stage[target], self.last[target] = title, now
-            if kind == "scenario_started":
-                self.held = (target, title, seconds)
-            else:
-                self._line(seconds, self._where(target) + title)
-            return
+        announced = self.announced.setdefault(target, set())
+        if title and instance not in announced:
+            announced.add(instance)
+            if self.stage.get(target) != title:
+                self.stage[target], self.last[target] = title, now
+                if kind == "scenario_started":
+                    self.held = (target, title, seconds)
+                else:
+                    self._line(seconds, self._where(target) + title)
+                return
         if target in self.stage and now - self.last[target] >= HEARTBEAT_SECONDS:
             parts = [f"{self._where(target)}still running"]
             if (counts := event.get("request_counts")) is not None:

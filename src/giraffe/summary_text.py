@@ -149,7 +149,8 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
     if preparing:
         return f"{title} · Preparing test traffic"
     condition = condition_for(scenario, config=config)
-    detail = condition_display_name(scenario)
+    # A condition spanning several scenarios (session turns, prompts, short/heavy roles) is named as a whole.
+    detail = condition_display_name(scenario, condition=condition if condition["id"] != scenario else None)
     parts = [title]
     if detail not in {title, scenario}:
         parts.append(detail)
