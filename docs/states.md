@@ -382,3 +382,4 @@ the bounded evidence queue and written after record batches, at periodic sync,
 and at close. Recovery uses the last complete snapshot of each: request counts
 are marked `complete: false`, or `available: false` when no counts snapshot was
 recorded; the stop cause retains its raw kind, text and scope.
+Run-level KPI explanations classify the stop from the recorded `stop_cause` kind, falling back to stop text only for reports that carry none.

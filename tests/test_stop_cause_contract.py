@@ -362,6 +362,71 @@ async def test_retained_terminal_feed_and_restart_recover_last_journal_cause(tmp
         assert (await api.get(f"/api/runs/{identifier}")).json()["stop_kind"] == "user"
 
 
+async def test_interrupted_run_never_reports_live_request_counts_as_complete(tmp_path, monkeypatch):
+    from giraffe.evidence import EvidenceWriter
+
+    suite, write = runner.run_suite, web.write_report
+    cancel = True
+
+    async def interrupted(config, *, progress, stop_event, **kwargs):
+        if not cancel:
+            return await suite(config, progress=progress, stop_event=stop_event, **kwargs)
+        def stop(event):
+            progress(event)
+            if event["event"] == "request_started":
+                stop_event.set()
+        await suite(config, progress=stop, stop_event=stop_event, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "run_suite", interrupted)
+    monkeypatch.setattr(web, "write_report", lambda *args, **kwargs: write(*args, **{**kwargs, "preserve_evidence": True}))
+    monkeypatch.setattr(EvidenceWriter, "request_counts_snapshot", lambda self, counts: None)  # No journal snapshot.
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
+
+    def not_complete(counts):
+        assert counts is not None and counts["complete"] is False
+
+    app = web.create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            detail = await finished(api, identifier)
+            assert detail["state"] == "interrupted" and detail["recoverable"]
+            not_complete(detail["progress"].get("request_counts"))
+            not_complete((await api.get(f"/api/runs/{identifier}/events")).json()["progress"].get("request_counts"))
+            row = next(row for row in (await api.get("/api/runs")).json()["runs"] if row["id"] == identifier)
+            not_complete(row["request_counts"])
+            not_complete(row["progress"].get("request_counts"))
+        async with app.router.lifespan_context(app):
+            for _ in range(300):
+                if (tmp_path / identifier / "report.json").exists():
+                    break
+                await asyncio.sleep(.01)
+            poll = (await api.get(f"/api/runs/{identifier}/events")).json()
+            not_complete(poll["progress"].get("request_counts"))
+            detail = (await api.get(f"/api/runs/{identifier}")).json()
+            not_complete(detail["progress"].get("request_counts"))
+            not_complete((await api.get("/api/runs")).json()["runs"][0]["request_counts"])
+    cancel = False
+    other = web.create_app(tmp_path / "completed")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=other), base_url="http://localhost:8787") as api:
+        async with other.router.lifespan_context(other):
+            done = await start(api, config(max_requests=None).model_dump(mode="json"))
+            detail = await finished(api, done)
+            assert detail["state"] == "completed"
+            assert detail["progress"]["request_counts"]["complete"] is True
+            assert (await api.get(f"/api/runs/{done}/events")).json()["progress"]["request_counts"]["complete"] is True
+    # Metadata written by an older server carries complete counts for an interrupted run.
+    directory = tmp_path / identifier
+    meta = json.loads((directory / ".web.json").read_text())
+    meta["progress"]["request_counts"] = {**meta["progress"].get("request_counts", {}), "available": True, "complete": True}
+    meta["progress"]["request_counts"].setdefault("sent", 0)
+    from giraffe.storage import write_metadata
+    write_metadata(directory, meta)
+    async with browser(tmp_path) as api:
+        not_complete((await api.get(f"/api/runs/{identifier}")).json()["progress"].get("request_counts"))
+
+
 async def test_live_cli_journal_events_and_list_keep_cause_without_stop_events(tmp_path):
     import os
     import socket

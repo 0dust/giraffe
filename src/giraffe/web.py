@@ -635,16 +635,23 @@ def _public_progress(event: dict) -> dict:
     return event
 
 
+def _incomplete_counts(counts: dict | None) -> dict | None:
+    """An interrupted run's live counts stay the best known numbers but are never complete (copy, never mutate)."""
+    return {**counts, "complete": False} if counts is not None and counts.get("complete") is True else counts
+
+
 def _remember_request_counts(job: dict, counts: dict | None) -> None:
     """Keep the latest known snapshot independently of replaceable progress."""
     if counts is not None and counts["available"] is True:
-        job["request_counts"] = counts
+        job["request_counts"] = _incomplete_counts(counts) if job.get("state") == states.RUN_INTERRUPTED else counts
 
 
 def _progress_snapshot(job: dict) -> dict:
     progress = dict(job.get("progress", {}))
     if job.get("request_counts") is not None:
         progress["request_counts"] = job["request_counts"]
+    if job.get("state") == states.RUN_INTERRUPTED and progress.get("request_counts") is not None:
+        progress["request_counts"] = _incomplete_counts(progress["request_counts"])
     return progress
 
 
@@ -1929,8 +1936,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                    (detail["report"] or {}).get("request_counts"),
                    (detail["summary"] or {}).get("request_counts"),
                    detail["progress"].get("request_counts"))
-        return next((value for value in sources if value is not None and value["available"] is True),
-                    next((value for value in sources if value is not None), None))
+        counts = next((value for value in sources if value is not None and value["available"] is True),
+                      next((value for value in sources if value is not None), None))
+        return _incomplete_counts(counts) if detail["state"] == states.RUN_INTERRUPTED else counts
 
     def run_summary(detail: dict) -> dict:
         report = detail["report"] or detail["summary"] or {}
@@ -1978,6 +1986,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if job["meta"].get("state") in states.RUN_OWNED_STATES:
                 job["meta"] = {**job["meta"], "state": states.RUN_INTERRUPTED, "finished_at": _now()}
             job["state"] = job["meta"]["state"]
+            if job["state"] == states.RUN_INTERRUPTED:
+                job["request_counts"] = _incomplete_counts(job.get("request_counts"))
             try:
                 if job is active:
                     try:
@@ -2187,6 +2197,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         logger.exception("Could not close evidence writer for %s", job["id"])
                 if writer is not None:
                     meta["evidence_dropped_count"] = writer.dropped_count
+                if meta.get("state") == states.RUN_INTERRUPTED:
+                    job["request_counts"] = _incomplete_counts(job.get("request_counts"))
                 meta.update(progress=_progress_snapshot(job), events=job["events"], phases=job["phases"],
                             live_preparations=list(job.get("live_preparations", {}).values()),
                             live_timeout_warnings=list(job.get("live_timeout_warnings", {}).values()),

@@ -321,7 +321,10 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                 elif value.get("type") == "request_counts_start":
                     preflight = value["preflight"]
                 elif value.get("type") == "request_counts":
-                    snapshot = known_request_counts({key: child for key, child in value.items() if key != "type"})
+                    counts = known_request_counts({key: child for key, child in value.items() if key != "type"})
+                    if counts is None:
+                        raise ValueError("Invalid request counts")
+                    snapshot = counts
                 elif value.get("type") == "dropped":
                     dropped = max(dropped, int(value["count"]))
                 elif value.get("type") == "record":
