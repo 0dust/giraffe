@@ -1,5 +1,6 @@
 """Bounded recorded scoring and run-stop evidence for availability explanations."""
 from dataclasses import dataclass
+from functools import cache
 
 
 _STOP_MESSAGES = {
@@ -10,10 +11,20 @@ _STOP_MESSAGES = {
     "request_budget": "The run used its request budget (--max-requests) before this window finished.",
     "error_threshold": "The run stopped after reaching its error threshold (--stop-after-errors).",
 }
-# Recorded stop kinds (states.STOP_KIND_*) -> explanation codes; rate_limit has no run-level explanation.
-_RECORDED_STOP_CODES = {"user": "user_stop", "cancelled": "user_stop", "memory": "memory",
-                        "endpoints_unresponsive": "endpoint_unresponsive", "duration": "max_duration",
-                        "request_budget": "request_budget", "error_threshold": "error_threshold"}
+@cache
+def _recorded_stop_codes():
+    """Recorded stop kinds (states.STOP_KIND_*) -> explanation codes.
+
+    Built lazily: states imports availability, which imports this module.
+    rate_limit (states.STOP_KIND_RATE_LIMIT) has no run-level explanation.
+    """
+    from . import states
+    return {states.STOP_KIND_USER: "user_stop", states.STOP_KIND_CANCELLED: "user_stop",
+            states.STOP_KIND_MEMORY: "memory",
+            states.STOP_KIND_ENDPOINTS_UNRESPONSIVE: "endpoint_unresponsive",
+            states.STOP_KIND_DURATION: "max_duration",
+            states.STOP_KIND_REQUEST_BUDGET: "request_budget",
+            states.STOP_KIND_ERROR_THRESHOLD: "error_threshold"}
 
 
 def run_stop_cause(report, target=None):
@@ -24,7 +35,7 @@ def run_stop_cause(report, target=None):
     kind = stop_kind_of(report)
     if kind is not None:
         # The recorded latch decides; only per-target endpoint aborts stay target-scoped.
-        code = _RECORDED_STOP_CODES.get(kind)
+        code = _recorded_stop_codes().get(kind)
         if code not in {"user_stop", "memory"} and observations.get("target_abort_reasons", {}).get(target):
             code = "endpoint_unresponsive"
         return (code, _STOP_MESSAGES[code]) if code else None
