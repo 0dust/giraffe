@@ -84,6 +84,7 @@ Repeated writes of the same run state are allowed.
 | `maximum run duration reached` | Run duration limit reached. | Yes |
 | `maximum request budget reached` | Request budget reached. | Yes |
 | `error threshold reached` | Error threshold reached. | Yes |
+| `rate limit threshold reached` | A target returned `stop_after_errors` consecutive HTTP 429 responses on ordinary requests. | Yes |
 
 Where you see it: `report.json` `abort_reason`.
 
@@ -100,11 +101,12 @@ Compare the fixed strings exactly; treat any other non-empty value as a stop.
 | `duration` | `maximum run duration reached` | No |
 | `request_budget` | `maximum request budget reached` | Yes |
 | `error_threshold` | `error threshold reached` | No |
+| `rate_limit` | `rate limit threshold reached` | No |
 | `endpoints_unresponsive` | free text | No |
 | `memory` | free text | No |
 
 The first non-soft cause wins; a request budget is soft and can be replaced by a non-soft cause, while a soft cause never replaces an existing cause.
-Polling checks user stop, duration, all endpoints unresponsive, then error threshold in that order; memory sampling resolves those pending stops before latching memory, and outer cancellation latches user stop if requested or cancellation otherwise.
+Polling checks user stop, duration, all endpoints unresponsive, error threshold, then rate limit threshold in that order; memory sampling resolves those pending stops before latching memory, and outer cancellation latches user stop if requested or cancellation otherwise.
 
 After inference finishes, a user stop latches only when no cause exists: it never replaces a request budget. User-stop polling, forced cancellation, and the judging stop path follow the same phase rule. The duration checks continue to use the inference deadline during judging.
 For example, with `max_requests=1`, cancelling during judging leaves `observations.stop_cause.kind` as `request_budget` and sets `observations.judging.stop_reason` to `cancelled`. With no earlier cause, a judging-only user stop latches `user`.
