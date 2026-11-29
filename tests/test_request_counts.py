@@ -84,12 +84,10 @@ async def test_shared_client_sent_observer_keeps_concurrent_exempt_reasons(infer
     async with LLMClient(target, config) as client:
         execute = client.execute
 
-        async def delayed_execute(spec, *, first_output_event=None, lifecycle_observer=None,
-                                  _before_send=None):
+        async def delayed_execute(spec, **kwargs):
             if spec.scenario == "readiness":
                 await release_readiness.wait()
-            record = await execute(spec, first_output_event=first_output_event,
-                                   lifecycle_observer=lifecycle_observer, _before_send=_before_send)
+            record = await execute(spec, **kwargs)
             if spec.scenario == "initial":
                 release_readiness.set()
             return record
@@ -377,6 +375,7 @@ async def test_non_guard_preparation_failure_keeps_charged_terminal_slot(inferen
     events = []
     run = runner._Run(config, events.append, None)
     async with LLMClient(config.targets[0], config) as client:
+        monkeypatch.setattr(client, "_supports_rate_limit_control", False)
         def fail(*args, **kwargs):
             raise ValueError("local preparation failed")
         monkeypatch.setattr(client._client, "build_request", fail)
@@ -387,7 +386,7 @@ async def test_non_guard_preparation_failure_keeps_charged_terminal_slot(inferen
 
 
 @pytest.mark.parametrize("cause", ["timeout", "deadline", "user", "memory", "cancel"])
-async def test_unsent_pool_lane_wait_ends_its_original_tile(inference_posts, cause):
+async def test_unsent_pool_lane_wait_ends_its_original_tile(inference_posts, monkeypatch, cause):
     config = configuration(request_timeout_seconds=0.03 if cause == "timeout" else 10)
     events = []
     started = asyncio.Event()
@@ -401,6 +400,7 @@ async def test_unsent_pool_lane_wait_ends_its_original_tile(inference_posts, cau
     if cause == "deadline":
         run.deadline = time.monotonic() + 0.03
     async with LLMClient(config.targets[0], config, max_connections=1) as client:
+        monkeypatch.setattr(client, "_supports_rate_limit_control", False)
         await client._client._slots.acquire()
         try:
             task = asyncio.create_task(run.request(config.targets[0], client, request_spec()))
@@ -445,6 +445,7 @@ async def test_nested_concurrency_slot_cannot_hide_assigned_request_from_refund(
     run = runner._Run(config, None, None)
     assert run.reserve_offer("local")
     async with LLMClient(config.targets[0], config) as client:
+        monkeypatch.setattr(client, "_supports_rate_limit_control", False)
         execute = client.execute
         async def nested(spec, **kwargs):
             async with run.slot(True):
@@ -474,7 +475,9 @@ async def test_dense_budget_slots_survive_exempt_refund_drop_and_unsent_attempt(
         assert not [event for event in events if event["event"] == "request_started" and not event["request_budget_exempt"]]
         assert run.reserve_offer("local")
         run.drop_offer("local", "load")
+        monkeypatch.setattr(client, "_supports_rate_limit_control", False)
         unsent = await run.request(target, client, request_spec())
+        monkeypatch.setattr(client, "_supports_rate_limit_control", True)
         monkeypatch.setattr(client._client, "build_request", build)
         sent = await run.request(target, client, request_spec())
     assert [unsent._budget_request_slot, sent._budget_request_slot] == [0, 1]
@@ -503,6 +506,8 @@ async def test_endpoint_attempt_failure_refunds_without_committing_a_slot(infere
         assert run.reserve_offer(target.name)
         options = {"budget_reserved": True, "admission_deadline": time.monotonic() + 10}
     async with LLMClient(target, config) as client:
+        if not guarded:
+            monkeypatch.setattr(client, "_supports_rate_limit_control", False)
         record = await run.request(target, client, request_spec(), **options)
     assert record.status == "failed"
     assert record.error == "request could not be prepared (ValueError)"
@@ -513,6 +518,26 @@ async def test_endpoint_attempt_failure_refunds_without_committing_a_slot(infere
     condition = next(iter(run.conditions.values()))
     assert condition["started"] == condition["running"] == 0
     assert_reconciles(run, inference_posts)
+
+
+async def test_rate_limit_guarded_preparation_failure_and_cooldown_refusal_do_not_charge_budget(inference_posts, monkeypatch):
+    config = configuration()
+    events = []
+    run = runner._Run(config, events.append, None)
+    target = config.targets[0]
+    async with LLMClient(target, config) as client:
+        build = client._client.build_request
+        monkeypatch.setattr(client._client, "build_request",
+                            lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("local preparation failed")))
+        failed = await run.request(target, client, request_spec())
+        assert failed is not None and failed.sent is False and failed._budget_request_slot is None
+        monkeypatch.setattr(client._client, "build_request", build)
+        run.rate_limit_until[target.name] = time.monotonic() + 10
+        refused = await run.request(target, client, request_spec(), deadline_override=time.monotonic() + 0.02)
+        assert refused is None
+    assert not [event for event in events if event["event"] == "request_started"]
+    counts = assert_reconciles(run, inference_posts)
+    assert counts["sent"] == counts["budget_counted"] == counts["budget_counted_unsent"] == 0
 
 
 @pytest.mark.usefixtures("local_tokenizer")
