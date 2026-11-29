@@ -191,11 +191,11 @@ def test_a25_budget_free_mosaic_uses_slots_not_unused_budget_and_eviction_summar
 const counts={available:true,complete:true,sent:501,budget_counted:501,budget_counted_unsent:0,budget_exempt:0,saved_observations:500,budget_exempt_by_reason:{},targets:{}};
 const records=[{slot:500,status:'running',scenario:'warm',target:'local'}];
 state.detail={id:'live',live_request_summary:{evicted:500,statuses:{completed:499,running:1}}};
-state.mosaicPage=0;state.mosaicFollow=false;
+runViewState.mosaicPage=0;runViewState.mosaicFollow=false;
 let markup=renderMosaic(records,{budget:null,live:true,requestCounts:counts});
 assert.match(markup,/Earlier request evidence was evicted/);assert.match(markup,/500 earlier requests/);
 assert.doesNotMatch(markup,/request-spot|Unused/);
-state.mosaicPage=2;markup=renderMosaic(records,{budget:null,live:true,requestCounts:{...counts,budget_counted:999}});
+runViewState.mosaicPage=2;markup=renderMosaic(records,{budget:null,live:true,requestCounts:{...counts,budget_counted:999}});
 assert.match(markup,/1 in live window/);
 assert.equal((markup.match(/class="request-spot /g)||[]).length,1);
 assert.match(markup,/data-live-slot="500"[^>]*tabindex="0"/);

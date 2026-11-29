@@ -167,7 +167,7 @@ const check=(target,id,status)=>({target,id,status,title:id,required:true,summar
 const report={checks:[check('local','access','pass'),check('staging <b>','access','fail'),
  check('local','tools','skipped'),check('local','json','skipped'),check('local','baseline','fail')],
  manifest:{config},requests:[]};
-state.detail={report};state.selectedCheck='staging <b>:access';
+state.detail={report};runViewState.selectedCheck='staging <b>:access';
 const markup=renderChecks(report);
 assert.match(markup,/data-check="local:access"/);assert.match(markup,/data-check="staging &lt;b&gt;:access"/);
 assert.doesNotMatch(markup,/result-check-strip/);
@@ -179,7 +179,7 @@ let focused=false;
 nodes['.check-detail h2']={setAttribute(){},focus(){focused=true;}};
 const clicked={dataset:{check:'local:access'},closest:q=>q==='.result-check-strip'?{}:null};
 await listeners.click({target:{closest:q=>q==='[data-check]'?clicked:null}});
-assert.equal(state.selectedCheck,'local:access');assert.equal(selected.target,'local');
+assert.equal(runViewState.selectedCheck,'local:access');assert.equal(selected.target,'local');
 assert.match(nodes['#result-content'].innerHTML,/Evidence for local/);assert(focused);
 """)
 

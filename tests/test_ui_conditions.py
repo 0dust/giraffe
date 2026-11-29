@@ -154,14 +154,14 @@ def test_partial_unknown_upper_bound_and_failed_counts_are_honest_in_dialog():
 def test_card_request_focus_does_not_pause_individual_request_mosaic_following():
     run_render_checks(r"""
 const records=[{slot:0,status:'completed'},{slot:240,status:'running'}];
-state.mosaicPage=0;state.mosaicFollow=true;state.mosaicAutoFocus=null;
+runViewState.mosaicPage=0;runViewState.mosaicFollow=true;runViewState.mosaicAutoFocus=null;
 document.activeElement={dataset:{liveSlot:'0'},closest:q=>q==='.condition-requests'?{}:null};
 renderMosaic(records,{live:true,budget:600});
-assert.equal(state.mosaicFollow,true);assert.equal(state.mosaicPage,1);
-state.mosaicPage=0;state.mosaicFollow=true;
+assert.equal(runViewState.mosaicFollow,true);assert.equal(runViewState.mosaicPage,1);
+runViewState.mosaicPage=0;runViewState.mosaicFollow=true;
 document.activeElement={dataset:{liveSlot:'0'},closest:q=>q==='.request-mosaic'?{}:null};
 renderMosaic(records,{live:true,budget:600});
-assert.equal(state.mosaicFollow,false);assert.equal(state.mosaicPage,0);
+assert.equal(runViewState.mosaicFollow,false);assert.equal(runViewState.mosaicPage,0);
 """)
 
 
@@ -187,7 +187,7 @@ for(const terminal of ['completed','failed','cancelled','interrupted','error']){
   assert.equal(document.body.getAnimations({subtree:true}).length,0);assert.equal(state.active,null);assert($('#active-run-link').hidden);assert.equal($('#active-run-link').innerHTML,'');assert.doesNotMatch(document.title,/In progress/);assert(!$('#request-dialog').open);
   renderDetail();assert.equal($$('.is-entering').length,0);
   // Fresh saved view, including malformed unfinished evidence.
-  state.enteredRun=null;state.mosaicAnimated=null;state.liveRendered=null;renderDetail();
+  state.enteredRun=null;runViewState.mosaicAnimated=null;state.liveRendered=null;renderDetail();
   for(const name of ['running','queued','stopping','is-live','is-landing'])assert.equal($$('.'+name).length,0);
   renderDetail();assert.equal($$('.is-entering').length,0);
 }

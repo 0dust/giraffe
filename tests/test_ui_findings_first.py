@@ -143,12 +143,12 @@ def test_comparison_summary_evidence_links_clear_filters_and_reveal_the_metric_s
         ]}]}
     run_render_checks("const value=" + json.dumps(_api_report(value)) + ";" + r"""
 (async()=>{
-detail(value);chooseReportTab('performance');state.comparisonFilter='without_warnings';state.comparisonCheck='other';renderDetail();
+detail(value);chooseReportTab('performance');runViewState.comparisonFilter='without_warnings';runViewState.comparisonCheck='other';renderDetail();
 const evidence=$('.comparison-summary [data-comparison-summary-section="timing"]');assert(evidence);
 assert.equal(evidence.getAttribute('href'),'#runs/saved-run/results/timing');
 await listeners.click({target:evidence,preventDefault(){}});
 await route();
-assert.equal(state.comparisonFilter,'all');assert.equal(state.comparisonCheck,'all');
+assert.equal(runViewState.comparisonFilter,'all');assert.equal(runViewState.comparisonCheck,'all');
 assert.equal(reportView.tab,'results');assert($('#report-baseline-reference').open);
 assert.match($('#results-timing').textContent,/Too few samples/);
 assert.equal(document.activeElement,$('#results-comparison-metric-0-1'));
@@ -198,13 +198,13 @@ def test_comparison_summary_load_metrics_reveal_their_category(
                                   "withLoadTest": with_load_test}) + ";value.performance=performanceFixture();" + r"""
 (async()=>{
 detail(value);chooseReportTab(expected.tab);
-state.comparisonFilter='without_warnings';state.comparisonCheck='other';renderDetail();
+runViewState.comparisonFilter='without_warnings';runViewState.comparisonCheck='other';renderDetail();
 $('#report-baseline-reference').open=false;$('.comparison-summary-details').open=true;
 assert.equal(Boolean($('#results-load-acceptance')),expected.withLoadTest);
 const action=$('[data-comparison-summary-evidence="'+expected.id+'"]');assert(action);
 await listeners.click({target:action,preventDefault(){}});await route();
 const destination=$('#results-'+expected.id);assert(destination);
-assert.equal(state.comparisonFilter,'all');assert.equal(state.comparisonCheck,'all');
+assert.equal(runViewState.comparisonFilter,'all');assert.equal(runViewState.comparisonCheck,'all');
 assert.equal(reportView.tab,'results');
 assert($('#report-baseline-reference').open,'metric navigation must open the comparison disclosure');
 assert.equal(destination.closest('details:not([open])'),null,'metric evidence must be revealed');

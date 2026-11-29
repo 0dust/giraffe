@@ -164,7 +164,7 @@ def test_browser_load_acceptance_preserves_loss_or_missing_evidence_under_filter
 const value=VALUE,missing=MISSING;
 state.detail={report:value};
 for(const filter of ['all','with_warnings','without_warnings']){
-  state.comparisonFilter=filter;state.comparisonCheck='correctness';
+  runViewState.comparisonFilter=filter;runViewState.comparisonCheck='correctness';
   const html=renderComparison(value);
   assert.match(html,/id="results-load-acceptance"/);
   assert.match(html,/Tested load acceptance/);

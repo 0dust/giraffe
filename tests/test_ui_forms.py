@@ -660,7 +660,7 @@ const target={{target:'local',status:'pass',comparisons:[],
   traffic_capacity:{{status:'pass',reason:'Both rates remained acceptable.',
     stages:[{{rate_rps:10,status:'pass'}},{{rate_rps:20,status:'pass'}}]}}}};
 const report={{checks:[],baseline:{{run_id:'before',status:'pass',targets:[target]}}}};
-state.comparisonFilter='all';
+runViewState.comparisonFilter='all';
 let markup=renderComparison(report);
 assert.match(markup,/Tested arrival capacity/);
 assert(markup.includes('10 req/s'));assert(markup.includes('20 req/s'));
