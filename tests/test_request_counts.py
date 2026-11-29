@@ -6,7 +6,7 @@ import time
 import httpx
 import pytest
 
-from giraffe import runner
+from giraffe import runner, states
 from giraffe.client import LLMClient
 from giraffe.models import RequestSpec, RunConfig, Target
 
@@ -410,7 +410,7 @@ async def test_unsent_pool_lane_wait_ends_its_original_tile(inference_posts, mon
                     run.stop.set()
                 elif cause == "memory":
                     run.memory_limit_reached = True
-                    run.memory_stop_reason = run.reason = "memory limit reached"
+                    run._latch_stop(states.STOP_KIND_MEMORY, "memory limit reached")
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
