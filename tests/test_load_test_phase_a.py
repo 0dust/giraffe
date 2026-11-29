@@ -1207,3 +1207,12 @@ async def test_extension_honors_existing_stops(stop, monkeypatch):
     assert point["cut_short"]
     assert point["window_extension"]["sending_seconds"] > .05
     assert f"It stopped early: {point['window_reason']}." in point["reason"]
+
+
+def test_load_refusal_count_ignores_unrecorded_refusal():
+    c = config()
+    records = [record().model_copy(update={"id": str(index), "score": False, "refused": refused})
+               for index, refused in enumerate((None, True))]
+    assert records[0].refused is None
+    _, g = group_fixture(c, records)
+    assert g["refused"] == 1

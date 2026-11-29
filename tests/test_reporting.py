@@ -19,6 +19,7 @@ def make_report(run_id: str = "current", *, latency: float = 100, count: int = 8
         max_stream_gap_ms=latency / 10, output_tokens=10, output_chars=2, output="42",
         reasoning="computed", reasoning_tokens=1, stream_terminated=True, finish_reason="stop", valid=True,
         score=True, score_message="Exact answer matched", input_chars=30, requested_max_tokens=128,
+        client_preparation_ms=0.4,  # The live client times preparation on every request.
     ) for index in range(count)]
     return RunReport(
         run_id=run_id, started_at="2026-10-04T10:00:00Z", finished_at="2026-10-04T10:00:01Z",
@@ -603,7 +604,8 @@ def test_dead_endpoint_headline_and_bounded_html_keep_complete_json(tmp_path):
     print(f"dead endpoint HTML bytes: {html_path.stat().st_size}")
     assert "Could not connect to http://localhost:8000 (ConnectError); no checks could run" in html
     assert "highest tested acceptable arrival rate" not in html
-    assert html_path.stat().st_size < 60_000
+    # Bounded far below the ~256 KB the omitted prompts would add; realistic records carry client_preparation_ms.
+    assert html_path.stat().st_size < 61_000
     assert 'href="report.json"' in html
     saved = RunReport.model_validate_json(json_path.read_text())
     assert saved.requests[0].evaluation == report.requests[0].evaluation

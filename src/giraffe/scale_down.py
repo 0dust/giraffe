@@ -144,7 +144,7 @@ def _bracket(event: ScaleDownLifecycleFact, history: _History) -> tuple[float, f
 def _answer_started(record: RequestRecord, evidence: ScaleDownEvidence) -> float | None:
     observed = evidence.answer_started_ms.get(record.id)
     if (observed is None or record.timing_start_ms is None or not record.stream
-            or record.answer_chars <= 0 or record.read_timestamps_truncated
+            or not record.answer_chars or record.read_timestamps_truncated
             or not record.answer_read_timestamps_ms):
         return None
     # The parser may discover inline reasoning only when the closing tag arrives.

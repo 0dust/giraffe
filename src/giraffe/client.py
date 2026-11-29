@@ -28,7 +28,7 @@ from . import states
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
+from giraffe.models import EMPTY_RESPONSE_EVIDENCE, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup
 
@@ -683,7 +683,8 @@ class LLMClient:
             id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
             scenario=spec.scenario, check_ids=spec.check_ids,
             started_at=datetime.now(timezone.utc).isoformat(), status="failed", sent=False,
-            input_chars=spec.input_chars, requested_max_tokens=budget, stream=stream, answer_reads=0,
+            input_chars=spec.input_chars, requested_max_tokens=budget, stream=stream,
+            **EMPTY_RESPONSE_EVIDENCE,
             timing_schema=1, first_token_reason=(
                 "No qualifying streamed generated-content event was observed." if stream else
                 "Non-streamed replies do not provide first-token arrival timing."),

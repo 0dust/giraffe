@@ -42,6 +42,7 @@ from .local_tokenizer import TokenizerUnavailable
 from .resources import PhaseSampler, SAMPLING, peak_rss_bytes
 from .timing import TimingHealth, configured_metrics, exceeded_unfinished, qualified_violations, run_quality
 from .models import (
+    EMPTY_RESPONSE_EVIDENCE,
     INTERNAL_CHECK_NAMES as CHECK_NAMES, CHECK_NAMES as PUBLIC_CHECK_NAMES,
     CORE_CHECKS, CheckResult, Limits, RequestRecord, RequestSpec, RunConfig, RunReport, Target,
     SHARED_BASELINE_EXCLUDED_WORKLOADS, overall_status, required_concurrency,
@@ -1186,6 +1187,8 @@ class _Run:
                     scenario=spec.scenario, check_ids=spec.check_ids, started_at=_now(),
                     status="failed", sent=False, valid=False, error=f"request could not be prepared ({kind})",
                     input_chars=spec.input_chars, requested_max_tokens=output_cap, stream=spec.stream,
+                    # Like client_wait_ms, client_preparation_ms stays unrecorded: the runner did not time it.
+                    **EMPTY_RESPONSE_EVIDENCE,
                 )
 
             def emit_start():
@@ -1350,6 +1353,7 @@ class _Run:
                         error="run cancelled" if isinstance(exc, asyncio.CancelledError)
                         else (states.STOP_MAX_DURATION if run_deadline_expired else "request deadline exceeded"), elapsed_ms=(time.monotonic()-started)*1000,
                         input_chars=spec.input_chars, requested_max_tokens=output_cap, stream=spec.stream,
+                        **EMPTY_RESPONSE_EVIDENCE,
                     )
             except Exception as exc:
                 if token is None:
@@ -1366,6 +1370,7 @@ class _Run:
                         status="failed", sent=sent, error=f"client failure ({type(exc).__name__})",
                         elapsed_ms=(time.monotonic()-started)*1000,
                         input_chars=spec.input_chars, requested_max_tokens=output_cap,
+                        **EMPTY_RESPONSE_EVIDENCE,
                     )
             finally:
                 _transport_sent_callback.reset(sent_observer_token)
@@ -2355,7 +2360,7 @@ def _missing_timing(records, limits):
         if limits.first_output_ms is not None and record.first_output_ms is None:
             missing.add("first_output_ms")
         if (limits.stream_gap_ms is not None and record.stream_gap_applicable
-                and (not record.stream or record.max_stream_gap_ms is None or record.answer_reads < 2)):
+                and (not record.stream or record.max_stream_gap_ms is None or (record.answer_reads or 0) < 2)):
             missing.add("stream_gap_ms")
         if (limits.min_output_tokens_per_second is not None
                 and record.output_tokens != 1 and record.generation_tokens_per_second is None):

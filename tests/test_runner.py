@@ -83,7 +83,7 @@ class FakeClient:
             input_chars=spec.input_chars, elapsed_ms=elapsed, stream_end_ms=elapsed if status == "completed" else None,
             first_output_ms=first_output, last_output_ms=first_output + 2,
             answer_chunks=(spec.cancel_after_chunks or 2) if spec.stream else 0,
-            answer_reads=2 if spec.stream else 0, first_read_answer_chars=max(1, len(output)//2),
+            answer_reads=2 if spec.stream else 0, answer_chars=len(output), first_read_answer_chars=max(1, len(output)//2),
             chunks=2, stream=spec.stream, stream_terminated=True,
             finish_reason=None if status == "cancelled" else "stop",
             termination_reason=termination_reason,

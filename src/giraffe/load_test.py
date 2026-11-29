@@ -1361,7 +1361,7 @@ def measurements(run, target, settings, point, records, shape):
         error_percent=(len(failed) + len(timed_out)) / denominator * 100 if denominator else 0,
         scored=len(scored),
         correct=sum(r.score is True for r in scored),
-        refused=sum(r.score is False and r.refused for r in scored),
+        refused=sum(r.score is False and r.refused is True for r in scored),
         unscored=len(valid) - len(scored),
         correct_percent=sum(r.score is True for r in scored) / len(scored) * 100
         if scored

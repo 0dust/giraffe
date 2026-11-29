@@ -57,6 +57,9 @@ class TimeoutWatch:
         if deadline is None:
             return None
         source = record.deadline_source
+        if source is None:
+            # An unrecorded origin (older evidence) is never guessed as 'run'.
+            return None
         group_key = (record.target, deadline, source)
         check = getattr(record, "timeout_check", None)
         setting = getattr(record, "timeout_setting", None) or (
@@ -84,7 +87,7 @@ class TimeoutWatch:
                 fixtures = group.setdefault("fixture_settings", [])
                 if fixture not in fixtures:
                     fixtures.append(deepcopy(fixture))
-            answer = record.answer_chars > 0 or record.first_output_ms is not None
+            answer = bool(record.answer_chars) or record.first_output_ms is not None
             reasoning = (bool(record.reasoning) or record.first_reasoning_ms is not None
                          or bool(record.reasoning_tokens))
             group["answer_started" if answer else "reasoning_only" if reasoning else "no_output"] += 1

@@ -47,7 +47,7 @@ def _tokens(records: list[RequestRecord]) -> tuple[int, int]:
 def _has_streamed_answer(record: RequestRecord) -> bool:
     # Retained usage can contradict text classified as answer during the stream.
     return (record.stream and record.output_tokens != 0 and record.completion_tokens != 0
-            and record.answer_reads >= 2 and record.answer_chunks >= 2)
+            and (record.answer_reads or 0) >= 2 and record.answer_chunks >= 2)
 
 
 def _first(record: RequestRecord) -> float | None:
@@ -511,7 +511,7 @@ def _fairness(observation, window, users, records, criteria, health, lag, timing
 def _cancellation(window, records, criteria, health, lag, timing_threshold, delays):
     triggered = [r for r in records if r.workload.get("cancellation_role") == "selected"
                  and r.status == "cancelled" and r.intentional and r.termination_reason == "generation_chunk_limit"
-                 and r.generation_chunks > 0 and r.finish_reason is None
+                 and (r.generation_chunks or 0) > 0 and r.finish_reason is None
                  and r.client_cancelled_ms is not None and r.client_cancelled_at_ns is not None
                  and 0 <= r.client_cancelled_ms <= r.elapsed_ms]
     cancelled = [r for r in triggered if r.timing_start_ms is not None

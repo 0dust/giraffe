@@ -67,7 +67,7 @@ def performance(observation, records, stats):
     result.update(
         kind=observation.get("kind", "correctness"),
         configured_concurrency=observation.get("configured_concurrency"),
-        achieved_request_overlap=max((r.overlap for r in records), default=0),
+        achieved_request_overlap=max((r.overlap for r in records if r.overlap is not None), default=0),
         planned_conversations=observation.get("planned_sessions", len(sessions)),
         started_conversations=len(sessions),
         completed_conversations=sum(row["conversation_completed"] for row in users),

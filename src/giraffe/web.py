@@ -585,7 +585,7 @@ def _track_live_request(job: dict, event: dict, max_requests: int | None, *, sou
                    "scenario": event.get("scenario"), "condition_id": event.get("condition_id"),
                    "fixture_id": event.get("fixture_id")}
     elif event.get("request"):
-        request = {**event["request"], "slot": slot, "intentional": event.get("intentional", False)}
+        request = {**event["request"], "slot": slot, "intentional": event.get("intentional")}
     else:
         return
     if isinstance(event.get("user"), dict):
@@ -1134,7 +1134,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     "request_slot": value.get("request_slot"), "budget_request_slot": budget_slot,
                                     "request_budget_exempt": value.get("budget_exempt", False),
                                     "request": request,
-                                    "intentional": record.get("intentional", False),
+                                    "intentional": record.get("intentional"),
                                     **{key: record.get(key) for key in (
                                         "input_chars", "requested_max_tokens", "requested_input_tokens")}},
                                     cached["config"].get("max_requests"), source="replay")

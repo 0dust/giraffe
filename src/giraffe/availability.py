@@ -459,6 +459,8 @@ def pace(key, row, f):
     if code == "single_read":
         return Explanation("endpoint_unsupported", f"{count}/{m} answers arrived in a single network read (streaming is buffered by the server or a proxy), leaving no first-to-last interval.",
                            "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
+    if code == "reads_unrecorded":
+        return Explanation("data_missing", f"Answer network reads were not recorded on {count}/{m} replies (the report predates read counting).", "Rerun with a current Giraffe version.")
     if code == "no_timing":
         return Explanation("data_missing", f"First/last answer times were not recorded on {count}/{m} replies.", "Rerun with a current Giraffe version.")
     if code == "tool_call":

@@ -9,6 +9,7 @@ from fractions import Fraction
 from functools import cached_property
 import math
 import re
+from types import MappingProxyType
 from typing import Annotated, Any, Literal, get_args, get_origin
 from typing_extensions import TypedDict
 
@@ -3169,6 +3170,22 @@ class GatewayResponseEvidence(PersistedModel):
     saturation_percent: float | None = Field(default=None, ge=0, le=100)
 
 
+# None means not recorded (older reports/journals) or not applicable; it is
+# omitted on save so reloading never fabricates an observed value. Live records
+# start from EMPTY_RESPONSE_EVIDENCE instead.
+OPTIONAL_REQUEST_EVIDENCE = (
+    "identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs",
+    "requested_stream_usage", "intentional", "response_body_bytes", "deadline_source",
+    "generation_chunks", "answer_reads", "answer_chars", "first_read_answer_chars",
+    "reasoning_stripped", "refused", "client_preparation_ms", "overlap",
+)
+# Response observations of a live request before any response body is retained.
+EMPTY_RESPONSE_EVIDENCE = MappingProxyType({
+    "response_body_bytes": 0, "generation_chunks": 0, "answer_reads": 0, "answer_chars": 0,
+    "first_read_answer_chars": 0, "refused": False, "reasoning_stripped": False,
+})
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
@@ -3176,7 +3193,7 @@ class RequestRecord(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
-        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage"):
+        for name in OPTIONAL_REQUEST_EVIDENCE:
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -3197,7 +3214,7 @@ class RequestRecord(PersistedModel):
     fixture_id: str
     scenario: str
     condition_id: str | None = None
-    intentional: bool = False
+    intentional: StrictBool | None = None
     check_ids: list[str]
     started_at: str
     status: Literal["completed", "failed", "timeout", "cancelled"]
@@ -3207,10 +3224,10 @@ class RequestRecord(PersistedModel):
         default=None,
         description="Whether inference was sent to the endpoint (including attempts that failed to connect); absent when unrecorded in older reports.",
     )
-    response_body_bytes: int = Field(default=0, ge=0)
+    response_body_bytes: int | None = Field(default=None, ge=0)
     error: str | None = None
     request_timeout_seconds: float | None = None
-    deadline_source: Literal["run", "check", "load"] = "run"
+    deadline_source: Literal["run", "check", "load"] | None = None
     timeout_check: str | None = None
     timeout_setting: str | None = None
     termination_reason: str | None = None
@@ -3236,10 +3253,10 @@ class RequestRecord(PersistedModel):
     first_output_ms: float | None = None
     last_output_ms: float | None = None
     answer_chunks: int = 0
-    generation_chunks: int = 0
-    answer_reads: int = 0
-    answer_chars: int = 0
-    first_read_answer_chars: int = 0
+    generation_chunks: int | None = None
+    answer_reads: int | None = None
+    answer_chars: int | None = None
+    first_read_answer_chars: int | None = None
     first_read_output_tokens: int | None = Field(default=None, strict=True, ge=0)
     last_read_output_tokens: int | None = Field(default=None, strict=True, ge=0)
     read_output_tokens_source: Literal["usage", "logprobs"] | None = None
@@ -3252,14 +3269,14 @@ class RequestRecord(PersistedModel):
     output_chars: int = 0
     output: str = ""
     reasoning: str = ""
-    reasoning_stripped: bool = False
+    reasoning_stripped: StrictBool | None = None
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
     valid: bool = False
     score: bool | None = None
     score_message: str | None = None
-    refused: bool = False
+    refused: StrictBool | None = None
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
     logprob_evidence: LogprobEvidence | None = None
@@ -3288,10 +3305,10 @@ class RequestRecord(PersistedModel):
     completed_ms: float | None = None
     timing_start_ms: float | None = None
     request_body_sent_ms: float | None = None
-    client_preparation_ms: float = 0
+    client_preparation_ms: float | None = None
     scheduled_ms: float | None = None
     client_wait_ms: float | None = None
-    overlap: int = 1
+    overlap: int | None = None
     load_point: dict[str, Any] | None = None
     requested_input_tokens: int | None = None
     requested_output_tokens: int | None = None
@@ -3394,11 +3411,11 @@ class RequestRecord(PersistedModel):
 
     @property
     def stream_gap_applicable(self) -> bool:
-        return not (self.stream and self.answer_reads <= 1 and self.completion_tokens in (1, 2))
+        return not (self.stream and self.answer_reads is not None and self.answer_reads <= 1 and self.completion_tokens in (1, 2))
 
     @property
     def measured_stream_gap(self) -> bool:
-        return self.stream and self.answer_reads >= 2 and self.max_stream_gap_ms is not None
+        return self.stream and (self.answer_reads or 0) >= 2 and self.max_stream_gap_ms is not None
 
     @property
     def generation_pace_reason(self) -> tuple[str, str] | None:
@@ -3413,6 +3430,8 @@ class RequestRecord(PersistedModel):
             return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1:
             return "short_answer", "Reply had one answer token or fewer."
+        if self.answer_reads is None:
+            return "reads_unrecorded", "Answer network reads were not recorded."
         if self.answer_reads < 2:
             return "single_read", "Answer arrived in fewer than two network reads."
         if (self.first_output_ms is None or self.last_output_ms is None
