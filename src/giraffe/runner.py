@@ -19,7 +19,8 @@ from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Literal
+from types import MappingProxyType
+from typing import Callable, Iterable
 
 import httpx
 
@@ -438,8 +439,10 @@ class _Run:
         self.memory_sampling_done = False
         self.rss_at_start_bytes = None
         self.memory_interrupted_checks = set()
-        self.pending_checks: dict[tuple[str, str], Literal["inference", "judging"]] = {
-            (target.name, check): "inference" for target in config.targets for check in config.checks}
+        self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
+            (target.name, check): states.CHECK_PHASE_INFERENCE
+            for target in config.targets for check in config.checks
+        })
         self.judging_pending = any(spec.scorer == "judge" for spec in self.pack_specs)
         self.counts = Counter()
         if config.max_requests is None:
@@ -690,25 +693,70 @@ class _Run:
         self.unfinished[target].update(check for check in checks if not self.memory_limit_reached
                                       or (target, check) in self.memory_interrupted_checks)
 
-    def finish_checks(self, target, checks):
+    @property
+    def check_phases(self) -> MappingProxyType[tuple[str, str], str]:
+        return self._check_phases
+
+    @property
+    def pending_checks(self) -> dict[tuple[str, str], str]:
+        phases = self._check_phases
+        return {key: phase for key, phase in phases.items() if phase != states.CHECK_PHASE_DONE}
+
+    def _set_check_phases(self, updates: Iterable[tuple[str, str, str]]) -> None:
+        current = self._check_phases
+        updated: dict[tuple[str, str], str] | None = None
+        for target, check, phase in updates:
+            key = target, check
+            if key not in current:
+                continue
+            previous = current[key] if updated is None else updated[key]
+            states.check_check_phase_transition(previous, phase)
+            if previous != phase:
+                if updated is None:
+                    updated = current.copy()
+                updated[key] = phase
+        if updated is not None:
+            self._check_phases = MappingProxyType(updated)
+
+    def _set_check_phase(self, target: str, check: str, phase: str) -> None:
+        self._set_check_phases(((target, check, phase),))
+
+    def _finish_updates(self, target: str, checks: Iterable[str]) -> list[tuple[str, str, str]]:
+        current = self._check_phases
+        updates = []
         for check in checks:
             key = target, check
-            if self.judging_pending and check in {"correctness", "capacity", "load"}:
-                if key in self.pending_checks:
-                    self.pending_checks[key] = "judging"
+            if self.judging_pending and check in states.JUDGED_CHECKS:
+                if current.get(key, states.CHECK_PHASE_DONE) != states.CHECK_PHASE_DONE:
+                    updates.append((target, check, states.CHECK_PHASE_JUDGING))
             else:
-                self.pending_checks.pop(key, None)
+                updates.append((target, check, states.CHECK_PHASE_DONE))
+        return updates
+
+    def _retire_watchdog_if_inference_done(self, target: str) -> None:
         if (self.config.unresponsive_after_failures and target not in self._retired_endpoint_watchdogs
-                and not any(name == target and phase == "inference"
+                and not any(name == target and phase == states.CHECK_PHASE_INFERENCE
                             and check != "gpu" and check not in SHARED_BASELINE_EXCLUDED_WORKLOADS
-                            for (name, check), phase in self.pending_checks.items())):
+                            for (name, check), phase in self._check_phases.items())):
             self.retire_endpoint_watchdog(target)
+
+    def finish_checks(self, target, checks):
+        self._set_check_phases(self._finish_updates(target, checks))
+        self._retire_watchdog_if_inference_done(target)
+
+    def finish_judging(self, targets: Iterable[str], checks: Iterable[str]) -> None:
+        targets, checks = tuple(targets), tuple(checks)
+        self.judging_pending = False
+        self._set_check_phases(
+            update for target in targets for update in self._finish_updates(target, checks))
+        for target in targets:
+            self._retire_watchdog_if_inference_done(target)
 
     @contextmanager
     def gateway_limit_phase(self):
         non_inference = SHARED_BASELINE_EXCLUDED_WORKLOADS | {"gpu"}
         restart = self.observations.get(self.config.restart_target, {}).get("restart")
-        if (any(check not in non_inference and phase == "inference"
+        if (any(check not in non_inference and phase == states.CHECK_PHASE_INFERENCE
                 for (_, check), phase in self.pending_checks.items())
                 or any(checks - non_inference for checks in self.unfinished.values())
                 or any(target.get("client_error") for target in self.observations.values())
@@ -2129,7 +2177,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
         gateway_deadline = (run.duration_limit_scope == "gateway"
                             and states.STOP_REASON_KIND.get(run.reason) == states.STOP_KIND_DURATION)
         run.unfinished[target.name].update(check for (name, check), phase in run.pending_checks.items()
-                                           if name == target.name and (phase == "inference" or not gateway_deadline))
+                                           if name == target.name and (phase == states.CHECK_PHASE_INFERENCE or not gateway_deadline))
         raise
     except Exception as exc:
         _target_error(run, target, enabled, exc)
@@ -3617,9 +3665,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
             if row["failed"] != failures[key]:
                 row["failed"] = failures[key]
                 run.emit_condition("condition_finished", row["condition"]["id"], row)
-    run.judging_pending = False
-    for target in config.targets:
-        run.finish_checks(target.name, config.checks)
+    run.finish_judging((target.name for target in config.targets), config.checks)
     consume_samples()
     run.verdict_budget_guidance = _budget_guidance(config)
     checks = [check for target in config.targets for check in _checks(run, target)]
