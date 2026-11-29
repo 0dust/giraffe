@@ -355,7 +355,7 @@ POST `/api/runs/{id}/cancel` includes `result`:
 Server activities are `run_active`, `run_starting`, `run_stopping` and `connection_test_running`.
 The first listed blocker wins. HTTP admission conflicts listed in this table carry `X-Giraffe-Error-Code`
 with the blocking activity code on their 409 responses; other 409s are outside this contract, and existing status and detail text stay the same.
-`recovery` is the background recovery pass, not an HTTP endpoint.
+`recovery` is the background recovery pass, not an HTTP endpoint. It never gets a 409: while any of its blockers is present it skips the pass and keeps the run pending, and the retry loop recovers the run once the server is idle.
 
 | Operation | Ordered blockers |
 | --- | --- |
@@ -367,7 +367,7 @@ with the blocking activity code on their 409 responses; other 409s are outside t
 
 Activity meanings:
 
-- `run_active`: the server holds an active run. This includes the run API state `stopping`: after `POST /api/runs/{id}/cancel` returns `state: stopping` with `terminal: false`, every operation in the table gets 409 `run_active`.
+- `run_active`: the server holds an active run. This includes the run API state `stopping`: after `POST /api/runs/{id}/cancel` returns `state: stopping` with `terminal: false`, every HTTP operation in the table gets 409 `run_active`, and background recovery is deferred until the server is idle.
 - `run_starting`: a run start has been received and is waiting for, or holding, the start lock while it validates and prepares. It is reserved before the start waits behind cleanup or comparison, so a later connection test cannot overtake an earlier start.
 - `run_stopping`: worker wind-down. The server has released the active run, so its API state is already terminal, but the previous run's worker thread is still finishing.
 - `connection_test_running`: a connection test is in flight.
