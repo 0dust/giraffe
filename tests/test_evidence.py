@@ -592,3 +592,42 @@ def test_recovery_rejects_partial_or_invalid_snapshots(snapshot):
     from giraffe.evidence import _recovered_request_counts
     assert _recovered_request_counts([record()], {}, snapshot) == {
         "available": False, "complete": False, "saved_observations": 1}
+
+
+def test_recovery_and_writer_preserve_unknown_sent_status(tmp_path):
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    base = record(0).model_dump(mode="json")
+    base.pop("sent", None)
+    lines = [
+        {"type": "header", "run_id": "legacy", "started_at": "2026-10-01T00:00:00+00:00",
+         "manifest": {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}}},
+        {"type": "record", "record": {**base, "id": "legacy-missing", "http_status": 200, "valid": True}},
+        {"type": "record", "sent": None, "record": {**base, "id": "envelope-null"}},
+        {"type": "record", "sent": "invalid", "record": {**base, "id": "envelope-bad"}},
+        {"type": "record", "sent": True, "record": {**base, "id": "explicit-sent", "sent": True}},
+        {"type": "record", "sent": False, "record": {**base, "id": "explicit-unsent", "status": "failed", "valid": False, "sent": False}},
+    ]
+    (legacy_dir / "evidence.jsonl").write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    recovered = recover_evidence(legacy_dir, {})
+    by_id = {row.id: row for row in recovered.requests}
+    for unknown_id in ("legacy-missing", "envelope-null", "envelope-bad"):
+        assert by_id[unknown_id].sent is None
+        assert "sent" not in by_id[unknown_id].model_dump(mode="json")
+    assert by_id["explicit-sent"].sent is True
+    assert by_id["explicit-unsent"].sent is False
+
+    writer_dir = tmp_path / "writer"
+    writer_dir.mkdir()
+    writer = EvidenceWriter(writer_dir,
+                            {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}},
+                            run_id="writer", started_at="2026-10-01T00:00:00+00:00")
+    try:
+        writer.record_finished(record(10))  # sent defaults to None
+        writer.record_finished(record(11).model_copy(update={"sent": False}))
+    finally:
+        writer.close()
+    written = [json.loads(line) for line in (writer_dir / "evidence.jsonl").read_text().splitlines()
+               if json.loads(line).get("type") == "record"]
+    assert "sent" not in written[0] and "sent" not in written[0]["record"]
+    assert written[1]["sent"] is False and written[1]["record"]["sent"] is False

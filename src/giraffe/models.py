@@ -3163,7 +3163,7 @@ class RequestRecord(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
-        for name in ("identity", "gateway_evidence", "requested_stream_logprobs", "requested_stream_usage"):
+        for name in ("identity", "gateway_evidence", "sent", "requested_stream_logprobs", "requested_stream_usage"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -3189,7 +3189,10 @@ class RequestRecord(PersistedModel):
     started_at: str
     status: Literal["completed", "failed", "timeout", "cancelled"]
     http_status: int | None = None
-    sent: bool = Field(default=False, description="Whether inference was sent to the endpoint (including attempts that failed to connect).")
+    sent: StrictBool | None = Field(
+        default=None,
+        description="Whether inference was sent to the endpoint (including attempts that failed to connect); absent when unrecorded in older reports.",
+    )
     response_body_bytes: int = Field(default=0, ge=0)
     error: str | None = None
     request_timeout_seconds: float | None = None

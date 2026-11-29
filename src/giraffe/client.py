@@ -656,7 +656,7 @@ class LLMClient:
             identity=spec.identity,
             id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
             scenario=spec.scenario, check_ids=spec.check_ids,
-            started_at=datetime.now(timezone.utc).isoformat(), status="failed",
+            started_at=datetime.now(timezone.utc).isoformat(), status="failed", sent=False,
             input_chars=spec.input_chars, requested_max_tokens=budget, stream=stream, answer_reads=0,
             timing_schema=1, first_token_reason=(
                 "No qualifying streamed generated-content event was observed." if stream else

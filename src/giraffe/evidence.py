@@ -186,7 +186,7 @@ class EvidenceWriter:
                         exempt = value._budget_exempt if kind == "record" else False
                         budget_slot = value._budget_request_slot if kind == "record" else None
                         exemption = value._budget_exemption if kind == "record" else None
-                        sent = value.sent if kind == "record" else False
+                        sent = value.sent if kind == "record" else None
                         if kind == "record":
                             non_finite = _has_non_finite(value.model_dump(mode="python"))
                             value = self._retained(value).requests[0].model_dump(mode="json")
@@ -206,7 +206,7 @@ class EvidenceWriter:
                                 if isinstance(value.get(key), str):
                                     value[key] = _without_answer_excerpts(value[key])
                         lines.append(_json_line({"type": kind, **(value if kind == "request_counts_start" else {kind: value}), **({"request_slot": slot} if slot is not None else {}),
-                                                **({"budget_exempt": exempt, "budget_exemption": exemption, "sent": sent, "budget_request_slot": budget_slot} if kind == "record" else {})}, non_finite=non_finite))
+                                                **({"budget_exempt": exempt, "budget_exemption": exemption, **({"sent": sent} if type(sent) is bool else {}), "budget_request_slot": budget_slot} if kind == "record" else {})}, non_finite=non_finite))
                         pending += 1
                     with self._counts_lock:
                         counts_pending = self._counts_dirty
@@ -282,7 +282,8 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                     dropped = max(dropped, int(value["count"]))
                 elif value.get("type") == "record":
                     record = RequestRecord.model_validate(value["record"])
-                    record.sent = value.get("sent", record.sent)
+                    if type(value.get("sent")) is bool:
+                        record.sent = value["sent"]
                     record._budget_exempt = value.get("budget_exempt", False)
                     record._budget_exemption = value.get("budget_exemption")
                     # The journal precedes judging; never infer a judge outcome.

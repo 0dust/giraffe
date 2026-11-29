@@ -1306,6 +1306,101 @@ def test_compact_api_report_keeps_explicit_unsent_record():
     assert _api_report(saved)["requests"][0]["sent"] is False
 
 
+async def test_older_saved_report_preserves_unknown_sent_across_api_detail_download_and_mosaic(tmp_path):
+    from giraffe.storage import write_metadata
+    from tests.test_ux_results import run_render_checks
+
+    configuration = RunConfig.model_validate(config())
+    saved = report(configuration)
+    base = saved.requests[0].model_dump(mode="json")
+    base.pop("sent", None)
+    legacy_row = {**base, "id": "legacy-200", "status": "completed", "valid": True, "http_status": 200}
+    sent_row = {**base, "id": "explicit-sent", "status": "completed", "valid": True, "http_status": 200, "sent": True}
+    unsent_row = {**base, "id": "explicit-unsent", "status": "failed", "valid": False, "http_status": None, "sent": False}
+
+    run_dir = tmp_path / "older-run"
+    run_dir.mkdir()
+    payload = saved.model_dump(mode="json")
+    payload["requests"] = [legacy_row, sent_row, unsent_row]
+    payload["observations"].pop("request_counts", None)
+    (run_dir / "report.json").write_text(json.dumps(payload))
+    write_metadata(run_dir, {
+        "id": "older-run", "state": "completed", "started_at": saved.started_at,
+        "finished_at": saved.finished_at, "config": configuration.model_dump(mode="json"),
+        "targets": [{"name": "local", "model": "tiny", "url": "http://localhost/v1"}],
+    })
+
+    async with browser(tmp_path) as client:
+        detail = (await client.get("/api/runs/older-run")).json()
+        compact = {row["id"]: row for row in detail["report"]["requests"]}
+        assert "sent" not in compact["legacy-200"]
+        assert "sent" not in compact["explicit-sent"]
+        assert compact["explicit-unsent"]["sent"] is False
+
+        legacy_detail = (await client.get("/api/runs/older-run/requests/legacy-200")).json()
+        sent_detail = (await client.get("/api/runs/older-run/requests/explicit-sent")).json()
+        unsent_detail = (await client.get("/api/runs/older-run/requests/explicit-unsent")).json()
+        assert "sent" not in legacy_detail
+        assert sent_detail["sent"] is True
+        assert unsent_detail["sent"] is False
+
+        downloaded = (await client.get("/api/runs/older-run/report.json")).json()
+        by_id = {row["id"]: row for row in downloaded["requests"]}
+        assert "sent" not in by_id["legacy-200"]
+        assert by_id["explicit-sent"]["sent"] is True
+        assert by_id["explicit-unsent"]["sent"] is False
+
+        html = (await client.get("/api/runs/older-run/report.html")).text
+        legacy_block = html.split("Request legacy-200", 1)[1].split("</details></details>", 1)[0]
+        unsent_block = html.split("Request explicit-unsent", 1)[1].split("</details></details>", 1)[0]
+        assert "&quot;sent&quot;" not in legacy_block and '"sent"' not in legacy_block
+        assert "sent" in unsent_block and "false" in unsent_block
+
+    run_render_checks(
+        "state.detail=" + json.dumps(detail) + ";renderDetail();"
+        "const legacy=$('.request-mosaic [data-request=\"legacy-200\"]');"
+        "const sent=$('.request-mosaic [data-request=\"explicit-sent\"]');"
+        "const unsent=$('.request-mosaic [data-request=\"explicit-unsent\"]');"
+        "assert(legacy&&sent&&unsent);"
+        "assert.doesNotMatch(legacy.getAttribute('aria-label'),/not sent/);"
+        "assert.doesNotMatch(sent.getAttribute('aria-label'),/not sent/);"
+        "assert.match(unsent.getAttribute('aria-label'),/not sent/);",
+        dom=True,
+    )
+
+
+async def test_journal_replay_preserves_unknown_sent_without_fabricating_false(tmp_path):
+    from datetime import datetime, timezone
+    import socket
+    from giraffe.storage import write_metadata
+
+    configuration = RunConfig.model_validate(config(max_requests=4))
+    saved = report(configuration)
+    base = saved.requests[0].model_dump(mode="json")
+    base.pop("sent", None)
+    run_dir = tmp_path / "replay-unknown-sent"
+    now = datetime.now(timezone.utc).isoformat()
+    write_metadata(run_dir, {
+        "id": "replay-unknown-sent", "state": "running", "started_at": now,
+        "heartbeat_at": now, "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+        "config": configuration.model_dump(mode="json"),
+        "targets": [{"name": "local", "model": "tiny", "url": "http://localhost/v1"}],
+    })
+    lines = [
+        {"type": "header", "manifest": {"config": configuration.model_dump(mode="json")}},
+        {"type": "record", "budget_request_slot": 0, "record": {**base, "id": "legacy-journal"}},
+        {"type": "record", "budget_request_slot": 1, "sent": None, "record": {**base, "id": "null-journal", "sent": None}},
+        {"type": "record", "budget_request_slot": 2, "sent": False, "record": {**base, "id": "unsent-journal", "status": "failed", "valid": False, "sent": False}},
+    ]
+    (run_dir / "evidence.jsonl").write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    async with browser(tmp_path) as client:
+        detail = (await client.get("/api/runs/replay-unknown-sent")).json()
+    by_id = {row["id"]: row for row in detail["live_requests"]}
+    assert "sent" not in by_id["legacy-journal"]
+    assert "sent" not in by_id["null-journal"]
+    assert by_id["unsent-journal"]["sent"] is False
+
+
 async def test_web_counts_validate_once_at_ingest_and_not_on_polls(tmp_path, monkeypatch):
     from giraffe import web
     ready = threading.Event()

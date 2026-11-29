@@ -552,3 +552,16 @@ async def test_arrival_stop_observer_preserves_partial_accounting_without_flat_c
     assert len(traffic_records(report)) == point["dispatched"] <= 3
     counts = report.observations["request_counts"]
     assert counts["sent"] == counts["budget_counted"] - counts["budget_counted_unsent"] + counts["budget_exempt"]
+
+
+async def test_client_execute_records_explicit_boolean_sent_on_failure_and_dispatch(inference_posts, monkeypatch):
+    config = RunConfig(targets=[Target(name="local", url="http://local/v1", model="tiny")],
+                       checks=["access"], stream=False)
+    target = config.targets[0]
+    async with LLMClient(target, config) as client:
+        dispatched = await client.execute(request_spec())
+        monkeypatch.setattr(client._client, "build_request",
+                            lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("bad request")))
+        unsent = await client.execute(request_spec())
+    assert dispatched.sent is True and dispatched.model_dump(mode="json")["sent"] is True
+    assert unsent.sent is False and unsent.model_dump(mode="json")["sent"] is False

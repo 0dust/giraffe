@@ -379,3 +379,34 @@ def test_known_request_counts_requires_explicit_strict_complete_shape():
         assert known_request_counts(value) is None
     for field in valid:
         assert known_request_counts({key: value for key, value in valid.items() if key != field}) is None
+
+
+def test_request_record_preserves_unknown_sent_distinct_from_explicit_booleans():
+    import json
+    from giraffe.models import RequestRecord
+
+    base = dict(
+        id="req-1", target="local", fixture_id="f1", scenario="initial",
+        check_ids=["access"], started_at="2026-10-01T00:00:00+00:00",
+        status="completed", http_status=200, valid=True,
+    )
+    legacy = RequestRecord.model_validate(base)
+    assert legacy.sent is None
+    assert "sent" not in legacy.model_dump(mode="json")
+    assert "sent" not in json.loads(legacy.model_dump_json())
+    assert "sent" not in legacy.model_dump(exclude_defaults=True)
+
+    explicit_none = RequestRecord.model_validate({**base, "sent": None})
+    assert explicit_none.sent is None
+    assert "sent" not in explicit_none.model_dump(mode="json")
+
+    for expected in (True, False):
+        explicit = RequestRecord.model_validate({**base, "sent": expected})
+        assert explicit.sent is expected
+        assert explicit.model_dump(mode="json")["sent"] is expected
+        assert json.loads(explicit.model_dump_json())["sent"] is expected
+        assert explicit.model_dump(exclude_defaults=True)["sent"] is expected
+
+    for invalid in ("false", "true", 0, 1):
+        with pytest.raises(ValidationError):
+            RequestRecord.model_validate({**base, "sent": invalid})

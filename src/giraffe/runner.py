@@ -1022,7 +1022,7 @@ class _Run:
                 return RequestRecord(
                     id=uuid.uuid4().hex, target=target.name, fixture_id=spec.fixture_id,
                     scenario=spec.scenario, check_ids=spec.check_ids, started_at=_now(),
-                    status="failed", valid=False, error=f"request could not be prepared ({kind})",
+                    status="failed", sent=False, valid=False, error=f"request could not be prepared ({kind})",
                     input_chars=spec.input_chars, requested_max_tokens=output_cap, stream=spec.stream,
                 )
 
@@ -1182,6 +1182,7 @@ class _Run:
                         id=uuid.uuid4().hex, target=target.name, fixture_id=spec.fixture_id,
                         scenario=spec.scenario, check_ids=spec.check_ids, started_at=started_at,
                         status="cancelled" if isinstance(exc, asyncio.CancelledError) or run_deadline_expired else "timeout",
+                        sent=sent,
                         error="run cancelled" if isinstance(exc, asyncio.CancelledError)
                         else (states.STOP_MAX_DURATION if run_deadline_expired else "request deadline exceeded"), elapsed_ms=(time.monotonic()-started)*1000,
                         input_chars=spec.input_chars, requested_max_tokens=output_cap, stream=spec.stream,
@@ -1198,7 +1199,7 @@ class _Run:
                     record = RequestRecord(
                         id=uuid.uuid4().hex, target=target.name, fixture_id=spec.fixture_id,
                         scenario=spec.scenario, check_ids=spec.check_ids, started_at=started_at,
-                        status="failed", error=f"client failure ({type(exc).__name__})",
+                        status="failed", sent=sent, error=f"client failure ({type(exc).__name__})",
                         elapsed_ms=(time.monotonic()-started)*1000,
                         input_chars=spec.input_chars, requested_max_tokens=output_cap,
                     )

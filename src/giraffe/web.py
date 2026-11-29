@@ -888,7 +888,7 @@ def _api_report(report: RunReport) -> dict:
         result["observations"]["request_counts"] = counts
     result.update(request_counts=counts, requests_compact=True,
                   requests=[{**row.model_dump(mode="json", include=fields, exclude_defaults=True),
-                             "valid": row.valid, **({"sent": False} if not row.sent else {}),
+                             "valid": row.valid, **({"sent": False} if row.sent is False else {}),
                              "elapsed_ms": row.elapsed_ms, "output_chars": row.output_chars,
                              "generation_tokens_per_second": row.generation_tokens_per_second}
                             for row in report.requests])
@@ -1092,7 +1092,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                             if isinstance(record, dict) and record.get("status") in {"completed", "failed", "timeout", "cancelled"}:
                                 # Explicit measurement allowlist: journal records can contain full responses.
                                 request = {key: record[key] for key in (
-                                    "id", "target", "fixture_id", "scenario", "condition_id", "intentional", "sent",
+                                    "id", "target", "fixture_id", "scenario", "condition_id", "intentional",
                                     "status", "valid", "score", "elapsed_ms", "first_output_ms", "check_ids",
                                     "http_status", "request_timeout_seconds", "termination_reason",
                                     "termination_limit_seconds", "started_at", "dispatch_ms", "completed_ms",
@@ -1105,6 +1105,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     "input_chars", "requested_max_tokens", "requested_input_tokens") if key in record}
                                 if type(value.get("sent")) is bool:
                                     request["sent"] = value["sent"]
+                                elif type(record.get("sent")) is bool:
+                                    request["sent"] = record["sent"]
                                 budget_slot = value.get("budget_request_slot")
                                 if (value.get("budget_exempt") or not isinstance(budget_slot, int)
                                         or isinstance(budget_slot, bool) or budget_slot < 0):
