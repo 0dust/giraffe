@@ -92,6 +92,25 @@ After the server gives up recovering a run, `giraffe report <run-dir> --html` ca
 The API reports `error` for a completed run whose saved report is unreadable. This does not rewrite `.web.json`.
 Repeated writes of the same run state are allowed.
 
+### Error kinds
+
+Every writer of `.web.json` `error` also sets `error_kind`, so reconciliation never matches on message text. Internal; not part of `giraffe states`.
+
+| Kind | Written when |
+| --- | --- |
+| `recovery_failed` | An evidence recovery attempt failed |
+| `writer_stopped` | The owning process died before a report was saved |
+| `server_stopped` | The local server stopped mid-run |
+| `status_unsaved` | The final status could not be saved |
+| `html_export` | `report.html` failed; `report.json` is complete |
+| `report_cleanup` | Cleanup after publishing failed; `report.json` is complete |
+| `report_unsaved` | `report.json` failed and `summary.json` was written |
+| `run_failed` | The run raised before export |
+| `finalization_failed` | Server finalization raised |
+| `abort_reason` | A recovered report's stop reason is shown as the error |
+
+Reconciliation derives state from the files on disk. A valid `report.json` clears the recovery keys `recovery_attempts` and `recovery_retry_at`, and clears `error`, `error_id` and `error_kind` for `recovery_failed`, `writer_stopped`, `server_stopped`, `status_unsaved` and `report_unsaved`, and for `html_export` once `report.html` exists. An intact `evidence.jsonl` keeps the run recoverable even when `summary.json` exists; any other `error` row (for example a given-up recovery) stays `error` until recovered explicitly.
+
 ## Stop reasons
 
 | Value | Meaning | Terminal? |

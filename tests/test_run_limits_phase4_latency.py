@@ -64,29 +64,30 @@ def test_cold_start_excludes_entire_run():
 
 
 def test_write_report_persists_summary_without_replacing_web_metadata(tmp_path):
-    (tmp_path / ".web.json").write_text(json.dumps({"state": "running", "resources": {"rss": 123}}))
+    (tmp_path / ".web.json").write_text(json.dumps({"id": tmp_path.name, "state": "running", "resources": {"rss": 123}}))
     current = report()
     write_report(current, tmp_path)
     metadata = json.loads((tmp_path / ".web.json").read_text())
     assert metadata["state"] == "running"
     assert metadata["resources"] == {"rss": 123}
     assert metadata["latency_summary"] == latency_summary(current)
-    # A CLI run has no existing web metadata.
+    # A directory without its own metadata (or a baseline) never gains .web.json.
     write_report(current, tmp_path / "cli")
-    assert json.loads((tmp_path / "cli/.web.json").read_text())["latency_summary"] == latency_summary(current)
+    assert not (tmp_path / "cli/.web.json").exists()
 
 
 def test_summary_write_failure_keeps_complete_report_and_saves_warning(tmp_path, monkeypatch):
     import giraffe.reporting as reporting
 
-    original = reporting.update_metadata
+    original = reporting.update_own_metadata
+    (tmp_path / ".web.json").write_text(json.dumps({"id": tmp_path.name}))
 
     def fail_metadata(directory, changes):
         if "latency_summary" in changes:
             raise OSError(errno.ENOSPC, "sensitive filesystem path")
         return original(directory, changes)
 
-    monkeypatch.setattr(reporting, "update_metadata", fail_metadata)
+    monkeypatch.setattr(reporting, "update_own_metadata", fail_metadata)
     current = report()
     json_path, _ = write_report(current, tmp_path)
     expected = "Latency summary could not be saved: disk full"

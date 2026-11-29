@@ -104,7 +104,8 @@ async def test_summary_only_export_failure_keeps_stop_outcome(tmp_path, client, 
         row = (await api.get("/api/runs")).json()["runs"][0]
         summary = json.loads((tmp_path / identifier / "summary.json").read_text())
         metadata = json.loads((tmp_path / identifier / ".web.json").read_text())
-        assert detail["state"] == "error" and detail["report"] is None
+        # The journal is intact, so the run stays recoverable beside summary.json (F14, #223).
+        assert detail["state"] == "interrupted" and detail["recoverable"] and detail["report"] is None
         for surface in (detail, feed, row, summary, metadata, feed["events"][-1]):
             assert surface["stop_kind"] == "user"
             assert surface["abort_reason"] == "cancelled by user"
