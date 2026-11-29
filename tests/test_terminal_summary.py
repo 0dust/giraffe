@@ -121,7 +121,7 @@ def test_markdown_does_not_pass_raw_html(tmp_path):
     value = report([check("access", "fail", "<img src=x onerror=alert(1)> <details> & more")], overall="fail",
                    abort_reason="<script>x</script>")
     path = tmp_path / "summary.md"
-    write_summary_md(value, path, tmp_path)
+    write_summary_md(value, path, tmp_path / "report.json")
     text = path.read_text()
     assert "<img" not in text and "<details" not in text and "<script" not in text
     assert "&lt;img src=x onerror=alert(1)&gt; &lt;details&gt; &amp; more" in text
@@ -248,6 +248,29 @@ def test_report_command_shows_an_existing_html_and_hides_the_command(tmp_path, c
     assert main(["report", str(tmp_path)]) == 0
     written = capsys.readouterr().out
     assert f"  HTML   {tmp_path / 'report.html'}" in written and "giraffe report" not in written
+
+
+def test_report_rows_name_the_files_written_for_a_run_directory_ending_in_json(tmp_path, capsys):
+    run = tmp_path / "run.json"
+    with FakeEndpoint(mode="healthy") as endpoint:
+        assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access", "--html",
+                     "--output", str(run), "--summary-md", str(tmp_path / "run.md")]) == 0
+    assert (run / "report.json").is_file() and (run / "report.html").is_file()
+    out = capsys.readouterr().out.splitlines()
+    assert f"  JSON   {run / 'report.json'}" in out and f"  HTML   {run / 'report.html'}" in out
+    markdown = (tmp_path / "run.md").read_text().splitlines()
+    assert f"- JSON: {run / 'report.json'}" in markdown and f"- HTML: {run / 'report.html'}" in markdown
+
+
+def test_report_rows_name_the_report_file_opened_whatever_its_suffix(tmp_path, capsys):
+    archived = tmp_path / "archived.snapshot"
+    archived.write_text(report([check("access", "pass")]).model_dump_json())
+    (tmp_path / "report.html").write_text("<html></html>")  # another report's HTML in the same directory
+    assert main(["report", str(archived), "--summary-md", str(tmp_path / "archived.md")]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert f"  JSON   {archived}" in out and f"  HTML   giraffe report {archived} --html" in out
+    markdown = (tmp_path / "archived.md").read_text().splitlines()
+    assert f"- JSON: {archived}" in markdown and f"- HTML: giraffe report {archived} --html" in markdown
 
 
 def test_quiet_keeps_the_machine_line_and_request_counts(tmp_path, capsys):
@@ -511,7 +534,7 @@ def test_a_baseline_regression_never_changes_a_checks_own_status(tmp_path, monke
     text, _ = render_summary(value, monkeypatch=monkeypatch)
     assert "  ✓ Endpoint response" in text and "  ✓ Response validity" in text and "✗" not in text
     markdown = tmp_path / "summary.md"
-    write_summary_md(value, markdown, tmp_path)
+    write_summary_md(value, markdown, tmp_path / "report.json")
     assert "| Endpoint response | pass |" in markdown.read_text() and "| fail |" not in markdown.read_text()
     junit = tmp_path / "junit.xml"
     write_junit(value, junit)
@@ -547,7 +570,7 @@ def test_markdown_and_terminal_show_the_same_sections_in_the_same_order(tmp_path
     (tmp_path / "report.json").write_text("{}")
     terminal, _ = render_summary(value, monkeypatch=monkeypatch, directory=tmp_path)
     markdown = tmp_path / "summary.md"
-    write_summary_md(value, markdown, tmp_path)
+    write_summary_md(value, markdown, tmp_path / "report.json")
     terminal_sections = ["headline"] + [line for line in terminal.splitlines()
                                         if line and not line.startswith(" ") and not line.startswith(("FAIL", "PASS"))]
     markdown_sections = ["headline"] + [line[4:] for line in markdown.read_text().splitlines() if line.startswith("### ")]
@@ -603,7 +626,7 @@ def test_markdown_renders_the_same_model(tmp_path):
     (tmp_path / "report.json").write_text("{}")
     (tmp_path / "report.html").write_text("")
     path = tmp_path / "summary.md"
-    write_summary_md(value, path, tmp_path)
+    write_summary_md(value, path, tmp_path / "report.json", html_path=tmp_path / "report.html")
     text = path.read_text()
     assert text.startswith("## FAIL · Answer correctness failed\n\ntiny · http://local/v1 · 5.5s\n")
     assert text.index("| Answer correctness | fail | Wrong \\| answer |") < text.index("| Endpoint response | pass |")

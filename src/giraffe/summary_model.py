@@ -76,8 +76,9 @@ class RunSummary:
     telemetry: dict[str, list[str]] = field(default_factory=dict)  # target -> snapshot statuses
     unselected: list[tuple[str, str]] = field(default_factory=list)  # (id, name)
     selected_ids: list[str] = field(default_factory=list)
+    # Where the report was actually saved or opened from, as the caller knows it; never derived from a name.
     json_path: Path | None = None
-    html_path: Path | None = None
+    html_path: Path | None = None  # only when written
     directory: Path | None = None
 
     @property
@@ -169,17 +170,6 @@ def run_headline(report: RunReport) -> str:
 def target_names(report: RunReport) -> list[str]:
     configured = [target.get("name") for target in _config(report).get("targets") or [] if isinstance(target, dict)]
     return [name for name in configured if name] or list(dict.fromkeys(check.target for check in report.checks))
-
-
-def saved_report_files(location: Path | None, html_path: Path | None = None) -> tuple[Path | None, Path | None, Path | None]:
-    """JSON path, HTML path (only if written) and run directory for a saved report file or run directory."""
-    if location is None:
-        return None, html_path, None
-    location = Path(location)
-    directory = location.parent if location.suffix == ".json" else location
-    json_path = location if location.suffix == ".json" else directory / "report.json"
-    written = html_path or (directory / "report.html" if (directory / "report.html").is_file() else None)
-    return json_path, written, directory
 
 
 def _duration_seconds(report: RunReport) -> float | None:

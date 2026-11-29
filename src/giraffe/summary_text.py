@@ -113,14 +113,18 @@ def unselected_hint(summary: RunSummary) -> str:
 
 
 def report_files(summary: RunSummary) -> list[tuple[str, str]]:
-    """Where the saved report is; the HTML row is the command that writes it when it was not written."""
+    """Where the saved report is; the HTML row is the command that writes it when it was not written.
+
+    The command reopens the run directory only when its report.json is the report; otherwise the JSON file itself."""
     files = []
     if summary.json_path:
         files.append(("JSON", str(summary.json_path.resolve())))
     if summary.html_path:
         files.append(("HTML", str(summary.html_path.resolve())))
-    elif summary.directory:
-        files.append(("HTML", f"giraffe report {summary.directory.resolve()} --html"))
+    elif summary.json_path or summary.directory:
+        reopen = (summary.directory if summary.directory and summary.json_path in {None, summary.directory / "report.json"}
+                  else summary.json_path)
+        files.append(("HTML", f"giraffe report {reopen.resolve()} --html"))
     return files
 
 

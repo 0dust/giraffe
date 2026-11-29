@@ -1082,10 +1082,13 @@ def _main(argv: list[str] | None = None) -> int:
                 _atomic_write(output, _render(report))
                 print(f"HTML: {output.resolve()}")
                 html_path = output
-            _ci_outputs(report, args, args.run_dir)
+            # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
-            json_path = args.run_dir if args.run_dir.is_file() else directory / "report.json"
-            _print_result(report, json_path, html_path, {})
+            json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
+            if html_path is None and args.run_dir.is_dir() and (directory / "report.html").is_file():
+                html_path = directory / "report.html"
+            _ci_outputs(report, args, json_path, html_path, directory)
+            _print_result(report, json_path, html_path, {}, directory=directory)
             return 0
         if args.command in {"export", "inspect"}:
             from giraffe.reporting import reproduction_export, _retained
@@ -1398,7 +1401,7 @@ def _main(argv: list[str] | None = None) -> int:
                                         for target in report.observations.get("targets", {}).values()))
             if cancelled is None and operational_error:
                 exit_code = states.EXIT_CODE_BLOCKED
-            _ci_outputs(report, args, directory)
+            _ci_outputs(report, args, json_path, html_path, directory)
             interrupted["output_started"] = True
             if interrupted["requested"]:
                 cancelled, exit_code = asyncio.CancelledError(), states.EXIT_CODE_CANCELLED
@@ -1416,7 +1419,7 @@ def _main(argv: list[str] | None = None) -> int:
                      **({"summary": summary} if summary else {}),
                      report_paths={"json": str(json_path.resolve()), "html": str(html_path.resolve()) if html_path else None})
             else:
-                _print_result(report, json_path, html_path, resources, verbose=getattr(args, "verbose", False),
+                _print_result(report, json_path, html_path, resources, directory=directory, verbose=getattr(args, "verbose", False),
                               quiet=getattr(args, "quiet", False), after_progress=_console().printed)
             sys.stdout.flush()
             return states.EXIT_CODE_CANCELLED if interrupted["requested"] else exit_code
@@ -1464,26 +1467,28 @@ def _blocked_outputs(config: RunConfig, args: argparse.Namespace, directory: Pat
                        checks=[CheckResult(id=check, target=target.name, title=CHECK_NAMES[check],
                                            status="blocked", summary=reason)
                                for target in config.targets for check in config.checks])
-    _ci_outputs(report, args, None)
+    _ci_outputs(report, args, None, None, None)
 
 
-def _ci_outputs(report: RunReport, args: argparse.Namespace, report_path: Path | None) -> None:
+def _ci_outputs(report: RunReport, args: argparse.Namespace, json_path: Path | None, html_path: Path | None,
+                directory: Path | None) -> None:
     from giraffe.ci_output import write_junit, write_summary_md
     if getattr(args, "junit", None):
         write_junit(report, args.junit)
     if getattr(args, "summary_md", None):
-        write_summary_md(report, args.summary_md, report_path)
+        write_summary_md(report, args.summary_md, json_path, html_path=html_path, directory=directory)
 
 
-def _print_result(report: RunReport, json_path: Path, html_path: Path | None,
-                  resources: dict, *, verbose: bool = False, quiet: bool = False, after_progress: bool = False) -> None:
+def _print_result(report: RunReport, json_path: Path, html_path: Path | None, resources: dict, *,
+                  directory: Path | None = None, verbose: bool = False, quiet: bool = False,
+                  after_progress: bool = False) -> None:
     """``after_progress``: the run printed its header and progress on stderr. The blank line that separates them
     from the summary goes there too, so stdout still starts with the verdict line."""
     from .terminal_summary import print_run_summary
 
     if after_progress and not quiet:
         _console().write([""])
-    print_run_summary(report, json_path, html_path, verbose=verbose, quiet=quiet)
+    print_run_summary(report, json_path, html_path, directory=directory, verbose=verbose, quiet=quiet)
     if verbose and not quiet:
         _print_memory(resources)
 

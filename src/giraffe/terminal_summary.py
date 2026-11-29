@@ -22,7 +22,7 @@ from .display_format import display_width, elapsed, number, pad
 from .load_test import settings_sets
 from .models import CHECK_NAMES, RunReport, known_request_counts
 from .conditions import condition_for
-from .summary_model import PerformanceBlock, RunSummary, build_run_summary, saved_report_files
+from .summary_model import PerformanceBlock, RunSummary, build_run_summary
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
                            Hint, progress_stage_title, report_files, telemetry_sentences, telemetry_title, unavailable_rows,
                            unselected_hint)
@@ -286,9 +286,12 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
     return lines
 
 
-def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None, *,
+def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None, *, directory: Path | None = None,
                       verbose: bool = False, quiet: bool = False, stream: TextIO | None = None) -> None:
-    """Print the summary; its first line is always the verdict line scripts read."""
+    """Print the summary; its first line is always the verdict line scripts read.
+
+    ``json_path`` is the report file actually written or read and ``html_path`` the HTML actually written;
+    ``directory`` is the run directory, by default the one holding ``json_path``."""
     stream = sys.stdout if stream is None else stream
     term = Terminal(stream)
     if quiet:
@@ -302,8 +305,8 @@ def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None
         lines = [f"{report.overall.upper()}  {passed} checks passed{sent} · report: {html_path or json_path}",
                  *summary.request_lines]
     else:
-        json_path, written_html, directory = saved_report_files(json_path, html_path)
-        summary = build_run_summary(report, json_path=json_path, html_path=written_html, directory=directory)
+        summary = build_run_summary(report, json_path=json_path, html_path=html_path,
+                                    directory=Path(json_path).parent if directory is None else directory)
         lines = summary_lines(summary, term, verbose=verbose)
     print(term.render(lines), file=stream)
 

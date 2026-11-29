@@ -8,7 +8,7 @@ from pathlib import Path
 from . import states
 from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
-from .summary_model import CheckLine, RunSummary, build_run_summary, check_name, saved_report_files
+from .summary_model import CheckLine, RunSummary, build_run_summary, check_name
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
                            report_files, telemetry_sentences, telemetry_title, unavailable_rows, unselected_hint)
 
@@ -147,9 +147,14 @@ def _md_lines(summary: RunSummary) -> list[str]:
     return lines
 
 
-def write_summary_md(report: RunReport, path: Path, report_path: Path | None) -> None:
-    """Write a concise summary suitable for GitHub step summaries and comments."""
-    json_path, html_path, directory = saved_report_files(report_path)
+def write_summary_md(report: RunReport, path: Path, json_path: Path | None = None, *, html_path: Path | None = None,
+                     directory: Path | None = None) -> None:
+    """Write a concise summary suitable for GitHub step summaries and comments.
+
+    ``json_path`` and ``html_path`` are the report files actually written or read (HTML only when written);
+    ``directory`` is the run directory, by default the one holding ``json_path``."""
+    if directory is None and json_path is not None:
+        directory = Path(json_path).parent
     lines = _md_lines(build_run_summary(report, json_path=json_path, html_path=html_path, directory=directory))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -86,7 +86,7 @@ def test_baseline_regression_annotates_its_selected_check_without_changing_its_s
     assert cases[-1].find("failure").get("message") == "One material regression"
     assert root.get("failures") == root.find("testsuite").get("failures") == "1"
     summary = tmp_path / "summary.md"
-    write_summary_md(source, summary, Path("runs/run-123/report.html"))
+    write_summary_md(source, summary, Path("runs/run-123/report.json"), html_path=Path("runs/run-123/report.html"))
     text = summary.read_text()
     assert text.startswith("## FAIL · ")
     assert "### Baseline comparison vs " in text and "Baseline delta" not in text
