@@ -1063,6 +1063,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     connection_pending = False
     unsaved_metadata: dict[str, dict] = {}
     metadata_lock = storage_metadata_lock
+    # Per-run count of this process's .web.json status writes (under metadata_lock):
+    # a feed update carries the count it was read at, so an older read never steps a
+    # feed back past a newer pushed update.
+    metadata_revisions: dict[str, int] = {}
     last_auto_cleanup: dict = {}
     observation_cache: dict = {}
     live_journals: OrderedDict = OrderedDict()
@@ -1452,6 +1456,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     and meta.get("state") in states.RUN_OWNED_STATES):
                 return  # A delayed stop/status write cannot resurrect a finished job.
             states.check_run_transition(saved.get("state"), meta.get("state"))
+            # Merge, never a whole-dict overwrite (R-a): fields another writer added
+            # meanwhile (``giraffe report``, set_kept, recovery) survive. The web job
+            # owns its error keys, so ones it no longer carries are removed.
+            meta = {**{key: value for key, value in saved.items()
+                       if not (key in states.RUN_ERROR_KEYS and key not in meta)}, **meta}
             if "latency_summary" in saved:
                 meta["latency_summary"] = saved["latency_summary"]
             if saved.get("heartbeat_at"):
@@ -1460,9 +1469,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             resources = merge_resources(resources, cached.get("resources", {}))
             if resources:
                 meta["resources"] = resources
+            # Written without metadata_lock: a slow disk never stalls other runs' reads.
             _write(directory / ".web.json", meta, create=False)
             with metadata_lock:
                 unsaved_metadata.pop(directory.name, None)
+                metadata_revisions[directory.name] = metadata_revisions.get(directory.name, 0) + 1
 
     def record_download_resources(directory: Path, sampler: PhaseSampler) -> None:
         path = directory / ".web.json"
@@ -1525,26 +1536,29 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 stack.enter_context(run_lock(directory))
             except OSError:
                 pass  # A vanished directory is handled below.
-            stack.enter_context(metadata_lock)
-            cached = unsaved_metadata.get(directory.name)
-            if cached is None:
-                return True
-            payload = dict(cached)
+            # metadata_lock only around the cache, never across the disk write (run_lock
+            # serializes this run's writers; save_metadata pops the cache after writing).
+            with metadata_lock:
+                cached = unsaved_metadata.get(directory.name)
+                if cached is None:
+                    return True
+                payload = dict(cached)
+                if not directory.is_dir():
+                    unsaved_metadata.pop(directory.name, None)
+                    return True
             if payload.get("error_kind") == states.ERROR_KIND_STATUS_UNSAVED:
                 for key in states.RUN_ERROR_KEYS:
                     payload.pop(key, None)
             elif payload.get("error"):
                 payload["error"] = payload["error"].removesuffix(_STATUS_UNSAVED_WARNING).strip()
-            if not directory.is_dir():
-                unsaved_metadata.pop(directory.name, None)
-                return True
             try:
                 save_metadata(directory, payload)
             except OSError:
                 return False
-            unsaved_metadata.pop(directory.name, None)
+            with metadata_lock:
+                revision = metadata_revisions.get(directory.name, 0)
         reconcile_feed(directory.name, {**payload, "error": payload.get("error"),
-                                        "error_id": payload.get("error_id")})
+                                        "error_id": payload.get("error_id")}, revision=revision)
         return True
 
     def recover_directory(directory: Path) -> bool:
@@ -1717,7 +1731,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 except Exception:
                     logger.exception("Recovery sweep failed")
 
-    def reconcile_feed(identifier, meta, *, request_counts=None):
+    def metadata_revision(identifier: str) -> int:
+        with metadata_lock:
+            return metadata_revisions.get(identifier, 0)
+
+    def reconcile_feed(identifier, meta, *, request_counts=None, revision=None):
         # Feeds and their asyncio.Event belong to the server loop; worker threads
         # (the recovery sweep's flush) hand the update over instead of mutating them.
         # Off the loop with no live loop to hand to (not started, closing, closed),
@@ -1731,11 +1749,16 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if running is None or (loop is not None and running is not loop):
             if loop is not None and not loop.is_closed():
                 with contextlib.suppress(RuntimeError):  # loop closing during shutdown
-                    loop.call_soon_threadsafe(lambda: reconcile_feed(identifier, meta, request_counts=request_counts))
+                    loop.call_soon_threadsafe(lambda: reconcile_feed(identifier, meta, request_counts=request_counts,
+                                                                     revision=revision))
             return
         feed = feeds.get(identifier)
         if feed is None or not feed.get("terminal"):
             return
+        if revision is not None:
+            if revision < feed.get("metadata_revision", 0):
+                return  # read before a newer update was applied: never step back
+            feed["metadata_revision"] = revision
         fields = {key: meta.get(key) for key in stopping_fields(None)}
         counts_changed = (request_counts is not None and request_counts["available"] is True
                           and request_counts != feed.get("request_counts"))
@@ -2488,8 +2511,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                             stack.enter_context(run_lock(job["directory"]))
                         except OSError:
                             pass  # save_metadata below reports the failure.
-                        stack.enter_context(metadata_lock)
-                        payload = dict(meta)
+                        # metadata_lock guards the shared dicts only, never the disk write.
+                        with metadata_lock:
+                            payload = dict(meta)
                         if status_warning_added:
                             # The warning describes only this unsaved copy; a prior error
                             # keeps its own kind, and the warning alone is status_unsaved.
@@ -2504,18 +2528,20 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         try:
                             save_metadata(job["directory"], payload)
                         except OSError:
-                            logger.exception("Could not save final status for %s", job["id"])
-                            if warning not in (meta.get("error") or ""):
-                                if not meta.get("error"):
-                                    meta["error_kind"] = states.ERROR_KIND_STATUS_UNSAVED
-                                meta["error"] = ((meta.get("error") or "") + " " + warning).strip()
-                                status_warning_added = True
-                            unsaved_metadata[job["id"]] = dict(meta)
+                            with metadata_lock:
+                                logger.exception("Could not save final status for %s", job["id"])
+                                if warning not in (meta.get("error") or ""):
+                                    if not meta.get("error"):
+                                        meta["error_kind"] = states.ERROR_KIND_STATUS_UNSAVED
+                                    meta["error"] = ((meta.get("error") or "") + " " + warning).strip()
+                                    status_warning_added = True
+                                unsaved_metadata[job["id"]] = dict(meta)
                         else:
-                            meta.clear()
-                            meta.update(payload)
-                            status_warning_added = False
-                            unsaved_metadata.pop(job["id"], None)
+                            with metadata_lock:
+                                meta.clear()
+                                meta.update(payload)
+                                status_warning_added = False
+                                unsaved_metadata.pop(job["id"], None)
 
                 try:
                     await run_in_threadpool(persist_final)
@@ -2900,11 +2926,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             recoverable = False
             # Rows the files can still advance show the same derived state as detail/list (I1).
             if feed.get("terminal") and feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR):
+                revision = metadata_revision(identifier)  # taken before the read
                 detail = await run_in_threadpool(run_detail, identifier)
                 recoverable = detail["recoverable"]
                 reconcile_feed(identifier, {key: detail.get(key) for key in (
                     "state", "abort_reason", "stop_kind", "error", "error_id")},
-                    request_counts=detail_request_counts(detail))
+                    request_counts=detail_request_counts(detail), revision=revision)
                 feed = feeds.get(identifier, feed)
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1

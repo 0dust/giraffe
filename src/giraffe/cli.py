@@ -378,7 +378,14 @@ def _reconcile(path: Path, report: RunReport | None = None, **options) -> None:
     if path.is_dir():
         from giraffe.storage import reconcile_run_metadata
 
-        reconcile_run_metadata(path, report, **options)
+        try:
+            reconcile_run_metadata(path, report, **options)
+        except OSError as error:
+            # One clear line naming the file, whichever render path failed.
+            clear = OSError(f"Could not update run metadata {path / '.web.json'}: "
+                            f"{error.strerror or error}")
+            clear.errno = error.errno
+            raise clear from error
 
 
 def _report_published(directory: Path | None, report: RunReport) -> bool:
@@ -389,7 +396,10 @@ def _report_published(directory: Path | None, report: RunReport) -> bool:
         return False
 
 
-def _report_for_render(path: Path) -> RunReport:
+def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> RunReport:
+    """Load (or recover) a run's report for rendering. A failed .web.json update is
+    appended to ``deferred`` rather than raised, so the caller still renders and prints
+    every output it wrote before exiting 4 with that one error. Without a list it raises."""
     try:
         report = load_report(path)
     except FileNotFoundError:
@@ -426,12 +436,21 @@ def _report_for_render(path: Path) -> RunReport:
         # Reconciliation removes the superseded summary.json and derives the state and
         # stop fields from the rebuilt report in one compare-and-set write.
         write_report(recovered, path, preserve_evidence=True)
-        _reconcile(path, recovered, alive=False)
+        _defer(deferred, _reconcile, path, recovered, alive=False)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
         return recovered
-    _reconcile(path, report)
+    _defer(deferred, _reconcile, path, report)
     return report
+
+
+def _defer(deferred: list[OSError] | None, function, *args, **kwargs) -> None:
+    try:
+        function(*args, **kwargs)
+    except OSError as error:
+        if deferred is None:
+            raise
+        deferred.append(error)
 
 
 def load_configuration(path: Path) -> dict:
@@ -1113,7 +1132,8 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == "report":
             if args.output and not args.html:
                 raise ValueError("--output requires --html")
-            report = _report_for_render(args.run_dir)
+            deferred: list[OSError] = []
+            report = _report_for_render(args.run_dir, deferred)
             html_path = None
             from giraffe.summary_model import default_html_path, output_collision
             source = args.run_dir / "report.json" if args.run_dir.is_dir() else args.run_dir
@@ -1128,8 +1148,9 @@ def _main(argv: list[str] | None = None) -> int:
                 if refusal := html_write_refusal(output, args.run_dir, report.run_id, default=args.output is None):
                     raise ValueError(refusal)
                 _atomic_write(output, _render(report))
-                _reconcile(args.run_dir, report)  # A regenerated report.html clears its warning (F11).
-                print(f"HTML: {output.resolve()}")
+                print(f"HTML: {output.resolve()}")  # written, even if the metadata update fails
+                if not deferred:
+                    _defer(deferred, _reconcile, args.run_dir, report)  # clears its warning (F11)
                 html_path = output
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
@@ -1139,6 +1160,8 @@ def _main(argv: list[str] | None = None) -> int:
                 html_path = companion_html(json_path, report.run_id)
             _ci_outputs(report, args, json_path, html_path, directory)
             _print_result(report, json_path, html_path, {}, directory=directory)
+            if deferred:
+                raise deferred[0]  # exit 4 after every output above was written
             return 0
         if args.command in {"export", "inspect"}:
             from giraffe.reporting import reproduction_export, _retained

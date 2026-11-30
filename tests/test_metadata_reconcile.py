@@ -515,7 +515,7 @@ def test_write_report_never_writes_metadata_into_baselines(tmp_path):
 
 @pytest.mark.parametrize("contents,intact", [
     (JOURNAL, True),
-    ('{"type":"record","record":{}}\n', True),
+    ('{"type":"record","record":{}}\n', False),  # recovery cannot rebuild an empty record
     ("", False),                                   # empty
     ('{"type":"header","run_id"', False),          # truncated first line
     ("not json\n", False),

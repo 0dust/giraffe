@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from giraffe import web
+from giraffe import evidence, web
 from giraffe.storage import write_metadata
 from tests.test_runner import FakeClient, client as client, config
 from tests.test_stop_cause_contract import assert_stop_contract, wait_event
@@ -361,20 +361,34 @@ async def test_cli_listing_journal_fallback_reads_bounded_tail_without_parsing_r
     parsed_records = []
     original_loads = web.json.loads
 
+    probing = []
+
     def watch_loads(raw, *args, **kwargs):
         value = original_loads(raw, *args, **kwargs)
-        if isinstance(value, dict) and value.get("type") == "record":
+        if not probing and isinstance(value, dict) and value.get("type") == "record":
             parsed_records.append(value)
         return value
 
     monkeypatch.setattr(web.json, "loads", watch_loads)
+    # The intactness probe (journal_intact) validates lines exactly as recovery would;
+    # only the listing's own parsing is under test here.
+    original_usable = evidence.journal_line_usable
+
+    def probe(line):
+        probing.append(1)
+        try:
+            return original_usable(line)
+        finally:
+            probing.pop()
+
+    monkeypatch.setattr(evidence, "journal_line_usable", probe)
     async with browser(tmp_path) as api:
         row = (await api.get("/api/runs")).json()["runs"][0]
         assert row["stop_kind"] == "user"
         assert row["abort_reason"] == "cancelled by user"
         assert tracked == []
-        # Only the first line is read, to check the journal is intact (#8); no record beyond it.
-        assert {record["record"]["id"] for record in parsed_records} <= {"req-0"}
+        # No record is parsed beyond the intactness probe (#8).
+        assert parsed_records == []
 
 
 async def test_events_poll_paused_after_report_lookup_across_journal_removal(tmp_path, client, monkeypatch):
@@ -478,13 +492,27 @@ async def test_cli_listing_journal_fallback_finds_stop_cause_before_large_reques
     parsed_records = []
     original_loads = web.json.loads
 
+    probing = []
+
     def watch_loads(raw, *args, **kwargs):
         value = original_loads(raw, *args, **kwargs)
-        if isinstance(value, dict) and value.get("type") == "record":
+        if not probing and isinstance(value, dict) and value.get("type") == "record":
             parsed_records.append(value)
         return value
 
     monkeypatch.setattr(web.json, "loads", watch_loads)
+    # The intactness probe (journal_intact) validates lines exactly as recovery would;
+    # only the listing's own parsing is under test here.
+    original_usable = evidence.journal_line_usable
+
+    def probe(line):
+        probing.append(1)
+        try:
+            return original_usable(line)
+        finally:
+            probing.pop()
+
+    monkeypatch.setattr(evidence, "journal_line_usable", probe)
     async with browser(tmp_path) as api:
         row = (await api.get("/api/runs")).json()["runs"][0]
         assert row["stop_kind"] == "user"

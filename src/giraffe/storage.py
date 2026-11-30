@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 import contextlib
 import contextvars
 import errno
@@ -75,8 +75,22 @@ def is_baseline_path(path: Path | str) -> bool:
     creation, reconciliation, recovery and failure-summary write refuses such paths.
     Managed baselines have their own writers (``save_baseline_report``).
     """
-    return any(BASELINES_DIRECTORY in Path(form).parts
-               for form in (path, os.path.abspath(path), os.path.realpath(path)))
+    # By identity, not spelling: on a case-insensitive volume (macOS default)
+    # ``.BASELINES`` is the real ``.baselines`` directory.
+    return any(_is_baselines_directory(ancestor)
+               for form in (path, os.path.abspath(path), os.path.realpath(path))
+               for ancestor in (Path(form), *Path(form).parents))
+
+
+def _is_baselines_directory(path: Path) -> bool:
+    if path.name == BASELINES_DIRECTORY:
+        return True
+    if path.name.casefold() != BASELINES_DIRECTORY.casefold():
+        return False
+    try:
+        return os.path.samefile(path, path.parent / BASELINES_DIRECTORY)
+    except OSError:
+        return False
 
 
 def _refuse_baseline(path: Path | str) -> None:
@@ -237,39 +251,73 @@ def journal_intact(directory: Path | str) -> bool:
     The one predicate for "an intact journal": derivation (it outranks summary.json),
     failure-summary wording and recovery eligibility use it. Cleanup protection does
     not: it keeps any unreleased ``evidence.jsonl`` bytes until ``set_kept(False)``.
-    Cheap and bounded: at most ``MAX_JOURNAL_PROBE_BYTES`` of the first line are held
-    (a longer first line is accepted by its header/record prefix once a newline ends
-    it). A missing, symlinked, empty or truncated journal, or one whose first complete
-    line is not a header or record, is not intact: recovery could never rebuild a
-    report from it.
+    It accepts exactly what ``evidence.recover_evidence`` can rebuild: some complete
+    line is a usable header or record (``evidence.journal_line_usable``), decoded and
+    split the same way, blank or unusable lines skipped. Bounded: at most
+    ``MAX_JOURNAL_PROBE_BYTES`` of any line is held; a longer line is judged by its
+    header/record prefix (the one approximation). A missing, symlinked, non-regular,
+    empty or truncated journal is not intact.
     """
+    path = Path(directory) / "evidence.jsonl"
     try:
-        descriptor = os.open(Path(directory) / "evidence.jsonl", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    # Memoized per file identity: a journal with no usable line is scanned to EOF once,
+    # not on every listing, detail and sweep; any append changes size/mtime and re-probes.
+    key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    with _journal_probe_lock:
+        if key in _journal_probe_cache:
+            _journal_probe_cache.move_to_end(key)
+            return _journal_probe_cache[key]
+    result = _probe_journal(path)
+    with _journal_probe_lock:
+        _journal_probe_cache[key] = result
+        while len(_journal_probe_cache) > _JOURNAL_PROBE_CACHE_SIZE:
+            _journal_probe_cache.popitem(last=False)
+    return result
+
+
+_journal_probe_cache: "OrderedDict[tuple, bool]" = OrderedDict()
+_journal_probe_lock = threading.Lock()
+_JOURNAL_PROBE_CACHE_SIZE = 1024
+
+
+def _probe_journal(path: Path) -> bool:
+    from .evidence import journal_line_usable, open_journal
+
+
+    try:
+        stream = open_journal(path)
     except OSError:
         return False
     try:
-        with os.fdopen(descriptor, "rb") as stream:
+        with stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return False
-            line = stream.readline(MAX_JOURNAL_PROBE_BYTES)
-            if not line.endswith(b"\n"):
-                if len(line) < MAX_JOURNAL_PROBE_BYTES:
-                    return False  # truncated or empty
-                # A first line longer than the probe: EvidenceWriter writes "type" first,
-                # so check the prefix and scan (in bounded chunks) for its newline.
-                if not line.startswith((b'{"type":"header",', b'{"type":"record",')):
-                    return False
-                while chunk := stream.read(_JOURNAL_SCAN_CHUNK):
-                    if b"\n" in chunk:
-                        return True
-                return False
+            # Decoded and split exactly as recover_evidence reads it; blank and
+            # unusable lines are skipped like recovery skips them.
+            while line := stream.readline(MAX_JOURNAL_PROBE_BYTES):
+                if not line.endswith("\n"):
+                    if len(line) < MAX_JOURNAL_PROBE_BYTES:
+                        return False  # an interrupted final append
+                    # A line longer than the probe: EvidenceWriter writes "type" first, so
+                    # judge it by its prefix and skip (in bounded chunks) to its newline.
+                    if line.startswith(('{"type":"header",', '{"type":"record",')):
+                        while chunk := stream.read(_JOURNAL_SCAN_CHUNK):
+                            if "\n" in chunk:
+                                return True
+                        return False
+                    while (chunk := stream.readline(_JOURNAL_SCAN_CHUNK)) and not chunk.endswith("\n"):
+                        pass
+                    continue
+                if journal_line_usable(line):
+                    return True
     except OSError:
         return False
-    try:
-        value = json.loads(line)
-    except (ValueError, UnicodeError):
-        return False
-    return isinstance(value, dict) and value.get("type") in ("header", "record")
+    return False
 
 
 def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | None", summary: dict | None,

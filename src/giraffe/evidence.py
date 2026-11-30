@@ -292,6 +292,52 @@ class EvidenceWriter:
             raise self._error
 
 
+def _valid_header(value: dict) -> bool:
+    """A header recovery can build a report from (the fields recover_evidence reads)."""
+    manifest = value.get("manifest", {})
+    if not isinstance(manifest, dict):
+        return False
+    config = manifest.get("config", {})
+    if not isinstance(config, dict):
+        return False
+    targets, checks = config.get("targets", []), config.get("checks", [])
+    if not (isinstance(targets, list) and isinstance(checks, list)
+            and all(isinstance(target, dict) and isinstance(target.get("name"), str) for target in targets)
+            and all(isinstance(check, str) for check in checks)):
+        return False
+    return all(isinstance(value.get(key, ""), str) for key in ("run_id", "started_at"))
+
+
+def journal_line_usable(line: str) -> bool:
+    """Whether one complete journal line is a header or record recover_evidence keeps.
+
+    The single source of truth shared with ``storage.journal_intact``: a journal is
+    intact exactly when some complete line is usable, so the probe and recovery agree.
+    """
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(value, dict):
+        return False
+    if value.get("type") == "header":
+        return _valid_header(value)
+    if value.get("type") == "record":
+        try:
+            RequestRecord.model_validate(value["record"])
+        except (KeyError, ValueError, TypeError, ValidationError):
+            return False
+        return True
+    return False
+
+
+def open_journal(path: Path | str):
+    """Open evidence.jsonl exactly as recovery decodes it (text, UTF-8, errors replaced);
+    never follows a symlink."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    return open(descriptor, encoding="utf-8", errors="replace")
+
+
 def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunReport | None:
     """Recover complete lines; an interrupted final append is safely ignored."""
     directory = Path(directory)
@@ -299,8 +345,8 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
     if path.is_symlink():
         return None
     try:
-        stream = path.open(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+        stream = open_journal(path)
+    except OSError:
         return None
     header, records, checks, conditions = {}, {}, {}, {}
     stop_cause = None
@@ -317,6 +363,8 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
             try:
                 value = json.loads(line)
                 if value.get("type") == "header":
+                    if not _valid_header(value):
+                        raise ValueError("Invalid journal header")
                     header = value
                 elif value.get("type") == "request_counts_start":
                     preflight = value["preflight"]
@@ -366,7 +414,18 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                 logger.warning("Ignoring incomplete evidence line in %s", directory.name)
     if not header and not records:
         return None
-    manifest = header.get("manifest", meta.get("manifest", {}))
+    try:
+        return _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
+                                 scale_down, timeout_warnings, dropped, preflight, snapshot)
+    except (ValueError, TypeError, KeyError, AttributeError, ValidationError):
+        logger.warning("Evidence journal in %s cannot be rebuilt into a report", directory.name)
+        return None
+
+
+def _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
+                      scale_down, timeout_warnings, dropped, preflight, snapshot) -> RunReport:
+    fallback = meta.get("manifest", {})
+    manifest = header.get("manifest", fallback if isinstance(fallback, dict) else {})
     config = manifest.get("config", {})
     for target in config.get("targets", []):
         for check_id in config.get("checks", []):
