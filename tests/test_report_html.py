@@ -185,7 +185,19 @@ def test_record_html_warning_appends_once_and_logs_failures(tmp_path, caplog, mo
     assert "Could not record the report.html warning" in caplog.text
 
 
-def test_storage_limit_skips_with_one_warning_and_counts_both_files(tmp_path):
+def test_storage_limit_skips_with_one_warning_and_counts_both_files(tmp_path, monkeypatch):
+    # The page embeds its export time inside the gzip payload, so the compressed size can change when two
+    # renders straddle a second; freeze it so the probe and the folder page are the same size.
+    from datetime import datetime, timezone
+
+    from giraffe import report_export
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(report_export, "datetime", FrozenDatetime)
     directory = saved_run(tmp_path)
     json_size = (directory / "report.json").stat().st_size
     probe = write_report_html(directory, output=tmp_path / "probe.html")
