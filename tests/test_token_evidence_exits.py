@@ -15,6 +15,7 @@ from giraffe.models import RunConfig, Target
 from giraffe.reporting import write_report
 from giraffe.runner import record_sink, run_suite
 from tests.test_automatic_performance_evidence import completion
+from tests.virtual_clock import run_virtual
 
 EXITS = ["request_budget", "max_duration", "cancel_mid_retry", "cancel_before_dispatch"]
 
@@ -32,7 +33,11 @@ def evidence_statuses(value, inside=False):
 
 
 @pytest.mark.parametrize("exit_reason", EXITS)
-async def test_probe_status_is_never_probing_on_any_exit(monkeypatch, tmp_path, exit_reason):
+def test_probe_status_is_never_probing_on_any_exit(monkeypatch, tmp_path, exit_reason):
+    run_virtual(monkeypatch, probe_exit(monkeypatch, tmp_path, exit_reason))
+
+
+async def probe_exit(monkeypatch, tmp_path, exit_reason):
     stop = asyncio.Event()
     probes = []
 

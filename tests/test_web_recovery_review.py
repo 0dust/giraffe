@@ -17,7 +17,7 @@ import pytest
 from giraffe import states, storage, web
 from giraffe.web import create_app
 from tests.test_web import finished, start, successful_runner
-from tests.test_web_metadata_reconcile import journal, meta_of, views
+from tests.test_web_metadata_reconcile import WEB_THREADS_REALTIME, journal, meta_of, views
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
@@ -106,6 +106,7 @@ async def test_valid_report_outranks_stale_summary(tmp_path):
 
 # #4 (I3): flushing a cached final status from the sweep's worker thread never
 # touches a feed's asyncio.Event off the loop thread.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_flush_unsaved_sets_feed_event_on_loop_thread(tmp_path, monkeypatch):
     monkeypatch.setattr("giraffe.web.run_suite", successful_runner)
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 0.05)
@@ -141,6 +142,7 @@ async def test_flush_unsaved_sets_feed_event_on_loop_thread(tmp_path, monkeypatc
 
 # #5 (I1): an F14 web run's live feed shows the derived state and recoverability,
 # and follows background recovery once the disk accepts the report.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_events_feed_follows_f14_derivation_and_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr("giraffe.web.run_suite", successful_runner)
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 0.05)
@@ -199,6 +201,7 @@ async def test_unrecoverable_journal_stops_the_sweep(tmp_path, monkeypatch, dama
 
 # R-b (test gap 3): an in-memory status change with an unchanged disk revision is
 # served, not a revision-keyed cached response.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_unsaved_status_change_is_not_served_from_cache(tmp_path, monkeypatch):
     monkeypatch.setattr("giraffe.web.run_suite", successful_runner)
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
@@ -224,6 +227,7 @@ async def test_unsaved_status_change_is_not_served_from_cache(tmp_path, monkeypa
 
 # Re-review #2 (I3): off the loop with a closed or missing server loop, reconcile_feed
 # drops the update rather than mutating the feed from the worker thread.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("loop_state", ["closed", "missing"])
 async def test_reconcile_feed_off_loop_without_live_loop_drops_update(tmp_path, monkeypatch, loop_state):
     monkeypatch.setattr("giraffe.web.run_suite", successful_runner)

@@ -10,7 +10,6 @@ import asyncio
 import json
 import logging
 import os
-import time
 
 import pytest
 
@@ -78,13 +77,32 @@ def test_write_metadata_unless_refuses(bad_run):
     assert snapshot(bad_run) == before
 
 
+def run_heartbeat(directory, ticks=3):
+    """Run Heartbeat's loop on this thread for at most ``ticks`` intervals; returns the waits.
+
+    The interval wait is replaced by a counter, so the loop body runs exactly as on its
+    thread with no real sleeping; the loop ends early when the product stops it.
+    """
+    heartbeat = storage.Heartbeat(directory, interval=0.01)
+    waits = []
+
+    def wait(timeout):
+        waits.append(timeout)
+        if len(waits) >= ticks:
+            heartbeat._stop.set()
+        return heartbeat._stop.is_set()
+
+    heartbeat._stop.wait = wait
+    heartbeat._run()
+    return waits
+
+
 def test_heartbeat_tick_leaves_file(bad_run, caplog):
     before = snapshot(bad_run)
-    heartbeat = storage.Heartbeat(bad_run, interval=0.01).start()
-    time.sleep(0.1)
-    heartbeat.close()
+    waits = run_heartbeat(bad_run)
     assert snapshot(bad_run) == before
-    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) <= 1  # no retry storm
+    assert not waits  # stops on the first unreadable read: no retry storm
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) <= 1
 
 
 def test_reconcile_is_no_change(bad_run):

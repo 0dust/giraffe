@@ -7,12 +7,12 @@ must leave its files byte-identical, create no lock file, and create no director
 
 import errno
 import json
-import time
 
 import pytest
 
 from giraffe import reporting, states, storage
 from giraffe.models import RunReport
+from tests.test_unreadable_metadata import run_heartbeat
 from tests.test_web_metadata_reconcile import journal
 
 NAME = "run-1"
@@ -84,9 +84,7 @@ def test_set_kept_refuses_baselines(baseline):
 
 def test_heartbeat_never_writes_baselines(baseline):
     before = snapshot(baseline)
-    heartbeat = storage.Heartbeat(baseline, interval=0.01).start()
-    time.sleep(0.05)
-    heartbeat.close()
+    run_heartbeat(baseline)
     assert snapshot(baseline) == before
 
 

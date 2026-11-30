@@ -23,6 +23,12 @@ from tests.test_web import browser, config, finished, report, start, successful_
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
+# The web server awaits starlette's run_in_threadpool (anyio worker threads) and the
+# giraffe-run measurement thread; VirtualLoop cannot see those cross-thread hand-offs,
+# so a virtual clock would jump past _FINALIZE_SECONDS / recovery backoff mid-write.
+WEB_THREADS_REALTIME = ("web server: run_in_threadpool workers and the giraffe-run thread hand "
+                        "results to the server loop across OS threads, untrackable by VirtualLoop")
+
 STALE_ERRORS = ("Recovery failed", states.ERROR_WRITER_STOPPED, "Run status could not be saved")
 
 
@@ -146,6 +152,7 @@ async def test_server_recovery_matches_cli_notice(tmp_path, no_undeclared):
 
 
 # S5: web run export/finalize faults, server kept alive, disk freed afterwards.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("fault", ["status_unsaved", "fsync_after_rename", "report_enospc"])
 async def test_s5_web_run_fault_then_disk_freed_is_consistent(tmp_path, monkeypatch, no_undeclared, fault):
     monkeypatch.setattr("giraffe.web.run_suite", successful_runner)
@@ -211,6 +218,7 @@ async def test_s5_web_run_fault_then_disk_freed_is_consistent(tmp_path, monkeypa
 
 
 # S6: a CLI-style run dies after the server is already idle (F8, F9).
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("files", ["journal", "report"])
 async def test_s6_run_killed_after_server_idle_is_swept(tmp_path, monkeypatch, no_undeclared, files):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 0.02)
@@ -267,6 +275,7 @@ async def test_s7_concurrent_keep_and_cleanup_during_sweep(tmp_path, monkeypatch
 
 # R-b: a row whose final status lives only in unsaved_metadata is never served from the
 # file-revision detail cache, so detail and list agree before and after the flush.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_unsaved_status_bypasses_detail_cache(tmp_path, monkeypatch, no_undeclared):
     monkeypatch.setattr("giraffe.web.run_suite", successful_runner)
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)  # no flush while we look

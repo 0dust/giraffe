@@ -348,12 +348,14 @@ from pathlib import Path
 from giraffe import storage
 directory, tag, go = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 expected = json.loads((directory / ".web.json").read_text())
+print("ready", flush=True)
 while not go.exists():
     time.sleep(0.001)
 print(storage.update_metadata_if(directory, expected, {"winner": tag}))
 """
 
 
+@pytest.mark.realtime(reason="three racer subprocesses contend on one run's flock")
 def test_cross_process_compare_and_set_has_one_winner(tmp_path):
     import subprocess
     import sys
@@ -362,8 +364,8 @@ def test_cross_process_compare_and_set_has_one_winner(tmp_path):
     go = tmp_path / "go"
     racers = [subprocess.Popen([sys.executable, "-c", _RACER, str(directory), tag, str(go)],
                                stdout=subprocess.PIPE, text=True) for tag in ("a", "b", "c")]
-    import time
-    time.sleep(0.5)
+    for racer in racers:  # every racer has read the same expected metadata
+        assert racer.stdout.readline().strip() == "ready"
     go.touch()
     results = [racer.communicate(timeout=60)[0].strip() for racer in racers]
     assert sorted(results) == ["False", "False", "True"]
@@ -371,6 +373,7 @@ def test_cross_process_compare_and_set_has_one_winner(tmp_path):
     assert results[("a", "b", "c").index(winner)] == "True"
 
 
+@pytest.mark.realtime(reason="a child process must stay blocked on our flock for a real timeout")
 def test_cross_process_lock_blocks_other_process(tmp_path):
     import subprocess
     import sys
@@ -458,6 +461,7 @@ def test_first_write_metadata_creates_run_directory(tmp_path):
     assert json.loads((tmp_path / NAME / ".web.json").read_text()) == {"id": NAME}
 
 
+@pytest.mark.realtime(reason="a subprocess holds run A's flock while an OS thread parks on it")
 def test_stalled_run_lock_never_blocks_other_runs(tmp_path):
     import subprocess
     import sys
@@ -652,6 +656,7 @@ def test_run_lock_refuses_symlinked_lock_file(tmp_path):
     assert not target.exists()
 
 
+@pytest.mark.realtime(reason="another OS thread holds run_lock while this thread inspects the lock tables")
 def test_run_lock_tables_are_bounded(tmp_path):
     import threading
 

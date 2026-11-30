@@ -289,6 +289,7 @@ run_sequence("s2_report", Path(sys.argv[1]), Spy(at=int(sys.argv[2]), die=True))
 """
 
 
+@pytest.mark.realtime(reason="each case kills a real child process mid-sequence (exit 137)")
 @pytest.mark.parametrize("k", range(WIDTHS["s2_report"]))
 def test_process_death_grid(tmp_path, no_undeclared, k):
     directory = tmp_path / "run"

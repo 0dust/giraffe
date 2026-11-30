@@ -7,6 +7,7 @@ import pytest
 from giraffe import states
 from giraffe.models import RunConfig
 from tests.test_web import browser, config, report
+from tests.test_web_metadata_reconcile import WEB_THREADS_REALTIME
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
@@ -279,6 +280,7 @@ async def test_r9_reconcile_leaves_recovery_keys(tmp_path, mp):
 
 
 # R10: web finalize metadata fails twice -> cached; disk freed; never persisted while server lives.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_r10_web_final_status_unsaved(tmp_path, mp):
     from giraffe import storage
     import asyncio
@@ -306,6 +308,7 @@ async def test_r10_web_final_status_unsaved(tmp_path, mp):
 
 
 # R11: server already idle; a CLI run dies (SIGKILL) afterwards -> never recovered while server lives.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_r11_dead_cli_run_after_server_start(tmp_path, mp):
     import asyncio
     from giraffe import web
@@ -315,12 +318,16 @@ async def test_r11_dead_cli_run_after_server_start(tmp_path, mp):
         journal(directory, {"id": directory.name, "state": "running", "config": config(),
                             "heartbeat_at": "2000-01-01T00:00:00Z", "owner_pid": 999999,
                             "owner_host": __import__("socket").gethostname(), "started_at": "2026-01-01T00:00:00Z"})
-        await asyncio.sleep(0.5)
+        for _ in range(200):  # the next sweeps reconcile it; stop at the first that does
+            if meta_of(directory)["state"] != "running":
+                break
+            await asyncio.sleep(0.02)
         detail = (await client.get(f"/api/runs/{directory.name}")).json()
     assert detail["state"] != "running", detail
 
 
 # R12: report.json rename succeeds, directory fsync fails -> classified json_complete=False.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_r12_fsync_after_report_rename(tmp_path, mp):
     from giraffe import reporting
     from tests.test_web import start, finished, successful_runner
@@ -344,6 +351,7 @@ async def test_r12_fsync_after_report_rename(tmp_path, mp):
 
 
 # R13: plain ENOSPC on report.json in a web run: journal survives, summary claims lost, recovery blocked.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_r13_summary_blocks_intact_journal(tmp_path, mp):
     from giraffe import reporting, storage
     from giraffe.cli import main
