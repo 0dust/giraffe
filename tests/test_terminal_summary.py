@@ -397,6 +397,32 @@ def test_html_export_refuses_unsafe_destinations(tmp_path, capsys):
     assert "other-run" in (run / "report.html").read_text()
 
 
+LEGACY_HTML = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Giraffe — {}</title><main></main>"
+
+
+@pytest.mark.parametrize("existing", ["markerless", "other run"])
+def test_run_directory_regenerates_its_own_companion_whatever_it_holds(tmp_path, existing):
+    _saved(tmp_path / "report.json", "pass", "mine")
+    (tmp_path / "report.html").write_text("<html>old</html>" if existing == "markerless" else LEGACY_HTML.format("theirs"))
+    assert main(["report", str(tmp_path), "--html"]) == 0
+    assert '<meta name="giraffe-run-id" content="mine">' in (tmp_path / "report.html").read_text()
+
+
+def test_legacy_same_run_html_is_listed_on_reopen(tmp_path, capsys):
+    _saved(tmp_path / "report.json", "pass", "mine")
+    (tmp_path / "report.html").write_text(LEGACY_HTML.format("mine"))
+    assert main(["report", str(tmp_path)]) == 0
+    assert f"  HTML   {tmp_path / 'report.html'}" in capsys.readouterr().out.splitlines()
+
+
+def test_default_destination_with_legacy_html_of_another_run_is_refused(tmp_path, capsys):
+    _saved(tmp_path / "a.snapshot", "pass", "mine")
+    (tmp_path / "a.snapshot.html").write_text(LEGACY_HTML.format("theirs"))
+    assert main(["report", str(tmp_path / "a.snapshot"), "--html"]) == 4
+    assert "run theirs" in capsys.readouterr().err
+    assert (tmp_path / "a.snapshot.html").read_text() == LEGACY_HTML.format("theirs")
+
+
 def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
     run = tmp_path / "run.json"  # a run directory named like a file
     _saved(run / "report.json", "pass", "a")
@@ -407,7 +433,7 @@ def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
     assert sorted(p.name for p in run.iterdir()) == ["report.html", "report.json"]
 
 
-@pytest.mark.parametrize("stale", ["other run", "older", "no marker"])
+@pytest.mark.parametrize("stale", ["other run", "older", "no marker or title"])
 def test_reopened_directory_lists_only_its_own_html(tmp_path, capsys, stale):
     _saved(tmp_path / "report.json", "pass", "mine")
     if stale == "other run":
@@ -417,7 +443,7 @@ def test_reopened_directory_lists_only_its_own_html(tmp_path, capsys, stale):
         assert main(["report", str(tmp_path), "--html"]) == 0
         os.utime(tmp_path / "report.html", (1, 1))
     else:
-        (tmp_path / "report.html").write_text("<html><title>Giraffe — mine</title></html>")
+        (tmp_path / "report.html").write_text("<html><title>mine</title></html>")
     capsys.readouterr()
     assert main(["report", str(tmp_path), "--summary-md", str(tmp_path / "s.md")]) == 0
     command = f"giraffe report {shlex.quote(str(tmp_path))} --html"

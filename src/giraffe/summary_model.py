@@ -301,6 +301,8 @@ def html_run_id(path: Path) -> str | None:
     except OSError:
         return None
     match = re.search(r'<meta name="' + HTML_RUN_ID_META + r'" content="([^"]*)">', head)
+    # HTML from the renderer before the marker existed is recognised by its title.
+    match = match or re.search(r"<title>Giraffe — ([^<]*)</title>", head)
     return html.unescape(match.group(1)) if match else None
 
 
@@ -310,6 +312,9 @@ def html_write_refusal(destination: Path, source: Path, run_id: str, *, default:
     if any(destination.resolve() == item.resolve() or
            (destination.exists() and item.exists() and os.path.samefile(destination, item)) for item in inputs):
         return f"{destination} is the report being read; pass a different --output."
+    own_json = source / "report.json" if source.is_dir() else source
+    if own_json.name == "report.json" and destination.resolve() == (own_json.parent / "report.html").resolve():
+        return None  # the run's own companion: regenerating it may replace whatever is there
     if destination.exists():
         found = html_run_id(destination) if destination.is_file() else None
         if found is None:
