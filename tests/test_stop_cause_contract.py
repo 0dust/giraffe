@@ -17,6 +17,11 @@ from tests.test_runner import (FakeClient, client as client, config, judged_pack
 from tests.test_web import browser, finished, start
 
 TOKEN_PROBE = LLMClient.token_evidence_probe
+# These drive the web app's real run and startup-recovery threads (as the listed
+# tests in this file do) and poll until recovery has written to disk; the poll
+# budgets are hang guards, never asserted durations.
+WEB_RECOVERY_REALTIME = pytest.mark.realtime(
+    reason="drives the web app's real run and recovery threads and polls disk until recovery finishes")
 
 
 async def wait_event(api, identifier, name):
@@ -363,6 +368,7 @@ async def test_retained_terminal_feed_and_restart_recover_last_journal_cause(tmp
         assert (await api.get(f"/api/runs/{identifier}")).json()["stop_kind"] == "user"
 
 
+@WEB_RECOVERY_REALTIME
 async def test_interrupted_run_never_reports_live_request_counts_as_complete(tmp_path, monkeypatch):
     from giraffe.evidence import EvidenceWriter
 
@@ -551,6 +557,7 @@ def test_cli_summary_only_failure_preserves_stop_kind(tmp_path, monkeypatch, cap
     assert not (directory / "report.json").exists()
 
 
+@WEB_RECOVERY_REALTIME
 async def test_interrupted_feed_poll_is_idempotent_after_disk_state_leaves_interrupted(tmp_path, monkeypatch):
     """Normalized feed counts must not make every /events poll append another run_finished."""
     suite = runner.run_suite
@@ -586,6 +593,7 @@ async def test_interrupted_feed_poll_is_idempotent_after_disk_state_leaves_inter
         [event["event"] for event in first["events"]].count("run_finished")
 
 
+@WEB_RECOVERY_REALTIME
 @pytest.mark.parametrize("stale_state", ["interrupted", "running", "stopping"])
 async def test_recovery_never_persists_complete_counts_for_interrupted_run(tmp_path, monkeypatch, stale_state):
     from giraffe.evidence import EvidenceWriter
@@ -632,6 +640,7 @@ async def test_recovery_never_persists_complete_counts_for_interrupted_run(tmp_p
     assert saved["request_counts"]["complete"] is False
 
 
+@WEB_RECOVERY_REALTIME
 async def test_export_interrupted_after_complete_report_reconciles_state_and_counts(tmp_path, monkeypatch):
     """A complete report.json saved just before export was interrupted: detail and the retained feed agree."""
     write = web.write_report
@@ -730,6 +739,7 @@ RECOVERY_PATHS = [
 ]
 
 
+@WEB_RECOVERY_REALTIME
 @pytest.mark.parametrize("path,state,complete,retained", RECOVERY_PATHS, ids=[row[0] for row in RECOVERY_PATHS])
 async def test_every_surface_derives_state_and_counts_from_disk_truth(tmp_path, monkeypatch, path, state,
                                                                        complete, retained):
