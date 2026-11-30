@@ -120,3 +120,53 @@ def test_unmatched_window_precondition_keeps_cli_lines_unchanged():
     summary = target['summaries'][target['default_window']]
     summary['availability'] = {'cause': 'too_few_samples', 'reason': 'An unrelated precondition.', 'action': 'Different advice.'}
     assert render_summary(report)[0] == before
+
+
+def _without_commands(value):
+    """The same saved data as a report written before hints recorded ``action_commands``."""
+    if isinstance(value, dict):
+        return {key: _without_commands(item) for key, item in value.items() if key != "action_commands"}
+    if isinstance(value, list):
+        return [_without_commands(item) for item in value]
+    return value
+
+
+def test_legacy_per_metric_hints_keep_their_command_whole(tmp_path, monkeypatch):
+    import json
+    from giraffe.ci_output import write_summary_md
+    from tests.test_unavailable_explanations import issue_report
+
+    fresh = issue_report()
+    legacy = RunReport.model_validate(_without_commands(json.loads(fresh.model_dump_json())))
+    saved = legacy.model_dump_json()
+    assert "action_commands" not in saved
+    command = "--checks access,serving,correctness,first_output,load"
+    texts = {}
+    for name, value in (("fresh", fresh), ("legacy", legacy)):
+        text, _ = render_summary(value, monkeypatch=monkeypatch, width=60)
+        write_summary_md(value, tmp_path / f"{name}.md", None)
+        texts[name] = (text, (tmp_path / f"{name}.md").read_text())
+    assert texts["legacy"] == texts["fresh"]
+    terminal, markdown = texts["legacy"]
+    assert any(command in line for line in terminal.split("\n"))
+    assert not any(line.rstrip().endswith("--checks") for line in terminal.split("\n"))
+    assert f"`{command}`" in markdown
+    assert legacy.model_dump_json() == saved  # saved values and reason text untouched
+
+
+def test_legacy_shared_availability_hint_recovers_only_producer_commands():
+    from tests.test_reporting import dead_endpoint_report
+
+    report = refresh_performance(dead_endpoint_report())
+    target = report.performance["targets"][0]
+    summary = target["summaries"][target["default_window"]]
+    common = summary["availability"]
+    command = "--checks access,serving,correctness,first_output,load"
+    for action, expected in ((f"Add it: {command}.", (command,)),
+                             ("Use --checks to choose checks, or --retention all.", ("--retention all",))):
+        for row in [common, *(row for row in summary["metrics"].values() if row.get("action") == common["action"])]:
+            row["action"] = action
+            row.pop("action_commands", None)
+        entry, = default_window_summaries(report)
+        assert entry.unavailable[0].shared and entry.unavailable[0].commands == expected
+        assert entry.unavailable[0].action == action

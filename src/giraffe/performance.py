@@ -17,7 +17,7 @@ import math
 import re
 
 from . import states
-from .availability import window_check_ids
+from .availability import action_commands, window_check_ids
 from .models import LOAD_CHECK_ALIASES
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
 
@@ -1108,6 +1108,23 @@ def _state_text(state):
     return (state or "unavailable").replace("_", " ")
 
 
+# The only command shape the availability producers build at run time (``checks_flag``): ``--checks a,b,c``.
+_CHECKS_COMMAND = re.compile(r"--checks [a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*")
+
+
+def _saved_commands(row) -> tuple[str, ...]:
+    """A saved hint's commands; reports saved before ``action_commands`` existed get them back from the action text,
+    matching only the shapes current producers emit, so prose is never marked as a command."""
+    if "action_commands" in row:
+        return tuple(row["action_commands"] or ())
+    from .models import CHECK_NAMES
+    known = {*CHECK_NAMES, *LOAD_CHECK_ALIASES}
+    action = row.get("action")
+    issued = [found for found in _CHECKS_COMMAND.findall(action or "")
+              if set(found.removeprefix("--checks ").split(",")) <= known]
+    return tuple(action_commands(action, issued))
+
+
 def default_window_summaries(report) -> list[DefaultWindowSummary]:
     performance = report.performance or build_performance(report)
     entries = []
@@ -1126,7 +1143,7 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
             elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
                 shared.append(row)
             else:
-                group = (_state_text(row["state"]), row.get("reason"), row.get("action"), tuple(row.get("action_commands") or ()))
+                group = (_state_text(row["state"]), row.get("reason"), row.get("action"), _saved_commands(row))
                 groups.setdefault(group, []).append(row["label"])
         unavailable = [UnavailableKpis(state, labels, reason, action, commands=commands)
                        for (state, reason, action, commands), labels in groups.items()]
@@ -1135,6 +1152,6 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
             state = _state_text(next(iter(row_states))) if len(row_states) == 1 else "unavailable"
             unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared], availability.get("reason"),
                                                   availability.get("action"), shared=True,
-                                                  commands=tuple(availability.get("action_commands") or ())))
+                                                  commands=_saved_commands(availability)))
         entries.append(DefaultWindowSummary(target["target"], wid, window.get("workload_label"), rows, unavailable))
     return entries
