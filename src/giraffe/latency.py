@@ -217,6 +217,8 @@ def load_observations(runs_dir: Path, config: RunConfig, *, now: datetime | None
                 _deployment_fingerprint(target.deployment.model_dump(mode="json")))
         except httpx.InvalidURL:
             continue
+    from .storage import read_json_object
+
     try:
         paths = list(Path(runs_dir).glob("*/.web.json"))
     except OSError:
@@ -229,7 +231,7 @@ def load_observations(runs_dir: Path, config: RunConfig, *, now: datetime | None
             key = (str(path), path.stat().st_mtime_ns)
             seen.add(key)
             if key not in cache:
-                cache[key] = json.loads(path.read_text())
+                cache[key] = read_json_object(path)  # bounded like every .web.json read
             if cache[key].get("state") in {"error", "cancelled"}:
                 continue
             summary = cache[key].get("latency_summary", {})

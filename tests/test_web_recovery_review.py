@@ -220,3 +220,33 @@ async def test_unsaved_status_change_is_not_served_from_cache(tmp_path, monkeypa
         second = (await client.get(f"/api/runs/{identifier}")).json()
         assert (tmp_path / identifier / ".web.json").stat().st_mtime_ns == revision
         assert first["error"] != second["error"] == "changed in memory only"
+
+
+# Re-review #2 (I3): off the loop with a closed or missing server loop, reconcile_feed
+# drops the update rather than mutating the feed from the worker thread.
+@pytest.mark.parametrize("loop_state", ["closed", "missing"])
+async def test_reconcile_feed_off_loop_without_live_loop_drops_update(tmp_path, monkeypatch, loop_state):
+    monkeypatch.setattr("giraffe.web.run_suite", successful_runner)
+    async with served(tmp_path) as (app, client):
+        identifier = await start(client)
+        await finished(client, identifier)
+        feeds = closure_value(app, "feeds")
+        reconcile_feed = closure_value(app, "reconcile_feed")
+        loop_ref = closure_value(app, "server_loop_ref")
+        feed = feeds[identifier]
+        before = (feed["seq"], feed["state"], dict(feed["meta"]))
+        live = loop_ref["loop"]
+        if loop_state == "closed":
+            dead = asyncio.new_event_loop()
+            dead.close()
+            loop_ref["loop"] = dead
+        else:
+            loop_ref.clear()
+        try:
+            worker = threading.Thread(target=reconcile_feed, args=(identifier, {
+                "state": states.RUN_ERROR, "error": "late", "error_id": "deadbeef"}))
+            worker.start()
+            worker.join()
+        finally:
+            loop_ref["loop"] = live
+        assert (feed["seq"], feed["state"], dict(feed["meta"])) == before

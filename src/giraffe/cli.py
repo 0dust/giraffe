@@ -394,9 +394,9 @@ def _report_for_render(path: Path) -> RunReport:
         report = load_report(path)
     except FileNotFoundError:
         # An intact journal outranks summary.json: it is rebuilt into a report (F14).
-        from giraffe.storage import journal_intact
+        from giraffe.storage import is_baseline_path, journal_intact
 
-        if not path.is_dir() or not journal_intact(path):
+        if not path.is_dir() or is_baseline_path(path) or not journal_intact(path):
             if path.is_dir():
                 try:
                     _reconcile(path)  # e.g. a summary.json run left running (R-e)
@@ -423,8 +423,8 @@ def _report_for_render(path: Path) -> RunReport:
         recovered = recover_evidence(path, meta)
         if recovered is None:
             raise
-        # write_report removes the superseded summary.json; reconciliation derives the
-        # state and stop fields from the rebuilt report in one compare-and-set write.
+        # Reconciliation removes the superseded summary.json and derives the state and
+        # stop fields from the rebuilt report in one compare-and-set write.
         write_report(recovered, path, preserve_evidence=True)
         _reconcile(path, recovered, alive=False)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
@@ -805,8 +805,9 @@ def _main(argv: list[str] | None = None) -> int:
     live_stop_fields = stopping_fields(None)
     interruption_finalized = False
     published = False  # report.json is durable; an interruption must not mark it interrupted (F7).
-    # The report-export warning finish_interruption persists as error/error_kind.
-    warning = warning_kind = None
+    # The report-export warning finish_interruption persists as error/error_kind. Not
+    # named `warning`: _main rebinds that name in plain warning loops (planning etc.).
+    export_warning = export_warning_kind = None
 
     def remember_cause(cause, *, finished=None):
         nonlocal latest_cause, live_stop_fields
@@ -878,7 +879,7 @@ def _main(argv: list[str] | None = None) -> int:
                         save_state(states.RUN_INTERRUPTED if recovered
                                    else states.RUN_COMPLETED, preserve_terminal=True,
                                    run_id=report.run_id, finished_at=report.finished_at, **fields,
-                                   **({"error": warning, "error_kind": warning_kind} if warning else {}))
+                                   **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}))
                     else:
                         save_state(states.RUN_INTERRUPTED, preserve_terminal=True,
                                    finished_at=datetime.now(timezone.utc).isoformat(), **fields)
@@ -1398,13 +1399,13 @@ def _main(argv: list[str] | None = None) -> int:
                     export_resources()
                     if getattr(error, "json_complete", False):
                         published = True
-                        warning = html_failure_warning(error)
-                        warning_kind = (states.ERROR_KIND_HTML_EXPORT
+                        export_warning = html_failure_warning(error)
+                        export_warning_kind = (states.ERROR_KIND_HTML_EXPORT
                                         if getattr(error, "failed_file", "report.html") == "report.html"
                                         else states.ERROR_KIND_REPORT_CLEANUP)
-                        warnings.append(warning)
+                        warnings.append(export_warning)
                         json_path, html_path = directory / "report.json", None
-                        _warn(warning)
+                        _warn(export_warning)
                     else:
                         stop_heartbeat()
                         message = save_failure_summary(report, directory, error)
@@ -1441,11 +1442,11 @@ def _main(argv: list[str] | None = None) -> int:
             try:
                 save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
                            **({"auto_cleanup": cleanup_result, "auto_cleanup_policy": policy} if policy else {}),
-                           **({"error": warning, "error_kind": warning_kind} if warning else {}), resources={
+                           **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}), resources={
                     "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
                     "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})
             except OSError as error:
-                # A separate notice: warning/warning_kind stay the export result that an
+                # A separate notice: export_warning/export_warning_kind stay the export result that an
                 # interruption still persists as error/error_kind.
                 notice = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
                 warnings.append(notice)

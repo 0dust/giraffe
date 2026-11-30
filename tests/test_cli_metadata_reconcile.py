@@ -114,7 +114,6 @@ STARTS = {
     # Scale-down keeps its journal; report.json lost. completed -> interrupted is undeclared.
     "completed_journal_only": {"state": "completed", "run_id": "old", "finished_at": STALE},
     "no_metadata": None,
-    "baselines": {"state": "completed"},
 }
 
 
@@ -122,9 +121,9 @@ STARTS = {
 @pytest.mark.parametrize("fault", [None, *FAULTS])
 @pytest.mark.parametrize("start", list(STARTS))
 def test_report_recovery_converges(tmp_path, monkeypatch, start, fault):
-    directory = tmp_path / (".baselines/run" if start == "baselines" else "run")
+    directory = tmp_path / "run"
     write_journal(directory, STARTS[start])
-    has_meta = STARTS[start] is not None and start != "baselines"
+    has_meta = STARTS[start] is not None
     fired = []
     if fault:
         with monkeypatch.context() as patch:
@@ -143,7 +142,7 @@ def test_report_recovery_converges(tmp_path, monkeypatch, start, fault):
         assert (directory / "report.json").read_bytes() == published  # Reconcile never rewrites it.
     if not has_meta:
         # Never adopted: write_report's best-effort latency_summary may add a marker, but
-        # reconcile gives it no state (and leaves a .baselines row's state alone).
+        # reconcile gives it no state. (.baselines: tests/test_baselines_untouched.py.)
         saved = meta_of(directory) if (directory / ".web.json").exists() else {}
         assert saved.get("state") == (STARTS[start] or {}).get("state"), saved
         assert not set(states.RUN_ERROR_KEYS) & saved.keys(), saved
@@ -285,12 +284,16 @@ def test_report_on_baseline_without_metadata_creates_none(tmp_path, journal):
     directory = tmp_path / ".baselines" / "saved-run"
     if journal:
         write_journal(directory, None)
+        # A baseline journal is never recovered into the baseline (#239 re-review).
+        assert main(["report", str(directory), "--html"]) != 0
+        assert not (directory / "report.json").exists()
     else:
         directory.mkdir(parents=True)
         reporting.write_report(report(RunConfig.model_validate(config())), directory)
-    assert main(["report", str(directory), "--html"]) == 0
-    assert (directory / "report.json").is_file()
+        assert main(["report", str(directory), "--html"]) == 0
+        assert (directory / "report.json").is_file()
     assert not (directory / ".web.json").exists()
+    assert not (directory / ".web.json.lock").exists()
 
 
 # R-e: report.json fails (summary saved), then save_state(error) fails too; the row must
@@ -337,3 +340,24 @@ def test_summary_run_without_journal_converges_to_error(tmp_path, monkeypatch):
     assert main(["report", str(directory)]) == states.EXIT_CODE_USAGE
     meta = meta_of(directory)
     assert meta["state"] == states.RUN_ERROR and meta["error_kind"] == states.ERROR_KIND_REPORT_UNSAVED
+
+
+# Re-review (rebase onto #233): a planning warning printed before the run is not the
+# export warning; an interruption must never persist it as the run's error.
+def test_interrupt_never_persists_a_planning_warning_as_error(tmp_path, monkeypatch):
+    import giraffe.planning
+
+    original = giraffe.planning.request_plan
+
+    def warning_plan(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        return {**plan, "warnings": [*plan["warnings"], "planning-only warning"]}
+
+    monkeypatch.setattr(giraffe.planning, "request_plan", warning_plan)
+    finished_run(monkeypatch)
+    interrupt_after_write_report(monkeypatch, [])  # published, then interrupted
+    directory = tmp_path / "run"
+    assert main([*RUN, "--output", str(directory)]) == 130
+    meta = meta_of(directory)
+    assert "planning-only warning" not in (meta.get("error") or ""), meta
+    assert meta.get("error") is None or meta.get("error_kind"), meta

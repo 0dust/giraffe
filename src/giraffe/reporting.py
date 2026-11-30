@@ -39,7 +39,8 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      migrate_concurrent_load, migrate_run_limits, is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import DEFAULT_LIMITS, format_size, fsync_directory, journal_intact, update_metadata, write_metadata
+from .storage import (DEFAULT_LIMITS, format_size, fsync_directory, is_baseline_path, journal_intact, update_metadata,
+                      write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 
@@ -4942,7 +4943,7 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     from .latency import latency_summary
 
     try:
-        if ".baselines" not in directory.parts:
+        if not is_baseline_path(directory):
             update_metadata(directory, {"latency_summary": latency_summary(report)})
     except Exception as error:
         logger.exception("Could not save latency summary for %s", report.run_id)
@@ -4983,6 +4984,9 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
 
 
 def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> str:
+    if is_baseline_path(directory):
+        # Baselines are never modified: no report removal, no summary.json.
+        return f"Report could not be saved ({_write_failure_reason(error)}); baselines are left untouched."
     if getattr(error, "json_complete", False):
         for name in ("report.html", "report.html.tmp"):
             try:

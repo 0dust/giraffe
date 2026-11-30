@@ -84,7 +84,7 @@ from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
                              is_giraffe_run, run_alive, run_size, set_kept, storage_summary,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock,
-                             derived_run_metadata, update_metadata_if, run_lock, journal_intact,
+                             derived_run_metadata, update_metadata_if, run_lock, journal_intact, is_baseline_path,
                              _read as read_saved_metadata)
 from giraffe import storage as _storage
 
@@ -849,10 +849,8 @@ def _write(path: Path, value: dict, *, create: bool = True) -> None:
 
 
 def _read(path: Path) -> dict:
-    value = json.loads(path.read_text())
-    if not isinstance(value, dict):
-        raise ValueError("Expected a JSON object")
-    return value
+    # Bounded like every run-metadata read (.web.json, summary.json, baseline.json).
+    return _storage.read_json_object(path)
 
 
 def _directory(root: Path, identifier: str) -> Path:
@@ -1335,7 +1333,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     async def persist_stop(job):
         try:
-            await run_in_threadpool(save_metadata, job["directory"], job["meta"])
+            await run_in_threadpool(save_metadata, job["directory"], dict(job["meta"]))
         except OSError:
             logger.exception("Could not save announced stop cause for %s", job["id"])
 
@@ -1550,6 +1548,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     def recover_directory(directory: Path) -> bool:
         """Reconcile one run with its files, recovering its journal if needed; True if pending."""
+        if is_baseline_path(directory):
+            return False  # Baselines are never reconciled, recovered or logged into.
         meta = read_saved_metadata(directory / ".web.json")
         # A latency-only row (standalone write_report) has no lifecycle to reconcile.
         if not meta.get("state") or not is_giraffe_run(directory, meta):
@@ -1708,14 +1708,18 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def reconcile_feed(identifier, meta, *, request_counts=None):
         # Feeds and their asyncio.Event belong to the server loop; worker threads
         # (the recovery sweep's flush) hand the update over instead of mutating them.
+        # Off the loop with no live loop to hand to (not started, closing, closed),
+        # the update is dropped: feeds die with their loop, and detail/list/events
+        # re-derive the row from .web.json, which the caller already saved.
         loop = server_loop_ref.get("loop")
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
-        if loop is not None and running is not loop and not loop.is_closed():
-            with contextlib.suppress(RuntimeError):  # loop closing during shutdown
-                loop.call_soon_threadsafe(lambda: reconcile_feed(identifier, meta, request_counts=request_counts))
+        if running is None or (loop is not None and running is not loop):
+            if loop is not None and not loop.is_closed():
+                with contextlib.suppress(RuntimeError):  # loop closing during shutdown
+                    loop.call_soon_threadsafe(lambda: reconcile_feed(identifier, meta, request_counts=request_counts))
             return
         feed = feeds.get(identifier)
         if feed is None or not feed.get("terminal"):
@@ -1773,7 +1777,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     await asyncio.wait_for(asyncio.shield(_completion_future(job["future"])), timeout=_SHUTDOWN_SECONDS)
                 except (TimeoutError, asyncio.CancelledError):
                     saving_partial(job)
-                    await run_in_threadpool(save_metadata, job["directory"], job["meta"])
+                    await run_in_threadpool(save_metadata, job["directory"], dict(job["meta"]))
                     job["worker"].request_stop(cancel=True)
                 except Exception:
                     logger.exception("Run worker failed during server shutdown for %s", job["id"])
