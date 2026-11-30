@@ -10,6 +10,8 @@ from collections import Counter
 from giraffe import clock
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import corpus_width, refill, sample_count
+from giraffe.request_outcome import request_outcome
+from giraffe.states import REQUEST_OUTCOME_ERRORS
 from giraffe.overlap import NEEDS_STREAM, evidenced_overlap, scheduling_delay_windows
 from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, CheckResult, RequestSpec, ToolExpectation
 from giraffe.tool_checks import default_tool_fixture, is_discovery_rejection, resolved_tool_fixtures, resolved_tool_modes
@@ -824,7 +826,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 else "rejected or unverified; see request outcomes"
             )
             if any(not is_discovery_rejection(r) and
-                   (r.score is False or (not r.valid or r.status != "completed") and not reasoning_budget(r)) for r in auto) or any(
+                   (r.score is False or request_outcome(r) in REQUEST_OUTCOME_ERRORS) for r in auto) or any(
                        session["status"] == "fail" for session in conversations):
                 status, summary = (
                     "fail",
@@ -883,7 +885,8 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
         prefix_rejected_ids = {r.id for r in prefix_rejected}
         if check == "prefix":
             metrics["context_rejections"] = len(prefix_rejected)
-        budget_records = [r for r in assessed if check in {"prefix", "sessions", "tools"} and reasoning_budget(r)]
+        budget_records = [r for r in assessed if check in {"prefix", "sessions", "tools"}
+                          and request_outcome(r) == "budget_exhausted"]
         if check in {"prefix", "sessions", "tools"}:
             metrics["reasoning_budget_unscored"] = len(budget_records)
         successful = assessed_stats["completed"] + (len(budget_records) if check == "prefix" else 0)
@@ -894,7 +897,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
              r.logprob_evidence.status == "rejected" and config.consistency.logprobs and
              config.consistency.logprobs.support == "discover")
             or (r.tool_conversation and r.tool_conversation["status"] == "inconclusive")
-            or (check in {"prefix", "sessions", "tools"} and reasoning_budget(r))
             or r.id in prefix_rejected_ids
         )])["error_rate"]
         if budget_records or prefix_rejected:

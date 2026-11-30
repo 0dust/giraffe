@@ -426,3 +426,125 @@ def test_preparation_guard_preserves_nonpassing_check_status_and_prose(monkeypat
         assert check.summary == "Original result explanation."
         assert check.finding_summary == "Original finding."
         assert check.metrics["reason_code"] == "original_reason"
+
+
+@pytest.mark.parametrize("exit_point,expected,sent,runner_errors", [
+    ("prepare", "not_dispatched", False, 1),
+    ("slot_cancel", "cancelled", False, 0),
+    ("slot_timeout", "timeout", False, 1),
+    ("cooldown_cancel", "cancelled", False, 0),
+    ("cooldown_timeout", "timeout", False, 1),
+    ("slot_intentional", "intentional_stop", False, 0),
+    ("transport", "failed", True, 1),
+])
+async def test_only_local_preparation_failure_is_not_dispatched(monkeypatch, exit_point, expected, sent, runner_errors):
+    import asyncio
+
+    target = Target(name="service", url="http://service", model="test")
+    config = RunConfig(targets=[target], checks=["serving"], stop_after_errors=10)
+    original = httpx.AsyncClient
+
+    def refuse(request):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(refuse), **kw))
+    request_spec = RequestSpec(fixture_id="answer", scenario="initial", check_ids=["serving"],
+                               messages=[{"role": "user", "content": "answer"}],
+                               request_timeout_seconds=.05 if exit_point.endswith("timeout") else None,
+                               cancel_after_ms=50 if exit_point == "slot_intentional" else None)
+    options = {}
+    async with LLMClient(target, config) as client:
+        if exit_point == "prepare":
+            monkeypatch.setattr(client._client, "build_request", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad")))
+        elif exit_point.startswith("slot"):
+            slots = client._client._slots
+            while not slots.locked():
+                await slots.acquire()
+        elif exit_point.startswith("cooldown"):
+            options["_wait_to_send"] = lambda: asyncio.sleep(10)
+        task = asyncio.create_task(client.execute(request_spec, **options))
+        if exit_point.endswith("cancel"):
+            await asyncio.sleep(.02)
+            task.cancel()
+        value = await task
+    assert (value.not_dispatched, value.sent, value.outcome) == (exit_point == "prepare", sent, expected)
+
+    class Client:
+        async def execute(self, spec, **kwargs):
+            return value.model_copy()
+
+    run = runner._Run(RunConfig(targets=[target], checks=["serving"], stop_after_errors=10), None, None)
+    await run.request(target, Client(), request_spec.model_copy(update={"cancel_after_ms": None}))
+    assert run.errors == runner_errors
+
+
+OUTCOME_ROWS = {
+    "ok": {},
+    "invalid": {"valid": False},
+    "failed": {"status": "failed", "valid": False, "error": "request failed (ConnectError)"},
+    "timeout": {"status": "timeout", "valid": False},
+    "cancelled": {"status": "cancelled", "valid": False},
+    "intentional_stop": {"status": "cancelled", "valid": False, "intentional": True},
+    "not_dispatched": {"status": "failed", "valid": False, "not_dispatched": True},
+    "budget_exhausted": BUDGET,
+}
+
+
+@pytest.mark.parametrize("outcome,expected", [
+    ("ok", "pass"), ("invalid", "fail"), ("failed", "fail"), ("timeout", "fail"),
+    ("cancelled", "inconclusive"), ("intentional_stop", "inconclusive"),
+    ("not_dispatched", "inconclusive"), ("budget_exhausted", "inconclusive"),
+])
+def test_tools_check_follows_shared_outcome_rule(outcome, expected):
+    from giraffe.tool_checks import resolved_tool_fixtures
+    from giraffe.workloads import results
+
+    target = Target(name="service", url="http://service", model="test")
+    run = runner._Run(RunConfig(targets=[target], checks=["tools"],
+                                tool_checks={"modes": ["complete"]}), None, None)
+    score = {"ok": True, "invalid": False}.get(outcome)
+    run.records = [record(id=item.fixture_id, check_ids=["tools"], score=score, **OUTCOME_ROWS[outcome], workload={
+        "selection": "automatic", "tool_fixture_id": item.fixture_id, "mode": "complete"})
+        for item in resolved_tool_fixtures(run.config)]
+    check = next(c for c in results(run, target, runner._stats, runner._timing_violations, runner._missing_timing)
+                 if c.id == "tools")
+    assert check.status == expected, check.summary
+
+
+@pytest.mark.parametrize("outcome,status,reason", [
+    ("invalid", "fail", "protocol_or_api_failure"), ("failed", "fail", "protocol_or_api_failure"),
+    ("timeout", "inconclusive", "timeout"), ("cancelled", "inconclusive", "cancelled"),
+    ("intentional_stop", "inconclusive", "cancelled"), ("not_dispatched", "inconclusive", "not_dispatched"),
+    ("budget_exhausted", "inconclusive", "truncated"),
+])
+async def test_tool_conversation_turn_follows_shared_outcome_rule(outcome, status, reason):
+    import uuid
+
+    from giraffe.models import ToolConversationFixture
+    from giraffe.tool_conversations import run_conversation
+    from tests.test_tool_conversations import fixture
+
+    target = Target(name="service", url="http://service", model="test")
+    run = runner._Run(RunConfig(targets=[target], checks=["tools"], max_requests=10, context_limit=8192,
+                                max_output_tokens=128), None, None)
+
+    class Client:
+        async def execute(self, spec, **kwargs):
+            return record(id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                          check_ids=spec.check_ids, **OUTCOME_ROWS[outcome])
+
+    await run_conversation(run, target, Client(), ToolConversationFixture.model_validate(fixture()), "complete")
+    session = run.observations[target.name]["tool_conversations"][0]
+    assert (session["status"], session["reason"]) == (status, reason)
+
+
+@pytest.mark.parametrize("updates", [
+    {"status": "cancelled"}, {"status": "cancelled", "intentional": True}, {"status": "timeout", "intentional": True},
+])
+def test_serving_without_evaluated_requests_is_inconclusive(updates):
+    target = Target(name="service", url="http://service", model="test")
+    run = runner._Run(RunConfig(targets=[target], checks=["serving"]), None, None)
+    run.records = [record(id=f"r{index}", valid=False, **updates) for index in range(3)]
+    check = next(c for c in runner._checks(run, target) if c.id == "serving")
+    assert check.metrics["evaluated"] == 0
+    assert check.status == "inconclusive"

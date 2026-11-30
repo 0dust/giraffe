@@ -203,6 +203,7 @@ def _user_summary(user: dict[str, Any], window: dict[str, Any], records: list[Re
             reasons.append(f"Some {name} measurements are missing or affected by client scheduling delay.")
 
     denominator = outcome_counts["evaluated"]+missing_terminal
+    # excluded counts every non-evaluated outcome, so it overlaps unknown's cancelled rows.
     excluded = len(rows)-outcome_counts["evaluated"]
     error_percent = 100*len(errors)/denominator if denominator else None
     if criteria.max_error_percent is not None:

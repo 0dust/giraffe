@@ -423,6 +423,9 @@ async def test_excluded_local_outcomes_do_not_count_as_gateway_failures_or_pass(
     summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"], records)
     peer = next(user for user in summary["users"] if user["identity"] == "peer")
     assert peer["other_failures"] == 0
+    original = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"], state.records)
+    sent = next(user for user in original["users"] if user["identity"] == "peer")["dispatched"]
+    assert peer["dispatched"] == sent + (excluded != "not_dispatched")
     assert summary["status"] == "inconclusive"
     if excluded == "not_dispatched":
         assert preparation_failure_reason(records) in summary["reasons"]

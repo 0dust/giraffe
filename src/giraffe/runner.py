@@ -2555,6 +2555,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 metrics["reason_code"] = "rate_limited"
             elif metrics["reasoning_budget_exhausted"]:
                 status, summary = "inconclusive", "Reasoning exhausted the output budget before an answer."
+            elif (not metrics["evaluated"] and not metrics["not_dispatched"]
+                  and check_id not in run.unfinished[target.name]):
+                # Preparation failures and unfinished runs keep their own later reasons.
+                status, summary = "inconclusive", "No request reached an evaluated outcome; every request was stopped or not sent."
             else:
                 summary = "Valid non-empty responses and required stream termination observed."
         elif check_id in {"first_output", "generation"}:

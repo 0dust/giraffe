@@ -177,7 +177,7 @@ def summarize(settings, observation, records):
         completed = [record for record in own if request_outcome(record) == "ok"]
         # Cancellation is a lifecycle interruption count; 429s are policy evidence.
         users.append({"identity": user.identity, "declared_rpm": user.rpm, "priority": user.priority,
-            "planned": user.requests, "dispatched": len(own), "completed": len(completed),
+            "planned": user.requests, "dispatched": sum(request_outcome(record) != "not_dispatched" for record in own), "completed": len(completed),
             "admitted": sum(_proven_admission(record) for record in completed),
             "rejected": sum(record.http_status == 429 for record in own),
             "other_failures": sum(request_outcome(record) in states.REQUEST_OUTCOME_ERRORS and record.http_status != 429 for record in own),
