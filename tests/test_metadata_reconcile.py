@@ -11,6 +11,7 @@ from giraffe.models import RunReport
 from giraffe.storage import derive_run_metadata, reconcile_run_metadata
 
 NAME = "run-1"
+JOURNAL = '{"type":"header","run_id":"rid","started_at":"2020-01-01T00:00:00Z","manifest":{}}\n'
 
 
 def make_report(*, interrupted=False, run_id="rid", finished_at="2020-01-01T00:00:01Z"):
@@ -69,7 +70,7 @@ def test_resolved_kinds_are_dropped(kind):
     assert derive(m, report=make_report())[1] == ("error", "error_kind")
 
 
-@pytest.mark.parametrize("kind", [states.ERROR_KIND_REPORT_CLEANUP, states.ERROR_KIND_ABORT_REASON, None])
+@pytest.mark.parametrize("kind", [states.ERROR_KIND_REPORT_CLEANUP, states.ERROR_KIND_RUN_FAILED, None])
 def test_unresolved_kinds_are_kept(kind):
     m = meta(states.RUN_COMPLETED, run_id="rid", finished_at="t", error="x", error_kind=kind)
     assert derive(m, report=make_report()) == ({}, ())
@@ -261,7 +262,7 @@ def test_reconcile_raises_on_write_failure(tmp_path, monkeypatch):
 def test_reconcile_reads_summary_and_journal(tmp_path):
     directory = run_dir(tmp_path, meta(states.RUN_RUNNING))
     (directory / "summary.json").write_text(json.dumps({"error": "Report could not be saved"}))
-    (directory / "evidence.jsonl").write_text("{}\n")
+    (directory / "evidence.jsonl").write_text(JOURNAL)
     assert reconcile_run_metadata(directory, alive=False)["state"] == states.RUN_INTERRUPTED
     (directory / "evidence.jsonl").unlink()
     result = reconcile_run_metadata(directory, alive=False)
@@ -282,7 +283,7 @@ def test_derived_view_is_read_only(tmp_path):
 def test_fsync_after_report_rename_is_json_complete(tmp_path, monkeypatch):
     directory = tmp_path / NAME
     directory.mkdir()
-    (directory / "evidence.jsonl").write_text("{}\n")
+    (directory / "evidence.jsonl").write_text(JOURNAL)
     original = reporting.fsync_directory
     fired = []
 
@@ -321,7 +322,7 @@ def test_failure_summary_is_truthful_about_journal(tmp_path, journal, phrase):
     directory = tmp_path / NAME
     directory.mkdir()
     if journal:
-        (directory / "evidence.jsonl").write_text("{}\n")
+        (directory / "evidence.jsonl").write_text(JOURNAL)
     error = reporting.ReportWriteError(OSError(errno.ENOSPC, "full"), "report.json", json_complete=False)
     message = reporting.save_failure_summary(make_report(), directory, error)
     assert phrase in message
@@ -332,7 +333,7 @@ def test_failure_summary_is_truthful_about_journal(tmp_path, journal, phrase):
 def test_cleanup_protects_summary_run_while_journal_is_intact(tmp_path):
     directory = run_dir(tmp_path, meta(states.RUN_ERROR, started_at="2020-01-01T00:00:00Z", run_id="rid"))
     (directory / "summary.json").write_text(json.dumps({"error": "x"}))
-    (directory / "evidence.jsonl").write_text("{}\n")
+    (directory / "evidence.jsonl").write_text(JOURNAL)
     row = storage._run(directory, None, set(), False)
     assert row["protected_reason"] == "unrecovered request evidence"
     (directory / "evidence.jsonl").unlink()
@@ -404,8 +405,7 @@ def test_lock_file_keeps_run_recognized(tmp_path):
 
 @pytest.mark.parametrize("write", [
     lambda d: storage.update_metadata(d, {"x": 1}),
-    lambda d: storage.update_own_metadata(d, {"x": 1}) or (_ for _ in ()).throw(
-        FileNotFoundError(errno.ENOENT, "skipped")),
+    lambda d: reporting.write_report(make_report(), d, create_directory=False),
     lambda d: storage.write_metadata_unless(d, {"id": NAME}, lambda current: False),
     lambda d: reporting.write_report(make_report(), d, preserve_evidence=True),
 ])
@@ -433,11 +433,11 @@ def test_failure_summary_never_recreates_deleted_run(tmp_path):
 
 @pytest.mark.parametrize("where,values,written", [
     (Path(".baselines") / NAME, {"id": NAME}, False),
-    (Path(NAME), None, False),
-    (Path(NAME), {"id": "legacy"}, False),
+    (Path(NAME), None, True),                 # CLI run: history readers need it
+    (Path(NAME), {"id": "legacy"}, True),
     (Path(NAME), {"id": NAME, "state": states.RUN_COMPLETED}, True),
 ])
-def test_latency_summary_only_in_own_run_metadata(tmp_path, where, values, written):
+def test_latency_summary_in_every_run_directory_but_baselines(tmp_path, where, values, written):
     directory = tmp_path / where
     directory.mkdir(parents=True)
     if values is not None:
@@ -446,7 +446,10 @@ def test_latency_summary_only_in_own_run_metadata(tmp_path, where, values, writt
     reporting.write_report(report, directory)
     path = directory / ".web.json"
     assert ("latency_summary" in json.loads(path.read_text())) is written if path.exists() else not written
-    assert path.exists() is (values is not None)
+    assert path.exists() is (written or values is not None)
+    if values:
+        assert {key: value for key, value in json.loads(path.read_text()).items()
+                if key != "latency_summary"} == values
     assert not any("Latency summary" in warning for warning in report.warnings)
 
 
@@ -486,3 +489,190 @@ def test_stalled_run_lock_never_blocks_other_runs(tmp_path):
     blocked.join(timeout=10)
     assert not blocked.is_alive()
     assert json.loads((a / ".web.json").read_text())["x"] == 1
+
+
+# Review of PR 239: invariants across the whole failure class
+
+
+def test_latency_only_metadata_is_never_adopted(tmp_path):
+    # write_report gives a metadata-less run directory {"latency_summary": ...} for history
+    # readers; reconciliation must never adopt it or give it a state.
+    directory = tmp_path / NAME
+    reporting.write_report(make_report(), directory)
+    values = json.loads((directory / ".web.json").read_text())
+    assert set(values) == {"latency_summary"}
+    (directory / "summary.json").write_text(json.dumps({"error": "x"}))
+    assert storage.derived_run_metadata(directory, alive=False)[1:] == ({}, ())
+    assert reconcile_run_metadata(directory, alive=False) is None
+    assert json.loads((directory / ".web.json").read_text()) == values
+
+
+def test_write_report_never_writes_metadata_into_baselines(tmp_path):
+    directory = tmp_path / ".baselines" / NAME
+    reporting.write_report(make_report(), directory)
+    assert not (directory / ".web.json").exists()
+
+
+@pytest.mark.parametrize("contents,intact", [
+    (JOURNAL, True),
+    ('{"type":"record","record":{}}\n', True),
+    ("", False),                                   # empty
+    ('{"type":"header","run_id"', False),          # truncated first line
+    ("not json\n", False),
+    ("{}\n", False),                               # neither header nor record
+    ("[1]\n", False),
+])
+def test_journal_intact_predicate(tmp_path, contents, intact):
+    (tmp_path / "evidence.jsonl").write_text(contents)
+    assert storage.journal_intact(tmp_path) is intact
+
+
+def test_journal_intact_rejects_missing_and_symlinked(tmp_path):
+    assert storage.journal_intact(tmp_path) is False
+    (tmp_path / "real.jsonl").write_text(JOURNAL)
+    (tmp_path / "evidence.jsonl").symlink_to(tmp_path / "real.jsonl")
+    assert storage.journal_intact(tmp_path) is False
+
+
+@pytest.mark.parametrize("contents", ["", '{"type":"hea'])
+def test_unrecoverable_journal_does_not_hide_summary(tmp_path, contents):
+    directory = run_dir(tmp_path, meta(states.RUN_RUNNING, started_at="2020-01-01T00:00:00Z", run_id="rid"))
+    (directory / "summary.json").write_text(json.dumps({"error": "Report could not be saved"}))
+    (directory / "evidence.jsonl").write_text(contents)
+    result = reconcile_run_metadata(directory, alive=False)
+    assert result["state"] == states.RUN_ERROR and result["error_kind"] == states.ERROR_KIND_REPORT_UNSAVED
+    # Cleanup still protects any journal bytes until explicitly released (runs keep --off).
+    assert storage._run(directory, None, set(), False)["protected_reason"] == "unrecovered request evidence"
+    error = reporting.ReportWriteError(OSError(errno.ENOSPC, "full"), "report.json", json_complete=False)
+    assert "was lost" in reporting.save_failure_summary(make_report(), directory, error)
+
+
+def test_terminal_row_with_live_owner_is_still_derived(tmp_path):
+    # F14 just written: error/report_unsaved with this process as owner and a fresh
+    # heartbeat. Liveness only matters for in-progress rows.
+    import os
+    import socket
+    import time
+
+    directory = run_dir(tmp_path, meta(states.RUN_ERROR, error="e", error_kind=states.ERROR_KIND_REPORT_UNSAVED,
+                                       owner_pid=os.getpid(), owner_host=socket.gethostname(),
+                                       heartbeat_at=time.time()))
+    (directory / "summary.json").write_text(json.dumps({"error": "e"}))
+    (directory / "evidence.jsonl").write_text(JOURNAL)
+    assert storage.derived_run_metadata(directory)[1]["state"] == states.RUN_INTERRUPTED
+    assert reconcile_run_metadata(directory)["state"] == states.RUN_INTERRUPTED
+    # An explicit alive=True for a terminal row is ignored too.
+    assert derive(meta(states.RUN_ERROR, error_kind=states.ERROR_KIND_REPORT_UNSAVED), journal=True,
+                  alive=True)[0]["state"] == states.RUN_INTERRUPTED
+    # A live in-progress writer is still left alone.
+    assert derive(meta(states.RUN_RUNNING), journal=True, alive=True) == ({}, ())
+
+
+def test_report_supplies_stop_fields():
+    report = make_report(interrupted=True)
+    report.abort_reason = "maximum run duration reached"
+    report.observations["stop_cause"] = {"kind": states.STOP_KIND_DURATION, "text": "maximum run duration reached"}
+    changes, _ = derive(meta(states.RUN_INTERRUPTED, run_id="rid", finished_at="t", stop_kind=None), report=report)
+    assert changes == {"stop_kind": states.STOP_KIND_DURATION, "abort_reason": "maximum run duration reached"}
+    # Absent null fields are not invented; a report with no cause clears a stale one.
+    assert derive(meta(states.RUN_COMPLETED, run_id="rid", finished_at="t"), report=make_report()) == ({}, ())
+    stale = meta(states.RUN_COMPLETED, run_id="rid", finished_at="t", stop_kind=states.STOP_KIND_DURATION, abort_reason="x")
+    assert derive(stale, report=make_report())[0] == {"stop_kind": None, "abort_reason": None}
+
+
+@pytest.mark.parametrize("kind", sorted(states.ERROR_KINDS_RESOLVED_BY_REPORT | {states.ERROR_KIND_HTML_EXPORT}))
+def test_error_row_never_loses_its_explanation(kind):
+    # error -> completed is undeclared, so the row stays error and keeps error/error_kind.
+    m = meta(states.RUN_ERROR, run_id="rid", finished_at="t", error="e", error_id="i", error_kind=kind)
+    changes, remove = derive(m, report=make_report(), html=True)
+    assert {**m, **changes}["state"] == states.RUN_ERROR
+    assert not set(remove) & set(states.RUN_ERROR_KEYS)
+
+
+@pytest.mark.parametrize("values", [meta(states.RUN_RUNNING), {"latency_summary": {}}])
+def test_reconcile_removes_superseded_summary(tmp_path, values):
+    directory = run_dir(tmp_path, values, report=make_report())
+    (directory / "summary.json").write_text(json.dumps({"error": "x"}))
+    # Derivation alone already ranks the valid report above the summary.
+    _, changes, _ = storage.derived_run_metadata(directory, alive=False)
+    assert "error" not in changes
+    result = reconcile_run_metadata(directory, alive=False)
+    assert not (directory / "summary.json").exists()
+    if values.get("id"):
+        assert result["state"] == states.RUN_COMPLETED and "error" not in result
+
+
+def test_reconcile_keeps_summary_without_valid_report(tmp_path):
+    directory = run_dir(tmp_path, meta(states.RUN_RUNNING))
+    (directory / "report.json").write_text("{broken")
+    (directory / "summary.json").write_text(json.dumps({"error": "x"}))
+    assert reconcile_run_metadata(directory, alive=False)["state"] == states.RUN_ERROR
+    assert (directory / "summary.json").exists()
+
+
+def test_failure_summary_published_despite_fsync_failure(tmp_path, monkeypatch):
+    directory = tmp_path / NAME
+    directory.mkdir()
+    original = reporting.fsync_directory
+
+    def failing(path):
+        if (Path(path) / "summary.json").exists():
+            raise OSError(errno.EIO, "I/O error")
+        original(path)
+
+    monkeypatch.setattr(reporting, "fsync_directory", failing)
+    error = reporting.ReportWriteError(OSError(errno.ENOSPC, "full"), "report.json", json_complete=False)
+    message = reporting.save_failure_summary(make_report(), directory, error)
+    assert message.endswith("a summary was saved.")
+    assert json.loads((directory / "summary.json").read_text())["error"] == message
+
+
+def test_compare_and_set_returns_false_when_run_vanishes_mid_lock(tmp_path, monkeypatch):
+    import shutil
+
+    directory = run_dir(tmp_path, meta(states.RUN_RUNNING))
+    original = storage._read
+
+    def read_then_delete(path):
+        value = original(path)
+        shutil.rmtree(directory)
+        return value
+
+    monkeypatch.setattr(storage, "_read", read_then_delete)
+    assert storage.update_metadata_if(directory, meta(states.RUN_RUNNING), {"x": 1}) is False
+    assert not directory.exists()
+
+
+def test_run_lock_refuses_symlinked_lock_file(tmp_path):
+    directory = run_dir(tmp_path, meta(states.RUN_RUNNING))
+    target = tmp_path / "elsewhere"
+    (directory / ".web.json.lock").symlink_to(target)
+    with pytest.raises(OSError):
+        storage.update_metadata(directory, {"x": 1})
+    assert not target.exists()
+
+
+def test_run_lock_tables_are_bounded(tmp_path):
+    import threading
+
+    for index in range(20):
+        directory = tmp_path / f"r{index}"
+        directory.mkdir()
+        storage.update_metadata(directory, {"x": index})
+    assert not storage._run_locks and not storage._run_lock_users and not storage._file_locks
+    directory = tmp_path / "r0"
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with storage.run_lock(directory):
+            entered.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert entered.wait(5)
+    key = str(Path(directory).resolve())
+    assert storage._run_locks[key]._is_owned() is False  # owned by the other thread
+    release.set()
+    thread.join(5)
+    assert key not in storage._run_locks

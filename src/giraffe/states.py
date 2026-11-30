@@ -107,12 +107,10 @@ ERROR_KIND_REPORT_CLEANUP: Final = "report_cleanup"        # post-publish cleanu
 ERROR_KIND_REPORT_UNSAVED: Final = "report_unsaved"        # report.json failed; summary.json written
 ERROR_KIND_RUN_FAILED: Final = "run_failed"                # run raised before export ("Run could not finish")
 ERROR_KIND_FINALIZATION_FAILED: Final = "finalization_failed"  # web finalization raised
-ERROR_KIND_ABORT_REASON: Final = "abort_reason"            # recovered report's stop reason copied to error
 ERROR_KINDS: Final = (
     ERROR_KIND_RECOVERY_FAILED, ERROR_KIND_WRITER_STOPPED, ERROR_KIND_SERVER_STOPPED,
     ERROR_KIND_STATUS_UNSAVED, ERROR_KIND_HTML_EXPORT, ERROR_KIND_REPORT_CLEANUP,
     ERROR_KIND_REPORT_UNSAVED, ERROR_KIND_RUN_FAILED, ERROR_KIND_FINALIZATION_FAILED,
-    ERROR_KIND_ABORT_REASON,
 )
 # Kinds a valid report.json makes stale; html_export only once report.html exists.
 ERROR_KINDS_RESOLVED_BY_REPORT: Final = frozenset({

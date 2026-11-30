@@ -395,7 +395,9 @@ def _report_for_render(path: Path) -> RunReport:
         report = load_report(path)
     except FileNotFoundError:
         # An intact journal outranks summary.json: it is rebuilt into a report (F14).
-        if not path.is_dir() or not (path / "evidence.jsonl").is_file():
+        from giraffe.storage import journal_intact
+
+        if not path.is_dir() or not journal_intact(path):
             if path.is_dir():
                 try:
                     _reconcile(path)  # e.g. a summary.json run left running (R-e)
@@ -404,7 +406,7 @@ def _report_for_render(path: Path) -> RunReport:
             raise
         from giraffe.evidence import recover_evidence
         from giraffe.reporting import write_report
-        from giraffe.storage import _read, pid_alive, run_alive, update_metadata
+        from giraffe.storage import _read, pid_alive, run_alive
 
         meta = _read(path / ".web.json")
         pid = meta.get("owner_pid")
@@ -422,16 +424,9 @@ def _report_for_render(path: Path) -> RunReport:
         recovered = recover_evidence(path, meta)
         if recovered is None:
             raise
+        # write_report removes the superseded summary.json; reconciliation derives the
+        # state and stop fields from the rebuilt report in one compare-and-set write.
         write_report(recovered, path, preserve_evidence=True)
-        try:
-            (path / "summary.json").unlink(missing_ok=True)  # The rebuilt report supersedes it (F14).
-        except OSError:
-            pass
-        stop = finished_fields(cause_of(recovered), recovered.abort_reason)
-        if (meta.get("id") == path.name and ".baselines" not in path.parts
-                and any(meta.get(key) != value for key, value in stop.items())):
-            # Stop fields first (no state change); the state follows from the files.
-            update_metadata(path, stop)
         _reconcile(path, recovered, alive=False)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
@@ -838,6 +833,8 @@ def _main(argv: list[str] | None = None) -> int:
     live_stop_fields = stopping_fields(None)
     interruption_finalized = False
     published = False  # report.json is durable; an interruption must not mark it interrupted (F7).
+    # The report-export warning finish_interruption persists as error/error_kind.
+    warning = warning_kind = None
 
     def remember_cause(cause, *, finished=None):
         nonlocal latest_cause, live_stop_fields
@@ -1347,7 +1344,6 @@ def _main(argv: list[str] | None = None) -> int:
                   + ". Saved requests may override these.", file=sys.stderr, flush=True)
         from giraffe.reporting import _retained, compare_baseline, html_failure_warning, save_failure_summary, write_report
 
-        warning = warning_kind = None
         cancelled = None
 
         async def run_with_partial_report():
@@ -1470,9 +1466,11 @@ def _main(argv: list[str] | None = None) -> int:
                     "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
                     "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})
             except OSError as error:
-                warning = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
-                warnings.append(warning)
-                print(f"Warning: {warning}", file=sys.stderr)
+                # A separate notice: warning/warning_kind stay the export result that an
+                # interruption still persists as error/error_kind.
+                notice = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
+                warnings.append(notice)
+                print(f"Warning: {notice}", file=sys.stderr)
             from giraffe.runner import model_identity_warnings
             model_warnings = model_identity_warnings(config, report.requests)
             for item in model_warnings:

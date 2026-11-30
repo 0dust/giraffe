@@ -107,9 +107,8 @@ Every writer of `.web.json` `error` also sets `error_kind`, so reconciliation ne
 | `report_unsaved` | `report.json` failed and `summary.json` was written |
 | `run_failed` | The run raised before export |
 | `finalization_failed` | Server finalization raised |
-| `abort_reason` | A recovered report's stop reason is shown as the error |
 
-Reconciliation derives state from the files on disk. A valid `report.json` clears the recovery keys `recovery_attempts` and `recovery_retry_at`, and clears `error`, `error_id` and `error_kind` for `recovery_failed`, `writer_stopped`, `server_stopped`, `status_unsaved` and `report_unsaved`, and for `html_export` once `report.html` exists. An intact `evidence.jsonl` keeps the run recoverable even when `summary.json` exists; any other `error` row (for example a given-up recovery) stays `error` until recovered explicitly.
+Reconciliation derives state from the files on disk. A valid `report.json` clears the recovery keys `recovery_attempts` and `recovery_retry_at`, and clears `error`, `error_id` and `error_kind` for `recovery_failed`, `writer_stopped`, `server_stopped`, `status_unsaved` and `report_unsaved`, and for `html_export` once `report.html` exists. Error keys are cleared only when the row leaves `error`; an `error` row always keeps its explanation. A valid `report.json` also sets `stop_kind` and `abort_reason` from the report and outranks `summary.json` everywhere: publishing `report.json` removes `summary.json`, and a leftover one is ignored. An intact `evidence.jsonl` (its first line is a complete header or record; an empty or truncated journal is not intact) keeps the run recoverable even when `summary.json` exists; any other `error` row (for example a given-up recovery) stays `error` until recovered explicitly. Only an in-progress row (`queued`, `running`, `stopping`) with a live owner is left alone.
 
 ## Stop reasons
 

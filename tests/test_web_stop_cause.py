@@ -373,7 +373,8 @@ async def test_cli_listing_journal_fallback_reads_bounded_tail_without_parsing_r
         assert row["stop_kind"] == "user"
         assert row["abort_reason"] == "cancelled by user"
         assert tracked == []
-        assert parsed_records == []
+        # Only the first line is read, to check the journal is intact (#8); no record beyond it.
+        assert {record["record"]["id"] for record in parsed_records} <= {"req-0"}
 
 
 async def test_events_poll_paused_after_report_lookup_across_journal_removal(tmp_path, client, monkeypatch):

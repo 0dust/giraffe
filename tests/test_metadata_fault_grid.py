@@ -29,10 +29,9 @@ import pytest
 from giraffe import evidence, reporting, states, storage, web
 from giraffe.cli import main
 from giraffe.evidence import EvidenceWriter
-from giraffe.models import RunConfig
 from tests.test_cli_metadata_reconcile import DEAD_PID, RUN, STALE, write_journal
 from tests.test_cli_metadata_reconcile import assert_consistent as disk_consistent
-from tests.test_web import browser, config, report
+from tests.test_web import browser, report
 from tests.test_web_metadata_reconcile import assert_consistent as api_consistent
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -199,18 +198,31 @@ def grid(name, tmp_path_factory):
 
 
 def retry(name, directory):
-    """Retry with no fault: the same CLI command, then one server lifespan + sweep."""
+    """Retry with no fault through the faulted surface itself: the same CLI command for
+    S1/S2, a fresh server lifespan (startup recovery pass) for S4. ``consistent`` then
+    checks disk and API."""
     published = storage._valid_report(directory / "report.json") is not None
     if (directory / ".web.json").exists():
         make_dead(directory)
-    recoverable = (directory / "report.json").exists() or (directory / "evidence.jsonl").exists()
-    arguments = ["report", str(directory), "--html"]
-    code = main(arguments)
-    if recoverable:
-        assert code == 0, code
-        assert main(arguments) == 0  # idempotent
+    recoverable = (directory / "report.json").exists() or storage.journal_intact(directory)
+    if name == "s4_server":
+        meta = json.loads((directory / ".web.json").read_text())
+        if "recovery_retry_at" in meta:  # the faulted attempt's backoff has elapsed
+            storage.write_metadata(directory, {**meta, "recovery_retry_at": 0})
+        assert asyncio.run(server_pass(directory.parent)) == 0
+        if recoverable:
+            assert storage._valid_report(directory / "report.json") is not None, "server did not recover"
+            before = (directory / ".web.json").read_bytes()
+            assert asyncio.run(server_pass(directory.parent)) == 0
+            assert (directory / ".web.json").read_bytes() == before  # idempotent
     else:
-        assert code == states.EXIT_CODE_USAGE  # nothing was ever recorded
+        arguments = ["report", str(directory), "--html"]
+        code = main(arguments)
+        if recoverable:
+            assert code == 0, code
+            assert main(arguments) == 0  # idempotent
+        else:
+            assert code == states.EXIT_CODE_USAGE  # nothing was ever recorded
     if published:
         assert storage._valid_report(directory / "report.json") is not None, "published report deleted"
     return recoverable
@@ -234,7 +246,7 @@ def no_undeclared(caplog):
 
 # Durable calls in a clean run of each sequence (asserted below, so a new durable step
 # fails loudly instead of silently escaping the grid).
-WIDTHS = {"s1_run": 11, "s1_run_html": 15, "s2_report": 15, "s4_server": 10}
+WIDTHS = {"s1_run": 11, "s1_run_html": 15, "s2_report": 12, "s4_server": 10}
 
 
 def cases():
