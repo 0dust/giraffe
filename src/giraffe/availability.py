@@ -115,6 +115,7 @@ class WindowFacts:
         target = self.window.get("target") or (self.cohort[0].target if self.cohort else None)
         self.evidence = RunEvidence.from_report(self.report, target, self.good)
         self.run_stop, self.scoring = self.evidence.stop, self.evidence.scoring
+        self.judging_stop = self.evidence.judging_stop
         # A cohort identifies workload ownership, never interruption of a stage.
         # Only this window's dispatches/completions can establish that it stopped.
         own = [*self.dispatched, *self.late, *self.in_flight, *self.population]

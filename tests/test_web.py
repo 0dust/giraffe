@@ -1072,7 +1072,8 @@ async def test_dropped_offer_count_in_live_judging_and_reopened_payload(tmp_path
     async with browser(tmp_path) as client:
         saved = (await client.get(f"/api/runs/{identifier}")).json()
         assert saved["state"] == "completed"
-        assert saved["progress"]["request_counts"] == counts
+        # Terminal progress publishes the finalized report's validated counts.
+        assert saved["progress"]["request_counts"] == saved["report"]["observations"]["request_counts"]
         assert not {"budget_used", "sent", "budget_exempt", "attempted", "dropped_offers"} & saved["progress"].keys()
 
 

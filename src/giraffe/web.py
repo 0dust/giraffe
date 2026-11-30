@@ -637,16 +637,43 @@ def _public_progress(event: dict) -> dict:
     return event
 
 
+def _incomplete_counts(counts: dict | None) -> dict | None:
+    """An interrupted run's live counts stay the best known numbers but are never complete (copy, never mutate)."""
+    return {**counts, "complete": False} if counts is not None and counts.get("complete") is True else counts
+
+
+def _counts_for_state(state: str | None, counts: dict | None) -> dict | None:
+    """The only rule tying counts to a run state: an interrupted run's counts are never complete."""
+    return _incomplete_counts(counts) if state == states.RUN_INTERRUPTED else counts
+
+
+def _with_state_counts(record: dict, state: str | None) -> dict:
+    """Copy of a job/metadata record whose every stored count copy matches ``state``.
+
+    Callers pass the state the record is about to be stored or published with,
+    never a state the record held before a transition.
+    """
+    record = dict(record)
+    if record.get("request_counts") is not None:
+        record["request_counts"] = _counts_for_state(state, record["request_counts"])
+    if isinstance(record.get("progress"), dict) and record["progress"].get("request_counts") is not None:
+        record["progress"] = {**record["progress"],
+                              "request_counts": _counts_for_state(state, record["progress"]["request_counts"])}
+    return record
+
+
 def _remember_request_counts(job: dict, counts: dict | None) -> None:
     """Keep the latest known snapshot independently of replaceable progress."""
     if counts is not None and counts["available"] is True:
-        job["request_counts"] = counts
+        job["request_counts"] = _counts_for_state(job.get("state"), counts)
 
 
 def _progress_snapshot(job: dict) -> dict:
     progress = dict(job.get("progress", {}))
     if job.get("request_counts") is not None:
         progress["request_counts"] = job["request_counts"]
+    if progress.get("request_counts") is not None:
+        progress["request_counts"] = _counts_for_state(job.get("state"), progress["request_counts"])
     return progress
 
 
@@ -1429,7 +1456,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     def save_metadata(directory: Path, meta: dict) -> None:
         with metadata_lock:
-            meta = dict(meta)
+            # Every persisted count copy belongs to the state being written now.
+            meta = _with_state_counts(meta, meta.get("state"))
             try:
                 saved = _read(directory / ".web.json")
             except (OSError, ValueError):
@@ -1536,7 +1564,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 save_metadata(directory, meta)
             except OSError:
                 pending = True
-                unsaved_metadata[directory.name] = meta
+                unsaved_metadata[directory.name] = _with_state_counts(meta, meta.get("state"))
         return pending
 
     async def retry_recovery(pending):
@@ -1547,16 +1575,18 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 recovery_pause.clear()
                 pending = await run_in_threadpool(recover_interrupted)
 
-    def reconcile_feed(identifier, meta, *, request_counts=None):
+    def reconcile_feed(identifier, meta, *, state, request_counts=None):
+        """Adopt the saved run's terminal state first, then counts normalized for that state."""
         feed = feeds.get(identifier)
-        if feed is None or not feed.get("terminal"):
+        if feed is None or not feed.get("terminal") or state not in states.RUN_TERMINAL_STATES:
             return
         fields = {key: meta.get(key) for key in stopping_fields(None)}
         counts_changed = (request_counts is not None and request_counts["available"] is True
-                          and request_counts != feed.get("request_counts"))
-        changed = (fields != _job_stop(feed) or counts_changed
+                          and _counts_for_state(state, request_counts) != feed.get("request_counts"))
+        changed = (fields != _job_stop(feed) or counts_changed or state != feed["state"]
                    or any(feed["meta"].get(key) != value for key, value in meta.items()))
-        feed["meta"].update(meta)
+        feed["meta"].update(meta, state=state)
+        feed.update(_with_state_counts(feed, state), state=state)
         _remember_request_counts(feed, request_counts)
         if not changed:
             return
@@ -1859,10 +1889,26 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         else:
             stop_kind = meta.get("stop_kind", journal.get("stop_kind"))
             abort_reason = meta.get("abort_reason", journal.get("abort_reason"))
-        progress = _progress_snapshot(meta)
-        progress.update(_progress_snapshot(journal))
+        progress = _progress_snapshot({**meta, "state": state})
+        progress.update(_progress_snapshot({**journal, "state": state}))
         if live:
             progress = _progress_snapshot(live)
+        if persisted is not None:
+            # A report saved just before an interrupted export holds complete counts;
+            # every copy in this response belongs to the state it is published with.
+            persisted = _with_state_counts(persisted, state)
+            if isinstance(persisted.get("observations"), dict):
+                persisted["observations"] = _with_state_counts(persisted["observations"], state)
+        # One derivation for every surface: the finalized report's validated counts
+        # when present, else the summary, else the metadata/journal/live snapshot.
+        sources = ((persisted or {}).get("observations", {}).get("request_counts"),
+                   (persisted or {}).get("request_counts"),
+                   (summary or {}).get("request_counts"),
+                   progress.get("request_counts"))
+        counts = next((value for value in sources if value is not None and value["available"] is True),
+                      next((value for value in sources if value is not None), None))
+        if counts is not None:
+            progress = {**progress, "request_counts": _counts_for_state(state, counts)}
         return {"id": identifier, "state": state,
                 **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                    if journal_after is not None else {}),
@@ -1972,21 +2018,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def saved_condition_requests(path: str, modified: int, size: int, inode: int, changed: int) -> ConditionRequestIndex:
         return ConditionRequestIndex.from_report(_report(Path(path)))
 
-    def detail_request_counts(detail: dict) -> dict | None:
-        # These sources were normalised at report/summary/event ingestion.
-        sources = ((detail["report"] or {}).get("observations", {}).get("request_counts"),
-                   (detail["report"] or {}).get("request_counts"),
-                   (detail["summary"] or {}).get("request_counts"),
-                   detail["progress"].get("request_counts"))
-        return next((value for value in sources if value is not None and value["available"] is True),
-                    next((value for value in sources if value is not None), None))
-
     def run_summary(detail: dict) -> dict:
         report = detail["report"] or detail["summary"] or {}
         counts = dict.fromkeys(states.CHECK_STATUSES, 0)
         for check in report.get("checks", []):
             counts[check["status"]] += 1
-        request_counts = detail_request_counts(detail)
+        request_counts = detail["progress"].get("request_counts")
         return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
                                              "started_at", "finished_at", "bytes", "kept")} | {
             "run_id": report.get("run_id"), "overall": report.get("overall"),
@@ -2027,6 +2064,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if job["meta"].get("state") in states.RUN_OWNED_STATES:
                 job["meta"] = {**job["meta"], "state": states.RUN_INTERRUPTED, "finished_at": _now()}
             job["state"] = job["meta"]["state"]
+            job["request_counts"] = _counts_for_state(job["state"], job.get("request_counts"))
             try:
                 if job is active:
                     try:
@@ -2236,6 +2274,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         logger.exception("Could not close evidence writer for %s", job["id"])
                 if writer is not None:
                     meta["evidence_dropped_count"] = writer.dropped_count
+                job["request_counts"] = _counts_for_state(meta.get("state"), job.get("request_counts"))
                 meta.update(progress=_progress_snapshot(job), events=job["events"], phases=job["phases"],
                             live_preparations=list(job.get("live_preparations", {}).values()),
                             live_timeout_warnings=list(job.get("live_timeout_warnings", {}).values()),
@@ -2649,13 +2688,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         "live_request_summary": detail["live_request_summary"],
                         "live_request_count": detail["live_request_count"]}
             recoverable = False
-            if feed.get("terminal") and feed["state"] == states.RUN_INTERRUPTED:
+            if feed.get("terminal") and feed["state"] in {states.RUN_INTERRUPTED, states.RUN_ERROR}:
+                # Recovery (here or from the CLI on another host) can rewrite either
+                # state; the retained feed follows the on-disk truth for both.
                 detail = await run_in_threadpool(run_detail, identifier)
                 recoverable = detail["recoverable"]
                 if not recoverable:
                     reconcile_feed(identifier, {key: detail.get(key) for key in (
                         "abort_reason", "stop_kind", "error", "error_id")},
-                        request_counts=detail_request_counts(detail))
+                        state=detail["state"], request_counts=detail["progress"].get("request_counts"))
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1
             reset = after < oldest - 1 or after > seq
