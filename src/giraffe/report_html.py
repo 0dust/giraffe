@@ -86,22 +86,36 @@ def _page_run_id(head: str) -> str | None:
     return html.unescape(match.group(1)) if match else None
 
 
-def html_write_refusal(destination: Path, source: Path, run_id: str, *, default: bool) -> str | None:
-    """Why writing HTML to ``destination`` must be refused, before anything is rendered; ``None`` when it is safe."""
-    inputs = [source / "report.json", source] if source.is_dir() else [source]
-    if any(destination.resolve() == item.resolve() or
-           (destination.exists() and item.exists() and os.path.samefile(destination, item)) for item in inputs):
-        return f"{destination} is the report being read; pass a different --output."
-    own_json = source / "report.json" if source.is_dir() else source
-    canonical = own_json.name == "report.json" and destination.resolve() == (own_json.parent / "report.html").resolve()
+def html_write_refusal(destination: Path, source: Path, run_id: str | None, *, default: bool) -> str | None:
+    """Why the page for the report file ``source`` must not replace ``destination``; ``None`` when it may.
+
+    Nothing that is not Giraffe HTML is ever replaced, nor the report being read. A run folder's own
+    report.html may replace Giraffe HTML of any run; another ``default`` destination only its own run's page
+    (``run_id``; ``None`` before the report is read, when only that comparison is left out); a destination the
+    user chose (``default=False``) any Giraffe HTML. `write_report_html` checks this before rendering and again
+    just before replacing the page.
+    """
+    if destination.resolve() == source.resolve() or (
+            destination.exists() and source.exists() and os.path.samefile(destination, source)):
+        return f"{destination} is the report being read"
+    canonical = source.name == "report.json" and destination.resolve() == (source.parent / "report.html").resolve()
     if destination.exists():
-        found = html_run_id(destination) if destination.is_file() else None
+        found = html_run_id(destination) if destination.is_file() and not destination.is_symlink() else None
         if found is None:
-            return f"{destination} exists and is not a Giraffe HTML report; pass a different --output."
-        # The run's own companion may replace Giraffe HTML of any run; other defaults only their own run's.
-        if default and not canonical and found != run_id:
-            return f"{destination} is the HTML report of run {found}; pass a different --output."
+            return f"{destination} exists and is not a Giraffe HTML report"
+        if default and not canonical and run_id is not None and found != run_id:
+            return f"{destination} is the HTML report of run {found}"
     return None
+
+
+def remove_giraffe_page(page: Path) -> None:
+    """Remove `page` only when it is Giraffe HTML (never a symlink, nor any other file); logs a failure."""
+    try:
+        if page.is_symlink() or html_run_id(page) is None:
+            return
+        page.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not remove the outdated %s", page, exc_info=True)
 
 
 def output_collision(outputs: dict[str, Path | None], inputs: dict[str, Path | None]) -> str | None:
@@ -173,7 +187,7 @@ def html_warning(status: str, *, directory: Path, detail: object = None) -> str 
             return f"report.html not written (interrupted). {regenerate}"
         return f"report.html not written: {_interruption(detail)}. {regenerate}"
     if status == REFUSED:
-        return f"report.html not written: {detail}"
+        return f"report.html not written: {detail}"  # detail: the html_write_refusal reason
     if status == FAILED:
         if isinstance(detail, OSError):
             return f"HTML report could not be saved: {_failure_reason(detail)}; report.json is complete"
@@ -227,7 +241,7 @@ def render_file(report_path: Path, temporary: Path) -> dict:
         stream.write(encoded)
         stream.flush()
         os.fsync(stream.fileno())
-    return {"sha256": digest, "size": len(encoded),
+    return {"sha256": digest, "size": len(encoded), "run_id": report.run_id,
             "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
 
 
@@ -362,7 +376,7 @@ def _copy_current_page(directory: Path, output: Path) -> HTMLResult | None:
 
 
 def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path | None = None,
-                      source: Path | None = None, isolate: bool = False,
+                      source: Path | None = None, chosen: bool = False, isolate: bool = False,
                       render: Callable[[Path, Path], dict] | None = None, reuse_current: bool = False) -> HTMLResult:
     """Write report.html for a saved run folder (see the module docstring).
 
@@ -375,6 +389,9 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
     `reuse_current` (a download) it is a copy of the folder's page when that page
     is current, rendered only otherwise. `source` is the report file when it is
     not the folder's report.json (`giraffe report FILE --html`).
+    Every caller gets the same destination check (`html_write_refusal`; `chosen`:
+    the user named `output`): a page that may not replace the file there is
+    REFUSED, with the reason as its warning, and the file is left as it is.
     `render` renders a page (default: in this process; `isolate`: in a child
     process). Never raises for an export problem: the JSON report remains the
     record of the run.
@@ -388,6 +405,8 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
     render = render or (_render_in_child if isolate else render_file)
     if copies_folder_page and (copied := _copy_current_page(directory, output)):
         return copied
+    if refused := _refused(output, source, None, chosen=chosen, directory=directory):
+        return refused  # Known before rendering; the run is compared again once the page is rendered.
     with _render_slots:
         # Another writer may have saved the current page while this one waited.
         if copies_folder_page and (copied := _copy_current_page(directory, output)):
@@ -402,14 +421,23 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
         handle.close()
         try:
             return _render_and_replace(directory, source, output, temporary, render, in_folder=in_folder,
-                                       max_run_storage=max_run_storage if in_folder else 0)
+                                       max_run_storage=max_run_storage if in_folder else 0, chosen=chosen)
         finally:
             with contextlib.suppress(OSError):
                 temporary.unlink(missing_ok=True)
 
 
+def _refused(output: Path, source: Path, run_id: str | None, *, chosen: bool, directory: Path,
+             peak: int | None = None) -> HTMLResult | None:
+    if (reason := html_write_refusal(output, source, run_id, default=not chosen)) is None:
+        return None
+    return HTMLResult(REFUSED, warning=html_warning(REFUSED, directory=directory, detail=reason),
+                      peak_rss_bytes=peak, detail=reason)
+
+
 def _render_and_replace(directory: Path, source: Path, output: Path, temporary: Path,
-                        render: Callable[[Path, Path], dict], *, in_folder: bool, max_run_storage: int) -> HTMLResult:
+                        render: Callable[[Path, Path], dict], *, in_folder: bool, max_run_storage: int,
+                        chosen: bool) -> HTMLResult:
     try:
         rendered = render(source, temporary)
     except HTMLInterrupted as interruption:
@@ -430,9 +458,11 @@ def _render_and_replace(directory: Path, source: Path, output: Path, temporary: 
         with run_folder_lock(directory) if in_folder else contextlib.nullcontext():
             if _source_hash(source) != rendered["sha256"]:
                 return HTMLResult(DISCARDED, peak_rss_bytes=peak, detail=CHANGED)
+            # The file there now decides, not the one seen before rendering.
+            if refused := _refused(output, source, rendered["run_id"], chosen=chosen, directory=directory, peak=peak):
+                return refused
             if max_run_storage and source.stat().st_size + rendered["size"] > max_run_storage:
-                with contextlib.suppress(FileNotFoundError):
-                    output.unlink()  # A page that does not fit is not kept, even an older one.
+                remove_giraffe_page(output)  # A page that does not fit is not kept, even an older one.
                 warning = html_warning(SKIPPED, directory=directory, detail=(rendered["size"], max_run_storage))
                 return HTMLResult(SKIPPED, warning=warning, peak_rss_bytes=peak, detail=warning)
             try:
@@ -457,13 +487,9 @@ def _failed(directory: Path, error: OSError, peak: int | None = None) -> HTMLRes
 
 
 def _remove_stale(directory: Path, page: Path) -> None:
-    """Remove a page that describes another report.json than the folder's current one."""
-    if (page.parent.resolve() == directory.resolve() and html_run_id(page) is not None
-            and not is_current(directory, page)):  # never a file that is not a Giraffe page
-        try:
-            page.unlink()
-        except OSError:
-            logger.warning("Could not remove the outdated %s", page, exc_info=True)
+    """Remove a Giraffe page that describes another report.json than the folder's current one."""
+    if page.parent.resolve() == directory.resolve() and not is_current(directory, page):
+        remove_giraffe_page(page)
 
 
 def is_current(directory: Path, page: Path | None = None) -> bool:

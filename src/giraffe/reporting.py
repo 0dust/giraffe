@@ -3376,15 +3376,9 @@ def write_comparison_report(report: RunReport, directory: Path, *, max_run_stora
 def _remove_previous_page(directory: Path) -> None:
     # A previous report.html describes a different report.json; never leave it stale.
     # Only a Giraffe page is removed: any other file there is not the run's to delete.
-    from .report_html import html_run_id
+    from .report_html import remove_giraffe_page
 
-    page = directory / "report.html"
-    try:
-        if page.is_symlink() or html_run_id(page) is None:
-            return
-        page.unlink(missing_ok=True)
-    except OSError:
-        logger.warning("Could not remove the previous report.html in %s", directory, exc_info=True)
+    remove_giraffe_page(directory / "report.html")
 
 
 def write_report(report: RunReport, directory: Path, *, max_run_storage: int = DEFAULT_LIMITS["max_run_storage"],

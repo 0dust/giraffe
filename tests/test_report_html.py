@@ -869,3 +869,110 @@ def test_a_run_whose_page_cannot_be_saved_keeps_its_exit_status_and_records_the_
     assert output["warnings"].count(warning) == 1
     assert warning in json.loads((directory / ".web.json").read_text())["error"]
     assert not (directory / "report.html").exists() and json.loads((directory / "report.json").read_text())["overall"] == overall
+
+
+NOT_GIRAFFE = b"<html><body>my notes, not Giraffe's</body></html>\n"
+
+
+def _not_written(path: Path) -> str:
+    return f"report.html not written: {path} exists and is not a Giraffe HTML report"
+
+
+def test_the_writer_never_replaces_or_removes_a_file_that_is_not_giraffe_html(tmp_path):
+    """Every caller gets the check: before rendering, and again just before the replacement (here the file
+    appears while the page renders); a page over the storage limit removes only Giraffe HTML."""
+    directory = saved_run(tmp_path)
+    page = directory / "report.html"
+    page.write_bytes(NOT_GIRAFFE)
+    renders = []
+
+    def counted(source, temporary):
+        renders.append(source)
+        return report_html.render_file(source, temporary)
+
+    for limit in (0, 1):
+        result = write_report_html(directory, max_run_storage=limit, render=counted)
+        assert (result.status, result.path, result.warning) == (report_html.REFUSED, None, _not_written(page))
+        assert page.read_bytes() == NOT_GIRAFFE and not renders  # refused before anything was rendered
+    page.unlink()
+
+    def appears(source, temporary):
+        value = report_html.render_file(source, temporary)
+        page.write_bytes(NOT_GIRAFFE)
+        return value
+
+    for limit in (0, 1):
+        page.unlink(missing_ok=True)
+        result = write_report_html(directory, max_run_storage=limit, render=appears)
+        assert result.status == report_html.REFUSED and result.warning == _not_written(page)
+        assert page.read_bytes() == NOT_GIRAFFE and not list(directory.glob("*.tmp"))
+    # Giraffe HTML of another run is replaced by the folder's own page; over the limit it is removed.
+    page.write_text("<!doctype html><title>Giraffe — another run</title>")
+    assert write_report_html(directory, max_run_storage=1).status == SKIPPED and not page.exists()
+
+
+async def test_ui_recovery_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(tmp_path):
+    from giraffe.evidence import EvidenceWriter
+    from tests.test_evidence import record
+    from tests.test_web import browser
+
+    directory = tmp_path / "crashed"
+    directory.mkdir()
+    writer = EvidenceWriter(directory, {"config": {"retention": "all"}}, run_id="crashed")
+    writer.record_finished(record().model_copy(update={"sent": True}))
+    writer.close()
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as owner:
+        owner.wait(timeout=5)
+    import socket
+    (directory / ".web.json").write_text(json.dumps({
+        "id": "crashed", "state": "running", "owner_pid": owner.pid, "owner_host": socket.gethostname(),
+        "started_at": "2026-01-01T00:00:00+00:00", "heartbeat_at": "2000-01-01T00:00:00Z"}))
+    (directory / "report.html").write_bytes(NOT_GIRAFFE)
+    warning = _not_written(directory / "report.html")
+    async with browser(tmp_path) as client:
+        for _ in range(500):
+            detail = (await client.get("/api/runs/crashed")).json()
+            if warning in (detail.get("error") or ""):
+                break
+            await asyncio.sleep(0.02)
+        assert warning in detail["error"] and detail["report"] is not None
+    assert (directory / "report.json").is_file() and (directory / "report.html").read_bytes() == NOT_GIRAFFE
+    assert json.loads((directory / ".web.json").read_text())["error"].count(warning) == 1
+
+
+async def test_a_comparison_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(tmp_path):
+    from tests.test_web import browser, saved_comparison_fixture
+
+    saved_comparison_fixture(tmp_path, "before")
+    saved_comparison_fixture(tmp_path, "after")
+    page = tmp_path / "after" / "report.html"
+    page.write_bytes(NOT_GIRAFFE)
+    async with browser(tmp_path) as client:
+        baseline = (await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})).json()
+        compared = await client.post("/api/runs/after/compare", json={"baseline_id": baseline["id"]})
+        assert compared.status_code == 200 and compared.json()["warning"] == _not_written(page)
+        assert _not_written(page) in (await client.get("/api/runs/after")).json()["error"]
+    assert json.loads((tmp_path / "after" / "report.json").read_text())["baseline"]["saved_baseline_id"] == baseline["id"]
+    assert page.read_bytes() == NOT_GIRAFFE
+
+
+@pytest.mark.parametrize("overall,code", [("pass", 0), ("fail", 1)])
+def test_a_cli_run_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(
+        tmp_path, monkeypatch, capsys, local_tokenizer, overall, code):
+    from giraffe.cli import main
+    from tests.test_storage_cli_regressions import report, run_arguments
+
+    directory = tmp_path / "one"
+
+    async def run(config, **kwargs):
+        (directory / "report.html").write_bytes(NOT_GIRAFFE)  # written into the run folder while the run ran
+        return report(overall)
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    assert main(run_arguments(directory)) == code
+    output = json.loads(capsys.readouterr().out)
+    warning = _not_written(directory / "report.html")
+    assert output["outcome"] == overall and output["report_paths"]["html"] is None
+    assert output["warnings"].count(warning) == 1
+    assert warning in json.loads((directory / ".web.json").read_text())["error"]
+    assert (directory / "report.html").read_bytes() == NOT_GIRAFFE and (directory / "report.json").is_file()
