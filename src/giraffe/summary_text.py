@@ -119,8 +119,10 @@ def check_status_label(status: str) -> str:
     return CHECK_STATUS_LABELS.get(status) or status.replace("_", " ").capitalize()
 
 
-def unselected_hint(summary: RunSummary) -> str:
-    return "To add checks, rerun with --checks " + ",".join([*summary.selected_ids, "<check id>"]) + "."
+def unselected_hint(summary: RunSummary) -> Hint:
+    """The rerun hint; its ``--checks`` command, placeholder included, is one unit like every action command."""
+    command = "--checks " + ",".join([*summary.selected_ids, "<check id>"])
+    return Hint(f"To add checks, rerun with {command}.", (command,))
 
 
 def report_files(summary: RunSummary) -> list[tuple[str, str]]:

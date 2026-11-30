@@ -952,3 +952,17 @@ def test_markdown_hint_puts_commands_in_backticks(tmp_path):
 def test_punctuation_touching_a_command_stays_attached():
     lines = wrap("set Keep response text to All (--retention all) to see reasoning timing.", 60, "", keep=["--retention all"])
     assert "(--retention all)" in " ".join(lines) and "( --retention" not in " ".join(lines)
+
+
+def test_rerun_hint_keeps_its_checks_command_whole_at_60_columns(tmp_path, monkeypatch):
+    value = report([check("access", "pass"), check("serving", "pass"), check("correctness", "pass"),
+                    check("first_output", "pass"), check("json", "skipped", "Not selected.")],
+                   selected=["access", "serving", "correctness", "first_output"])
+    command = "--checks access,serving,correctness,first_output,<check id>"
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=60)
+    lines = text.split("\n")
+    assert any(command + "." in line for line in lines), lines
+    assert not any(line.rstrip().endswith("--checks") for line in lines)
+    path = tmp_path / "summary.md"
+    write_summary_md(value, path, None)
+    assert f"To add checks, rerun with `{command}`." in path.read_text()

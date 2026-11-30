@@ -201,7 +201,7 @@ def _md_lines(summary: RunSummary) -> list[str]:
             lines.append("")
     if summary.unselected:
         names = ", ".join(f"{name} ({check_id})" for check_id, name in summary.unselected)
-        lines.extend(["### Not selected", "", _md(names), "", _md(unselected_hint(summary)), ""])
+        lines.extend(["### Not selected", "", _md(names), "", _md_hint(unselected_hint(summary)), ""])
     if files := report_files(summary):
         lines.extend(["### Report", ""])
         lines.extend(f"- {label}: {_md(value)}" for label, value in files)

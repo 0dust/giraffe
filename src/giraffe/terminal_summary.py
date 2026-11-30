@@ -253,7 +253,8 @@ def _unselected_block(term: Terminal, summary: RunSummary) -> list[str]:
     if not summary.unselected:
         return []
     lines = pack(Packed([f"{name} ({check_id})" for check_id, name in summary.unselected], ", "), term.width, "  ")
-    lines.extend(wrap(unselected_hint(summary), term.width, "  "))
+    hint = unselected_hint(summary)
+    lines.extend(wrap(hint.text, term.width, "  ", keep=hint.commands))
     return section(term, "Not selected", lines)
 
 
