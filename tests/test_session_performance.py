@@ -39,6 +39,7 @@ def test_invalid_performance_profiles_are_rejected(updates):
                                  "workloads": workloads(), **updates})
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 @pytest.mark.parametrize("retention", ["all", "none"])
 def test_mixed_live_conversations_overlap_and_keep_actual_history_isolated(retention, tmp_path, monkeypatch):
     async def scenario():

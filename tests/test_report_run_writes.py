@@ -356,6 +356,7 @@ def test_same_visit_comparison_closes_and_focuses_own_dialog_and_preserves_keep(
 """, dom=True)
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_a_comparison_warning_is_the_message_shown_after_compare():
     """The server's report.html warning for the comparison replaces the usual confirmation."""
     run_render_checks(REPORT_REPLY_SETUP + r"""

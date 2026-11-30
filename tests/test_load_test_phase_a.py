@@ -917,6 +917,7 @@ def test_legacy_steady_arrivals_notes_and_known_context_do_not_size_from_client(
     assert not warning.get("blocking")
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_old_report_renderers_remain_readable(tmp_path):
     from giraffe.models import CheckResult
     from giraffe.report_html import write_report_html

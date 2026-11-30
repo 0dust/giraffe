@@ -1390,6 +1390,7 @@ def test_html_integrates_findings_acceptance_warnings_and_observed_outputs():
     assert report.model_dump_json() == original
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 @pytest.mark.parametrize("count", [1, 2])
 def test_written_request_counts_are_explicit_and_match_cli_summaries(tmp_path, capsys, count):
     from giraffe.cli import main

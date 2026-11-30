@@ -244,6 +244,7 @@ def test_observed_request_mix_does_not_hide_an_upgrade_failure():
     assert "output work differs" in traffic["stages"][1]["timing_comparison_reason"]
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_legacy_concurrency_report_stays_readable_but_cannot_compare_arrival_capacity(tmp_path):
     old = traffic_report("baseline")
     old.suite_version = "0.1.3"
@@ -258,6 +259,7 @@ def test_legacy_concurrency_report_stays_readable_but_cannot_compare_arrival_cap
     assert comparison(result)["delta_rps"] is None
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_portable_report_explains_traffic_accounting_and_capacity_change(tmp_path):
     result = compare_baseline(traffic_report(high_failure="latency"), traffic_report("baseline"))
     original = deepcopy(result)
@@ -413,6 +415,7 @@ def test_shared_capacity_pack_ignores_only_inactive_correctness_payload_settings
     assert "Recorded effective_checks differs." in _settings_reasons(current, old)
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 @pytest.mark.parametrize("failed_run", ["current", "baseline"])
 def test_quiet_failure_cannot_claim_accepted_baseline_capacity(failed_run, tmp_path):
     current, old = packed_report(), packed_report("baseline")

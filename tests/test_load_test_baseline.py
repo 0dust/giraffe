@@ -770,6 +770,7 @@ def test_arrival_false_concurrency_flag_does_not_qualify_delivered_timing():
     assert not any(warning['code'] == 'load_not_delivered' for row in rows for warning in row['warnings'])
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_preserved_metric_failure_displays_verdict_and_delivery_warning():
     from tests.test_ux_results import run_render_checks
 
@@ -829,6 +830,7 @@ def test_native_stream_evidence_qualification_controls_gain_or_loss(mode, peak, 
     assert 'at most' not in row['reason']
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 @pytest.mark.parametrize('status', ['fail', 'pass', 'inconclusive'])
 def test_historical_load_comparison_renders_recorded_status(status):
     from giraffe.models import RunReport
@@ -913,6 +915,7 @@ def test_missing_calibration_metadata_differs_from_present_null(field):
 @pytest.mark.parametrize("limited_side, before, after, verdict", [
     ("baseline", "Fail", "Pass", "Better"), ("current", "Pass", "Fail", "Worse"),
 ])
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_html_load_acceptance_uses_qualified_outcomes_not_raw_point_status(limited_side, before, after, verdict):
     from tests.test_ux_results import run_render_checks
 

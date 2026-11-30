@@ -168,6 +168,7 @@ async def test_saved_launch_evidence_controls_deployment_summary(tmp_path, mode)
         assert not warnings
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 @pytest.mark.parametrize(("intended", "confounded"), [(FIELDS[-1], True), (FIELDS, False)])
 def test_inspect_and_report_warn_about_legacy_whole_launch_field(intended, confounded, tmp_path, capsys):
     value = launch_setting_comparison("legacy", intended=intended)

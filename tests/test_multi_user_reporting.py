@@ -133,6 +133,7 @@ def test_recovery_report_export_cli_and_baseline_keep_all_phase_users(tmp_path, 
     assert 'Matched per-user recovery: fail' in output and 'user-03: fail' in output
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_loaded_recovery_sample_count_is_escaped_in_html():
     from giraffe.models import RunReport
     from tests.test_multi_user_recovery import recovery_observation
@@ -1139,6 +1140,7 @@ def scenario_report():
     return report
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_scenario_html_and_compact_export_keep_qualified_user_evidence(tmp_path):
     report = scenario_report()
     write_report(report, tmp_path)
