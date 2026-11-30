@@ -2479,6 +2479,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 rows.append(run_summary(run_detail(directory.name, listing=True, snapshot=snapshot)))
             except HTTPException:
                 continue
+            except (OSError, ValueError, TypeError, KeyError, ValidationError, RecursionError):
+                # One unreadable run must not hide the rest of History.
+                rows.append(dict.fromkeys(("run_id", "overall", "abort_reason", "stop_kind", "progress",
+                                           "baseline_id", "started_at", "finished_at", "bytes"))
+                            | {"id": directory.name, "state": states.RUN_ERROR, "terminal": True,
+                               "recoverable": False, "error": "Saved run files are unreadable.",
+                               "kept": (directory / ".keep").exists(), "targets": [],
+                               "check_counts": dict.fromkeys(states.CHECK_STATUSES, 0),
+                               "request_counts": None})
         return {"runs": sorted(rows, key=lambda item: item.get("started_at") or "", reverse=True),
                 "active_run_id": snapshot.get("id"), "disk_active_id": disk_active_id()}
 

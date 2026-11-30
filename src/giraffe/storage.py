@@ -420,13 +420,33 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
             "protected": reason is not None, "protected_reason": reason, "kept": kept}
 
 
+def _unreadable_run(directory: Path) -> dict | None:
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return None
+        started = directory.stat().st_mtime
+        kept = (directory / ".keep").exists()
+        size = run_size(directory)
+    except OSError:
+        return None
+    return {"id": directory.name, "bytes": size,
+            "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat(),
+            "protected": True, "protected_reason": "run files are unreadable", "kept": kept}
+
+
 def _runs(root: Path, active_id: str | None) -> list[dict]:
     try:
         directories = list(root.iterdir())
     except (FileNotFoundError, NotADirectoryError):
         return []
     sources, unknown_source = _baseline_sources(root)
-    rows = [_run(directory, active_id, sources, unknown_source) for directory in directories]
+    rows = []
+    for directory in directories:
+        try:
+            rows.append(_run(directory, active_id, sources, unknown_source))
+        except (OSError, ValueError, TypeError, RecursionError):
+            # One unreadable run is protected from cleanup; the rest still list.
+            rows.append(_unreadable_run(directory))
     return sorted((row for row in rows if row is not None),
                   key=lambda row: (row["started_at"], row["id"]), reverse=True)
 

@@ -303,7 +303,8 @@ def test_empty_comparison_summary_separates_excluded_metrics_with_a_period():
 
 
 @pytest.mark.parametrize(("version", "older"), [
-    (5, True), ("5", True), ("0", True), ("05", True), (6, None), ("6", None),
+    (5, True), ("5", True), (1, True), ("1", True), (6, None), ("6", None),
+    ("0", False), ("05", False), (" 5", False), ("5 ", False), pytest.param("9" * 5000, False, id="5000-digit-str"), pytest.param(10 ** 5000, False, id="5000-digit-int"),
     ("²", False), ("٣", False), ("-1", False), (-1, False), ("7", False), (7, False), ("", False),
     (True, False), (False, False), (None, False), (5.0, False), ("5.0", False), (["5"], False), ({}, False),
 ])
@@ -316,6 +317,7 @@ def test_report_schema_error_is_total(version, older):
         assert error == f"This run was saved by an older Giraffe (report schema {version}); rerun it."
     else:
         assert error.startswith("Unsupported report schema version")
+        assert len(error) < 100
 
 
 def _write_run(directory, raw):
@@ -323,22 +325,66 @@ def _write_run(directory, raw):
     (directory / "report.json").write_text(json.dumps(raw))
 
 
-def test_one_bad_schema_report_does_not_break_listings_or_run_start(tmp_path):
+@pytest.mark.parametrize("bad", [
+    {"schema_version": "²"}, pytest.param({"schema_version": "9" * 5000}, id="5000-digit-schema"),
+    {"schema_version": [[[]]]}, "{not json", "[1, 2]", pytest.param("[" * 100000 + "]" * 100000, id="deep-nesting"),
+])
+def test_one_bad_report_does_not_break_listings_or_run_start(tmp_path, bad):
     from fastapi.testclient import TestClient
     from giraffe import storage
     from giraffe.web import create_app
     raw = json.loads("".join(_report_json_chunks(make_report())))
     _write_run(tmp_path / "good-run", raw)
-    _write_run(tmp_path / "bad-run", {**raw, "run_id": "bad", "schema_version": "²"})
+    if isinstance(bad, dict):
+        _write_run(tmp_path / "bad-run", {**raw, "run_id": "bad", **bad})
+    else:
+        (tmp_path / "bad-run").mkdir()
+        (tmp_path / "bad-run" / "report.json").write_text(bad)
     storage.check_start(tmp_path, {"max_total_storage": 10 ** 12})
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
         runs = client.get("/api/runs")
         disk = client.get("/api/storage")
     assert runs.status_code == 200 and disk.status_code == 200
     rows = {row["id"]: row for row in runs.json()["runs"]}
-    assert rows["bad-run"]["error"] == "Unsupported report schema version: ²"
+    assert rows["bad-run"]["state"] == "error" and len(rows["bad-run"]["error"]) < 100
+    if bad == {"schema_version": "²"}:
+        assert rows["bad-run"]["error"] == "Unsupported report schema version: ²"
     assert rows["good-run"]["state"] != "error"
     assert {"good-run", "bad-run"} <= {row["id"] for row in disk.json()["runs"]}
+
+
+def test_one_run_failing_to_read_does_not_break_listings_or_run_start(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from giraffe import storage
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    _write_run(tmp_path / "good-run", raw)
+    _write_run(tmp_path / "bad-run", {**raw, "run_id": "bad"})
+    real_run, real_open = storage._run, Path.open
+
+    def failing_run(directory, *args):
+        if directory.name == "bad-run":
+            raise RecursionError("nested")
+        return real_run(directory, *args)
+
+    def failing_open(self, *args, **kwargs):
+        if self.parent.name == "bad-run" and self.name == "report.json":
+            raise RecursionError("unreadable")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "_run", failing_run)
+    storage.check_start(tmp_path, {"max_total_storage": 10 ** 12})
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        monkeypatch.setattr(Path, "open", failing_open)
+        runs = client.get("/api/runs")
+        disk = client.get("/api/storage")
+    assert runs.status_code == 200 and disk.status_code == 200
+    rows = {row["id"]: row for row in runs.json()["runs"]}
+    assert rows["bad-run"]["error"] == "Saved run files are unreadable."
+    assert rows["good-run"]["state"] != "error"
+    disk_rows = {row["id"]: row for row in disk.json()["runs"]}
+    assert disk_rows["bad-run"]["protected_reason"] == "run files are unreadable"
+    assert "good-run" in disk_rows
 
 
 def test_complete_older_schema_report_is_never_recovered_by_web_startup(tmp_path):

@@ -69,20 +69,34 @@ class PersistedModel(Model):
 
 CURRENT_SCHEMA = "6"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
+# Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5"})
+
+
+def _schema_text(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value
+    # Schema integers are tiny; skip str() on huge ones (it raises past Python's digit limit).
+    return str(value) if type(value) is int and -10 ** 6 < value < 10 ** 6 else None
 
 
 def is_supported_schema(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (str, int)) and str(value) in SUPPORTED_SCHEMAS
+    return _schema_text(value) in SUPPORTED_SCHEMAS
 
 
 def report_schema_error(value: Any) -> str | None:
     """Reports from other schemas are not migrated; older runs must be rerun."""
     if is_supported_schema(value):
         return None
-    text = str(value) if not isinstance(value, bool) and isinstance(value, (str, int)) else ""
-    if text.isascii() and text.isdigit() and int(text) < int(CURRENT_SCHEMA):
+    if _schema_text(value) in EARLIER_SCHEMAS:
         return f"This run was saved by an older Giraffe (report schema {value}); rerun it."
-    return f"Unsupported report schema version: {value}"
+    try:
+        shown = str(value)
+    except (ValueError, RecursionError):  # Oversized integer or deeply nested value.
+        shown = "an oversized integer"
+    if len(shown) > 32:
+        shown = shown[:32] + "…"
+    return f"Unsupported report schema version: {shown}"
 
 
 class CleanupCriteria(Model):
