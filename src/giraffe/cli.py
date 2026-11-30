@@ -347,7 +347,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
-    report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <name>.html beside a report file not named report.json)")
+    report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <file name>.html beside any other report file; never the input or a non-Giraffe file)")
     export = commands.add_parser("export", help="Print a sanitized reproduction snapshot as JSON")
     export.add_argument("report", type=Path)
     inspect = commands.add_parser("inspect", help="Print recorded deployment, per-user outcomes, telemetry and comparison JSON")
@@ -1079,8 +1079,10 @@ def _main(argv: list[str] | None = None) -> int:
             html_path = None
             if args.html:
                 from giraffe.reporting import _atomic_write, _render
-                from giraffe.summary_model import default_html_path
+                from giraffe.summary_model import default_html_path, html_write_refusal
                 output = args.output or default_html_path(args.run_dir)
+                if refusal := html_write_refusal(output, args.run_dir, report.run_id, default=args.output is None):
+                    raise ValueError(refusal)
                 _atomic_write(output, _render(report))
                 print(f"HTML: {output.resolve()}")
                 html_path = output

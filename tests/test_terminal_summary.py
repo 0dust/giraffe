@@ -325,8 +325,9 @@ def _run_printed(command):
                           capture_output=True, text=True)
 
 
-@pytest.mark.parametrize("name, html_name", [("archived.snapshot", "archived.html"),
-                                              ("archived report.snapshot", "archived report.html")])
+@pytest.mark.parametrize("name, html_name", [("archived.snapshot", "archived.snapshot.html"),
+                                              ("archived report.snapshot", "archived report.snapshot.html"),
+                                              ("report.snapshot", "report.snapshot.html")])
 def test_archived_report_html_never_replaces_its_directorys_html(tmp_path, capsys, name, html_name):
     """An archive beside a run gets its own HTML; the printed command runs as one argument even with a space;
     reopening the run still lists only the HTML rendered from its own report.json."""
@@ -348,6 +349,52 @@ def test_archived_report_html_never_replaces_its_directorys_html(tmp_path, capsy
     out = capsys.readouterr().out.splitlines()
     assert out[0].startswith("PASS") and f"  HTML   {run / 'report.html'}" in out
     assert f"- HTML: {run / 'report.html'}" in (tmp_path / "reopened.md").read_text().splitlines()
+
+
+def test_json_named_like_html_is_exported_beside_itself_and_stays_readable(tmp_path, capsys):
+    source = tmp_path / "archived.html"
+    _saved(source, "fail", "failrun")
+    before = source.read_bytes()
+    assert main(["report", str(source), "--summary-md", str(tmp_path / "s.md")]) == 0
+    command = _html_row((tmp_path / "s.md").read_text().splitlines(), "- HTML: ")
+    result = _run_printed(command)
+    assert result.returncode == 0, result.stderr
+    assert source.read_bytes() == before and main(["report", str(source)]) == 0
+    assert "failrun" in (tmp_path / "archived.html.html").read_text()
+
+
+def test_reports_sharing_a_stem_keep_separate_html(tmp_path):
+    _saved(tmp_path / "sample.json", "pass", "passrun")
+    _saved(tmp_path / "sample.snapshot", "fail", "failrun")
+    for name in ("sample.json", "sample.snapshot"):
+        assert main(["report", str(tmp_path / name), "--html"]) == 0
+    assert "passrun" in (tmp_path / "sample.json.html").read_text()
+    assert "failrun" in (tmp_path / "sample.snapshot.html").read_text()
+    assert not (tmp_path / "sample.html").exists()
+
+
+def test_html_export_refuses_unsafe_destinations(tmp_path, capsys):
+    source = tmp_path / "run.snapshot"
+    _saved(source, "pass", "mine")
+    before = source.read_bytes()
+    assert main(["report", str(source), "--html", "--output", str(source)]) == 4  # the input itself
+    assert source.read_bytes() == before and "pass a different --output" in capsys.readouterr().err
+    other = tmp_path / "notes.html"
+    other.write_text("<html>mine, not Giraffe's</html>")
+    assert main(["report", str(source), "--html", "--output", str(other)]) == 4
+    assert other.read_text() == "<html>mine, not Giraffe's</html>"
+    assert f"{other} exists and is not a Giraffe HTML report" in capsys.readouterr().err
+    # A file named "report" defaults to report.html, the directory's companion of another run: refused.
+    run = tmp_path / "run"
+    _saved(run / "report.json", "pass", "dir-run")
+    assert main(["report", str(run), "--html"]) == 0
+    companion = (run / "report.html").read_bytes()
+    _saved(run / "report", "fail", "other-run")
+    assert main(["report", str(run / "report"), "--html"]) == 4
+    assert (run / "report.html").read_bytes() == companion and "run dir-run" in capsys.readouterr().err
+    # An explicit --output may replace any Giraffe HTML report.
+    assert main(["report", str(run / "report"), "--html", "--output", str(run / "report.html")]) == 0
+    assert "other-run" in (run / "report.html").read_text()
 
 
 def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):

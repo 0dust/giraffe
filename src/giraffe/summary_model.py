@@ -7,6 +7,7 @@ JUnit exports, so they cannot disagree. It holds facts and the one-line finding;
 from __future__ import annotations
 
 import html
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -285,10 +286,37 @@ HTML_MARKER_BYTES = 64 * 1024
 
 def default_html_path(source: Path) -> Path:
     """Where ``giraffe report SOURCE --html`` writes without --output: ``report.html`` for a run directory or its
-    ``report.json``; ``<stem>.html`` beside any other report file, so an archive never overwrites the run's HTML."""
+    ``report.json``; the full file name plus ``.html`` beside any other report file (``a.json`` -> ``a.json.html``),
+    so no two inputs share a default and none defaults to itself."""
     if source.is_dir():
         return source / "report.html"
-    return source.parent / ("report.html" if source.name == "report.json" else f"{source.stem}.html")
+    return source.parent / ("report.html" if source.name == "report.json" else f"{source.name}.html")
+
+
+def html_run_id(path: Path) -> str | None:
+    """The run id a Giraffe HTML report was rendered from; ``None`` when ``path`` is not one."""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return None
+    match = re.search(r'<meta name="' + HTML_RUN_ID_META + r'" content="([^"]*)">', head)
+    return html.unescape(match.group(1)) if match else None
+
+
+def html_write_refusal(destination: Path, source: Path, run_id: str, *, default: bool) -> str | None:
+    """Why writing HTML to ``destination`` must be refused, before anything is rendered; ``None`` when it is safe."""
+    inputs = [source / "report.json", source] if source.is_dir() else [source]
+    if any(destination.resolve() == item.resolve() or
+           (destination.exists() and item.exists() and os.path.samefile(destination, item)) for item in inputs):
+        return f"{destination} is the report being read; pass a different --output."
+    if destination.exists():
+        found = html_run_id(destination) if destination.is_file() else None
+        if found is None:
+            return f"{destination} exists and is not a Giraffe HTML report; pass a different --output."
+        if default and found != run_id:
+            return f"{destination} is the HTML report of run {found}; pass a different --output."
+    return None
 
 
 def companion_html(json_path: Path, run_id: str) -> Path | None:
@@ -297,12 +325,9 @@ def companion_html(json_path: Path, run_id: str) -> Path | None:
     try:
         if not path.is_file() or path.stat().st_mtime < json_path.stat().st_mtime:
             return None
-        with path.open("rb") as handle:
-            head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
     except OSError:
         return None
-    match = re.search(r'<meta name="' + HTML_RUN_ID_META + r'" content="([^"]*)">', head)
-    return path if match and html.unescape(match.group(1)) == run_id else None
+    return path if html_run_id(path) == run_id else None
 
 
 def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_path: Path | None = None,
