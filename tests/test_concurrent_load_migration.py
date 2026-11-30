@@ -423,3 +423,36 @@ def test_invalid_explicit_load_test_beside_legacy_check_is_a_validation_error(lo
     with pytest.raises(ValidationError) as error:
         RunConfig.model_validate({"targets": [_LOCAL], "checks": ["capacity", "load"], "load_test": load_test})
     assert [e["loc"] for e in error.value.errors()] == [("load_test",)]
+
+
+@pytest.mark.parametrize("migrated_tests", [None, "bad"])
+def test_invalid_explicit_migrated_tests_beside_legacy_check_is_a_validation_error(migrated_tests):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError) as error:
+        RunConfig.model_validate({"targets": [_LOCAL], "checks": ["capacity", "load"],
+                                  "load_test": {"migrated_tests": migrated_tests}})
+    assert [e["loc"][:2] for e in error.value.errors()] == [("load_test", "migrated_tests")]
+
+
+_LEGACY_DEFAULT = ["access", "serving", "first_output", "generation", "load", "context", "correctness", "cancellation", "recovery"]
+
+
+def test_saved_implicit_arrivals_is_the_primary_load_test():
+    config = load_saved({"targets": [_LOCAL], "arrivals": {"requests": 2}})
+    assert config.checks == _LEGACY_DEFAULT
+    assert config.load_test.legacy_source == "arrivals" and config.load_test.migrated_tests == []
+
+
+@pytest.mark.parametrize("field", ["buckets", "concurrent_workloads"])
+def test_saved_implicit_legacy_load_block_stays_primary_beside_arrivals(field):
+    config = load_saved({"targets": [_LOCAL], field: {}, "arrivals": {"requests": 2}})
+    assert config.checks == _LEGACY_DEFAULT
+    assert config.load_test.legacy_source == "concurrency"
+    assert [t.source for t in config.load_test.migrated_tests] == ["arrivals"]
+
+
+def test_saved_explicit_load_beside_arrivals_keeps_default_primary():
+    from giraffe.models import LoadTestSettings
+    config = load_saved({"targets": [_LOCAL], "checks": ["arrivals", "load"], "arrivals": {"requests": 2}})
+    assert config.load_test.legacy_source is None and config.load_test.schedule == LoadTestSettings().schedule
+    assert [t.source for t in config.load_test.migrated_tests] == ["arrivals"]

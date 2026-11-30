@@ -130,7 +130,7 @@ class WindowFacts:
         selection = self.report.manifest.get("effective_checks") or self.config.get("checks") or ()
         if not selection and migrated_config is not self.config:
             selection = migrated_config.get("checks") or ()
-        self.selected = tuple(dict.fromkeys(canonical_check(check) for check in selection))
+        self.selected = tuple(dict.fromkeys(canonical_check(check) for check in selection if isinstance(check, str)))
         self.run_checks = {canonical_check(check) for r in self.report.requests for check in r.check_ids}
         if any(r.load_point for r in self.report.requests):
             self.run_checks.add("load")

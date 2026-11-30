@@ -2123,3 +2123,29 @@ def test_app_js_load_aliases_match_models():
     source = (Path(__file__).parents[1] / "src/giraffe/static/app.js").read_text()
     body = re.search(r"const LOAD_CHECK_ALIASES=\{([^}]*)\};", source)[1]
     assert dict(re.findall(r"(\w+):'(\w+)'", body)) == LOAD_CHECK_ALIASES
+
+
+@pytest.mark.parametrize("check,scenario,expected", [
+    ("arrivals", "arrival", "Load test · Scheduled arrivals ·"),
+    ("fairness", "fairness", "Load test · Mixed long/short fairness ·"),
+    ("load", "fairness", "Load test · Mixed long/short fairness ·"),
+    ("correctness", "fairness", "Answer correctness · Mixed long/short fairness ·"),
+])
+def test_answer_finding_label_names_the_check_once(check, scenario, expected):
+    from giraffe.models import EvaluationEvidence
+    from giraffe.reporting import _answer_findings_html
+    report = make_report(count=1)
+    record = report.requests[0].model_copy(update={"check_ids": [check], "scenario": scenario, "score": False,
+        "evaluation": EvaluationEvidence(messages=[], scorer="exact", expected="a", expected_provided=True)})
+    html = _answer_findings_html(CheckResult(id=check, target=record.target, title="Old", status="fail", summary=""),
+                                 [record], report)
+    assert f'<p class="muted">{expected} {record.id}' in html
+
+
+def test_baseline_reports_malformed_config_checks_instead_of_raising():
+    runs = [make_report("current"), make_report("previous")]
+    for run in runs:
+        run.manifest["config"]["checks"] = ["correctness", {"bad": 1}, ["load"]]
+    check = baseline_check(compare_baseline(*runs))
+    assert check.status == "inconclusive"
+    assert "Current recorded configuration is invalid" in check.summary

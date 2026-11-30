@@ -77,6 +77,12 @@ def check_title(check_id: str) -> str:
     return CHECK_NAMES.get(check_id, check_id)
 
 
+def check_condition_title(check_id: str, condition: str, title: str | None = None) -> str:
+    """Join a check title and its condition, unless the condition only repeats the check's own title."""
+    title = title or check_title(check_id)
+    return title if condition in {title, LEGACY_LOAD_CHECK_TITLES.get(check_id)} else f"{title} · {condition}"
+
+
 CATALOGUE_NAMES = INTERNAL_CHECK_NAMES = CHECK_NAMES
 # These checks compare their own declared workload and evidence.
 SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attribution", "gateway_policy"})
@@ -714,14 +720,14 @@ def migrate_load_test(value):
                 if old_key in limits:
                     settings["pass_criteria"][new_key] = limits[old_key]*100
         converted.append({"source": check, "settings": settings})
+    if isinstance(value.get("load_test"), BaseModel):
+        value["load_test"] = value["load_test"].model_dump()
     if converted and "load" not in old_checks:
         value["load_test"] = converted.pop(0)["settings"]
     elif converted and "load_test" not in value:
         value["load_test"] = LoadTestSettings().model_dump()
-    elif not isinstance(value.get("load_test"), (dict, BaseModel)):
+    elif not isinstance(value.get("load_test"), dict) or not isinstance(value["load_test"].get("migrated_tests", []), list):
         converted = []  # Leave an invalid explicit load_test for model validation to report.
-    if isinstance(value.get("load_test"), BaseModel):
-        value["load_test"] = value["load_test"].model_dump()
     if converted:
         value["load_test"].setdefault("migrated_tests", []).extend(converted)
         notes.append("Multiple saved checks remain separate sequential tests in load_test.migrated_tests; their rates, durations and burst schedules are not blended.")
@@ -833,9 +839,10 @@ def migrate_run_limits(value):
         return value, []
     value, notes = deepcopy(value), []
     if "checks" not in value:
-        legacy_load = any(value.get(field) is not None for field in ("concurrent_workloads", "buckets"))
-        checks = ["concurrency" if check == "load" and legacy_load else check
-                  for check in _LEGACY_DEFAULT_CHECKS]
+        # The historical Load slot ran legacy concurrent workloads, else a configured arrivals test.
+        legacy_load = ("concurrency" if any(value.get(field) is not None for field in ("concurrent_workloads", "buckets"))
+                       else "arrivals" if value.get("arrivals") is not None else "load")
+        checks = [legacy_load if check == "load" else check for check in _LEGACY_DEFAULT_CHECKS]
         checks.extend([*(["json"] if value.get("structured_json") else []),
                        *(["gpu"] if value.get("metrics") else [])])
         checks.extend(check for field, check in (("arrivals", "arrivals"), ("prefix", "prefix"),

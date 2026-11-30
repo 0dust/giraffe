@@ -211,7 +211,7 @@ def _cohort(record):
 
 def _cohort_label(group, observation):
     from .conditions import condition_for
-    from .models import check_title
+    from .models import check_condition_title, check_title
 
     first = group[0]
     point = first.load_point or {}
@@ -228,7 +228,7 @@ def _cohort_label(group, observation):
         # The compact arrow label matches the request-shape selector.
         if shape and re.fullmatch(r"(short|medium|long)_(short|medium|long)", shape):
             name = " → ".join(part.title() for part in shape.split("_"))
-        label = f"{check_label} · {name}" if name != check_label else check_label
+        label = check_condition_title(check, name, check_label)
         source = {"custom_fixtures": "Custom questions", "request_pack": "Request pack"}.get(first.workload.get("request_source"))
         if source:
             label += " · " + source
@@ -245,7 +245,7 @@ def _cohort_label(group, observation):
     label = re.sub(r"(?: · | at )\d+(?: concurrent requests?| at once| per second).*?$", "", label)
     if re.fullmatch(r"(?:synthetic|traffic)_stage_\d+", first.scenario):
         label = saved.split(" · ")[0] if saved else "Comparable request workload"
-    return check, f"{check_label} · {label}" if check in _PERFORMANCE_CHECKS and label != check_label else label
+    return check, check_condition_title(check, label, check_label) if check in _PERFORMANCE_CHECKS else label
 
 
 def _identities(records):

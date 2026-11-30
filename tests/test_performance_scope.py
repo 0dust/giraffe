@@ -301,3 +301,14 @@ def test_existing_qualified_results_follow_the_selected_shape_cohort():
     assert data['metrics']['goodput']['value'] == 1
     assert [group['shape'] for group in data['metrics']['latency_attainment']['value']] == ['short_short']
     assert [group['shape'] for group in data['metrics']['workload_occupancy']['value']] == ['short_short']
+
+
+@pytest.mark.parametrize('scenario,check,expected', [
+    ('arrival', 'arrivals', 'Load test · Scheduled arrivals'),
+    ('fairness', 'fairness', 'Load test · Mixed long/short fairness'),
+    ('fairness_short', 'fairness', 'Load test · Mixed long/short fairness · Short requests with competing load'),
+    ('session_turn', 'sessions', 'Concurrent conversations · Turn sessions'),
+])
+def test_legacy_cohort_label_names_the_check_once(scenario, check, expected):
+    row = record().model_copy(update={'scenario': scenario, 'check_ids': [check], 'condition_id': scenario})
+    assert _cohort_label([row], {}) == (check, expected)

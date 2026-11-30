@@ -34,7 +34,7 @@ from .report_inputs import input_ref as _input_ref
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
-from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, canonical_check_id, check_title, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
+from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, canonical_check_id, check_condition_title, check_title, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
                      GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
                      migrate_concurrent_load, migrate_run_limits, is_supported_schema, CURRENT_SCHEMA)
@@ -2444,6 +2444,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                any("load_types" in c.metrics for c in current_load),
                                any("load_types" in c.metrics for c in previous_load)), index=0)
     config = report.manifest.get("config", {})
+    config_checks = {canonical_check_id(check) for check in config.get("checks", []) if isinstance(check, str)}
     limits = config.get("limits", {})
     minimum = max(2, int(limits.get("min_samples", 5)))
     threshold = float(limits.get("regression_percent", 20))
@@ -2897,7 +2898,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                            if check.target == name and check.id != "baseline" and check.required
                            and check.status != "skipped"
                            and (check.id not in non_verdict_checks or check.id in SHARED_BASELINE_EXCLUDED_WORKLOADS)
-                           and canonical_check_id(check.id) in {canonical_check_id(c) for c in config.get("checks", [])}
+                           and canonical_check_id(check.id) in config_checks
                            and canonical_check_id(check.id) in request_paths}
         covered = {row["check"] for row in assessed
                    if row["metric"] in verdict_metrics.get(row["check"], {row["metric"]})}
@@ -4358,10 +4359,7 @@ def _answer_findings_html(check: CheckResult, records: list[RequestRecord], repo
         excerpt = (f'{criterion}: {expected[:160]}{"…" if len(expected) > 160 else ""} · '
                    f'Received: {received[:160]}{"…" if len(received) > 160 else ""}')
         reason = record.evaluation_error or record.score_message
-        check_name = check_title(check.id)
-        condition = _condition_label(record.scenario, target=record.target, report=report, workload=record.workload)
-        if condition != check_name:
-            condition = f'{check_name} · {condition}'
+        condition = check_condition_title(check.id, _condition_label(record.scenario, target=record.target, report=report, workload=record.workload))
         parts.append(f'<details class="answer-finding"><summary>{_e(_request_prompt_excerpt(record))}'
                      f' · {_e(excerpt)}</summary><p class="muted">{_e(condition)} · {_e(record.id)}</p>'
                      + (f'<p>{_e(reason)}</p>' if reason else '') +
