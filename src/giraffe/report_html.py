@@ -104,15 +104,17 @@ def html_write_refusal(destination: Path, source: Path, run_id: str, *, default:
     return None
 
 
-def output_collision(outputs: dict[str, Path], inputs: list[Path]) -> str | None:
-    """Why these output paths cannot all be written: one is an input report, or two are the same file."""
+def output_collision(outputs: dict[str, Path | None], inputs: dict[str, Path | None]) -> str | None:
+    """Why these output paths cannot all be written: one is an input (by path or as the same file), or two
+    outputs are the same file. `inputs` maps what each input is ("the report being read") to its path."""
     def same(a: Path, b: Path) -> bool:
         return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
 
     items = [(label, path) for label, path in outputs.items() if path is not None]
     for label, path in items:
-        if any(same(path, item) for item in inputs if item is not None):
-            return f"{label} {path} is the report being read; pass a different {'--output' if label == 'HTML' else 'path'}."
+        for what, item in inputs.items():
+            if item is not None and same(path, item):
+                return f"{label} {path} is {what}; pass a different {'--output' if label == 'HTML' else 'path'}."
     for index, (label, path) in enumerate(items):
         for other, other_path in items[index + 1:]:
             if same(path, other_path):

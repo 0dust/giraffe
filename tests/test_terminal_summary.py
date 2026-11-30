@@ -506,6 +506,39 @@ def test_ci_outputs_never_alias_the_input_or_each_other(tmp_path, capsys):
     assert source.read_bytes() == before and not (tmp_path / "ci").exists() and not (tmp_path / "new" / "report.json").exists()
 
 
+def test_no_run_output_aliases_a_file_the_run_reads(tmp_path, capsys):
+    """--from (a folder's report.json or a report file), --manifest, --baseline and --config are inputs: no CI file
+    or saved configuration may be one of them, by path or as the same file, and the run never starts."""
+    with FakeEndpoint(mode="healthy") as endpoint:
+        saved = report([check("access", "pass")], overall="pass")
+        saved.manifest = {"config": RunConfig(targets=[{"name": "local", "url": endpoint.url, "model": "fake-model"}],
+                                              checks=["access"]).model_dump(mode="json")}
+        old = tmp_path / "old"
+        old.mkdir()
+        (old / "report.json").write_text(saved.model_dump_json())
+        (tmp_path / "backup.json").write_text(saved.model_dump_json())
+        (tmp_path / "run.json").write_text(json.dumps(saved.manifest["config"]))
+        os.link(old / "report.json", tmp_path / "linked.json")  # the same file under another name
+        inputs = {path: path.read_bytes() for path in (old / "report.json", tmp_path / "backup.json", tmp_path / "run.json")}
+        cases = [(["--from", str(old)], old / "report.json"), (["--from", str(old)], tmp_path / "linked.json"),
+                 (["--from", str(tmp_path / "backup.json")], tmp_path / "backup.json"),
+                 (["--manifest", str(old / "report.json")], old / "report.json"),
+                 (["--config", str(tmp_path / "run.json")], tmp_path / "run.json"),
+                 (["--config", str(tmp_path / "run.json"), "--baseline", str(old)], old / "report.json")]
+        for source, target in cases:
+            for flag in ("--summary-md", "--junit", "--save-config"):
+                capsys.readouterr()
+                assert main(["run", *source, "--output", str(tmp_path / "new"), flag, str(target)]) == 4, (source, flag)
+                err = capsys.readouterr().err
+                assert f"{target} is the --" in err and "pass a different path" in err, err
+                assert {path: path.read_bytes() for path in inputs} == inputs
+                assert not (tmp_path / "new").exists()  # the run never started
+        # The same flags with other paths run.
+        assert main(["run", "--from", str(tmp_path / "backup.json"), "--output", str(tmp_path / "new"),
+                     "--summary-md", str(tmp_path / "s.md"), "--save-config", str(tmp_path / "saved.json")]) == 0
+    assert {path: path.read_bytes() for path in inputs} == inputs
+
+
 def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
     run = tmp_path / "run.json"  # a run directory named like a file
     _saved(run / "report.json", "pass", "a")

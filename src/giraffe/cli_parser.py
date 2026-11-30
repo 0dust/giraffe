@@ -328,13 +328,21 @@ def load_report(path: Path) -> RunReport:
         raise
 
 
+def saved_run_source(path: Path) -> Path:
+    """The file `--from PATH` reads: a report file itself, else the folder's report.json, else its run status
+    (a run that stopped before its report was saved still recorded its configuration)."""
+    if not path.is_dir():
+        return path
+    return path / "report.json" if (path / "report.json").is_file() else path / ".web.json"
+
+
 def saved_run_configuration(path: Path) -> dict:
     """The configuration a saved run folder recorded, as the UI's Run again uses it."""
     if not path.exists():
         raise ValueError(f"Run folder not found: {path}")
     directory = path if path.is_dir() else path.parent
-    report_path = path if path.is_file() else directory / "report.json"
-    if report_path.is_file():
+    report_path = saved_run_source(path)
+    if report_path != directory / ".web.json":
         try:
             config = load_report(report_path).manifest.get("config")
         except (ValidationError, ValueError) as error:

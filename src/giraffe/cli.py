@@ -110,6 +110,21 @@ def _report_for_render(path: Path) -> RunReport:
         return recovered
 
 
+def _run_inputs(args: argparse.Namespace) -> dict[str, Path | None]:
+    """Every file a run reads its configuration or comparison from, by what it is."""
+    from giraffe.cli_parser import saved_run_source
+
+    def report_file(path: Path | None) -> Path | None:
+        return path / "report.json" if path is not None and path.is_dir() else path
+
+    config = getattr(args, "config", None)
+    from_run = getattr(args, "from_run", None)
+    return {"the --config file": None if config == Path("-") else config,
+            "the --manifest report": report_file(getattr(args, "manifest", None)),
+            "the --from report": saved_run_source(from_run) if from_run is not None else None,
+            "the --baseline report": report_file(getattr(args, "baseline", None))}
+
+
 def _saved_run_storage_limit(report) -> int:
     """The per-run storage limit a run was saved with (its manifest's storage record), else the default."""
     value = (report.manifest.get("storage") or {}).get("limit_bytes")
@@ -665,7 +680,8 @@ def _main(argv: list[str] | None = None) -> int:
             source = args.run_dir / "report.json" if args.run_dir.is_dir() else args.run_dir
             destination = args.output or default_html_path(args.run_dir)
             if collision := output_collision({"--junit": args.junit, "--summary-md": args.summary_md,
-                                              "HTML": destination if args.html else None}, [source]):
+                                              "HTML": destination if args.html else None},
+                                             {"the report being read": source}):
                 raise ValueError(collision)
             if args.html and (refusal := html_write_refusal(destination, args.run_dir, report.run_id,
                                                             default=args.output is None)):
@@ -744,8 +760,6 @@ def _main(argv: list[str] | None = None) -> int:
         else:
             config = configuration(args)
             baseline = load_report(args.baseline) if args.baseline else None
-        if getattr(args, "save_config", None):
-            args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n")
         runs_root = getattr(args, "runs_dir", None) or Path("runs")
         directory = args.output or runs_root / datetime.now(timezone.utc).strftime(
             "%Y%m%dT%H%M%S.%fZ"
@@ -757,13 +771,15 @@ def _main(argv: list[str] | None = None) -> int:
         if directory.exists() and any(directory.iterdir()):
             raise ValueError(f"Output directory is not empty: {directory}; choose a new directory")
         from giraffe.report_html import output_collision
-        baseline_file = (args.baseline / "report.json" if args.baseline.is_dir() else args.baseline) \
-            if getattr(args, "baseline", None) else None
+        # Nothing this run writes may be a file it read: checked before any output is written.
         if collision := output_collision({"report JSON": directory / "report.json",
                                           "HTML": None if getattr(args, "no_html", False) else directory / "report.html",
                                           "--junit": getattr(args, "junit", None),
-                                          "--summary-md": getattr(args, "summary_md", None)}, [baseline_file]):
+                                          "--summary-md": getattr(args, "summary_md", None),
+                                          "--save-config": getattr(args, "save_config", None)}, _run_inputs(args)):
             raise ValueError(collision)
+        if getattr(args, "save_config", None):
+            args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n")
         from giraffe.storage import check_start
 
         check_start(directory.parent, _storage_limits(args))
