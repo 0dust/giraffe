@@ -585,7 +585,8 @@ async def test_interrupted_feed_poll_is_idempotent_after_disk_state_leaves_inter
         [event["event"] for event in first["events"]].count("run_finished")
 
 
-async def test_recovery_never_persists_complete_counts_for_interrupted_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale_state", ["interrupted", "running", "stopping"])
+async def test_recovery_never_persists_complete_counts_for_interrupted_run(tmp_path, monkeypatch, stale_state):
     from giraffe.evidence import EvidenceWriter
     from giraffe.storage import write_metadata
 
@@ -613,6 +614,11 @@ async def test_recovery_never_persists_complete_counts_for_interrupted_run(tmp_p
     counts = meta["progress"].get("request_counts")
     assert counts is not None and counts["available"] is True
     meta["progress"]["request_counts"] = {**counts, "complete": True}
+    meta["state"] = stale_state
+    if stale_state != "interrupted":  # A stale owner row left by a server that died mid-run.
+        import os
+        import socket
+        meta.update(heartbeat_at="2000-01-01T00:00:00Z", owner_host=socket.gethostname(), owner_pid=os.getpid())
     write_metadata(directory, meta)
     async with browser(tmp_path):
         pass  # Startup recovery rewrites the run's metadata.
@@ -621,3 +627,47 @@ async def test_recovery_never_persists_complete_counts_for_interrupted_run(tmp_p
     assert saved["state"] == "interrupted"
     assert saved["progress"]["request_counts"]["available"] is True
     assert saved["progress"]["request_counts"]["complete"] is False
+    assert saved["request_counts"]["available"] is True
+    assert saved["request_counts"]["complete"] is False
+
+
+async def test_export_interrupted_after_complete_report_reconciles_state_and_counts(tmp_path, monkeypatch):
+    """A complete report.json saved just before export was interrupted: detail and the retained feed agree."""
+    write = web.write_report
+
+    def interrupted_export(*args, **kwargs):
+        write(*args, **{**kwargs, "preserve_evidence": True})  # interrupted before the journal is retired
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "write_report", interrupted_export)
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
+    app = web.create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            detail = await finished(api, identifier)
+            assert detail["state"] == "interrupted" and (tmp_path / identifier / "report.json").exists()
+            for counts in (detail["progress"]["request_counts"], detail["report"]["request_counts"],
+                           detail["report"]["observations"]["request_counts"]):
+                assert counts["available"] is True and counts["complete"] is False
+            before = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+            assert before["state"] == "interrupted"
+        monkeypatch.setattr(web, "write_report", write)
+        async with app.router.lifespan_context(app):  # startup recovery reconciles the saved run
+            for _ in range(500):
+                listed = next(run for run in (await api.get("/api/runs")).json()["runs"] if run["id"] == identifier)
+                if listed["state"] != "interrupted":
+                    break
+                await asyncio.sleep(.01)
+            assert listed["state"] == "completed" and listed["request_counts"]["complete"] is True
+            detail = (await api.get(f"/api/runs/{identifier}")).json()
+            assert detail["state"] == "completed"
+            assert detail["report"]["observations"]["request_counts"]["complete"] is True
+            polls = [(await api.get(f"/api/runs/{identifier}/events?after=0")).json() for _ in range(4)]
+    assert {poll["seq"] for poll in polls[1:]} == {polls[0]["seq"]}
+    for poll in polls:
+        assert poll["state"] == "completed" and poll["terminal"] is True
+        assert poll["progress"]["request_counts"]["available"] is True
+        assert poll["progress"]["request_counts"]["complete"] is True
+    raw = json.loads((tmp_path / identifier / ".web.json").read_text())
+    assert raw["state"] == "completed"
