@@ -222,10 +222,10 @@ def test_final_block_starts_with_verdict_collapses_unselected_and_gates_ram(outc
     assert "--checks access,first_output,<check id>" in output
     assert ("Peak memory (RAM)" in output) == verbose
     if outcome != "pass":
-        glyph = {"fail": "✗", "inconclusive": "!"}[outcome]
+        glyph, label = {"fail": ("✗", ""), "inconclusive": ("!", "Inconclusive · ")}[outcome]
         assert "Checks · local · 1 need attention" in lines
         # Problems come first, then passes.
-        assert lines.index(f"  {glyph} First answer        First output exceeded its limit.") < lines.index("  ✓ Endpoint response   Connected.")
+        assert lines.index(f"  {glyph} First answer        {label}First output exceeded its limit.") < lines.index("  ✓ Endpoint response   Connected.")
 
 
 @pytest.mark.parametrize("with_baseline", [False, True])

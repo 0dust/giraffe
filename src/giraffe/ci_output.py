@@ -10,7 +10,7 @@ from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
 from .summary_model import CheckLine, RunSummary, build_run_summary, check_name
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
-                           report_files, telemetry_sentences, telemetry_title, unavailable_rows, unselected_hint)
+                           check_status_label, report_files, telemetry_sentences, telemetry_title, unavailable_rows, unselected_hint)
 
 
 _XML_CONTROL = re.compile(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
@@ -109,7 +109,7 @@ def _md_lines(summary: RunSummary) -> list[str]:
         selected = [check for check in summary.checks if check.target == target]
         if selected:
             lines.extend([f"### {_md(checks_title(summary, target))}", "", "| Check | Result | Finding |", "| --- | --- | --- |"])
-            lines.extend(f"| {_md(check.name, table_cell=True)} | {_md(check.status, table_cell=True)} | "
+            lines.extend(f"| {_md(check.name, table_cell=True)} | {_md(check_status_label(check.status), table_cell=True)} | "
                          f"{_md(check.finding, table_cell=True)} |" for check in selected)
             lines.append("")
     for target in summary.targets:

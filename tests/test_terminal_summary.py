@@ -378,6 +378,36 @@ def test_reopened_directory_lists_only_its_own_html(tmp_path, capsys, stale):
     assert f"- HTML: {command}" in (tmp_path / "s.md").read_text().splitlines()
 
 
+def test_blocked_and_inconclusive_rows_name_their_status_in_redirected_plain_output(tmp_path):
+    """One target blocked by a missing API key, one inconclusive at the request budget; stdout is a pipe, NO_COLOR=1."""
+    with FakeEndpoint(mode="healthy") as first, FakeEndpoint(mode="healthy") as second:
+        config = {"targets": [{"name": "first", "url": first.url, "model": "fake-model",
+                               "api_key_env": "GIRAFFE_REVIEW_MISSING_KEY"},
+                              {"name": "second", "url": second.url, "model": "fake-model"}],
+                  "checks": ["access", "serving", "correctness"], "samples": 8, "overlap_models": True, "max_requests": 4}
+        (tmp_path / "mixed.json").write_text(json.dumps(config))
+        env = {key: value for key, value in os.environ.items() if key != "GIRAFFE_REVIEW_MISSING_KEY"}
+        result = subprocess.run([sys.executable, "-m", "giraffe.cli", "run", "--config", str(tmp_path / "mixed.json"),
+                                 "--skip-preflight", "--output", str(tmp_path / "run"),
+                                 "--summary-md", str(tmp_path / "mixed.md")],
+                                capture_output=True, text=True, env={**env, "NO_COLOR": "1"})
+    saved = json.loads((tmp_path / "run" / "report.json").read_text())["checks"]
+    statuses = {(c["target"], c["id"]): c["status"] for c in saved}
+    assert {statuses[("first", name)] for name in ("serving", "correctness")} == {"blocked"}
+    assert {statuses[("second", name)] for name in ("serving", "correctness")} == {"inconclusive"}
+    assert ESCAPE not in result.stdout
+    sections = result.stdout.split("Checks · ")
+    rows = {(section.split(" ", 1)[0], line[4:].split("   ", 1)[0]): line for section in sections[1:]
+            for line in section.splitlines() if line.startswith("  ! ")}
+    markdown = (tmp_path / "mixed.md").read_text()
+    for (target, check_id), status in statuses.items():
+        if status in {"blocked", "inconclusive"}:
+            name = CHECK_NAMES[check_id]
+            label = {"blocked": "Blocked", "inconclusive": "Inconclusive"}[status]
+            assert re.search(rf"^  ! {name}\s+{label} · ", rows[(target, name)]), rows[(target, name)]
+            assert f"| {name} | {label} |" in markdown
+
+
 def test_quiet_keeps_the_machine_line_and_request_counts(tmp_path, capsys):
     value = report([check("access", "pass")])
     _print_result(value, tmp_path / "report.json", None, {}, quiet=True)
@@ -696,7 +726,7 @@ def test_a_baseline_regression_never_changes_a_checks_own_status(tmp_path, monke
     assert "  ✓ Endpoint response" in text and "  ✓ Response validity" in text and "✗" not in text
     markdown = tmp_path / "summary.md"
     write_summary_md(value, markdown, tmp_path / "report.json")
-    assert "| Endpoint response | pass |" in markdown.read_text() and "| fail |" not in markdown.read_text()
+    assert "| Endpoint response | Passed |" in markdown.read_text() and "| Failed |" not in markdown.read_text()
     junit = tmp_path / "junit.xml"
     write_junit(value, junit)
     root = ET.parse(junit).getroot()
@@ -790,7 +820,7 @@ def test_markdown_renders_the_same_model(tmp_path):
     write_summary_md(value, path, tmp_path / "report.json", html_path=tmp_path / "report.html")
     text = path.read_text()
     assert text.startswith("## FAIL · Answer correctness failed\n\ntiny · http://local/v1 · 5.5s\n")
-    assert text.index("| Answer correctness | fail | Wrong \\| answer |") < text.index("| Endpoint response | pass |")
+    assert text.index("| Answer correctness | Failed | Wrong \\| answer |") < text.index("| Endpoint response | Passed |")
     assert text.index("### Optional measurements unavailable") > text.index("| Check | Result | Finding |")
     assert f"- HTML: {tmp_path / 'report.html'}" in text and f"- JSON: {tmp_path / 'report.json'}" in text
 

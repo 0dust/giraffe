@@ -6,6 +6,7 @@ import pytest
 
 from giraffe.ci_output import write_junit, write_summary_md
 from giraffe.models import CheckResult, RunReport
+from giraffe.summary_text import check_status_label
 from tests.summary_fixtures import check as make_check, report as make_report_with
 
 
@@ -129,7 +130,7 @@ def test_inconclusive_baseline_preserves_current_error_or_failure(tmp_path, stat
     assert case.find(element).get('message') == current.checks[0].summary
     assert case.find('system-out').text == 'Title: Answer correctness\nBaseline comparison: ' + comparison.summary
     write_summary_md(compared, summary, tmp_path / 'report.json')
-    assert f'| Answer correctness | {status} | {current.checks[0].summary} |' in summary.read_text()
+    assert f'| Answer correctness | {check_status_label(status)} | {current.checks[0].summary} |' in summary.read_text()
 
 
 def test_legacy_baseline_failure_and_markdown_escaping(tmp_path):
@@ -211,7 +212,7 @@ def test_markdown_summary_preserves_comparisons_and_escapes_by_context(tmp_path)
     path = tmp_path / 'summary.md'
     write_summary_md(source, path, Path('runs/a|b/report.json'))
     text = path.read_text()
-    assert r'| Endpoint response | pass | \# correctness 0.0% &lt; allowed 100.0% &gt; reference &amp; stable \| \`limit\` |' in text
+    assert r'| Endpoint response | Passed | \# correctness 0.0% &lt; allowed 100.0% &gt; reference &amp; stable \| \`limit\` |' in text
     assert 'run|one' not in text  # the terminal summary does not show the run id either
     assert r'Stopped: - partial &lt; &gt; &amp; | \`reason\`' in text
     assert f"JSON: {Path('runs/a|b/report.json').resolve()}" in text
@@ -226,7 +227,7 @@ def test_markdown_summary_escapes_leading_controls(tmp_path, reason, escaped):
     source.checks[0].summary = reason
     path = tmp_path / 'summary.md'
     write_summary_md(source, path, None)
-    assert f'| Endpoint response | pass | {escaped} |' in path.read_text()
+    assert f'| Endpoint response | Passed | {escaped} |' in path.read_text()
 
 
 @pytest.mark.parametrize("complete", [True, False])

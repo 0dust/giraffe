@@ -25,7 +25,7 @@ from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
-                           Hint, progress_stage_title, report_files, telemetry_sentences, telemetry_title, unavailable_rows,
+                           Hint, check_status_label, progress_stage_title, report_files, telemetry_sentences, telemetry_title, unavailable_rows,
                            unselected_hint)
 
 # Composed with these glyphs; Terminal.render maps them for streams whose encoding cannot represent them.
@@ -201,11 +201,14 @@ def _checks_block(term: Terminal, summary: RunSummary, target: str) -> list[str]
     lines = []
     for check in selected:
         glyph = term.status(_STATUS_GLYPH.get(check.status, "!"), check.status)
+        # The glyph alone cannot tell blocked from inconclusive; the word survives pipes and NO_COLOR.
+        finding = (check.finding if check.status in {states.CHECK_PASS, states.CHECK_FAIL}
+                   else f"{check_status_label(check.status)} · {check.finding}")
         if column > term.width // 2:
             lines.append(f"  {glyph} {check.name}")
-            lines.extend(wrap(check.finding, term.width, "    "))
+            lines.extend(wrap(finding, term.width, "    "))
         else:
-            body = wrap(check.finding, term.width, " " * column)
+            body = wrap(finding, term.width, " " * column)
             lines.append(f"  {glyph} {pad(check.name, name_width)}   " + body[0][column:])
             lines.extend(body[1:])
     return section(term, checks_title(summary, target), lines)

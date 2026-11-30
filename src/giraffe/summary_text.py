@@ -110,6 +110,15 @@ def telemetry_sentences(statuses: list[str]) -> list[str]:
     return sentences
 
 
+# The run page's check status labels (statusLabels in static/app.js).
+CHECK_STATUS_LABELS = {states.CHECK_PASS: "Passed", states.CHECK_FAIL: "Failed", states.CHECK_BLOCKED: "Blocked",
+                       states.CHECK_INCONCLUSIVE: "Inconclusive", states.CHECK_SKIPPED: "Not run"}
+
+
+def check_status_label(status: str) -> str:
+    return CHECK_STATUS_LABELS.get(status) or status.replace("_", " ").capitalize()
+
+
 def unselected_hint(summary: RunSummary) -> str:
     return "To add checks, rerun with --checks " + ",".join([*summary.selected_ids, "<check id>"]) + "."
 
