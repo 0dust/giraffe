@@ -38,7 +38,24 @@
   The 2½-minute run is sped up.
 </sub></p>
 
-## What it catches
+## What it checks
+
+Giraffe ships 20 checks in five areas. Pick any mix for a run and set your own limits.
+
+| Area | Checks |
+| :-- | :-- |
+| **Answers** | Expected answers, JSON fields and types, tool-call names and arguments, long-context recall, agreement across repeats |
+| **Speed** | Time to first answer, completion time, generation pace, stalls mid-stream |
+| **Load** | Fixed concurrency, steady and Poisson arrival rates, bursts, concurrent multi-turn conversations, many users sharing slots |
+| **Resilience** | Cancellation and timeouts, recovery after heavy load, scaling down a replica |
+| **Server** | GPU telemetry, prompt-cache reuse, LiteLLM gateway access, quotas and spend attribution |
+
+Each check has a CLI ID and its own limits. See the
+[full catalog](https://github.com/0dust/giraffe/blob/main/docs/checks.md).
+
+## Examples from recorded runs
+
+A few failures Giraffe caught on real servers. Each links to its evidence.
 
 <table>
   <tr>
@@ -139,19 +156,6 @@ the [CI guide](https://github.com/0dust/giraffe/blob/main/docs/running.md#ci-out
    run as a baseline; after an engine upgrade, a model swap or a config change,
    run again to see what got better, what got worse and what can't be compared
    fairly.
-
-## What it checks
-
-| Area | Checks |
-| :-- | :-- |
-| **Answers** | Expected answers, JSON fields and types, tool-call names and arguments, long-context recall, agreement across repeats |
-| **Speed** | Time to first answer, completion time, generation pace, stalls mid-stream |
-| **Load** | Fixed concurrency, steady and Poisson arrival rates, bursts, concurrent multi-turn conversations, many users sharing slots |
-| **Resilience** | Cancellation and timeouts, recovery after heavy load, scaling down a replica |
-| **Server** | GPU telemetry, prompt-cache reuse, LiteLLM gateway access, quotas and spend attribution |
-
-Each check has a CLI ID and its own limits. See the
-[full catalog](https://github.com/0dust/giraffe/blob/main/docs/checks.md).
 
 ## Engines
 
