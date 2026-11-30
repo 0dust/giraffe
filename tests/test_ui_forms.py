@@ -17,7 +17,6 @@ def test_first_run_goals_sizes_and_confirmed_live_plan():
         pytest.skip("Node is needed to exercise browser setup behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     script = rf"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -134,7 +133,6 @@ def test_setup_presets_render_one_control_per_value_and_keep_real_form_state(cap
         pytest.skip("Node is needed to exercise browser setup behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     config = RunConfig(targets=[{"name": "local", "url": "http://localhost/v1", "model": "test"}],
                        checks=["access", "correctness"], prefix={"repeats": 7},
                        request_pack={"version": 1, "cases": [{"fixture_id": "saved",
@@ -1450,7 +1448,6 @@ def test_cancellation_ui_renders_independent_verdicts(server_status, answer_stat
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser rendering")
-    app = Path(__file__).parents[1] / "src/giraffe/static/app.js"
     outcomes = {
         "server_stopped": {"title": "Cancellation — verify server stopped", "status": server_status,
                            "summary": "Native evidence only", "verified": 3, "attempted": 3},
