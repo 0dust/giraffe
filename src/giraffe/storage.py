@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover - non-POSIX hosts keep the in-process lo
 
 from . import states
 from . import models
+from .stop_cause import cause_of, finished_fields
 
 
 DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3,
@@ -54,11 +55,13 @@ def fsync_directory(directory: Path | str) -> None:
         os.close(descriptor)
 
 
-_file_locks: dict[str, list] = {}
-
-
+# All three tables are guarded by _run_locks_guard. An entry lives only while some
+# thread holds or waits for that run's lock, so a long-lived server never accumulates
+# one lock per run it has ever touched.
 _run_locks_guard = threading.Lock()
 _run_locks: dict[str, threading.RLock] = {}
+_run_lock_users: dict[str, int] = {}
+_file_locks: dict[str, list] = {}
 
 
 @contextlib.contextmanager
@@ -69,34 +72,50 @@ def _run_lock(directory: Path):
     ``<dir>/.web.json.lock`` serializes processes. Neither touches the global
     ``metadata_lock``, so a stalled lock on one run never blocks another run's
     writers or heartbeat. Reentrant per thread. Opening the lock file never creates
-    a missing run directory: a deleted run raises FileNotFoundError.
-    Lock order: run_lock before metadata_lock, never the reverse.
+    a missing run directory (a deleted run raises FileNotFoundError) and never
+    follows a symlink. Lock order: run_lock before metadata_lock, never the reverse.
     """
     key = os.path.realpath(directory)
     with _run_locks_guard:
         thread_lock = _run_locks.setdefault(key, threading.RLock())
-    with thread_lock:
-        if fcntl is None:
-            yield
-            return
-        held = _file_locks.get(key)
-        if held is not None:
-            held[1] += 1
-            try:
+        _run_lock_users[key] = _run_lock_users.get(key, 0) + 1
+    try:
+        with thread_lock:
+            if fcntl is None:
                 yield
-            finally:
-                held[1] -= 1
-            return
-        descriptor = os.open(Path(directory) / ".web.json.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            _file_locks[key] = [descriptor, 1]
+                return
+            with _run_locks_guard:
+                held = _file_locks.get(key)
+                if held is not None:
+                    held[1] += 1
+            if held is not None:
+                try:
+                    yield
+                finally:
+                    with _run_locks_guard:
+                        held[1] -= 1
+                return
+            descriptor = os.open(Path(directory) / ".web.json.lock",
+                                 os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
-                yield
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                with _run_locks_guard:
+                    _file_locks[key] = [descriptor, 1]
+                try:
+                    yield
+                finally:
+                    with _run_locks_guard:
+                        del _file_locks[key]
             finally:
-                del _file_locks[key]
-        finally:
-            os.close(descriptor)  # closing releases the flock
+                os.close(descriptor)  # closing releases the flock
+    finally:
+        with _run_locks_guard:
+            users = _run_lock_users[key] - 1
+            if users:
+                _run_lock_users[key] = users
+            else:
+                del _run_lock_users[key]
+                del _run_locks[key]
 
 
 # Public: hold this around any read-modify-write of an existing run's .web.json.
@@ -125,7 +144,7 @@ def write_metadata(directory: Path | str, values: dict) -> None:
 
     The only metadata writer that may create the run directory (a run's first write).
     Every update of an existing run (update_metadata, write_metadata_unless,
-    update_metadata_if, update_own_metadata, reconcile_run_metadata) never creates it.
+    update_metadata_if, reconcile_run_metadata) never creates it.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -164,24 +183,15 @@ def update_metadata_if(directory: Path | str, expected: dict, changes: dict,
         if "state" in changes:
             states.check_run_transition(current.get("state"), changes["state"])
         values = {key: value for key, value in (current | changes).items() if key not in remove}
-        _write_metadata(directory, values)
+        try:
+            _write_metadata(directory, values)
+        except FileNotFoundError:
+            if directory.is_dir():
+                raise
+            return False  # cleanup deleted the run while it was locked
         return True
     finally:
         lock.__exit__(None, None, None)
-
-
-def update_own_metadata(directory: Path | str, changes: dict) -> bool:
-    """Merge ``changes`` only into a run's own .web.json (id == directory name), never in
-    ``.baselines`` or a directory without metadata. Returns whether it wrote."""
-    directory = Path(directory)
-    if ".baselines" in directory.parts or not (directory / ".web.json").is_file():
-        return False
-    with _run_lock(directory):
-        values = _read(directory / ".web.json")
-        if values.get("id") != directory.name:
-            return False
-        _write_metadata(directory, values | changes)
-        return True
 
 
 def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = ()) -> dict:
@@ -197,19 +207,49 @@ def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, 
         return values
 
 
+def journal_intact(directory: Path | str) -> bool:
+    """Whether ``<directory>/evidence.jsonl`` can still be rebuilt into a report.
+
+    The one predicate for "an intact journal": derivation (it outranks summary.json),
+    failure-summary wording, recovery eligibility and cleanup protection all use it.
+    Cheap: only the first line is read. A missing, symlinked, empty or truncated
+    journal, or one whose first complete line is not a header or record, is not
+    intact: recovery could never rebuild a report from it.
+    """
+    try:
+        descriptor = os.open(Path(directory) / "evidence.jsonl", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            line = stream.readline()
+    except OSError:
+        return False
+    if not line.endswith(b"\n"):
+        return False
+    try:
+        value = json.loads(line)
+    except (ValueError, UnicodeError):
+        return False
+    return isinstance(value, dict) and value.get("type") in ("header", "record")
+
+
 def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | None", summary: dict | None,
                         journal: bool, html: bool, alive: bool,
                         now: str | None = None) -> tuple[dict, tuple[str, ...]]:
     """Derive the metadata the files on disk imply; pure, so callers can use it read-only.
 
     ``name`` is the run directory's name, ``report`` the parsed valid report.json (or None),
-    ``summary`` the parsed summary.json (or None), ``journal`` whether an intact
-    evidence.jsonl exists, ``html`` whether report.html exists and ``alive`` whether the
-    writer may still own the run. ``now`` fills a missing ``finished_at`` when a dead
+    ``summary`` the parsed summary.json (or None), ``journal`` whether ``journal_intact``
+    holds, ``html`` whether report.html exists and ``alive`` whether an in-progress
+    writer may still own the run (ignored for any other state). ``now`` fills a missing ``finished_at`` when a dead
     writer left nothing. Returns ``(changes, remove)`` to apply to ``meta``; both are
     empty when nothing differs, when ``meta`` is missing or not this directory's
     (legacy and ``.baselines`` rows are never adopted), or while a live writer owns it.
     State changes are limited to transitions ``states.RUN_TRANSITIONS`` declares.
+    Precedence: valid report.json > intact journal > summary.json > a dead owner.
     """
     if not meta or meta.get("id") != name:
         return {}, ()
@@ -234,15 +274,23 @@ def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | No
         for key, value in (("run_id", report.run_id), ("finished_at", report.finished_at)):
             if not meta.get(key) and value:
                 target[key] = value
+        # The saved report owns the stop fields (stop_kind, abort_reason).
+        for key, value in finished_fields(cause_of(report), report.abort_reason).items():
+            if value is not None or key in meta:
+                target[key] = value
         drop.update(states.RUN_RECOVERY_KEYS)
-        if kind in states.ERROR_KINDS_RESOLVED_BY_REPORT or kind == states.ERROR_KIND_HTML_EXPORT and html:
+        resolved = (kind in states.ERROR_KINDS_RESOLVED_BY_REPORT
+                    or (kind == states.ERROR_KIND_HTML_EXPORT and html))
+        # Error keys go only when the row leaves the error state: an error row always
+        # keeps its explanation.
+        if resolved and target.get("state", state) != states.RUN_ERROR:
             drop.update(states.RUN_ERROR_KEYS)
     elif journal:
-        # The journal stays authoritative over summary.json (F14). A live writer may
-        # still extend it, and a given-up recovery waits for an explicit retry.
+        # The journal stays authoritative over summary.json (F14); a live in-progress
+        # writer already returned above. A given-up recovery waits for an explicit retry.
         # Only an error whose report could not be saved (summary.json) returns to recovery;
         # given-up recoveries, failed runs and finalizations keep their error state.
-        if alive or state == states.RUN_ERROR and kind != states.ERROR_KIND_REPORT_UNSAVED:
+        if state == states.RUN_ERROR and kind != states.ERROR_KIND_REPORT_UNSAVED:
             return {}, ()
         if move(states.RUN_INTERRUPTED) and not meta.get("finished_at") and now:
             target["finished_at"] = now
@@ -291,10 +339,11 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
         report = _valid_report(directory / "report.json")
     summary_path = directory / "summary.json"
     summary = (_read(summary_path) or None) if summary_path.is_file() else None
-    journal_path = directory / "evidence.jsonl"
-    journal = journal_path.is_file() and not journal_path.is_symlink()
+    journal = journal_intact(directory)
     html = (directory / "report.html").is_file()
-    alive = run_alive(directory, meta) if alive is None else alive
+    if alive is None:
+        # Only an in-progress row has a writer that may still own it.
+        alive = meta.get("state") in states.RUN_IN_PROGRESS_STATES and run_alive(directory, meta)
     changes, remove = derive_run_metadata(meta, name=directory.name, report=report, summary=summary,
                                           journal=journal, html=html, alive=alive, now=now)
     return meta, changes, remove
@@ -312,8 +361,19 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
     is retried up to ``RECONCILE_ATTEMPTS`` times. Returns the resulting metadata, or
     None when the directory has no own metadata (legacy, foreign or ``.baselines``) or
     every attempt lost a race. Raises OSError when the write itself fails.
+
+    A valid report.json outranks summary.json everywhere (derivation ignores it);
+    this is the one place that removes a superseded summary.json, best effort, so a
+    removal lost to a crash or OSError is retried by the next reconciliation.
     """
     directory = Path(directory)
+    if report is None and not directory.is_symlink():
+        report = _valid_report(directory / "report.json")
+    if report is not None and directory.is_dir() and not directory.is_symlink():
+        try:
+            (directory / "summary.json").unlink(missing_ok=True)
+        except OSError:
+            pass
     for _ in range(RECONCILE_ATTEMPTS):
         meta, changes, remove = derived_run_metadata(directory, report=report, alive=alive, now=now)
         if not meta or meta.get("id") != directory.name or ".baselines" in directory.parts:

@@ -129,18 +129,26 @@ def test_other_traffic_cli_commands_guard_before_dispatch(tmp_path, monkeypatch,
 async def test_web_summary_and_lifecycle_metadata_share_one_lock(tmp_path, monkeypatch, limits):
     from giraffe import web
 
+    import os
+
     from giraffe import storage
-    metadata_lock = storage.metadata_lock
     original_report, original_write = web.write_report, storage._write_metadata
     calls = []
 
-    def write_report(*args, **kwargs):
-        assert not metadata_lock._is_owned()  # Slow export must not hold the publication lock.
+    def run_lock_owned(directory):
+        # Per-run transaction lock (storage.run_lock) shared by report summary and
+        # lifecycle writers; the table holds an entry only while it is held or awaited.
+        lock = storage._run_locks.get(os.path.realpath(directory))
+        return lock is not None and lock._is_owned()
+
+    def write_report(report, directory, *args, **kwargs):
+        # Slow export must not hold the run's publication lock (nor the global one).
+        assert not run_lock_owned(directory) and not storage.metadata_lock._is_owned()
         calls.append("report export")
-        return original_report(*args, **kwargs)
+        return original_report(report, directory, *args, **kwargs)
 
     def write_metadata(directory, values):
-        assert metadata_lock._is_owned()
+        assert run_lock_owned(directory)
         calls.append("report summary" if "latency_summary" in values else "lifecycle metadata")
         return original_write(directory, values)
 

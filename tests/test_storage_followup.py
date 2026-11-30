@@ -120,12 +120,12 @@ def test_successful_final_metadata_retry_clears_only_its_warning_and_cache(tmp_p
 
     original, attempts = web._write, []
 
-    def write(path, value):
+    def write(path, value, **options):
         if path.name == ".web.json" and value.get("state") in {"completed", "error"}:
             attempts.append(1)
             if len(attempts) == 1:
                 raise OSError(errno.ENOSPC, "disk full")
-        return original(path, value)
+        return original(path, value, **options)
 
     monkeypatch.setattr(web, "run_suite", runner)
     monkeypatch.setattr(web, "_write", write)
@@ -217,7 +217,10 @@ def test_download_does_not_create_legacy_state_or_invent_existing_state(tmp_path
     source = tmp_path / "saved"
     write_report(synthetic_report(2, 10, "all"), source)
     marker = source / ".web.json"
-    assert not marker.exists()  # write_report never creates metadata for a directory without it.
+    metadata = json.loads(marker.read_text())
+    assert set(metadata) == {"latency_summary"}
+    assert "state" not in metadata
+    marker.unlink()  # A legacy report has no report-time observation metadata.
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
         assert client.get(f"/api/runs/saved/report.{extension}").status_code == 200
         assert not marker.exists()

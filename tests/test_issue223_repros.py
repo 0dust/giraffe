@@ -60,14 +60,16 @@ async def test_r1_report_retry_after_publish(tmp_path, mp, capsys, fault):
         original = storage._write_metadata
         def failing(d, values):
             if values.get("state") == "interrupted" and not fired:
-                fired.append(1); raise OSError(errno.ENOSPC, "No space left on device")
+                fired.append(1)
+                raise OSError(errno.ENOSPC, "No space left on device")
             original(d, values)
         mp.setattr(storage, "_write_metadata", failing)
     elif fault == "fsync_dir_after_report":
         original = reporting.fsync_directory
         def failing(d):
             if (d / "report.json").exists() and not fired:
-                fired.append(1); raise OSError(errno.EIO, "I/O error")
+                fired.append(1)
+                raise OSError(errno.EIO, "I/O error")
             original(d)
         mp.setattr(reporting, "fsync_directory", failing)
     else:
@@ -75,14 +77,21 @@ async def test_r1_report_retry_after_publish(tmp_path, mp, capsys, fault):
         def interrupting(*a, **k):
             result = original(*a, **k)
             if not fired:
-                fired.append(1); raise KeyboardInterrupt
+                fired.append(1)
+                raise KeyboardInterrupt
             return result
         mp.setattr(reporting, "write_report", interrupting)
-    first = main(["report", str(directory), "--html"])
+    try:
+        first = main(["report", str(directory), "--html"])
+    except KeyboardInterrupt:
+        first = None
     mp.undo()
-    second = main(["report", str(directory), "--html"])
+    assert fired
+    assert first != 0  # the injected fault surfaced
+    assert main(["report", str(directory), "--html"]) == 0
     detail, row = await api(tmp_path, directory.name)
     assert detail["state"] == "interrupted" and detail["error"] is None, detail
+    assert row["state"] == "interrupted" and row["error"] is None, row
 
 
 # R4: server recovery 5th attempt; fsync after journal unlink fails.
@@ -96,16 +105,19 @@ async def test_r4_server_attempt_fails_after_publish(tmp_path, mp):
     fired = []
     def failing(d):
         if (d / "report.json").exists() and not (d / "evidence.jsonl").exists() and not fired:
-            fired.append(1); raise OSError(errno.ENOSPC, "No space left on device")
+            fired.append(1)
+            raise OSError(errno.ENOSPC, "No space left on device")
         original(d)
     mp.setattr(reporting, "fsync_directory", failing)
     async with browser(tmp_path):
         pass
     mp.undo()
+    assert fired
     detail, row = await api(tmp_path, directory.name)
-    code = main(["report", str(directory), "--html"])
+    assert detail["state"] != "error" and row["state"] == detail["state"], (detail, row)
+    assert main(["report", str(directory), "--html"]) == 0
     detail, row = await api(tmp_path, directory.name)
-    assert detail["state"] != "error", detail
+    assert detail["state"] == "interrupted" and detail["error"] is None, detail
 
 
 # R4b: same at attempt 1 (stays interrupted with stale recovery failure)
@@ -118,15 +130,19 @@ async def test_r4b_server_attempt1_fails_after_publish(tmp_path, mp):
     fired = []
     def failing(d):
         if (d / "report.json").exists() and not (d / "evidence.jsonl").exists() and not fired:
-            fired.append(1); raise OSError(errno.ENOSPC, "No space left on device")
+            fired.append(1)
+            raise OSError(errno.ENOSPC, "No space left on device")
         original(d)
     mp.setattr(reporting, "fsync_directory", failing)
     async with browser(tmp_path):
         pass
     mp.undo()
+    assert fired
     import time
-    m = meta_of(directory); m["recovery_retry_at"] = time.time() - 1
-    from giraffe.storage import write_metadata; write_metadata(directory, m)
+    from giraffe.storage import write_metadata
+    m = meta_of(directory)
+    m["recovery_retry_at"] = time.time() - 1
+    write_metadata(directory, m)
     detail, row = await api(tmp_path, directory.name)
     assert detail["error"] is None or "Recovery failed" not in detail["error"], detail
 
@@ -140,17 +156,27 @@ async def test_r5_server_metadata_fails_after_publish(tmp_path, mp):
                         "error": "Recovery failed: disk full (attempt 1/5). [error aaaa1111]", "error_kind": "recovery_failed",
                         "recovery_retry_at": 1.0})
     original = storage._write_metadata
+    fired = []
+
     def failing(d, values):
-        if values.get("run_id") and str(values.get("error", "")).startswith("Giraffe stopped"):
+        # The server recovery's metadata write after it published report.json.
+        if (d / "report.json").exists() and not fired:
+            fired.append(values)
             raise OSError(errno.ENOSPC, "No space left on device")
         original(d, values)
     mp.setattr(storage, "_write_metadata", failing)
-    async with browser(tmp_path) as client:
-        live = (await client.get(f"/api/runs/{directory.name}")).json()
+    async with browser(tmp_path):
+        pass
     mp.undo()
+    assert fired, "the fault never hit the post-publish recovery write"
+    assert (directory / "report.json").exists() and not (directory / "evidence.jsonl").exists()
+    assert meta_of(directory)["state"] == "interrupted" and meta_of(directory)["recovery_attempts"] == 1
     detail, row = await api(tmp_path, directory.name)
     assert "Recovery failed" not in (detail["error"] or ""), detail
     assert "Recovery failed" not in (row["error"] or ""), row
+    assert detail["state"] == row["state"] == "interrupted", (detail, row)
+    m = meta_of(directory)
+    assert not {"error_id", "recovery_attempts", "recovery_retry_at"} & m.keys(), m
 
 
 # R6: CLI: KeyboardInterrupt (second Ctrl-C) after write_report, before save_state(completed).
@@ -163,17 +189,20 @@ def test_r6_cli_sigint_after_report_before_completed(tmp_path, mp):
                          manifest={"config": cfg.model_dump(mode="json")})
     original = reporting.write_report
     def interrupting(*a, **k):
-        original(*a, **k); raise KeyboardInterrupt
+        original(*a, **k)
+        raise KeyboardInterrupt
     mp.setattr("giraffe.cli._run", run)
     mp.setattr(reporting, "write_report", interrupting)
     code = main(["run", "--url", "http://localhost", "--model", "tiny", "--checks", "correctness",
                  "--skip-preflight", "--output", str(tmp_path / "run")])
     mp.undo()
+    assert code == states.EXIT_CODE_CANCELLED
     directory = tmp_path / "run"
     import asyncio
     detail, row = asyncio.run(api(tmp_path, "run"))
-    saved = json.loads((directory / "report.json").read_text())
+    assert json.loads((directory / "report.json").read_text())["run_id"] == "finished-run"
     assert meta_of(directory)["state"] == "completed"
+    assert detail["state"] == row["state"] == "completed", (detail, row)
 
 
 # R7: CLI save_state(completed) fails; server already running sees stale 'running'.
@@ -196,8 +225,10 @@ async def test_r7_cli_completed_metadata_fails_server_running(tmp_path, mp, caps
         code = await asyncio.to_thread(main, ["run", "--url", "http://localhost", "--model", "tiny", "--checks", "correctness",
                      "--skip-preflight", "--output", str(tmp_path / "run")])
         mp.setattr(storage, "_write_metadata", original)
+        assert code == 0  # the run itself completed; only its status write failed
         directory = tmp_path / "run"
-        m = meta_of(directory); m["heartbeat_at"] = "2000-01-01T00:00:00Z"; m["owner_pid"] = 999999
+        m = meta_of(directory)
+        m.update(heartbeat_at="2000-01-01T00:00:00Z", owner_pid=999999)
         original(directory, m)
         detail = (await client.get("/api/runs/run")).json()
     assert detail["state"] == "completed", detail
@@ -215,7 +246,8 @@ async def test_r8_html_warning_stale_after_regenerate(tmp_path, mp):
     fired = []
     def failing(path, contents):
         if path.name == "report.html" and not fired:
-            fired.append(1); raise OSError(errno.ENOSPC, "No space left on device")
+            fired.append(1)
+            raise OSError(errno.ENOSPC, "No space left on device")
         original(path, contents)
     mp.setattr("giraffe.cli._run", run)
     mp.setattr(reporting, "_atomic_write", failing)
@@ -223,10 +255,12 @@ async def test_r8_html_warning_stale_after_regenerate(tmp_path, mp):
     code = await asyncio.to_thread(main, ["run", "--url", "http://localhost", "--model", "tiny", "--checks", "correctness",
                  "--skip-preflight", "--html", "--output", str(tmp_path / "run")])
     mp.undo()
+    assert fired and code == 0
     directory = tmp_path / "run"
-    code = main(["report", str(directory), "--html"])
+    assert meta_of(directory)["error_kind"] == states.ERROR_KIND_HTML_EXPORT
+    assert main(["report", str(directory), "--html"]) == 0
     detail, row = await api(tmp_path, "run")
-    assert detail["error"] is None, detail
+    assert detail["error"] is None and row["error"] is None, (detail, row)
 
 
 # R9: server reconcile branch keeps error_id / recovery_attempts / retry_at.
@@ -261,13 +295,14 @@ async def test_r10_web_final_status_unsaved(tmp_path, mp):
     async with browser(tmp_path) as client:
         broken["on"] = True
         identifier = await start(client)
-        detail = await finished(client, identifier)
+        assert (await finished(client, identifier))["state"] == "completed"
         await asyncio.sleep(0.2)
         broken["on"] = False
         await asyncio.sleep(0.2)
-        detail = (await client.get(f"/api/runs/{identifier}")).json()
+        assert (await client.get(f"/api/runs/{identifier}")).json()["state"] == "completed"
     assert meta_of(tmp_path / identifier)["state"] == "completed"
     detail, row = await api(tmp_path, identifier)
+    assert detail["state"] == row["state"] == "completed", (detail, row)
 
 
 # R11: server already idle; a CLI run dies (SIGKILL) afterwards -> never recovered while server lives.
@@ -287,7 +322,6 @@ async def test_r11_dead_cli_run_after_server_start(tmp_path, mp):
 
 # R12: report.json rename succeeds, directory fsync fails -> classified json_complete=False.
 async def test_r12_fsync_after_report_rename(tmp_path, mp):
-    import asyncio
     from giraffe import reporting
     from tests.test_web import start, finished, successful_runner
     mp.setattr("giraffe.web.run_suite", successful_runner)
@@ -295,7 +329,8 @@ async def test_r12_fsync_after_report_rename(tmp_path, mp):
     fired = []
     def failing(d):
         if (d / "report.json").exists() and (d / "evidence.jsonl").exists() and not fired:
-            fired.append(1); raise OSError(errno.EIO, "I/O error")
+            fired.append(1)
+            raise OSError(errno.EIO, "I/O error")
         original(d)
     mp.setattr(reporting, "fsync_directory", failing)
     async with browser(tmp_path) as client:
@@ -303,6 +338,9 @@ async def test_r12_fsync_after_report_rename(tmp_path, mp):
         detail = await finished(client, identifier)
     assert fired
     assert (tmp_path / identifier / "report.json").exists()
+    # The report is complete: never classified as unsaved, no summary.json written.
+    assert detail["state"] == "completed", detail
+    assert not (tmp_path / identifier / "summary.json").exists()
 
 
 # R13: plain ENOSPC on report.json in a web run: journal survives, summary claims lost, recovery blocked.
@@ -323,8 +361,11 @@ async def test_r13_summary_blocks_intact_journal(tmp_path, mp):
         detail = await finished(client, identifier)
     broken["on"] = False
     directory = tmp_path / identifier
-    detail, row = await api(tmp_path, identifier)
-    code = main(["report", str(directory), "--html"])
+    assert "kept for recovery" in json.loads((directory / "summary.json").read_text())["error"]
     plan = storage.cleanup_plan(tmp_path, older_than_days=0)
-    assert code == 0 and (directory / "report.json").exists(), code
-    assert detail["recoverable"] or detail["state"] == "interrupted", detail
+    assert identifier in {row["id"] for row in plan["protected"]}, plan
+    # A restarted server recovers the journal instead of showing the summary error.
+    detail, row = await api(tmp_path, identifier)
+    assert detail["state"] == row["state"] == "interrupted" and detail["error"] is None, (detail, row)
+    assert main(["report", str(directory), "--html"]) == 0
+    assert (directory / "report.json").exists() and not (directory / "summary.json").exists()

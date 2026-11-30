@@ -11,6 +11,8 @@ from giraffe.web import _RunThread
 from tests.test_web import browser, config, finished, report, start, successful_runner
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
+# An intact (recoverable) journal starts with a header line; an empty one is not (#8).
+INTACT_JOURNAL = '{"type":"header"}\n'
 
 
 @pytest.mark.parametrize("boundary,expected_requests", [("before_dispatch", 1), ("in_flight", 2)])
@@ -165,7 +167,7 @@ async def test_recoverable_is_reported_beside_terminal(tmp_path, monkeypatch, st
         directory.mkdir()
         (directory / ".web.json").write_text(json.dumps({"id": "saved", "state": state}))
         if journal:
-            (directory / "evidence.jsonl").write_text("")
+            (directory / "evidence.jsonl").write_text(INTACT_JOURNAL)
         # Like running/stopping, a queued row whose writer may be alive is not derived (#223).
         expected = journal and state == "interrupted"
         assert (await client.get("/api/runs/saved")).json()["recoverable"] is expected
@@ -192,7 +194,7 @@ async def test_recoverable_distinguishes_valid_report_from_retained_journal(tmp_
                 (directory / "report.json").write_text(json.dumps(contents))
         elif saved_report == "unreadable":
             (directory / "report.json").write_text("invalid JSON")
-        (directory / "evidence.jsonl").write_text("")
+        (directory / "evidence.jsonl").write_text(INTACT_JOURNAL)
         for endpoint in ("/api/runs/saved", "/api/runs/saved/events"):
             result = (await client.get(endpoint)).json()
             # Unreadable reports retain their existing error presentation.
@@ -215,7 +217,7 @@ async def test_intact_journal_outranks_final_summary(tmp_path, saved_report, fin
     async with browser(tmp_path) as client:
         directory = tmp_path / "saved"
         write_metadata(directory, {"id": directory.name, "state": "interrupted"})
-        (directory / "evidence.jsonl").write_text("")
+        (directory / "evidence.jsonl").write_text(INTACT_JOURNAL)
         if saved_report == "unreadable":
             (directory / "report.json").write_text("invalid JSON")
         summary_path = directory / "summary.json"

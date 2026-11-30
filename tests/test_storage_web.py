@@ -150,9 +150,12 @@ def test_export_error_takes_priority_over_partial_report_that_cannot_be_removed(
     with TestClient(create_app(tmp_path, min_free_disk=0), base_url="http://127.0.0.1:8787") as client:
         identifier = client.post("/api/runs", json={"config": config()}).json()["id"]
         detail = completed(client, identifier)
-        assert detail["state"] == "error"
-        assert detail["report"] is None
-        assert detail["summary"]["overall"] == "pass"
+        # A valid report.json outranks the stale summary.json (#3), as derivation does;
+        # the export error stays visible and every surface agrees (I1).
+        assert detail["state"] == "error" and "could not be saved" in detail["error"]
+        assert detail["report"] is not None and detail["summary"] is None
+        row = next(row for row in client.get("/api/runs").json()["runs"] if row["id"] == identifier)
+        assert (row["state"], row["error"]) == (detail["state"], detail["error"])
 
 
 def test_web_startup_preserves_cleanup_protection_of_live_cli_writer(tmp_path):

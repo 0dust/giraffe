@@ -187,7 +187,11 @@ async def test_s5_web_run_fault_then_disk_freed_is_consistent(tmp_path, monkeypa
         elif fault == "fsync_after_rename":
             assert (directory / "report.json").exists() and not (directory / "summary.json").exists()
         else:
-            assert "kept for recovery" in detail["error"] and detail["recoverable"]
+            # The sweep may already have retried against the still-full disk; that
+            # attempt is counted, and the run stays recoverable either way.
+            assert detail["recoverable"], detail
+            assert ("kept for recovery" in detail["error"]
+                    or detail["error"].startswith("Recovery failed: disk full (attempt 1/5)")), detail
         broken["on"] = False
         for _ in range(200):
             meta = meta_of(directory)
