@@ -1,12 +1,13 @@
 """Explicit measurement time for integration tests whose contract is not host speed."""
 
 import time
-from types import SimpleNamespace
+
+from tests import clock_helpers
 
 
 class MeasurementClock:
     def __init__(self, monkeypatch):
-        from giraffe import client, runner
+        from giraffe import runner
 
         self.now = time.monotonic()
         self.monitors = []
@@ -18,17 +19,19 @@ class MeasurementClock:
                 super().__init__(start)
                 monitors.append(self)
 
-        # Replace only these modules' clock references. Asyncio, HTTPX and the
-        # test watchdog retain their real clocks and cancellation behavior.
-        monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=self.monotonic))
+        # Product time only (giraffe.clock). Asyncio, HTTPX and the test
+        # watchdog retain their real clocks and cancellation behavior.
         monkeypatch.setattr(runner, "TimingHealth", ClockedHealth)
-        monkeypatch.setattr(client, "monotonic", self.monotonic)
-        monkeypatch.setattr(client, "time", SimpleNamespace(
-            perf_counter=self.read, monotonic=self.monotonic,
-            time_ns=time.time_ns, monotonic_ns=time.monotonic_ns))
+        clock_helpers.install(monkeypatch, self)
 
     def monotonic(self):
         return self.now
+
+    perf_counter_ns, monotonic_ns, time_ns = (staticmethod(time.perf_counter_ns),
+                                              staticmethod(time.monotonic_ns), staticmethod(time.time_ns))
+
+    def perf_counter(self):
+        return self.read()
 
     def read(self):
         self.advance(.001)

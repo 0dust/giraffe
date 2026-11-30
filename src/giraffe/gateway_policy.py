@@ -6,8 +6,8 @@ from bisect import bisect_left, bisect_right
 from decimal import Decimal
 from fractions import Fraction
 from math import ceil, floor, inf
-import time
 
+from giraffe import clock
 from . import states
 from .identities import gateway_identities_only, identity_headers, litellm_key_fingerprint
 from .models import CheckResult, RequestSpec
@@ -48,7 +48,7 @@ async def _execute(run, target, client):
     settings = run.config.gateway_policy
     if settings is None:
         return
-    start = time.monotonic()
+    start = clock.monotonic()
     end = min(start + settings.duration_seconds, run.deadline)
     observation = {"version": VERSION, "settings": settings.model_dump(mode="json"),
         "start_ms": (start-run.start)*1000, "end_ms": (end-run.start)*1000,
@@ -80,9 +80,9 @@ async def _execute(run, target, client):
 
     async def user_loop(user):
         for sequence in range(user.requests):
-            if time.monotonic() >= end or not run.allowed(target.name, gateway_probe=True):
+            if clock.monotonic() >= end or not run.allowed(target.name, gateway_probe=True):
                 return
-            ready_ms = (time.monotonic()-run.start)*1000
+            ready_ms = (clock.monotonic()-run.start)*1000
             spec = RequestSpec(fixture_id="gateway-policy-v1", scenario="gateway_policy",
                 check_ids=["gateway_policy"], identity=user.identity,
                 messages=[{"role": "user", "content": PROMPT}], stream=False,
@@ -99,7 +99,7 @@ async def _execute(run, target, client):
             if record is None:
                 return
             if sequence+1 < user.requests:
-                await asyncio.sleep(min(settings.interval_seconds, max(0, end-time.monotonic())))
+                await asyncio.sleep(min(settings.interval_seconds, max(0, end-clock.monotonic())))
 
     tasks = [asyncio.create_task(user_loop(user)) for user in settings.users]
     try:
@@ -116,7 +116,7 @@ async def _execute(run, target, client):
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        finished = time.monotonic()
+        finished = clock.monotonic()
         if finished >= end:
             observation["complete"] = False
             observation["stop_reason"] = observation["stop_reason"] or "Policy traffic duration reached."

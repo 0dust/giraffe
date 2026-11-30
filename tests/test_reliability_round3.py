@@ -4,7 +4,6 @@ import asyncio
 from copy import deepcopy
 import json
 import time
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -20,6 +19,7 @@ from tests.test_scoring_reliability import fixture
 from tests.test_workload_reliability import MemoryEndpoint
 from tests.test_workloads import config as workload_config
 from tests.measurement_clock import MeasurementClock
+from tests.clock_helpers import patch_clock
 
 # Historical example settings: their explicit budgets and limits keep timing scenarios stable.
 EXAMPLE_SOURCES = {"local": {"concurrency": 2, "context_limit": 4096, "limits": {"first_output_ms": 5000, "latency_ms": 15000, "max_error_rate": 0, "min_correctness": 1, "min_samples": 5, "recovery_max_ratio": 2, "regression_percent": 20, "stream_gap_ms": 3000}, "max_duration_seconds": 300, "max_output_tokens": 128, "max_requests": 400, "request_options": {"temperature": 0}, "request_timeout_seconds": 30, "retention": "failures", "samples": 6, "structured_json": True, "sustained_seconds": 5, "targets": [{"model": "qwen2.5:7b-instruct", "name": "local", "url": "http://127.0.0.1:11434/v1"}]}, "vllm": {"concurrency": 2, "context_limit": 4096, "limits": {"first_output_ms": 60000, "latency_ms": 90000, "max_error_rate": 0, "min_correctness": 1, "min_output_tokens_per_second": 1, "min_samples": 5, "recovery_max_ratio": 2, "regression_percent": 20, "stream_gap_ms": 10000}, "max_duration_seconds": 900, "max_output_tokens": 128, "max_requests": 400, "metrics": False, "request_options": {"temperature": 0}, "request_timeout_seconds": 120, "retention": "failures", "samples": 6, "structured_json": False, "sustained_seconds": 30, "targets": [{"identity": {"runtime": "vllm"}, "model": "your-served-model", "name": "vllm", "url": "http://127.0.0.1:8000/v1"}]}}
@@ -74,7 +74,7 @@ async def test_recovery_absolute_only_pass_discloses_slowdown(monkeypatch, ratio
             return result
 
     # Keep asyncio's clock real while the paired sustained slots advance runner time.
-    monkeypatch.setattr(runner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    patch_clock(monkeypatch, monotonic=lambda: clock[0])
     monkeypatch.setattr(runner, 'LLMClient', Client)
     outcome = check(await runner.run_suite(config(checks=['recovery'],
         limits=Limits(min_samples=2, latency_ms=1000, recovery_max_ratio=ratio_limit))), 'recovery')

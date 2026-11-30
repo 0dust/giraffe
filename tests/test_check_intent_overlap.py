@@ -276,10 +276,12 @@ class StreamEndpoint:
     """In-process output service, optionally serialized through the last chunk."""
     url = 'http://stream.test/v1'
 
-    def __init__(self, monkeypatch, serial):
+    def __init__(self, monkeypatch, serial, *, virtual=False):
         import httpx
         from giraffe.client import LLMClient
-        self.clock = MeasurementClock(monkeypatch)
+        # One product timeline per test: under run_virtual the stream interval is a
+        # loop sleep; on the real loop it advances explicit measurement time.
+        self.clock = None if virtual else MeasurementClock(monkeypatch)
         self.lock = asyncio.Lock() if serial else None
         async def enter(client):
             client._client = httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
@@ -319,7 +321,10 @@ class StreamEndpoint:
                         await asyncio.sleep(0)
                     # Keep an observable interval after the single answer chunk.
                     # The yield lets parallel streams emit before either completes.
-                    endpoint.clock.advance(.01)
+                    if endpoint.clock:
+                        endpoint.clock.advance(.01)
+                    else:
+                        await asyncio.sleep(.01)
                     yield ('data: ' + json.dumps({'choices': [{'delta': {}, 'finish_reason': finish}], 'usage': usage}) + '\n\ndata: [DONE]\n\n').encode()
                 finally:
                     await self.aclose()
@@ -330,7 +335,7 @@ class StreamEndpoint:
 
 @pytest.mark.parametrize('serial', [False, True])
 def test_single_chunk_packs_and_sessions_have_repeatable_evidence(monkeypatch, serial):
-    endpoint = StreamEndpoint(monkeypatch, serial)
+    endpoint = StreamEndpoint(monkeypatch, serial, virtual=True)
     settings = configuration(targets=[{'name': 'local', 'url': endpoint.url, 'model': 'fake-model'}],
         checks=['correctness', 'sessions'], request_source='request_pack',
         request_pack={'version': 1, 'cases': [

@@ -14,6 +14,7 @@ from giraffe.models import Limits, RequestRecord, TrafficConfig, required_concur
 from giraffe.reporting import compare_baseline
 from giraffe.runner import run_suite
 from tests.fake_endpoint import FakeEndpoint
+from giraffe import clock
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -378,7 +379,7 @@ def test_reference_judging_has_separate_budget_and_does_not_extend_arrival_measu
             pass
 
         async def execute(self, spec, **kwargs):
-            began = runner.time.monotonic()
+            began = clock.monotonic()
             if self.target.name == "reviewer":
                 assert len(inference_finished) == 4
                 judge_started.append(began)
@@ -389,8 +390,8 @@ def test_reference_judging_has_separate_budget_and_does_not_extend_arrival_measu
             else:
                 await asyncio.sleep(.005)
                 output = "Within thirty days." if spec.scenario == "pack_control" else "Within 60 days."
-                inference_finished.append(runner.time.monotonic())
-            elapsed = (runner.time.monotonic() - began) * 1000
+                inference_finished.append(clock.monotonic())
+            elapsed = (clock.monotonic() - began) * 1000
             return RequestRecord(
                 id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
                 scenario=spec.scenario, check_ids=spec.check_ids, started_at="now",
@@ -409,7 +410,7 @@ def test_reference_judging_has_separate_budget_and_does_not_extend_arrival_measu
         report = await runner.run_suite(config)
         assert len(report.requests) == len({record.id for record in report.requests}) == 4
         assert min(judge_started) >= max(inference_finished)
-        assert runner.time.monotonic() > config.max_duration_seconds
+        assert clock.monotonic() > config.max_duration_seconds
         return report
 
     report = run_virtual(monkeypatch, scenario())

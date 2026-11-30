@@ -11,7 +11,7 @@ from collections import Counter
 from decimal import Decimal
 import math
 import random
-import time
+from giraffe import clock
 from giraffe import states
 from giraffe.stats import median, percentile
 
@@ -712,7 +712,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
     Plain concurrent points extend sending until the required number of requests
     have started, subject to the existing run and point limits.
     """
-    begin = time.monotonic()
+    begin = clock.monotonic()
     end = begin + settings.schedule.duration_seconds
     sending_cutoff = end
     minimum = settings.pass_criteria.min_valid_responses
@@ -742,7 +742,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         nonlocal reason, cutoff, sending_cutoff, extended
         if failure is not None:
             return True
-        now = time.monotonic()
+        now = clock.monotonic()
         if now >= sending_cutoff:
             if extendable and not extended and dispatched < minimum and now >= end:
                 extension_cap = end + math.ceil((minimum - dispatched) / workers) * settings.request_timeout_seconds
@@ -760,7 +760,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
             reason = "point request allowance used"
         else:
             return False
-        cutoff = time.monotonic() if cutoff is None else cutoff
+        cutoff = clock.monotonic() if cutoff is None else cutoff
         return True
 
     def trigger_ready():
@@ -774,7 +774,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         nonlocal dispatched, sending_cutoff
         dispatched += 1
         if extended and dispatched >= minimum:
-            sending_cutoff = min(time.monotonic(), run.deadline)
+            sending_cutoff = min(clock.monotonic(), run.deadline)
             changed.set()
 
     async def send(shape, role, progress=None, index=None):
@@ -813,7 +813,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
                     raise
                 if record is not None:
                     records.append(record)
-                elif time.monotonic() >= admission_deadline and not ended() and sending_cutoff > admission_deadline:
+                elif clock.monotonic() >= admission_deadline and not ended() and sending_cutoff > admission_deadline:
                     continue  # The minimum-sample extension opened a new sending interval.
                 return record
         return None
@@ -856,7 +856,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
                 continue  # One probe slot alongside the N-1 background streams.
             try:
                 await asyncio.wait_for(
-                    changed.wait(), max(0.0001, min(sending_cutoff, run.deadline) - time.monotonic())
+                    changed.wait(), max(0.0001, min(sending_cutoff, run.deadline) - clock.monotonic())
                 )
             except TimeoutError:
                 return
@@ -886,26 +886,26 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
             changed.clear()
             try:
                 await asyncio.wait_for(
-                    changed.wait(), min(0.02, max(0.0001, sending_cutoff - time.monotonic()))
+                    changed.wait(), min(0.02, max(0.0001, sending_cutoff - clock.monotonic()))
                 )
             except TimeoutError:
                 pass
         if failure is not None:
             raise failure
-        sending_end = min(sending_cutoff, cutoff if cutoff is not None else time.monotonic())
+        sending_end = min(sending_cutoff, cutoff if cutoff is not None else clock.monotonic())
         intent.begin_drain(sending_end)
         finish_end = run.deadline
-        while any(not t.done() for t in tasks) and time.monotonic() < finish_end:
+        while any(not t.done() for t in tasks) and clock.monotonic() < finish_end:
             if failure is not None:
                 raise failure
             stop = run.stop_reason(target.name)
             if stop and stop != states.STOP_REQUEST_BUDGET:
                 reason = stop
                 break
-            await asyncio.wait(tasks, timeout=min(0.02, max(0, finish_end - time.monotonic())),
+            await asyncio.wait(tasks, timeout=min(0.02, max(0, finish_end - clock.monotonic())),
                                return_when=asyncio.FIRST_EXCEPTION)
     except asyncio.CancelledError as exc:
-        sending_end = min(sending_cutoff, time.monotonic())
+        sending_end = min(sending_cutoff, clock.monotonic())
         reason = run.stop_reason(target.name) or "execution cancelled"
         cancelled = exc
     except Exception as exc:
@@ -913,7 +913,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
             failure = exc
     finally:
         if sending_end is None:
-            sending_end = min(sending_cutoff, time.monotonic())
+            sending_end = min(sending_cutoff, clock.monotonic())
         intent.begin_drain(sending_end)
         for task in tasks:
             if not task.done():
@@ -930,7 +930,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         for outcome in cleanup.result():
             if failure is None and isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
                 failure = outcome
-        intent.finish(time.monotonic())
+        intent.finish(clock.monotonic())
     if failure is not None:
         reason = "internal load worker error"
         point.update(not_run=False, execution_error=(
@@ -939,7 +939,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         # failure; include those records even though send() did not return.
         records = [record for record in run.records if record.target == target.name
                    and record.scenario == scenario]
-    now = time.monotonic()
+    now = clock.monotonic()
     if any(r.status == "cancelled" for r in records) and reason in {
         None, "time limit reached", states.STOP_MAX_DURATION
     }:
@@ -997,7 +997,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
 async def arrival_window(run, target, client, settings, point, calibration):
     offers, overflow = planned_arrivals(settings, point)
     point["offers"] = offers
-    begin = time.monotonic()
+    begin = clock.monotonic()
     traffic = TrafficConfig(
         duration_seconds=settings.schedule.duration_seconds,
         rates=[point["rate"] or 1],

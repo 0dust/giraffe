@@ -303,8 +303,6 @@ def html_run_id(path: Path) -> str | None:
     if not re.match(r"\ufeff?\s*<!doctype html", head, re.IGNORECASE):
         return None  # JSON or any other file quoting Giraffe's markers is never Giraffe HTML
     match = re.search(r'<meta name="' + HTML_RUN_ID_META + r'" content="([^"]*)">', head)
-    # HTML from the renderer before the marker existed is recognised by its title.
-    match = match or re.search(r"<title>Giraffe — ([^<]*)</title>", head)
     return html.unescape(match.group(1)) if match else None
 
 

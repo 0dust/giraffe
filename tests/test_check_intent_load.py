@@ -15,6 +15,7 @@ from tests.test_concurrent_load import Client as TokenClient, configuration as l
 from tests.fake_endpoint import FakeEndpoint
 from tests.test_load_reliability import LoadClient
 from tests.test_runner import check, config
+from tests.clock_helpers import seam_time
 
 
 async def load_run(*, client=None, duration=.5, rates=(20,), pattern="constant", criteria=None, **values):
@@ -382,7 +383,7 @@ def test_unscored_sustained_completions_block_a_recovery_pass(endpoint, monkeypa
     from tests.virtual_clock import run_virtual
 
     async def scenario():
-        monkeypatch.setattr("tests.test_load_reliability.time", runner.time)
+        monkeypatch.setattr("tests.test_load_reliability.time", seam_time())
         original = endpoint.execute
 
         async def truncated(self, spec, **kw):
