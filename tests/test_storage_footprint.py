@@ -72,7 +72,7 @@ def test_footprint_round_trip_preserves_models_api_and_failure_evidence(tmp_path
     assert not (directory / "report.html").exists()
 
 
-def test_cli_html_is_explicit_and_legacy_html_is_regenerated(tmp_path, capsys):
+def test_cli_html_is_explicit_and_foreign_companion_html_is_refused(tmp_path, capsys):
     directory = tmp_path / "run"
     write_report(synthetic_report(10, 100, "failures"), directory)
     assert not (directory / "report.html").exists()
@@ -82,8 +82,14 @@ def test_cli_html_is_explicit_and_legacy_html_is_regenerated(tmp_path, capsys):
     output = tmp_path / "export.html"
     assert main(["report", str(directory), "--html", "--output", str(output)]) == 0
     assert "<strong>Answer correctness</strong>" in output.read_text()
+    # A file at the companion path that is not Giraffe HTML is never overwritten.
+    assert main(["report", str(directory), "--html"]) == 4
+    assert "exists and is not a Giraffe HTML report" in capsys.readouterr().err
+    assert (directory / "report.html").read_text() == "stale"
+    (directory / "report.html").unlink()
     assert main(["report", str(directory), "--html"]) == 0
     assert output.read_bytes() == (directory / "report.html").read_bytes()
+    assert main(["report", str(directory), "--html"]) == 0  # its own Giraffe HTML is regenerated
 
 
 @pytest.mark.parametrize("fallback", [False, True])
