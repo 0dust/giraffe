@@ -407,30 +407,3 @@ assert(issue);assert.match(issue.msg,/must be greater than 0/);
 assert.match(nodes['#config-error'].textContent,/must be greater than 0/);
 assert.equal(settingDestination(PATH).name,NAME);
 """.replace("SETTINGS", json.dumps(settings)).replace("NAME", json.dumps(name)).replace("PATH", json.dumps(path)))
-
-
-@pytest.mark.parametrize('check,section,field,value,maximum', [
-    ('arrivals', 'arrivals', 'requests', 10001, 10000),
-    ('arrivals', 'arrivals', 'max_pending', 257, 256),
-    ('arrivals', 'arrivals', 'requests_per_second', 1001, 1000),
-    ('arrivals', 'arrivals', 'max_in_flight', 513, 512),
-    ('capacity', 'traffic', 'max_in_flight', 513, 512),
-])
-async def test_legacy_load_cap_errors_keep_the_original_field_and_safe_evidence(tmp_path, capsys, check, section, field, value, maximum):
-    values = config(checks=[check], **{section: {field: value}})
-    path = section + '.' + field
-    async with browser(tmp_path) as client:
-        response = await client.post('/api/config/preview', json=values)
-    assert response.status_code == 422, response.text
-    issue, = response.json()['detail']
-    assert issue['fields'] == [path]
-    assert issue['values'] == {path: value}
-    assert str(maximum) in issue['msg'].replace(',', '')
-    assert issue['actions'][0]['field'] == path
-    saved = tmp_path / 'legacy-cap.json'
-    saved.write_text(json.dumps(values))
-    assert cli.main(['validate', '--config', str(saved), '--output-format', 'json']) == 4
-    cli_issue, = json.loads(capsys.readouterr().out)['errors']
-    assert cli_issue['message'] == issue['msg']
-    for key in ('fields', 'values', 'actions'):
-        assert cli_issue[key] == issue[key]

@@ -674,14 +674,14 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
                 evidence.dropped_post_requests += 1
 
         stage = asyncio.create_task(run_stage(traffic=traffic, rate_rps=settings.requests_per_second,
-            stage_index=0, fixtures={}, execute=send,
+            stage_index=0, execute=send,
             reserve_offer=lambda: not sending_done and run.reserve_offer(target.name),
             try_acquire=run.try_acquire_slot, release=run.release_slot,
             stop_reason=lambda: None if reason() == states.STOP_REQUEST_BUDGET else reason(),
-            deadline=deadline, limits=run.config.limits,
+            deadline=deadline,
             spec_factory=lambda index: request_spec(followup_fixture, "followup"),
             check_id="scale_down", scenario="scale_down_followup", run_start=run.start,
-            return_evidence=True, on_drop=dropped,
+            on_drop=dropped,
             schedule_observations=observation.setdefault("schedule_transitions", [])))
         while clock.monotonic() < arm_deadline and not reason():
             if len(active_answers) >= settings.min_overlap_samples:

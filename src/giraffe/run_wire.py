@@ -17,7 +17,7 @@ from fastapi import HTTPException
 
 from giraffe import states
 from giraffe.conditions import condition_aggregate
-from giraffe.models import RunReport, known_request_counts, unavailable_request_counts
+from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
@@ -30,7 +30,7 @@ COMPACT_REQUEST_FIELDS = frozenset({
     "started_at", "completed_at", "intentional", "http_status", "error", "score_message",
     "output_chars", "stream", "finish_reason", "input_tokens", "output_tokens", "evaluation_error",
     "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
-    "traffic_stage", "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms",
+    "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms",
     "load_point", "workload"})
 # Run metadata written after report.json is final (cleanup, keep, size, memory of
 # the export itself, warnings about later files). A stable detail leaves it out.
@@ -225,17 +225,22 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             pass
     if not meta and not report_path.is_file():
         raise HTTPException(404, "Unknown run")
-    persisted = None
+    persisted, unsupported = None, False
     if report_path.is_file() and summary is None:
         try:
             if listing:
                 persisted = read_listing_report(report_path)
                 if persisted is None:
                     raise HTTPException(404, "Saved report is unreadable")
+                if "schema_version" in persisted and (schema := report_schema_error(persisted["schema_version"])):
+                    raise HTTPException(410, schema)
             else:
                 persisted = dict(read_api_report(report_path))
-        except (HTTPException, FileNotFoundError, NotADirectoryError):
-            meta = {**meta, "state": states.RUN_ERROR, "error": "Saved report is unreadable."}
+        except (HTTPException, FileNotFoundError, NotADirectoryError) as exc:
+            persisted = None
+            unsupported = isinstance(exc, HTTPException) and exc.status_code == 410
+            error = exc.detail if unsupported else "Saved report is unreadable."
+            meta = {**meta, "state": states.RUN_ERROR, "error": error}
     snapshot = snapshot or {}
     live = snapshot if snapshot.get("id") == identifier else {}
     state = live.get("state", meta.get("state", states.RUN_COMPLETED))
@@ -312,7 +317,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
             "terminal": state in states.RUN_TERMINAL_STATES,
             "recoverable": recoverable(directory,
-                report_available=None if listing else persisted is not None,
+                report_available=None if listing else persisted is not None or unsupported,
                 summary_available=summary_present,
                 journal_present=journal_present,
                 state=meta_state),

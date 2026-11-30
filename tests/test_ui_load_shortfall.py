@@ -63,7 +63,6 @@ assert.match(renderRunBlueprint(config,plan),/Unique sample shortfall/);
 @pytest.mark.parametrize('field,value', [
     ('load_test.schedule.duration_seconds', 26),
     ('load_test.request_timeout_seconds', 8),
-    ('load_test.migrated_tests.0.settings.request_timeout_seconds', 8),
 ])
 def test_load_warning_value_action_applies_offered_setting(field, value):
     config = RunConfig.model_validate(values())

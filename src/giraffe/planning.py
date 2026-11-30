@@ -22,9 +22,8 @@ from giraffe.gateway_policy import deferred_for_shared_targets as defer_gateway_
 from giraffe.concurrent_load import context_window as observed_context_window, prompt_overhead
 from giraffe.identities import gateway_identities_only
 from giraffe.logprob_workload import corpus_width, sample_count
-from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, settings_sets, saved_shape_warnings
-from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, MAX_PLANNED_ARRIVALS,
-                            SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
+from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, saved_shape_warnings
+from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
 from giraffe.workloads import fixed_session_turns, label_prompt, prefix_admitted
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
@@ -82,23 +81,12 @@ def _warning_title(row):
              "pack_control": "correctness", "pack_loaded": "correctness",
              "limits.stop_control": "cancellation", "backend_cancellation": "cancellation",
              "cancellation_intentional": "cancellation", "cancellation_wait": "cancellation",
-             "arrivals_pending": "arrivals", "restart_readiness": "access",
+             "restart_readiness": "access",
              "recovery_prime": "recovery", "recovery_baseline": "recovery",
              "sustained": "recovery", "recovery_wait": "recovery", "sessions_wait": "sessions"}.get(identifier, identifier)
     if identifier.startswith("load_"):
         check = "load"
     return CATALOGUE_NAMES.get(check, row["title"])
-
-
-def _steady_count(rate: float, duration: float) -> int:
-    # Match arrival_schedule's n / rate < duration test, including float edges,
-    # without allocating every arrival or assigning its workload class.
-    count = math.ceil(rate * duration)
-    while count > 0 and (count - 1) / rate >= duration:
-        count -= 1
-    while count / rate < duration:
-        count += 1
-    return min(count, MAX_PLANNED_ARRIVALS)
 
 
 def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], observations=None) -> dict[str, Any]:
@@ -202,8 +190,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
         check = {"warm": "serving", "context_first_batch": "context", "recovery_prime": "recovery",
                  "recovery_baseline": "recovery", "limits.stop_control": "cancellation",
                  "backend_cancellation": "cancellation", "cancellation_intentional": "cancellation"}.get(identifier, identifier)
-        return {"capacity": "traffic.duration_seconds", "arrivals": "arrivals.requests",
-                "sessions": "sessions", "consistency": "consistency", "tools": "tool_checks",
+        return {"sessions": "sessions", "consistency": "consistency", "tools": "tool_checks",
                 "prefix": "prefix", "sessions_wait": "sessions.delay_seconds",
                 "gateway_access": "gateway_access.request_timeout_seconds",
                 "gateway_attribution": "request_timeout_seconds"}.get(check, "test_options." + check)
@@ -221,7 +208,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 "cancellation_wait": "cancellation", "recovery_prime": "recovery",
                 "recovery_baseline": "recovery", "sustained": "recovery",
                 "recovery_wait": "recovery", "sessions_wait": "sessions",
-                "arrivals_pending": "arrivals", "gateway_attribution_preflight": "gateway_attribution",
+                "gateway_attribution_preflight": "gateway_attribution",
                 "gateway_attribution_settle": "gateway_attribution"}.get(identifier, identifier)
 
     def timing_phase(target, row, kind, *, requests=None, batches=None, timeout=0,
@@ -514,7 +501,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
     if calibration:
         ordered.remove(calibration)
         ordered.insert(next(index for index, row in enumerate(ordered) if row["id"].startswith("load_")), calibration)
-    if "capacity" not in selected and any(row["id"] == "context" for row in ordered):
+    if any(row["id"] == "context" for row in ordered):
         pack_rows = [row for row in ordered if row["id"] in {"pack_control", "pack_loaded"}]
         ordered = [row for row in ordered if row["id"] not in {"pack_control", "pack_loaded"}]
         after_context = next(index for index, row in enumerate(ordered) if row["id"] == "context") + 1
@@ -552,7 +539,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
             if name == "recovery_prime" and "cancellation" in selected:
                 fixed(target.name, {"id": "recovery_wait", "title": "Recovery cleanup wait"},
                       min(5, config.effective_check("cancellation")["cleanup_seconds"]), "test_options.cancellation.cleanup_seconds")
-            if count == 0 and name != "capacity":
+            if count == 0:
                 continue
             check = {"initial": "serving", "warm": "serving", "pack_control": "correctness",
                      "pack_loaded": "correctness", "context_first_batch": "context",
@@ -579,12 +566,12 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                              allowance=settings.settle_seconds - minimum, observed=True)
                 continue
             if name == "load_calibration":
-                timeout = max(own.request_timeout_seconds for _, own in settings_sets(config.load_test))
+                timeout = config.load_test.request_timeout_seconds
                 unknown(target.name, row, count, timeout, count * timeout)
                 continue
             if name.startswith("load_"):
                 points = [p for p in test_points(config.load_test) if p["type"] == name.removeprefix("load_")]
-                own = dict(settings_sets(config.load_test))
+                settings = config.load_test
                 entries = (observations or {}).get(target.name, [])
                 # Comparable matching requires both quantiles, including for older samples.
                 sample_observations = {target.name: [
@@ -598,7 +585,6 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 for point in points:
                     if point["pattern"] != "concurrent":
                         continue
-                    settings = own[point["source"]]
                     extendable = (point["type"] not in {"mixed", "interference"}
                                   and settings.pass_criteria.min_valid_responses > point["level"])
                     if extendable and load_upper_allowance_kind == "upper":
@@ -630,9 +616,6 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                         duration = point["configured_window_seconds"]
                         timeout_s = settings.request_timeout_seconds
                         minimum = settings.pass_criteria.min_valid_responses
-                        source = point["source"]
-                        prefix = ("load_test" if source == "primary" else
-                                  f"load_test.migrated_tests.{source.split('_')[1]}.settings")
                         condition = f"{load_shape_label(shape)}, {concurrency} at once"
                         if len(config.targets) > 1:
                             condition = f"{target.name}: {condition}"
@@ -640,7 +623,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                         if latency_s >= Decimal(str(timeout_s)):
                             median_s = Decimal(str(sample["p50_ms"])) / 1000
                             kind = "load_timeout_shortfall" if median_s >= Decimal(str(timeout_s)) else "load_timeout_risk"
-                            field = f"{prefix}.request_timeout_seconds"
+                            field = "load_test.request_timeout_seconds"
                             load_warning_groups.setdefault((kind, field), []).append({
                                 **base, "required_seconds": math.ceil(latency_s * Decimal("1.25")),
                                 "latency_s": median_s if kind == "load_timeout_shortfall" else latency_s,
@@ -654,7 +637,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                             continue
                         rounds_needed = math.ceil(Decimal(minimum) / concurrency)
                         required = math.floor((rounds_needed - 1) * latency_s) + 1
-                        field = f"{prefix}.schedule.duration_seconds"
+                        field = "load_test.schedule.duration_seconds"
                         sending_estimates[point["id"]] = required
                         load_sending_extensions[point["id"]] = max(
                             load_sending_extensions.get(point["id"], 0), required - duration
@@ -676,7 +659,6 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                     duration_runs.setdefault(name,{})[target.name] = observed["run_count"]
                     observation_note(target.name,row,observed)
                 for point in points:
-                    settings = own[point["source"]]
                     before = len(timeline)
                     fixed(target.name, row, point["windows"] * sending_estimates.get(point["id"], settings.schedule.duration_seconds),
                           "load_test.schedule.duration_seconds", count=point["windows"], timeout=settings.request_timeout_seconds)
@@ -701,17 +683,6 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 fixed(target.name, row, row.get("configured_seconds", 0),
                       "gateway_policy.duration_seconds", count=1, timeout=0)
                 continue
-            if name == "capacity":
-                settings = config.effective_traffic()
-                options = effective("capacity")
-                from giraffe.fixtures import traffic_fixtures
-                fixtures = traffic_fixtures(options) if has_observations else {}
-                specs = [spec for group in fixtures.values() for spec in group]
-                observed = measured(target.name, "capacity", min(settings.max_in_flight, shares[target.name]), specs)
-                fixed(target.name, row, len(settings.rates) * settings.duration_seconds, "traffic.duration_seconds",
-                      count=len(settings.rates), timeout=min(options.request_timeout_seconds, settings.drain_timeout_seconds or options.request_timeout_seconds), observed=observed,
-                      last_gaps=[1 / rate for rate in settings.rates] if settings.arrival == "steady" else [math.inf] * len(settings.rates))
-                continue
             if name == "sustained":
                 options = config.effective_check("recovery")
                 from giraffe.fixtures import traffic_fixtures
@@ -720,29 +691,6 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                                     heavy.get("long_input", []) + heavy.get("long_output", []))
                 fixed(target.name, row, options["sustained_seconds"], "test_options.recovery.sustained_seconds",
                       timeout=options["request_timeout_seconds"], observed=observed)
-                continue
-            if name == "arrivals":
-                settings = config.arrivals
-                span = ((settings.requests - 1) / settings.requests_per_second if settings.mode == "steady"
-                        else ((settings.requests - 1) // settings.burst_size) * settings.interval_seconds)
-                concurrency = min(config.effective_arrivals().max_in_flight, shares[target.name])
-                options = effective("arrivals")
-                fixtures = fixtures_for("arrivals")["short"][:1] if has_observations else []
-                observed = measured(target.name, "arrivals", concurrency, fixtures)
-                fixed(target.name, row, span, "arrivals.requests_per_second" if settings.mode == "steady" else "arrivals.interval_seconds",
-                      timeout=options.request_timeout_seconds, observed=observed,
-                      last_gaps=[0], minimum_drain=True)
-                # Pending arrivals survive the last scheduled offer. Unlike load
-                # refills, this bounded queue can take several waves to drain.
-                pending = min(settings.max_pending, max(0, settings.requests - concurrency))
-                if pending:
-                    queued = {"id": "arrivals_pending", "title": "Queued arrival drain"}
-                    finite(target.name, queued, "arrivals", pending, concurrency, fixtures)
-                    if not observed:
-                        unknowns[-1]["upper_bound"] = True
-                    elif settings.mode != "burst" or settings.requests > settings.burst_size:
-                        components[-1]["low_seconds"] = 0
-                        components[-1]["upper_bound"] = True
                 continue
             if check not in CHECK_OPTION_FIELDS:
                 continue
@@ -786,8 +734,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 continue
             if name == "pack_control" or name == "pack_loaded":
                 from types import SimpleNamespace
-                consumer = "capacity" if "capacity" in selected else "correctness"
-                cap = config.effective_check(consumer)["max_output_tokens"]
+                cap = config.effective_check("correctness")["max_output_tokens"]
                 specs = [SimpleNamespace(stream=config.stream, max_tokens=case.max_tokens or cap,
                                          input_chars=sum(len(message.content) for message in case.messages))
                          for case in config.request_pack.cases] if has_observations and active_pack(config) else []
@@ -1247,58 +1194,6 @@ def request_plan(config: RunConfig | ConfigDraft, *,
     attribution_counts = {target.name: configured_probe_count(config, target) for target in config.targets}
     quotas = _request_quotas(config)
     concurrency_warnings = config.concurrency_notices()
-    capacity_warnings = []
-    if "capacity" in selected:
-        traffic = config.effective_traffic()
-        if traffic.expected_response_seconds is not None:
-            rate = max(traffic.rates)
-            unfinished = rate * traffic.expected_response_seconds
-            if unfinished > traffic.max_in_flight:
-                unfinished_label = (f"{unfinished:,g}" if math.isfinite(unfinished)
-                    else f"{Decimal(str(rate)) * Decimal(str(traffic.expected_response_seconds)):,g}")
-                message = (f"Capacity risk estimate: ≈ {rate:,g} requests/second × {traffic.expected_response_seconds:,g} seconds "
-                    f"= {unfinished_label} unfinished requests needed; Max concurrency {traffic.max_in_flight:,} "
-                    "→ the rest are dropped locally. This uses your expected response time, not measured capacity.")
-                capacity_warnings.append({"kind": "capacity_risk_estimate", "estimate": True,
-                    "fields": ["traffic.rates", "traffic.expected_response_seconds", "traffic.max_in_flight"],
-                    "values": {"traffic.rates": traffic.rates,
-                        "traffic.expected_response_seconds": traffic.expected_response_seconds,
-                        "traffic.max_in_flight": traffic.max_in_flight,
-                        "unfinished_requests": unfinished if math.isfinite(unfinished) else unfinished_label},
-                    "msg": message,
-                    "actions": [{"label": "Edit sending rate", "field": "traffic.rates"},
-                                {"label": "Edit expected response time", "field": "traffic.expected_response_seconds"},
-                                {"label": "Edit Max concurrency", "field": "traffic.max_in_flight"}]})
-    warnings.extend(notice["msg"] for notice in capacity_warnings)
-    if "arrivals" in selected and config.arrivals.mode == "burst":
-        arrivals = config.effective_arrivals()
-        in_flight = arrivals.max_in_flight
-        contention = None
-        if config.overlap_models and config.concurrency is not None and target_count > 1:
-            required = required_concurrency(config)
-            pool = min(required["peak"], config.concurrency)
-            occupied = min(pool, required["per_target_peak"] * (target_count - 1))
-            in_flight = min(in_flight, max(0, pool - occupied))
-            if in_flight < arrivals.max_in_flight:
-                contention = (pool, occupied)
-        capacity = in_flight + arrivals.max_pending
-        if arrivals.burst_size > capacity:
-            dropped = arrivals.burst_size - capacity
-            warning = {
-                "fields": ["arrivals.burst_size", "arrivals.max_in_flight", "arrivals.max_pending"],
-                "values": {"arrivals.burst_size": arrivals.burst_size,
-                           "arrivals.max_in_flight": arrivals.max_in_flight,
-                           "arrivals.max_pending": arrivals.max_pending, "dropped": dropped},
-                "msg": f"Burst size {arrivals.burst_size:,} exceeds {in_flight} at once + {arrivals.max_pending:,} pending = {capacity}; {dropped:,} excess requests will be dropped locally."}
-            if contention:
-                pool, occupied = contention
-                warning["fields"].append("concurrency")
-                warning["values"].update({"concurrency": config.concurrency, "shared_pool": pool,
-                    "other_endpoint_slots": occupied, "available_in_flight": in_flight})
-                warning["msg"] = (f"Arrivals share {pool} slots across {target_count} endpoints. Other endpoints can occupy {occupied:,}; "
-                    f"in that case {in_flight} at once + {arrivals.max_pending:,} pending = {capacity}, "
-                    f"so up to {dropped:,} of the {arrivals.burst_size:,} burst requests may be dropped locally.")
-            concurrency_warnings.append(warning)
     warnings.extend(notice["msg"] for notice in concurrency_warnings)
 
     def add(identifier: str, count: int | None, summary: str, *,
@@ -1357,12 +1252,12 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         count = config.effective_check("generation")["samples"]
         add("generation", count, f"{count} copies of the generated passage.")
 
-    pack_selected = config.request_source == "request_pack" and bool(selected & {"load", "capacity", "correctness"})
+    pack_selected = config.request_source == "request_pack" and bool(selected & {"load", "correctness"})
     pack = active_pack(config)
     details = pack_details if pack_details is not None else pack_summary(config) if pack else None
-    for check in sorted(selected & {"generation", "capacity", "fairness", "context", "correctness", "json",
+    for check in sorted(selected & {"generation", "context", "correctness", "json",
                                    "cancellation", "recovery", "prefix"}):
-        if pack_selected and check in {"capacity", "correctness"}:
+        if pack_selected and check == "correctness":
             continue
         options = config.effective_check(check)
         overrides = config.test_options.get(check)
@@ -1380,33 +1275,9 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         if not pack:
             warnings.append("The selected dataset is empty; request counts and run readiness are incomplete.")
 
-    if pack_selected and "correctness" in selected and not selected & {"load", "capacity"} and pack:
+    if pack_selected and "correctness" in selected and "load" not in selected and pack:
         count = max(len(config.request_pack.cases), config.effective_check("correctness")["concurrency"])
         add("pack_loaded", count, "Concurrent answer pass over your questions.", source="your dataset")
-
-    if "capacity" in selected:
-        traffic = config.effective_traffic()
-        limits = config.effective_check("capacity")["limits"]
-        if limits["first_output_ms"] is None and limits["latency_ms"] is None:
-            warnings.append("Set a maximum answer time or time to first text for a pass/fail result under load. Without a time target, Giraffe reports measurements only.")
-        if pack_selected and not pack:
-            add("capacity", None, "Add your questions to calculate the arrival request count.",
-                source="your dataset", kind="bounded")
-        else:
-            if pack:
-                count = sum(stage["planned"] for stage in details["stages"])
-                kind = "exact"
-            elif traffic.arrival == "steady":
-                count = sum(_steady_count(rate, traffic.duration_seconds) for rate in traffic.rates)
-                kind = "exact"
-            else:
-                count = sum(min(round(rate * traffic.duration_seconds), MAX_PLANNED_ARRIVALS)
-                            for rate in traffic.rates)
-                kind = "exact"
-            add("capacity", count,
-                f"Starts {count} requests across {len(traffic.rates)} rates. "
-                + "Scheduled requests use the run limit even when Giraffe cannot send them because all request slots are busy.",
-                source="your dataset" if pack else "generated examples", kind=kind)
 
     if "context" in selected:
         context_options = config.effective_check("context")
@@ -1469,9 +1340,6 @@ def request_plan(config: RunConfig | ConfigDraft, *,
                 kind="bounded", title="Sustained load")
     if "gpu" in selected:
         add("gpu", 0, "Observes metrics without adding inference requests.", source="configured metrics endpoint")
-    if "arrivals" in selected:
-        add("arrivals", config.arrivals.requests,
-            f"{config.arrivals.requests} scheduled offers; the pending queue and Limits can leave some undispatched.")
     if "prefix" in selected:
         settings = config.prefix
         prefix_options = config.effective_check("prefix")
@@ -1493,7 +1361,6 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             add("prefix", 2 * settings.repeats + history,
                 f"{2 * settings.repeats} shared/independent prefix controls and {history} fixed-history requests admitted by the token estimate.")
 
-    bucket_cases, bucket_levels = [], []
     load_plan = load_time_plan(config.load_test) if "load" in selected else {}
     load_warnings = []
     if load_plan:
@@ -1513,18 +1380,15 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             rows[-1]["approximate"] = detail["approximate"]
         if config.request_source != "request_pack" and not config.custom_fixtures:
             add("load_calibration", 0, "Prompts use the selected local tokenizer; Automatic resolves the model name with a built-in fallback. Preparation sends no inference requests.", title="Local prompt preparation", kind="exact")
-            for source, own in settings_sets(config.load_test):
-                floors = {}
-                for size, variant in calibration_keys(own):
-                    floors[size] = max(floors.get(size, 0), prompt_overhead(variant))
-                prefix = ("load_test" if source == "primary" else
-                          f"load_test.migrated_tests.{source.split('_')[1]}.settings")
-                for size, floor in floors.items():
-                    target = getattr(own.profile, size).input_tokens
-                    if target < floor:
-                        load_warnings.append({"fields": [f"{prefix}.profile.{size}.input_tokens"],
-                            "msg": f"{size.capitalize()} input target {target} is below the minimum prompt length "
-                                   f"(≈{floor} tokens); local tokenization reports the actual input length."})
+            floors = {}
+            for size, variant in calibration_keys(config.load_test):
+                floors[size] = max(floors.get(size, 0), prompt_overhead(variant))
+            for size, floor in floors.items():
+                target = getattr(config.load_test.profile, size).input_tokens
+                if target < floor:
+                    load_warnings.append({"fields": [f"load_test.profile.{size}.input_tokens"],
+                        "msg": f"{size.capitalize()} input target {target} is below the minimum prompt length "
+                               f"(≈{floor} tokens); local tokenization reports the actual input length."})
         criteria = config.load_test.pass_criteria
         if criteria.max_first_answer_ms is None and criteria.max_completion_ms is None:
             load_warnings.append({"fields":["load_test.pass_criteria.max_first_answer_ms","load_test.pass_criteria.max_completion_ms"],
@@ -1542,17 +1406,13 @@ def request_plan(config: RunConfig | ConfigDraft, *,
                     load_warnings.append({"kind": "context_window_conflict", "target": target.name, "fields": fields,
                         "msg": f"The {target.name} server reports {_context_window_article(entry['value'])} {entry['value']:,}-token context window; the configuration says {configured:,}. Giraffe uses the reported value."})
             if window is not None:
-                settings = dict(settings_sets(config.load_test))
+                own = config.load_test
                 seen_shapes = set()
-                for point in test_points(config.load_test):
-                    source = point["source"]
-                    own = settings[source]
-                    prefix = ("load_test" if source == "primary" else
-                              f"load_test.migrated_tests.{source.split('_')[1]}.settings")
+                for point in test_points(own):
                     for shape in point_shapes(own, point):
-                        if (source, shape) in seen_shapes:
+                        if shape in seen_shapes:
                             continue
-                        seen_shapes.add((source, shape))
+                        seen_shapes.add(shape)
                         a, b = shape.split("_")
                         need = getattr(own.profile, a).input_tokens + getattr(own.profile, b).output_tokens
                         if need > window["value"]:
@@ -1560,7 +1420,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
                                        if window["source"] == "configuration" else
                                        f"the {target.name} server reports {_context_window_article(window['value'])} {window['value']:,}-token context window")
                             load_warnings.append({"kind": "context_window_exceeded", "target": target.name,
-                                "fields": [f"{prefix}.profile.{a}.input_tokens", f"{prefix}.profile.{b}.output_tokens"],
+                                "fields": [f"load_test.profile.{a}.input_tokens", f"load_test.profile.{b}.output_tokens"],
                                 "msg": f"{load_shape_label(shape)} needs {need:,} tokens; {context}. Giraffe will block those Load test points instead of sending them."})
         if config.max_requests is not None and load_plan["expected_scheduled_requests"]*target_count > config.max_requests:
             load_warnings.append({"fields":["max_requests","load_test.schedule.duration_seconds","load_test.patterns.rates"],
@@ -1659,8 +1519,6 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             rows[-1]["target_request_counts"] = attribution_counts
 
     sample_counts = {}
-    if "arrivals" in selected:
-        sample_counts["arrivals.requests"] = config.arrivals.requests
     if "prefix" in selected:
         sample_counts["prefix.repeats (excluding first use)"] = config.prefix.repeats - 1
     if "consistency" in selected:
@@ -1730,12 +1588,10 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             return "request_pack.cases"
         if identifier == "gateway_access":
             return "gateway_access.cases"
-        if identifier in {"arrivals", "prefix", "sessions", "consistency"} | SHARED_BASELINE_EXCLUDED_WORKLOADS:
+        if identifier in {"prefix", "sessions", "consistency"} | SHARED_BASELINE_EXCLUDED_WORKLOADS:
             return identifier
         if identifier == "tools":
             return "tool_checks"
-        if identifier == "capacity":
-            return "traffic.rates"
         if identifier in {"initial", "warm"}:
             return "test_options.serving"
         if identifier in {"recovery_prime", "recovery_baseline", "recovery", "sustained"}:
@@ -1866,7 +1722,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
     load_warnings.extend(sample_warnings)
     warnings.extend(notice["msg"] for notice in sample_warnings)
     warnings.extend(notice["msg"] for notice in timing["time_warnings"] if notice["msg"] not in warnings)
-    for notice in [*concurrency_warnings, *load_warnings, *capacity_warnings,
+    for notice in [*concurrency_warnings, *load_warnings,
                    *request_warnings, *timing["time_warnings"]]:
         fields = notice.get("fields", [])
         if fields:
@@ -1910,7 +1766,6 @@ def request_plan(config: RunConfig | ConfigDraft, *,
                                                "rates": "limits.regression_rate_points"}},
             "configured_load_seconds": load_plan.get("configured_load_seconds", 0),
             "load_warnings": load_warnings, "concurrency_warnings": concurrency_warnings,
-            "capacity_warnings": capacity_warnings,
             "required_concurrency": required_concurrency(config),
             "minimum_reserved_per_target": known + (minimum_reservation(config.load_test) if load_plan else 0),
             "known_per_target": known, "known_total": known_total,
@@ -1918,5 +1773,4 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             "memory_limit_label": "Maximum memory (RAM growth during this run)",
             "required_request_limit": exact_limit,
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {}),
-            "target_quotas": quotas, "rows": rows, "bucket_cases": bucket_cases,
-            "bucket_levels": bucket_levels, "evaluator": evaluator, "warnings": warnings}
+            "target_quotas": quotas, "rows": rows, "evaluator": evaluator, "warnings": warnings}

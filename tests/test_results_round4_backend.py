@@ -1,7 +1,7 @@
 """Additive timing evidence and compact measurements, without network sockets."""
 import pytest
 
-from giraffe import runner, traffic
+from giraffe import runner
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
 from giraffe.run_wire import api_report
 from tests.test_reporting import make_report
@@ -16,51 +16,19 @@ def record(identifier='slow', check='capacity', scenario='traffic_short', elapse
                          arrival_elapsed_ms=elapsed, arrival_first_output_ms=5, **extra)
 
 
-def stage(records, stalls=()):
-    return traffic.finalize_stage(traffic.StageEvidence(
-        stage_index=0, rate_rps=2, duration_seconds=1, observation_seconds=1,
-        schedule=((0, 'short'), (.5, 'short')), outcomes=('started', 'started'),
-        records=tuple(enumerate(records)), lifetimes=((0, .3), (.5, .55)), reasons=(),
-        peak=1, execution_errors=0, overflow=False, interrupted=False, drain_expired=False,
-        case_scorers=None, stalls=stalls), Limits(latency_ms=100, min_samples=2))
-
-
-@pytest.mark.parametrize('stalls,expected', [((), ['slow']), (((0, .3),), [])])
-def test_traffic_violation_ids_are_qualified_without_changing_raw_count(stalls, expected):
-    result = stage([record(), record('good', elapsed=50)], stalls)
-    assert result['timing_violations'] == 1
-    assert result['violations'] == expected
-    assert sum(window['timing_violations'] for window in result['windows']) == 1
-    assert all(set(window.get('violations', [])).issubset(expected) for window in result['windows'])
-
-
-@pytest.mark.parametrize('check', ['capacity', 'recovery'])
-def test_timing_only_runner_checks_record_failing_request_ids(check, monkeypatch):
+def test_timing_only_runner_checks_record_failing_request_ids():
+    check = 'recovery'
     config = RunConfig(targets=[Target(name='local', url='http://localhost/v1', model='test')],
                        checks=[check], samples=2, concurrency=2, max_requests=200,
-                       limits=Limits(latency_ms=100, min_samples=2),
-                       traffic=dict(rates=[2], duration_seconds=1, max_in_flight=2))
+                       limits=Limits(latency_ms=100, min_samples=2))
     run = runner._Run(config, None, None)
-    if check == 'capacity':
-        # Public configs now migrate capacity to load; exercise the retained legacy branch.
-        monkeypatch.setattr(runner, 'CORE_CHECKS', ('capacity',))
-        monkeypatch.setitem(runner.CHECK_NAMES, 'capacity', 'Arrival traffic capacity')
-        run.config = config.model_copy(update={'checks': ['capacity']})
-        run.verdict_budget_guidance = 'Use the recorded request budget.'
-        run.records = [record(traffic_stage=0), record('good', elapsed=50, traffic_stage=0)]
-        run.observations['local']['capacity'] = [stage(run.records)]
-    else:
-        run.records = [record('slow', check, 'recovery'), record('good', check, 'recovery', 50)]
-        run.records += [record(f'baseline-{i}', check, 'recovery_baseline', 50) for i in range(2)]
-        run.records += [record(f'sustained-{i}', check, 'sustained', 50) for i in range(2)]
-        run.observations['local']['sustained_complete'] = True
+    run.records = [record('slow', check, 'recovery'), record('good', check, 'recovery', 50)]
+    run.records += [record(f'baseline-{i}', check, 'recovery_baseline', 50) for i in range(2)]
+    run.records += [record(f'sustained-{i}', check, 'sustained', 50) for i in range(2)]
+    run.observations['local']['sustained_complete'] = True
     result = next(row for row in runner._checks(run, config.targets[0]) if row.id == check)
     assert result.status == 'fail'
-    if check == 'capacity':
-        assert 'violations' not in result.metrics
-        assert result.metrics['traffic_stages'][0]['violations'] == ['slow']
-    else:
-        assert result.metrics['violations'] == ['slow']
+    assert result.metrics['violations'] == ['slow']
     assert all(row.score is True and row.valid for row in run.records)
 
 

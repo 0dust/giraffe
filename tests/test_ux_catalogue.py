@@ -426,7 +426,7 @@ values.getAll=key=>key==='check'?['correctness','serving']:[];values.set('traffi
 for(const name of check.option_fields)values.set('test_correctness_'+name,String(optionDefault(config,check,name)));
 for(const name of check.limit_fields)values.set('test_correctness_limit_'+name,config.limits[name]==null?'':String(config.limits[name]));
 values.set('test_correctness_limit_min_correctness','95');values.set('test_serving_limit_max_error_rate','5');
-const saved=configureTests(config,values,bootstrap.checks,config.traffic,{percentageInputs:true});
+const saved=configureTests(config,values,bootstrap.checks,{percentageInputs:true});
 assert.equal(saved.test_options.correctness.limits.min_correctness,.95);
 assert.equal(saved.test_options.serving.limits.max_error_rate,.05);
 const elements={samples:{value:'3'}};
@@ -528,9 +528,9 @@ const check=bootstrap.checks.find(item=>item.id==='correctness');
 assert.equal(optionValue(config,check,'concurrency'),4);
 const values=new FormData();values.append('check','correctness');
 values.set('test_mode_correctness','custom');values.set('test_correctness_concurrency','4');
-const saved=configureTests(config,values,bootstrap.checks,bootstrap.load_test.defaults);
+const saved=configureTests(config,values,bootstrap.checks);
 assert.equal(Object.hasOwn(saved,'default_concurrency'),false);
 assert.equal(Object.hasOwn(saved.test_options.correctness || {},'concurrency'),false);
 const explicit={...config,default_concurrency:4};
-assert.equal(configureTests(explicit,values,bootstrap.checks,bootstrap.load_test.defaults).default_concurrency,4);
+assert.equal(configureTests(explicit,values,bootstrap.checks).default_concurrency,4);
 """, RunConfig(targets=[{'name': 'local', 'url': 'http://local', 'model': 'm'}], checks=['correctness']))

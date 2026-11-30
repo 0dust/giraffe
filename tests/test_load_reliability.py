@@ -215,9 +215,7 @@ async def test_matched_ratio_qualifies_client_delay_in_both_controls_and_probes(
         return original(run, target)
 
     monkeypatch.setattr(runner, '_checks', delayed)
-    limits = Limits(min_samples=2, **{
-        'recovery_max_ratio' if check_id == 'recovery' else 'fairness_max_ratio': 100,
-    })
+    limits = Limits(min_samples=2, recovery_max_ratio=100)
     report = await runner.run_suite(config(checks=[check_id], sustained_seconds=.25, limits=limits))
     outcome = check(report, check_id)
     assert outcome.status == expected

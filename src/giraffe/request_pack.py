@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import random
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -43,17 +42,17 @@ def pack_warnings(pack: RequestPack) -> list[str]:
 
 def active_pack(config: RunConfig) -> bool:
     return (config.request_source == "request_pack" and config.request_pack is not None
-            and bool({"load", "capacity", "correctness"}.intersection(config.checks)))
+            and bool({"load", "correctness"}.intersection(config.checks)))
 
 
 def pack_settings(config: RunConfig) -> dict[str, Any]:
     """Read-only request settings for the dataset correctness panel."""
     cases = config.request_pack.cases if config.request_pack else []
     active = "correctness" in config.checks and bool(cases)
-    consumer = "load" if "load" in config.checks else "capacity" if "capacity" in config.checks else "correctness"
+    consumer = "load" if "load" in config.checks else "correctness"
     effective = config.effective_check(consumer)
     parallelism = config.inherited_concurrency(config.default_concurrency)
-    shared = consumer if active and consumer in {"load", "capacity"} else None
+    shared = consumer if active and consumer == "load" else None
 
     def source(field):
         if consumer == "load" and field == "request_timeout_seconds":
@@ -66,12 +65,12 @@ def pack_settings(config: RunConfig) -> dict[str, Any]:
     output_limit = effective.get("max_output_tokens", config.max_output_tokens)
     execution = {
         "active": active,
-        "quiet_requests": len(cases) if active and "capacity" not in config.checks else 0,
+        "quiet_requests": len(cases) if active else 0,
         "quiet_concurrency": 1,
         "repeated_requests": (None if shared else max(len(cases), parallelism)) if active else 0,
         "shared_with": shared,
         "concurrency": {"value": None if shared else parallelism,
-                        "source": "load_test" if shared == "load" else "traffic" if shared == "capacity" else "default_concurrency",
+                        "source": "load_test" if shared else "default_concurrency",
                         "limited_by": "concurrency" if not shared and parallelism < config.default_concurrency else None},
         "request_timeout_seconds": {"value": effective.get("request_timeout_seconds", config.request_timeout_seconds),
                                     "source": source("request_timeout_seconds")},
@@ -85,7 +84,7 @@ def pack_settings(config: RunConfig) -> dict[str, Any]:
         "read_only": True,
         "concurrency": parallelism,
         "fields": ["default_concurrency", "max_output_tokens", "request_timeout_seconds"],
-        "explanation": "Execution metadata separates serial individual requests from repeated traffic. default_concurrency applies only to a separate repeated pass; shared Load test or Capacity traffic uses its own settings. Per-case output limits override request defaults.",
+        "explanation": "Execution metadata separates serial individual requests from repeated traffic. default_concurrency applies only to a separate repeated pass; shared Load test traffic uses its own settings. Per-case output limits override request defaults.",
         "execution": execution,
     }
 
@@ -93,7 +92,7 @@ def pack_settings(config: RunConfig) -> dict[str, Any]:
 def pack_specs(config: RunConfig) -> list[RequestSpec]:
     if not active_pack(config):
         return []
-    consumer = "load" if "load" in config.checks else "capacity" if "capacity" in config.checks else "correctness"
+    consumer = "load" if "load" in config.checks else "correctness"
     effective = config.effective_check(consumer)
     cap = effective.get("max_output_tokens", config.max_output_tokens)
     check_options = config.test_options.get(consumer)
@@ -107,7 +106,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
         messages = [message.model_dump() for message in case.messages]
         specs.append(RequestSpec(
             fixture_id=f"pack:{case.fixture_id}", scenario="request_pack",
-            check_ids=[check for check in ("load", "capacity", "correctness") if check in config.checks],
+            check_ids=[check for check in ("load", "correctness") if check in config.checks],
             messages=messages, scorer=case.scorer, expected=case.expected, schema=case.schema_,
             expected_provided="expected" in case.model_fields_set, rubric=case.rubric,
             max_tokens=case.max_tokens or cap, stream=config.stream, options=options,
@@ -128,47 +127,9 @@ def _weights(config: RunConfig) -> dict[str, float]:
     return {case.fixture_id: weight / total for case, weight in zip(cases, weights, strict=True)}
 
 
-def case_counts(config: RunConfig, count: int) -> dict[str, int]:
-    if count < 0:
-        raise ValueError("case count must be non-negative")
-    if not active_pack(config):
-        return {}
-    quotas = {key: weight * count for key, weight in _weights(config).items()}
-    counts = {key: math.floor(quota) for key, quota in quotas.items()}
-    ordered = sorted(quotas, key=lambda key: (-(quotas[key] - counts[key]), key))
-    for key in ordered[:count - sum(counts.values())]:
-        counts[key] += 1
-    return counts
-
-
-def case_sequence(config: RunConfig, count: int, stage_index: int = 0) -> list[RequestSpec]:
-    """Allocate before admission; independent of arrivals, completion order, and drops."""
-    counts = case_counts(config, count)
-    specs = {spec.workload["case_id"]: spec for spec in pack_specs(config)}
-    sequence = [specs[key] for key, amount in counts.items() for _ in range(amount)]
-    random.Random((config.traffic.seed + stage_index) ^ 0xBB67AE85).shuffle(sequence)
-    return sequence
-
-
 def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
-
-
-def _stages(config: RunConfig, *, include_schedule_hash: bool = True) -> list[dict[str, Any]]:
-    if not active_pack(config) or "capacity" not in config.checks:
-        return []
-    from .traffic import arrival_schedule
-
-    stages = []
-    for index, rate in enumerate(config.traffic.rates):
-        schedule, truncated = arrival_schedule(config.effective_traffic(), rate, index)
-        stage = {"stage_index": index, "rate_rps": rate, "planned": len(schedule),
-                 "counts": case_counts(config, len(schedule)), "truncated": truncated}
-        if include_schedule_hash:
-            stage["schedule_hash"] = _digest([offset for offset, _ in schedule])
-        stages.append(stage)
-    return stages
 
 
 def _effective(spec: RequestSpec) -> dict[str, Any]:
@@ -208,26 +169,22 @@ def pack_identity(config: RunConfig) -> dict[str, Any] | None:
     evaluation = judging_identity(config)
     if evaluation is not None:
         identity["judging"] = evaluation
-    if "capacity" in config.checks:
-        identity.update(seed=config.traffic.seed, stages=_stages(config))
     return {"sha256": _digest(identity), "case_selector_version": CASE_SELECTOR_VERSION,
             "control_policy": CONTROL_POLICY, "case_ids": list(weights),
-            "stages": identity.get("stages", []),
             **({"judging": evaluation} if evaluation is not None else {})}
 
 
-def _pack_summary(config: RunConfig, stages: list[dict[str, Any]]) -> dict[str, Any]:
+def _pack_summary(config: RunConfig) -> dict[str, Any]:
     cases = config.request_pack.cases if active_pack(config) else []
     quiet = len(cases) if "load" not in config.checks or "correctness" in config.checks else 0
-    planned = quiet + sum(stage["planned"] for stage in stages)
+    planned = quiet
     if config.max_requests is None:
         quotas = {target.name: None for target in config.targets}
     else:
         base, extra = divmod(config.max_requests, len(config.targets))
         quotas = {target.name: base + (index < extra) for index, target in enumerate(config.targets)}
     judge_ids = {case.fixture_id for case in cases if case.scorer == "judge"}
-    planned_judged = (len(judge_ids) if quiet else 0) + sum(
-        sum(stage["counts"].get(case_id, 0) for case_id in judge_ids) for stage in stages)
+    planned_judged = len(judge_ids) if quiet else 0
     load_plan = None
     if "load" in config.checks and active_pack(config):
         from giraffe.load_test import load_time_plan
@@ -259,21 +216,20 @@ def _pack_summary(config: RunConfig, stages: list[dict[str, Any]]) -> dict[str, 
         if load_plan["unknown_requests"] or load_plan["approximate"]:
             judging["planned_call_upper_bound"] = config.max_requests * judge_count if config.max_requests is not None else None
             judging["quota_call_upper_bound"] = judging["planned_call_upper_bound"]
-    return {"quiet_requests": quiet, "stages": stages, "load_test": load_plan, "planned_requests_per_target": planned,
+    return {"quiet_requests": quiet, "load_test": load_plan, "planned_requests_per_target": planned,
             "per_target_request_quota": quotas, "request_cap": config.max_requests, "judging": judging}
 
 
 def pack_summary(config: RunConfig) -> dict[str, Any]:
     """Count seeded dataset work and judge calls without payloads or identity hashes."""
-    return _pack_summary(config, _stages(config, include_schedule_hash=False))
+    return _pack_summary(config)
 
 
 def pack_preview(config: RunConfig) -> dict[str, Any]:
     specs = pack_specs(config)
     active = active_pack(config)
     cases = {case.fixture_id: case for case in config.request_pack.cases} if config.request_pack else {}
-    summary = _pack_summary(config, _stages(config))
-    stages = summary["stages"]
+    summary = _pack_summary(config)
     planned = summary["planned_requests_per_target"]
     quotas = summary["per_target_request_quota"]
     judging = summary["judging"] | {"identity": judging_identity(config)}
@@ -284,15 +240,11 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
         warnings.append("Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.")
         if any(case.scorer == "none" for case in cases.values()):
             warnings.append("Unscored cases prevent a full-pack correct-capacity claim, including cases with zero offers.")
-        if any(any(amount == 0 for amount in stage["counts"].values()) for stage in stages):
-            warnings.append("Some stages do not offer every case; full-pack coverage cannot be established at those rates.")
         if any(quota is not None and planned > quota for quota in quotas.values()):
             warnings.append("Planned pack requests exceed a target request quota; the bounded run may have incomplete coverage.")
-        if config.max_duration_seconds is not None and sum(config.traffic.duration_seconds for _ in stages) > config.max_duration_seconds:
-            warnings.append("Planned traffic duration exceeds the run time budget before quiet requests or draining.")
-        if not config.stream and config.effective_check("capacity" if stages else "correctness")["limits"].get("stream_gap_ms") is not None:
+        if not config.stream and config.effective_check("correctness")["limits"].get("stream_gap_ms") is not None:
             warnings.append("Streaming is disabled; the configured stream-gap limit will lack evidence.")
-        if set(config.checks) - {"load", "capacity", "correctness"} and (config.max_requests is not None or config.max_duration_seconds is not None):
+        if set(config.checks) - {"load", "correctness"} and (config.max_requests is not None or config.max_duration_seconds is not None):
             warnings.append("Other selected checks consume additional shared request and time budget; their requests are not included in the pack subtotal.")
     if judging["active"]:
         warnings.append("AI judging runs after target traffic. Messages, golden answers and generated answers are sent to every configured judge.")
@@ -300,7 +252,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
             warnings.append("Configure at least one judge with a name, URL and model before running judge-scored cases.")
     effective_requests = {_digest({"messages": spec.messages, **_effective(spec)}) for spec in specs}
     return {"source": config.request_source, "active": active,
-            "consumers": [check for check in ("load", "capacity", "correctness") if active and check in config.checks],
+            "consumers": [check for check in ("load", "correctness") if active and check in config.checks],
             "case_count": len(cases), "scorer_counts": dict(Counter(case.scorer for case in cases.values())),
             "cases": [{"fixture_id": spec.workload["case_id"], "scorer": spec.scorer,
                        "weight": cases[spec.workload["case_id"]].weight,
@@ -308,7 +260,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
                        "requested": {"max_tokens": cases[spec.workload["case_id"]].max_tokens,
                                      "options": cases[spec.workload["case_id"]].options},
                        "effective": _effective(spec)} for spec in specs],
-            "quiet_requests": summary["quiet_requests"], "stages": stages,
+            "quiet_requests": summary["quiet_requests"],
             "planned_requests_per_target": planned, "known_selected_check_subtotal": planned,
             "load_test": summary.get("load_test"),
             "per_target_request_quota": quotas, "request_cap": config.max_requests,

@@ -82,12 +82,13 @@ assert(!text.includes('2026-10-04T')&&!text.includes('123456'));  // ISO stays o
 
 
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")
-def test_partial_capacity_and_load_evidence_without_stage_details_has_no_nan():
+def test_partial_load_evidence_without_point_details_has_no_nan():
     run_render_checks(r'''
-const capacity={status:'pass',baseline_highest_acceptable_rate_rps:1,current_highest_acceptable_rate_rps:4,delta_rps:3,change_percent:null,stages:[]};
-const html=renderTrafficComparison(capacity);
-assert.match(html,/\+3 req\/s/);
-assert(!/NaN|undefined/.test(html),html);
+const value=report([check('load','inconclusive')],{baseline:{run_id:'before',status:'inconclusive',
+  targets:[{target:'local',load_test:{status:'inconclusive',reason:'No matched load points'}}]}});
+state.detail={id:'current',report:value};const html=renderComparison(value);
+assert.match(html,/No matched load points/);
+assert(!/NaN/.test(html),html);
 ''')
 
 

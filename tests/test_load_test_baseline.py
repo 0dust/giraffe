@@ -26,7 +26,6 @@ def test_correctness_baseline_ignores_unselected_load_without_cohorts(request_so
     values = {
         "targets": current.manifest["config"]["targets"], "checks": ["correctness"],
         "request_source": request_source, "limits": {"regression_percent": 1_000_000},
-        "test_options": {"capacity": {"limits": {"latency_ms": None}}},
     }
     if request_source == "request_pack":
         values["request_pack"] = {"version": 1, "cases": [{

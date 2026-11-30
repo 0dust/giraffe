@@ -32,7 +32,7 @@ from giraffe import __version__, run_wire, states
 from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
 from giraffe.conditions import REQUEST_STATUS_ALIASES, REQUEST_STATUS_FILTERS, ConditionRequestIndex
 from giraffe.handoff import heredoc_delimiter
-from giraffe.models import CATALOGUE_NAMES, RunConfig, RunReport, migrated_values
+from giraffe.models import CATALOGUE_NAMES, RunConfig, RunReport
 from giraffe.report_html import HTML_RUN_ID_META
 from giraffe.reporting import check_timing_violation_ids, reproduction_export
 from giraffe.summary_model import run_headline
@@ -316,7 +316,7 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
                               "from": f"{program} --from {display_path(source)}",
                               "portable": None, "needs_settings": {}}
     try:
-        values, _, _ = migrated_values(deepcopy(saved))  # Migration must not change the report being exported.
+        values = deepcopy(saved)  # Validation must not change the report being exported.
         values.pop("restart_target", None)
         config = RunConfig.model_validate(values)
     except (ValueError, TypeError):

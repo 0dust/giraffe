@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import shlex
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -18,8 +17,7 @@ import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, states
-from giraffe.models import (CHECK_NAMES, RunConfig, RunReport, is_legacy_config, migrated_values,
-                            migration_limit_notes, merge_migration_warnings)
+from giraffe.models import CHECK_NAMES, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, parse_size, read_metadata
 
 
@@ -323,8 +321,11 @@ def load_report(path: Path) -> RunReport:
     try:
         return RunReport.model_validate_json(source.read_text())
     except ValidationError as error:
-        if any(item["type"] == "json_invalid" for item in error.errors(include_input=False, include_url=False)):
+        items = error.errors(include_input=False, include_url=False)
+        if any(item["type"] == "json_invalid" for item in items):
             raise ValueError(f"Invalid JSON in report file: {source.resolve()}") from None
+        if schema := next((item["msg"] for item in items if item["type"] == "report_schema"), None):
+            raise ValueError(f"{source.resolve()}: {schema}") from None
         raise
 
 
@@ -378,39 +379,21 @@ def load_configuration(path: Path) -> dict:
     return values
 
 
-def _warn(message: str) -> None:
-    from giraffe.cli import _warn as warn  # the CLI's error-stream printer; imported late (cli imports this module)
-
-    warn(message)
-
-
 def _say(message: str) -> None:
     from giraffe.cli import _say as say
 
     say(message)
 
 
-def configuration_notes(config, notes, warnings, *, startup=False, verbose=False, path=None):
+def configuration_notes(config, notes):
     config._migration_notes = list(dict.fromkeys([*notes, *config._migration_notes]))
-    config._migration_warnings = merge_migration_warnings(warnings, config._migration_warnings)
-    for warning in config._migration_warnings:
-        _warn(warning["msg"])
-    visible = migration_limit_notes(config._migration_notes)
-    details = [note for note in config._migration_notes if note not in visible]
-    for note in (visible if startup and not verbose else config._migration_notes):
+    for note in config._migration_notes:
         _say(f"Migration: {note}")
-    if startup and not verbose and details:
-        settings = "setting was" if len(details) == 1 else "settings were"
-        summary = f"Migration: {len(details)} other {settings} converted from an earlier Giraffe version."
-        if path is not None:
-            summary += f" Run giraffe preview --config {shlex.quote(str(path))} to list them."
-        _say(summary)
     return config
 
 
-def migrated_configuration(values, model=RunConfig, **note_options):
-    values, notes, warnings = migrated_values(values)
-    return configuration_notes(model.model_validate(values), notes, warnings, **note_options)
+def migrated_configuration(values, model=RunConfig):
+    return configuration_notes(model.model_validate(values), [])
 
 
 # Flags that only describe a new target; a saved or file configuration already has its targets.
@@ -464,11 +447,6 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
         values = deepcopy(saved) if saved is not None else saved_run_configuration(args.from_run, opened=opened)
     else:
         values["config_version"] = 2
-    if args.concurrency is not None and is_legacy_config(values):
-        # Rebuild inherited legacy parallelism from the overridden limit while
-        # preserving settings the saved input explicitly assigned to checks.
-        values["concurrency"] = args.concurrency
-    values, notes, warnings = migrated_values(values)
     if values.get("restart_target"):
         if args.command != "cold-start":
             raise ValueError("Restart requires the explicit cold-start --restart TARGET command")
@@ -503,9 +481,10 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
             values[field] = None
     if args.checks is not None:
         values["checks"] = [part.strip() for part in args.checks.split(",") if part.strip()]
-    elif "checks" in values:
+    elif isinstance(values.get("checks"), list):
         # Explicit CLI opt-ins can extend a saved selection. An explicit --checks
         # list remains authoritative, including when it deselects optional tests.
+        # Malformed selections are left for model validation to report.
         values["checks"] = list(values["checks"])
         for flag, check in (("structured_json", "json"), ("metrics", "gpu"), ("tool_calling", "tools")):
             if getattr(args, flag, None) and check not in values["checks"]:
@@ -536,8 +515,7 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
         if getattr(args, key, None) is not None:
             values["targets"][0][key] = getattr(args, key)
     args._configuration_input = values
-    return configuration_notes(RunConfig.model_validate(values), notes, warnings,
-                                startup=args.command == "run", verbose=getattr(args, "verbose", False), path=args.config)
+    return configuration_notes(RunConfig.model_validate(values), notes)
 
 
 def discover_model(args: argparse.Namespace, values: dict | None = None, target: dict | None = None) -> str:

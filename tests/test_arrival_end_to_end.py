@@ -169,7 +169,7 @@ async def test_arrivals_reach_http_server_before_prior_requests_complete():
 async def test_mixed_http_workload_scores_short_long_input_and_long_output(monkeypatch, pause):
     pause_evidence = arrival_host_pause(monkeypatch, pause, 30)
     with FakeEndpoint(first_token_delay=.001,chunk_delay=0) as endpoint:
-        cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[30],duration_seconds=1,seed=42,max_in_flight=32,long_input_chars=512,long_output_words=16),limits=Limits(latency_ms=1000,min_samples=2))
+        cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[30],duration_seconds=1,seed=42,max_in_flight=32),limits=Limits(latency_ms=1000,min_samples=2))
         report=await run_suite(cfg)
     rows=traffic_records(report)
     p=capacity(report).metrics['points'][0]
@@ -260,7 +260,7 @@ async def test_request_pack_quiet_passes_but_loaded_wrong_answer_is_case_failure
 
         endpoint._answer = answer_under_load
         config = traffic_config(
-            endpoint, checks=["capacity", "correctness"], max_output_tokens=9,
+            endpoint, checks=["load", "correctness"], max_output_tokens=9,
             request_source="request_pack", request_options={"temperature": .2},
             request_pack={"version": 1, "cases": [
                 {"fixture_id": "alpha", "messages": [{"role": "user", "content": "Copy exactly: PACK_ALPHA"}],
@@ -308,7 +308,7 @@ async def test_request_pack_quiet_passes_but_loaded_wrong_answer_is_case_failure
 
 def reference_judging_config(endpoint, judge, **overrides):
     values = dict(
-        checks=["capacity", "correctness"], stream=False,
+        checks=["load", "correctness"], stream=False,
         request_source="request_pack", request_pack={"version": 1, "cases": [
             {"fixture_id": "refund", "messages": [{"role": "user", "content": "What is the refund window?"}],
              "scorer": "judge", "expected": "Within 30 days.", "rubric": "The number of days must agree."},

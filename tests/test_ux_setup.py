@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from giraffe.models import LoadTest
+from giraffe.models import LoadTestSettings
 from giraffe.capabilities import capabilities
 
 
@@ -33,7 +33,7 @@ function element(extra={}) {
 const document={querySelector:q=>nodes[q],querySelectorAll:q=>groups[q] || [],addEventListener:(kind,fn)=>listeners[kind]=fn};
 const context={assert,nodes,listeners,groups,element,loadDefaults,bootstrap,structuredClone,document,window:{addEventListener(){}},location:{hash:'#new'},setTimeout(){},clearTimeout(){}};
 await (await loadApp(context)).run('\nstate.bootstrap=bootstrap;\n(async()=>{'+BODY+'\n})()');
-""".replace("MODULE_PATH", json.dumps(APP.with_name("form-config.mjs").as_uri())).replace("APP_PATH", json.dumps(str(APP))).replace("BODY", json.dumps(body)).replace("LOAD_DEFAULTS", json.dumps(LoadTest().model_dump())).replace("BOOTSTRAP", json.dumps(capabilities()))
+""".replace("MODULE_PATH", json.dumps(APP.with_name("form-config.mjs").as_uri())).replace("APP_PATH", json.dumps(str(APP))).replace("BODY", json.dumps(body)).replace("LOAD_DEFAULTS", json.dumps(LoadTestSettings().model_dump())).replace("BOOTSTRAP", json.dumps(capabilities()))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr

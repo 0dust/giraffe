@@ -48,12 +48,11 @@ def test_builtins_repeatable_versioned_and_json_opt_in():
 def test_traffic_mix_has_scored_and_bounded_short_input_long_input_and_long_output():
     from giraffe.fixtures import traffic_fixtures
 
-    configured = config(max_output_tokens=40,
-                        traffic={"long_input_chars": 2000, "long_output_words": 24})
+    configured = config(max_output_tokens=40)
     fixtures = traffic_fixtures(configured)
     assert set(fixtures) == {"short", "long_input", "long_output"}
-    assert fixtures["long_input"][0].input_chars == 2000
-    assert len(fixtures["long_output"][0].expected.split()) == 24
+    assert fixtures["long_input"][0].input_chars == 4096
+    assert len(fixtures["long_output"][0].expected.split()) == 32
     assert all(spec.scorer == "exact" and spec.expected and spec.max_tokens == 40
                for group in fixtures.values() for spec in group)
     assert traffic_fixtures(configured) == fixtures

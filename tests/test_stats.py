@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from giraffe import concurrent_load, latency, load_test, performance, reporting, runner, session_metrics, stats, traffic
-from giraffe.models import ConcurrentLoad, Limits, LoadTest, RequestRecord, RunReport
+from giraffe import latency, load_test, performance, reporting, runner, session_metrics, stats
+from giraffe.models import LoadTestSettings, RequestRecord, RunReport
 
 
 VALUES = [value + .000123 for value in range(1, 11)]
@@ -59,7 +59,7 @@ def test_only_shared_percentile_implementation_remains():
                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                    and node.name in {"percentile", "_percentile"}]
     assert definitions == [("stats.py", "percentile")]
-    for module in (concurrent_load, latency, load_test, performance, reporting, runner, session_metrics, traffic):
+    for module in (latency, load_test, performance, reporting, runner, session_metrics):
         assert module.percentile is stats.percentile
 
 
@@ -70,17 +70,9 @@ def test_performance_distribution_golden():
     assert result["p95"] == pytest.approx(P95)
 
 
-def test_legacy_concurrent_measurements_golden():
-    rows = records()
-    result = concurrent_load.measurements(run(rows), SimpleNamespace(name="t"), ConcurrentLoad(), point(), rows)
-    assert result["response_p50_ms"] == pytest.approx(P50)
-    assert result["response_p95_ms"] == pytest.approx(P95)
-    assert result["first_output_p95_ms"] == pytest.approx(P95)
-
-
 def test_load_measurements_golden_and_ten_sample_verdict():
     rows = records()
-    settings = LoadTest()
+    settings = LoadTestSettings()
     settings.pass_criteria.max_completion_ms = 9.75
     result = load_test.measurements(run(rows), SimpleNamespace(name="t"), settings, point(), rows, "short_short")
     assert result["completion_p50_ms"] == pytest.approx(P50)
@@ -100,17 +92,9 @@ def test_load_burst_and_origin_summaries_golden():
         row.scheduled_ms = row.dispatch_ms
         row.arrival_elapsed_ms = row.elapsed_ms
         row.load_point.update(origin="burst", burst_index=0)
-    result = load_test.assess_point(run(rows), SimpleNamespace(name="t"), LoadTest(), point(), rows)
+    result = load_test.assess_point(run(rows), SimpleNamespace(name="t"), LoadTestSettings(), point(), rows)
     assert result["burst_delivery"][0]["completion_p50_ms"] == pytest.approx(P50)
     assert result["response_by_origin"]["burst"]["completion_p50_ms"] == pytest.approx(P50)
-
-
-def test_arrival_traffic_measurements_golden_without_early_rounding():
-    result = traffic._record_stats(records(), Limits())
-    assert result["latency_p50_ms"] == pytest.approx(P50)
-    assert result["latency_p95_ms"] == pytest.approx(P95)
-    assert result["first_output_p95_ms"] == pytest.approx(P95)
-    assert result["latency_p95_ms"] != round(P95, 3)
 
 
 def test_latency_summary_golden():
@@ -142,24 +126,3 @@ def test_session_generation_p10_golden():
     rows = [SimpleNamespace(generation_tokens_per_second=value, finish_reason="stop") for value in VALUES]
     result = session_metrics._summary(rows, lambda records: {"completed": len(records)})
     assert result["generation_tokens_per_second_p10"] == pytest.approx(1.900123)
-
-
-def test_short_poisson_stability_uses_interpolated_tail_golden():
-    # Nine slowly increasing responses and one slow tail. Floor-index p90 used
-    # to omit the tail entirely (1.08); interpolation measures p90 = 1.472.
-    seconds = [1 + index / 100 for index in range(9)] + [5]
-    rows = records()
-    for row, duration in zip(rows, seconds):
-        row.arrival_elapsed_ms = duration * 1000
-        row.arrival_first_output_ms = row.first_output_ms
-    evidence = traffic.StageEvidence(
-        stage_index=0, rate_rps=10, duration_seconds=1, observation_seconds=6,
-        schedule=tuple((index / 10, "short") for index in range(10)),
-        outcomes=("started",) * 10, records=tuple(enumerate(rows)), lifetimes=(),
-        reasons=(), peak=10, execution_errors=0, overflow=False, interrupted=False,
-        drain_expired=False, case_scorers=None, arrival="poisson")
-    result = traffic.finalize_stage(evidence, Limits(min_samples=2, latency_ms=6000))
-    assert stats.percentile(seconds, .1) == pytest.approx(1.009)
-    assert stats.percentile(seconds, .9) == pytest.approx(1.472)
-    assert result["stability_unverified"] is True
-    assert not result["accepted"] and result["status"] == "inconclusive"

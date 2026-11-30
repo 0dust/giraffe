@@ -10,7 +10,7 @@ import pytest
 from giraffe import concurrent_load, load_test, logprob_workload, multi_user, runner, workloads
 from giraffe.deployment import fixture_hash
 from giraffe.fixtures import builtin_fixtures
-from giraffe.models import SHAPES, LoadTest, LoadTestSettings, MultiUser, RunConfig, ScaleDownConfig
+from giraffe.models import SHAPES, LoadTestSettings, MultiUser, RunConfig, ScaleDownConfig
 from giraffe.scale_down import resolve_fixtures
 from giraffe.workload_versions import WORKLOAD_VERSIONS
 
@@ -24,7 +24,7 @@ PINNED = {
     "session_plan": (1, "9d8e586754a51e7257d31ebe033b5f90f505b00719a127e249f587f74bc56c68"),
     "multi_user": (1, "6346d9c3563f03fa6e5b985eda335be879b1793a2c23f9a21489a800237209bc"),
     "scale_down": (1, "3403a497536a5c37c6a28f46c7ec3a6e09c71b20ee11bec196c93e5497041541"),
-    "load_test": (1, "766519b73e92f859505c06b814e071cbb9bac898e32679574129339c1b67d1ab"),
+    "load_test": (1, "54312335e85492c74373b7ce05a06566db78a30316b4ecba872e6f082dfe30f3"),
     "logprob": (1, "20a0ab8ec361396ff16a7380f0eb7bf218d9a979c69ea3b8e7297346ec2c6f35"),
 }
 # No pure request builder exists for these workloads: their RequestSpecs are
@@ -77,23 +77,21 @@ def _fixed_sessions():
 
 
 def _load_guard_cases():
-    # Cover the primary source and the independently configured migrated source
-    # selected by both arrival_window and _minimum_request_budget.
-    settings = LoadTest(migrated_tests=[{"source": "arrivals", "settings": LoadTestSettings().model_dump()}])
-    return settings, dict(load_test.settings_sets(settings)), load_test.test_points(settings)
+    settings = LoadTestSettings()
+    return settings, load_test.test_points(settings)
 
 
 def _load_test():
-    settings, sources, points = _load_guard_cases()
+    settings, points = _load_guard_cases()
     config = _config(checks=["load"])
     calibration = {(size, variant): {"filler_chars": 400}
                    for size in ("short", "medium", "long") for variant in ("short_answer", "long_output")}
     return {
-        "arrivals": [{"schedule": load_test.planned_arrivals(sources[point["source"]], point)}
+        "arrivals": [{"schedule": load_test.planned_arrivals(settings, point)}
                      for point in points],
-        "requests": [_requests([load_test.build_spec(SimpleNamespace(config=config), sources[point["source"]],
+        "requests": [_requests([load_test.build_spec(SimpleNamespace(config=config), settings,
                                                     point, shape, calibration, nonce=NONCE)])
-                     for point in points for shape in load_test.point_shapes(sources[point["source"]], point)],
+                     for point in points for shape in load_test.point_shapes(settings, point)],
     }
 
 

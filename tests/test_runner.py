@@ -122,7 +122,6 @@ def config(**kwargs):
                   checks=["serving"], samples=2, concurrency=2, max_requests=100,
                   max_duration_seconds=5, request_timeout_seconds=2,
                   context_limit=512, sustained_seconds=.015,
-                  traffic={"rates": [20, 40], "duration_seconds": .2},
                   limits=Limits(min_samples=2))
     return RunConfig(**(values | kwargs))
 
@@ -472,7 +471,7 @@ async def test_dead_endpoint_keeps_verdicts_and_reports_connection_cause(client,
             started_at="2026-10-19T00:00:00Z", status="failed", error="request failed (ConnectError)")
 
     monkeypatch.setattr(client, "execute", disconnected)
-    report = await runner.run_suite(config(checks=["access", "serving", "capacity"]))
+    report = await runner.run_suite(config(checks=["access", "serving", "load"]))
     assert report.overall == "fail"
     expected = "Could not connect to http://localhost:1234 (ConnectError); no checks could run"
     assert report.observations["summary"] == expected
@@ -534,7 +533,7 @@ async def test_load_minimum_valid_gate_preserves_duration_window(client):
 async def test_versioned_recovery_prompt_has_stable_builtin_fingerprint(client):
     report = await runner.run_suite(config())
     assert report.manifest["fixture_pack"]["builtin_sha256"] == (
-        "d23bf06ae324964c23c19b2ffed1327d752cb7f45f47ee93d38c14d9de74e515")
+        "42fd0ea0c99a673a5e6b38e09045c08ccd281268214eabdb328c9a5ecce30989")
 
 
 @pytest.mark.parametrize("selected", [False, True])
@@ -873,7 +872,7 @@ async def test_deliberate_deadline_and_cancellation_not_serving_failures():
     assert deadline.id in result.evidence_ids
 
 
-@pytest.mark.parametrize("checks", [["context"], ["capacity", "context"]])
+@pytest.mark.parametrize("checks", [["context"], ["load", "context"]])
 async def test_context_sizing_is_local_and_records_reproduction(checks):
     report = await runner.run_suite(config(checks=checks, max_output_tokens=24))
     result = check(report, "context")
@@ -991,9 +990,7 @@ async def test_context_uses_one_locally_sized_batch_even_when_server_usage_diffe
         return result
 
     monkeypatch.setattr(client, "execute", with_template_overhead)
-    report = await runner.run_suite(config(checks=["capacity", "context"], context_limit=1024,
-                                          traffic={"rates": [20, 40], "duration_seconds": .2,
-                                                   "long_input_chars": 1024}))
+    report = await runner.run_suite(config(checks=["load", "context"], context_limit=1024))
     result = check(report, "context")
     context = [r for r in report.requests if r.scenario == "context"]
     assert result.status == "pass"
@@ -1063,7 +1060,7 @@ async def test_answer_failure_summary_identifies_fixture_and_warmup_failure(
 
     monkeypatch.setattr(client, "execute", refused_copy)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        latency_ms=100, fairness_max_ratio=10, min_samples=2,
+        latency_ms=100, min_samples=2,
     )))
     result = check(report, check_id)
     assert result.status == "fail"
@@ -1434,7 +1431,7 @@ async def test_generator_saturation_makes_timing_violation_inconclusive(monkeypa
 
     monkeypatch.setattr(runner._Run, "monitor", saturated)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        first_output_ms=1, latency_ms=1, stream_gap_ms=1, fairness_max_ratio=1.01, min_samples=2)))
+        first_output_ms=1, latency_ms=1, stream_gap_ms=1, min_samples=2)))
     result = check(report, check_id)
     assert result.status == report.overall == "inconclusive"
     if check_id == "capacity":
@@ -1552,7 +1549,7 @@ async def test_generator_saturation_does_not_hide_known_answer_failure(client, m
 
     monkeypatch.setattr(runner._Run, "monitor", saturated)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        latency_ms=1, fairness_max_ratio=1.01, min_samples=2)))
+        latency_ms=1, min_samples=2)))
     assert check(report, check_id).status == report.overall == "fail"
 
 
@@ -1631,16 +1628,6 @@ async def test_gpu_freshness_override_survives_shared_telemetry_collection(monke
     assert check(strict, "gpu").status == "inconclusive"
     assert len(check(strict, "gpu").metrics["unavailable_families"]) == 5
     assert strict.observations["targets"]["service"]["serving_telemetry"]["snapshots"]
-
-
-async def test_legacy_capacity_and_arrivals_migrate_to_separate_load_points():
-    report = await runner.run_suite(config(checks=["capacity", "arrivals"], max_duration_seconds=.15,
-        traffic={"rates": [20], "duration_seconds": .1}, arrivals={"requests": 2, "requests_per_second": 100}))
-    points = check(report, "load").metrics["points"]
-    assert len({point["source"] for point in points}) == 2
-    assert {point["rate"] for point in points} == {20, 100}
-    assert report.manifest["config"]["checks"] == ["load"]
-    assert report.observations["request_counts"]["budget_counted"] == len(report.requests)
 
 
 async def test_saved_inactive_drafts_do_not_change_load_fixture_identity():
@@ -1731,7 +1718,7 @@ async def test_pack_correctness_ignores_scheduled_multi_user_answers(client, mon
         "arrivals": {"requests_per_second": 5}}))
     arrivals = [row for row in report.requests if "multi_user" in row.check_ids]
     assert len(arrivals) == 2
-    assert all(row.score is False and row.traffic_stage is None for row in arrivals)
+    assert all(row.score is False and row.traffic_rate_rps is None for row in arrivals)
     correctness = check(report, "correctness")
     assert correctness.status == "pass"
     assert correctness.metrics["attempted"] == correctness.metrics["correct"] == 4
@@ -2066,16 +2053,13 @@ async def test_live_request_events_keep_identity_and_exclude_response_bodies(cli
      ["latency_ms", "stream_gap_ms", "min_output_tokens_per_second"]),
     ("recovery", "Recovery observed; no acceptance limit configured.",
      ["recovery_max_ratio", "first_output_ms", "latency_ms", "stream_gap_ms", "min_output_tokens_per_second"]),
-    ("arrivals", "Arrivals observed; no acceptance limit configured.",
-     ["latency_ms", "first_output_ms", "stream_gap_ms", "min_output_tokens_per_second"]),
 ])
 def test_no_acceptance_limit_remedy_only_names_limits_the_check_reads(check_id, summary, options):
     import re
     from giraffe.models import CheckResult
 
     result = CheckResult(id=check_id, target="service", title=check_id,
-                         status="inconclusive", summary=summary, metrics={} if check_id in {"arrivals", "mixed"}
-                         else {"reason_code": "missing_acceptance_limit"})
+                         status="inconclusive", summary=summary, metrics={"reason_code": "missing_acceptance_limit"})
     summary = runner._verdict_summary(result, config(), [], "Raise max_requests")
     assert set(re.findall(r"limits\.([a-z_]+)", summary)) == set(options)
 
@@ -2601,7 +2585,7 @@ def test_silent_target_stops_independently_and_healthy_target_finishes(monkeypat
     run_virtual(monkeypatch, scenario())
 
 
-@pytest.mark.parametrize("scenario", ["traffic_stage_0", "sustained", "context", "context_calibration"])
+@pytest.mark.parametrize("scenario", ["load_primary_combinations_short_short_constant_r1", "sustained", "context", "context_calibration"])
 @pytest.mark.parametrize("fault", ["timeout", "connect"])
 async def test_stress_watchdog_counts_connection_failures_but_not_overload_timeouts(client, monkeypatch, scenario, fault):
     from giraffe.models import RequestSpec
@@ -2718,7 +2702,7 @@ async def test_serving_transport_diagnostics_do_not_classify_requests_as_workloa
 
     mock_inference_transport(monkeypatch, handler)
     report = await runner.run_suite(config(checks=["serving"], stream=stream,
-        arrivals={}, prefix={}, concurrent_load={}, sessions={}, consistency={}, tool_calling=True))
+        prefix={}, load_test={}, sessions={}, consistency={}, tool_calling=True))
     assert {r.scenario for r in report.requests} == {"initial", "warm"}
     assert all(r.valid for r in report.requests)
     assert not any(r.workload for r in report.requests)

@@ -146,7 +146,7 @@ def test_first_output_default_does_not_change_other_checks():
     config = configuration()
     assert config.limits.first_output_ms is None
     assert config.effective_check('first_output')['limits']['first_output_ms'] == 10000
-    for check_id in ('recovery', 'prefix', 'sessions', 'consistency', 'tools', 'arrivals', 'capacity'):
+    for check_id in ('recovery', 'prefix', 'sessions', 'consistency', 'tools'):
         assert config.effective_check(check_id)['limits']['first_output_ms'] is None
 
 
