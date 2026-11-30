@@ -89,6 +89,13 @@ def test_tiny_sleep_is_free():
 def test_sysctl_probe_is_exempt():
     from giraffe import open_files
     open_files._macos_cap()
+
+def test_asyncio_run_executor_job_teardown_is_free():
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, time.sleep, 0.004)  # still running at teardown: shutdown really selects
+        return await loop.run_in_executor(None, int, "7")
+    assert asyncio.run(main()) == 7
 '''
 
 
@@ -120,7 +127,7 @@ def test_planted_real_time_tests_fail_via_guard_and_ast(tmp_path):
     assert "FakeEndpoint.__enter__" in outcomes["test_fake_endpoint"][1]
     assert "Event.wait timeout=0.05" in outcomes["test_thread_started_by_test_waits"][1]
     for test in ("test_virtual_hour_is_free", "test_marked_realtime_may_wait", "test_tiny_sleep_is_free",
-                 "test_sysctl_probe_is_exempt"):
+                 "test_sysctl_probe_is_exempt", "test_asyncio_run_executor_job_teardown_is_free"):
         assert outcomes[test] == ("passed", ""), (test, outcomes[test])
     flagged = scan_source(PLANTED, f"tests/{name}")
     assert [p.split("::")[1].split(" ")[0] for p in flagged] == [

@@ -10,6 +10,8 @@ Counted waits
   * from a running event loop that is not a ``VirtualLoop``, on an attributed
     thread (see below);
   * from no running loop, when a frame under ``tests/`` is on the stack.
+  A select whose loop has only ``asyncio.run``'s ``shutdown_default_executor``
+  pending is skipped (its 300 s deadline is a hang cap, Python >= 3.12.4).
   ``VirtualLoop`` is skipped: it selects with ``timeout > 0`` only while an
   executor job is pending (its stall poll, <= 0.25 s), which waits for real
   work, not for the clock (findings F22).
@@ -204,6 +206,19 @@ def _caller_outside_threading(frame):
     return frame
 
 
+def _only_executor_shutdown(loop) -> bool:
+    """Whether the loop's only pending task is ``asyncio.run``'s default-executor shutdown.
+
+    From Python 3.12.4 that task waits with a 300 s ``timeouts.timeout``, so the loop
+    selects with a ~300 s deadline while executor threads join. That deadline is a
+    hang cap, not a wait for the clock; the executor jobs' own waits are counted by
+    the sleep/wait checks on their (attributed) threads.
+    """
+    tasks = [task for task in asyncio.all_tasks(loop) if not task.done()]
+    return bool(tasks) and all(
+        getattr(task.get_coro(), "__qualname__", "") == "BaseEventLoop.shutdown_default_executor" for task in tasks)
+
+
 def _over(timeout) -> bool:
     return timeout is None or timeout > THRESHOLD_SECONDS
 
@@ -231,7 +246,7 @@ def install() -> None:
                     frame = sys._getframe(1)
                     if _attributed() and _has_test_frame(frame):
                         _hit(f"{cls.__name__}.select (no loop)", timeout, frame)
-                elif not isinstance(loop, VirtualLoop) and _attributed():
+                elif not isinstance(loop, VirtualLoop) and _attributed() and not _only_executor_shutdown(loop):
                     _hit(f"{cls.__name__}.select ({type(loop).__name__})", timeout, sys._getframe(1))
             return original(self, timeout)
         select.__wrapped__ = original
