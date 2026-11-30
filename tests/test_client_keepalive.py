@@ -9,6 +9,7 @@ import pytest
 
 from giraffe.client import LLMClient
 from giraffe.models import RequestSpec, RunConfig, Target
+from tests.clock_helpers import patch_clock
 
 
 @asynccontextmanager
@@ -103,7 +104,7 @@ async def test_done_without_http_eof_has_bounded_cleanup(monkeypatch):
 
 async def test_connection_wait_counts_as_preparation_instead_of_response_latency(monkeypatch):
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr('giraffe.client.time', SimpleNamespace(perf_counter=lambda: clock.now))
+    patch_clock(monkeypatch, perf_counter=lambda: clock.now)
     monkeypatch.setattr('giraffe.client._STREAM_DRAIN_SECONDS', None)
     release = asyncio.Event()
     async with endpoint(eof_release=release) as (target, connections):

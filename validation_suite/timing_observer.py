@@ -209,10 +209,18 @@ def _nested(code: CodeType, name: str) -> CodeType:
     raise ValueError(f"Observed code object {name!r} is unavailable")
 
 
+# Clients read the product clock seam; older clients read the time module directly.
+_CLOCK_READS = ("clock.perf_counter()", "time.perf_counter()")
+
+
+def _spellings(text: str) -> tuple[str, ...]:
+    return tuple(text.format(read=read) for read in _CLOCK_READS) if "{read}" in text else (text,)
+
+
 def _line_number(code: CodeType, text: str) -> int:
     source = Path(code.co_filename).read_text().splitlines()
     valid = {line for _, _, line in code.co_lines() if line is not None}
-    matches = [line for line in valid if source[line - 1].strip().startswith(text)]
+    matches = [line for line in valid if source[line - 1].strip().startswith(_spellings(text))]
     if len(matches) != 1:
         raise ValueError(f"Expected exactly one observation site {text!r}; found {matches}")
     return matches[0]
@@ -241,28 +249,28 @@ class Observer:
             for _, _, line in self.execute.co_lines() if line is not None
         }
         self.request_clock = self.execute
-        if not any(line.startswith("start = time.perf_counter()") for line in execute_lines):
+        if not any(line.startswith(_spellings("start = {read}")) for line in execute_lines):
             self.request_clock = _nested(self.execute, "begin_transport")
             # Reject identities before the dispatch callback can admit them.
             guard_line = _line_number(self.execute, "start = preparation_start")
             self.sites[(self.execute, guard_line)] = "identity_guard"
         self.client_codes = {self.execute, self.request_clock, self.sse, self.receive}
         for code, text, name in [
-            (self.request_clock, "start = time.perf_counter()", "request_clock_before"),
+            (self.request_clock, "start = {read}", "request_clock_before"),
             (self.request_clock, "record._timing_started_monotonic", "request_clock_after"),
             (self.execute, "async for event_type, event, observed_at", "response_bind"),
-            (self.execute, "observed_at = time.perf_counter()", "nonstream_before"),
+            (self.execute, "observed_at = {read}", "nonstream_before"),
             (self.execute, "receive(_object(body)", "nonstream_after"),
-            (self.execute, "now = time.perf_counter()", "completion_before"),
+            (self.execute, "now = {read}", "completion_before"),
             (self.execute, "record.elapsed_ms =", "completion_after"),
-            (self.sse, "observed_at = time.perf_counter()", "body_clock_before"),
+            (self.sse, "observed_at = {read}", "body_clock_before"),
             (self.sse, "consumed += len(chunk)", "body_clock_after"),
             (self.receive, 'trace("content"', "answer_ready"),
             (self.receive, "record.reasoning +=", "reasoning_ready"),
             (self.recv, "if not data:", "socket_bytes"),
         ]:
             if (name in {"nonstream_before", "nonstream_after"}
-                    and "observed_at = time.perf_counter()" not in execute_lines):
+                    and not execute_lines & set(_spellings("observed_at = {read}"))):
                 continue
             self.sites[(code, _line_number(code, text))] = name
         self.state_bound = state_bound
