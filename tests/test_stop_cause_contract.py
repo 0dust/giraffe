@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import threading
 
 import httpx
@@ -16,6 +17,11 @@ from tests.test_runner import (FakeClient, client as client, config, judged_pack
 from tests.test_web import browser, finished, start
 
 TOKEN_PROBE = LLMClient.token_evidence_probe
+# These drive the web app's real run and startup-recovery threads (as the listed
+# tests in this file do) and poll until recovery has written to disk; the poll
+# budgets are hang guards, never asserted durations.
+WEB_RECOVERY_REALTIME = pytest.mark.realtime(
+    reason="drives the web app's real run and recovery threads and polls disk until recovery finishes")
 
 
 async def wait_event(api, identifier, name):
@@ -365,6 +371,75 @@ async def test_retained_terminal_feed_and_restart_recover_last_journal_cause(tmp
         assert (await api.get(f"/api/runs/{identifier}")).json()["stop_kind"] == "user"
 
 
+@WEB_RECOVERY_REALTIME
+async def test_interrupted_run_never_reports_live_request_counts_as_complete(tmp_path, monkeypatch):
+    from giraffe.evidence import EvidenceWriter
+
+    suite, write = runner.run_suite, web.write_report
+    cancel = True
+
+    async def interrupted(config, *, progress, stop_event, **kwargs):
+        if not cancel:
+            return await suite(config, progress=progress, stop_event=stop_event, **kwargs)
+        def stop(event):
+            progress(event)
+            if event["event"] == "request_started":
+                stop_event.set()
+        await suite(config, progress=stop, stop_event=stop_event, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "run_suite", interrupted)
+    monkeypatch.setattr(web, "write_report", lambda *args, **kwargs: write(*args, **{**kwargs, "preserve_evidence": True}))
+    monkeypatch.setattr(EvidenceWriter, "request_counts_snapshot", lambda self, counts: None)  # No journal snapshot.
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
+
+    def not_complete(counts):
+        assert counts is not None and counts["available"] is True and counts["complete"] is False
+
+    app = web.create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            detail = await finished(api, identifier)
+            assert detail["state"] == "interrupted" and detail["recoverable"]
+            not_complete(detail["progress"].get("request_counts"))
+            not_complete((await api.get(f"/api/runs/{identifier}/events")).json()["progress"].get("request_counts"))
+            row = next(row for row in (await api.get("/api/runs")).json()["runs"] if row["id"] == identifier)
+            not_complete(row["request_counts"])
+            not_complete(row["progress"].get("request_counts"))
+        async with app.router.lifespan_context(app):
+            for _ in range(300):
+                if (tmp_path / identifier / "report.json").exists():
+                    break
+                await asyncio.sleep(.01)
+            else:
+                pytest.fail(f"Recovery never saved a report for {identifier}")
+            poll = (await api.get(f"/api/runs/{identifier}/events")).json()
+            not_complete(poll["progress"].get("request_counts"))
+            detail = (await api.get(f"/api/runs/{identifier}")).json()
+            not_complete(detail["progress"].get("request_counts"))
+            not_complete((await api.get("/api/runs")).json()["runs"][0]["request_counts"])
+    cancel = False
+    other = web.create_app(tmp_path / "completed")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=other), base_url="http://localhost:8787") as api:
+        async with other.router.lifespan_context(other):
+            done = await start(api, config(max_requests=None).model_dump(mode="json"))
+            detail = await finished(api, done)
+            assert detail["state"] == "completed"
+            assert detail["progress"]["request_counts"]["complete"] is True
+            assert (await api.get(f"/api/runs/{done}/events")).json()["progress"]["request_counts"]["complete"] is True
+    # Metadata written by an older server carries complete counts for an interrupted run.
+    directory = tmp_path / identifier
+    meta = json.loads((directory / ".web.json").read_text())
+    counts = meta["progress"]["request_counts"]
+    assert counts["available"] is True
+    meta["progress"]["request_counts"] = {**counts, "complete": True}
+    from giraffe.storage import write_metadata
+    write_metadata(directory, meta)
+    async with browser(tmp_path) as api:
+        not_complete((await api.get(f"/api/runs/{identifier}")).json()["progress"].get("request_counts"))
+
+
 async def test_live_cli_journal_events_and_list_keep_cause_without_stop_events(tmp_path):
     import os
     import socket
@@ -483,3 +558,266 @@ def test_cli_summary_only_failure_preserves_stop_kind(tmp_path, monkeypatch, cap
     assert final["stop_kind"] == summary["stop_kind"] == meta["stop_kind"] == "user"
     assert final["abort_reason"] == summary["abort_reason"] == meta["abort_reason"] == "cancelled by user"
     assert not (directory / "report.json").exists()
+
+
+@WEB_RECOVERY_REALTIME
+async def test_interrupted_feed_poll_is_idempotent_after_disk_state_leaves_interrupted(tmp_path, monkeypatch):
+    """Normalized feed counts must not make every /events poll append another run_finished."""
+    suite = runner.run_suite
+
+    async def interrupted(config, *, progress, stop_event, **kwargs):
+        def stop(event):
+            progress(event)
+            if event["event"] == "request_started":
+                stop_event.set()
+        await suite(config, progress=stop, stop_event=stop_event, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "run_suite", interrupted)
+    app = web.create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            assert (await finished(api, identifier))["state"] == "interrupted"
+            directory = tmp_path / identifier
+            (directory / "evidence.jsonl").unlink(missing_ok=True)
+            meta = json.loads((directory / ".web.json").read_text())
+            counts = meta["progress"].get("request_counts")
+            assert counts is not None and counts["available"] is True
+            meta["state"] = "completed"
+            meta["progress"]["request_counts"] = {**counts, "complete": True}
+            from giraffe.storage import write_metadata
+            write_metadata(directory, meta)
+            first = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+            assert first["recoverable"] is False
+            polls = [(await api.get(f"/api/runs/{identifier}/events?after=0")).json() for _ in range(3)]
+    assert {poll["seq"] for poll in polls} == {first["seq"]}
+    assert [event["event"] for event in polls[-1]["events"]].count("run_finished") == \
+        [event["event"] for event in first["events"]].count("run_finished")
+
+
+@WEB_RECOVERY_REALTIME
+@pytest.mark.parametrize("stale_state", ["interrupted", "running", "stopping"])
+async def test_recovery_never_persists_complete_counts_for_interrupted_run(tmp_path, monkeypatch, stale_state):
+    from giraffe.evidence import EvidenceWriter
+    from giraffe.storage import write_metadata
+
+    suite, write = runner.run_suite, web.write_report
+
+    async def interrupted(config, *, progress, stop_event, **kwargs):
+        def stop(event):
+            progress(event)
+            if event["event"] == "request_started":
+                stop_event.set()
+        await suite(config, progress=stop, stop_event=stop_event, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "run_suite", interrupted)
+    monkeypatch.setattr(web, "write_report", lambda *args, **kwargs: write(*args, **{**kwargs, "preserve_evidence": True}))
+    monkeypatch.setattr(EvidenceWriter, "request_counts_snapshot", lambda self, counts: None)
+    async with browser(tmp_path) as api:
+        identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+        detail = await finished(api, identifier)
+    assert detail["state"] == "interrupted" and detail["recoverable"]
+    directory = tmp_path / identifier
+    assert not (directory / "report.json").exists()
+    # Metadata written by an older server carries complete counts for an interrupted run.
+    meta = json.loads((directory / ".web.json").read_text())
+    counts = meta["progress"].get("request_counts")
+    assert counts is not None and counts["available"] is True
+    meta["progress"]["request_counts"] = {**counts, "complete": True}
+    meta["state"] = stale_state
+    if stale_state != "interrupted":  # A stale owner row left by a server that died mid-run.
+        import os
+        import socket
+        meta.update(heartbeat_at="2000-01-01T00:00:00Z", owner_host=socket.gethostname(), owner_pid=os.getpid())
+    write_metadata(directory, meta)
+    async with browser(tmp_path):
+        pass  # Startup recovery rewrites the run's metadata.
+    assert (directory / "report.json").exists()
+    saved = json.loads((directory / ".web.json").read_text())
+    assert saved["state"] == "interrupted"
+    assert saved["progress"]["request_counts"]["available"] is True
+    assert saved["progress"]["request_counts"]["complete"] is False
+    assert saved["request_counts"]["available"] is True
+    assert saved["request_counts"]["complete"] is False
+
+
+@WEB_RECOVERY_REALTIME
+async def test_export_interrupted_after_complete_report_reconciles_state_and_counts(tmp_path, monkeypatch):
+    """A complete report.json saved just before export was interrupted: detail and the retained feed agree."""
+    write = web.write_report
+
+    def interrupted_export(*args, **kwargs):
+        write(*args, **{**kwargs, "preserve_evidence": True})  # interrupted before the journal is retired
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "write_report", interrupted_export)
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
+    app = web.create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            detail = await finished(api, identifier)
+            assert detail["state"] == "interrupted" and (tmp_path / identifier / "report.json").exists()
+            for counts in (detail["progress"]["request_counts"], detail["report"]["request_counts"],
+                           detail["report"]["observations"]["request_counts"]):
+                assert counts["available"] is True and counts["complete"] is False
+            before = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+            assert before["state"] == "interrupted"
+        monkeypatch.setattr(web, "write_report", write)
+        async with app.router.lifespan_context(app):  # startup recovery reconciles the saved run
+            for _ in range(500):
+                listed = next(run for run in (await api.get("/api/runs")).json()["runs"] if run["id"] == identifier)
+                if listed["state"] != "interrupted":
+                    break
+                await asyncio.sleep(.01)
+            assert listed["state"] == "completed" and listed["request_counts"]["complete"] is True
+            detail = (await api.get(f"/api/runs/{identifier}")).json()
+            assert detail["state"] == "completed"
+            assert detail["report"]["observations"]["request_counts"]["complete"] is True
+            polls = [(await api.get(f"/api/runs/{identifier}/events?after=0")).json() for _ in range(4)]
+    assert {poll["seq"] for poll in polls[1:]} == {polls[0]["seq"]}
+    for poll in polls:
+        assert poll["state"] == "completed" and poll["terminal"] is True
+        assert poll["progress"]["request_counts"]["available"] is True
+        assert poll["progress"]["request_counts"]["complete"] is True
+    raw = json.loads((tmp_path / identifier / ".web.json").read_text())
+    assert raw["state"] == "completed"
+
+
+async def _interrupt_suite(config, *, progress, stop_event, **kwargs):
+    def stop(event):
+        progress(event)
+        if event["event"] == "request_started":
+            stop_event.set()
+    await runner.run_suite(config, progress=stop, stop_event=stop_event, **kwargs)
+    raise asyncio.CancelledError
+
+
+async def _until(api, identifier, ready):
+    for _ in range(500):
+        row = next(run for run in (await api.get("/api/runs")).json()["runs"] if run["id"] == identifier)
+        if ready(row):
+            return row
+        await asyncio.sleep(.01)
+    pytest.fail(f"{identifier} never reached the expected state: {row['state']}")
+
+
+def _finishes(poll):
+    return [event["event"] for event in poll["events"]].count("run_finished")
+
+
+async def _surfaces(api, root, identifier):
+    """Every published copy of (state, error, counts completeness) for one run."""
+    row = next(run for run in (await api.get("/api/runs")).json()["runs"] if run["id"] == identifier)
+    detail = (await api.get(f"/api/runs/{identifier}")).json()
+    first = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+    again = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+    reset = (await api.get(f"/api/runs/{identifier}/events?after=1000000000")).json()
+    raw = json.loads((root / identifier / ".web.json").read_text())
+    complete = {"list": row["request_counts"]["complete"],
+                "detail.progress": detail["progress"]["request_counts"]["complete"],
+                "events": first["progress"]["request_counts"]["complete"],
+                "events.reset": reset["progress"]["request_counts"]["complete"]}
+    if detail["report"] is not None:
+        complete["detail.report"] = detail["report"]["request_counts"]["complete"]
+        complete["detail.report.observations"] = detail["report"]["observations"]["request_counts"]["complete"]
+    state = {"list": row["state"], "detail": detail["state"], "events": first["state"],
+             "events.reset": reset["state"], "raw": raw["state"]}
+    error = {"list": row["error"], "detail": detail["error"], "events": first["error"],
+             "events.reset": reset["error"], "raw": raw.get("error")}
+    return dict(state=state, error=error, complete=complete, first=first, again=again, raw=raw)
+
+
+# (path, expected state, expected completeness, retained feed)
+RECOVERY_PATHS = [
+    ("normal", "completed", True, True),
+    ("auto_recovered", "interrupted", False, True),
+    ("error_then_cli", "interrupted", False, True),
+    ("export_report_feed", "completed", True, True),
+    ("export_report_restart", "completed", True, False),
+    ("stale_running", "interrupted", False, False),
+    ("stale_stopping", "interrupted", False, False),
+]
+
+
+@WEB_RECOVERY_REALTIME
+@pytest.mark.parametrize("path,state,complete,retained", RECOVERY_PATHS, ids=[row[0] for row in RECOVERY_PATHS])
+async def test_every_surface_derives_state_and_counts_from_disk_truth(tmp_path, monkeypatch, path, state,
+                                                                       complete, retained):
+    """Recovery path x surface: list, detail, report copies, /events (feed or reset) and .web.json agree."""
+    import socket
+
+    from giraffe import cli
+    from giraffe.storage import write_metadata
+
+    write = web.write_report
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .001)
+    if path in {"auto_recovered", "error_then_cli", "stale_running", "stale_stopping"}:
+        monkeypatch.setattr(web, "run_suite", _interrupt_suite)
+        monkeypatch.setattr(web, "write_report", lambda *a, **k: write(*a, **{**k, "preserve_evidence": True}))
+    if path.startswith("export_report"):
+        def interrupted_export(*args, **kwargs):
+            write(*args, **{**kwargs, "preserve_evidence": True})
+            raise asyncio.CancelledError
+        monkeypatch.setattr(web, "write_report", interrupted_export)
+
+    app = web.create_app(tmp_path)
+    finishes_before = None
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            await finished(api, identifier)
+            (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+            if path == "normal":
+                seen = await _surfaces(api, tmp_path, identifier)
+        directory = tmp_path / identifier
+        monkeypatch.setattr(web, "write_report", lambda *a, **k: write(*a, **{**k, "preserve_evidence": True}))
+        if path.startswith("stale_"):
+            meta = json.loads((directory / ".web.json").read_text())
+            meta.update(state=path.removeprefix("stale_"), heartbeat_at="2000-01-01T00:00:00Z",
+                        owner_host=socket.gethostname(), owner_pid=os.getpid())
+            write_metadata(directory, meta)
+        if path == "error_then_cli":
+            recover = web.recover_evidence
+
+            def disk_full(*args, **kwargs):
+                raise OSError(28, "No space left on device")
+            monkeypatch.setattr(web, "recover_evidence", disk_full)
+        if path != "normal":
+            async with app.router.lifespan_context(app):  # startup recovery
+                if path == "error_then_cli":
+                    await _until(api, identifier, lambda row: row["state"] == "error")
+                    adopted = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+                    assert adopted["state"] == "error" and "disk full" in adopted["error"]
+                    finishes_before = _finishes(adopted)
+                    monkeypatch.setattr(web, "recover_evidence", recover)
+                    meta = json.loads((directory / ".web.json").read_text())
+                    meta.update(heartbeat_at="2000-01-01T00:00:00Z", owner_host="second-host")
+                    write_metadata(directory, meta)
+                    assert cli.main(["report", str(directory)]) == 0
+                else:
+                    await _until(api, identifier, lambda row: row["state"] == state and not row["recoverable"])
+                    finishes_before = _finishes((await api.get(f"/api/runs/{identifier}/events?after=0")).json())
+                if retained:
+                    seen = await _surfaces(api, tmp_path, identifier)
+    if not retained:
+        async with browser(tmp_path) as api:  # restart: a fresh server has no retained feed
+            seen = await _surfaces(api, tmp_path, identifier)
+
+    assert set(seen["state"].values()) == {state}, seen["state"]
+    assert set(seen["complete"].values()) == {complete}, seen["complete"]
+    if path in {"normal", "error_then_cli", "export_report_feed", "export_report_restart"}:
+        assert set(seen["error"].values()) == {None}, seen["error"]
+    assert seen["again"]["seq"] == seen["first"]["seq"]
+    assert _finishes(seen["again"]) == _finishes(seen["first"])
+    if retained and finishes_before is not None:
+        # One terminal delta per real disk transition, none for an unchanged poll.
+        expected = finishes_before + (1 if path == "error_then_cli" else 0)
+        assert _finishes(seen["first"]) == expected
+    if retained:
+        assert seen["first"]["reset"] is False
+    raw_counts = (seen["raw"].get("progress") or {}).get("request_counts")
+    if state == "interrupted" and raw_counts is not None:
+        assert raw_counts["complete"] is False
