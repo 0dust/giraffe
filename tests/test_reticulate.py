@@ -21,12 +21,12 @@ assert.equal(requestOutcome({}),'inconclusive');
 
 def test_mosaic_is_one_spot_per_record_with_stable_paginated_identity():
     run_render_checks(r"""
-const records=Array.from({length:245},(_,i)=>({id:'request-'+i,fixture_id:'case <'+i+'>',scenario:'bucket_c32_short_short',
+const records=Array.from({length:245},(_,i)=>({id:'request-'+i,fixture_id:'case <'+i+'>',scenario:'correctness_c32',
  status:'completed',valid:true,score:i%2===0,elapsed_ms:i}));
 let html=renderMosaic(records);
 assert.equal((html.match(/data-request=/g)||[]).length,240);
 assert.match(html,/data-request="request-0"/);assert.match(html,/data-request="request-239"/);
-assert.doesNotMatch(html,/data-request="request-240"/);assert.match(html,/Short input \/ short output · 32 at once\. Request 1 of 245/);
+assert.doesNotMatch(html,/data-request="request-240"/);assert.match(html,/Answer correctness · 32 at once\. Request 1 of 245/);
 assert.equal((html.match(/tabindex="0"/g)||[]).length,1);
 state.mosaicPage=1;html=renderMosaic(records);
 assert.equal((html.match(/data-request=/g)||[]).length,5);

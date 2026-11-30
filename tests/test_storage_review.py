@@ -96,12 +96,12 @@ def test_cli_baseline_export_is_expanded_current_schema_with_previous_mode(tmp_p
     assert main(["baseline", "save", str(source), str(destination)]) == 0
     capsys.readouterr()
     value = json.loads(destination.read_text())
-    assert value["schema_version"] == "5"
+    assert value["schema_version"] == "6"
     assert "inputs" not in value and "report_format" not in value
     assert all("input_ref" not in row and "messages" in row["evaluation"] for row in value["requests"])
     assert destination.stat().st_mode & 0o777 == 0o644
     assert destination.stat().st_ino != (source / "report.json").stat().st_ino
-    assert json.loads((source / "report.json").read_text())["schema_version"] == "5"
+    assert json.loads((source / "report.json").read_text())["schema_version"] == "6"
 
 
 @pytest.mark.parametrize("fault", ["link_publish", "copy_write", "invalid_source", "validation_error"])
@@ -365,21 +365,6 @@ def test_default_runs_root_cleanup_does_not_adopt_cwd(tmp_path, monkeypatch, cap
     assert result["auto_cleanup"]["deleted"] == ["old"]
     assert (tmp_path / "other-project" / "report.json").is_file()
     assert (tmp_path / "runs" / "new" / "report.json").is_file()
-
-
-def test_managed_baseline_upgrades_unversioned_format_two_without_changing_source(tmp_path):
-    from giraffe.reporting import save_baseline_report
-
-    path, _ = write_report(synthetic_report(3, 10, "all"), tmp_path / "old")
-    raw = json.loads(path.read_text())
-    raw["schema_version"] = "2"  # Earlier PR #46 report format before the review fix.
-    path.write_text(json.dumps(raw, separators=(",", ":")))
-    original = path.read_bytes()
-    baseline = tmp_path / ".baselines" / "chosen" / "report.json"
-    save_baseline_report(path, baseline)
-    assert json.loads(baseline.read_text())["schema_version"] == "5"
-    assert path.read_bytes() == original
-    assert load_report(path).requests == load_report(baseline).requests
 
 
 def test_recovery_does_not_adopt_foreign_state_file(tmp_path):

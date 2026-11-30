@@ -183,11 +183,10 @@ def test_ui_rejects_invalid_port_before_starting_server(capsys):
     assert "Port must be" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("command", ["ui", "web"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
-    tmp_path, monkeypatch, capsys, legacy, command, interrupted,
+    tmp_path, monkeypatch, capsys, command, interrupted,
 ):
     import uvicorn
     import giraffe.web
@@ -195,7 +194,7 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
     config = tmp_path / "ui.yaml"
     config.write_text(json.dumps({"targets": [{"name": "local", "url": "http://localhost",
                                              "model": "tiny", "restart_command": ["false"]}],
-                                  "restart_target": "local", **({"checks": ["buckets"], "buckets": {"samples_per_bucket": 7}} if legacy else {"config_version": 2})}))
+                                  "restart_target": "local", "config_version": 2}))
     captured = {}
 
     def create_app(**kwargs):
@@ -242,10 +241,7 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
     assert not output.err
     assert captured["defaults"]["restart_target"] is None
     assert captured["defaults"]["targets"][0]["restart_command"] == ["false"]
-    if legacy:
-        assert any("samples_per_bucket=7" in note for note in captured["migration_notes"])
-    else:
-        assert captured["migration_notes"] == []
+    assert captured["migration_notes"] == []
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
@@ -514,7 +510,7 @@ def test_run_banner_distinguishes_default_and_effective_load_timeout(tmp_path, c
                  "--output", str(tmp_path)]) == 0
     stderr = capsys.readouterr().err
     assert "Requests   1s timeout · 128 output tokens max (checks override some values)" in stderr
-    assert "Timeouts   load/primary 300s (saved requests may override these)" in stderr
+    assert "Timeouts   load 300s (saved requests may override these)" in stderr
 
 
 def operator_pack():

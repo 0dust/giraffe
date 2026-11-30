@@ -896,7 +896,10 @@ def _report(path: Path) -> RunReport:
     except ValidationError as exc:
         if schema := next((item["msg"] for item in exc.errors(include_url=False) if item["type"] == "report_schema"), None):
             raise HTTPException(410, schema) from exc
-        raise HTTPException(404, "Report unavailable or unreadable") from exc
+        message = "Report unavailable or unreadable"
+        if "SHA-256 mismatch" in str(exc):
+            message += ": saved input SHA-256 mismatch"
+        raise HTTPException(404, message) from exc
     except (OSError, ValueError) as exc:
         message = "Report unavailable or unreadable"
         if "SHA-256 mismatch" in str(exc):

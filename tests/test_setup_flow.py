@@ -185,7 +185,7 @@ for (const key of ['name','url','model','api_key_env']) values.set(`judge_0_${ke
 for (const key of ['concurrency','request_timeout_seconds','max_duration_seconds','max_output_tokens']) {
   values.set(`judging_${key}`,String(preset.judging[key]));
 }
-let configured = setup.configureTests(preset,values,checks,preset.traffic);
+let configured = setup.configureTests(preset,values,checks);
 configured = setup.configureLoadTest(configured,values,defaults);
 configured = setup.configureJudging(configured,values);
 configured = setup.configureSetupLoad(configured,'concurrent');
@@ -236,7 +236,7 @@ source.load_test = structuredClone(defaults);source.load_test.patterns.concurren
 const before = structuredClone(source);
 const concurrent = setup.applySetupPreset(source,'concurrent',defaults);
 assert.equal(concurrent.concurrency,16);
-const captured = setup.configureTests(concurrent,valuesFor(concurrent),checks,source.traffic);
+const captured = setup.configureTests(concurrent,valuesFor(concurrent),checks);
 assert.deepEqual(captured.test_options,source.test_options);
 assert.deepEqual(source,before);
 const answers = setup.applySetupPreset(captured,'answers',defaults);
@@ -245,7 +245,7 @@ answers.samples = 9;
 answers.limits.min_correctness = 0.9;
 answers.limits.latency_ms = 2000;
 answers.limits.first_output_ms = 500;
-const configured = setup.configureTests(answers,valuesFor(answers),checks,source.traffic);
+const configured = setup.configureTests(answers,valuesFor(answers),checks);
 assert.deepEqual(configured.test_options,source.test_options);
 assert.equal(setup.optionValue(configured,checks.find(check => check.id === 'correctness'),'concurrency'),8);
 assert.equal(setup.limitValue(configured,checks.find(check => check.id === 'generation'),'stream_gap_ms'),null);
@@ -279,13 +279,13 @@ values.set('traffic_mode','default');
 values.set('test_correctness_samples','');
 values.set('test_mode_generation','default');
 values.set('test_mode_json','custom');
-const configured = setup.configureTests(source,values,checks,source.traffic);
+const configured = setup.configureTests(source,values,checks);
 assert.deepEqual(configured.test_options.correctness,{concurrency:8});
 assert.equal(configured.test_options.generation,undefined);
 assert.equal(configured.test_options.json,undefined);
 assert.deepEqual(configured.test_options.recovery,{sustained_seconds:2});
 values.set('test_mode_correctness','default');
-assert.equal(setup.configureTests(configured,values,checks,source.traffic).test_options.correctness,undefined);
+assert.equal(setup.configureTests(configured,values,checks).test_options.correctness,undefined);
 """)
 
 

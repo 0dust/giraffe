@@ -95,7 +95,7 @@ def test_check_phase_vocabulary_and_docs():
         "inference": {"inference", "judging", "done"},
         "judging": {"judging", "done"}, "done": {"done"},
     }
-    assert states.JUDGED_CHECKS == frozenset({"correctness", "capacity", "load"})
+    assert states.JUDGED_CHECKS == frozenset({"correctness", "load"})
     section = (ROOT / "docs" / "states.md").read_text().split("## Check phases\n", 1)[1].split("\n## ", 1)[0]
     for phase in states.CHECK_PHASES:
         assert f"`{phase}`" in section

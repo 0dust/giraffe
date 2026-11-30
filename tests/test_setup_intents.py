@@ -22,7 +22,7 @@ function reset(){
   for(const key of Object.keys(nodes))delete nodes[key];
   state.config=clone(initialConfig);state.config.targets[0].model='current-model';
   const saved=clone(initialConfig);saved.targets[0].model='saved-model';
-  state.detail={id:'saved',report:{manifest:{config:saved,config_migration_warnings:[]}},baseline_id:'saved-parent'};
+  state.detail={id:'saved',report:{manifest:{config:saved}},baseline_id:'saved-parent'};
   state.baselines=[{id:'saved-baseline',run_id:'saved'}];
   state.prefillBaseline='current-baseline';state.setupStep=3;state.focusSetupOnEntry=true;
   state.migrationNotes=['initial-note'];state.gatewayAccessDraft={};

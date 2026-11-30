@@ -217,39 +217,30 @@ assert.equal(value.comparison_summary.rows.find(row=>row.evidence_id===expected.
 """, dom=True)
 
 
-@pytest.mark.parametrize("evidence", ["traffic", "load", "load_no_points"])
-def test_comparison_summary_opens_exact_target_for_traffic_and_load_evidence(evidence):
+@pytest.mark.parametrize("evidence", ["load", "load_no_points"])
+def test_comparison_summary_opens_exact_target_for_load_evidence(evidence):
     from giraffe.web import _api_report
     from tests.test_reporting import make_report
     from tests.test_ui_report_tabs import PERFORMANCE
 
     value = make_report()
     target = {"target": "loaded"}
-    if evidence == "traffic":
-        target["traffic_capacity"] = {
-            "status": "fail", "reason": "Loaded target lost accepted arrival rate.",
-            "baseline_highest_acceptable_rate_rps": 5, "current_highest_acceptable_rate_rps": 2,
-            "delta_rps": -3,
-        }
-        expected_id = "results-comparison-traffic-1"
-    else:
-        point = {"type": "combinations", "shape": "short_short", "pattern": "concurrent", "bursts": False}
-        target["traffic_capacity"] = {}
-        target["comparisons"] = [{"check": "correctness", "scenario": "warm", "metric": "latency_ms",
-            "baseline": 10, "current": 10, "status": "pass",
-            "output_work": {"current": {}, "baseline": {"valid_completions": 8}}}]
-        target["load_test"] = {"status": "fail", "points": [
-            {"status": "pass", "acceptance_change": "unchanged_accepted",
-             "baseline": {**point, "level": 1, "status": "pass"},
-             "current": {**point, "level": 1, "status": "pass"}},
-            {"status": "fail", "acceptance_change": "lost", "reason": "Loaded target lost concurrency 2.",
-             "baseline": {**point, "level": 2, "status": "pass"},
-             "current": {**point, "level": 2, "status": "fail"}},
-        ]}
-        expected_id = "results-comparison-load-1-1"
-        if evidence == "load_no_points":
-            target["load_test"] = {"status": "inconclusive", "reason": "Loaded target lost measurement coverage."}
-            expected_id = "results-comparison-load-1"
+    point = {"type": "combinations", "shape": "short_short", "pattern": "concurrent", "bursts": False}
+    target["comparisons"] = [{"check": "correctness", "scenario": "warm", "metric": "latency_ms",
+        "baseline": 10, "current": 10, "status": "pass",
+        "output_work": {"current": {}, "baseline": {"valid_completions": 8}}}]
+    target["load_test"] = {"status": "fail", "points": [
+        {"status": "pass", "acceptance_change": "unchanged_accepted",
+         "baseline": {**point, "level": 1, "status": "pass"},
+         "current": {**point, "level": 1, "status": "pass"}},
+        {"status": "fail", "acceptance_change": "lost", "reason": "Loaded target lost concurrency 2.",
+         "baseline": {**point, "level": 2, "status": "pass"},
+         "current": {**point, "level": 2, "status": "fail"}},
+    ]}
+    expected_id = "results-comparison-load-1-1"
+    if evidence == "load_no_points":
+        target["load_test"] = {"status": "inconclusive", "reason": "Loaded target lost measurement coverage."}
+        expected_id = "results-comparison-load-1"
     value.baseline = {"run_id": "reference", "status": "fail", "targets": [
         {"target": "other", "comparisons": [{"check": "correctness", "metric": "correctness_rate",
             "baseline": 1, "current": 1, "status": "pass"}]}, target,
@@ -433,12 +424,11 @@ assert.equal(shortReason(value).rest,'Third sentence.');
 """)
 
 
-def test_arrival_comparison_uses_request_rate_units_and_names_nested_load_points():
+def test_load_comparison_names_nested_load_points():
     run_render_checks(r"""
 const point={type:'combinations',shape:'short_short',pattern:'concurrent',level:2,status:'pass'};
-const value=report([check('load','fail')],{baseline:{run_id:'old',status:'fail',targets:[{target:'local',traffic_capacity:{status:'fail',baseline_highest_acceptable_rate_rps:5,current_highest_acceptable_rate_rps:4,reason:'Lost accepted rate.'},load_test:{points:[{baseline:point,current:{...point,status:'fail'},status:'fail',reason:'Lost acceptable load.'}]}}]}});
+const value=report([check('load','fail')],{baseline:{run_id:'old',status:'fail',targets:[{target:'local',load_test:{points:[{baseline:point,current:{...point,status:'fail'},status:'fail',reason:'Lost acceptable load.'}]}}]}});
 state.detail={id:'current',report:value};const html=renderComparison(value);
-assert.match(html,/5 req\/s/);assert.match(html,/4 req\/s/);assert.doesNotMatch(html,/500%|400%/);
 assert.match(html,/maintained concurrency 2/);assert.match(html,/Short input/);
 """)
 

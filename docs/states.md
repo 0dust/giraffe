@@ -107,7 +107,6 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `multi_user_policy_differs` | `not_comparable` | Multi-user summary or window policy differs. |
 | `cancellation_grading_differs` | `not_comparable` | Cancellation verdict definitions differ. |
 | `fixture_pack_differs` | `not_comparable` | Fixture pack identity differs. |
-| `workload_format_changed` | `not_comparable` | Concurrent workloads use different report formats. |
 | `target_absent` | `not_comparable` | Target is absent from the baseline. |
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
 | `gateway_access_transport_differs` | `not_comparable` | Gateway access transport settings differ. |
@@ -147,7 +146,7 @@ These preserve the existing acceptance comparison independently of comparability
 | `done` | No work remains for this check. | `done` |
 
 Every configured check starts in `inference` for each target. When inference finishes,
-`correctness`, `capacity`, and `load` enter `judging` if the request pack contains
+`correctness` and `load` enter `judging` if the request pack contains
 judge-scored specs and judging is still pending. Other checks go directly to `done`.
 After judging, all checks become `done`.
 

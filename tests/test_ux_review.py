@@ -16,7 +16,7 @@ def configuration(**overrides):
 @pytest.mark.parametrize("config,kind", [
     (configuration(checks=["access", "correctness"]), "exact"),
     (configuration(checks=["load"], request_source="request_pack",request_pack={"version":1,"cases":[{"fixture_id":"one","messages":[{"role":"user","content":"Question"}],"scorer":"exact","expected":"Answer"}]},load_test={"patterns":{"concurrent":{"enabled":False},"poisson":{"enabled":True},"rates":[1,2]},"schedule":{"duration_seconds":1}}), "estimate"),
-    (configuration(checks=["load"], concurrency=2, load_test={"patterns": {"concurrent": {"levels": [1, 2]}}}), "bounded"),
+    (configuration(checks=["load"], concurrency=2, load_test={"patterns": {"concurrent": {"levels": [1, 2]}, "constant": {"enabled": False}}}), "bounded"),
 ])
 def test_visible_traffic_keeps_count_certainty_and_limits(config, kind):
     plan = request_plan(config)
