@@ -18,7 +18,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, f
 
 from . import __version__
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
-                   MAX_PENDING_ARRIVALS, MAX_TRAFFIC_RATE, MAX_ARRIVAL_RATE, MAX_STAGES,
+                   MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
                    MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
@@ -49,23 +49,12 @@ CHECK_NAMES = {
     "consistency": "Answer consistency",
     "tools": "Tool-call correctness",
 }
-LEGACY_CONCURRENT_LOAD_CHECKS = {
-    "fairness": "streaming_fairness",
-    "buckets": "size_matrix",
-    "mixed": "mixed_interference",
-    "token_stress": "token_stress",
-}
-LOAD_CHECK_ALIASES = dict.fromkeys((*LEGACY_CONCURRENT_LOAD_CHECKS, "concurrency", "capacity", "arrivals"), "load")
 CATALOGUE_NAMES = INTERNAL_CHECK_NAMES = CHECK_NAMES
 # These checks compare their own declared workload and evidence.
 SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attribution", "gateway_policy"})
 CORE_CHECKS = ("access", "serving", "first_output", "generation", "load", "context",
                "correctness", "json", "cancellation", "recovery", "gpu", "scale_down")
 DEFAULT_CHECKS = ("access", "serving", "correctness", "first_output")
-# Saved pre-v2 files with no selection retain their historical workload.
-_LEGACY_DEFAULT_CHECKS = ("access", "serving", "first_output", "generation", "load",
-                          "context", "correctness", "cancellation", "recovery")
-
 SESSION_REPEAT_PROMPT = "Repeat exactly the above answer."
 
 
@@ -78,44 +67,36 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "5"
-SUPPORTED_SCHEMAS = frozenset({"2", "3", "4", CURRENT_SCHEMA})
+CURRENT_SCHEMA = "6"
+SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
+# Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5"})
+
+
+def _schema_text(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value
+    # Schema integers are tiny; skip str() on huge ones (it raises past Python's digit limit).
+    return str(value) if type(value) is int and -10 ** 6 < value < 10 ** 6 else None
 
 
 def is_supported_schema(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (str, int)) and str(value) in SUPPORTED_SCHEMAS
+    return _schema_text(value) in SUPPORTED_SCHEMAS
 
 
-def _migrate_report_v2(value: dict) -> dict:
-    return {**value, "schema_version": "3"}
-
-
-def _migrate_report_v3(value: dict) -> dict:
-    # Pre-v4 Phase-A performance blocks were display caches. Rebuild them
-    # from requests with the current availability explanations.
-    value = {**value, "schema_version": CURRENT_SCHEMA}
-    value.pop("performance", None)
-    return value
-
-
-def _migrate_report_v4(value: dict) -> dict:
-    # Availability explanations are derived from the retained request evidence.
-    value = {**value, "schema_version": CURRENT_SCHEMA}
-    value.pop("performance", None)
-    return value
-
-
-REPORT_MIGRATIONS = {"2": _migrate_report_v2, "3": _migrate_report_v3, "4": _migrate_report_v4}
-
-
-def migrate_report(value: dict) -> dict:
-    version = value.get("schema_version", CURRENT_SCHEMA)
-    if not is_supported_schema(version):
-        raise ValueError(f"Unsupported report schema version: {version}")
-    value = {**value, "schema_version": str(version)}
-    while value["schema_version"] in REPORT_MIGRATIONS:
-        value = REPORT_MIGRATIONS[value["schema_version"]](value)
-    return value
+def report_schema_error(value: Any) -> str | None:
+    """Reports from other schemas are not migrated; older runs must be rerun."""
+    if is_supported_schema(value):
+        return None
+    if _schema_text(value) in EARLIER_SCHEMAS:
+        return f"This run was saved by an older Giraffe (report schema {value}); rerun it."
+    try:
+        shown = str(value)
+    except (ValueError, RecursionError):  # Oversized integer or deeply nested value.
+        shown = "an oversized integer"
+    if len(shown) > 32:
+        shown = shown[:32] + "…"
+    return f"Unsupported report schema version: {shown}"
 
 
 class CleanupCriteria(Model):
@@ -152,18 +133,6 @@ class Deployment(Model):
     ] | None = None
 
 
-class Arrival(Model):
-    mode: Literal["steady", "burst"] = "steady"
-    requests: int = Field(default=8, ge=2, le=MAX_ARRIVAL_REQUESTS)
-    requests_per_second: float = Field(default=1, gt=0, le=MAX_ARRIVAL_RATE)
-    burst_size: int = Field(default=2, ge=1, le=MAX_BURST_SIZE)
-    max_in_flight: int | None = Field(default=None, ge=1, le=MAX_SIMULTANEOUS_REQUESTS)
-    interval_seconds: float = Field(default=1, gt=0)
-    max_pending: int = Field(default=4, ge=1, le=MAX_PENDING_ARRIVALS)
-    max_client_wait_ms: float = Field(default=50, ge=0)
-    seed: int = 0
-
-
 class Prefix(Model):
     prefix_chars: int = Field(default=8192, ge=32, le=65536)
     repeats: int = Field(default=6, ge=2, le=100)
@@ -197,9 +166,7 @@ class DataProfile(Model):
     long: LoadSize = Field(default_factory=lambda: LoadSize(input_tokens=2048, output_tokens=128))
 
     @model_validator(mode="after")
-    def ordered(self, info: ValidationInfo):
-        if info.context and not info.context.get("active_load", True):
-            return self
+    def ordered(self):
         for field in ("input_tokens", "output_tokens"):
             for previous, size in zip(SIZES, SIZES[1:]):
                 if getattr(getattr(self, size), field) < getattr(getattr(self, previous), field):
@@ -220,103 +187,19 @@ class LoadCombinations(Model):
         return values
 
     @model_validator(mode="after")
-    def nonempty(self, info: ValidationInfo):
-        if info.context and not info.context.get("active_load", True):
-            return self
+    def nonempty(self):
         if self.enabled and not self.selected:
             load_validation_error(["selected"], "Select at least one input/output combination.")
         return self
 
 
-class LoadMixed(Model):
-    enabled: bool = True
-    shares: dict[str, float] = Field(default_factory=lambda: {"short_short": 60, "long_short": 20, "short_long": 20})
-    seed: int | None = Field(default=None, ge=0, le=2**53 - 1)
-
-    @field_validator("shares")
-    @classmethod
-    def valid_shares(cls, values):
-        if set(values) - set(SHAPES) or any(not 0 <= v <= 100 for v in values.values()):
-            raise ValueError("Share of requests must be between 0 and 100% for the nine input/output combinations.")
-        return values
-
-    @model_validator(mode="after")
-    def total(self, info: ValidationInfo):
-        if info.context and not info.context.get("active_load", True):
-            return self
-        if self.enabled and not math.isclose(sum(self.shares.values()), 100, abs_tol=1e-6, rel_tol=0):
-            shape = next((shape for shape in SHAPES if self.shares.get(shape, 0)), SHAPES[0])
-            load_validation_error([f"shares.{shape}"], "Share of requests must total 100%.")
-        return self
-
-
-class LoadInterference(Model):
-    enabled: bool = False
-    trigger: Literal["first_output", "after_chunks"] = "first_output"
-    trigger_chunks: StrictInt = Field(default=5, ge=1, le=1000)
-    max_slowdown: float | None = Field(default=1.5, gt=1)
-
-
-class LoadStress(Model):
-    enabled: bool = False
-    large_input: bool = True
-    large_output: bool = True
-    min_output_percent: float = Field(default=80, ge=1, le=100)
-
-    @model_validator(mode="after")
-    def cases(self, info: ValidationInfo):
-        if info.context and not info.context.get("active_load", True):
-            return self
-        if self.enabled and not (self.large_input or self.large_output):
-            load_validation_error(["large_input"], "Select at least one stress workload.")
-        return self
-
-
-class LoadSchedule(Model):
-    levels: list[Annotated[StrictInt, Field(ge=1, le=MAX_SIMULTANEOUS_REQUESTS)]] = Field(default_factory=lambda: [1, 4], min_length=1, max_length=MAX_STAGES)
-    duration_seconds: StrictInt = Field(default=15, ge=1, le=MAX_STAGE_SECONDS)
-
-    @field_validator("levels")
-    @classmethod
-    def valid_levels(cls, values):
-        if len(values) != len(set(values)) or any(not 1 <= v <= MAX_SIMULTANEOUS_REQUESTS for v in values):
-            raise ValueError(f"Concurrency levels must be distinct whole numbers from 1 to {MAX_SIMULTANEOUS_REQUESTS}.")
-        return sorted(values)
-
-
-class LoadPassCriteria(Model):
-    first_output_p95_ms: StrictInt | None = Field(default=None, ge=1)
-    response_p95_ms: StrictInt | None = Field(default=None, ge=1)
-    max_error_percent: float = Field(default=0, ge=0, le=100)
-    min_correct_percent: float = Field(default=100, ge=0, le=100)
-    min_valid_responses: StrictInt = Field(default=5, ge=2)
-
-
-class ConcurrentLoad(Model):
-    profile: DataProfile = Field(default_factory=DataProfile)
-    combinations: LoadCombinations = Field(default_factory=LoadCombinations)
-    mixed: LoadMixed = Field(default_factory=LoadMixed)
-    interference: LoadInterference = Field(default_factory=LoadInterference)
-    stress: LoadStress = Field(default_factory=LoadStress)
-    schedule: LoadSchedule = Field(default_factory=LoadSchedule)
-    pass_criteria: LoadPassCriteria = Field(default_factory=LoadPassCriteria)
-    input_token_tolerance: float = Field(default=.1, ge=0, lt=.5)
-    calibration_attempts: StrictInt = Field(default=3, ge=1, le=5)
-
-
-# Issue #45: workload selection and traffic are independent. Legacy models above
-# remain importable for decoding saved inputs; execution uses only LoadTest.
 class LoadTestProfile(DataProfile):
     short: LoadSize = Field(default_factory=lambda: LoadSize(input_tokens=128, output_tokens=64))
     medium: LoadSize = Field(default_factory=lambda: LoadSize(input_tokens=512, output_tokens=256))
     long: LoadSize = Field(default_factory=lambda: LoadSize(input_tokens=2048, output_tokens=512))
 
     @model_validator(mode="after")
-    def strictly_increasing(self, info: ValidationInfo):
-        # Saved token ceilings could collapse two or three profile sizes. Keep
-        # those imported targets readable without weakening the new editor.
-        if info.context and info.context.get("legacy_load_source"):
-            return self
+    def strictly_increasing(self):
         for field in ("input_tokens", "output_tokens"):
             for previous, size in zip(SIZES, SIZES[1:]):
                 if getattr(getattr(self, size), field) <= getattr(getattr(self, previous), field):
@@ -439,23 +322,12 @@ class ResponseCriteria(Model):
 
 
 class LoadTestSettings(Model):
-    legacy_source: Literal["concurrency", "capacity", "arrivals"] | None = Field(
-        default=None, description="Imported schedule provenance; preserves legacy truncation and clamped profile targets.")
     profile: LoadTestProfile = Field(default_factory=LoadTestProfile)
     workloads: LoadWorkloads = Field(default_factory=LoadWorkloads)
     patterns: LoadPatterns = Field(default_factory=LoadPatterns)
     schedule: LoadWindow = Field(default_factory=LoadWindow)
     request_timeout_seconds: float = Field(default=300, gt=0)
     pass_criteria: ResponseCriteria = Field(default_factory=ResponseCriteria)
-
-    @field_validator("profile", mode="plain", json_schema_input_type=LoadTestProfile)
-    @classmethod
-    def imported_profile(cls, value, info: ValidationInfo):
-        return LoadTestProfile.model_validate(value, context={"legacy_load_source": info.data.get("legacy_source")})
-
-    @field_serializer("profile")
-    def serialize_profile(self, value) -> dict[str, Any]:
-        return value.model_dump()
 
     @model_validator(mode="before")
     @classmethod
@@ -489,63 +361,6 @@ class LoadTestSettings(Model):
         return self
 
 
-class MigratedLoadTest(Model):
-    source: Literal["concurrency", "capacity", "arrivals"]
-    settings: LoadTestSettings
-
-
-class LoadTest(LoadTestSettings):
-    # Independent legacy schedules cannot be represented by one shared duration
-    # or profile. Preserve additional tests explicitly rather than blending them.
-    migrated_tests: list[MigratedLoadTest] = Field(default_factory=list, max_length=3)
-
-
-def _validated_migration_input(value):
-    """Validate fields migrations inspect using the canonical model contract.
-
-    Compatibility migration runs before model validation at HTTP/CLI boundaries.
-    Preserve field locations and Pydantic's accepted Python collection inputs,
-    without treating arbitrary raw values as iterable or hashable check ids.
-    """
-    if not isinstance(value, dict):
-        return value
-    validated, errors = {}, []
-    for name, adapter in _MIGRATION_INPUT_ADAPTERS.items():
-        if name not in value:
-            continue
-        try:
-            validated[name] = adapter.validate_python(value[name])
-        except ValidationError as error:
-            errors.extend({**item, "loc": (name, *item["loc"])}
-                          for item in error.errors(include_url=False))
-    if errors:
-        raise ValidationError.from_exception_data("RunConfig", errors, hide_input=True)
-    return {**value, **validated}
-
-
-class MigrationWarning(TypedDict):
-    msg: str
-    removed_check: str | None
-
-
-def merge_migration_warnings(*groups: list[MigrationWarning]) -> list[MigrationWarning]:
-    result = []
-    for group in groups:
-        for warning in group:
-            if warning not in result:
-                result.append(warning)
-    return result
-
-
-def _finish_migration_warnings(value: dict, warnings: list[MigrationWarning]) -> list[MigrationWarning]:
-    names = list(dict.fromkeys(CHECK_NAMES.get(LOAD_CHECK_ALIASES.get(check, check), check) for check in value.get("checks", [])))
-    remaining = " and ".join([", ".join(names[:-1]), names[-1]]) if len(names) > 1 else "".join(names)
-    for warning in warnings:
-        if warning["removed_check"] and remaining:
-            warning["msg"] += f" Only {remaining} will run."
-    return warnings
-
-
 def migrate_removed_restart_script(value):
     """Drop removed script settings without turning saved data into commands."""
     if not isinstance(value, dict):
@@ -575,394 +390,6 @@ def migrate_removed_restart_script(value):
     return value, notes
 
 
-def migrate_load_test(value):
-    """Preserve legacy traffic as separate tests and explain changed semantics."""
-    value = _validated_migration_input(value)
-    if not isinstance(value, dict):
-        return value, [], []
-    value = deepcopy(value)
-    notes, warnings, earlier_warnings = [], [], []
-    old_checks = list(value.get("checks", []))
-    older = set(LEGACY_CONCURRENT_LOAD_CHECKS).intersection(old_checks)
-    if older or value.get("concurrent_workloads") is not None or value.get("buckets") is not None:
-        value, earlier_notes, earlier_warnings = migrate_concurrent_load(value)
-        notes.extend(earlier_notes)
-        old_checks = list(value.get("checks", []))
-    selected = [c for c in old_checks if c in {"concurrency", "capacity", "arrivals"}]
-    if "checks" not in value and value.get("arrivals"):
-        selected.append("arrivals")
-    if not selected:
-        return value, notes, merge_migration_warnings(earlier_warnings, _finish_migration_warnings(value, warnings))
-    converted = []
-    options = value.get("test_options") or {}
-    def plain(v):
-        return v.model_dump(exclude_unset=True) if isinstance(v, BaseModel) else v or {}
-    def validate_legacy(model, raw, prefix):
-        try:
-            return model.model_validate(raw)
-        except ValidationError as error:
-            details = []
-            for item in error.errors(include_url=False):
-                context = dict(item.get("ctx") or {})
-                if context.get("fields"):
-                    context["fields"] = [field if field.startswith(prefix + ".") else prefix + "." + field
-                                         for field in context["fields"]]
-                details.append({"type": PydanticCustomError(item["type"], item["msg"], context),
-                                "loc": (prefix, *item["loc"]), "input": item.get("input")})
-            raise ValidationError.from_exception_data("Legacy load configuration", details) from None
-    timeout = value.get("request_timeout_seconds", 300)
-    for check in dict.fromkeys(selected):
-        settings = LoadTestSettings().model_dump()
-        settings["legacy_source"] = check
-        w, patterns = settings["workloads"], settings["patterns"]
-        for k in w:
-            w[k]["enabled"] = False
-        for k in ("concurrent", "constant", "poisson", "bursts"):
-            patterns[k]["enabled"] = False
-        own = plain(options.get(check))
-        settings["request_timeout_seconds"] = own.get("request_timeout_seconds") or timeout
-        if check == "concurrency":
-            old_input = plain(value.get("concurrent_load"))
-            explicit_levels = "levels" in plain(old_input.get("schedule"))
-            if isinstance(old_input.get("profile"), dict):
-                defaults = DataProfile().model_dump()
-                old_input["profile"] = {size: {**defaults.get(size, {}), **dimensions}
-                    if isinstance(dimensions, dict) else dimensions
-                    for size, dimensions in old_input["profile"].items()}
-            old = validate_legacy(ConcurrentLoad, old_input, "concurrent_load").model_dump()
-            settings["profile"] = old["profile"]
-            w["combinations"] = old["combinations"]
-            shares = old["mixed"]["shares"]
-            w["mixed"].update(enabled=old["mixed"]["enabled"], selected=[s for s,v in shares.items() if v > 0], share_mode="custom", shares=shares)
-            if w["mixed"]["enabled"] and len(w["mixed"]["selected"]) < 2:
-                w["mixed"]["enabled"] = False
-                warnings.append({"msg": "Legacy one-shape mixed workload disabled; mixed traffic requires at least two request shapes.", "removed_check": None})
-            w["interference"].update(enabled=old["interference"]["enabled"], trigger="after_five_chunks" if old["interference"]["trigger"] == "after_chunks" else "streaming_started", max_slowdown=old["interference"]["max_slowdown"] or 1.5)
-            w["stress"].update(enabled=old["stress"]["enabled"], cases=(["long_short"] if old["stress"]["large_input"] else []) + (["short_long"] if old["stress"]["large_output"] else []), min_output_percent=old["stress"]["min_output_percent"])
-            if not any(workload["enabled"] for workload in w.values()):
-                if not warnings:
-                    warnings.append({"msg": "Load test won't run: no imported load workload is enabled.", "removed_check": None})
-                old_checks = [c for c in old_checks if c != check]
-                if not any(c in {"load", "capacity", "arrivals"} for c in old_checks):
-                    for warning in warnings:
-                        warning["removed_check"] = "load"
-                continue
-            patterns["concurrent"].update(enabled=True, levels=old["schedule"]["levels"])
-            if not explicit_levels:
-                patterns["concurrent"].pop("levels", None)
-            patterns["poisson"]["seed"] = old["mixed"]["seed"] if old["mixed"]["seed"] is not None else 42
-            settings["schedule"]["duration_seconds"] = old["schedule"]["duration_seconds"]
-            settings["pass_criteria"].update({k: v for k,v in old["pass_criteria"].items() if k in settings["pass_criteria"]})
-            if old["input_token_tolerance"] != .1 or old["calibration_attempts"] != 3:
-                notes.append(f"Legacy input_token_tolerance={old['input_token_tolerance']} and calibration_attempts={old['calibration_attempts']} are replaced by bounded local tokenization with 0.1 tolerance. No inference requests are used for prompt sizing.")
-            notes.append("Concurrent load migrated to Load test. Existing per-test request timeout is preserved; outstanding requests finish under that timeout. Old p95 limits were not converted to per-response limits; new per-response defaults (2,000 ms first answer / 30,000 ms completion) apply. Review per-response criteria. Old mixed seed is now the shared schedule/mix seed; interference uses full baseline/probe windows and a five-chunk trigger.")
-        elif check == "capacity":
-            old = validate_legacy(TrafficConfig, plain(value.get("traffic")), "traffic")
-            patterns["poisson" if old.arrival == "poisson" else "constant"]["enabled"] = True
-            patterns["rates"], patterns["poisson"]["seed"] = old.rates, old.seed
-            settings["schedule"].update(duration_seconds=math.ceil(old.duration_seconds))
-            shares = {"short_short": old.mix.short*100, "long_short": old.mix.long_input*100, "short_long": old.mix.long_output*100}
-            shapes = [s for s,v in shares.items() if v > 0]
-            if len(shapes) == 1:
-                w["combinations"].update(enabled=True, selected=shapes)
-            else:
-                # Decimal-safe normalization makes the persisted shares sum exactly 100.
-                shares[shapes[-1]] = float(Decimal(100)-sum(Decimal(str(shares[s])) for s in shapes[:-1]))
-                w["mixed"].update(enabled=True, selected=shapes, share_mode="custom", shares=shares)
-            notes.append(f"Capacity traffic migrated as an independent {old.arrival} test with the equivalent short/long-input/long-output request shares. long_input_chars={old.long_input_chars} and long_output_words={old.long_output_words} were not converted into tokens; review the explicit data profile. max_in_flight dropped: Run limits concurrency ceiling now governs admission. Fractional durations round up to whole seconds.")
-        else:
-            old = validate_legacy(Arrival, plain(value.get("arrivals")), "arrivals")
-            w["combinations"].update(enabled=True, selected=["short_short"])
-            patterns["poisson"]["seed"] = max(0, old.seed)
-            if old.mode == "steady":
-                patterns["constant"]["enabled"] = True
-                patterns["rates"] = [old.requests_per_second]
-                duration = old.requests / old.requests_per_second
-            else:
-                patterns["bursts"].update(enabled=True, size=old.burst_size, first_seconds=0, gap_seconds=old.interval_seconds)
-                duration = math.ceil(old.requests / old.burst_size)*old.interval_seconds
-            settings["schedule"]["duration_seconds"] = max(1, math.ceil(duration))
-            notes.append(f"Legacy arrivals migrated as a separate {old.mode} test; requests={old.requests} became duration={settings['schedule']['duration_seconds']} seconds (rounded up; final bursts may contain more requests). max_pending and max_in_flight dropped: there is no pending queue; full client slots are local drops under the run ceiling.")
-        # Preserve old common per-response limits where they already had these semantics.
-        if check != "concurrency":
-            limits = {**Limits().model_dump(), **plain(value.get("limits")), **plain(own.get("limits"))}
-            for old_key,new_key in {"first_output_ms":"max_first_answer_ms", "latency_ms":"max_completion_ms", "stream_gap_ms":"max_stream_pause_ms", "min_output_tokens_per_second":"min_generation_tokens_per_second", "min_samples":"min_valid_responses"}.items():
-                if old_key in limits:
-                    settings["pass_criteria"][new_key] = limits[old_key]
-            for old_key,new_key in (("max_error_rate","max_error_percent"),("min_correctness","min_correct_percent")):
-                if old_key in limits:
-                    settings["pass_criteria"][new_key] = limits[old_key]*100
-        converted.append({"source": check, "settings": settings})
-    if converted and ("load_test" not in value or "load" not in old_checks):
-        value["load_test"] = converted.pop(0)["settings"]
-    if isinstance(value.get("load_test"), BaseModel):
-        value["load_test"] = value["load_test"].model_dump()
-    if converted:
-        value["load_test"].setdefault("migrated_tests", []).extend(converted)
-        notes.append("Multiple saved checks remain separate sequential tests in load_test.migrated_tests; their rates, durations and burst schedules are not blended.")
-    value["checks"] = (list(dict.fromkeys(LOAD_CHECK_ALIASES.get(c, c) for c in old_checks))
-                       if old_checks or "checks" in value else list(_LEGACY_DEFAULT_CHECKS))
-    value.pop("concurrent_load", None)
-    value.pop("traffic", None)
-    value.pop("arrivals", None)
-    if options:
-        value["test_options"] = {k:v for k,v in options.items() if k not in {"concurrency", "capacity", "arrivals"}}
-    return value, notes, merge_migration_warnings(earlier_warnings, _finish_migration_warnings(value, warnings))
-
-
-class _LegacyBuckets(Model):
-    input_chars: dict[str, int] = Field(default_factory=lambda: {"short": 64, "medium": 1024, "long": 12288})
-    output_tokens: dict[str, int] = Field(default_factory=lambda: {"short": 16, "medium": 48, "long": 96})
-    levels: list[Annotated[int, Field(ge=1, le=MAX_SIMULTANEOUS_REQUESTS)]] = Field(default_factory=lambda: [1, 2], min_length=1, max_length=MAX_STAGES)
-    samples_per_bucket: int = Field(default=5, ge=2, le=100)
-    window_seconds: float = Field(default=30, gt=0)
-    mixed_pairs: int = Field(default=5, ge=1, le=100)
-    heavy_weights: dict[str, int] = Field(default_factory=lambda: {"long_input": 1, "long_output": 1})
-
-    @model_validator(mode="after")
-    def valid_values(self):
-        for values in (self.input_chars, self.output_tokens):
-            if set(values) != set(SIZES) or any(not 1 <= v <= 65536 for v in values.values()):
-                raise ValueError("Legacy buckets need short/medium/long integer sizes in 1..65536")
-        if not self.levels or len(self.levels) > MAX_STAGES or len(set(self.levels)) != len(self.levels) or any(not 1 <= level <= MAX_SIMULTANEOUS_REQUESTS for level in self.levels):
-            raise ValueError(f"Legacy bucket levels must be distinct concurrency values in 1..{MAX_SIMULTANEOUS_REQUESTS}")
-        if set(self.heavy_weights) != {"long_input", "long_output"} or any(not 1 <= weight <= 16 for weight in self.heavy_weights.values()):
-            raise ValueError("Legacy heavy_weights need long_input/long_output weights in 1..16")
-        return self
-
-
-class _LegacyTokenStressCase(Model):
-    name: Literal["long_input_summary", "short_input_long_output"]
-    input_tokens: int | None = Field(default=None, ge=128, le=65536)
-    max_input_tokens: int | None = Field(default=None, ge=1, le=65536)
-    output_tokens: int = Field(ge=1, le=65536)
-    min_output_tokens: int | None = Field(default=None, ge=1, le=65536)
-
-    @model_validator(mode="after")
-    def valid_lengths(self):
-        if self.name == "long_input_summary" and self.input_tokens is None:
-            raise ValueError("long_input_summary requires an input token target")
-        if self.min_output_tokens is not None and self.min_output_tokens > self.output_tokens:
-            raise ValueError("minimum observed output must not exceed the output cap")
-        if self.name == "short_input_long_output" and self.input_tokens is not None:
-            raise ValueError("short_input_long_output uses max_input_tokens, not an input token target")
-        return self
-
-
-class _LegacyConcurrentWorkloads(_LegacyBuckets):
-    scenarios: list[Literal["size_matrix", "mixed_interference", "streaming_fairness", "token_stress"]] = Field(
-        default_factory=lambda: ["size_matrix", "mixed_interference", "streaming_fairness", "token_stress"], min_length=1)
-    input_token_tolerance: float = Field(default=.1, ge=0, lt=.5)
-    calibration_attempts: int = Field(default=3, ge=1, le=5)
-    stress_cases: list[_LegacyTokenStressCase] = Field(default_factory=lambda: [
-        _LegacyTokenStressCase(name="long_input_summary", input_tokens=10000, output_tokens=50),
-        _LegacyTokenStressCase(name="short_input_long_output", max_input_tokens=128, output_tokens=10000)])
-
-    @model_validator(mode="after")
-    def distinct_cases(self):
-        if "token_stress" in self.scenarios and not self.stress_cases:
-            raise ValueError("Select at least one legacy token stress case")
-        if len(set(self.scenarios)) != len(self.scenarios):
-            raise ValueError("Legacy concurrent workload scenarios must be distinct")
-        if len({case.name for case in self.stress_cases}) != len(self.stress_cases):
-            raise ValueError("Legacy token stress case names must be distinct")
-        return self
-
-
-class _LegacyLoadInput(Model):
-    buckets: _LegacyBuckets | None = None
-    concurrent_workloads: _LegacyConcurrentWorkloads | None = None
-
-
-# Current RunConfig field names (including aliases; currently none) minus the
-# RunConfig fields at 27138490^, before migrate_run_limits was introduced.
-_V2_ONLY_CONFIG_KEYS = frozenset({
-    "config_version", "default_concurrency", "gateway_access", "gateway_attribution",
-    "gateway_policy", "legacy_custom_fixture_max_output_tokens", "load_test",
-    "multi_user", "scale_down",
-})
-
-
-def is_legacy_config(value) -> bool:
-    """Only saved inputs without any v2-only setting need compatibility migration."""
-    if not isinstance(value, dict) or _V2_ONLY_CONFIG_KEYS.intersection(value):
-        return False
-    arrivals = value.get("arrivals")
-    if isinstance(arrivals, BaseModel):
-        return "max_in_flight" not in arrivals.model_fields_set
-    return not isinstance(arrivals, dict) or "max_in_flight" not in arrivals
-
-
-class RunLimitsNote(str):
-    """The visible combined limits note; other migration strings are conversion details."""
-
-
-def migration_limit_notes(notes: list[str]) -> list[str]:
-    return [note for note in notes if isinstance(note, RunLimitsNote)]
-
-
-def migrate_run_limits(value):
-    """Upgrade saved input only; Python-constructed configs already use v2."""
-    value = _validated_migration_input(value)
-    if not is_legacy_config(value):
-        return value, []
-    value, notes = deepcopy(value), []
-    if "checks" not in value:
-        legacy_load = any(value.get(field) is not None for field in ("concurrent_workloads", "buckets"))
-        checks = ["concurrency" if check == "load" and legacy_load else check
-                  for check in _LEGACY_DEFAULT_CHECKS]
-        checks.extend([*(["json"] if value.get("structured_json") else []),
-                       *(["gpu"] if value.get("metrics") else [])])
-        checks.extend(check for field, check in (("arrivals", "arrivals"), ("prefix", "prefix"),
-                                                ("sessions", "sessions"), ("multi_user", "multi_user"), ("consistency", "consistency"),
-                                                ("tool_calling", "tools"), ("tool_checks", "tools"))
-                      if value.get(field) is not None and (field != "tool_calling" or value[field]))
-        value["checks"] = list(dict.fromkeys(checks))
-    descriptions = {
-        "max_requests": "300 requests",
-        "max_duration_seconds": "300 s of traffic",
-        "concurrency": "4 requests at once",
-    }
-    missing = []
-    for field, description in descriptions.items():
-        if field not in value:
-            value[field] = None
-            missing.append(description)
-    if missing:
-        parts = missing[0] if len(missing) == 1 else " and ".join([", ".join(missing[:-1]), missing[-1]])
-        ending = ("This configuration doesn't set that limit, so it no longer applies. Use Edit limits to keep it."
-                  if len(missing) == 1 else
-                  "This configuration sets none of these limits, so they no longer apply. Use Edit limits to keep them.")
-        notes.append(RunLimitsNote(f"Earlier Giraffe versions capped runs at {parts} by default. {ending}"))
-    if value.get("concurrency") is not None:
-        value.setdefault("default_concurrency", value["concurrency"])
-        checks = value.get("checks", _LEGACY_DEFAULT_CHECKS)
-        users = []
-        for check in ("correctness", "json", "recovery", "arrivals", "capacity"):
-            if check not in checks:
-                continue
-            if check in {"correctness", "json", "recovery"}:
-                own = (value.get("test_options") or {}).get(check) or {}
-                own = own.model_dump(exclude_unset=True) if isinstance(own, BaseModel) else own
-                same = own.get("concurrency") in (None, value["concurrency"])
-                if check == "correctness" and value.get("request_source") == "request_pack" and value.get("overlap_models"):
-                    same = len(value.get("targets") or []) <= 1
-            else:
-                own = value.get("traffic" if check == "capacity" else "arrivals") or {}
-                own = own.model_dump(exclude_unset=True) if isinstance(own, BaseModel) else own
-                same = own.get("max_in_flight") in (None, value["concurrency"])
-            if same:
-                users.append(CHECK_NAMES.get(check, {"capacity": "Capacity", "arrivals": "Arrival traffic"}.get(check, check)))
-        kept = (f"{', '.join(users)} retain legacy {value['default_concurrency']}-request parallelism"
-                if users else "no selected check inherits that parallelism")
-        notes.append(f"concurrency: {value['concurrency']} now limits simultaneous requests; default_concurrency={value['default_concurrency']}; {kept}.")
-    if value.get("concurrency") is not None and value.get("overlap_models"):
-        parallelism = value["concurrency"]
-        checks = value.get("checks", _LEGACY_DEFAULT_CHECKS)
-        if "correctness" in checks and value.get("request_source") == "request_pack":
-            targets = len(value.get("targets") or []) or 1
-            effective = max(1, parallelism // targets)
-            if effective != parallelism:
-                notes.append(f"Request-pack correctness has no per-check concurrency override; the preserved {parallelism}-request shared limit resolves inherited parallelism to {effective} per endpoint across {targets} overlapping endpoints.")
-        options = value.setdefault("test_options", {})
-        for check in ("correctness", "json", "recovery"):
-            if check in checks and not (check == "correctness" and value.get("request_source") == "request_pack"):
-                own = options.get(check, {})
-                own = own.model_dump(exclude_unset=True) if isinstance(own, BaseModel) else own
-                if own.get("concurrency") is None:
-                    options[check] = {**own, "concurrency": parallelism}
-        for field, check in (("traffic", "capacity"), ("arrivals", "arrivals")):
-            if check in checks or field == "arrivals" and "checks" not in value and value.get(field) is not None:
-                own = value.get(field) or {}
-                own = own.model_dump(exclude_unset=True) if isinstance(own, BaseModel) else own
-                if own.get("max_in_flight") is None:
-                    value[field] = {**own, "max_in_flight": parallelism}
-    checks = value["checks"]
-    parallelism = value.get("concurrency") or 4
-    if value.get("custom_fixtures") and "correctness" in checks:
-        value["legacy_custom_fixture_max_output_tokens"] = value.get("max_output_tokens", 128)
-        notes.append(f"Custom-fixture output budgets retain legacy max_output_tokens={value['legacy_custom_fixture_max_output_tokens']}; the compatibility cap is preserved in the saved configuration.")
-    if value.get("overlap_models"):
-        for field, default in (("sessions", {"concurrency": min(2, parallelism)}),
-                               ("consistency", {"levels": [n for n in (1, 2) if n <= parallelism]})):
-            if field in checks:
-                own = value.get(field) or {}
-                own = own.model_dump(exclude_unset=True) if isinstance(own, BaseModel) else own
-                key = next(iter(default))
-                if key not in own:
-                    value[field] = {**own, **default}
-                    notes.append(f"{field} legacy defaults preserved explicitly: {default!r}; endpoints share the simultaneous-request limit.")
-    # Preserve the requests formerly produced by the global runtime cap. New v2
-    # configurations keep each profile/case's own budget instead.
-    cap = value.get("max_output_tokens", 128)
-    if type(cap) is int and cap > 0:
-        pack = value.get("request_pack")
-        if isinstance(pack, BaseModel):
-            pack = pack.model_dump(exclude_unset=True)
-        if isinstance(pack, dict):
-            for case in pack.get("cases", []):
-                if isinstance(case, dict) and type(case.get("max_tokens")) is int and case["max_tokens"] > cap:
-                    old = case["max_tokens"]
-                    case["max_tokens"] = cap
-                    notes.append(f"request_pack case {case.get('fixture_id')!r} max_tokens={old} preserved as {cap}, clipped to legacy max_output_tokens={cap}.")
-            value["request_pack"] = pack
-        if "sessions" in checks:
-            own = value.get("sessions") or {}
-            own = own.model_dump(exclude_unset=True) if isinstance(own, BaseModel) else own
-            old = own.get("max_tokens", 32)
-            if type(old) is int and old > cap:
-                own["max_tokens"] = cap
-                notes.append(f"sessions.max_tokens={old} preserved as {cap}, clipped to legacy max_output_tokens={cap}.")
-            for workload in own.get("workloads", []):
-                if isinstance(workload, dict) and type(workload.get("max_tokens")) is int and workload["max_tokens"] > cap:
-                    old = workload["max_tokens"]
-                    workload["max_tokens"] = cap
-                    notes.append(f"sessions workload {workload.get('name')!r} max_tokens={old} preserved as {cap}, clipped to legacy max_output_tokens={cap}.")
-            value["sessions"] = own
-    legacy_load = {"concurrent_workloads", "buckets"}.intersection(value) or set(checks).intersection(LEGACY_CONCURRENT_LOAD_CHECKS)
-    if "concurrency" in checks and not legacy_load:
-        load = value.get("concurrent_load") or {}
-        load = load.model_dump(exclude_unset=True) if isinstance(load, BaseModel) else load
-        schedule = load.get("schedule") or {}
-        schedule = schedule.model_dump(exclude_unset=True) if isinstance(schedule, BaseModel) else schedule
-        if "levels" not in schedule:
-            targets = len(value.get("targets") or []) or 1
-            ceiling = max(1, parallelism // targets) if value.get("overlap_models") else parallelism
-            levels = [n for n in (1, 4) if n <= ceiling] or [1]
-            load["schedule"] = {**schedule, "levels": levels}
-            notes.append(f"Concurrent load inherited legacy schedule.levels={levels!r}, derived from concurrency={parallelism} and the endpoint count.")
-        if type(cap) is int and cap > 0:
-            profile = load.get("profile") or {}
-            profile = profile.model_dump(exclude_unset=True) if isinstance(profile, BaseModel) else profile
-            defaults = DataProfile().model_dump()
-            explicit = {}
-            for size in SIZES:
-                supplied = profile.get(size) or {}
-                supplied = supplied.model_dump(exclude_unset=True) if isinstance(supplied, BaseModel) else supplied
-                profile[size] = supplied
-                if isinstance(supplied, dict) and "output_tokens" in supplied:
-                    explicit[size] = supplied["output_tokens"]
-            for index, size in enumerate(SIZES):
-                supplied = profile[size]
-                if not isinstance(supplied, dict):
-                    continue
-                old = supplied.get("output_tokens", defaults[size]["output_tokens"])
-                if size not in explicit:
-                    low = max([1, *(explicit[s] for s in SIZES[:index] if type(explicit.get(s)) is int)])
-                    high = min([cap, *(explicit[s] for s in SIZES[index + 1:] if type(explicit.get(s)) is int)])
-                    old = max(low, min(old, high))
-                if type(old) is int:
-                    profile[size] = {**supplied, "output_tokens": min(old, cap)}
-                    if old > cap or size not in explicit and defaults[size]["output_tokens"] > cap:
-                        notes.append(f"concurrent_load.profile.{size}.output_tokens={supplied.get('output_tokens', defaults[size]['output_tokens'])} preserved as {min(old, cap)}, clipped to legacy max_output_tokens={cap}.")
-                    elif old != defaults[size]["output_tokens"] and size not in explicit:
-                        notes.append(f"concurrent_load.profile.{size}.output_tokens preserved as {old}, using legacy neighboring profile values.")
-            load["profile"] = profile
-        value["concurrent_load"] = load
-    value["config_version"] = 2
-    return value, notes
-
-
 def scheduled_multi_user_slots(config) -> int:
     """Return the local slot limit for a scheduled multi-user window."""
     return config.concurrency or config.inherited_concurrency(config.default_concurrency)
@@ -975,11 +402,6 @@ def required_concurrency(config) -> dict[str, Any]:
         peak = 1
         if check in {"correctness", "json", "recovery"}:
             peak = config.effective_check(check)["concurrency"]
-        elif check == "capacity":
-            peak = config.effective_traffic().max_in_flight
-        elif check == "arrivals":
-            arrival = config.effective_arrivals()
-            peak = arrival.max_in_flight if arrival else config.inherited_concurrency(config.default_concurrency)
         elif check == "multi_user":
             scenarios = set(config.multi_user.scenarios)
             scheduled = {"arrivals", "recovery"}
@@ -998,212 +420,11 @@ def required_concurrency(config) -> dict[str, Any]:
         elif check == "load":
             from giraffe.load_test import required_slots
             peak = required_slots(config)
-        elif check == "concurrency":
-            peak = max(config.concurrent_load.schedule.levels)
         by_check[check] = peak
     per_target = max(by_check.values(), default=1)
     return {"per_target_peak": per_target,
             "peak": per_target * (len(config.targets) if config.overlap_models else 1),
             "by_check": by_check}
-
-
-def migrate_concurrent_load(value):
-    """Convert legacy input without persisting migration metadata in config."""
-    value = _validated_migration_input(value)
-    if not isinstance(value, dict):
-        return value, [], []
-    value, notes, warnings = deepcopy(value), [], []
-    for key in ("concurrent_workloads", "buckets"):
-        if value.get(key) is None:
-            value.pop(key, None)
-    _LegacyLoadInput.model_validate({key: value[key].model_dump(exclude_unset=True) if isinstance(value[key], BaseModel) else value[key]
-                                    for key in ("concurrent_workloads", "buckets") if key in value})
-    for field in ("limits", "arrivals", "traffic"):
-        if isinstance(value.get(field), BaseModel):
-            value[field] = value[field].model_dump(exclude_unset=True)
-    if isinstance(value.get("test_options"), dict):
-        value["test_options"] = {k: v.model_dump(exclude_unset=True) if isinstance(v, BaseModel) else v for k, v in value["test_options"].items()}
-    if "test_options" in value:
-        _LegacyOptionsInput.model_validate({"test_options": value["test_options"]})
-
-    legacy_checks = LEGACY_CONCURRENT_LOAD_CHECKS
-    checks = value.get("checks")
-    legacy = "concurrent_workloads" in value or "buckets" in value or any(c in legacy_checks for c in checks or [])
-    options = value.get("test_options") or {}
-    if not legacy and "concurrency" not in options:
-        return value, notes, warnings
-    if value.get("sustained_seconds", 5) is None:
-        value["sustained_seconds"] = 5
-    old = value.pop("concurrent_workloads", None) or {}
-    buckets = value.pop("buckets", None) or {}
-    old = old.model_dump(exclude_unset=True) if isinstance(old, BaseModel) else old
-    buckets = buckets.model_dump(exclude_unset=True) if isinstance(buckets, BaseModel) else buckets
-    old = {**buckets, **old}
-    selected = [legacy_checks[c] for c in checks or [] if c in legacy_checks]
-    scenarios = old.get("scenarios", selected or list(legacy_checks.values()))
-    old = {"levels": [1, 2], "input_chars": {"short": 64, "medium": 1024, "long": 12288},
-           "output_tokens": {"short": 16, "medium": 48, "long": 96}, "samples_per_bucket": 5,
-           "mixed_pairs": 5, "heavy_weights": {"long_input": 1, "long_output": 1}, "window_seconds": 30, **old}
-    if checks is not None:
-        value["checks"] = list(dict.fromkeys("concurrency" if c in legacy_checks else c for c in checks))
-    elif legacy:
-        # The final catalogue's Load test defaults must not replace an old
-        # implicit workload block before its actual scenarios are converted.
-        value["checks"] = list(dict.fromkeys("concurrency" if c == "load" else c for c in _LEGACY_DEFAULT_CHECKS))
-    for name in ("concurrency", *legacy_checks):
-        removed = options.pop(name, None)
-        if removed:
-            removed = removed.model_dump(exclude_unset=True) if isinstance(removed, BaseModel) else removed
-            if name == "concurrency" and "request_timeout_seconds" in removed:
-                options[name] = {"request_timeout_seconds": removed.pop("request_timeout_seconds")}
-            for field, actual in removed.items():
-                fields = {f"limits.{key}": setting for key, setting in actual.items()} if field == "limits" and isinstance(actual, dict) else {field: actual}
-                for key, setting in fields.items():
-                    notes.append(f"test_options.{name}.{key}={setting!r} dropped; Concurrent load uses its own schedule and p95/percent criteria.")
-    value["test_options"] = options
-    if not legacy:
-        return value, notes, warnings
-    settings = ConcurrentLoad().model_dump()
-    settings["mixed"]["enabled"] = False
-    notes.append("Mixed load is new; enable it if wanted")
-    def number(raw, default):
-        try:
-            result = float(raw)
-            return result if math.isfinite(result) else default
-        except (ValueError, TypeError):
-            return default
-    targets = len(value.get("targets") or []) or 1
-    levels = old.get("levels", [1, 2])
-    ceiling = max(1, int(number(value.get("concurrency"), 4)))
-    ceiling = max(1, ceiling // targets) if value.get("overlap_models") else ceiling
-    actual_levels = sorted(set(min(ceiling, max(1, int(n))) for n in levels))[:MAX_STAGES] or [1]
-    settings["schedule"]["levels"] = actual_levels
-    if actual_levels != levels:
-        warnings.append({"msg": f"Some Load test concurrency levels won't run: imported levels {levels!r} were bounded to {actual_levels!r} by Simultaneous limit.", "removed_check": None})
-    if "levels" in old:
-        notes.append(f"levels={levels!r} moved to schedule.levels={actual_levels!r} (bounded by Simultaneous limit).")
-    settings["combinations"].update(enabled="size_matrix" in scenarios, selected=list(SHAPES))
-    if "size_matrix" in scenarios:
-        notes.append("size_matrix/buckets mapped to all 9 combinations; duration replaces sample counts.")
-    for scenario in ("streaming_fairness", "mixed_interference"):
-        if scenario not in scenarios:
-            continue
-        enabled = min(actual_levels) >= 2 and value.get("stream", True)
-        settings["interference"]["enabled"] |= enabled
-        if enabled:
-            notes.append(f"{scenario} ran at 2 concurrent requests; interference enabled.")
-        else:
-            warnings.append({"msg": f"Load test's {scenario} comparison won't run: enable streaming and use only concurrency levels of at least 2.", "removed_check": None})
-        if scenario == "mixed_interference":
-            warnings.append({"msg": "mixed_interference long-input heavy partners map to interference; long-output heavy partners and before-output ordering have no equivalent, so that coverage is dropped.", "removed_check": None})
-    cases = old.get("stress_cases", [{"name": "long_input_summary", "input_tokens": 10000, "output_tokens": 50},
-                                    {"name": "short_input_long_output", "max_input_tokens": 128, "output_tokens": 10000}])
-    if "token_stress" in scenarios:
-        settings["stress"].update(enabled=bool(cases), large_input=any(c["name"] == "long_input_summary" for c in cases),
-                                  large_output=any(c["name"] == "short_input_long_output" for c in cases))
-        notes.append(f"token_stress stress_cases={cases!r} mapped to stress cases; old token targets, caps and min_output_tokens are not copied. Set the data profile and Minimum output length.")
-    cap = max(1, int(number(value.get("max_output_tokens", 128), 128)))
-    previous = 1
-    for size in SIZES:
-        old_cap = old.get("output_tokens", {}).get(size, settings["profile"][size]["output_tokens"])
-        old_cap = int(number(old_cap, settings["profile"][size]["output_tokens"]))
-        new_cap = max(previous, min(cap, old_cap))
-        settings["profile"][size]["output_tokens"] = previous = new_cap
-        if "output_tokens" in old or new_cap != old_cap:
-            notes.append(f"output_tokens.{size}={old_cap} copied to profile.{size}.output_tokens={new_cap}" + (f"; clipped to max_output_tokens={cap}." if old_cap > cap else "; kept non-decreasing." if new_cap != old_cap else "."))
-    if "input_chars" in old:
-        notes.append(f"input_chars={old['input_chars']!r} not converted; inputs now use token targets, with default profile targets.")
-    for field in ("samples_per_bucket", "mixed_pairs", "heavy_weights", "window_seconds"):
-        if field in old:
-            why = "the old window was a ceiling, not a duration" if field == "window_seconds" else "sample/pair counts and weights were stopping targets; the schedule is now duration-based"
-            notes.append(f"{field}={old[field]!r} dropped; {why}.")
-    for field in ("input_token_tolerance", "calibration_attempts"):
-        if field in old:
-            settings[field] = int(old[field]) if field == "calibration_attempts" else old[field]
-            notes.append(f"{field}={old[field]!r} copied with the same meaning.")
-    defaults = Limits().model_dump()
-    for field in ("first_output_ms", "latency_ms", "stream_gap_ms", "min_output_tokens_per_second", "max_error_rate", "min_correctness", "min_samples", "fairness_max_ratio"):
-        actual = (value.get("limits") or {}).get(field, defaults[field])
-        if actual != defaults[field]:
-            guidance = {"fairness_max_ratio": "set Maximum slowdown vs short-only control",
-                        "stream_gap_ms": "there is no replacement criterion here",
-                        "min_output_tokens_per_second": "output tokens/s has no replacement criterion here"}.get(field, "set the new p95/percent pass criteria explicitly")
-            notes.append(f"limits.{field}={actual!r} no longer gates Concurrent load; {guidance}. It still applies to other checks as before.")
-    windows = [(t.get("deployment", {}).get("serving", {}) if isinstance(t, dict) else t.deployment.serving).get("context_limit")
-               for t in value.get("targets", [])]
-    windows = [w.get("value") if isinstance(w, dict) else w for w in windows]
-    windows = [w for w in windows if isinstance(w, (int, float)) and w > 0]
-    if windows:
-        window = min(windows)
-        def fits(shape):
-            a, b = shape.split("_")
-            return settings["profile"][a]["input_tokens"] + settings["profile"][b]["output_tokens"] <= window
-        selected_shapes = settings["combinations"]["selected"]
-        settings["combinations"]["selected"] = [shape for shape in selected_shapes if fits(shape)]
-        if settings["combinations"]["enabled"] and len(settings["combinations"]["selected"]) != len(selected_shapes):
-            warnings.append({"msg": f"Some Load test combinations won't run: they exceed the server's {window:,}-token context window.", "removed_check": None})
-            settings["combinations"]["enabled"] = bool(settings["combinations"]["selected"])
-        if settings["interference"]["enabled"] and not all(fits(shape) for shape in ("short_short", "long_short")):
-            settings["interference"]["enabled"] = False
-            warnings.append({"msg": f"Load test's long-request comparison won't run: its request sizes exceed the server's {window:,}-token context window.", "removed_check": None})
-        if settings["stress"]["enabled"]:
-            for case, shape in (("large_input", "long_short"), ("large_output", "short_long")):
-                if settings["stress"][case] and not fits(shape):
-                    settings["stress"][case] = False
-                    warnings.append({"msg": f"Load test {case} stress won't run: its request sizes exceed the server's {window:,}-token context window.", "removed_check": None})
-            settings["stress"]["enabled"] = settings["stress"]["large_input"] or settings["stress"]["large_output"]
-    from giraffe.concurrent_load import load_time_plan
-    configured = sum(row["configured_load_seconds"] for row in load_time_plan(ConcurrentLoad.model_validate(settings)).values())
-    selected_checks = list(value.get("checks", DEFAULT_CHECKS))
-    if checks is None:
-        selected_checks.extend([*(["json"] if value.get("structured_json") else []),
-                                *(["gpu"] if value.get("metrics") else [])])
-        for field, check in (("arrivals", "arrivals"), ("prefix", "prefix"), ("sessions", "sessions"),
-                             ("consistency", "consistency"), ("tool_calling", "tools"), ("tool_checks", "tools")):
-            if value.get(field) is not None and (field != "tool_calling" or value[field]):
-                selected_checks.append(check)
-        value["checks"] = list(dict.fromkeys(selected_checks))
-    fixed = 0
-    if "capacity" in selected_checks:
-        traffic = value.get("traffic") or {}
-        fixed += len(traffic.get("rates", [1, 2, 4])) * traffic.get("duration_seconds", 5)
-    if "recovery" in selected_checks:
-        fixed += number(options.get("recovery", {}).get("sustained_seconds"), number(value.get("sustained_seconds", 5), 5))
-    if "arrivals" in selected_checks and value.get("arrivals"):
-        arrivals = value["arrivals"]
-        count = arrivals.get("requests", 8) - 1
-        fixed += count / arrivals.get("requests_per_second", 1) if arrivals.get("mode", "steady") == "steady" else (count // arrivals.get("burst_size", 2)) * arrivals.get("interval_seconds", 1)
-    sequential = 1 if value.get("overlap_models") else targets
-    remaining = (math.inf if value.get("max_duration_seconds") is None else number(value["max_duration_seconds"], math.inf) / sequential - fixed)
-    if configured > remaining and "concurrency" in selected_checks:
-        duration = math.floor(10 * max(0, remaining) / configured)
-        if duration >= 1:
-            settings["schedule"]["duration_seconds"] = duration
-            notes.append(f"Migrated duration reduced from 10 to {duration} seconds to fit max_duration_seconds={value.get('max_duration_seconds', 300)} with other fixed windows.")
-        else:
-            for kind in ("combinations", "mixed", "interference", "stress"):
-                settings[kind]["enabled"] = False
-            warnings.append({"msg": f"Load test won't run: the imported Maximum duration ({value['max_duration_seconds']:g} s) can't fit its sending windows. Raise Maximum duration, then select Load test again.", "removed_check": None})
-    if value.get("overlap_models") and value.get("concurrency") is not None and targets > int(number(value["concurrency"], 4)):
-        for kind in ("combinations", "mixed", "interference", "stress"):
-            settings[kind]["enabled"] = False
-        warnings.append({"msg": f"Load test won't run: {targets} endpoints run at the same time and need at least {targets} simultaneous requests, but the imported Simultaneous limit is {value['concurrency']}. Raise Simultaneous limit, then select Load test again.", "removed_check": None})
-    # A legacy fairness-only selection may have no runnable equivalent.
-    if not any(settings[k]["enabled"] for k in ("combinations", "mixed", "interference", "stress")):
-        value["checks"] = list(dict.fromkeys(c for c in selected_checks if c != "concurrency"))
-        if "concurrency" in selected_checks:
-            if not warnings:
-                warnings.append({"msg": "Load test won't run: no imported load workload can run with these settings.", "removed_check": None})
-            if not any(c in {"load", "capacity", "arrivals"} for c in value["checks"]):
-                for warning in warnings:
-                    warning["removed_check"] = "load"
-    if "concurrent_load" not in value:
-        value["concurrent_load"] = settings
-    if "concurrency" not in selected_checks:
-        warnings = []
-    return value, notes, _finish_migration_warnings(value, warnings)
-
-
 
 
 class SessionDistribution(Model):
@@ -1736,7 +957,6 @@ class Limits(Model):
     min_output_tokens_per_second: float | None = Field(default=None, gt=0)
     max_error_rate: float = Field(default=0, ge=0, le=1)
     min_correctness: float = Field(default=1, ge=0, le=1)
-    fairness_max_ratio: float | None = Field(default=None, gt=1)
     recovery_max_ratio: float | None = Field(default=None, gt=1)
     gpu_max_temperature_c: float | None = Field(default=None, gt=0)
     regression_percent: float = Field(default=20, ge=0)
@@ -1773,15 +993,11 @@ class TrafficConfig(Model):
     duration_seconds: float = Field(default=5, gt=0, le=MAX_STAGE_SECONDS)
     arrival: Literal["steady", "poisson"] = "steady"
     max_in_flight: int | None = Field(default=None, ge=1, le=MAX_SIMULTANEOUS_REQUESTS)
-    expected_response_seconds: float | None = Field(default=None, gt=0,
-        description="Optional response-time estimate for capacity risk; does not change traffic.")
     seed: int = Field(default=42, ge=0)
     mix: TrafficMix = Field(default_factory=TrafficMix)
     scheduler_lag_tolerance_ms: float = Field(default=100, gt=0)
     drain_timeout_seconds: float | None = Field(default=None, gt=0,
         description="Legacy traffic drain limit; null lets each request finish or reach its own timeout.")
-    long_input_chars: int = Field(default=4096, ge=128, le=1_000_000)
-    long_output_words: int = Field(default=32, ge=2, le=4096)
 
     @model_validator(mode="after")
     def validate_schedule(self) -> TrafficConfig:
@@ -1851,10 +1067,6 @@ class CheckOptions(Model):
     limits: Limits | None = None
 
 
-class _LegacyOptionsInput(Model):
-    test_options: dict[str, CheckOptions]
-
-
 # These maps are shared by validation, execution and the local UI. A check only
 # exposes settings that affect its workload or verdict.
 CHECK_OPTION_FIELDS = {
@@ -1862,20 +1074,16 @@ CHECK_OPTION_FIELDS = {
     "serving": {"samples", "max_output_tokens", "request_timeout_seconds"},
     "first_output": {"max_output_tokens", "request_timeout_seconds"},
     "generation": {"samples", "max_output_tokens", "request_timeout_seconds"},
-    "capacity": {"max_output_tokens", "request_timeout_seconds"},
-    "fairness": {"samples", "context_limit"},
     "context": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "correctness": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
     "json": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
     "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms", "backend_verification",
                      "trace_file", "server_log", "cancel_after_chunks", "cleanup_seconds", "trace_wait_seconds"},
     "recovery": {"samples", "concurrency", "sustained_seconds", "max_output_tokens", "request_timeout_seconds"},
-    "arrivals": {"max_output_tokens", "request_timeout_seconds"},
     "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
     "sessions": {"context_limit", "request_timeout_seconds"},
     "consistency": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
     "tools": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
-    "concurrency": {"request_timeout_seconds"},
     "gpu": {"metrics_max_age_seconds"},
 }
 _TRAFFIC_LIMITS = {"first_output_ms", "latency_ms", "stream_gap_ms",
@@ -1884,8 +1092,6 @@ CHECK_LIMIT_FIELDS = {
     "access": set(), "serving": {"max_error_rate"},
     "first_output": {"first_output_ms", "min_samples"},
     "generation": {"latency_ms", "stream_gap_ms", "min_output_tokens_per_second", "min_samples"},
-    "capacity": _TRAFFIC_LIMITS,
-    "fairness": {"fairness_max_ratio", "stream_gap_ms", "min_correctness"},
     "context": {"min_correctness"}, "correctness": {"min_correctness"},
     "json": {"min_correctness"}, "cancellation": set(),
     "recovery": (_TRAFFIC_LIMITS - {"min_samples"}) | {"recovery_max_ratio"}, "gpu": {"gpu_max_temperature_c"},
@@ -1895,14 +1101,17 @@ CHECK_LIMIT_FIELDS = {
 for _check in CHECK_NAMES.keys() - CHECK_OPTION_FIELDS.keys():
     CHECK_OPTION_FIELDS[_check] = set()
     CHECK_LIMIT_FIELDS[_check] = set()
-for _check in ("arrivals", "prefix", "sessions", "consistency", "tools"):
+for _check in ("prefix", "sessions", "consistency", "tools"):
     CHECK_LIMIT_FIELDS[_check] = _TRAFFIC_LIMITS - {"min_correctness"}
 CHECK_LIMIT_FIELDS["tools"] = _TRAFFIC_LIMITS - {"min_correctness", "min_samples"}
-CHECK_LIMIT_FIELDS["concurrency"] = set()
 CHECK_OPTION_FIELDS["load"] = set()
 CHECK_LIMIT_FIELDS["load"] = set()
-CHECK_OPTION_FIELDS.pop("fairness", None)
-CHECK_LIMIT_FIELDS.pop("fairness", None)
+
+
+# Removed Load check ids and blocks; RunConfig rejects them with their replacement.
+REMOVED_LOAD_CHECKS = frozenset({"fairness", "buckets", "mixed", "token_stress", "concurrency", "capacity", "arrivals"})
+REMOVED_LOAD_SETTINGS = {"concurrent_load": "concurrent load", "concurrent_workloads": "workloads", "buckets": "request sizes",
+                         "traffic": "traffic", "arrivals": "arrivals"}
 
 
 JUDGE_PROMPT_VERSION = "reference-correctness-v1"
@@ -2540,7 +1749,7 @@ class RunConfig(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     targets: list[Target] = Field(min_length=1)
     config_version: Annotated[Literal[2], BeforeValidator(TypeAdapter(StrictInt).validate_python)] = Field(default=2,
-        description="Supported configuration version. Legacy files omit this field; normalized exports use version 2.")
+        description="Supported configuration version; normalized exports use version 2.")
     default_concurrency: int = Field(default=4, ge=1, le=MAX_SIMULTANEOUS_REQUESTS)
     concurrency: int | None = Field(default=None, ge=1, le=MAX_SIMULTANEOUS_REQUESTS,
                              description="Maximum simultaneous target requests across the run, chosen by the user; not detected hardware capacity.")
@@ -2570,16 +1779,13 @@ class RunConfig(Model):
     metrics_max_samples: int = Field(default=256, ge=2, le=4096)
     metrics_max_series: int = Field(default=128, ge=1, le=1024)
     cache_pressure_threshold: float = Field(default=.9, gt=0, le=1)
-    arrivals: Arrival | None = None
     scale_down: ScaleDownConfig | None = None
     prefix: Prefix | None = None
-    concurrent_load: ConcurrentLoad = Field(default_factory=ConcurrentLoad)
-    load_test: LoadTest = Field(default_factory=LoadTest)
+    load_test: LoadTestSettings = Field(default_factory=LoadTestSettings)
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
     _request_timeout_check: str | None = PrivateAttr(default=None)
     _preflight_context_windows: dict = PrivateAttr(default_factory=dict)
     _migration_notes: list[str] = PrivateAttr(default_factory=list)
-    _migration_warnings: list[MigrationWarning] = PrivateAttr(default_factory=list)
     _concurrency_warnings: list[dict[str, Any]] = PrivateAttr(default_factory=list)
     sessions: Sessions | None = None
     multi_user: MultiUser | None = None
@@ -2595,8 +1801,6 @@ class RunConfig(Model):
     stream: bool = True
     request_options: dict[str, Any] = Field(default_factory=dict)
     custom_fixtures: str | None = None
-    legacy_custom_fixture_max_output_tokens: int | None = Field(default=None, ge=1,
-        description="Saved legacy fixture compatibility cap; new v2 fixtures keep their own output budgets.")
     request_source: Literal["builtin", "request_pack"] = "builtin"
     request_pack: RequestPack | None = None
     judging: JudgingConfig = Field(default_factory=JudgingConfig)
@@ -2605,20 +1809,46 @@ class RunConfig(Model):
     proxy: str | None = None
     restart_target: str | None = None
     limits: Limits = Field(default_factory=Limits)
-    traffic: TrafficConfig = Field(default_factory=TrafficConfig)
     test_options: dict[str, CheckOptions] = Field(default_factory=dict)
 
     @model_validator(mode="wrap")
     @classmethod
-    def migrate_load_input(cls, value, handler):
+    def migrate_restart_script(cls, value, handler):
         if isinstance(value, dict):
-            value, restart_notes = migrate_removed_restart_script(value)
-            value, notes, warnings = migrate_load_test(value)
+            value, notes = migrate_removed_restart_script(value)
             result = handler(value)
-            result._migration_warnings = merge_migration_warnings(warnings, result._migration_warnings)
-            result._migration_notes = list(dict.fromkeys([*restart_notes, *notes, *result._migration_notes]))
+            result._migration_notes = list(dict.fromkeys([*notes, *result._migration_notes]))
             return result
         return handler(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_settings(cls, value):
+        # Runs before extra="forbid" so removed settings name their replacement.
+        if not isinstance(value, dict):
+            return value
+        problems = []
+        version = value.get("config_version", 2)
+        if type(version) is int and version != 2:
+            problems.append(("config_version", f"config_version {version} is no longer supported; "
+                             "use config_version: 2 and configure current settings."))
+        checks = value.get("checks")
+        for check in checks if isinstance(checks, (list, tuple)) else []:
+            if isinstance(check, str) and check in REMOVED_LOAD_CHECKS:
+                problems.append(("checks", f"{check!r} was replaced by 'load'; configure it under load_test."))
+        for key, subject in REMOVED_LOAD_SETTINGS.items():
+            if key in value:
+                problems.append((key, f"{key!r} was removed; configure {subject} under load_test."))
+        for field in ("test_options", "limits"):  # Maps that may be keyed by check id.
+            options = value.get(field)
+            for check in options if isinstance(options, dict) else []:
+                if check in REMOVED_LOAD_CHECKS:
+                    problems.append((f"{field}.{check}", f"'{field}.{check}' was removed; configure it under load_test."))
+        if problems:
+            raise PydanticCustomError("removed_setting", "{message}", {
+                "message": " ".join(dict.fromkeys(message for _, message in problems)),
+                "fields": list(dict.fromkeys(field for field, _ in problems))})
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -2649,27 +1879,6 @@ class RunConfig(Model):
                     visit(options, f"{group}.{field}.{index}.options")
         return value
 
-    @model_validator(mode="before")
-    @classmethod
-    def load_profile_defaults(cls, value):
-        # Sparse profiles inherit missing dimensions, never a suite output ceiling.
-        if not isinstance(value, dict):
-            return value
-        load = value.get("concurrent_load")
-        if not isinstance(load, dict) or not isinstance(load.get("profile"), dict):
-            return value
-        defaults = DataProfile().model_dump()
-        profile = {size: {**defaults[size], **supplied} if isinstance(supplied, dict) else supplied
-                   for size, supplied in load["profile"].items() if size in defaults}
-        profile.update({size: supplied for size, supplied in load["profile"].items()
-                        if size not in defaults})
-        return {**value, "concurrent_load": {**load, "profile": profile}}
-
-    @field_validator("concurrent_load", mode="before")
-    @classmethod
-    def validate_load_relationships(cls, value, info: ValidationInfo):
-        return ConcurrentLoad.model_validate(value, context={"active_load": "concurrency" in info.data.get("checks", DEFAULT_CHECKS)})
-
     @model_validator(mode="after")
     def validate_run(self) -> RunConfig:
         if "gateway_policy" in self.checks and self.gateway_policy is not None and self.gateway_policy.supported:
@@ -2692,7 +1901,7 @@ class RunConfig(Model):
         if "checks" not in self.model_fields_set:
             self.checks = [*self.checks, *(["json"] if self.structured_json else []),
                            *(["gpu"] if self.metrics else [])]
-            for field, check in (("arrivals", "arrivals"), ("prefix", "prefix"),
+            for field, check in (("prefix", "prefix"),
                                  ("sessions", "sessions"), ("multi_user", "multi_user"),
                                  ("consistency", "consistency"), ("tool_calling", "tools"),
                                  ("tool_checks", "tools")):
@@ -2708,8 +1917,6 @@ class RunConfig(Model):
                                       {"fields": ["tool_checks.modes", "stream"], "values": {"stream": self.stream}})
         # Selecting a workload in the UI runs its defaults. Retain unselected
         # settings for later edits without silently selecting their checks.
-        if "arrivals" in self.checks and self.arrivals is None:
-            self.arrivals = Arrival()
         if "prefix" in self.checks and self.prefix is None:
             self.prefix = Prefix()
         if "multi_user" in self.checks and self.multi_user is None:
@@ -2790,7 +1997,7 @@ class RunConfig(Model):
 
     def validate_active_judges(self) -> None:
         if (self.request_source == "request_pack" and self.request_pack
-                and {"load", "capacity", "correctness"}.intersection(self.checks)
+                and {"load", "correctness"}.intersection(self.checks)
                 and any(case.scorer == "judge" for case in self.request_pack.cases)):
             if not self.judging.judges or any(
                 not all(value.strip() for value in (judge.name, judge.url, judge.model))
@@ -2805,8 +2012,6 @@ class RunConfig(Model):
 
     def effective_check(self, check_id: str) -> dict[str, Any]:
         """Resolve sparse overrides once; suite request settings are defaults."""
-        # Legacy saved metadata still resolves by id; the public display catalog
-        # contains only selectable checks.
         if check_id not in CHECK_OPTION_FIELDS and check_id != "load":
             raise ValueError(f"unsupported check: {check_id}")
         if check_id == "load":
@@ -2837,10 +2042,6 @@ class RunConfig(Model):
         if check_id in {"serving", "first_output"}:
             response = self.effective_response()
             resolved.update({field: response[field] for field in CHECK_OPTION_FIELDS[check_id]})
-        if check_id == "concurrency":
-            return self.concurrent_load.model_dump(mode="json") | {
-                "request_timeout_seconds": resolved["request_timeout_seconds"],
-            }
         return resolved
 
     def default_limit_fields(self, check_id: str) -> list[str]:
@@ -2872,18 +2073,6 @@ class RunConfig(Model):
             resolved["request_timeout_seconds"] = self.effective_check("access")["request_timeout_seconds"]
         return resolved
 
-    def effective_traffic(self) -> TrafficConfig:
-        return self.traffic.model_copy(update={
-            "max_in_flight": self.traffic.max_in_flight or self.inherited_concurrency(self.default_concurrency),
-        })
-
-    def effective_arrivals(self) -> Arrival | None:
-        if self.arrivals is None:
-            return None
-        return self.arrivals.model_copy(update={
-            "max_in_flight": self.arrivals.max_in_flight or self.inherited_concurrency(self.default_concurrency),
-        })
-
     def inherited_concurrency(self, value: int) -> int:
         if self.concurrency is None:
             return value
@@ -2898,17 +2087,14 @@ class RunConfig(Model):
         self._concurrency_warnings = []
         targets = len(self.targets) if self.overlap_models else 1
 
-        def resolve(check, field, value, explicit, field_value=None, effective_value=None):
+        def resolve(check, field, value, explicit, field_value=None):
             effective = value if explicit else self.inherited_concurrency(value)
-            if effective_value is not None:
-                effective = effective_value
             if self.concurrency is None:
                 return effective
             fields = [field, "concurrency"]
             values = {field: value if field_value is None else field_value, "concurrency": self.concurrency}
-            if (explicit and value * targets > self.concurrency or
-                    check == "concurrency" and effective * targets > self.concurrency):
-                if targets == 1 or check == "concurrency":
+            if explicit and value * targets > self.concurrency:
+                if targets == 1:
                     message = (f"{CATALOGUE_NAMES[check]} runs {effective:,} at once" +
                                (f" × {targets:,} endpoints" if targets > 1 else "") +
                                f", above Simultaneous limit ({self.concurrency:,}).")
@@ -2918,8 +2104,7 @@ class RunConfig(Model):
                         "loc": tuple(field.split(".")), "input": None}])
                 self._concurrency_warnings.append({"fields": fields, "values": values,
                     "check": check, "msg": f"{CATALOGUE_NAMES[check]}: Shared across {targets:,} endpoints: up to {value * targets:,} requests "
-                    + ("may be dropped locally when no shared slot is available" if check in {"arrivals", "capacity"} else "may wait")
-                    + f" for the {self.concurrency:,}-request limit."})
+                    + f"may wait for the {self.concurrency:,}-request limit."})
             elif not explicit and value * targets > self.concurrency:
                 self._concurrency_warnings.append({"fields": fields, "values": values,
                     "check": check, "effective_concurrency": effective,
@@ -2931,14 +2116,6 @@ class RunConfig(Model):
                 override = self.test_options.get(check, CheckOptions()).concurrency
                 resolve(check, f"test_options.{check}.concurrency" if override is not None else "default_concurrency",
                         override if override is not None else self.default_concurrency, override is not None)
-            elif check == "capacity":
-                own = self.traffic.max_in_flight
-                resolve(check, "traffic.max_in_flight" if own is not None else "default_concurrency",
-                        own if own is not None else self.default_concurrency, own is not None)
-            elif check == "arrivals":
-                own = self.arrivals.max_in_flight
-                resolve(check, "arrivals.max_in_flight" if own is not None else "default_concurrency",
-                        own if own is not None else self.default_concurrency, own is not None)
             elif check == "sessions":
                 own = self.sessions
                 explicit = "concurrency" in own.model_fields_set
@@ -2954,31 +2131,18 @@ class RunConfig(Model):
                     self.consistency = own.model_copy(update={"levels": sorted(set(self.inherited_concurrency(n) for n in levels))})
                     self.consistency.__pydantic_fields_set__ = own.model_fields_set.copy()
             elif check == "load":
-                settings = [("load_test.", self.load_test), *[(f"load_test.migrated_tests.{i}.settings.", v.settings) for i,v in enumerate(self.load_test.migrated_tests)]]
-                for prefix, own in settings:
-                    pattern = own.patterns.concurrent
-                    if (pattern.enabled or own.workloads.interference.enabled) and "levels" not in pattern.model_fields_set:
-                        levels = pattern.levels
-                        effective_levels = [n for n in levels if n <= self.inherited_concurrency(max(levels))] or [1]
-                        if levels != effective_levels:
-                            self._concurrency_warnings.append({"fields":[prefix+"patterns.concurrent.levels","concurrency"],"check":"load",
-                                "values": {prefix+"patterns.concurrent.levels": levels, "concurrency": self.concurrency},
-                                "effective_concurrency": max(effective_levels),
-                                "msg":f"Load test inherits concurrency levels {levels}; the run ceiling allows {effective_levels} per endpoint."})
-                        pattern.levels = effective_levels
-                        pattern.__pydantic_fields_set__.discard("levels")
-            elif check == "concurrency":
-                own = self.concurrent_load.schedule
-                explicit = "levels" in own.model_fields_set
-                levels = own.levels if explicit else [1, 4]
-                effective_levels = levels if explicit else [n for n in levels if n <= self.inherited_concurrency(max(levels))] or [1]
-                resolve(check, "concurrent_load.schedule.levels", max(levels), explicit, levels,
-                        effective_value=max(effective_levels))
-                if not explicit:
-                    schedule = own.model_copy(update={"levels": effective_levels})
-                    schedule.__pydantic_fields_set__ = own.model_fields_set.copy()
-                    self.concurrent_load = self.concurrent_load.model_copy(update={"schedule": schedule})
-
+                own = self.load_test
+                pattern = own.patterns.concurrent
+                if (pattern.enabled or own.workloads.interference.enabled) and "levels" not in pattern.model_fields_set:
+                    levels = pattern.levels
+                    effective_levels = [n for n in levels if n <= self.inherited_concurrency(max(levels))] or [1]
+                    if levels != effective_levels:
+                        self._concurrency_warnings.append({"fields":["load_test.patterns.concurrent.levels","concurrency"],"check":"load",
+                            "values": {"load_test.patterns.concurrent.levels": levels, "concurrency": self.concurrency},
+                            "effective_concurrency": max(effective_levels),
+                            "msg":f"Load test inherits concurrency levels {levels}; the run ceiling allows {effective_levels} per endpoint."})
+                    pattern.levels = effective_levels
+                    pattern.__pydantic_fields_set__.discard("levels")
     @model_serializer(mode="wrap")
     def serialize_parallelism_intent(self, handler):
         result = handler(self)
@@ -3001,37 +2165,24 @@ class RunConfig(Model):
     @field_serializer("load_test")
     def serialize_load_test(self, value, info):
         result = value.model_dump(mode=info.mode)
-        for settings, raw in [(value,result), *[(v.settings,raw) for v,raw in zip(value.migrated_tests,[x["settings"] for x in result["migrated_tests"]])]]:
-            if "levels" not in settings.patterns.concurrent.model_fields_set:
-                raw["patterns"]["concurrent"].pop("levels",None)
+        if "levels" not in value.patterns.concurrent.model_fields_set:
+            result["patterns"]["concurrent"].pop("levels", None)
         return result
 
-    @field_serializer("sessions", "consistency", "concurrent_load")
+    @field_serializer("sessions", "consistency")
     def serialize_parallel_defaults(self, value, info):
         if value is None:
             return None
         result = value.model_dump(mode=info.mode)
         # A resolved default is not an explicit setting on the next I/O round trip.
-        if info.field_name == "concurrent_load":
-            if "levels" not in value.schedule.model_fields_set:
-                result["schedule"].pop("levels", None)
-        else:
-            field = "concurrency" if info.field_name == "sessions" else "levels"
-            if field not in value.model_fields_set:
-                result.pop(field, None)
+        field = "concurrency" if info.field_name == "sessions" else "levels"
+        if field not in value.model_fields_set:
+            result.pop(field, None)
         return result
 
     @field_serializer("test_options")
     def serialize_test_options(self, options: dict[str, CheckOptions]) -> dict[str, Any]:
         return {name: value.model_dump(exclude_unset=True) for name, value in options.items()}
-
-
-# Compile the canonical fields once, after RunConfig exists, so parsing does not
-# rebuild schemas or invoke Pydantic's environment-dependent plugin discovery.
-_MIGRATION_INPUT_ADAPTERS = {
-    name: TypeAdapter(RunConfig.model_fields[name].rebuild_annotation())
-    for name in ("config_version", "checks", "structured_json", "metrics", "tool_calling")
-}
 
 
 class DraftTarget(Target):
@@ -3275,7 +2426,6 @@ class RequestRecord(PersistedModel):
     input_chars: int = 0
     requested_max_tokens: int = 0
     stream: bool = True
-    traffic_stage: int | None = None
     traffic_rate_rps: float | None = None
     traffic_class: str | None = None
     scheduled_offset_ms: float | None = None
@@ -3584,10 +2734,12 @@ class RunReport(PersistedModel):
 
     @model_validator(mode="before")
     @classmethod
-    def migrate_saved_report(cls, value):
+    def require_current_schema(cls, value):
         if not isinstance(value, dict) or "schema_version" not in value:
             return value
-        value = migrate_report(value)
+        if error := report_schema_error(value["schema_version"]):
+            raise PydanticCustomError("report_schema", "{message}", {"message": error})
+        value = {**value, "schema_version": str(value["schema_version"])}
         if not {"performance", "conditions"} <= value.keys():
             value["observations"] = {**value.get("observations", {}), "derived_recomputed": True}
         return value

@@ -1,12 +1,9 @@
 """User-visible regressions from the Concurrent load UI review."""
 import pytest
-import httpx
-from pydantic import TypeAdapter
+from giraffe.models import RunConfig
 
-from giraffe.models import ConfigDraft, migrate_load_test, migrate_concurrent_load
-from giraffe.web import ConfigDraftInput, create_app
+
 from tests.test_ux_catalogue import browser_logic
-from tests.test_ux_results import run_render_checks
 
 TARGET = {"name": "local", "url": "http://localhost:1/v1", "model": "test"}
 
@@ -153,59 +150,6 @@ assert.match(effectiveCheckSummary(bootstrap.checks.find(check=>check.id==='load
 ''')
 
 
-def test_old_records_group_with_their_original_check_and_concurrency():
-    run_render_checks(r'''
-const r={id:'old',target:'local',scenario:'bucket_c1_short_short',check_ids:['concurrency'],status:'completed',valid:true,elapsed_ms:10};
-assert.equal(conditionInfo(r).check,'concurrency');
-let html=renderTests([r]);let view=[...conditionViews.values()][0];
-assert.equal(view.checkName,'Concurrent load');assert.equal(view.description,'1 at once');
-assert.match(html,/aria-label="Condition #01 · Concurrent load · Short input \/ short output · 1 at once/);
-// Historical bucket ownership and concurrency survive without any condition summary.
-const bucket={...r,check_ids:['buckets']};
-html=renderTests([bucket]);view=[...conditionViews.values()][0];assert.equal(view.condition.check,'buckets');
-assert.equal(view.description,'1 at once');assert.match(html,/>1 test condition</);assert.doesNotMatch(html,/— at once|>1 tests</);
-html=renderTests([bucket,{...bucket,id:'old2',scenario:'bucket_c1_long_short'}]);assert.match(html,/>2 test conditions</);
-assert.equal((html.match(/class="condition-spot request-spot /g)||[]).length,2);
-assert.equal((html.match(/class="condition-mosaic"/g)||[]).length,1);
-const generic={...r,scenario:'custom_old',check_ids:['correctness']};assert.equal(conditionInfo(generic).check,'correctness');
-''')
-
-
-def test_stress_workload_names_describe_the_experiment():
-    run_render_checks(r'''
-const base={level:4,type:'stress',status:'inconclusive',reason:'not sent',token_lengths:{},shape:'long_short',workload:'input'};
-const html=renderLoadResults({load_types:{stress:{title:'Stress',points:[base,{...base,shape:'short_long',workload:'output'}]}}});
-assert.match(html,/Large-input stress at 4 concurrent requests/);assert.match(html,/Large-output stress at 4 concurrent requests/);
-''')
-
-
-@pytest.mark.parametrize('key', ['concurrent_workloads', 'buckets'])
-@pytest.mark.parametrize('checks', [['access'], ['concurrency']])
-async def test_null_legacy_blocks_are_absent_without_notes(key, checks, tmp_path):
-    source={'targets':[TARGET], 'checks':checks, key:None,
-            'max_requests':None, 'max_duration_seconds':None, 'concurrency':None}
-    migrated,notes, warnings=migrate_load_test(migrate_concurrent_load(source)[0])
-    assert bool(notes) == ('concurrency' in checks)
-    assert key not in migrated
-    assert ConfigDraft.model_validate(migrated).checks == migrated["checks"]
-    assert bool(TypeAdapter(ConfigDraftInput).validate_python(source)._migration_notes) == ('concurrency' in checks)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)),base_url='http://127.0.0.1:8787') as client:
-        response=await client.post('/api/config/draft',json=source)
-    assert response.status_code==200
-    assert bool(response.json()['migration_notes']) == ('concurrency' in checks)
-    assert key not in response.json()['config']
-
-
-async def test_bootstrap_returns_migration_notes_for_legacy_launcher(tmp_path):
-    app=create_app(tmp_path,defaults={'targets':[TARGET], 'checks':['buckets'], 'concurrent_workloads':{'samples_per_bucket':7}})
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://127.0.0.1:8787') as client:
-        response=await client.get('/api/bootstrap')
-    assert response.status_code==200
-    body=response.json()
-    assert any('samples_per_bucket=7' in note for note in body['migration_notes'])
-    assert 'concurrent_workloads' not in body['config']
-
-
 def test_applied_sources_replace_notes_but_same_source_validation_merges():
     browser_logic(r'''
 state.config=structuredClone(config);state.setupStep=3;
@@ -235,61 +179,16 @@ assert.equal(state.config.max_requests,33);assert.equal(renderMigrationNotes(),'
 ''')
 
 
-@pytest.mark.parametrize('legacy', ["{concurrent_workloads:null}", "{test_options:{concurrency:{samples:7}}}"])
-def test_rerun_normalizes_null_legacy_keys_and_legacy_options(legacy):
-    browser_logic(r'''
-renderRequestPreview=()=>{};invalidateModelDiscovery=()=>{};let posted;
-api=async(path,options)=>{assert.equal(path,'/api/config/draft');posted=JSON.parse(options.body);return {config:structuredClone(config),migration_notes:posted.test_options?.concurrency?['Legacy options dropped']:[]};};
-state.detail={report:{manifest:{config:{...config,...''' + legacy + r'''}}}};
-await rerun();assert(posted);assert.equal(state.config.concurrent_workloads,undefined);assert.equal(state.config.test_options?.concurrency,undefined);
-assert.deepEqual(state.migrationNotes,posted.test_options?.concurrency?['Legacy options dropped']:[]);
-''')
-
-
-async def test_bootstrap_notes_show_and_are_sent_on_start(tmp_path):
-    app=create_app(tmp_path,defaults={'targets':[TARGET], 'checks':['buckets'], 'buckets':{'samples_per_bucket':7}})
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://127.0.0.1:8787') as client:
-        body=(await client.get('/api/bootstrap')).json()
-    import json
-    browser_logic(r'''
-const response=''' + json.dumps(body) + r''';
-api=async(path,options)=>{
- if(path==='/api/bootstrap')return response;if(path==='/api/baselines')return {baselines:[]};
- if(path==='/api/runs'&&!options)return {runs:[]};
- if(path==='/api/runs'){const sent=JSON.parse(options.body);assert.deepEqual(sent.migration_notes,response.migration_notes);return {id:'new'};}
- return {config:JSON.parse(options.body),migration_notes:[],request_plan:{rows:[],errors:[]}};
-};
-initReticulate=()=>{};connectionError=()=>{};setActive=()=>{};route=async()=>{};refreshRuns=async()=>{};
-for(const id of ['suite-version','runner-location','form-error','start-run','request-plan'])nodes['#'+id]={innerHTML:'',hidden:false};
-await init();assert.match(renderLoadEditor(state.config),/samples_per_bucket=7/);
-const form={elements:{baseline_id:{value:''},mode:{value:'normal'},restart_target:{value:''}}};nodes['#new-run-form']=form;
-readForm=()=>({config:structuredClone(state.config),mode:'normal'});validateRunForm=()=>true;renderRequestPreview=()=>{};
-state.setupStep=3;state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,plan:{rows:[],errors:[]}};
-await startRun({preventDefault(){},target:form});assert.equal(location.hash,'#runs/new');
-''')
-
-
 def test_server_interference_plan_wording_matches_one_point_per_level():
     from giraffe.planning import request_plan
-    config=ConfigDraft(targets=[TARGET],checks=['concurrency'],concurrency=8,
-        concurrent_load={'combinations':{'enabled':False},'mixed':{'enabled':False},
-            'interference':{'enabled':True},'schedule':{'levels':[2,4,8],'duration_seconds':10}})
+    config=RunConfig(targets=[TARGET],checks=['load'],concurrency=8,load_test={
+        'workloads':{'combinations':{'enabled':False},'interference':{'enabled':True}},
+        'patterns':{'concurrent':{'levels':[2,4,8]},'constant':{'enabled':False}},'schedule':{'duration_seconds':10}})
     plan=request_plan(config)
     row=next(row for row in plan['rows'] if row['id']=='load_interference')
     assert '3 tests, 6 sending windows; 60 s sending' in row['summary']
     assert plan['load_test']['workloads']['interference']['test_points']==3
     assert plan['configured_load_seconds']==60
-
-
-async def test_bootstrap_preserves_notes_from_prevalidated_launcher(tmp_path):
-    config=TypeAdapter(ConfigDraftInput).validate_python({
-        'targets':[TARGET], 'checks':['buckets'], 'buckets':{'samples_per_bucket':7}})
-    assert any('samples_per_bucket=7' in note for note in config._migration_notes)
-    app=create_app(tmp_path,defaults=config.model_dump(mode='json'),migration_notes=config._migration_notes)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://127.0.0.1:8787') as client:
-        response=await client.get('/api/bootstrap')
-    assert response.status_code==200
-    assert response.json()['migration_notes']==config._migration_notes
 
 
 def test_old_dismissed_draft_retains_notes_as_start_metadata():

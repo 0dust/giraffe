@@ -21,14 +21,14 @@ assert.equal(requestOutcome({}),'inconclusive');
 
 def test_mosaic_is_one_spot_per_record_with_stable_paginated_identity():
     run_render_checks(r"""
-const records=Array.from({length:245},(_,i)=>({id:'request-'+i,fixture_id:'case <'+i+'>',scenario:'bucket_c32_short_short',
+const records=Array.from({length:245},(_,i)=>({id:'request-'+i,fixture_id:'case <'+i+'>',scenario:'correctness_c32',
  status:'completed',valid:true,score:i%2===0,elapsed_ms:i}));
 let html=renderMosaic(records);
 assert.equal((html.match(/data-request=/g)||[]).length,240);
 assert.match(html,/data-request="request-0"/);assert.match(html,/data-request="request-239"/);
-assert.doesNotMatch(html,/data-request="request-240"/);assert.match(html,/Short input \/ short output · 32 at once\. Request 1 of 245/);
+assert.doesNotMatch(html,/data-request="request-240"/);assert.match(html,/Answer correctness · 32 at once\. Request 1 of 245/);
 assert.equal((html.match(/tabindex="0"/g)||[]).length,1);
-state.mosaicPage=1;html=renderMosaic(records);
+runViewState.mosaicPage=1;html=renderMosaic(records);
 assert.equal((html.match(/data-request=/g)||[]).length,5);
 assert.match(html,/data-request="request-244"/);assert.doesNotMatch(html,/data-request="request-0"/);
 const shape=reticulateCells(240);
@@ -43,7 +43,7 @@ for(const polygon of shape.cells)for(const point of polygon.split(' ')){
 
 def test_live_mosaic_tracks_start_slots_when_completion_order_changes():
     run_render_checks(r"""
-state.mosaicPage=0;
+runViewState.mosaicPage=0;
 const records=[{slot:2,id:'fast',status:'completed',score:true,valid:true},
  {slot:0,status:'running'},{slot:1,id:'slow',status:'completed',score:null,valid:true}];
 const html=renderMosaic(records,{budget:5,live:true,requestCounts:requestCounts({budget_counted:4})});
@@ -60,33 +60,33 @@ assert.doesNotMatch(html,/data-request=/);
 def test_live_mosaic_follows_frontier_and_allows_manual_inspection():
     run_render_checks(r"""
 const records=Array.from({length:254},(_,slot)=>({slot,status:slot<250?'completed':'running'}));
-delete state.mosaicFollow;
+delete runViewState.mosaicFollow;
 let html=renderMosaic(records,{budget:600,live:true,requestCounts:requestCounts({budget_counted:records.at(-1).slot+1})});
-assert.equal(state.mosaicPage,1);assert.equal(state.mosaicLivePage,1);
+assert.equal(runViewState.mosaicPage,1);assert.equal(runViewState.mosaicLivePage,1);
 assert.match(html,/data-live-slot="250"/);assert.doesNotMatch(html,/data-live-slot="0"/);
 assert.match(html,/<g class="request-spot running current"[^>]*data-live-slot="253"[^>]*aria-label="Requests\. Request 254 of 254/);
 assert.equal((html.match(/request-spot running current/g)||[]).length,1);
 assert.match(html,/Following live/);assert.doesNotMatch(html,/data-action="mosaic-live"/);
-state.mosaicFollow=false;state.mosaicPage=0;
+runViewState.mosaicFollow=false;runViewState.mosaicPage=0;
 html=renderMosaic(records,{budget:600,live:true,requestCounts:requestCounts({budget_counted:records.at(-1).slot+1})});
-assert.equal(state.mosaicPage,0);assert.equal(state.mosaicLivePage,1);
+assert.equal(runViewState.mosaicPage,0);assert.equal(runViewState.mosaicLivePage,1);
 assert.match(html,/data-live-slot="0"/);assert.doesNotMatch(html,/data-live-slot="250"/);
 assert.match(html,/data-action="mosaic-live">Back to live/);
 assert.match(html,/Live on requests 241–480/);assert.match(html,/live on another page/);
 records.push({slot:490,status:'running'});renderMosaic(records,{budget:600,live:true,requestCounts:requestCounts({budget_counted:records.at(-1).slot+1})});
-assert.equal(state.mosaicPage,0);assert.equal(state.mosaicLivePage,2);
+assert.equal(runViewState.mosaicPage,0);assert.equal(runViewState.mosaicLivePage,2);
 """)
 
 
 def test_live_mosaic_frontier_prefers_running_then_latest_record_then_budget():
     run_render_checks(r"""
 let html=renderMosaic([{slot:500,status:'completed'},{slot:250,status:'running'}],{budget:600,live:true,requestCounts:requestCounts({budget_counted:501})});
-assert.equal(state.mosaicLivePage,1);assert.match(html,/Requests\. Request 1 of 2/);
+assert.equal(runViewState.mosaicLivePage,1);assert.match(html,/Requests\. Request 1 of 2/);
 html=renderMosaic([{slot:500,status:'completed'},{slot:250,status:'completed'}],{budget:600,live:true,requestCounts:requestCounts({budget_counted:501})});
-assert.equal(state.mosaicPage,2);assert.doesNotMatch(html,/request-spot \w+ current|Newest running request/);
-renderMosaic([],{budget:600,live:true,requestCounts:requestCounts({budget_counted:481})});assert.equal(state.mosaicPage,2);
-renderMosaic([],{budget:600,live:true,requestCounts:requestCounts({budget_counted:0})});assert.equal(state.mosaicPage,0);
-renderMosaic([],{budget:600,live:true,requestCounts:requestCounts({budget_counted:999})});assert.equal(state.mosaicPage,2);
+assert.equal(runViewState.mosaicPage,2);assert.doesNotMatch(html,/request-spot \w+ current|Newest running request/);
+renderMosaic([],{budget:600,live:true,requestCounts:requestCounts({budget_counted:481})});assert.equal(runViewState.mosaicPage,2);
+renderMosaic([],{budget:600,live:true,requestCounts:requestCounts({budget_counted:0})});assert.equal(runViewState.mosaicPage,0);
+renderMosaic([],{budget:600,live:true,requestCounts:requestCounts({budget_counted:999})});assert.equal(runViewState.mosaicPage,2);
 """)
 
 
@@ -94,9 +94,9 @@ def test_report_mosaic_ignores_follow_state_and_preserves_selected_page():
     run_render_checks(r"""
 const records=Array.from({length:600},(_,i)=>({id:'request-'+i,status:'completed'}));
 for(const follow of [false,undefined,true]){
- state.mosaicFollow=follow;state.mosaicPage=1;state.mosaicLivePage=2;
+ runViewState.mosaicFollow=follow;runViewState.mosaicPage=1;runViewState.mosaicLivePage=2;
  const html=renderMosaic(records);
- assert.equal(state.mosaicPage,1);assert.match(html,/data-request="request-240"/);
+ assert.equal(runViewState.mosaicPage,1);assert.match(html,/data-request="request-240"/);
  assert.doesNotMatch(html,/data-request="request-0"|mosaic-live|Following live|live on another page|Newest running request/);
 }
 """)

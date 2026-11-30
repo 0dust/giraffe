@@ -34,7 +34,7 @@ from email.utils import formatdate
 from functools import lru_cache, partial, wraps
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -46,7 +46,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from anyio import CancelScope
-from pydantic import Field, ValidationError, WrapValidator
+from pydantic import Field, ValidationError
 
 from giraffe import clock
 from . import states
@@ -64,7 +64,7 @@ from giraffe.deployment import probe_context_windows, safe_config
 from giraffe.fixtures import load_custom_fixtures
 from giraffe.latency import load_observations
 from giraffe.models import (ConfigDraft, CleanupCriteria, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker,
-                            migrate_concurrent_load, migrate_load_test, migrate_run_limits, migration_limit_notes, MigrationWarning, merge_migration_warnings)
+                            report_schema_error)
 from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
@@ -549,21 +549,6 @@ def _completion_future(future):
     return wrapped
 
 
-def _config_input(value, handler):
-    """Migrate external configs before validating; constructed models are already v2."""
-    if isinstance(value, RunConfig):
-        return handler(value)
-    value, notes = migrate_run_limits(value)
-    value, load_notes, warnings = migrate_concurrent_load(value)
-    value, combined_notes, combined_warnings = migrate_load_test(value)
-    config = handler(value)
-    config._migration_warnings = merge_migration_warnings(warnings, combined_warnings, config._migration_warnings)
-    config._migration_notes = list(dict.fromkeys([*notes, *load_notes, *combined_notes, *config._migration_notes]))
-    return config
-
-
-RunConfigInput = Annotated[RunConfig, WrapValidator(_config_input)]
-ConfigDraftInput = Annotated[ConfigDraft, WrapValidator(_config_input)]
 
 
 
@@ -825,9 +810,8 @@ class SessionCredentials(Model):
 
 
 class StartRun(SessionCredentials):
-    config: RunConfigInput
+    config: RunConfig
     migration_notes: list[str] = Field(default_factory=list, max_length=MAX_MIGRATION_NOTES)
-    migration_warnings: list[MigrationWarning] = Field(default_factory=list, max_length=MAX_MIGRATION_NOTES)
     baseline_id: str | None = None
     mode: Literal["normal", "cold-start"] = "normal"
     restart_target: str | None = None
@@ -854,7 +838,7 @@ class DatasetPreview(Model):
 
 
 class TryExample(SessionCredentials):
-    config: ConfigDraftInput
+    config: ConfigDraft
     fixture_id: str
     target_name: str
 
@@ -942,7 +926,7 @@ def _api_report(report: RunReport) -> dict:
               "started_at", "completed_at", "intentional", "http_status", "error", "score_message",
               "output_chars", "stream", "finish_reason", "input_tokens", "output_tokens", "evaluation_error",
               "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
-              "traffic_stage", "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms", "load_point", "workload"}
+              "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms", "load_point", "workload"}
     counts = (known_request_counts(report.observations.get("request_counts"))
               or unavailable_request_counts(report.observations.get("request_counts")))
     if counts is None:
@@ -963,6 +947,13 @@ def _report(path: Path) -> RunReport:
         raise HTTPException(404, "Report unavailable")
     try:
         return _parsed_report(str(path), *_file_revision(path))
+    except ValidationError as exc:
+        if schema := next((item["msg"] for item in exc.errors(include_url=False) if item["type"] == "report_schema"), None):
+            raise HTTPException(410, schema) from exc
+        message = "Report unavailable or unreadable"
+        if "SHA-256 mismatch" in str(exc):
+            message += ": saved input SHA-256 mismatch"
+        raise HTTPException(404, message) from exc
     except (OSError, ValueError) as exc:
         message = "Report unavailable or unreadable"
         if "SHA-256 mismatch" in str(exc):
@@ -1055,19 +1046,13 @@ def _bootstrap_config(defaults: dict | None) -> dict:
         config.update(BROWSER_DEFAULT_RUN_LIMITS)
     else:
         # Launcher-provided settings are validated there; preserve a blank model for first use.
-        defaults, _ = migrate_run_limits(defaults)
-        defaults, _, _ = migrate_concurrent_load(defaults)
-        defaults, _, _ = migrate_load_test(defaults)
         config.update(defaults)
-        if "concurrent_load" not in defaults:
-            config.pop("concurrent_load", None)
     config["restart_target"] = None
     return config
 
 
 def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                migration_notes: list[str] | None = None,
-               migration_warnings: list[MigrationWarning] | None = None,
                token: str | None = None,
                allow_restart_command: bool = False,
                host: str = "127.0.0.1",
@@ -2019,7 +2004,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                             pass
                     else:
                         value = reader.value()
-                        if key in {"run_id", "overall", "started_at", "finished_at", "abort_reason"}:
+                        if key in {"schema_version", "run_id", "overall", "started_at", "finished_at", "abort_reason"}:
                             result[key] = value
                         elif key == "observations":
                             result["stop_kind"] = stop_kind_of(value)
@@ -2110,7 +2095,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 pass
         if not meta and not report_path.is_file():
             raise HTTPException(404, "Unknown run")
-        persisted = None
+        persisted, unsupported = None, False
         if report_path.is_file() and summary is None:
             try:
                 if listing or not report_content:
@@ -2121,10 +2106,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         persisted = deepcopy(persisted) if report_facts(report_path) is not None else None
                     if persisted is None:
                         raise HTTPException(404, "Saved report is unreadable")
+                    if "schema_version" in persisted and (schema := report_schema_error(persisted["schema_version"])):
+                        raise HTTPException(410, schema)
                 else:
                     persisted = dict(api_report(str(report_path), *_file_revision(report_path)))
-            except (HTTPException, FileNotFoundError, NotADirectoryError):
-                meta = {**meta, "state": states.RUN_ERROR, "error": "Saved report is unreadable."}
+            except (HTTPException, FileNotFoundError, NotADirectoryError) as exc:
+                persisted = None
+                unsupported = isinstance(exc, HTTPException) and exc.status_code == 410
+                error = exc.detail if unsupported else "Saved report is unreadable."
+                meta = {**meta, "state": states.RUN_ERROR, "error": error}
         snapshot = snapshot or {}
         live = snapshot if snapshot.get("id") == identifier else {}
         state = live.get("state", meta.get("state", states.RUN_COMPLETED))
@@ -2215,7 +2205,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
                 "terminal": state in states.RUN_TERMINAL_STATES,
                 "recoverable": pending_recovery(directory,
-                    report_available=persisted is not None if report_content and not listing else None,
+                    report_available=(persisted is not None or unsupported) if report_content and not listing else None,
                     summary_available=summary_present,
                     journal_present=journal_present,
                     state=meta_state),
@@ -2690,14 +2680,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     async def bootstrap():
         configuration = _bootstrap_config(defaults)
         resolved = ConfigDraft.model_validate(configuration)
-        migrated_defaults, limit_notes = migrate_run_limits(defaults)
-        migrated_defaults, load_notes, load_warnings = migrate_concurrent_load(migrated_defaults)
-        _, combined_notes, combined_warnings = migrate_load_test(migrated_defaults)
         return {**capabilities(resolved, restart_allowed=allow_restart_command), "config": resolved.model_dump(mode="json"),
                 "baseline_configs": await run_in_threadpool(setup_baseline_configs),
-                "migration_notes": list(dict.fromkeys([*(migration_notes or []), *limit_notes, *load_notes, *combined_notes, *resolved._migration_notes])),
-                "migration_limit_notes": migration_limit_notes([*(migration_notes or []), *limit_notes]),
-                "migration_warnings": merge_migration_warnings(migration_warnings or [], load_warnings, combined_warnings, resolved._migration_warnings),
+                "migration_notes": list(dict.fromkeys([*(migration_notes or []), *resolved._migration_notes])),
                 "active_run_id": active.get("id"), "disk_active_id": await run_in_threadpool(disk_active_id), "request_plan": await run_in_threadpool(preview_plan, resolved)}
 
     @app.get("/api/capabilities")
@@ -2746,21 +2731,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
 
     @app.post("/api/config/draft")
-    def validate_draft(config: ConfigDraftInput):
+    def validate_draft(config: ConfigDraft):
         """Normalize a draft for editing or export without requiring run readiness."""
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "migration_limit_notes": migration_limit_notes(config._migration_notes), "migration_warnings": config._migration_warnings, "request_plan": preview_plan(config)}
+        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_plan": preview_plan(config)}
 
     @app.post("/api/config/plan")
     @app.post("/api/config/validate")
-    def validate_config(config: RunConfigInput):
+    def validate_config(config: RunConfig):
         """Normalize edits using the same contract as a run without sending traffic."""
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "migration_limit_notes": migration_limit_notes(config._migration_notes), "migration_warnings": config._migration_warnings, "request_plan": preview_plan(config, validate=True)}
+        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_plan": preview_plan(config, validate=True)}
 
     @app.post("/api/config/preview")
-    def preview_config(config: ConfigDraftInput):
+    def preview_config(config: ConfigDraft):
         """Describe effective requests and coverage without target calls or file imports."""
         preview = pack_preview(config)
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "migration_limit_notes": migration_limit_notes(config._migration_notes), "migration_warnings": config._migration_warnings, "request_pack_preview": preview,
+        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_pack_preview": preview,
                 "request_plan": preview_plan(config, pack_details=preview, validate=True)}
 
     @app.post("/api/datasets/preview")
@@ -2839,6 +2824,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 rows.append(run_summary(run_detail(directory.name, listing=True, snapshot=snapshot)))
             except HTTPException:
                 continue
+            except (OSError, ValueError, TypeError, KeyError, ValidationError, RecursionError):
+                # One unreadable run must not hide the rest of History.
+                rows.append(dict.fromkeys(("run_id", "overall", "abort_reason", "stop_kind", "progress",
+                                           "baseline_id", "started_at", "finished_at", "bytes"))
+                            | {"id": directory.name, "state": states.RUN_ERROR, "terminal": True,
+                               "recoverable": False, "error": "Saved run files are unreadable.",
+                               "kept": (directory / ".keep").exists(), "targets": [],
+                               "check_counts": dict.fromkeys(states.CHECK_STATUSES, 0),
+                               "request_counts": None})
         return {"runs": sorted(rows, key=lambda item: item.get("started_at") or "", reverse=True),
                 "active_run_id": snapshot.get("id"), "disk_active_id": disk_active_id()}
 
@@ -2848,7 +2842,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if execute:
             require_restart_allowed(config, mode=body.mode, restart_target=body.restart_target)
         config._migration_notes = list(dict.fromkeys([*config._migration_notes, *body.migration_notes]))
-        config._migration_warnings = merge_migration_warnings(config._migration_warnings, body.migration_warnings)
         body.attach_api_keys(config)
         if body.mode == "normal":
             if config.restart_target or body.restart_target:
@@ -2936,7 +2929,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             while len(feeds) > 4:
                 feeds.popitem(last=False)
             active["task"] = asyncio.create_task(execute(active, config, baseline))
-            return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False, "migration_notes": config._migration_notes, "migration_warnings": config._migration_warnings,
+            return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False, "migration_notes": config._migration_notes,
                     "live_conditions": waiting}
 
     def unsaved(identifier: str) -> bool:
@@ -3277,11 +3270,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         digest = hashlib.sha256(content if content is not None else (static / name).read_bytes()).hexdigest()[:16]
         return f"/static/{name}?v={__version__}-{digest}"
 
+    app_modules = ("form-config.mjs", "run-view.mjs")
+
     def app_script() -> bytes:
-        # Version the module dependency too; hash these served bytes for the entry URL.
+        # Version the module dependencies too; hash these served bytes for the entry URL.
         content = (static / "app.js").read_text(encoding="utf-8")
-        dependency = asset_url("form-config.mjs").removeprefix("/static/")
-        return re.sub(r"\./form-config\.mjs(?:\?[^']*)?", f"./{dependency}", content, count=1).encode()
+        for module in app_modules:
+            dependency = asset_url(module).removeprefix("/static/")
+            content = re.sub(rf"\./{re.escape(module)}(?:\?[^']*)?", f"./{dependency}", content, count=1)
+        return content.encode()
 
     static_files = StaticFiles(directory=static, check_dir=False)
 
@@ -3300,7 +3297,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.api_route("/static/app.js", methods=["GET", "HEAD"])
     def application_script(request: Request):
-        return versioned_response(app_script(), "text/javascript", request, ("app.js", "form-config.mjs"))
+        return versioned_response(app_script(), "text/javascript", request, ("app.js", *app_modules))
 
     app.mount("/static", static_files, name="static")
 
@@ -3321,6 +3318,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             url = asset_url(name, app_script() if name == "app.js" else None)
             content = content.replace(f'"/static/{name}"', f'"{url}"')
         return versioned_response(content.encode(), "text/html", request,
-                                  ("index.html", "boot.js", "styles.css", "app.js", "form-config.mjs"))
+                                  ("index.html", "boot.js", "styles.css", "app.js", *app_modules))
 
     return app

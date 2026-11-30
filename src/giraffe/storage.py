@@ -761,7 +761,8 @@ def is_giraffe_run(directory: Path, meta: dict | None = None, report: dict | Non
     report = _fields(directory / "report.json") if report is None else report
     return (all(isinstance(report.get(key), str) and report[key]
                 for key in ("run_id", "started_at", "suite_version", "finished_at"))
-            and models.is_supported_schema(report.get("schema_version"))
+            # Reports from older schemas are still Giraffe runs; they can be cleaned up.
+            and not str(models.report_schema_error(report.get("schema_version"))).startswith("Unsupported")
             and isinstance(report.get("overall"), str)
             and report["overall"] in states.CHECK_STATUSES
             and isinstance(report.get("manifest"), dict))
@@ -979,13 +980,33 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
             "protected": reason is not None, "protected_reason": reason, "kept": kept}
 
 
+def _unreadable_run(directory: Path) -> dict | None:
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return None
+        started = directory.stat().st_mtime
+        kept = (directory / ".keep").exists()
+        size = run_size(directory)
+    except OSError:
+        return None
+    return {"id": directory.name, "bytes": size,
+            "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat(),
+            "protected": True, "protected_reason": "run files are unreadable", "kept": kept}
+
+
 def _runs(root: Path, active_id: str | None) -> list[dict]:
     try:
         directories = list(root.iterdir())
     except (FileNotFoundError, NotADirectoryError):
         return []
     sources, unknown_source = _baseline_sources(root)
-    rows = [_run(directory, active_id, sources, unknown_source) for directory in directories]
+    rows = []
+    for directory in directories:
+        try:
+            rows.append(_run(directory, active_id, sources, unknown_source))
+        except (OSError, ValueError, TypeError, RecursionError):
+            # One unreadable run is protected from cleanup; the rest still list.
+            rows.append(_unreadable_run(directory))
     return sorted((row for row in rows if row is not None),
                   key=lambda row: (row["started_at"], row["id"]), reverse=True)
 

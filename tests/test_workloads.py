@@ -26,13 +26,10 @@ def config(endpoint, **extra):
             selected.append("gpu")
         if extra.get("structured_json"):
             selected.append("json")
-        for field, check_id in (("arrivals", "arrivals"), ("prefix", "prefix"),
-                                ("buckets", "buckets"), ("sessions", "sessions"),
+        for field, check_id in (("load_test", "load"), ("prefix", "prefix"), ("sessions", "sessions"),
                                 ("consistency", "consistency"), ("tool_calling", "tools")):
             if extra.get(field) is not None and extra.get(field) is not False:
                 selected.append(check_id)
-        if extra.get("buckets") is not None:
-            selected.append("mixed")
         extra["checks"] = selected
     values = {
             "targets": [{"name": "local", "url": endpoint.url, "model": "fake-model"}],
@@ -47,18 +44,10 @@ def config(endpoint, **extra):
             "limits": {"min_samples": 2},
             **extra,
         }
-    if "buckets" in values or "concurrent_workloads" in values:
-        from giraffe.cli import migrated_configuration
-        return migrated_configuration(values)
     return RunConfig.model_validate(values)
 
 
 def check(report, name):
-    if name in {"buckets", "mixed"}:
-        from giraffe.models import CheckResult
-        family = {"buckets": "size_matrix", "mixed": "mixed_interference"}[name]
-        merged = next(c for c in report.checks if c.id == "concurrency")
-        return CheckResult.model_validate(merged.metrics["scenarios"][family])
     return next(c for c in report.checks if c.id == name)
 
 
@@ -286,12 +275,12 @@ async def test_missing_configured_workload_timing_is_inconclusive():
     assert "generation_tokens_per_second" in result.metrics["missing_timing_metrics"]
 
 
-@pytest.mark.parametrize("mode", ["steady", "burst"])
-async def test_bounded_arrivals_report_unissued_and_actual_dispatch(mode):
+async def test_bounded_arrivals_report_unissued_and_actual_dispatch():
     from tests.test_concurrent_load import short_windows
     with FakeEndpoint(first_token_delay=.03) as endpoint:
-        settings=config(endpoint,concurrency=1,arrivals={'mode':mode,'requests':12,'requests_per_second':1000,'burst_size':6,'interval_seconds':.005,'max_pending':2})
-        short_windows(settings,.012 if mode == 'steady' else .01)
+        settings=config(endpoint,concurrency=1,load_test={'workloads':{'combinations':{'selected':['short_short']}},
+                        'patterns':{'concurrent':{'enabled':False},'rates':[1000]}})
+        short_windows(settings,.012)
         report=await run_suite(settings)
     p=next(c for c in report.checks if c.id == 'load').metrics['points'][0]
     rows=[r for r in report.requests if (r.load_point or {}).get('point_id') == p['id']]
@@ -308,7 +297,6 @@ async def test_global_budget_limits_all_workloads():
             config(
                 endpoint,
                 max_requests=7,
-                arrivals={"requests": 8},
                 sessions={},
                 consistency={},
                 prefix={},
@@ -332,7 +320,8 @@ async def test_cancellation_stops_arrival_scheduler_and_saves_partial_evidence()
     with FakeEndpoint(first_token_delay=0.1) as endpoint:
         report = await asyncio.wait_for(
             run_suite(
-                config(endpoint, arrivals={"requests": 100, "requests_per_second": 100}),
+                config(endpoint, load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                                            "patterns": {"concurrent": {"enabled": False}, "rates": [100]}}),
                 progress=progress, stop_event=stop,
             ), 5,
         )
@@ -462,7 +451,7 @@ def test_invalid_workloads_rejected_before_network(extra):
 async def test_retained_unselected_workloads_send_no_workload_requests():
     with FakeEndpoint() as endpoint:
         report = await run_suite(config(
-            endpoint, checks=["serving"], arrivals={}, prefix={}, buckets={},
+            endpoint, checks=["serving"], load_test={}, prefix={},
             sessions={}, consistency={}, tool_calling=True,
         ))
     assert {check.id for check in report.checks if check.status != "skipped"} == {"serving"}

@@ -8,7 +8,7 @@ state.detail={id:'old-bucket',state:'completed'};
 const condition={id:'bucket_c32_short_short',label:'Short input / short output',check:'buckets'};
 const summary={condition,started:32,completed:32,planned:32,planned_kind:'exact',status:'finished'};
 const html=renderTests([],{conditions:[summary]});
-const view=[...conditionViews.values()][0];
+const view=[...runViewState.conditionViews.values()][0];
 assert.equal(view.description,'32 at once');
 assert.match(html,/Short input \/ short output · 32 at once/);
 assert.doesNotMatch(conditionSelection(view),/Concurrency not recorded/);

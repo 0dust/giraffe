@@ -91,8 +91,10 @@ def test_incomparable_observations_never_enter_known_range(field, value):
 
 
 def test_unknown_requests_stay_out_of_fixed_window_headline():
-    configured = config(checks=["correctness", "capacity"], request_timeout_seconds=1,
-                        traffic={"rates": [1], "duration_seconds": 20, "drain_timeout_seconds": 1})
+    configured = config(checks=["correctness", "load"], request_timeout_seconds=1,
+                        load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                                   "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
+                                   "schedule": {"duration_seconds": 20}, "request_timeout_seconds": 1})
     plan = request_plan(configured)
     assert plan["estimated_low_seconds"] == 20
     assert plan["estimated_high_seconds"] == 21
@@ -369,21 +371,21 @@ async def test_issue_example_suite_fixed_counts_match_inprocess_run(monkeypatch)
     from tests.test_runner import FakeClient
 
     monkeypatch.setattr(runner, "LLMClient", FakeClient)
-    configured = config(checks=["cancellation", "recovery", "arrivals", "prefix", "concurrency", "sessions", "consistency", "tools"],
+    configured = config(checks=["cancellation", "recovery", "prefix", "load", "sessions", "consistency", "tools"],
         max_requests=None, max_duration_seconds=None, stop_after_errors=100,
         forced_tool_diagnostic=True, sustained_seconds=.02,
-        arrivals={"mode": "burst", "requests": 8, "burst_size": 4, "interval_seconds": .01},
         sessions={"delay_seconds": 0}, consistency={"levels": [1, 2]},
         test_options={"cancellation": {"cleanup_seconds": .001, "deadline_probe_ms": 5}},
-        concurrent_load={"combinations": {"selected": ["short_short"]}, "mixed": {"enabled": False},
-                         "schedule": {"levels": [1, 2], "duration_seconds": 1}})
+        load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                   "patterns": {"concurrent": {"levels": [1, 2]}, "constant": {"enabled": False}},
+                   "schedule": {"duration_seconds": 1}})
     # Keep the duration-based part short; all finite counts retain issue settings.
-    configured.concurrent_load.schedule.duration_seconds = .02
+    configured.load_test.schedule.duration_seconds = .02
     preview = request_plan(configured)
     report = await runner.run_suite(configured)
     counts = Counter(record.scenario for record in report.requests)
     mapping = {"limits.stop_control": ["stop_control"], "cancellation": ["limits", "cancellation_baseline", "client_cancel", "client_deadline", "cancellation_probe"],
-               "arrivals": ["arrival"], "prefix": [name for name in counts if name.startswith("prefix_")],
+               "prefix": [name for name in counts if name.startswith("prefix_")],
                "consistency": [name for name in counts if name.startswith("consistency_")],
                "tools": [name for name in counts if name.startswith("tools_")]}
     for row in preview["rows"]:
@@ -488,7 +490,7 @@ def test_standalone_tool_observations_do_not_predict_conversation_histories():
 def test_validation_preview_does_not_build_large_effective_fixture_inputs(monkeypatch):
     from giraffe import planning
 
-    configured = config(checks=["context", "correctness", "consistency", "capacity"], context_limit=1000000)
+    configured = config(checks=["context", "correctness", "consistency"], context_limit=1000000)
     calls, original = [], planning.builtin_fixtures
 
     def fixture_call(configuration, **kwargs):
@@ -562,8 +564,10 @@ async def test_arrival_pending_queue_needs_multiple_drain_waves(monkeypatch):
 
 
 def test_canonical_warnings_include_time_coverage_and_estimate_risk_once():
-    configured = config(checks=["capacity"], max_duration_seconds=5,
-                        traffic={"rates": [1], "duration_seconds": 20})
+    configured = config(checks=["load"], max_duration_seconds=5,
+                        load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                                   "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
+                                   "schedule": {"duration_seconds": 20}})
     plan = request_plan(configured)
     assert {notice["kind"] for notice in plan["time_warnings"]} == {"incomplete_coverage", "estimate_risk"}
     for notice in plan["time_warnings"]:

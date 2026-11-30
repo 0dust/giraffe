@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from giraffe.models import Limits, RequestSpec, TrafficConfig
+from giraffe.models import RequestSpec, TrafficConfig
 from giraffe.traffic import ScheduleObservation, run_stage
 
 
@@ -37,17 +37,16 @@ async def test_partial_traffic_stage_records_observed_bounds_not_configured_dura
     async def never_execute(spec, finalize_record):
         raise AssertionError("Budget exhausted before dispatch")
 
-    result = await run_stage(
+    evidence = await run_stage(
         traffic=TrafficConfig(rates=[3], duration_seconds=1, max_in_flight=1),
-        rate_rps=3, stage_index=2, fixtures={"short": [fixture]},
-        schedule_override=[(0, "short")], execute=never_execute,
+        rate_rps=3, stage_index=2, spec_factory=lambda index: fixture, check_id="load",
+        scenario="traffic", schedule_override=[(0, "short")], execute=never_execute,
         reserve_offer=lambda: False, try_acquire=lambda: True, release=lambda: None,
-        stop_reason=lambda: None, deadline=time.monotonic() + 2, limits=Limits(),
+        stop_reason=lambda: None, deadline=time.monotonic() + 2,
         run_start=start, schedule_observations=rows, schedule_stage_id="point2",
         schedule_pattern=pattern,
     )
-    assert result["started"] == 0
-    assert result["not_offered"] == 1
+    assert evidence.outcomes == ("not_offered",)
     sending, drain = rows
     assert sending["stage_id"] == "point2"
     assert sending["start_ms"] >= 5000

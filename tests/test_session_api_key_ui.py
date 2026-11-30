@@ -36,12 +36,12 @@ def test_tab_key_scope_clearing_and_inflight_connection_changes():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={}, listeners={};
-const context={structuredClone,nodes,listeners,assert,setTimeout,clearTimeout,
+const context={...appModules,structuredClone,nodes,listeners,assert,setTimeout,clearTimeout,
   document:{querySelector:q=>nodes[q],addEventListener:(event,fn)=>listeners[event]=fn},
   window:{addEventListener(){}}};
-const source=fs.readFileSync(SCRIPT_PATH,'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 await vm.runInNewContext(source+`
 (async()=>{
   const form={elements:{}};

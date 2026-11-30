@@ -44,7 +44,6 @@ def test_mixed_current_and_saved_records_report_partial_coverage():
     metrics = summary(report([current, legacy_record(id="old")]))["metrics"]
     for key in ("generation_pace", "tpot_estimate", "tpot"):
         assert metrics[key]["counts"] == {"sample": 1, "eligible": 2, "missing": 1}
-        assert "older run" not in metrics[key]["source"]
 
 
 def test_reported_boundaries_establish_pace_and_reciprocal():
@@ -52,5 +51,3 @@ def test_reported_boundaries_establish_pace_and_reciprocal():
     metrics = summary(report([sample]))["metrics"]
     assert metrics["generation_pace"]["value"] == pytest.approx(11.25)
     assert metrics["tpot_estimate"]["value"] == pytest.approx(1000 / 11.25)
-    assert "older run" not in metrics["generation_pace"]["source"]
-    assert "older run" not in metrics["tpot_estimate"]["source"]

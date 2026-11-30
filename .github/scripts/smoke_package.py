@@ -81,20 +81,21 @@ async def check_ui_assets(client, static):
         response.raise_for_status()
         expected = static.joinpath(name).read_bytes()
         if name == "app.js":
-            # Only the dependency URL may differ from the packaged script.
-            pattern = rb"from '(\./form-config\.mjs(?:\?[^']*)?)'"
-            original = re.search(pattern, expected)
-            served = re.search(pattern, response.content)
-            if original is None or served is None:
-                raise RuntimeError("Installed UI script is missing its form-config import")
-            dependency_url = urljoin(url, served.group(1).decode())
-            dependency = await client.get(dependency_url)
-            dependency.raise_for_status()
-            expected_dependency = static.joinpath("form-config.mjs").read_bytes()
-            if not expected_dependency or dependency.content != expected_dependency:
-                raise RuntimeError("Installed UI asset is missing or corrupted: form-config.mjs")
-            check_asset_version(dependency_url, dependency.content)
-            expected = expected[:original.start(1)] + served.group(1) + expected[original.end(1):]
+            # Only the module dependency URLs may differ from the packaged script.
+            for module in ("form-config.mjs", "run-view.mjs"):
+                pattern = rb"from '(\./" + re.escape(module.encode()) + rb"(?:\?[^']*)?)'"
+                original = re.search(pattern, expected)
+                served = re.search(pattern, response.content)
+                if original is None or served is None:
+                    raise RuntimeError(f"Installed UI script is missing its {module} import")
+                dependency_url = urljoin(url, served.group(1).decode())
+                dependency = await client.get(dependency_url)
+                dependency.raise_for_status()
+                expected_dependency = static.joinpath(module).read_bytes()
+                if not expected_dependency or dependency.content != expected_dependency:
+                    raise RuntimeError(f"Installed UI asset is missing or corrupted: {module}")
+                check_asset_version(dependency_url, dependency.content)
+                expected = expected[:original.start(1)] + served.group(1) + expected[original.end(1):]
         if not expected or response.content != expected:
             raise RuntimeError(f"Installed UI asset is missing or corrupted: {name}")
         check_asset_version(url, response.content)

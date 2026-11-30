@@ -24,7 +24,7 @@ def configuration(**extra):
         'checks': ['correctness', 'json'], 'concurrency': 2, 'default_concurrency': 2, 'samples': 2,
         'max_requests': 300, 'max_duration_seconds': 60, 'request_timeout_seconds': 5,
         'context_limit': 8192, 'max_output_tokens': 128,
-        'limits': {'min_samples': 2, 'fairness_max_ratio': 100}, **extra})
+        'limits': {'min_samples': 2}, **extra})
 
 
 def record(name, start=0, first=10, last=20, **extra):
