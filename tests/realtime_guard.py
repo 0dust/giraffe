@@ -5,16 +5,18 @@ really wait. The guard *counts* real waits (it never times anything) and fails
 the test at teardown when the count is above zero.
 
 Counted waits
-- ``select`` on the concrete selector classes asyncio uses (Kqueue/Epoll/Poll/
-  Select/Devpoll), with a finite ``timeout > 0``:
-  * from a running event loop that is not a ``VirtualLoop``, on an attributed
-    thread (see below);
-  * from no running loop, when a frame under ``tests/`` is on the stack.
-  A select whose loop has only ``asyncio.run``'s ``shutdown_default_executor``
-  pending is skipped (its 300 s deadline is a hang cap, Python >= 3.12.4).
-  ``VirtualLoop`` is skipped: it selects with ``timeout > 0`` only while an
-  executor job is pending (its stall poll, <= 0.25 s), which waits for real
-  work, not for the clock (findings F22).
+- A real event-loop timer that *fires* after waiting more than 5 ms: a
+  ``call_at``/``call_later`` (so ``asyncio.sleep``, ``wait_for``, ``timeout``...)
+  scheduled on a loop that is not a ``VirtualLoop``, from an attributed thread,
+  whose callback actually runs. Only a fired timer proves the test waited for
+  the clock. A timer that is cancelled first (a hang guard such as a request
+  timeout or ``asyncio.run``'s executor-shutdown cap) is never counted, so the
+  verdict does not depend on whether the loop happened to be idle in ``select``
+  when work arrived (it did, on a loaded CI runner: findings F95). ``VirtualLoop``
+  timers are virtual and never counted.
+- ``select`` on the concrete selector classes (Kqueue/Epoll/Poll/Select/Devpoll)
+  with a finite ``timeout > 0`` from *no* running loop, when a frame under
+  ``tests/`` is on the stack (``subprocess`` timeouts, raw ``selectors`` use).
 - Entering a socket ``FakeEndpoint`` (a real ``ThreadingHTTPServer``).
   ``SimEndpoint`` overrides ``__enter__`` and is not counted. Starlette's
   ``TestClient`` uses an in-memory ASGI transport, and every suite that touches
@@ -206,19 +208,6 @@ def _caller_outside_threading(frame):
     return frame
 
 
-def _only_executor_shutdown(loop) -> bool:
-    """Whether the loop's only pending task is ``asyncio.run``'s default-executor shutdown.
-
-    From Python 3.12.4 that task waits with a 300 s ``timeouts.timeout``, so the loop
-    selects with a ~300 s deadline while executor threads join. That deadline is a
-    hang cap, not a wait for the clock; the executor jobs' own waits are counted by
-    the sleep/wait checks on their (attributed) threads.
-    """
-    tasks = [task for task in asyncio.all_tasks(loop) if not task.done()]
-    return bool(tasks) and all(
-        getattr(task.get_coro(), "__qualname__", "") == "BaseEventLoop.shutdown_default_executor" for task in tasks)
-
-
 def _over(timeout) -> bool:
     return timeout is None or timeout > THRESHOLD_SECONDS
 
@@ -240,14 +229,11 @@ def install() -> None:
         original = cls.select
 
         def select(self, timeout=None):
-            if _State.nodeid is not None and timeout is not None and timeout > 0:
-                loop = asyncio.events._get_running_loop()
-                if loop is None:
-                    frame = sys._getframe(1)
-                    if _attributed() and _has_test_frame(frame):
-                        _hit(f"{cls.__name__}.select (no loop)", timeout, frame)
-                elif not isinstance(loop, VirtualLoop) and _attributed() and not _only_executor_shutdown(loop):
-                    _hit(f"{cls.__name__}.select ({type(loop).__name__})", timeout, sys._getframe(1))
+            if (_State.nodeid is not None and timeout is not None and timeout > 0
+                    and asyncio.events._get_running_loop() is None):
+                frame = sys._getframe(1)
+                if _attributed() and _has_test_frame(frame):
+                    _hit(f"{cls.__name__}.select (no loop)", timeout, frame)
             return original(self, timeout)
         select.__wrapped__ = original
         cls.select = select
@@ -256,6 +242,23 @@ def install() -> None:
         cls = getattr(selectors, name, None)
         if cls is not None:
             wrap_select(cls)
+
+    real_call_at = asyncio.BaseEventLoop.call_at
+
+    def call_at(self, when, callback, *args, context=None):
+        delay = when - self.time()
+        if (_State.nodeid is not None and delay > THRESHOLD_SECONDS
+                and not isinstance(self, VirtualLoop) and _attributed()):
+            frame = sys._getframe(1)
+            scheduled = callback
+
+            def fired(*fired_args):
+                _hit(f"{type(self).__name__} timer fired", round(delay, 3), frame)
+                return scheduled(*fired_args)
+            callback = fired
+        return real_call_at(self, when, callback, *args, context=context)
+    call_at.__wrapped__ = real_call_at
+    asyncio.BaseEventLoop.call_at = call_at
 
     real_sleep = time.sleep
 

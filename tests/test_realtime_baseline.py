@@ -96,6 +96,15 @@ def test_asyncio_run_executor_job_teardown_is_free():
         loop.run_in_executor(None, time.sleep, 0.004)  # still running at teardown: shutdown really selects
         return await loop.run_in_executor(None, int, "7")
     assert asyncio.run(main()) == 7
+
+def test_unfired_hang_guard_is_free():
+    # CI repro (F95): the loop idles in select with a 5 s timeout armed while a
+    # thread computes; the timeout never fires, so nothing waited for the clock.
+    async def main():
+        loop = asyncio.get_running_loop()
+        # The worker releases the GIL (as file I/O does), so the loop reaches select.
+        return await asyncio.wait_for(loop.run_in_executor(None, threading.Event().wait, 0.05), 5)
+    assert asyncio.run(main()) is False
 '''
 
 
@@ -122,12 +131,13 @@ def test_planted_real_time_tests_fail_via_guard_and_ast(tmp_path):
     for test in ("test_asyncio_run_50ms", "test_time_sleep_50ms", "test_fake_endpoint", "test_thread_started_by_test_waits"):
         kind, message = outcomes[test]
         assert kind == "error" and "really waited" in message, (test, outcomes[test], out.stdout[-2000:])
-    assert "KqueueSelector.select" in outcomes["test_asyncio_run_50ms"][1] or "EpollSelector" in outcomes["test_asyncio_run_50ms"][1]
+    assert "timer fired" in outcomes["test_asyncio_run_50ms"][1]
     assert "time.sleep timeout=0.05" in outcomes["test_time_sleep_50ms"][1]
     assert "FakeEndpoint.__enter__" in outcomes["test_fake_endpoint"][1]
     assert "Event.wait timeout=0.05" in outcomes["test_thread_started_by_test_waits"][1]
     for test in ("test_virtual_hour_is_free", "test_marked_realtime_may_wait", "test_tiny_sleep_is_free",
-                 "test_sysctl_probe_is_exempt", "test_asyncio_run_executor_job_teardown_is_free"):
+                 "test_sysctl_probe_is_exempt", "test_asyncio_run_executor_job_teardown_is_free",
+                 "test_unfired_hang_guard_is_free"):
         assert outcomes[test] == ("passed", ""), (test, outcomes[test])
     flagged = scan_source(PLANTED, f"tests/{name}")
     assert [p.split("::")[1].split(" ")[0] for p in flagged] == [
