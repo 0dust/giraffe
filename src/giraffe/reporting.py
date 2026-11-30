@@ -28,6 +28,7 @@ from .caps import (MAX_HTML_PREVIEW_CHARS, MAX_HTML_JSON_PREVIEW_CHARS,
                    DEFAULT_HTML_REQUEST_DETAILS, MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import deployment_diff, safe_config, sanitize
+from .display_format import number as _format_number
 from .launch_settings import comparison_warnings, setting_change_text
 from .report_inputs import input_ref as _input_ref
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
@@ -4188,8 +4189,11 @@ def refresh_saved_observations(report: RunReport) -> RunReport:
     return report
 
 
-def request_count_lines(report: RunReport) -> list[str]:
-    """Format recorded inference accounting without inventing missing evidence."""
+def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]:
+    """Format recorded inference accounting without inventing missing evidence.
+
+    ``grouped=False`` keeps plain digits (15014), the format the machine-read ``--quiet`` output keeps."""
+    format_number = _format_number if grouped else str
     raw_counts = report.observations.get("request_counts")
     counts = known_request_counts(raw_counts)
     if counts is None:
@@ -4198,18 +4202,18 @@ def request_count_lines(report: RunReport) -> list[str]:
             return ["Requests: not recorded for this report"]
         saved = unavailable["saved_observations"]
         noun = "saved observation" if saved == 1 else "saved observations"
-        return [f"Requests: counts unavailable for this recovered run · {saved} {noun}"]
+        return [f"Requests: counts unavailable for this recovered run · {format_number(saved)} {noun}"]
     saved = counts["saved_observations"]
     saved_label = "saved observation" if saved == 1 else "saved observations"
-    lines = [f"Requests: {counts['sent']} sent · {counts['budget_counted']} counted toward the limit"
-             f" · {counts['budget_exempt']} exempt · {saved} {saved_label}"]
+    lines = [f"Requests: {format_number(counts['sent'])} sent · {format_number(counts['budget_counted'])} counted toward the limit"
+             f" · {format_number(counts['budget_exempt'])} exempt · {format_number(saved)} {saved_label}"]
     if counts.get("budget_counted_unsent", 0):
-        lines[0] += f" · {counts['budget_counted_unsent']} counted but not sent"
+        lines[0] += f" · {format_number(counts['budget_counted_unsent'])} counted but not sent"
     if counts.get("complete") is False:
         lines[0] += " (recovered; may be incomplete)"
     if counts["budget_exempt"]:
         labels = {states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT: "connection preflight", states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS: "restart readiness probe"}
-        reasons = [f"{count} {labels[reason]}{'s' if count != 1 else ''}"
+        reasons = [f"{format_number(count)} {labels[reason]}{'s' if count != 1 else ''}"
                    for reason, count in counts["budget_exempt_by_reason"].items() if count]
         lines.append("Exempt: " + ", ".join(reasons))
     return lines
@@ -4230,6 +4234,9 @@ def _request_counts_html(report: RunReport) -> str:
     return (summary
             + ' <details class="html-info"><summary aria-label="Request count definitions">i</summary><span>'
             + _e(explanation) + '</span></details></div>')
+
+
+HTML_RUN_ID_META = "giraffe-run-id"  # names the run an HTML file was rendered from
 
 
 def _render(report: RunReport) -> str:
@@ -4255,6 +4262,7 @@ def _render(report: RunReport) -> str:
                "partial": "Partial results"}.get(_acceptance_status(report), _acceptance_status(report).capitalize())
     parts = ["<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">",
              '<meta name="viewport" content="width=device-width, initial-scale=1">',
+             f'<meta name="{HTML_RUN_ID_META}" content="{_e(report.run_id)}">',
              f"<title>Giraffe — {_e(report.run_id)}</title>", '<style>' + STYLE + _COMPARISON_SUMMARY_STYLE + '.load-acceptance-export{max-width:100%;overflow-x:auto}.load-acceptance-export table{min-width:760px}.load-acceptance-export th:nth-child(2),.load-acceptance-export th:nth-child(3),.load-acceptance-export td:nth-child(2),.load-acceptance-export td:nth-child(3){white-space:nowrap;min-width:140px}.load-acceptance-export small{display:block;white-space:normal}' + '</style><main>',  f"<h1>{_e(verdict)}</h1>",
              f'<p class="muted">Run {_e(report.run_id)} · suite {_e(report.suite_version)}<br>'
              f'{_e(report.started_at)} → {_e(report.finished_at)}</p>']

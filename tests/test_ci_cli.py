@@ -31,7 +31,7 @@ def test_verdict_policy_and_quiet(policy, verdict, expected, tmp_path, monkeypat
     assert captured.out.startswith(verdict.upper())
     assert len(captured.out.splitlines()) == 2
     assert captured.out.splitlines()[1] == "Requests: not recorded for this report"
-    assert 'Giraffe:' not in captured.err and 'Per-check' not in captured.err
+    assert 'Giraffe ·' not in captured.err and 'Timeouts' not in captured.err
     if (verdict == 'inconclusive' and policy in {'fail', 'never'}) or (verdict == 'fail' and policy == 'never'):
         assert verdict in captured.err and f'--fail-on {policy}' in captured.err
 
@@ -299,7 +299,7 @@ async def test_quiet_suppresses_actual_run_progress(monkeypatch, capsys):
     from giraffe.cli import _run
     from giraffe.models import RunConfig
     async def suite(config, *, progress, stop_event):
-        progress({'target': 'local', 'scenario': 'warm', 'completed': 1, 'elapsed_seconds': 1})
+        progress({'event': 'request_started', 'target': 'local', 'scenario': 'warm', 'completed': 1, 'elapsed_seconds': 1})
         return RunReport(run_id='progress', started_at='now', finished_at='now',
                          overall='pass', manifest={})
     monkeypatch.setattr('giraffe.runner.run_suite', suite)
@@ -329,9 +329,10 @@ def test_baseline_regression_fails_and_exports(policy, expected, tmp_path, monke
                  '--skip-preflight', '--fail-on', policy, '--output', str(tmp_path / 'run'),
                  '--junit', str(junit), '--summary-md', str(summary)]) == expected
     assert capsys.readouterr().out.startswith('FAIL')
-    assert ET.parse(junit).findall('.//failure')
+    # The regression is an annotation; every testcase keeps its own result.
+    assert any('Baseline comparison' in (e.text or '') for e in ET.parse(junit).findall('.//system-out'))
     assert json.loads((tmp_path / 'run' / 'report.json').read_text())['overall'] == 'fail'
-    assert 'Baseline delta' in summary.read_text() and 'FAIL' in summary.read_text()
+    assert '### Baseline comparison vs ' in summary.read_text() and 'FAIL' in summary.read_text()
 
 
 @pytest.mark.parametrize('host,port', [('0.0.0.0', 8765), ('::', 8768)])
@@ -406,9 +407,8 @@ def test_blocked_runs_write_ci_outputs_without_changing_exit(blocker, tmp_path, 
     cases = ET.parse(junit).findall('.//testcase')
     assert [(c.get('name'), c.get('classname')) for c in cases] == [('access', 'local'), ('serving', 'local')]
     assert all(reason in ''.join(c.itertext()) and (c.find('error') is not None or c.find('skipped') is not None) for c in cases)
-    assert '**BLOCKED**' in summary.read_text() and reason in summary.read_text()
-    assert 'No report (run blocked before start)' in summary.read_text()
-    assert 'Report:' not in summary.read_text()
+    assert summary.read_text().startswith('## BLOCKED · ') and reason in summary.read_text()
+    assert '### Report' not in summary.read_text()
     assert not (tmp_path / 'run' / 'report.json').exists()
     assert reason in capsys.readouterr().err
 
@@ -489,7 +489,7 @@ def test_report_saves_recovered_cli_journal_without_rewriting_evidence(interrupt
     assert 'Recovered 1 recorded requests' in output.err
     assert 'INCONCLUSIVE' in output.out
     assert 'Requests: 2 sent · 1 counted toward the limit · 1 exempt · 1 saved observation' in output.out
-    assert 'Exempt: 1 connection preflight' in output.out
+    assert 'Exempt:' not in output.out  # the breakdown is a --verbose detail of the live run
     recovered = RunReport.model_validate_json((directory / 'report.json').read_text())
     assert recovered.overall == 'inconclusive' and len(recovered.requests) == 1
     assert recovered.requests[0].output == 'sensitive answer'

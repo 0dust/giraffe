@@ -3792,7 +3792,7 @@ function mainFinding(report) {
 function unselectedCheck(check,report) {
   if(check.status!=='skipped')return false;
   const configured=reportConfig(report).checks;
-  return Array.isArray(configured)?!configured.includes(check.id):/^Not selected for this run\.?$/i.test(check.summary || '');
+  return Array.isArray(configured)?!configured.includes(check.id):/^Not selected(?: for this run)?\.?$/i.test(check.summary || '');
 }
 function userStopped(report) {
   const detail=state.detail || {};

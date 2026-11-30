@@ -364,7 +364,7 @@ async def test_complete_runner_reports_and_exports_safe_identity_samples(monkeyp
     assert exported["gateway_attribution"]["proxy"]["matched_requests"] == 2
     assert exported["config"]["targets"][0]["test_identities"]["alice"]["api_key_env"] == "ALICE"
     assert RunConfig.model_validate(exported["config"]).gateway_attribution == cfg.gateway_attribution
-    _print_result(report, json_path, html_path, tmp_path, {})
+    _print_result(report, json_path, html_path, {})
     cli = capsys.readouterr().out
     assert "alice" in cli and "matched" in cli
     assert "alice" in html_path.read_text()

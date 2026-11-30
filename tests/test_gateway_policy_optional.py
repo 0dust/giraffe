@@ -30,7 +30,7 @@ async def test_unconfigured_policy_is_unavailable_without_traffic(tmp_path, caps
     json_path, html_path = write_report(report, tmp_path, html=True)
     assert "unavailable" in html_path.read_text()
     assert reproduction_export(report)["gateway_policy"]["proxy"]["qualification"] == "unavailable"
-    _print_result(report, json_path, html_path, tmp_path, {})
+    _print_result(report, json_path, html_path, {})
     assert "unavailable" in capsys.readouterr().out
     assert compare_baseline(report, report.model_copy(deep=True)).baseline["status"] == "inconclusive"
 

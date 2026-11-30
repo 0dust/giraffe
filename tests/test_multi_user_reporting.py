@@ -100,9 +100,9 @@ def test_unserved_user_prevents_baseline_pass_even_when_peers_are_comparable():
 
 def test_cli_prints_each_user_and_common_delivery_window(tmp_path, capsys):
     report = user_report(missing=True)
-    _print_result(report, tmp_path / "report.json", None, tmp_path, {})
+    _print_result(report, tmp_path / "report.json", None, {})
     out = capsys.readouterr().out
-    assert "Multi-user · local" in out
+    assert "\nMulti-user · shared-window delivered output\n" in out
     assert "user-05" in out and "unexercised" in out
     assert "shared-window" in out
 
@@ -138,7 +138,7 @@ def test_recovery_report_export_cli_and_baseline_keep_all_phase_users(tmp_path, 
     timing = {row["scenario"] for row in comparisons if row["metric"] == "latency_ms"}
     assert len(delivery) == 9 and delivery == timing
     assert all(scenario.endswith(" / shared") for scenario in delivery)
-    _print_result(report, tmp_path/'report.json', path, tmp_path, {})
+    _print_result(report, tmp_path/'report.json', path, {})
     output = capsys.readouterr().out
     assert 'Matched per-user recovery: fail' in output and 'user-03: fail' in output
 
@@ -1199,7 +1199,7 @@ def test_changed_scenario_work_cannot_pass_baseline(field, value):
 
 
 def test_cli_preserves_scenario_qualification_and_separate_cancellation_observations(tmp_path, capsys):
-    _print_result(scenario_report(), tmp_path / "report.json", None, tmp_path, {})
+    _print_result(scenario_report(), tmp_path / "report.json", None, {})
     output = capsys.readouterr().out
     assert "Heavy input / output medians: 640 / 32 tokens" in output
     for text in ("Matched noisy-neighbor comparison", "Missing heavy overlap", "Peer continuation",

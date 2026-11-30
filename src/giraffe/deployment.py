@@ -115,20 +115,7 @@ def sanitize(value, *, depth=0, bounded=True):
             for v in (value[:MAX_SANITIZE_ITEMS] if bounded else value)
         ]
     if isinstance(value, str):
-
-        def clean_url(match):
-            try:
-                url = urlsplit(match.group())
-                if url.username or url.password or url.query or url.fragment:
-                    host = url.hostname or "redacted"
-                    if url.port:
-                        host += f":{url.port}"
-                    return urlunsplit((url.scheme, host, url.path, "", "")) + "[redacted]"
-            except ValueError:
-                return REDACTED
-            return match.group()
-
-        return _SECRET_TEXT.sub(REDACTED, _URL.sub(clean_url, value))[:MAX_SANITIZE_STRING_CHARS]
+        return _SECRET_TEXT.sub(REDACTED, _URL.sub(lambda match: redact_url(match.group()), value))[:MAX_SANITIZE_STRING_CHARS]
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return "[unsupported value]"

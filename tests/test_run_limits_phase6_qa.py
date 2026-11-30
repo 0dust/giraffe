@@ -110,10 +110,10 @@ def test_cli_limit_labels_and_grouped_request_count(command, tmp_path, monkeypat
     assert main(args) == 0
     captured = capsys.readouterr()
     text = captured.err if command == "run" else captured.out
-    assert "Maximum requests: 100,007" in text
     if command == "run":
-        assert "Simultaneous limit: 40" in text
-        assert "Maximum duration: 3,600s" in text
+        assert "Requests 100,007 · Simultaneous 40 · Duration 3,600s" in text
+    else:
+        assert "Maximum requests: 100,007" in text
 
 
 def test_overlap_warning_groups_request_count_and_keeps_values_numeric():
