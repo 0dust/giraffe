@@ -69,8 +69,9 @@ export function mountReport(payload,{document:doc=document,window:win=window}={}
       :openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next),portable:nextRunCommand(next,{portable:true})}),
     compareWithBaseline:()=>openCommand({title:'Compare with a baseline',sentence:'Runs the same checks again and compares them with a saved baseline.',command:nextRunCommand(next,{extra:' --baseline <baseline-file>'}),note:'Replace <baseline-file> with a saved baseline file or run folder.'}),
     // The export carries no keep state (it can change after the report is saved), so the dialog offers both.
-    keepRun:()=>openCommand({title:'Keep or release this run',sentence:'Kept runs are skipped by automatic cleanup.',command:`giraffe runs keep ${runDir}`,
-      also:{label:'To release it',command:`giraffe runs keep ${runDir} --off`}}),
+    // Keeping applies to run folders, so a page exported from a report file on its own offers no Keep run.
+    ...(next?.source_kind==='file'?{}:{keepRun:()=>openCommand({title:'Keep or release this run',sentence:'Kept runs are skipped by automatic cleanup.',command:`giraffe runs keep ${runDir}`,
+      also:{label:'To release it',command:`giraffe runs keep ${runDir} --off`}})}),
     chooseNextChecks:()=>openChooser(),
     download:kind=>kind==='json'?{href:encodeURIComponent(reportFile),label:reportFile}:kind==='config'?{href:jsonData(detail.report?.manifest?.config||{})}:kind==='reproduction'?{href:jsonData(payload.reproduction||{})}:null};
   const source={detail,bootstrap:{checks:catalog.checks||[]},baselines:catalog.baselines||[],runs:[],

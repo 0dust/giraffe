@@ -1447,7 +1447,8 @@ function filterAllRequests(status) {
 function focusMosaicStart() {
   const spot=$('.request-mosaic [tabindex="0"]');viewState.mosaicAutoFocus=spot?.dataset?.liveSlot;spot?.focus({preventScroll:true});
 }
-function keepButton() {return `<button type="button" class="button small" data-action="keep-run"${source.keepPending(source.detail.id)?' disabled aria-busy="true"':''} aria-pressed="${Boolean(source.detail.kept)}">${source.detail.kept?'Kept — protected from cleanup':'Keep run'}</button>`;}
+// Keeping applies to run folders: a page without a keepRun action (a report file on its own) offers none.
+function keepButton() {if(!actions.keepRun)return '';return `<button type="button" class="button small" data-action="keep-run"${source.keepPending(source.detail.id)?' disabled aria-busy="true"':''} aria-pressed="${Boolean(source.detail.kept)}">${source.detail.kept?'Kept — protected from cleanup':'Keep run'}</button>`;}
 function renderGuidance(report,detail) {
   if(userStopped(report)){
     const counted=countedRequests(report,detail),planned=source.plannedRequests(detail);
