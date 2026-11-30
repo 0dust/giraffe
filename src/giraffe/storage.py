@@ -127,26 +127,23 @@ class FolderBusy(BlockingIOError):
 
 
 class _Hold:
-    """One acquisition of a folder lock; `active` ends when it is released (a copied context may outlive it)."""
+    """One acquisition of a folder lock; `active` ends when it is released (a copied context may outlive it).
+    `error`: the lock could not be taken (see `FolderLock`)."""
 
-    def __init__(self):
+    def __init__(self, error: OSError | None = None):
         self.active = True
+        self.error = error
 
 
-# The folder locks the current context holds. A UI request waits for a lock on its event loop
-# (run_folder_lock_async) and then runs the writer in a worker thread, which inherits this context:
-# the writer's own run_folder_lock sees the lock is already held and takes no second one, so no worker
-# thread ever waits for a folder lock in the UI server.
+# The folder locks the current context holds. The UI server takes a lock on its event loop
+# (take_run_folder_lock, never waiting) and then runs the writer in a worker thread, which inherits this
+# context: the writer's own run_folder_lock sees the lock is already held and takes no second one, so no
+# worker thread ever waits for a folder lock in the UI server.
 _held_folder_locks: contextvars.ContextVar[dict] = contextvars.ContextVar("held_folder_locks", default={})
 
 
 def _lock_key(directory: Path | str) -> str:
     return os.path.realpath(directory)
-
-
-def _held(key: str) -> bool:
-    hold = _held_folder_locks.get().get(key)
-    return hold is not None and hold.active
 
 
 def _open_lock_file(directory: Path | str) -> int:
@@ -174,9 +171,23 @@ def _unlock(descriptor: int, directory: Path | str) -> None:
     os.close(descriptor)  # Closing the descriptor releases the flock.
 
 
+def _locked_descriptor(directory: Path | str, *, blocking: bool) -> int:
+    """An open lock file holding the folder's lock; FolderBusy when `blocking` is off and it is taken."""
+    descriptor = _open_lock_file(directory)
+    try:
+        locked = _try_lock(descriptor, directory, blocking=blocking)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    if not locked:
+        os.close(descriptor)
+        raise FolderBusy(f"{directory} is locked by another writer")
+    return descriptor
+
+
 @contextlib.contextmanager
-def _holding(key: str):
-    hold = _Hold()
+def _holding(key: str, error: OSError | None = None):
+    hold = _Hold(error)
     token = _held_folder_locks.set({**_held_folder_locks.get(), key: hold})
     try:
         yield
@@ -195,22 +206,18 @@ def run_folder_lock(directory: Path | str, *, blocking: bool = True):
     is never created, so a deleted run raises FileNotFoundError. Hold it only
     briefly: never while rendering. Reading a page never takes it (pages are only
     ever replaced by rename). Re-entrant within a context that already holds it
-    (see `run_folder_lock_async`); `blocking=False` raises FolderBusy instead of
-    waiting for another holder.
+    (see `FolderLock`); `blocking=False` raises FolderBusy instead of waiting for
+    another holder. In a context whose `FolderLock` could not be taken, it tries
+    once more without waiting and raises that failure: the writer's own failure.
     """
     key = _lock_key(directory)
-    if _held(key):
-        yield
-        return
-    descriptor = _open_lock_file(directory)
-    try:
-        locked = _try_lock(descriptor, directory, blocking=blocking)
-    except BaseException:
-        os.close(descriptor)
-        raise
-    if not locked:
-        os.close(descriptor)
-        raise FolderBusy(f"{directory} is locked by another writer")
+    hold = _held_folder_locks.get().get(key)
+    if hold is not None and hold.active:
+        if hold.error is None:
+            yield
+            return
+        blocking = False  # Never wait in a worker thread of the UI server.
+    descriptor = _locked_descriptor(directory, blocking=blocking)
     try:
         with _holding(key):
             yield
@@ -218,38 +225,40 @@ def run_folder_lock(directory: Path | str, *, blocking: bool = True):
         _unlock(descriptor, directory)
 
 
-@contextlib.asynccontextmanager
-async def run_folder_lock_async(directory: Path | str, *, missing_ok: bool = False):
-    """`run_folder_lock` for the UI server's event loop: non-blocking attempts with an async backoff, so
-    waiting for another holder takes no worker thread. Work started in a worker thread while it is held
-    (run_in_threadpool copies this context) runs under it and takes no second lock. `missing_ok`: a
-    folder that does not exist yields without a lock (the writer then reports the missing folder itself)."""
-    import asyncio
+class FolderLock:
+    """A run folder's lock taken without waiting (`take_run_folder_lock`), or the OSError that kept it from
+    being taken. Entering it makes the current context hold it: a writer's `run_folder_lock` in that context
+    (or in a worker thread started from it, which inherits the context) takes no second lock. When the lock
+    could not be taken, that `run_folder_lock` raises the failure instead (after one more attempt that does
+    not wait), so the writer handles it exactly as a failed write. Leaving it releases the lock."""
 
-    key = _lock_key(directory)
-    if _held(key):
-        yield
-        return
+    def __init__(self, directory: Path | str, descriptor: int | None, error: OSError | None):
+        self.directory, self.descriptor, self.error = directory, descriptor, error
+        self._held = None
+
+    def __enter__(self):
+        self._held = _holding(_lock_key(self.directory), self.error)
+        self._held.__enter__()
+        return self
+
+    def __exit__(self, *exc_info):
+        try:
+            self._held.__exit__(*exc_info)
+        finally:
+            if self.descriptor is not None:
+                descriptor, self.descriptor = self.descriptor, None
+                _unlock(descriptor, self.directory)
+
+
+def take_run_folder_lock(directory: Path | str) -> FolderLock | None:
+    """The folder's lock now, never waiting: None when another holder has it; a FolderLock carrying the error
+    when the lock file cannot be opened or locked (an OSError such as ENOSPC, EACCES or a deleted folder)."""
     try:
-        descriptor = _open_lock_file(directory)
-    except (FileNotFoundError, NotADirectoryError):
-        if not missing_ok:
-            raise
-        yield
-        return
-    delay = 0.002
-    try:
-        while not _try_lock(descriptor, directory, blocking=False):
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 0.05)
-    except BaseException:
-        os.close(descriptor)
-        raise
-    try:
-        with _holding(key):
-            yield
-    finally:
-        _unlock(descriptor, directory)
+        return FolderLock(directory, _locked_descriptor(directory, blocking=False), None)
+    except FolderBusy:
+        return None
+    except OSError as error:
+        return FolderLock(directory, None, error)
 
 
 def remove_abandoned_page_temporaries(directory: Path | str, *, now: float | None = None) -> None:
