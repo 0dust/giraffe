@@ -464,3 +464,24 @@ def test_sigkilled_cli_run_is_recovered_from_its_evidence_journal(tmp_path, caps
     assert " (recovered; may be incomplete)" in output.out
     assert " (recovered; may be incomplete)" in page
     assert journal.is_file()
+
+
+@pytest.mark.parametrize("saved,checks,primary,migrated", [
+    ({"arrivals": {"requests": 14, "requests_per_second": 7}}, "arrivals,load", (None, [1.0, 2.0]), [("arrivals", [7.0])]),
+    ({"traffic": {"rates": [3]}}, "capacity,load", (None, [1.0, 2.0]), [("capacity", [3.0])]),
+    ({"arrivals": {"requests": 14, "requests_per_second": 7}}, "arrivals", ("arrivals", [7.0]), []),
+])
+@pytest.mark.parametrize("source", ["config", "manifest"])
+def test_explicit_checks_select_before_saved_legacy_migration(tmp_path, saved, checks, primary, migrated, source):
+    values = {"targets": [{"name": "test", "url": "http://server", "model": "chosen"}], **saved}
+    if source == "config":
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps(values))
+    else:
+        path = tmp_path / "report.json"
+        path.write_text(RunReport(run_id="cli", started_at="now", finished_at="now", overall="pass",
+                                  manifest={"config": values}).model_dump_json())
+    config = configuration(parser().parse_args(["run", f"--{source}", str(path), "--checks", checks]))
+    assert config.checks == ["load"]
+    assert (config.load_test.legacy_source, config.load_test.patterns.rates) == primary
+    assert [(t.source, t.settings.patterns.rates) for t in config.load_test.migrated_tests] == migrated

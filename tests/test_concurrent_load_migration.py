@@ -456,3 +456,50 @@ def test_saved_explicit_load_beside_arrivals_keeps_default_primary():
     config = load_saved({"targets": [_LOCAL], "checks": ["arrivals", "load"], "arrivals": {"requests": 2}})
     assert config.load_test.legacy_source is None and config.load_test.schedule == LoadTestSettings().schedule
     assert [t.source for t in config.load_test.migrated_tests] == ["arrivals"]
+
+
+@pytest.mark.parametrize("legacy", ["capacity", "arrivals", "concurrency", "buckets", "token_stress"])
+@pytest.mark.parametrize("path", ["config", "cli"])
+def test_explicit_load_beside_legacy_check_inherits_run_limits_like_load_alone(legacy, path, tmp_path):
+    def primary(checks):
+        if path == "config":
+            config = RunConfig.model_validate({"targets": [_LOCAL], "concurrency": 2, "checks": checks})
+        else:
+            from giraffe.cli import configuration as cli_configuration, parser
+            saved = tmp_path / "config.json"
+            saved.write_text(json.dumps({"config_version": 2, "targets": [_LOCAL]}))
+            config = cli_configuration(parser().parse_args(["run", "--config", str(saved), "--simultaneous-limit", "2",
+                                                            "--checks", ",".join(checks)]))
+        return config.load_test.model_copy(update={"migrated_tests": []})
+    alone = primary(["load"])
+    assert alone.patterns.concurrent.levels == [1]
+    assert primary([legacy, "load"]) == alone
+
+
+@pytest.mark.parametrize("load_test", ["LoadTest", "LoadTestSettings"])
+def test_load_test_instance_beside_legacy_check_stays_sparse(load_test):
+    import giraffe.models as models
+    config = RunConfig.model_validate({"targets": [_LOCAL], "concurrency": 2, "checks": ["capacity", "load"],
+                                       "load_test": getattr(models, load_test)(request_timeout_seconds=7)})
+    assert config.load_test.patterns.concurrent.levels == [1] and config.load_test.request_timeout_seconds == 7
+    assert [t.source for t in config.load_test.migrated_tests] == ["capacity"]
+
+
+_EXISTING = {"source": "arrivals", "settings": {}}
+
+
+@pytest.mark.parametrize("migrated_tests,expected", [
+    (..., ["capacity"]), ([], ["capacity"]), ((), ["capacity"]),
+    ((_EXISTING,), ["arrivals", "capacity"]), ([_EXISTING], ["arrivals", "capacity"]),
+    (None, None), ("bad", None), (5, None),
+])
+def test_existing_migrated_tests_keep_the_new_legacy_test(migrated_tests, expected):
+    from pydantic import ValidationError
+    load_test = {} if migrated_tests is ... else {"migrated_tests": migrated_tests}
+    value = {"targets": [_LOCAL], "checks": ["load", "capacity"], "load_test": load_test}
+    if expected is None:
+        with pytest.raises(ValidationError) as error:
+            RunConfig.model_validate(value)
+        assert [e["loc"][:2] for e in error.value.errors()] == [("load_test", "migrated_tests")]
+    else:
+        assert [t.source for t in RunConfig.model_validate(value).load_test.migrated_tests] == expected

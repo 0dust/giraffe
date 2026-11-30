@@ -1026,7 +1026,7 @@ def test_baseline_row_names_each_scope_part_once_like_the_run_page(tmp_path):
     value.baseline["targets"][0]["comparisons"] = [
         {"check": "correctness", "metric": "correctness_rate", "status": "fail", "baseline": 1.0, "current": 0.5}]
     from giraffe.reporting import comparison_summary
-    assert comparison_summary(value)["rows"][0]["scope"] == "local · Answer correctness · Answer correctness"
+    assert comparison_summary(value)["rows"][0]["scope"] == "local · Answer correctness"
     text = " ".join(render_summary(value)[0].split())
     assert "Correct answers (Answer correctness): 100.0% -> 50.0%" in text
     assert "Answer correctness · Answer correctness" not in text

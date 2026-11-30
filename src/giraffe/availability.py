@@ -54,7 +54,7 @@ def _migrated_manifest_config(config):
     from pydantic import ValidationError
     from .models import LOAD_CHECK_ALIASES, migrate_load_test
     checks = config.get("checks")
-    has_legacy_checks = isinstance(checks, (list, tuple, set)) and any(c in LOAD_CHECK_ALIASES for c in checks)
+    has_legacy_checks = isinstance(checks, (list, tuple, set)) and any(isinstance(c, str) and c in LOAD_CHECK_ALIASES for c in checks)
     has_legacy_blocks = any(config.get(key) is not None for key in
                             ("concurrent_workloads", "buckets", "concurrent_load", "traffic", "arrivals"))
     if not has_legacy_checks and not has_legacy_blocks:

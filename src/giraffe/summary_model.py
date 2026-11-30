@@ -214,7 +214,7 @@ def checks_with_baseline_notes(report: RunReport) -> list[tuple[CheckResult, str
     if report.overall == states.CHECK_BLOCKED and isinstance(selected, list):
         present = {(check.target, check.id) for check in checks}
         for target in config.get("targets", []):
-            for check_id in selected:
+            for check_id in (check_id for check_id in selected if isinstance(check_id, str)):
                 if (target["name"], check_id) not in present:
                     checks.append(CheckResult(id=check_id, target=target["name"],
                         title=check_title(check_id), status=states.CHECK_BLOCKED,
@@ -360,7 +360,9 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
     target = next((item for item in _config(report).get("targets") or [] if isinstance(item, dict)), {})
     unselected = {check.id: check_name(check) for check in report.checks if unselected_check(check, report)}
     selected = _config(report).get("checks")
-    if not isinstance(selected, list):
+    if isinstance(selected, list):
+        selected = [check for check in selected if isinstance(check, str)]
+    else:
         selected = list(dict.fromkeys(check.id for check in report.checks if check.id not in unselected))
     return RunSummary(
         status=report.overall, headline=run_headline(report), targets=targets, model=target.get("model") or None,

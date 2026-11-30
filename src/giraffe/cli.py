@@ -465,6 +465,10 @@ def configuration(args: argparse.Namespace) -> RunConfig:
         # Rebuild inherited legacy parallelism from the overridden limit while
         # preserving settings the saved input explicitly assigned to checks.
         values["concurrency"] = args.concurrency
+    if args.checks is not None:
+        # An explicit --checks list replaces the saved selection before migration
+        # reads it, so saved legacy settings migrate against the requested checks.
+        values["checks"] = [part.strip() for part in args.checks.split(",") if part.strip()]
     values, notes, warnings = _migrated_values(values)
     if values.get("restart_target"):
         if args.command != "cold-start":
@@ -499,9 +503,7 @@ def configuration(args: argparse.Namespace) -> RunConfig:
                         ("no_simultaneous_limit", "concurrency")):
         if getattr(args, flag):
             values[field] = None
-    if args.checks is not None:
-        values["checks"] = [part.strip() for part in args.checks.split(",") if part.strip()]
-    elif "checks" in values:
+    if args.checks is None and "checks" in values:
         # Explicit CLI opt-ins can extend a saved selection. An explicit --checks
         # list remains authoritative, including when it deselects optional tests.
         values["checks"] = list(values["checks"])

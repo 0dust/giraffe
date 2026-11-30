@@ -80,7 +80,7 @@ def check_title(check_id: str) -> str:
 def check_condition_title(check_id: str, condition: str, title: str | None = None) -> str:
     """Join a check title and its condition, unless the condition only repeats the check's own title."""
     title = title or check_title(check_id)
-    return title if condition in {title, LEGACY_LOAD_CHECK_TITLES.get(check_id)} else f"{title} · {condition}"
+    return title if not condition or condition in {title, LEGACY_LOAD_CHECK_TITLES.get(check_id)} else f"{title} · {condition}"
 
 
 CATALOGUE_NAMES = INTERNAL_CHECK_NAMES = CHECK_NAMES
@@ -602,6 +602,17 @@ def migrate_removed_restart_script(value):
     return value, notes
 
 
+_LIST_INPUT = TypeAdapter(list[Any])
+
+
+def _lax_list(value):
+    """Return value as the list Pydantic's lax list validation would accept, else None."""
+    try:
+        return None if value is None else _LIST_INPUT.validate_python(value)
+    except ValidationError:
+        return None
+
+
 def migrate_load_test(value):
     """Preserve legacy traffic as separate tests and explain changed semantics."""
     value = _validated_migration_input(value)
@@ -720,16 +731,18 @@ def migrate_load_test(value):
                 if old_key in limits:
                     settings["pass_criteria"][new_key] = limits[old_key]*100
         converted.append({"source": check, "settings": settings})
+    # Keep the primary sparse: unset fields, such as concurrency levels, still inherit run limits.
     if isinstance(value.get("load_test"), BaseModel):
-        value["load_test"] = value["load_test"].model_dump()
+        value["load_test"] = value["load_test"].model_dump(exclude_unset=True)
     if converted and "load" not in old_checks:
         value["load_test"] = converted.pop(0)["settings"]
     elif converted and "load_test" not in value:
-        value["load_test"] = LoadTestSettings().model_dump()
-    elif not isinstance(value.get("load_test"), dict) or not isinstance(value["load_test"].get("migrated_tests", []), list):
+        value["load_test"] = {}
+    if converted and (existing := _lax_list(value["load_test"].get("migrated_tests", []) if isinstance(value.get("load_test"), dict) else None)) is not None:
+        value["load_test"] = {**value["load_test"], "migrated_tests": [*existing, *converted]}
+    elif converted:
         converted = []  # Leave an invalid explicit load_test for model validation to report.
     if converted:
-        value["load_test"].setdefault("migrated_tests", []).extend(converted)
         notes.append("Multiple saved checks remain separate sequential tests in load_test.migrated_tests; their rates, durations and burst schedules are not blended.")
     value["checks"] = (list(dict.fromkeys(LOAD_CHECK_ALIASES.get(c, c) for c in old_checks))
                        if old_checks or "checks" in value else list(_LEGACY_DEFAULT_CHECKS))

@@ -2149,3 +2149,64 @@ def test_baseline_reports_malformed_config_checks_instead_of_raising():
     check = baseline_check(compare_baseline(*runs))
     assert check.status == "inconclusive"
     assert "Current recorded configuration is invalid" in check.summary
+
+
+@pytest.mark.parametrize("legacy", _LEGACY_LOAD_IDS)
+def test_unselected_legacy_placeholder_does_not_hide_load_test(legacy):
+    from giraffe.reporting import _render
+    def absent(report):
+        return (re.search(r"Not included in this run: ([^<]*)", _render(report)) or [None, ""])[1]
+    for configured in (["serving"], None):  # Configured selection, then the runner's wording in older reports.
+        report = make_report()
+        if configured is None:
+            report.manifest["config"].pop("checks")
+        else:
+            report.manifest["config"]["checks"] = configured
+        report.checks.append(CheckResult(id=legacy, target="local", title="Old", status="skipped", summary="Not selected."))
+        assert "Load test" in absent(report)
+    report = make_report()
+    report.manifest["config"]["checks"] = ["serving", legacy]
+    report.checks.append(CheckResult(id=legacy, target="local", title="Old", status="pass", summary="ok"))
+    assert "Load test" not in absent(report)
+
+
+def _malformed_checks_report(run_id):
+    report = make_report(run_id)
+    report.manifest["config"].pop("load_test", None)
+    report.manifest["config"]["checks"] = [{"bad": 1}, "serving", "arrivals"]
+    report.checks.append(CheckResult(id="context", target="local", title="Old", status="skipped", summary="Not selected."))
+    return report
+
+
+@pytest.mark.parametrize("overall", ["pass", "blocked"])
+def test_malformed_saved_check_entries_never_raise(tmp_path, overall):
+    from giraffe.ci_output import write_junit, write_summary_md
+    from giraffe.reporting import _render
+    from tests.summary_fixtures import render_summary
+    report = compare_baseline(_malformed_checks_report("current"), _malformed_checks_report("previous"))
+    check = baseline_check(report)
+    assert check.status == "inconclusive" and "Current recorded configuration is invalid" in check.summary
+    report.overall = overall
+    assert "Not included in this run" in _render(report)
+    write_junit(report, tmp_path / "junit.xml")
+    write_summary_md(report, tmp_path / "summary.md")
+    assert "--checks serving,arrivals,<check id>" in render_summary(report)[0]
+
+
+@pytest.mark.parametrize("check,scenario,expected", [
+    ("arrivals", "arrival", "Load test · Scheduled arrivals"),
+    ("fairness", "fairness", "Load test · Mixed long/short fairness"),
+    ("load", "arrival", "Load test · Scheduled arrivals"),
+    ("correctness", "warm", "Answer correctness · Warm-up"),
+])
+def test_comparison_labels_name_the_workload_once(check, scenario, expected):
+    from giraffe.reporting import _baseline_table_html, comparison_summary
+    report = make_report()
+    row = {"check": check, "scenario": scenario, "metric": "latency_ms", "baseline": 100, "current": 300,
+           "observed_change": 200, "change_unit": "percent", "baseline_samples": 6, "current_samples": 6,
+           "status": "fail", "reason": "Slower."}
+    report.baseline = {"run_id": "old", "status": "fail", "source_outcome": "pass",
+                       "targets": [{"target": "local", "comparisons": [row]}]}
+    assert comparison_summary(report)["rows"][0]["scope"] == f"local · {expected}"
+    html = _baseline_table_html(report.baseline, report)
+    assert f"<h3>local · {expected}</h3>" in html

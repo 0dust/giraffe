@@ -4024,7 +4024,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                 label += " · median"
             display = {"target": target.get("target"), "check": check, "metric": metric,
                          "scope": " · ".join(str(value) for value in
-                             (target.get("target"), check_title(check), scope) if value),
+                             (target.get("target"), check_condition_title(check, scope) if check else scope) if value),
                          "label": label, "baseline": _summary_measurement(row, row.get("baseline")),
                          "current": _summary_measurement(row, row.get("current")),
                          "change": _summary_change(row), "change_html": _summary_change_html(row),
@@ -4267,7 +4267,7 @@ def _baseline_table_html(baseline: dict[str, Any], report: RunReport | None = No
         context = ((_comparison_load_label(row['load_point']) if row.get('load_point') else row.get('scenario_label'))
                    or _condition_label(row.get('condition_id') or row.get('scenario') or row.get('check') or condition[2] or 'Run comparison',
                                        target=condition[0], report=report))
-        label = ' · '.join(str(value) for value in (condition[0], check_title(condition[1]), context) if value)
+        label = ' · '.join(str(value) for value in (condition[0], check_condition_title(condition[1], context) if condition[1] else context) if value)
         parts.append(f'<div class="baseline-condition"><h3>{_e(label or "Run comparison")}</h3>')
         for verdict, title in (("Worse", "Worse"), ("Better", "Better"),
                                ("Interpretation limited", "Warnings"), ("No material change", "Unchanged"),
@@ -4595,7 +4595,7 @@ def _render(report: RunReport) -> str:
             parts.append(_pack_table(check))
         elif check.id == "correctness" and "capacity" not in config.get("checks", []):
             parts.append(_pack_table(check))
-    selected_checks = set(config.get("checks", []))
+    selected_checks = {check for check in config.get("checks", []) if isinstance(check, str)}
     missing = [*report.warnings, *(f'{check_title(check.id)}: {check.summary}' for check in report.checks
                 if check.status in {"blocked", "skipped"}
                 and (check.required or check.id in selected_checks))]
@@ -4661,7 +4661,9 @@ def _render(report: RunReport) -> str:
                              f'output: {_e(case["actual_output_tokens"])}. '
                              f'{_e("; ".join(case["coverage_gaps"]))}</td></tr>')
     # A partially selected suite must not look like complete coverage.
-    seen = {canonical_check_id(check.id) for check in report.checks}
+    # Placeholder rows for unselected checks ran nothing, so they must not hide a check.
+    from .summary_model import unselected_check
+    seen = {canonical_check_id(check.id) for check in report.checks if not unselected_check(check, report)}
     absent = [title for check_id, title in CHECK_NAMES.items() if check_id not in seen]
     parts.append("</table></div>")
     if absent:
