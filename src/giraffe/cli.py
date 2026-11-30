@@ -41,8 +41,7 @@ if _required_modules_available():
     from giraffe.stop_cause import cause_of, finished_fields, stopping_fields
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
-    from giraffe.models import (CHECK_NAMES, ConfigDraft, RunConfig, RunReport,
-                               known_request_counts, migration_limit_notes)
+    from giraffe.models import CHECK_NAMES, ConfigDraft, RunConfig, RunReport, known_request_counts
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, load_configuration, load_report,
@@ -528,7 +527,7 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError(plan["errors"][0]["msg"])
             warnings = plan["warnings"]
             if json_output:
-                emit("success", 0, config=config.model_dump(mode="json"), migration_notes=config._migration_notes, migration_limit_notes=migration_limit_notes(config._migration_notes), migration_warnings=config._migration_warnings, warnings=warnings)
+                emit("success", 0, config=config.model_dump(mode="json"), migration_notes=config._migration_notes, warnings=warnings)
             else:
                 print("Configuration is valid. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -558,7 +557,7 @@ def _main(argv: list[str] | None = None) -> int:
             plan["warnings"].extend(item["msg"] for item in guard["warnings"])
             if args.output_format == "json":
                 print(json.dumps({"config": config.model_dump(mode="json"),
-                                  "migration_notes": config._migration_notes, "migration_limit_notes": migration_limit_notes(config._migration_notes), "migration_warnings": config._migration_warnings, "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
+                                  "migration_notes": config._migration_notes, "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
             else:
                 print("Configuration preview. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -636,12 +635,11 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command in {"ui", "web"}:
             if not 1 <= args.port <= 65535:
                 raise ValueError("Port must be between 1 and 65535")
-            defaults, migration_notes, migration_warnings = None, [], []
+            defaults, migration_notes = None, []
             if args.config:
-                resolved = migrated_configuration(load_configuration(args.config), startup=True, path=args.config)
+                resolved = migrated_configuration(load_configuration(args.config))
                 defaults = resolved.model_dump(mode="json")
                 migration_notes = resolved._migration_notes
-                migration_warnings = resolved._migration_warnings
                 defaults["restart_target"] = None
             import uvicorn
             from giraffe.web import HTTP_SHUTDOWN_SECONDS, create_app
@@ -656,7 +654,7 @@ def _main(argv: list[str] | None = None) -> int:
                         raise ValueError(f"port {args.port} is in use; choose another with --port") from None
                     raise
                 token = secrets.token_urlsafe(32)
-                app = create_app(runs_dir=args.runs_dir, defaults=defaults, migration_notes=migration_notes, migration_warnings=migration_warnings,
+                app = create_app(runs_dir=args.runs_dir, defaults=defaults, migration_notes=migration_notes,
                                  token=token, host=args.host, port=args.port, allow_restart_command=args.allow_restart_command,
                                  auto_cleanup=_auto_cleanup_policy(args), **_storage_limits(args))
                 try:

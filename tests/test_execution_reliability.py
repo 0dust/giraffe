@@ -13,7 +13,7 @@ from giraffe import clock
 
 def config(**options):
     return RunConfig.model_validate({"targets": [{"name": "t", "model": "m", "url": "http://localhost:1"}],
-        "checks": ["access", "serving", "capacity", "correctness"], "samples": 2,
+        "checks": ["access", "serving", "load", "correctness"], "samples": 2,
         "concurrency": 8, "max_requests": 200, "limits": {"min_samples": 2}, **options})
 
 

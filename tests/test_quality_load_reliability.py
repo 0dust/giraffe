@@ -26,7 +26,7 @@ async def test_pack_loaded_wrong_answers_fail_correctness(client, monkeypatch, c
     # A client scheduling problem can invalidate overlap/timing attribution,
     # but it cannot make an observed wrong answer unknown.
     monkeypatch.setattr(runner, "max_evidenced_overlap", lambda *args: 1)
-    report = await runner.run_suite(pack_config(checks=["correctness", *(["capacity"] if capacity else [])]))
+    report = await runner.run_suite(pack_config(checks=["correctness", *(["load"] if capacity else [])]))
     result = check(report, "correctness")
     assert injected
     assert all(record.score is False for record in report.requests if record.id in injected)

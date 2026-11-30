@@ -50,7 +50,7 @@ def test_examples_validate_and_preview_without_traffic(path, monkeypatch, capsys
     assert all(quota is None or quota >= plan['conservative_requests_per_target']
                for quota in plan['target_quotas'].values()), plan['warnings']
     notices = [notice for name in ('time_warnings', 'request_warnings', 'load_warnings',
-                                  'concurrency_warnings', 'capacity_warnings') for notice in plan[name]]
+                                  'concurrency_warnings') for notice in plan[name]]
     assert set(plan['warnings']) == {notice['msg'] for notice in notices}
     assert all(notice['fields'] for notice in notices)
     assert {notice['kind'] for notice in plan['request_warnings']} <= {'adaptive_risk', 'incomplete_coverage'}

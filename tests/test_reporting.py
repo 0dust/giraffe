@@ -408,9 +408,8 @@ def test_comparison_api_accepts_legacy_token_only_output_work_without_fabricatin
     assert report.model_dump(mode="json") == before
 
 
-@pytest.mark.parametrize("empty_traffic", [False, True])
 @pytest.mark.parametrize("empty_output_side", ["baseline", "current"])
-def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(empty_traffic, empty_output_side):
+def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(empty_output_side):
     from giraffe.run_wire import api_report
 
     report = make_report()
@@ -423,10 +422,6 @@ def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(
         {"target": "other", "comparisons": []},
         {"target": "local", "comparisons": [{"metric": "latency_ms", "check": "load",
             "scenario": "warm", "status": "pass", "output_work": work}],
-         "traffic_capacity": {} if empty_traffic else {
-             "status": "fail", "baseline_highest_acceptable_rate_rps": 4,
-             "current_highest_acceptable_rate_rps": 2, "delta_rps": -2, "reason": "Accepted rate fell.",
-         },
          "load_test": {"status": "fail", "points": [
              {"baseline": point, "current": point, "status": "pass", "reason": "Still accepted."},
              {"baseline": {**point, "level": 4}, "current": {**point, "level": 4, "status": "fail"},
@@ -437,6 +432,7 @@ def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(
     summary = api_report(report)["comparison_summary"]
     load = next(row for row in summary["rows"] if row["reason"] == "Lost accepted load.")
     assert load["evidence_id"] == "comparison-load-1-1"
+    assert all(not row["metric"].endswith("(requests/s)") for row in summary["rows"])
     assert report.model_dump(mode="json") == before
 
 
@@ -494,9 +490,9 @@ def dead_endpoint_report():
 
     report = make_report(count=8)
     report.overall = "fail"
-    report.checks = [CheckResult(id="capacity", target="local", title="Capacity", status="fail",
-        summary="Some incoming rates exceeded known-answer, error or timing limits.",
-        metrics={"traffic_stages": [], "highest_acceptable_rate_rps": None})]
+    report.checks = [CheckResult(id="load", target="local", title="Load test", status="fail",
+        summary="Some load points exceeded known-answer, error or timing limits.",
+        metrics={"points": []})]
     for record in report.requests:
         record.status, record.valid, record.http_status = "failed", False, None
         record.error, record.score = "request failed (ConnectError)", None
@@ -1141,16 +1137,6 @@ def test_intentional_client_deadline_does_not_create_baseline_error_regression(s
                    for row in result.baseline["targets"][0]["comparisons"])
 
 
-def test_unselected_traffic_configuration_does_not_invalidate_other_checks():
-    current, previous = make_report(), make_report("baseline")
-    for report in (current, previous):
-        report.manifest["config"]["checks"] = ["correctness"]
-        report.manifest["effective_traffic"] = report.manifest["config"]["traffic"].copy()
-    current.manifest["config"]["traffic"]["rates"] = [1, 20]
-    current.manifest["effective_traffic"]["rates"] = [1, 20]
-    assert baseline_check(compare_baseline(current, previous)).status == "pass"
-
-
 @pytest.mark.parametrize("policy,score,retained", [
     ("all", True, True), ("failures", False, True),
     ("failures", True, False), ("none", False, False),
@@ -1341,14 +1327,6 @@ def test_comparison_acceptance_keeps_memory_interruption_and_legacy_output_evide
     assert _comparison_outputs(target) == expected
 
 
-def test_html_traffic_only_baseline_includes_capacity_delta_and_summary():
-    from giraffe.reporting import comparison_summary
-    from tests.test_traffic_reporting import traffic_report
-
-    report = compare_baseline(traffic_report(high_failure="latency"), traffic_report("baseline"))
-    assert report.baseline["targets"][0]["comparisons"] == []
-    assert comparison_summary(report)["rows"][0]["change"].endswith(' req/s')
-    assert comparison_summary(report)["rows"][0]["evidence_id"] == "comparison-traffic-0"
 
 
 @pytest.mark.parametrize('has_points', [True, False])

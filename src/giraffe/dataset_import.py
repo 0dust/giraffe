@@ -143,7 +143,7 @@ def try_example_config(draft: ConfigDraft, fixture_id: str, target_name: str) ->
         raise ValueError("Choose an existing target")
     # The loaded pass owns a shared pack request. Preserve its effective
     # timeout rather than falling back to the suite default when projecting it.
-    consumer = "load" if "load" in draft.checks else "capacity" if "capacity" in draft.checks else "correctness"
+    consumer = "load" if "load" in draft.checks else "correctness"
     effective = draft.effective_check(consumer)
     values = draft.model_dump(mode="json")
     selected_target = target.model_dump(mode="json")

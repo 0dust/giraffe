@@ -17,7 +17,7 @@ from tests.fake_endpoint import FakeEndpoint
 def run_config(endpoint, **overrides):
     values = {
         "targets": [Target(name="test-service", url=endpoint.url, model="fake-model")],
-        "checks": ["serving", "first_output", "generation", "capacity", "correctness"],
+        "checks": ["serving", "first_output", "generation", "load", "correctness"],
         "samples": 6,
         "concurrency": 2,
         "context_limit": 512,

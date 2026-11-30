@@ -784,7 +784,7 @@ def test_header_lists_facts_and_only_differing_timeouts():
     assert "  Checks     Endpoint response, Load test" in text
     assert "Requests 2,000 · Simultaneous not set · Duration not set" in text
     assert "  Requests   100s timeout · 128 output tokens max (checks override some values)" in text
-    assert "  Timeouts   load/primary 300s (saved requests may override these)" in text
+    assert "  Timeouts   load 300s (saved requests may override these)" in text
     plain = "\n".join(run_header_lines(RunConfig(
         targets=[{"name": name, "url": "http://x/v1", "model": "tiny"} for name in ("a", "b")], checks=["access"]),
         Terminal(Stream(), {})))

@@ -50,7 +50,6 @@ def test_api_removes_saved_restart_fields(path, script, note, tmp_path, local_to
     body = response.json()
     assert_removed(body["config"])
     assert body["migration_notes"] == [note]
-    assert body["migration_limit_notes"] == []
 
 
 def test_config_without_removed_fields_has_no_restart_note():
@@ -112,19 +111,18 @@ renderRequestPreview=()=>{};
 const saved=structuredClone(config);saved.config_version=2;
 saved.targets[0].restart_script=null;saved.restart_script_timeout_seconds=600;
 const note='Removed restart_script settings saved by an earlier Giraffe build; this version does not use them.';
-const warning={msg:'Saved warning',removed_check:null};
-state.detail={report:{manifest:{config:saved,config_migration_warnings:[warning]}},baseline_id:null};
+state.detail={report:{manifest:{config:saved}},baseline_id:null};
 let paths=[];
 api=async(path,options)=>{
  paths.push(path);const normalized=JSON.parse(options.body);
  delete normalized.restart_script_timeout_seconds;delete normalized.targets[0].restart_script;
- return {config:normalized,migration_notes:[note],migration_warnings:[]};
+ return {config:normalized,migration_notes:[note]};
 };
 await rerun();assert.deepEqual(paths,['/api/config/draft']);
 assert.equal(state.config.targets[0].restart_script,undefined);
 assert.equal(state.config.restart_script_timeout_seconds,undefined);
 assert.equal(state.config.targets[0].restart_command,null);
-assert.deepEqual(state.migrationNotes,[note]);assert.deepEqual(state.migrationWarnings,[warning]);
+assert.deepEqual(state.migrationNotes,[note]);
 assert.equal(location.hash,'#new');
 ''')
 

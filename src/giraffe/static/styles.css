@@ -1359,7 +1359,6 @@ details.connection-row > .row-control .form-field > .field-label { display: flex
 .load-results-table small { display: block; margin-top: 5px; color: var(--text-2); }
 .load-measurement-note { margin-top: 18px; }
 .load-measurement-note p { margin-top: 10px; max-width: 75ch; }
-.concurrent-load-results, .concurrent-load-results .concurrent-result { min-width: 0; max-width: 100%; }
 @media (min-width: 1180px) {
   .test-card > #settings-load:not([hidden]) { width: min(680px,calc(100vw - 440px)); }
   #settings-load .load-section > .fields, #settings-load .load-pass-criteria > .fields { grid-template-columns: repeat(2,minmax(0,1fr)); }

@@ -222,7 +222,7 @@ def _cannot_meet_correctness(stats: dict, minimum: float) -> bool:
 
 def _stress(scenario):
     # Scheduled warmup traffic shares stress accounting with its measurement window.
-    return (scenario.startswith(("traffic_stage_", "context", "fairness_", "bucket_", "mixed_", "arrival", "stress_", "load_"))
+    return (scenario.startswith(("context", "load_"))
             or scheduled_multi_user_window(scenario.removesuffix("_warmup"))
             or scenario in {"sustained", "recovery", "recovery_baseline", "recovery_prime", "limits",
                             "stop_control", "client_cancel", "client_deadline", "backend_cancel",
@@ -241,7 +241,7 @@ def _context_rejection(record):
 
 
 def _serving_failure(record, scenario):
-    if (record.identity is not None or scenario in {"sustained", states.SETUP_PROBE_PERFORMANCE_EVIDENCE} or scenario.startswith("traffic_stage_") or record.status == "cancelled"
+    if (record.identity is not None or scenario in {"sustained", states.SETUP_PROBE_PERFORMANCE_EVIDENCE} or record.status == "cancelled"
             or _reasoning_budget(record)):
         return False
     if (scenario.startswith("load_calibration_") and record.input_tokens is not None
@@ -391,7 +391,6 @@ class _Run:
     def __init__(self, config: RunConfig, progress, stop_event):
         self.config = config
         self.pack_specs = pack_specs(config)
-        self.stage_evidence = defaultdict(list)
         self.progress = progress
         self.stop = stop_event or asyncio.Event()
         self.start = clock.monotonic()
@@ -453,7 +452,7 @@ class _Run:
         self.preparation_residency = {}
         self.unfinished = defaultdict(set)
         self.observations = {t.name: {
-                                     "restart": None, "metrics": [], "capacity": []}
+                                     "restart": None, "metrics": []}
                              for t in config.targets}
         self.active = Counter()
         self.peak = Counter()
@@ -1018,18 +1017,8 @@ class _Run:
         if timeout is None:
             return "run", None, None
         if "load" in spec.check_ids or spec.deadline_source == "load":
-            source = (spec.load_point or {}).get("source", "native")
-            setting = "load_test.request_timeout_seconds"
-            settings = self.config.load_test
-            if source.startswith("legacy_"):
-                try:
-                    index = int(source.split("_")[1])
-                    settings = settings.migrated_tests[index].settings
-                except (ValueError, IndexError):
-                    return "run", None, None
-                setting = f"load_test.migrated_tests.{index}.settings.request_timeout_seconds"
-            if settings.request_timeout_seconds == timeout:
-                return "load", None, setting
+            if self.config.load_test.request_timeout_seconds == timeout:
+                return "load", None, "load_test.request_timeout_seconds"
             return "run", None, None
         if (spec.workload.get("request_source") == "custom_fixtures"
                 and spec._fixture_request_timeout_seconds == timeout):
@@ -1083,8 +1072,7 @@ class _Run:
                                        "timeout_setting": timeout_setting})
         check_ids = [name for name in spec.check_ids if name in self.config.checks
                      and (not _stress(spec.scenario) or name not in {"access", "serving", "first_output", "generation"})
-                     and (name != "generation" or spec.scenario == "generation")
-                     and (name != "capacity" or spec.scenario.startswith("traffic_stage_"))]
+                     and (name != "generation" or spec.scenario == "generation")]
         spec = spec.model_copy(update={"check_ids": check_ids})
         gateway_probe = (spec.identity is not None and bool(check_ids)
                          and SHARED_BASELINE_EXCLUDED_WORKLOADS.issuperset(check_ids))
@@ -2016,12 +2004,11 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             for check_id in ("correctness", "json"):
                 if check_id in enabled:
                     if check_id == "correctness" and run.pack_specs:
-                        if "capacity" not in enabled:
-                            await run.group(target, client, run.pack_specs, "pack_control",
-                                            count=len(run.pack_specs), checks=["correctness"])
-                            effective = _check_config(config, "correctness")
-                            if "load" not in enabled:
-                                await run.group(target, client, run.pack_specs, "pack_loaded",
+                        await run.group(target, client, run.pack_specs, "pack_control",
+                                        count=len(run.pack_specs), checks=["correctness"])
+                        effective = _check_config(config, "correctness")
+                        if "load" not in enabled:
+                            await run.group(target, client, run.pack_specs, "pack_loaded",
                                             count=max(len(run.pack_specs), effective.concurrency),
                                             concurrency=effective.concurrency, checks=["correctness"])
                         run.finish_checks(target.name, {check_id})
@@ -2381,7 +2368,6 @@ def _answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) ->
 def _pack_results(run: _Run, target: Target) -> dict:
     quiet = [record for record in run.records
              if record.target == target.name and record.scenario == "pack_control"]
-    stages = run.observations[target.name]["capacity"]
     cases = []
     for spec in run.pack_specs:
         case_id = spec.workload["case_id"]
@@ -2395,15 +2381,13 @@ def _pack_results(run: _Run, target: Target) -> dict:
             "planned": 1, "offered": len(records), "started": len(records),
             "valid": len(valid), "scored": len(scored),
             "correct": sum(record.score is True for record in scored), "status": status,
-        }, "stages": [{"stage_index": stage["stage_index"], "rate_rps": stage["rate_rps"],
-                        **stage["case_counts"][case_id]} for stage in stages]})
+        }})
     limits = _check_config(run.config, "correctness").limits
     target_records = [r for r in run.records if r.target == target.name]
     delays = scheduling_delay_windows(run)
     for case, spec in zip(cases, run.pack_specs, strict=True):
         loaded = [r for r in run.records if r.target == target.name and r.fixture_id == spec.fixture_id
-                  and (r.scenario == "pack_loaded" or bool(r.load_point)
-                       or ("capacity" in r.check_ids and r.traffic_stage is not None))]
+                  and (r.scenario == "pack_loaded" or bool(r.load_point))]
         stats = _stats(loaded)
         accuracy = stats["correct"] / stats["scored"] if stats["scored"] else None
         failed = _cannot_meet_correctness(stats, limits.min_correctness)
@@ -2458,10 +2442,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         records = [r for r in ordinary if check_id in r.check_ids]
         if check_id == "correctness" and run.pack_specs:
             records = [r for r in all_records if r.scenario in {"pack_control", "pack_loaded"}
-                       or bool(r.load_point) or ("capacity" in r.check_ids and r.traffic_stage is not None)]
+                       or bool(r.load_point)]
             limits = limits.model_copy(update={"min_samples": 1})
-        if check_id == "capacity":
-            records = [r for r in records if r.traffic_stage is not None]
         if check_id == "cancellation":
             records = [r for r in all_records if check_id in r.check_ids]
         if check_id in {"first_output", "generation"}:
@@ -2476,7 +2458,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             timing_records = [r for r in records if r.scenario in {"recovery_baseline", "recovery"}]
         quality = run_quality(run, timing_records, target.name, configured_metrics(limits, check_id))
         saturated = quality["status"] == "client_delayed"
-        if check_id in {"first_output", "generation", "capacity", "recovery"}:
+        if check_id in {"first_output", "generation", "recovery"}:
             metrics["timing_quality"] = quality
         if check_id not in config.checks:
             status, summary = "skipped", "Not selected for this run."
@@ -2498,7 +2480,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             status, summary = "inconclusive", "Context preparation unavailable: " + observations["context_calibration"]["reason"]
             metrics.update(calibration=observations["context_calibration"], declared_context_limit=config.context_limit,
                            near_limit_coverage=False, observed_max_input_tokens=None)
-        elif not records and check_id != "capacity":
+        elif not records:
             status, summary = "inconclusive", "No applicable requests completed within the run budget."
             if check_id in run.unfinished[target.name]:
                 metrics["reason_code"] = "unfinished"
@@ -2601,58 +2583,6 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 status, summary = "inconclusive", "Too few measurable streamed answers to assess generation pace."
             elif check_id == "generation" and limits.stream_gap_ms is not None and gap_samples < limits.min_samples:
                 status, summary = "inconclusive", "Too few answers streamed over separate network reads to assess pauses."
-        elif check_id == "capacity":
-            stages = observations["capacity"]
-            for stage in stages:
-                stage_records = [r for r in records if r.traffic_stage == stage["stage_index"]]
-                interval = stage.get("timing_interval_ms")
-                stage_quality = run_quality(run, stage_records, target.name,
-                    configured_metrics(limits), phase_intervals=(tuple(interval),) if interval else ())
-                stage["timing_quality"] = stage_quality
-                if stage_quality["status"] == "client_delayed":
-                    qualified_ids = set(qualified_violations(stage_records, limits, stage_quality, arrival=True))
-                    stage["violations"] = [rid for rid in stage.get("violations", []) if rid in qualified_ids]
-                    stage["accepted"] = False
-                    stage["generator_limited"] = True
-                    # Missing judgments may still pass; preserve a correctness
-                    # failure only when the full completion set cannot recover.
-                    best_possible_correctness = (
-                        (stage["correct"] + stage["unscored_completions"]) / stage["completed"]
-                        if stage["completed"] else None
-                    )
-                    independent_failure = (
-                        stage["error_rate"] is not None and stage["error_rate"] > limits.max_error_rate
-                    ) or (best_possible_correctness is not None
-                          and best_possible_correctness < limits.min_correctness) or bool(
-                              qualified_violations(stage_records, limits, stage_quality, arrival=True))
-                    if not independent_failure:
-                        stage["status"] = "inconclusive"
-                    stage["reasons"].append("Client scheduling delay overlapped this traffic stage; endpoint timing attribution is uncertain.")
-            if any(stage["timing_quality"]["phase_affected"] for stage in stages):
-                metrics["timing_quality"]["phase_affected"] = True
-                metrics["timing_quality"]["status"] = "client_delayed"
-            highest = None
-            rejected = False
-            non_monotonic = False
-            for rate in config.traffic.rates:
-                stage = next((stage for stage in stages if stage["rate_rps"] == rate), None)
-                if not stage or not stage["accepted"]:
-                    rejected = True
-                elif rejected:
-                    non_monotonic = True
-                else:
-                    highest = rate
-            metrics["traffic_stages"] = stages
-            metrics["highest_acceptable_rate_rps"] = highest
-            metrics["configured_rates_rps"] = config.traffic.rates
-            metrics["non_monotonic_results"] = non_monotonic
-            metrics["scope"] = "Highest tested incoming rate for this scored canary mix; internal server queue time is unobserved."
-            if any(stage["status"] == "fail" for stage in stages):
-                status, summary = "fail", "Some incoming rates exceeded known-answer, error or timing limits."
-            elif len(stages) != len(config.traffic.rates) or any(not stage["accepted"] for stage in stages):
-                status, summary = "inconclusive", "The full rate plan needs more delivered, scored or timely evidence."
-            else:
-                summary = "Reported highest tested acceptable incoming rate; maximum deployment capacity is unknown."
         elif check_id in {"context", "correctness", "json"}:
             accuracy = metrics["correct"] / metrics["scored"] if metrics["scored"] else None
             metrics["accuracy"] = accuracy
@@ -2936,26 +2866,21 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 if limits.recovery_max_ratio is None:
                     summary += (f" Probe/baseline median ratios: latency {latency_ratio}, first output {first_ratio}; "
                                 "no ratio limit configured.")
-        if run.pack_specs and check_id in {"capacity", "correctness"} and check_id in run.config.checks:
+        if run.pack_specs and check_id == "correctness" and check_id in run.config.checks:
             pack = _pack_results(run, target)
             metrics["request_pack"] = pack
-            if check_id == "capacity":
-                metrics["scope"] = "Highest tested incoming rate for this request pack; repeated requests may benefit caches."
-                if not pack["coverage_complete"] or not pack["all_cases_scored"]:
-                    metrics["highest_acceptable_rate_rps"] = None
             if pack["control_status"] == "fail" and status != "blocked":
                 status, summary = "fail", "Quiet request-pack checks failed; loaded-stage outcomes are reported separately."
             elif pack["control_status"] != "pass" and status == "pass":
                 status, summary = "inconclusive", "Quiet request-pack coverage is incomplete or includes unscored cases."
-            elif check_id == "correctness":
-                if pack["loaded_status"] == "fail":
-                    status, summary = "fail", "Loaded request-pack answers failed the per-case correctness limit."
-                elif pack["loaded_status"] != "pass" and status == "pass":
-                    status, summary = "inconclusive", "Request-pack cases lack complete scored concurrent evidence."
-                elif status == "pass":
-                    summary = ("Every request-pack case passed quiet and loaded scoring."
-                               if config.concurrency > 1 else "Every request-pack case passed quiet and serial scoring.")
-        if status == "fail" and check_id in {"capacity", "cancellation", "recovery"}:
+            elif pack["loaded_status"] == "fail":
+                status, summary = "fail", "Loaded request-pack answers failed the per-case correctness limit."
+            elif pack["loaded_status"] != "pass" and status == "pass":
+                status, summary = "inconclusive", "Request-pack cases lack complete scored concurrent evidence."
+            elif status == "pass":
+                summary = ("Every request-pack case passed quiet and loaded scoring."
+                           if config.concurrency > 1 else "Every request-pack case passed quiet and serial scoring.")
+        if status == "fail" and check_id in {"cancellation", "recovery"}:
             answer_failures = _answer_failures(records, warm)
             if check_id == "recovery" and metrics["accuracy"] is not None and metrics["accuracy"] >= limits.min_correctness:
                 answer_failures = []
@@ -2972,7 +2897,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 if any(not r.valid or r.status != "completed" for r in ordinary_records):
                     summary += " Request or protocol failures were also observed."
                 timing_failed = False
-                if check_id in {"capacity", "recovery"}:
+                if check_id == "recovery":
                     timing_failed = bool(_timing_violations(ordinary_records, limits))
                 if timing_failed and not saturated:
                     summary += " Configured timing limits exceeded."
@@ -3040,7 +2965,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             check.finding_summary = "Run stopped after the configured number of request errors before this check finished."
             check.summary = (check.finding_summary + " Inspect the failed requests, fix the error cause, "
                              "then rerun the unfinished checks.")
-        elif check.id not in {"load", "concurrency"}:
+        elif check.id != "load":
             check.summary = _verdict_summary(check, config, records, budget)
         if disconnected:
             check.finding_summary = disconnected + "."
@@ -3069,7 +2994,7 @@ def _deadline_remediation(config):
 
 
 def _budget_remediation(config, check_id):
-    if check_id in {"load", "concurrency"}:
+    if check_id == "load":
         return {"action": "set_limit", "limit": "max_duration", "clear": "max_requests"}
     from .planning import request_plan
     plan = request_plan(config)
@@ -3095,7 +3020,7 @@ def _budget_guidance(config, check_id=None):
         return ""
     from .planning import request_plan
     plan = request_plan(config)
-    if check_id in {"load", "concurrency"}:
+    if check_id == "load":
         return ("Allow the configured Load test sending windows, local preparation, and outstanding request timeouts; "
                 "set the request limit (Maximum requests) using observed throughput. Duration-based requests have no fixed count.")
     planned = plan["required_request_limit"] or max(
@@ -3108,7 +3033,7 @@ def _budget_guidance(config, check_id=None):
 
 def _output_budget_guidance(config, records, check_id):
     capped = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length"]
-    owner = "capacity" if config.request_source == "request_pack" and "capacity" in config.checks else check_id
+    owner = check_id
     value = config.max_output_tokens
     if check_id in {"access", "serving", "first_output"}:
         # These checks share requests. Name the selected setting that owns the
@@ -3135,10 +3060,7 @@ def _output_budget_guidance(config, records, check_id):
             index = explicit.pop()
             field, value = f"request_pack.cases.{index}.max_tokens", config.request_pack.cases[index].max_tokens
     elif capped and all(record.workload.get("request_source") == "custom_fixtures" for record in capped):
-        if config.legacy_custom_fixture_max_output_tokens is not None:
-            field, value = "legacy_custom_fixture_max_output_tokens", config.legacy_custom_fixture_max_output_tokens
-        else:
-            field, value = "custom_fixtures request max_tokens", max(record.requested_max_tokens for record in capped)
+        field, value = "custom_fixtures request max_tokens", max(record.requested_max_tokens for record in capped)
     if capped and all(r.requested_max_tokens < value for r in capped):
         caps = ", ".join(str(value) for value in sorted({r.requested_max_tokens for r in capped}))
         return (f"the affected fixtures request {caps} tokens below the configured default; increasing {field} alone will not "
@@ -3163,7 +3085,6 @@ def _verdict_summary(check, config, records, budget):
         fields = {
             "first_output": ["first_output_ms"],
             "generation": ["latency_ms", "stream_gap_ms", "min_output_tokens_per_second"],
-            "arrivals": ["latency_ms", "first_output_ms", "stream_gap_ms", "min_output_tokens_per_second"],
             "recovery": ["recovery_max_ratio", "first_output_ms", "latency_ms", "stream_gap_ms", "min_output_tokens_per_second"],
         }.get(check.id, [])
         check.remediation = {"action": "set_acceptance", "check": check.id, "limits": fields}
@@ -3177,26 +3098,11 @@ def _verdict_summary(check, config, records, budget):
         return summary
     if check.id == "gateway_access":
         return summary
-    if check.id == "concurrency":
-        from .concurrent_load import remedies
-        guidance = remedies(check.metrics, config)
-        return check.summary if not guidance or "To conclude," in check.summary else check.summary.rstrip(".") + ". To conclude, " + guidance + "."
     answer_failed = False
     reason = metrics.get("reason_code")
     text = summary.lower() if check.status != "fail" else ""
     if check.status == "fail":
         details = []
-        for stage in metrics.get("traffic_stages", []):
-            if stage["status"] != "fail":
-                continue
-            prefix = f"at {stage['rate_rps']:g} requests/s, "
-            if stage.get("error_rate") is not None and stage["error_rate"] > limits.max_error_rate:
-                details.append(f"{prefix}error rate {stage['error_rate']:.1%} > allowed {limits.max_error_rate:.1%}")
-            if stage.get("correctness") is not None and stage["correctness"] < limits.min_correctness:
-                details.append(f"{prefix}correctness {stage['correctness']:.1%} < allowed {limits.min_correctness:.1%}")
-            if not details:
-                details.append(prefix + "; ".join(stage.get("reasons", ["stage did not meet configured acceptance limits"])))
-            break
         if check.id == "gpu":
             for alert in metrics.get("alerts", [])[:2]:
                 detail = f"GPU {alert['gpu']}: {', '.join(alert['reasons'])}"
@@ -3297,12 +3203,10 @@ def _verdict_summary(check, config, records, budget):
         setting = "samples (or --samples)" + (" and any test_options.generation.samples override" if check.id == "generation" else "")
         remedy = (f"set {setting} to at least {limits.min_samples}, "
                   "then allow those serial requests to complete within the request and time budgets")
-    elif check.status == "inconclusive" and (reason == "missing_acceptance_limit" or (check.id, summary) in {
-            ("arrivals", "Arrivals observed; no acceptance limit configured.")}):
+    elif check.status == "inconclusive" and reason == "missing_acceptance_limit":
         options = {
             "first_output": ("first_output_ms",),
             "generation": ("latency_ms", "stream_gap_ms", "min_output_tokens_per_second"),
-            "arrivals": ("latency_ms", "first_output_ms", "stream_gap_ms", "min_output_tokens_per_second"),
             "recovery": ("recovery_max_ratio", "first_output_ms", "latency_ms", "stream_gap_ms", "min_output_tokens_per_second"),
         }[check.id]
         option = " or ".join(f"limits.{name} (--{name.replace('_', '-')})"
@@ -3314,13 +3218,6 @@ def _verdict_summary(check, config, records, budget):
             not metrics["request_pack"]["coverage_complete"] or not metrics["request_pack"]["all_cases_scored"]):
         remedy = ("finish quiet and loaded scoring for every request-pack case and inspect any AI judge errors or unfinished answers; "
                   f"global samples does not select the case count. {budget}")
-    elif check.id == "capacity" and check.status == "inconclusive":
-        stages = metrics.get("traffic_stages", [])
-        needed = max(limits.min_samples, 80 if any(stage.get("stability_unverified") for stage in stages) else 0)
-        duration = max(config.traffic.duration_seconds, needed / min(config.traffic.rates))
-        remedy = (f"allow traffic.duration_seconds of at least {duration:g} seconds per rate for at least {needed} scored completions; "
-                  "set limits.first_output_ms or limits.latency_ms, enable stream/token measurements, "
-                  f"and allow the whole rate plan to finish. {budget}")
     elif check.status == "inconclusive" and any(_reasoning_budget(r) for r in records):
         remedy = _output_budget_guidance(config, records, check.id)
     elif check.id == "context" and reason == "context_output_reservation":
@@ -3377,7 +3274,6 @@ def _verdict_summary(check, config, records, budget):
             "generation": "inspect slow or buffered streams and server load, fix generation delays, then rerun against the same limits",
             "correctness": "compare the expected and received answer, check the prompt and model's answer format, fix the mismatch, then rerun the same fixtures",
             "json": "compare the expected and received JSON and the schema violation, fix the model's structured output, then rerun the same fixtures",
-            "capacity": "inspect the failing traffic stage and request errors, address server overload or wrong answers, then rerun the same rate plan",
             "cancellation": "enable streaming and completion token usage, verify server stop and cancellation support, then rerun the control and follow-up probes",
             "recovery": "inspect sustained-load errors and slow recovery probes, address the server issue, then rerun the same sustained workload",
             "prefix": "enable cached-token usage reporting, check the server's prefix-cache configuration and rerun the repeat and independent controls",
@@ -3512,8 +3408,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                 for key, value in fixtures.items()}
     custom_hash = None
     if config.custom_fixtures and set(config.checks) & {"correctness", "scale_down"}:
-        fixtures["correctness"].extend(load_custom_fixtures(config.custom_fixtures,
-            legacy_max_output_tokens=config.legacy_custom_fixture_max_output_tokens))
+        fixtures["correctness"].extend(load_custom_fixtures(config.custom_fixtures))
         custom_hash = hashlib.sha256(Path(config.custom_fixtures).read_bytes()).hexdigest()
     if "scale_down" in config.checks:
         from .scale_down import resolve_fixtures
@@ -3624,7 +3519,6 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     judging_summary = None
     if any(spec.scorer == "judge" for spec in run.pack_specs) and not run.stop.is_set() and not run.memory_limit_reached:
         from .judging import judge_records
-        from .traffic import finalize_stage
 
         # Evaluation is outside every target's lifetime, telemetry task and
         # generator monitor. Inference budgets do not shorten this phase.
@@ -3652,14 +3546,6 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
             await asyncio.gather(stopped, memory_monitor, return_exceptions=True)
         if run.stop.is_set():
             run._latch_stop(states.STOP_KIND_USER, replace_soft=not run.inference_finished)
-        limits = _check_config(config, "capacity").limits
-        for target in config.targets:
-            if run.stage_evidence[target.name]:
-                stages = run.observations[target.name]["capacity"]
-                run.observations[target.name]["capacity"] = [
-                    finalize_stage(evidence, limits) | {
-                        "timing_interval_ms": stages[index]["timing_interval_ms"]}
-                    for index, evidence in enumerate(run.stage_evidence[target.name])]
         failures = Counter((record.target, record.condition_id) for record in run.records if _request_failed(record))
         for key, row in run.conditions.items():
             if row["failed"] != failures[key]:
@@ -3779,7 +3665,6 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     manifest = {"config": config_values,
                 "invocation": {"source": "python_api", "argv": None},
                 "config_migration_notes": list(config._migration_notes),
-                "config_migration_warnings": list(config._migration_warnings),
                 "timing_measurement_version": 4,
                 **({"gateway_access_workload_version": workload_identity["workload_versions"]["gateway_access"]}
                    if "gateway_access" in workload_identity["workload_versions"] else {}),
@@ -3791,18 +3676,14 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                 "effective_checks": {name: public_config.effective_check(name) for name in public_config.checks},
                 "default_check_limits": {name: public_config.default_limit_fields(name) for name in public_config.checks},
                 "effective_initial": public_config.effective_initial(),
-                "effective_traffic": (config.effective_traffic().model_dump(mode="json")
-                                      if "capacity" in config.checks else None),
                 "fixture_pack": {"version": FIXTURE_VERSION, "custom": config.custom_fixtures,
                                  "custom_sha256": custom_hash,
-                                 "builtin_sha256": (None if run.pack_specs and set(config.checks) <= {"load", "capacity", "correctness"}
+                                 "builtin_sha256": (None if run.pack_specs and set(config.checks) <= {"load", "correctness"}
                                                     else fixture_hash(fixture_values)),
                                  "workload_fixture_sha256": fixture_hash(workload_identity), **shared_workload_hash},
                 "run_location": {"hostname": socket.gethostname(), "system": platform.system(),
                                  "machine": platform.machine(), "python": platform.python_version()},
-                "load_shape": {**({"arrival_rates_rps": config.traffic.rates,
-                                   "arrival": config.traffic.arrival} if "capacity" in config.checks else {}),
-                               "overlap_models": config.overlap_models,
+                "load_shape": {"overlap_models": config.overlap_models,
                                "target_request_quotas": run.quotas},
                 "prerequisites": {name: scenarios for name, scenarios in {
                     "access": ["initial"], "serving": ["warm"],

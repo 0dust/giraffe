@@ -15,7 +15,6 @@ import pytest
 import yaml
 
 from giraffe.cli import configuration, load_report, main, parser
-from giraffe.models import migrated_values
 from giraffe.models import RunConfig, RunReport
 from giraffe.report_export import flags_command, next_run
 from tests.fake_endpoint import FakeEndpoint
@@ -67,8 +66,7 @@ def parsed(command: str) -> RunConfig:
         delimiter = re.search(r"<<'([^']+)'", head).group(1)
         text = body[:body.rindex("\n" + delimiter)]
         assert head.startswith("giraffe run --config - ")
-        values, _, _ = migrated_values(yaml.safe_load(text))
-        return RunConfig.model_validate(values)
+        return RunConfig.model_validate(yaml.safe_load(text))
     words = shlex.split(command)
     assert words[:2] == ["giraffe", "run"]
     with contextlib.redirect_stderr(io.StringIO()):

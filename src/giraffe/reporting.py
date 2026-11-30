@@ -33,7 +33,7 @@ from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _to
 from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
                      GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
-                     migrate_concurrent_load, migrate_run_limits, is_supported_schema, CURRENT_SCHEMA)
+                     is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
 from .storage import DEFAULT_LIMITS, fsync_directory, run_folder_lock, update_metadata, write_metadata
 from .workloads import WORKLOAD_CHECKS
@@ -63,7 +63,7 @@ def _groups(records: list[RequestRecord], target: str) -> dict[tuple[str, str], 
     for record in records:
         if record.identity is not None:
             continue  # Credential probes are not throughput/latency workloads.
-        if (record.target == target and (getattr(record, "traffic_stage", None) is None or "multi_user" in record.check_ids)
+        if (record.target == target and (record.traffic_rate_rps is None or "multi_user" in record.check_ids)
                 and record.scenario not in {"client_cancel", "client_deadline", "sglang_cancel", "backend_cancel"}):
             for check in record.check_ids:
                 if check == "load" and not (record.load_point or {}).get("point_id"):
@@ -112,8 +112,7 @@ def _uses_shared_request_options(config: dict, check: str) -> bool:
 
 def _comparison_config(value: dict) -> dict:
     """Normalize saved config I/O without changing the recorded workload identity."""
-    config, _ = migrate_run_limits(deepcopy(value))
-    config, _, _ = migrate_concurrent_load(config)
+    config = deepcopy(value)
     checks = config.get("checks")
     options = config.get("request_options")
     if (isinstance(checks, list) and "gateway_access" in checks
@@ -126,36 +125,14 @@ def _comparison_config(value: dict) -> dict:
         config["limits"].pop("regression_rate_points", None)
         for field in ("first_output_ms", "stream_gap_ms"):
             config["limits"].setdefault(field, None)
-    default = config.setdefault("default_concurrency", 4)
-    ceiling = config.get("concurrency")
-    if isinstance(ceiling, int):
-        targets = len(config.get("targets", [])) if config.get("overlap_models") else 1
-        default = max(1, min(default, ceiling // max(1, targets)))
-    if isinstance(config.get("arrivals"), dict):
-        arrivals = config["arrivals"]
-        if arrivals.get("max_in_flight") is None:
-            arrivals["max_in_flight"] = default
-    if isinstance(config.get("traffic"), dict):
-        # The user-supplied response-time estimate affects preview advice only.
-        config["traffic"].pop("expected_response_seconds", None)
-        if config["traffic"].get("max_in_flight") is None:
-            config["traffic"]["max_in_flight"] = default
+    config.setdefault("default_concurrency", 4)
     return config
 
 
-def _load_interference_settings(settings):
-    """Visit the primary and separately migrated Load settings only."""
-    loads = [settings]
-    migrated = settings.get("migrated_tests")
-    if isinstance(migrated, list):
-        loads.extend(item.get("settings") for item in migrated if isinstance(item, dict))
-    for load in loads:
-        if not isinstance(load, dict):
-            continue
-        workloads = load.get("workloads")
-        interference = workloads.get("interference") if isinstance(workloads, dict) else None
-        if isinstance(interference, dict):
-            yield interference
+def _config_field(error: dict) -> str | None:
+    """Top-level field of a config error, including model-level errors that name fields."""
+    fields = (error.get("ctx") or {}).get("fields") or [".".join(map(str, error["loc"]))]
+    return str(fields[0]).split(".")[0] if fields and fields[0] else None
 
 
 def _comparison_manifest(manifest: dict) -> dict:
@@ -163,11 +140,15 @@ def _comparison_manifest(manifest: dict) -> dict:
     value = {**manifest, "config": config}
     try:
         resolved = RunConfig.model_validate({**config, "max_requests": None, "max_duration_seconds": None})
-    except ValidationError:
+    except ValidationError as error:
+        # An unsupported version or malformed selection makes the recorded workload unknown.
+        if any(_config_field(item) in {"config_version", "checks"}
+               for item in error.errors(include_input=False, include_url=False)):
+            raise
         return value  # Preserve unknown/missing evidence rather than invent executed work.
     for field, checks in WORKLOAD_CHECKS.items():
         if checks.intersection(resolved.checks):
-            settings = resolved.effective_arrivals() if field == "arrivals" else getattr(resolved, field)
+            settings = getattr(resolved, field)
             config[field] = settings.model_dump(mode="json") if hasattr(settings, "model_dump") else settings
     effective = {name: resolved.effective_check(name) for name in resolved.checks}
     if "effective_checks" not in value:
@@ -185,13 +166,10 @@ def _comparison_manifest(manifest: dict) -> dict:
             "cancellation": {"max_output_tokens", "request_timeout_seconds",
                              "cancel_after_chunks", "cleanup_seconds"},
             "recovery": {"max_output_tokens", "request_timeout_seconds"},
-            "capacity": {"max_output_tokens", "request_timeout_seconds"},
-            "arrivals": {"max_output_tokens", "request_timeout_seconds"},
             "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
             "sessions": {"context_limit", "request_timeout_seconds"},
             "consistency": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
             "tools": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
-            "concurrency": {"request_timeout_seconds"},
         }
         value["effective_checks"] = {
             check: {**{field: effective.get(check, {}).get(field)
@@ -200,10 +178,10 @@ def _comparison_manifest(manifest: dict) -> dict:
             for check, settings in value["effective_checks"].items()
         }
         load = value["effective_checks"].get("load")
-        if isinstance(load, dict):
+        workloads = load.get("workloads") if isinstance(load, dict) else None
+        if isinstance(workloads, dict) and isinstance(workloads.get("interference"), dict):
             load = deepcopy(load)
-            for interference in _load_interference_settings(load):
-                interference.setdefault("mode", "long_input_during_short")
+            load["workloads"]["interference"].setdefault("mode", "long_input_during_short")
             value["effective_checks"]["load"] = load
     for check, field in (("first_output", "first_output_ms"), ("generation", "stream_gap_ms")):
         settings = value.get("effective_checks", {}).get(check)
@@ -211,8 +189,6 @@ def _comparison_manifest(manifest: dict) -> dict:
             supplied = (config.get("test_options", {}).get(check) or {}).get("limits") or {}
             threshold = supplied[field] if field in supplied else (config.get("limits") or {}).get(field)
             value["effective_checks"][check] = {**settings, "limits": {**settings["limits"], field: threshold}}
-    if "capacity" in resolved.checks:
-        value.setdefault("effective_traffic", resolved.effective_traffic().model_dump(mode="json"))
     return value
 
 
@@ -244,17 +220,7 @@ def _limits_reached(report: RunReport) -> set[str]:
     reached = set(report.limits_reached)
     if any("Global request budget exhausted" in warning for warning in report.warnings):
         reached.add("max_requests")
-    load_metrics = [check.metrics for check in report.checks if check.id == "concurrency"]
-    load_metrics.extend(target.get("concurrent_load", {})
-                        for target in report.observations.get("targets", {}).values()
-                        if isinstance(target, dict))
-    if any(point.get("reason_code") == "budget_limited"
-           for metrics in load_metrics
-           if isinstance(metrics, dict)
-           for group in metrics.get("load_types", {}).values()
-           for point in group.get("points", [])):
-        reached.add("max_requests")
-    elif (report.observations.get("request_limit_scopes") == ["gateway"] and _mixed_gateway_run(report)
+    if (report.observations.get("request_limit_scopes") == ["gateway"] and _mixed_gateway_run(report)
           and not any(_shared_budget_cutoff(check) for check in report.checks)):
         # Shared schedulers can also report a local reservation cutoff.
         reached.discard("max_requests")
@@ -369,10 +335,10 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         except ValidationError as error:
             # Older saved reports may contain inputs that current migrations reject.
             # Their unknown workload must not discard a completed current run.
-            if any(item["loc"] and item["loc"][0] == "config_version"
+            if any(_config_field(item) == "config_version"
                    for item in error.errors(include_input=False, include_url=False)):
                 setting_reason(f"{label} recorded configuration has an unsupported config_version; comparison requires "
-                               "version 2 or an unversioned legacy configuration. "
+                               "config_version 2. "
                                f"Rerun the {label.lower()} run with a supported configuration.", "config_unsupported", side=label.lower())
             else:
                 setting_reason(f"{label} recorded configuration is invalid; comparability is unknown. "
@@ -391,7 +357,7 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
             setting_reason(f"Run setting {key} differs and its limit stopped work or constrained concurrency.",
                            "limit_constrained", key, current_config.get(key), old_config.get(key))
     pack_modes = [config.get("request_source") == "request_pack"
-                  and bool({"load", "capacity", "correctness"}.intersection(config.get("checks", [])))
+                  and bool({"load", "correctness"}.intersection(config.get("checks", [])))
                   for config in (current_config, old_config)]
     if any(pack_modes):
         identities = [run.manifest.get("request_pack") for run in (report, baseline)]
@@ -418,15 +384,13 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         core = {"access", "serving", "correctness", "json", "first_output", "generation"}
         if isinstance(limits, dict) and selected and selected <= core:
             grading = {"first_output_ms", "latency_ms", "stream_gap_ms", "min_output_tokens_per_second",
-                       "max_error_rate", "min_correctness", "fairness_max_ratio", "recovery_max_ratio",
+                       "max_error_rate", "min_correctness", "recovery_max_ratio",
                        "gpu_max_temperature_c", "regression_percent", "regression_rate_points"}
             return {name: value for name, value in limits.items() if name not in grading}
         return limits
 
     def effective_value(manifest, key):
         value = manifest.get(key)
-        if key == "effective_traffic" and isinstance(value, dict):
-            value = {name: setting for name, setting in value.items() if name != "expected_response_seconds"}
         if key == "effective_checks" and isinstance(value, dict):
             value = {check: {**settings, **({"limits": comparison_limits({
                 name: limit for name, limit in settings["limits"].items()
@@ -452,15 +416,12 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                 value = {**value, "cancellation": {
                     name: setting for name, setting in cancellation.items() if name not in inactive
                 }}
-        if key == "effective_traffic" and all(pack_modes) and isinstance(value, dict):
-            return {name: setting for name, setting in value.items()
-                    if name not in {"mix", "long_input_chars", "long_output_words"}}
         if key == "effective_checks" and all(pack_modes) and isinstance(value, dict):
             correctness = value.get("correctness")
             if isinstance(correctness, dict):
-                # A pack always uses one serial quiet pass. Capacity, when
+                # A pack always uses one serial quiet pass. Load, when
                 # selected, also owns the payload used by that shared pass.
-                shared = bool({"load", "capacity"}.intersection(manifest.get("config", {}).get("checks", [])))
+                shared = "load" in manifest.get("config", {}).get("checks", [])
                 inactive = {"samples", "concurrency"}
                 if shared:
                     inactive.update({"max_output_tokens", "request_timeout_seconds",
@@ -484,12 +445,9 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
             setting_reason("Multi-user summary or window policy differs or is missing; rerun a matching baseline.",
                            "multi_user_policy_differs" if all(known) else "multi_user_policy_unknown",
                            side=_missing_side(*known))
-    pack_only = all(pack_modes) and selected <= {"load", "capacity", "correctness"}
+    pack_only = all(pack_modes) and selected <= {"load", "correctness"}
     inactive_pack_globals = {"context_limit", "samples", "sustained_seconds"} if pack_only else set()
-    comparison_workloads = {**WORKLOAD_CHECKS, "concurrent_load": {"concurrency"},
-                            "arrivals": {"arrivals"}, "buckets": {"buckets", "mixed"},
-                            "concurrent_workloads": {"token_stress"}}
-    workload_fields = [key for key, checks in comparison_workloads.items()
+    workload_fields = [key for key, checks in WORKLOAD_CHECKS.items()
                        if checks & selected and key not in SHARED_BASELINE_EXCLUDED_WORKLOADS]
     for key in (*_MATCH_CONFIG, *workload_fields):
         if key in inactive_pack_globals:
@@ -514,30 +472,22 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                                 for item in (report, baseline)]
         if cancellation_grading[0] != cancellation_grading[1]:
             setting_reason("Cancellation verdict definitions differ; rerun the baseline with separate server-stop and answer grading.", "cancellation_grading_differs")
-    traffic_selected = any("capacity" in config.get("checks", []) for config in (current_config, old_config))
-    for key, effective in (("traffic", "effective_traffic"), ("test_options", "effective_checks")):
-        if key == "traffic" and not traffic_selected:
-            continue
-        if effective in current_manifest and effective in old_manifest:
-            continue  # Saved drafts and explicit defaults do not change executed work.
-        if key in current_config or key in old_config:
-            if key not in current_config or key not in old_config:
-                setting_reason(f"Recorded {key} is missing; comparability is unknown.",
-                               "setting_missing", key, side=_missing_side(key in current_config, key in old_config))
-            elif current_config[key] != old_config[key]:
-                setting_reason(f"Run setting {key} differs.", "setting_differs", key,
-                               current_config[key], old_config[key])
-    for key in ("effective_checks", "effective_traffic"):
-        if key not in current_manifest and key not in old_manifest:
-            continue
-        if key == "effective_checks" and ((key in report.manifest) != (key in baseline.manifest)):
-            missing = baseline.manifest if key in report.manifest else report.manifest
-            if "config_version" in missing.get("config", {}):
-                setting_reason(f"Recorded {key} differs or is missing.", "setting_unknown", key, side=_missing_side(key in report.manifest, key in baseline.manifest))
-                continue
-        if key == "effective_traffic" and not traffic_selected:
-            continue
-        if key in current_manifest or key in old_manifest:
+    key = "test_options"
+    # Saved drafts and explicit defaults do not change executed work.
+    if not ("effective_checks" in current_manifest and "effective_checks" in old_manifest) and (
+            key in current_config or key in old_config):
+        if key not in current_config or key not in old_config:
+            setting_reason(f"Recorded {key} is missing; comparability is unknown.",
+                           "setting_missing", key, side=_missing_side(key in current_config, key in old_config))
+        elif current_config[key] != old_config[key]:
+            setting_reason(f"Run setting {key} differs.", "setting_differs", key,
+                           current_config[key], old_config[key])
+    key = "effective_checks"
+    if key in current_manifest or key in old_manifest:
+        missing = baseline.manifest if key in report.manifest else report.manifest
+        if (key in report.manifest) != (key in baseline.manifest) and "config_version" in missing.get("config", {}):
+            setting_reason(f"Recorded {key} differs or is missing.", "setting_unknown", key, side=_missing_side(key in report.manifest, key in baseline.manifest))
+        else:
             current, old = effective_value(current_manifest, key), effective_value(old_manifest, key)
             if current != old:
                 if current is None or old is None:
@@ -842,13 +792,7 @@ def _compare_metric(
     return result
 
 
-def _traffic_metrics(report: RunReport, target: str) -> dict[str, Any] | None:
-    return next((check.metrics for check in report.checks
-                 if check.id == "capacity" and check.target == target
-                 and "traffic_stages" in check.metrics), None)
-
-
-_LOAD_POINT_FIELDS = ("source", "type", "workload", "shape", "pattern", "level", "rate", "bursts")
+_LOAD_POINT_FIELDS = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
 
 
 def _load_work_comparison(current, old, *, compare_stream_options=True):
@@ -1219,9 +1163,6 @@ def _compare_load_tests(
         records = records_for(run, point)
         groups = point.get("groups", [])
         settings = run.manifest.get("effective_checks", {}).get("load", {})
-        if point.get("source", "primary") != "primary":
-            settings = next((item.get("settings", {}) for item in settings.get("migrated_tests", [])
-                             if item.get("source") == point["source"] or item.get("id") == point["source"]), settings)
         required = point.get("required")
         if required is None:
             required = next((g["required"] for g in groups if g.get("required") is not None),
@@ -1232,7 +1173,7 @@ def _compare_load_tests(
         if valid is None and records is not None:
             valid = sum(r.status == "completed" and r.valid for r in records)
         return {**{name: point.get(name) for name in (
-            "id", "source", "type", "workload", "shape", "pattern", "level", "rate", "bursts",
+            "id", "type", "workload", "shape", "pattern", "level", "rate", "bursts",
             "status", "reason", "reason_code", "dispatched", "scheduled", "not_sent", "cancelled",
             "cut_short", "not_run", "server_evidenced_concurrency", "client_mean_inflight", "concurrency_reason")},
             "valid": valid, "required": required,
@@ -1342,112 +1283,6 @@ def _compare_load_tests(
         result["reason"] += " No accepted baseline level can be assessed."
     return result
 
-
-def _compare_traffic(
-    report: RunReport, baseline: RunReport, target: str, reasons: list[str], threshold: float,
-) -> dict[str, Any] | None:
-    current, old = _traffic_metrics(report, target), _traffic_metrics(baseline, target)
-    if current is None and old is None:
-        return None
-    result: dict[str, Any] = {
-        "status": "inconclusive", "reason": "", "stages": [],
-        "current_highest_acceptable_rate_rps": (current or {}).get("highest_acceptable_rate_rps"),
-        "baseline_highest_acceptable_rate_rps": (old or {}).get("highest_acceptable_rate_rps"),
-        "delta_rps": None, "change_percent": None,
-        "method": "Matched planned arrival cohorts and acceptance criteria. Stage acceptance "
-                  "changes are observed qualification results, not statistical capacity estimates.",
-    }
-    for label, metrics in (("current", current), ("baseline", old)):
-        pack = (metrics or {}).get("request_pack")
-        if pack and pack.get("control_status") != "pass":
-            # The source check retains its independently measured loaded rate.
-            result[f"{label}_highest_acceptable_rate_rps"] = None
-    if reasons:
-        result["reason"] = "Traffic comparison is unavailable: " + " ".join(reasons)
-        return result
-    if current is None or old is None:
-        result["reason"] = "One run lacks arrival-stage evidence; legacy concurrency is not arrival capacity."
-        return result
-    if report.manifest.get("request_pack") or baseline.manifest.get("request_pack"):
-        if any(not metrics.get("request_pack", {}).get("coverage_complete")
-               or not metrics.get("request_pack", {}).get("all_cases_scored")
-               for metrics in (current, old)):
-            result["reason"] = "Request pack comparison needs scored quiet coverage of every case in both runs."
-            return result
-        if any(metrics.get("request_pack", {}).get("control_status") != "pass"
-               for metrics in (current, old)):
-            result["reason"] = ("Request pack capacity comparison needs passing quiet controls in both runs; "
-                                "loaded results remain available in each run's capacity check.")
-            return result
-    current_stages, old_stages = current["traffic_stages"], old["traffic_stages"]
-    planned_rates = report.manifest.get("effective_traffic", {}).get("rates")
-    if planned_rates is None:
-        planned_rates = report.manifest.get("config", {}).get("traffic", {}).get("rates")
-    if (not current_stages or not old_stages
-            or [stage.get("rate_rps") for stage in current_stages]
-            != [stage.get("rate_rps") for stage in old_stages]
-            or [stage.get("rate_rps") for stage in current_stages] != planned_rates):
-        result["reason"] = "The runs lack the same complete set of planned rate stages."
-        return result
-    def stage_records(run, index):
-        return [record for record in run.requests if record.target == target
-                and "capacity" in record.check_ids and record.traffic_stage == index]
-
-    for index, (stage, previous) in enumerate(zip(current_stages, old_stages)):
-        current_records = stage_records(report, index)
-        old_records = stage_records(baseline, index)
-        row: dict[str, Any] = {
-            "rate_rps": stage["rate_rps"], "current": stage, "baseline": previous,
-            "status": "inconclusive", "reason": "Stage evidence is incomplete or generator-limited.",
-            "goodput_delta_rps": None, "timing_comparable": False,
-            "evidence_ids": [record.id for record in current_records],
-        }
-        comparable = all(
-            item.get("fully_offered") and not item.get("generator_limited")
-            and item.get("status") in {"pass", "fail"} for item in (stage, previous)
-        )
-        if report.manifest.get("request_pack"):
-            comparable = comparable and all(item.get("coverage_complete")
-                                            and item.get("all_cases_scored")
-                                            for item in (stage, previous))
-        stream_reason = _stream_options_reason(current_records, old_records) if comparable else None
-        if stream_reason:
-            row["reason"] = stream_reason
-        elif comparable:
-            row["goodput_delta_rps"] = stage["goodput_rps"] - previous["goodput_rps"]
-            if previous.get("accepted") and not stage.get("accepted"):
-                row.update(status="fail", reason="This previously acceptable rate now fails its configured criteria.")
-            else:
-                row.update(status="pass", reason="No loss of previously acceptable traffic at this tested rate.")
-            current_work = _output_work(current_records)
-            old_work = _output_work(old_records)
-            row["output_work"] = {"current": current_work, "baseline": old_work}
-            row["timing_comparable"] = bool(
-                current_work["valid_completions"] and old_work["valid_completions"]
-                and not _different_output_work(current_work, old_work, threshold)
-            )
-            if not row["timing_comparable"]:
-                row["timing_comparison_reason"] = (
-                    "Generated output work differs or is unmeasured; displayed timings do not establish "
-                    "a like-for-like performance change. Qualification and goodput outcomes still apply."
-                )
-        result["stages"].append(row)
-    failures = [row for row in result["stages"] if row["status"] == "fail"]
-    incomplete = any(row["status"] == "inconclusive" for row in result["stages"])
-    highest = result["current_highest_acceptable_rate_rps"]
-    old_highest = result["baseline_highest_acceptable_rate_rps"]
-    if not incomplete and highest is not None and old_highest is not None:
-        result["delta_rps"] = highest - old_highest
-        result["change_percent"] = (highest - old_highest) * 100 / old_highest
-    if failures:
-        result.update(status="fail", reason=f"{len(failures)} previously acceptable tested rate(s) now fail.")
-    elif incomplete:
-        result["reason"] = "Incomplete or generator-limited stages prevent a capacity comparison."
-    elif old_highest is None:
-        result["reason"] = "The baseline established no acceptable arrival rate."
-    else:
-        result.update(status="pass", reason="Previously acceptable tested arrival rates remain acceptable.")
-    return result
 
 
 def _user_measurements(report: RunReport, target: str) -> dict[tuple, tuple[dict, dict]]:
@@ -2327,13 +2162,6 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     result.checks = [check for check in result.checks if check.id != "baseline"]
     reason_details = {}
     reasons = _settings_reasons(report, baseline, details=reason_details)
-    current_load = [c for c in report.checks if c.id == "concurrency" and c.required]
-    previous_load = [c for c in baseline.checks if c.id == "concurrency" and c.required]
-    if any("load_types" in c.metrics for c in current_load) != any("load_types" in c.metrics for c in previous_load) and current_load and previous_load:
-        _comparison_reason(reasons, reason_details, "baseline uses the previous Concurrent workloads format",
-                           "workload_format_changed", side=_missing_side(
-                               any("load_types" in c.metrics for c in current_load),
-                               any("load_types" in c.metrics for c in previous_load)), index=0)
     config = report.manifest.get("config", {})
     limits = config.get("limits", {})
     minimum = max(2, int(limits.get("min_samples", 5)))
@@ -2519,8 +2347,6 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             check.id for run in (report, baseline) for check in run.checks
             if check.target == name and not check.required
         }
-        traffic = (_compare_traffic(report, baseline, name, target_reasons, threshold)
-                   if "capacity" not in non_verdict_checks else None)
         load_tests = (_compare_load_tests(report, baseline, name, target_reasons)
                       if "load" not in non_verdict_checks else None)
         load_exclusions = []
@@ -2780,7 +2606,6 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                ("correctness", "json", "context", "tools", "consistency")},
         }
         request_paths = ((set(CHECK_NAMES) - non_request_checks)
-                         | {"capacity", "concurrency", "fairness", "arrivals", "buckets", "mixed", "token_stress"}
                          | {check for check, _ in set(current_groups) | set(old_groups)})
         selected_checks = {check.id for check in report.checks
                            if check.target == name and check.id != "baseline" and check.required
@@ -2792,27 +2617,23 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         if current_access and (current_access.status != "pass"
                                or current_access.metrics.get("gateway_access", {}).get("coverage_complete") is not True):
             covered.discard("gateway_access")
-        if any(row["status"] in {"pass", "fail"} for row in (traffic or {}).get("stages", [])):
-            covered.add("capacity")
         if any(row["status"] in {"pass", "fail"} for row in (load_tests or {}).get("points", [])):
             covered.add("load")
         covered.difference_update(row["check"] for row in rows
                                   if row["check"] in SHARED_BASELINE_EXCLUDED_WORKLOADS
                                   and row["status"] == "inconclusive")
         missing_checks = sorted(selected_checks - covered)
-        traffic_failures = [row for row in (traffic or {}).get("stages", []) if row["status"] == "fail"]
         load_failures = [row for row in (load_tests or {}).get("points", []) if row["status"] == "fail"]
         point_count = sum(row["status"] in {"pass", "fail"}
-                          for row in (traffic or {}).get("stages", []) + (load_tests or {}).get("points", []))
+                          for row in (load_tests or {}).get("points", []))
         if any(check.id == "scale_down" and check.target == name and check.status != "skipped"
                for run in (report, baseline) for check in run.checks):
             _comparison_reason(target_reasons, target_details, "Automatic scale-down comparison is unsupported: separate external removals are not interchangeable traffic measurements.",
                                "scale_down_unsupported")
         verdict_reasons = access_reasons if access_only and current_access else target_reasons
-        if failures or traffic_failures or load_failures:
+        if failures or load_failures:
             status = "fail"
-            summary = (f"{len(failures)} material metric regression(s) and "
-                       f"{len(traffic_failures)} lost acceptable traffic rate(s) against {baseline.run_id}.")
+            summary = f"{len(failures)} material metric regression(s) against {baseline.run_id}."
             if load_failures:
                 summary += f" {len(load_failures)} previously acceptable tested load(s) now fail."
             if verdict_reasons:
@@ -2843,8 +2664,6 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             if point_count:
                 measurements.append(f"{point_count} comparable acceptance point(s)")
             summary = "No material regression detected in " + " and ".join(measurements) + "."
-            if traffic is not None:
-                summary += " " + traffic["reason"]
         excluded = len(rows) - len(assessed)
         if (load_tests and load_tests["reason"] not in summary
                 and (load_tests["status"] == "inconclusive"
@@ -2869,8 +2688,6 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         entry["comparability"] = states.worst_baseline_comparability([
             states.baseline_comparability([detail["code"] for detail in entry["reason_details"]]),
             _load_point_comparability(load_tests)])
-        if traffic is not None:
-            entry["traffic_capacity"] = traffic
         if load_tests is not None:
             entry["load_test"] = load_tests
         comparison["targets"].append(entry)
@@ -2878,9 +2695,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             id="baseline", target=name, title="Baseline comparison", required=True,
             status=status, summary=summary,
             metrics={"compared_metrics": len(assessed), "excluded_metrics": excluded,
-                     "regressions": len(failures) + len(traffic_failures) + len(load_failures),
+                     "regressions": len(failures) + len(load_failures),
                      "baseline_run_id": baseline.run_id},
-            evidence_ids=list(dict.fromkeys(rid for row in failures + traffic_failures + load_failures
+            evidence_ids=list(dict.fromkeys(rid for row in failures + load_failures
                                             for rid in row["evidence_ids"])),
         ))
     baseline_checks = [check for check in result.checks if check.id == "baseline"]
@@ -3205,8 +3022,6 @@ def _comparison_load_label(point):
         label += f" · {point['rate']:g} requests/second"
     if point.get("bursts") and pattern != "bursts":
         label += " + bursts"
-    if point.get("source") and point["source"] != "primary":
-        label += " · " + point["source"].replace("_", " ").capitalize()
     if pattern == "interference":
         if short_during_long:
             phase = ("Long-answer background" if point.get("role") == "long_stream" else
@@ -3222,7 +3037,7 @@ def _comparison_cohort(row):
     point = row.get("load_point")
     if point:
         return tuple(point.get(name) for name in
-                     ("source", "type", "workload", "shape", "pattern", "level", "rate", "bursts", "phase", "role"))
+                     ("type", "workload", "shape", "pattern", "level", "rate", "bursts", "phase", "role"))
     return row.get("scenario")
 
 
@@ -3267,16 +3082,6 @@ def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> 
             for index, row in enumerate(target.get("comparisons", []))]
     rows.extend(dict(row, _evidence_id=f"comparison-output-{target_index}-{index}")
                 for index, row in enumerate(_comparison_outputs(target)))
-    traffic = target.get("traffic_capacity")
-    if traffic:
-        rows.append(dict(traffic, metric="Highest acceptable tested arrival rate (requests/s)",
-                         _evidence_id=f"comparison-traffic-{target_index}",
-                         baseline=traffic.get("baseline_highest_acceptable_rate_rps"),
-                         current=traffic.get("current_highest_acceptable_rate_rps"),
-                         acceptance_improved=(traffic.get("status") == "pass"
-                             and isinstance(traffic.get("baseline_highest_acceptable_rate_rps"), (int, float))
-                             and isinstance(traffic.get("current_highest_acceptable_rate_rps"), (int, float))
-                             and traffic["current_highest_acceptable_rate_rps"] > traffic["baseline_highest_acceptable_rate_rps"])))
     load = target.get("load_test")
     if load:
         from .load_test import point_label
@@ -3523,10 +3328,8 @@ def _condition_label(scenario: str, *, target: str | None = None,
 
 
 def check_timing_violation_ids(check: CheckResult) -> set[str]:
-    # Current capacity reports store IDs once per stage; older reports aggregate them.
-    sources = [check.metrics.get("violations", []),
-               *(stage.get("violations", []) for stage in check.metrics.get("traffic_stages", []))]
-    return {rid for source in sources if isinstance(source, list) for rid in source if isinstance(rid, str)}
+    violations = check.metrics.get("violations", [])
+    return {rid for rid in violations if isinstance(rid, str)} if isinstance(violations, list) else set()
 
 
 def refresh_saved_observations(report: RunReport) -> RunReport:

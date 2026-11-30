@@ -1,18 +1,22 @@
 """Round-two scoring, telemetry, planning and traffic regressions (no sockets)."""
 
-import math
-import random
-from dataclasses import replace
 
 import httpx
 import pytest
 
-from giraffe import fixtures, planning, telemetry, traffic, workloads
-from giraffe.models import ExpectedToolCall, Limits, RequestSpec, ToolChoiceRule, ToolExpectation
-from tests.test_check_intent_load import _evidence
+from giraffe import fixtures, planning, telemetry, workloads
+from giraffe.models import ExpectedToolCall, Limits, RequestRecord, RequestSpec, ToolChoiceRule, ToolExpectation
 from tests.test_gpu_reliability import snapshot
 from tests.test_runner import config
 from tests.test_workload_reliability import MemoryEndpoint
+
+
+def _record():
+    return RequestRecord(
+        id="1", target="t", fixture_id="short", scenario="correctness", check_ids=["correctness"],
+        started_at="now", status="completed", valid=True, score=True, elapsed_ms=50,
+        arrival_elapsed_ms=50, first_output_ms=1, arrival_first_output_ms=1, last_output_ms=2,
+        answer_chunks=2, output_tokens=2, max_stream_gap_ms=1)
 
 
 @pytest.mark.parametrize("sign", ["+", "-", "−", "–", "—"])
@@ -37,7 +41,7 @@ def test_truncated_json_number_is_unscored(answer):
     assert fixtures._incomplete_json(answer)
     spec = RequestSpec(fixture_id="json", scenario="json", check_ids=["json"], messages=[],
                        scorer="json", schema={"type": "object"}, expected={"a": 1})
-    record = _evidence((), 0).records[0][1].model_copy(update={"output": answer, "finish_reason": "length"})
+    record = _record().model_copy(update={"output": answer, "finish_reason": "length"})
     assert fixtures.score_response(spec, record).score is None
 
 
@@ -56,7 +60,7 @@ def tool_expectation(choice=False):
 @pytest.mark.parametrize("choice", [False, True])
 @pytest.mark.parametrize("arguments", ["", '{"a": 1.', '{"a": -'])
 def test_last_truncated_tool_arguments_are_unverified(choice, arguments):
-    record = _evidence((), 0).records[0][1].model_copy(update={"finish_reason": "length", "output": "",
+    record = _record().model_copy(update={"finish_reason": "length", "output": "",
         "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}}]})
     result = fixtures._score_tool_response(tool_expectation(choice), record)
     assert result.score is None
@@ -65,7 +69,7 @@ def test_last_truncated_tool_arguments_are_unverified(choice, arguments):
 
 @pytest.mark.parametrize("choice", [False, True])
 def test_complete_wrong_truncated_tool_arguments_still_fail(choice):
-    record = _evidence((), 0).records[0][1].model_copy(update={"finish_reason": "length", "output": "",
+    record = _record().model_copy(update={"finish_reason": "length", "output": "",
         "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": '{}'}}]})
     assert fixtures._score_tool_response(tool_expectation(choice), record).score is False
 
@@ -74,7 +78,7 @@ def test_complete_wrong_truncated_tool_arguments_still_fail(choice):
 def test_truncated_empty_arguments_are_unverified_even_if_empty_object_satisfies_schema(choice):
     expectation = tool_expectation(choice)
     expectation.tools[0]["function"]["parameters"].pop("required")
-    record = _evidence((), 0).records[0][1].model_copy(update={"finish_reason": "length", "output": "",
+    record = _record().model_copy(update={"finish_reason": "length", "output": "",
         "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": " "}}]})
     assert fixtures._score_tool_response(expectation, record).score is None
 
@@ -148,8 +152,10 @@ def test_poisson_plan_reports_expected_counts_and_seeded_schedule():
 
 @pytest.mark.parametrize("budget,expected", [(10, 0), (11, 1)])
 def test_recovery_prime_plan_matches_runner_eligibility(budget, expected):
-    settings = config(checks=["recovery", "arrivals"], max_requests=budget,
-                      arrivals={"requests": 2}, limits=Limits(min_samples=2))
+    settings = config(checks=["recovery", "load"], max_requests=budget, limits=Limits(min_samples=2),
+                      load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                                 "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
+                                 "schedule": {"duration_seconds": 2}})
     row = next(r for r in planning.request_plan(settings)["rows"] if r["id"] == "recovery_prime")
     assert row["requests_per_target"] == expected
 
@@ -164,7 +170,7 @@ def test_prefix_context_rejection_is_unverified_but_other_errors_fail(error, sta
     from giraffe import runner
     settings = config(checks=["prefix"])
     run = runner._Run(settings, None, None)
-    run.records.append(_evidence((), 0).records[0][1].model_copy(update={
+    run.records.append(_record().model_copy(update={
         "target": settings.targets[0].name, "check_ids": ["prefix"], "scenario": "prefix_shared",
         "status": "failed", "valid": False, "score": None, "http_status": 400, "error": error}))
     result = next(r for r in workloads.results(run, settings.targets[0], runner._stats,
@@ -210,50 +216,3 @@ async def test_prefix_context_rejection_does_not_poison_serving_health(monkeypat
     assert next(r for r in report.checks if r.id == "access").status == "pass"
     assert next(r for r in report.checks if r.id == "serving").status != "fail"
     assert report.overall != "fail"
-
-
-@pytest.mark.parametrize("stall,status", [((.5, .6), "fail"), ((.1, 1.2), "inconclusive")])
-def test_small_overlapping_stall_cannot_excuse_large_latency_overage(stall, status):
-    result = traffic.finalize_stage(_evidence((stall,), 1), Limits(latency_ms=100, min_samples=2))
-    assert result["status"] == status
-
-
-def queue_evidence(load, duration, seed):
-    rng = random.Random(seed)
-    schedule = tuple((a, "short") for a in sorted(rng.random() * duration for _ in range(round(2 * load * duration))))
-    end, records, lifetimes = 0, [], []
-    template = _evidence((), 0).records[0][1]
-    for index, (offset, _) in enumerate(schedule):
-        end = max(offset, end) + .5 * math.exp(rng.gauss(0, .3) - .3**2 / 2)
-        latency = (end - offset) * 1000
-        records.append((index, template.model_copy(update={"id": str(index), "elapsed_ms": latency,
-                                                          "arrival_elapsed_ms": latency})))
-        lifetimes.append((offset, end))
-    return replace(_evidence((), 0), rate_rps=2 * load, duration_seconds=duration,
-                   observation_seconds=end, schedule=schedule, outcomes=("started",) * len(schedule),
-                   records=tuple(records), lifetimes=tuple(lifetimes), arrival="poisson")
-
-
-@pytest.mark.parametrize("load", [.6, .8, 1.2, 1.5])
-@pytest.mark.parametrize("duration", [10, 20, 60])
-def test_seeded_queue_guard_calibration(load, duration):
-    results = [traffic.finalize_stage(queue_evidence(load, duration, seed), Limits(latency_ms=1e9, min_samples=2))
-               for seed in range(200)]
-    flagged = sum(result["queue_growth"] for result in results)
-    if load <= .8:
-        assert flagged <= 4
-    else:
-        assert sum(not result["accepted"] for result in results) >= 190
-
-
-def test_queue_guard_detects_growth_despite_early_window_dip():
-    evidence = queue_evidence(1.25, 10, 0)
-    schedule = tuple((i / 5, "short") for i in range(50))
-    latencies = [value for value in (2, 1, 3, 4, 5) for _ in range(10)]
-    template = evidence.records[0][1]
-    records = tuple((i, template.model_copy(update={"arrival_elapsed_ms": lat * 1000})) for i, lat in enumerate(latencies))
-    evidence = replace(evidence, rate_rps=5, schedule=schedule, outcomes=("started",) * 50, arrival="steady",
-                       records=records, lifetimes=tuple((a, a + lat) for (a, _), lat in zip(schedule, latencies)))
-    result = traffic.finalize_stage(evidence, Limits(latency_ms=1e9, min_samples=2))
-    assert result["queue_growth"] and not result["accepted"]
-

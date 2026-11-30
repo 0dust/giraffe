@@ -59,14 +59,14 @@ for(const id of ['correctness','sessions','consistency','tools','prefix']){
 values.set('test_correctness_concurrency','64');values.set('test_correctness_max_output_tokens','1024');
 values.set('test_correctness_request_timeout_seconds','90');values.set('load_request_timeout_seconds','91');
 for(const id of ['sessions','consistency','tools','prefix'])values.set('test_'+id+'_limit_latency_ms','4500');
-const result=form.configureTests(source,values,caps.checks,caps.defaults.traffic);
+const result=form.configureTests(source,values,caps.checks);
 assert.equal(result.test_options.correctness.concurrency,64);
 assert.equal(result.test_options.correctness.max_output_tokens,1024);
 assert.equal(result.test_options.correctness.request_timeout_seconds,90);
 assert.equal(result.test_options.load,undefined); // Load request timing has its dedicated drawer field.
 for(const id of ['sessions','consistency','tools','prefix'])assert.equal(result.test_options[id].limits.latency_ms,4500);
 assert.equal(result.max_output_tokens,source.max_output_tokens);assert.equal(result.request_timeout_seconds,source.request_timeout_seconds);
-assert.deepEqual(form.configureTests(result,values,caps.checks,caps.defaults.traffic),result);
+assert.deepEqual(form.configureTests(result,values,caps.checks),result);
 """)
 
 
@@ -77,11 +77,11 @@ const values=new FormData();values.append('check','correctness');values.set('tes
 const check=caps.checks.find(check=>check.id==='correctness');
 for(const name of check.option_fields)values.set('test_correctness_'+name,'999');
 values.set('test_correctness_limit_min_correctness','.5');
-const result=form.configureTests(source,values,caps.checks,caps.defaults.traffic);
+const result=form.configureTests(source,values,caps.checks);
 assert.deepEqual(result.test_options.correctness,{limits:{min_correctness:.5}});
 // Invalid saved overrides remain visible to backend validation, never silently rewritten.
 source.test_options.correctness={max_output_tokens:64};
-assert.deepEqual(form.configureTests(source,values,caps.checks,caps.defaults.traffic).test_options.correctness,{max_output_tokens:64,limits:{min_correctness:.5}});
+assert.deepEqual(form.configureTests(source,values,caps.checks).test_options.correctness,{max_output_tokens:64,limits:{min_correctness:.5}});
 """)
 
 
@@ -116,7 +116,7 @@ for(const id of source.checks){
  assert.equal(form.optionValue(source,check,'max_output_tokens'),512);
  for(const name of check.option_fields)values.set('test_'+id+'_'+name,form.optionValue(source,check,name)??'');
 }
-assert.deepEqual(form.configureTests(source,values,caps.checks,caps.defaults.traffic),source);
+assert.deepEqual(form.configureTests(source,values,caps.checks),source);
 """, config)
 
 

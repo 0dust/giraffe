@@ -67,57 +67,6 @@ assert.match(nodes['#config-error'].textContent,/plan changed|JSON changes/);
 """.replace("CHANGE", change))
 
 
-def test_current_json_view_stays_synced_after_duration_correction():
-    run_browser_logic(r"""
-state.config={checks:['capacity'],targets:[{}],traffic:{rates:[250],duration_seconds:3600},max_requests:10,max_duration_seconds:20};
-state.configView='json';state.jsonDraft=state.jsonBase='synced';
-const input=element({value:'3600'});nodes['#new-run-form']={elements:{traffic_duration_seconds:input}};
-nodes['#config-editor']=element();nodes['#config-error']=element();
-readForm=()=>({config:{...state.config,traffic:{rates:[250],duration_seconds:Number(input.value)}}});
-configChanged=()=>{state.configRevision++;};updateBounds=()=>{};
-state.requestPreview={status:'error',revision:state.configRevision,route:state.routeVersion,errors:[{
- values:{'traffic.duration_seconds':3600},actions:[{field:'traffic.duration_seconds',value:400}]}]};
-await listeners.click({target:{closest(selector){
- if(selector==='[data-action]')return {dataset:{action:'use-setting-correction'}};
- if(selector==='[data-setting-value]')return {dataset:{settingPath:'traffic.duration_seconds',settingValue:'400'}};
- return null;
-}}});
-assert.equal(hasJsonChanges(),false);assert.equal(state.jsonDraft,state.jsonBase);
-const saved=JSON.parse(nodes['#config-editor'].value);
-assert.equal(saved.traffic.duration_seconds,400);assert.equal(saved.traffic.rates.join(','),'250');
-assert.equal(saved.max_requests,10);assert.equal(saved.max_duration_seconds,20);
-""")
-
-
-def test_concurrency_resource_and_capacity_issues_have_inline_and_plan_presence():
-    run_browser_logic(r"""
-state.config={checks:['capacity'],targets:[{}]};state.jsonDraft=state.jsonBase='synced';
-const plan={estimated_seconds:1,estimated_low_seconds:0,estimated_high_seconds:2,
- concurrency_warnings:[{msg:'Capacity waits for shared slots.',fields:['traffic.max_in_flight','concurrency']}],
- capacity_warnings:[{msg:'Estimate: 500 unfinished requests needed; the rest are dropped locally.',fields:['traffic.rates','traffic.expected_response_seconds','traffic.max_in_flight']}],
- resource_issues:[{msg:'The process needs more open files.',fields:['concurrency'],blocking:true}]};
-state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,plan};
-const names=['traffic_rates','traffic_max_in_flight','traffic_expected_response_seconds','concurrency'];
-for(const name of names){
- const input=element();input.getAttribute=key=>input.attributes[key];nodes['#field-'+name]=input;
- nodes['#field-'+name+'-error']=element();nodes['#field-'+name+'-warning']=element();
-}
-syncInlineErrors();
-for(const name of ['traffic_rates','traffic_expected_response_seconds','traffic_max_in_flight']){
- assert.match(nodes['#field-'+name+'-warning'].innerHTML,/Estimate: 500/);
- assert.equal(nodes['#field-'+name].attributes['aria-invalid'],undefined);
-}
-assert.equal(nodes['#field-concurrency'].attributes['aria-invalid'],'true');
-assert.match(nodes['#field-concurrency-error'].textContent,/needs more open files/);
-assert.match(nodes['#field-concurrency-warning'].innerHTML,/Capacity waits/);
-const markup=renderPlanTime(plan);
-for(const message of ['Capacity waits','Estimate: 500','needs more open files'])assert(markup.includes(message));
-assert.match(markup,/data-setting-path="traffic.expected_response_seconds"/);
-assert.equal((markup.match(/role="alert"/g)||[]).length,1);
-assert.equal(canStartRun(),false);
-""")
-
-
 def test_timing_risk_is_collapsed_once_at_duration_with_all_edit_links_in_details():
     run_browser_logic(r"""
 state.config={checks:['access','correctness'],targets:[{}]};state.jsonDraft=state.jsonBase='synced';
