@@ -7,8 +7,8 @@ RUN apt-get update \
 # Claude Code
 RUN curl -fsSL https://claude.ai/install.sh | bash
 
-# Official uv image — pinned tool, no install script from the network
+# Official uv image
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
-ENV PATH="/root/.local/bin:/workspaces/giraffe/.venv/bin:$PATH"
+ENV PATH="/root/.local/bin:$PATH"
 WORKDIR /workspaces/giraffe

@@ -4,17 +4,15 @@
     "dockerfile": "Dockerfile",
     "context": "."
   },
-  "postCreateCommand": "uv sync --frozen --all-extras",
+  "postCreateCommand": "uv sync --frozen --extra dev --extra hf-tokenizer --extra sglang-tracing",
   "containerEnv": {
-    "UV_PROJECT_ENVIRONMENT": "/workspaces/giraffe/.venv"
+    "UV_PROJECT_ENVIRONMENT": "${containerWorkspaceFolder}/.venv"
   },
-  "forwardPorts": [5000, 8765],
-  "containerPorts": [5000, 8765],
+  "forwardPorts": [8765],
+  "runArgs": ["--add-host=host.docker.internal:host-gateway"],
+  "initializeCommand": "mkdir -p \"$HOME/.claude\"",
   "mounts": [
-    "type=bind,source=${localEnv:HOME}/.claude/settings.json,target=/root/.claude/settings.json"
-  ],
-  "extraHosts": [
-    "host.docker.internal:host-gateway"
+    "type=bind,source=${localEnv:HOME}/.claude,target=/root/.claude"
   ],
   "customizations": {
     "vscode": {
