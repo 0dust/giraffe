@@ -38,7 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PYTHON = str(ROOT / ".venv/bin/python")
+# Prefer the repo venv; fall back to the running interpreter (frozen extracts, other layouts).
+PYTHON = str(ROOT / ".venv/bin/python") if (ROOT / ".venv/bin/python").exists() else sys.executable
 sys.path.insert(0, str(ROOT))
 from tests.mutants import Mutant  # noqa: E402
 from tests.realtime_guard import baseline_ids  # noqa: E402
