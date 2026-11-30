@@ -1673,7 +1673,7 @@ async def test_saved_baseline_compares_shared_checks_across_attribution_selectio
                 cfg.targets[0].gateway.profile = "other"
             report = await run_suite(cfg)
             assert report.overall == "pass"
-            path, _ = write_report(report, tmp_path)
+            path = write_report(report, tmp_path)
             return RunReport.model_validate_json(path.read_bytes())
 
     ordinary = ["access", "serving"]
@@ -1748,7 +1748,7 @@ async def test_changed_request_cap_only_blocks_comparison_when_shared_work_was_c
 
             env.setattr(client_class, "send", send)
             report = await run_suite(cfg)
-            path, _ = write_report(report, tmp_path)
+            path = write_report(report, tmp_path)
             return RunReport.model_validate_json(path.read_bytes())
 
     baseline, current = await saved_run(None), await saved_run(cap)
@@ -1814,7 +1814,7 @@ async def test_serving_comparison_qualifies_actual_stream_options_after_compatib
             wire_options = [(body.get("logprobs") is True, body.get("stream_options", {}).get("include_usage") is True)
                             for marked, body in posts if not marked][-2:]
             assert wire_options == [expected_options] * 2
-            path, _ = write_report(report, tmp_path)
+            path = write_report(report, tmp_path)
             saved = RunReport.model_validate_json(path.read_bytes())
             for record in saved.requests:
                 if record.scenario == "warm":
@@ -1881,7 +1881,7 @@ async def test_duration_limit_preserves_only_shared_work_completed_before_gatewa
             cfg.max_duration_seconds = .55 if mixed else 1.5
             env.setattr(client_class, "send", send)
             report = await run_suite(cfg)
-            path, _ = write_report(report, tmp_path)
+            path = write_report(report, tmp_path)
             return RunReport.model_validate_json(path.read_bytes()), reads
 
     baseline, _ = await saved_run(mixed=False)
@@ -1957,7 +1957,7 @@ async def test_user_stop_preserves_only_shared_work_completed_before_gateway_pha
             cfg.max_requests = None
             env.setattr(client_class, "send", send)
             report = await run_suite(cfg, stop_event=stop)
-            path, _ = write_report(report, tmp_path)
+            path = write_report(report, tmp_path)
             return RunReport.model_validate_json(path.read_bytes())
 
     baseline = await saved_run(mixed=False)
@@ -2065,7 +2065,7 @@ async def test_gateway_deadline_preserves_completed_judged_inference(
             })
             env.setattr(client_class, "send", send)
             report = await run_suite(cfg)
-            path, _ = write_report(report, tmp_path)
+            path = write_report(report, tmp_path)
             return RunReport.model_validate_json(path.read_bytes()), reads
 
     baseline, _ = await saved_run(mixed=False)
@@ -2138,7 +2138,7 @@ async def test_spend_reader_does_not_extend_shared_endpoint_watchdog(
             cfg.max_requests = None
             env.setattr(client_class, "send", send)
             report = await run_suite(cfg, progress=events.append)
-            path, _ = write_report(report, tmp_path)
+            path = write_report(report, tmp_path)
             return RunReport.model_validate_json(path.read_bytes()), reads, events
 
     baseline, _, _ = await saved_run(mixed=False)

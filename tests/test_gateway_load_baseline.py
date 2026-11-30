@@ -94,7 +94,7 @@ async def test_saved_fixed_sessions_baseline_survives_gateway_dispatch(monkeypat
     assert current.overall == "pass"
     baseline = current.model_copy(deep=True)
     baseline.run_id = "saved-current-workload"
-    saved, _ = write_report(baseline, tmp_path)
+    saved = write_report(baseline, tmp_path)
     baseline = RunReport.model_validate_json(saved.read_bytes())
     for report, previous in ((current, baseline), (baseline, current)):
         assert _settings_reasons(report, previous) == []

@@ -1,0 +1,505 @@
+"""report.html for a saved run folder: the one writer every caller uses.
+
+Protocol, per run folder: render the export from the bytes of report.json (in
+this process, or in a child process for the UI server) into a uniquely named
+temporary file; then, holding the folder's lock (`storage.run_folder_lock`,
+which every report.json writer also holds), re-hash report.json and replace
+report.html only when the report is unchanged and the folder still exists.
+Otherwise the temporary file is discarded without a warning: a newer
+report.json gets its own page from its own writer. The lock is never held
+while rendering, so report.json writers wait only for the short replacement.
+
+At most CONCURRENT_RENDERS renders run at once in a process. A copy of the
+folder's page (a download) checks again, after that wait, whether the saved
+page has become current, and serves it instead of rendering again.
+
+A saved page is current when it carries this exporter's marker and the hash and
+folder of the report.json it was rendered from (see `is_current`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import html
+import json
+import logging
+import os
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from giraffe.storage import format_size, fsync_directory, run_folder_lock, update_metadata
+
+logger = logging.getLogger(__name__)
+
+WRITTEN, SKIPPED, FAILED, DISCARDED, INTERRUPTED = "written", "skipped", "failed", "discarded", "interrupted"
+# The destination is not safe to write (html_write_refusal); the page is not rendered.
+REFUSED = "refused"
+# Why a render stopped before it finished (HTMLInterrupted.reason); None is the CLI's Ctrl-C.
+TIMED_OUT, SERVER_STOPPED, KILLED = "timed_out", "server_stopped", "killed"
+# A child render that takes longer is stopped, and the page is not written.
+RENDER_TIMEOUT_SECONDS = 15 * 60
+CONCURRENT_RENDERS = 1
+_render_slots = threading.BoundedSemaphore(CONCURRENT_RENDERS)
+
+
+# Where pages go, and which files are Giraffe pages: checked before anything is rendered.
+HTML_RUN_ID_META = "giraffe-run-id"  # names the run an HTML file was rendered from
+# Giraffe's markers sit in the head of a page; only this much of a file is read to recognise one.
+HTML_MARKER_BYTES = 64 * 1024
+
+
+def default_html_path(source: Path) -> Path:
+    """Where ``giraffe report SOURCE --html`` writes without --output: ``report.html`` for a run directory or its
+    ``report.json``; the full file name plus ``.report.html`` beside any other report file (``a.json`` ->
+    ``a.json.report.html``), so no two inputs share a default, none defaults to itself and ``report.html`` stays
+    reserved for the run directory."""
+    if source.is_dir():
+        return source / "report.html"
+    return source.parent / ("report.html" if source.name == "report.json" else f"{source.name}.report.html")
+
+
+def html_run_id(path: Path) -> str | None:
+    """The run id a Giraffe HTML report was rendered from; ``None`` when ``path`` is not one."""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return None
+    return _page_run_id(head)
+
+
+def _page_run_id(head: str) -> str | None:
+    if not re.match(r"\ufeff?\s*<!doctype html", head, re.IGNORECASE):
+        return None  # JSON or any other file quoting Giraffe's markers is never Giraffe HTML
+    match = re.search(r'<meta name="' + HTML_RUN_ID_META + r'" content="([^"]*)">', head)
+    # HTML from the renderer before the marker existed is recognised by its title.
+    match = match or re.search(r"<title>Giraffe — ([^<]*)</title>", head)
+    return html.unescape(match.group(1)) if match else None
+
+
+def html_write_refusal(destination: Path, source: Path, run_id: str, *, default: bool) -> str | None:
+    """Why writing HTML to ``destination`` must be refused, before anything is rendered; ``None`` when it is safe."""
+    inputs = [source / "report.json", source] if source.is_dir() else [source]
+    if any(destination.resolve() == item.resolve() or
+           (destination.exists() and item.exists() and os.path.samefile(destination, item)) for item in inputs):
+        return f"{destination} is the report being read; pass a different --output."
+    own_json = source / "report.json" if source.is_dir() else source
+    canonical = own_json.name == "report.json" and destination.resolve() == (own_json.parent / "report.html").resolve()
+    if destination.exists():
+        found = html_run_id(destination) if destination.is_file() else None
+        if found is None:
+            return f"{destination} exists and is not a Giraffe HTML report; pass a different --output."
+        # The run's own companion may replace Giraffe HTML of any run; other defaults only their own run's.
+        if default and not canonical and found != run_id:
+            return f"{destination} is the HTML report of run {found}; pass a different --output."
+    return None
+
+
+def output_collision(outputs: dict[str, Path], inputs: list[Path]) -> str | None:
+    """Why these output paths cannot all be written: one is an input report, or two are the same file."""
+    def same(a: Path, b: Path) -> bool:
+        return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
+
+    items = [(label, path) for label, path in outputs.items() if path is not None]
+    for label, path in items:
+        if any(same(path, item) for item in inputs if item is not None):
+            return f"{label} {path} is the report being read; pass a different {'--output' if label == 'HTML' else 'path'}."
+    for index, (label, path) in enumerate(items):
+        for other, other_path in items[index + 1:]:
+            if same(path, other_path):
+                return f"{label} and {other} are the same file ({path}); pass different paths."
+    return None
+
+
+class HTMLInterrupted(BaseException):
+    """Stops only the report.html render: from a caller's signal handler, or a stopped child render."""
+
+    def __init__(self, reason: str | None = None):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class HTMLResult:
+    """What happened to report.html; `warning` is the one line to show, when any.
+
+    `detail` is a one-line description of a failure or interruption, for logs and
+    HTTP errors; `error` is the exception behind a failure.
+    """
+    status: str
+    path: Path | None = None
+    warning: str | None = None
+    peak_rss_bytes: int | None = None
+    detail: str | None = None
+    error: BaseException | None = None
+
+
+def _failure_reason(error: OSError) -> str:
+    import errno
+    return {errno.ENOSPC: "disk full", errno.EDQUOT: "disk quota exceeded",
+            errno.EROFS: "read-only disk", errno.EACCES: "permission denied",
+            errno.EPERM: "permission denied"}.get(error.errno, "disk write error")
+
+
+def _interruption(reason: str | None) -> str:
+    return {TIMED_OUT: f"rendering took longer than {RENDER_TIMEOUT_SECONDS // 60} minutes",
+            SERVER_STOPPED: "the UI server stopped"}.get(reason, "interrupted")
+
+
+def html_warning(status: str, *, directory: Path, detail: object = None) -> str | None:
+    """The single formatter for report.html warnings."""
+    if status == SKIPPED:
+        size, limit = detail
+        return (f"HTML report skipped: report.html ({format_size(size)}) would exceed the per-run "
+                f"storage limit ({format_size(limit)}); report.json is complete")
+    if status == INTERRUPTED:
+        from giraffe.report_export import display_path
+        regenerate = f"Regenerate: giraffe report {display_path(directory)} --html"
+        if detail in {None, KILLED}:  # Ctrl-C in the CLI, or a child render killed from outside
+            return f"report.html not written (interrupted). {regenerate}"
+        return f"report.html not written: {_interruption(detail)}. {regenerate}"
+    if status == REFUSED:
+        return f"report.html not written: {detail}"
+    if status == FAILED:
+        if isinstance(detail, OSError):
+            return f"HTML report could not be saved: {_failure_reason(detail)}; report.json is complete"
+        kind = getattr(detail, "kind", type(detail).__name__)
+        return f"HTML report could not be generated ({kind}); report.json is complete"
+    return None
+
+
+def _source_hash(report_path: Path) -> str | None:
+    """SHA-256 of a report file, read in chunks; None when it does not exist."""
+    try:
+        with open(report_path, "rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+class ReportUnreadable(ValueError):
+    """report.json is not a readable Giraffe report; `kind` is the loader's error type."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(f"{kind}: {message}" if message else kind)
+        self.kind = kind
+
+
+def _one_line(error: Exception) -> str:
+    from pydantic import ValidationError
+
+    message = error.errors()[0]["msg"].removeprefix("Value error, ") if isinstance(error, ValidationError) else str(error)
+    return " ".join(message.split())
+
+
+def render_file(report_path: Path, temporary: Path) -> dict:
+    """Render the report at `report_path` (in its run folder) into `temporary`; returns its hash and size."""
+    from giraffe.models import RunReport
+    from giraffe.report_export import render_report_html
+
+    directory = report_path.parent
+    try:
+        data = report_path.read_bytes()  # The render needs the whole report; its hash is of these bytes.
+    except (FileNotFoundError, NotADirectoryError):
+        return {"sha256": None}
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        report = RunReport.model_validate_json(data)
+    except ValueError as error:
+        raise ReportUnreadable(type(error).__name__, _one_line(error)) from error
+    html = render_report_html(report, directory, source_sha256=digest, report_path=report_path)
+    encoded = html.encode("utf-8")
+    with open(temporary, "wb") as stream:
+        stream.write(encoded)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return {"sha256": digest, "size": len(encoded),
+            "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
+
+
+class RenderFailed(Exception):
+    """The child process could not render the page; `kind` is the original error type."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(f"{kind}: {message}" if message else kind)
+        self.kind = kind
+
+
+# The child pins this Giraffe installation, as the UI's report reader process does.
+# It runs in its own session (a terminal Ctrl-C reaches only the server, which
+# stops it) and exits when its stdin closes, so it never outlives the server.
+_CHILD_PROGRAM = """\
+import importlib.util, json, os, sys, threading
+spec = importlib.util.spec_from_file_location("giraffe", sys.argv[1])
+package = importlib.util.module_from_spec(spec)
+sys.modules["giraffe"] = package
+spec.loader.exec_module(package)
+
+def orphaned():
+    sys.stdin.buffer.read()
+    os._exit(1)
+
+threading.Thread(target=orphaned, daemon=True).start()
+from pathlib import Path
+from giraffe.report_html import ReportUnreadable, _one_line, render_file
+try:
+    result = render_file(Path(sys.argv[2]), Path(sys.argv[3]))
+except Exception as error:
+    unreadable = isinstance(error, ReportUnreadable)
+    print(json.dumps({"error": error.kind if unreadable else type(error).__name__,
+                      "message": str(error).partition(": ")[2] if unreadable else _one_line(error),
+                      "unreadable": unreadable}))
+    sys.stdout.flush()
+    os._exit(1)
+print(json.dumps(result))
+sys.stdout.flush()
+os._exit(0)  # Not a normal shutdown: the stdin watcher thread holds stdin's lock.
+"""
+
+
+class ChildRenders:
+    """The child processes rendering report.html for one UI server; `stop` ends them for shutdown."""
+
+    def __init__(self):
+        self._guard = threading.Lock()
+        self._processes: set[subprocess.Popen] = set()
+        self.stopped = False
+
+    def render(self, report_path: Path, temporary: Path) -> dict:
+        """A `write_report_html` render that runs in a child process of this group."""
+        return _render_in_child(report_path, temporary, self)
+
+    def _start(self, arguments: list[str], **options) -> subprocess.Popen:
+        with self._guard:
+            if self.stopped:
+                raise HTMLInterrupted(SERVER_STOPPED)
+            process = subprocess.Popen(arguments, start_new_session=True, **options)
+            self._processes.add(process)
+            return process
+
+    def _finished(self, process: subprocess.Popen) -> None:
+        with self._guard:
+            self._processes.discard(process)
+
+    def stop(self) -> None:
+        """Stop every running render now; later renders of this group do not start."""
+        with self._guard:
+            self.stopped = True
+            processes = list(self._processes)
+        for process in processes:
+            with contextlib.suppress(OSError):
+                process.kill()
+
+
+def _render_in_child(report_path: Path, temporary: Path, children: ChildRenders | None = None) -> dict:
+    """The same render in a child process, so a large export never runs in the UI server.
+
+    Raises HTMLInterrupted when the child runs longer than RENDER_TIMEOUT_SECONDS,
+    when its group is stopped, or when it is killed; ReportUnreadable when
+    report.json cannot be loaded; RenderFailed when the render fails otherwise.
+    """
+    import giraffe
+    children = children or ChildRenders()
+    package_file = str(Path(giraffe.__file__).resolve())
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        process = children._start([sys.executable, "-P", "-c", _CHILD_PROGRAM, package_file, str(report_path),
+                                   str(temporary)], stdin=subprocess.PIPE, stdout=output, stderr=errors)
+        try:
+            try:
+                returncode = process.wait(timeout=RENDER_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise HTMLInterrupted(TIMED_OUT) from None
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdin.close()
+            children._finished(process)
+        if returncode != 0 and children.stopped:
+            raise HTMLInterrupted(SERVER_STOPPED)
+        if returncode < 0:
+            raise HTMLInterrupted(KILLED)
+        output.seek(0)
+        lines = output.read().decode("utf-8", "replace").strip().splitlines()
+        try:
+            value = json.loads(lines[-1])
+        except (IndexError, ValueError):
+            errors.seek(0)
+            message = errors.read().decode("utf-8", "replace").strip().splitlines()
+            raise RenderFailed("ChildProcessError", message[-1] if message else f"exit {returncode}") from None
+    if returncode != 0 or "error" in value:
+        failure = ReportUnreadable if value.get("unreadable") else RenderFailed
+        raise failure(value.get("error", "ChildProcessError"), value.get("message", ""))
+    return value
+
+
+def _copy_current_page(directory: Path, output: Path) -> HTMLResult | None:
+    """Copy the folder's saved page to `output` when it is current for report.json, under the folder's lock."""
+    if not is_current(directory):
+        return None  # Also keeps a folder without a current page (perhaps not a run at all) unchanged.
+    try:
+        with run_folder_lock(directory):
+            if not is_current(directory):
+                return None
+            shutil.copyfile(directory / "report.html", output)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return HTMLResult(WRITTEN, path=output)
+
+
+def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path | None = None,
+                      source: Path | None = None, isolate: bool = False,
+                      render: Callable[[Path, Path], dict] | None = None, reuse_current: bool = False) -> HTMLResult:
+    """Write report.html for a saved run folder (see the module docstring).
+
+    The result's warning is the one line to show; details go to the debug log.
+
+    report.html counts toward `max_run_storage` together with report.json; when
+    it would exceed the limit it is skipped and any older page is removed. Any
+    other `output` (another file's `<name>.report.html`, or an explicit --output)
+    is written without the limit; with
+    `reuse_current` (a download) it is a copy of the folder's page when that page
+    is current, rendered only otherwise. `source` is the report file when it is
+    not the folder's report.json (`giraffe report FILE --html`).
+    `render` renders a page (default: in this process; `isolate`: in a child
+    process). Never raises for an export problem: the JSON report remains the
+    record of the run.
+    """
+    directory = Path(directory)
+    source = Path(source) if source is not None else directory / "report.json"
+    output = Path(output) if output is not None else directory / "report.html"
+    # The folder's own page; only it is replaced under the folder's lock and counts toward its storage.
+    in_folder = output.resolve() == (directory / "report.html").resolve()
+    copies_folder_page = reuse_current and not in_folder and source == directory / "report.json"
+    render = render or (_render_in_child if isolate else render_file)
+    if copies_folder_page and (copied := _copy_current_page(directory, output)):
+        return copied
+    with _render_slots:
+        # Another writer may have saved the current page while this one waited.
+        if copies_folder_page and (copied := _copy_current_page(directory, output)):
+            return copied
+        try:
+            handle = tempfile.NamedTemporaryFile(prefix=output.name + ".", suffix=".tmp", dir=output.parent, delete=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return HTMLResult(DISCARDED)  # The folder is gone; never recreate it.
+        except OSError as error:
+            return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
+                              detail=str(error), error=error)
+        temporary = Path(handle.name)
+        handle.close()
+        try:
+            return _render_and_replace(directory, source, output, temporary, render, in_folder=in_folder,
+                                       max_run_storage=max_run_storage if in_folder else 0)
+        finally:
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
+
+
+def _render_and_replace(directory: Path, source: Path, output: Path, temporary: Path,
+                        render: Callable[[Path, Path], dict], *, in_folder: bool, max_run_storage: int) -> HTMLResult:
+    try:
+        rendered = render(source, temporary)
+    except HTMLInterrupted as interruption:
+        return HTMLResult(INTERRUPTED, warning=html_warning(INTERRUPTED, directory=directory, detail=interruption.reason),
+                          detail=_interruption(interruption.reason))
+    except Exception as error:
+        if not source.is_file():
+            return HTMLResult(DISCARDED)
+        logger.debug("report.html could not be generated for %s", directory, exc_info=True)
+        return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
+                          detail=" ".join(str(error).split()) or type(error).__name__, error=error)
+    peak = rendered.get("peak_rss_bytes")
+    if rendered.get("sha256") is None:
+        return HTMLResult(DISCARDED)
+    try:
+        # A page in the folder is replaced under its lock, so no report.json writer can
+        # come between the check and the replacement; a copy elsewhere needs no lock.
+        with run_folder_lock(directory) if in_folder else contextlib.nullcontext():
+            if _source_hash(source) != rendered["sha256"]:
+                return HTMLResult(DISCARDED, peak_rss_bytes=peak)
+            if max_run_storage and source.stat().st_size + rendered["size"] > max_run_storage:
+                with contextlib.suppress(FileNotFoundError):
+                    output.unlink()  # A page that does not fit is not kept, even an older one.
+                return HTMLResult(SKIPPED, warning=html_warning(
+                    SKIPPED, directory=directory, detail=(rendered["size"], max_run_storage)), peak_rss_bytes=peak)
+            try:
+                temporary.replace(output)
+                fsync_directory(output.parent)
+            except (FileNotFoundError, NotADirectoryError):
+                raise
+            except OSError as error:
+                logger.debug("report.html could not be saved for %s", directory, exc_info=True)
+                _remove_stale(directory, output)
+                return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
+                                  peak_rss_bytes=peak, detail=str(error), error=error)
+    except (FileNotFoundError, NotADirectoryError):
+        return HTMLResult(DISCARDED, peak_rss_bytes=peak)  # The folder or its report is gone.
+    except OSError as error:
+        return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
+                          peak_rss_bytes=peak, detail=str(error), error=error)
+    return HTMLResult(WRITTEN, path=output, peak_rss_bytes=peak)
+
+
+def _remove_stale(directory: Path, page: Path) -> None:
+    """Remove a page that describes another report.json than the folder's current one."""
+    if (page.parent.resolve() == directory.resolve() and html_run_id(page) is not None
+            and not is_current(directory, page)):  # never a file that is not a Giraffe page
+        try:
+            page.unlink()
+        except OSError:
+            logger.warning("Could not remove the outdated %s", page, exc_info=True)
+
+
+def is_current(directory: Path, page: Path | None = None) -> bool:
+    """Whether a saved page shows the current report.json of `directory`: the one freshness test.
+
+    Only a page from this exporter can be current: the hash and folder it records must match report.json
+    now. A page of the earlier Python renderer records neither and is never current (it is still a Giraffe
+    page for `html_write_refusal`, so it can be regenerated over).
+    """
+    from giraffe.report_export import page_source
+
+    directory = Path(directory)
+    page = page or directory / "report.html"
+    try:
+        if page.is_symlink():
+            return False
+        with open(page, "rb") as stream:
+            head = stream.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return False
+    source = page_source(head)
+    return source is not None and source == {"report_sha256": _source_hash(directory / "report.json"),
+                                             "run_dir": _display_dir(directory)}
+
+
+def companion_html(json_path: Path) -> Path | None:
+    """The run directory's report.html, only when it is current for its report.json (see `is_current`)."""
+    path = Path(json_path).parent / "report.html"
+    return path if is_current(path.parent, path) else None
+
+
+def _display_dir(directory: Path) -> str:
+    from giraffe.report_export import display_path
+    return display_path(directory)
+
+
+def record_html_warning(directory: Path, warning: str | None) -> None:
+    """Append a report.html warning to the run's saved status; never creates the folder."""
+    if not warning:
+        return
+    try:
+        update_metadata(directory, {}, append_error=warning, create=False)
+    except (FileNotFoundError, NotADirectoryError):
+        logger.debug("Run folder %s is gone; report.html warning not recorded: %s", directory, warning)
+    except (OSError, ValueError):
+        logger.exception("Could not record the report.html warning for %s", directory)

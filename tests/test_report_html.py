@@ -1,0 +1,816 @@
+"""report.html has one writer: source-hashed, compare-and-replace, never recreating a deleted run."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import re
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from giraffe import report_html
+from giraffe.models import RunReport
+from giraffe.report_export import display_path, page_source
+from giraffe.report_html import (DISCARDED, FAILED, INTERRUPTED, SKIPPED, WRITTEN, is_current, record_html_warning,
+                                 write_report_html)
+from giraffe.reporting import write_comparison_report, write_report
+from giraffe.storage import apply_cleanup
+from giraffe.web import create_app
+from tests.test_report_export import page_payload
+from tests.test_ci_cli import interrupted_cli_run  # noqa: F401 (fixture)
+from tests.test_report_write_failures import tiny_report
+
+
+def saved_run(root: Path, name: str = "run-a") -> Path:
+    directory = root / name
+    write_report(tiny_report(), directory)
+    (directory / ".web.json").write_text(json.dumps({"id": name, "state": "completed",
+                                                     "started_at": "2026-01-01T00:00:00+00:00"}))
+    return directory
+
+
+def test_written_page_records_the_exact_report_json_it_was_rendered_from(tmp_path):
+    directory = saved_run(tmp_path)
+    result = write_report_html(directory)
+    assert result.status == WRITTEN and result.path == directory / "report.html" and result.warning is None
+    import hashlib
+    digest = hashlib.sha256((directory / "report.json").read_bytes()).hexdigest()
+    page = (directory / "report.html").read_text()
+    assert page_source(page[:4096]) == {"report_sha256": digest, "run_dir": display_path(directory)}
+    assert page_payload(page)["meta"]["source"] == {"report_sha256": digest, "run_dir": display_path(directory)}
+    assert is_current(directory)
+    # Any change to report.json, even one that keeps its size and time, makes the page stale.
+    stat = (directory / "report.json").stat()
+    data = (directory / "report.json").read_bytes()
+    (directory / "report.json").write_bytes(data.replace(b'"pass"', b'"fail"', 1))
+    os.utime(directory / "report.json", ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert not is_current(directory)
+    # The same page in another folder (moved or copied run) is not current there.
+    copy = tmp_path / "copy"
+    shutil.copytree(directory, copy)
+    (copy / "report.json").write_bytes(data)
+    assert not is_current(copy)
+    assert write_report_html(copy).status == WRITTEN and is_current(copy)
+
+
+def test_an_export_page_of_another_format_is_never_current(tmp_path):
+    directory = saved_run(tmp_path)
+    (directory / "report.html").write_text('<!doctype html><meta name="giraffe-export" content="1"><title>old</title>')
+    assert not is_current(directory)
+
+
+def test_the_export_names_its_run_in_an_escaped_marker_not_through_its_title(tmp_path):
+    from giraffe.report_html import html_run_id
+
+    value = tiny_report()
+    value.run_id = 'a "quoted" <run> & id'
+    directory = tmp_path / "run"
+    write_report(value, directory)
+    assert write_report_html(directory).status == WRITTEN
+    head = (directory / "report.html").read_text()[:report_html.HTML_MARKER_BYTES]
+    assert '<meta name="giraffe-run-id" content="a &quot;quoted&quot; &lt;run&gt; &amp; id">' in head
+    assert html_run_id(directory / "report.html") == value.run_id
+    # Without the marker the page is not recognised: the legacy title rule does not match the export's title.
+    stripped = re.sub(r'<meta name="giraffe-run-id"[^>]*>', "", head)
+    assert report_html._page_run_id(stripped) is None and "<title>Giraffe — " not in stripped
+
+
+async def test_one_freshness_test_for_the_summary_listing_the_download_and_its_reuse(tmp_path, capsys):
+    """Only an exported page whose recorded report.json hash and folder match is current, whatever the times.
+    A page of the earlier Python renderer is never current: not listed, re-rendered on download, and replaced
+    by giraffe report --html (it is a Giraffe page, so the write guard lets it be regenerated over)."""
+    from giraffe.cli import main
+    from giraffe.report_html import companion_html, html_run_id
+
+    directory = saved_run(tmp_path)
+    run_id = json.loads((directory / "report.json").read_text())["run_id"]
+    json_path, page = directory / "report.json", directory / "report.html"
+
+    def listed() -> bool:
+        assert main(["report", str(directory), "--summary-md", str(tmp_path / "s.md")]) == 0
+        out, markdown = capsys.readouterr().out, (tmp_path / "s.md").read_text()
+        shown = f"  HTML   {page}" in out.splitlines()
+        assert shown == (f"- HTML: {page}" in markdown.splitlines())
+        assert shown != (f"giraffe report {directory} --html" in out)
+        return shown
+
+    async def downloaded() -> bytes:
+        app = create_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
+                response = await client.get(f"/api/runs/{directory.name}/report.html")
+        assert response.status_code == 200
+        return response.content
+
+    assert write_report_html(directory).status == WRITTEN
+    assert html_run_id(page) == run_id  # the export names its run like every Giraffe page
+    os.utime(page, (1, 1))  # older than report.json, same report: still current
+    assert is_current(directory) and companion_html(json_path) == page and listed()
+    exported = page.read_bytes()
+    assert await downloaded() == exported  # served as saved, not rendered again
+    json_path.write_bytes(json_path.read_bytes() + b"\n")  # same run id and times can follow; the hash does not
+    assert not is_current(directory) and companion_html(json_path) is None and not listed()
+
+    # A page of the earlier renderer for this very run, newer than report.json.
+    legacy = f"<!doctype html><html><head><title>Giraffe — {run_id}</title></head><body>old page</body></html>"
+    page.write_text(legacy)
+    assert html_run_id(page) == run_id
+    assert not is_current(directory) and companion_html(json_path) is None and not listed()
+    regenerated = await downloaded()
+    assert b'<meta name="giraffe-export"' in regenerated and b"old page" not in regenerated
+    assert page.read_text() == legacy  # the download renders a copy; the folder's page is replaced by a writer
+    assert main(["report", str(directory), "--html"]) == 0
+    assert is_current(directory) and b"old page" not in page.read_bytes() and listed()
+
+
+def test_report_json_replaced_during_the_render_discards_the_page_silently(tmp_path):
+    """Competing writers (finding 3): the slower, older render never replaces the newer page."""
+    directory = saved_run(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(path, temporary):
+        result = report_html.render_file(path, temporary)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    outcome = {}
+    worker = threading.Thread(target=lambda: outcome.update(result=write_report_html(directory, render=slow)))
+    worker.start()
+    assert entered.wait(10)
+    compared = RunReport.model_validate_json((directory / "report.json").read_text())
+    compared.warnings.append("COMPARED-MARKER")
+    write_comparison_report(compared, directory, max_run_storage=0)
+    release.set()
+    worker.join()
+    assert outcome["result"].status == DISCARDED and outcome["result"].warning is None
+    assert not (directory / "report.html").exists()
+    assert not list(directory.glob("*.tmp"))
+    # The comparison's own writer exports the new report.
+    assert write_report_html(directory).status == WRITTEN
+    assert "COMPARED-MARKER" in json.dumps(page_payload((directory / "report.html").read_text())["detail"])
+    assert is_current(directory)
+
+
+def test_a_run_deleted_during_the_render_is_not_recreated(tmp_path):
+    """Cleanup during the write (finding 2): no ghost folder, no warning, no metadata."""
+    directory = saved_run(tmp_path)
+
+    def cleanup_during_render(path, temporary):
+        result = report_html.render_file(path, temporary)
+        deleted = apply_cleanup(tmp_path, [directory.name], active_id=None, older_than_days=1)
+        assert deleted["deleted"] == [directory.name]
+        return result
+
+    result = write_report_html(directory, render=cleanup_during_render)
+    assert result.status == DISCARDED and result.warning is None
+    assert not directory.exists()
+    record_html_warning(directory, "HTML report could not be saved: disk full; report.json is complete")
+    assert not directory.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_record_html_warning_appends_once_and_logs_failures(tmp_path, caplog, monkeypatch):
+    directory = saved_run(tmp_path)
+    record_html_warning(directory, "First warning.")
+    record_html_warning(directory, "First warning.")
+    record_html_warning(directory, None)
+    assert json.loads((directory / ".web.json").read_text())["error"] == "First warning."
+
+    def failing(*args, **kwargs):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(report_html, "update_metadata", failing)
+    record_html_warning(directory, "Second warning.")
+    assert "Could not record the report.html warning" in caplog.text
+
+
+def test_storage_limit_skips_with_one_warning_and_counts_both_files(tmp_path):
+    directory = saved_run(tmp_path)
+    json_size = (directory / "report.json").stat().st_size
+    probe = write_report_html(directory, output=tmp_path / "probe.html")
+    size = (tmp_path / "probe.html").stat().st_size
+    assert probe.status == WRITTEN
+    assert write_report_html(directory, max_run_storage=json_size + size).status == WRITTEN
+    skipped = write_report_html(directory, max_run_storage=json_size + size - 1)
+    assert skipped.status == SKIPPED and skipped.path is None
+    assert skipped.warning.startswith("HTML report skipped: report.html (") and skipped.warning.endswith("report.json is complete")
+    assert not (directory / "report.html").exists()
+    # An explicit output outside the folder is not part of the run's storage.
+    assert write_report_html(directory, max_run_storage=1, output=tmp_path / "elsewhere.html").status == WRITTEN
+
+
+def test_one_formatter_for_every_page_warning(tmp_path):
+    directory = tmp_path / "run"
+    assert report_html.html_warning(SKIPPED, directory=directory, detail=(2048, 1024)) == (
+        "HTML report skipped: report.html (2 KiB) would exceed the per-run storage limit (1 KiB); report.json is complete")
+    assert report_html.html_warning(FAILED, directory=directory, detail=OSError(28, "full")) == (
+        "HTML report could not be saved: disk full; report.json is complete")
+    assert report_html.html_warning(FAILED, directory=directory, detail=ValueError("x")) == (
+        "HTML report could not be generated (ValueError); report.json is complete")
+    assert report_html.html_warning(INTERRUPTED, directory=directory) == (
+        f"report.html not written (interrupted). Regenerate: giraffe report {display_path(directory)} --html")
+    assert report_html.html_warning(WRITTEN, directory=directory) is None
+
+
+def test_the_child_render_reports_the_original_error(tmp_path):
+    from scripts.measure_storage import synthetic_report
+
+    directory = tmp_path / "saved"
+    write_report(synthetic_report(2, 10, "all"), directory)
+    raw = json.loads((directory / "report.json").read_text())
+    next(iter(raw["inputs"].values()))[0]["content"] = "changed evidence"
+    (directory / "report.json").write_text(json.dumps(raw))
+    result = write_report_html(directory, isolate=True)
+    assert result.status == FAILED and "SHA-256 mismatch" in result.detail
+    assert result.warning == "HTML report could not be generated (ValidationError); report.json is complete"
+    assert not list(directory.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("home_relative", [True, False])
+def test_commands_and_paths_hide_the_home_folder_and_still_run_in_bash(tmp_path, monkeypatch, home_relative):
+    home = tmp_path / "home" / "someone"
+    parent = home / "my runs" if home_relative else tmp_path / "outside"
+    directory = saved_run(parent, "run 'a'")
+    monkeypatch.setenv("HOME", str(home))
+    shown = display_path(directory)
+    if home_relative:
+        assert shown == "~/" + "'my runs/run '\"'\"'a'\"'\"''" and "someone" not in shown
+    else:
+        assert shown.startswith("'/") and str(directory) in shown.replace("'\"'\"'", "'")
+    assert write_report_html(directory).status == WRITTEN
+    payload = page_payload((directory / "report.html").read_text())
+    if home_relative:
+        assert "someone" not in json.dumps(payload["next_run"]) + json.dumps(payload["meta"])
+    expanded = subprocess.run(["bash", "-c", f"printf %s {shown}"], capture_output=True, text=True,
+                              env={**os.environ, "HOME": str(home)}).stdout
+    assert Path(expanded).resolve() == directory.resolve()
+    assert payload["next_run"]["from"] == f"giraffe run --from {shown}"
+
+
+def test_the_ui_server_never_renders_report_html_in_its_own_process(tmp_path, monkeypatch):
+    """Finding 1: post-run, comparison and download pages are rendered by a child process."""
+    from tests.test_web import config, report as web_report, saved_comparison_fixture
+
+    def in_server(*args, **kwargs):
+        raise AssertionError("report.html rendered inside the UI server")
+
+    async def runner(configuration, **kwargs):
+        return web_report(configuration)
+
+    monkeypatch.setattr("giraffe.web.run_suite", runner)
+    monkeypatch.setattr(report_html, "render_file", in_server)
+    pids = []
+    child = report_html._render_in_child
+
+    def recording(directory, temporary, *group):
+        value = child(directory, temporary, *group)
+        pids.append(value)
+        return value
+
+    monkeypatch.setattr(report_html, "_render_in_child", recording)
+
+    async def scenario():
+        app = create_app(tmp_path, min_free_disk=0)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
+                identifier = (await client.post("/api/runs", json={"config": config()})).json()["id"]
+                for _ in range(1000):
+                    if (tmp_path / identifier / "report.html").is_file():
+                        break
+                    await asyncio.sleep(0.01)
+                assert is_current(tmp_path / identifier)
+                (tmp_path / identifier / "report.html").unlink()
+                download = await client.get(f"/api/runs/{identifier}/report.html")
+                assert download.status_code == 200 and b'name="giraffe-export"' in download.content
+                baseline = (await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})).json()
+                compared = await client.post("/api/runs/after/compare", json={"baseline_id": baseline["id"]})
+                assert compared.status_code == 200 and compared.json()["warning"] is None
+                assert is_current(tmp_path / "after")
+        return identifier
+
+    saved_comparison_fixture(tmp_path, "before")
+    saved_comparison_fixture(tmp_path, "after")
+    asyncio.run(scenario())
+    assert len(pids) == 3  # The finished run's page, the download and the comparison's page, all from the child.
+
+
+def test_cli_ctrl_c_during_the_render_skips_only_the_page(tmp_path, monkeypatch, capsys, local_tokenizer):
+    """Finding 6: the verdict and exit code stay; one warning says how to regenerate."""
+    from giraffe.cli import main
+    from tests.test_storage_cli_regressions import report, run_arguments
+
+    async def run(config, **kwargs):
+        return report("pass")
+
+    def interrupted(directory, temporary):
+        os.kill(os.getpid(), signal.SIGINT)
+        raise AssertionError("SIGINT did not stop the render")
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    monkeypatch.setattr(report_html, "render_file", interrupted)
+    directory = tmp_path / "one"
+    assert main(run_arguments(directory)) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["outcome"] == "pass" and output["report_paths"]["html"] is None
+    expected = f"report.html not written (interrupted). Regenerate: giraffe report {display_path(directory)} --html"
+    assert output["warnings"].count(expected) == 1
+    assert not (directory / "report.html").exists() and not list(directory.glob("*.tmp"))
+    assert json.loads((directory / "report.json").read_text())["overall"] == "pass"
+
+
+def test_cli_prints_the_page_stage_and_cleans_up_after_the_page(tmp_path, monkeypatch, capsys, local_tokenizer):
+    """Finding 5: automatic cleanup sees report.html, so its size counts."""
+    from giraffe.cli import main
+    import giraffe.storage
+    from tests.test_storage_cli_regressions import report, run_arguments
+
+    async def run(config, **kwargs):
+        return report("pass")
+
+    seen = []
+    original = giraffe.storage.automatic_cleanup
+
+    def cleanup(root, policy, *, active_id, **kwargs):
+        seen.append((Path(root) / active_id / "report.html").is_file())
+        return original(root, policy, active_id=active_id, **kwargs)
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    monkeypatch.setattr(giraffe.storage, "automatic_cleanup", cleanup)
+    directory = tmp_path / "one"
+    arguments = [argument for argument in run_arguments(directory) if argument not in {"--output-format", "json"}]
+    assert main([*arguments, "--runs-dir", str(tmp_path), "--auto-cleanup-keep-latest", "5"]) == 0
+    assert seen == [True]
+    err = capsys.readouterr().err
+    assert len(re.findall(r"^ +\S+  Writing report\.html$", err, re.M)) == 1  # a stage line like the others
+    assert json.loads((directory / ".web.json").read_text())["auto_cleanup"]["deleted"] == []
+
+
+# --- Round 2: render slots, child lifetime, the folder file lock -------------------------------
+
+def test_a_folder_deleted_before_the_render_starts_is_not_recreated(tmp_path):
+    """The writer cannot create its temporary file: discarded, no warning, no folder."""
+    directory = saved_run(tmp_path)
+    shutil.rmtree(directory)
+    result = write_report_html(directory)
+    assert result.status == DISCARDED and result.warning is None
+    assert not directory.exists() and list(tmp_path.iterdir()) == []
+
+
+def test_a_copy_waiting_for_a_render_serves_the_page_that_render_saved(tmp_path):
+    """A download behind another writer of the same run does not render it a second time."""
+    directory = saved_run(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    renders = []
+
+    def slow(path, temporary):
+        renders.append(path)
+        result = report_html.render_file(path, temporary)
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    writer = threading.Thread(target=lambda: write_report_html(directory, render=slow))
+    writer.start()
+    assert entered.wait(10)
+    copied = {}
+    download = threading.Thread(target=lambda: copied.update(
+        result=write_report_html(directory, output=tmp_path / "download.html", render=slow, reuse_current=True)))
+    download.start()
+    download.join(0.5)
+    assert download.is_alive()  # It waits for the render slot.
+    release.set()
+    writer.join(10)
+    download.join(10)
+    assert len(renders) == 1
+    assert copied["result"].status == WRITTEN
+    assert (tmp_path / "download.html").read_bytes() == (directory / "report.html").read_bytes()
+
+
+async def test_a_long_render_holds_up_no_other_run_cleanup_or_comparison(tmp_path, monkeypatch):
+    """While one run's page renders, another run's saved page, cleanup and a comparison go ahead."""
+    from tests.test_web import browser, saved_comparison_fixture
+
+    big = saved_run(tmp_path, "big")
+    small = saved_run(tmp_path, "small")
+    assert write_report_html(small).status == WRITTEN
+    saved_comparison_fixture(tmp_path, "before")
+    saved_comparison_fixture(tmp_path, "after")
+    entered, release = threading.Event(), threading.Event()
+    renders = []
+    child = report_html._render_in_child
+
+    def render(source, temporary, *group):
+        renders.append(source.parent.name)
+        if source.parent == big:
+            entered.set()
+            assert release.wait(20)
+        return child(source, temporary, *group)
+
+    monkeypatch.setattr(report_html, "_render_in_child", render)
+    async with browser(tmp_path) as client:
+        baseline = (await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})).json()
+        rendering = asyncio.create_task(client.get("/api/runs/big/report.html"))
+        assert await asyncio.to_thread(entered.wait, 10)
+        comparing = asyncio.create_task(client.post("/api/runs/after/compare", json={"baseline_id": baseline["id"]}))
+        await asyncio.sleep(0.5)  # The comparison saves report.json, then waits for a render slot for its page.
+        current = await asyncio.wait_for(client.get("/api/runs/small/report.html"), 2)
+        assert current.status_code == 200 and current.content == (small / "report.html").read_bytes()
+        assert (await asyncio.wait_for(client.post("/api/storage/cleanup", json={"ids": []}), 2)).status_code == 200
+        assert not comparing.done()
+        release.set()
+        assert (await comparing).status_code == 200
+        assert (await rendering).status_code == 200
+    assert renders == ["big", "after"]  # The small run's current page was copied, not rendered.
+
+
+def test_a_child_render_that_runs_too_long_is_stopped_and_leaves_no_page(tmp_path, monkeypatch):
+    directory = saved_run(tmp_path)
+    monkeypatch.setattr(report_html, "RENDER_TIMEOUT_SECONDS", 0.01)
+    started = []
+    start = report_html.ChildRenders._start
+
+    def recorded(self, *args, **kwargs):
+        started.append(start(self, *args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(report_html.ChildRenders, "_start", recorded)
+    outcome = {}
+    worker = threading.Thread(target=lambda: outcome.update(result=write_report_html(directory, isolate=True)))
+    worker.start()
+    worker.join(30)
+    assert not worker.is_alive()
+    result = outcome["result"]
+    assert result.status == INTERRUPTED
+    assert result.warning.startswith("report.html not written: rendering took longer than ")
+    assert result.warning.endswith(f". Regenerate: giraffe report {display_path(directory)} --html")
+    assert started and started[0].poll() is not None
+    assert not (directory / "report.html").exists() and not list(directory.glob("report.html.*.tmp"))
+
+
+def test_every_interruption_has_one_warning_and_none_is_a_failure(tmp_path):
+    directory = tmp_path / "run"
+    regenerate = f"Regenerate: giraffe report {display_path(directory)} --html"
+    assert report_html.RENDER_TIMEOUT_SECONDS == 15 * 60
+    assert report_html.html_warning(INTERRUPTED, directory=directory, detail=report_html.TIMED_OUT) == (
+        f"report.html not written: rendering took longer than 15 minutes. {regenerate}")
+    assert report_html.html_warning(INTERRUPTED, directory=directory, detail=report_html.SERVER_STOPPED) == (
+        f"report.html not written: the UI server stopped. {regenerate}")
+    # One wording for an interruption, whoever stopped the render: Ctrl-C in the CLI, or a killed child (P3-1).
+    for interruption in (None, report_html.KILLED):
+        assert report_html.html_warning(INTERRUPTED, directory=directory, detail=interruption) == (
+            f"report.html not written (interrupted). {regenerate}")
+
+
+def test_a_killed_child_render_is_an_interruption_not_a_failure(tmp_path, monkeypatch):
+    directory = saved_run(tmp_path)
+    start = report_html.ChildRenders._start
+
+    def killed(self, *args, **kwargs):
+        process = start(self, *args, **kwargs)
+        os.kill(process.pid, signal.SIGKILL)
+        return process
+
+    monkeypatch.setattr(report_html.ChildRenders, "_start", killed)
+    result = write_report_html(directory, isolate=True)
+    assert result.status == INTERRUPTED
+    assert result.warning == f"report.html not written (interrupted). Regenerate: giraffe report {display_path(directory)} --html"
+    assert not (directory / "report.html").exists() and not list(directory.glob("report.html.*.tmp"))
+
+
+def _children_of(pid: int) -> list[int]:
+    listed = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()
+    return [int(value) for value in listed]
+
+
+def _exited(pid: int, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.skipif(shutil.which("pgrep") is None, reason="needs pgrep to find the child render")
+def test_the_child_render_has_its_own_session_and_exits_when_its_parent_dies(tmp_path):
+    """A terminal Ctrl-C reaches only the server; a server that dies takes its renders with it."""
+    directory = saved_run(tmp_path)
+    (directory / "report.json").unlink()
+    os.mkfifo(directory / "report.json")  # The child render blocks reading it.
+    parent = subprocess.Popen([sys.executable, "-c", "import sys; from pathlib import Path; "
+                               "from giraffe.report_html import write_report_html; "
+                               "write_report_html(Path(sys.argv[1]), isolate=True)", str(directory)])
+    child = None
+    try:
+        deadline = time.monotonic() + 20
+        while child is None and time.monotonic() < deadline:
+            children = _children_of(parent.pid)
+            child = children[0] if children else None
+            time.sleep(0.05)
+        assert child is not None
+        assert os.getsid(child) == child != os.getsid(0)
+        parent.kill()
+        parent.wait(10)
+        assert _exited(child, 10)
+    finally:
+        parent.kill()
+        if child is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child, signal.SIGKILL)
+
+
+async def test_shutdown_waits_briefly_for_page_renders_then_stops_them(tmp_path, monkeypatch):
+    """The server waits a short grace period for a page, then stops its render and records why."""
+    import giraffe.web as web
+    from tests.test_web import config, report as web_report
+
+    async def runner(configuration, **kwargs):
+        return web_report(configuration)
+
+    monkeypatch.setattr(web, "run_suite", runner)
+    monkeypatch.setattr(web, "_SHUTDOWN_RENDER_SECONDS", 0.5)
+    monkeypatch.setattr(report_html, "RENDER_TIMEOUT_SECONDS", 20)
+    started = []
+    start = report_html.ChildRenders._start
+
+    def stalled(self, *args, **kwargs):
+        process = start(self, *args, **kwargs)
+        os.kill(process.pid, signal.SIGSTOP)  # A render that would not finish on its own.
+        started.append(process)
+        return process
+
+    monkeypatch.setattr(report_html.ChildRenders, "_start", stalled)
+    app = create_app(tmp_path, min_free_disk=0, auto_cleanup={"older_than_days": 3650})
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
+            identifier = (await client.post("/api/runs", json={"config": config()})).json()["id"]
+            for _ in range(1000):
+                if started:
+                    break
+                await asyncio.sleep(0.01)
+            assert started
+        stopping = time.monotonic()
+    waited = time.monotonic() - stopping
+    # No await since the server stopped: everything below was finished during shutdown.
+    meta = json.loads((tmp_path / identifier / ".web.json").read_text())
+    directory = tmp_path / identifier
+    assert 0.5 <= waited < 10
+    assert started[0].poll() is not None
+    assert f"report.html not written: the UI server stopped. Regenerate: giraffe report {display_path(directory)} --html" in meta["error"]
+    assert meta["auto_cleanup"]["deleted"] == []  # The page's task finished, cleanup included.
+    assert not (directory / "report.html").exists() and not list(directory.glob("report.html.*.tmp"))
+
+
+def test_abandoned_page_temporaries_are_removed_by_cleanup_and_at_ui_start(tmp_path):
+    from fastapi.testclient import TestClient
+
+    hour_ago = time.time() - 3601
+    folders = {}
+    for root in ("cleaned", "served"):
+        directory = saved_run(tmp_path / root)
+        old, recent = directory / "report.html.abandoned.tmp", directory / "report.html.writing.tmp"
+        old.write_text("partial page")
+        recent.write_text("partial page")
+        os.utime(old, (hour_ago, hour_ago))
+        folders[root] = (directory, old, recent)
+    apply_cleanup(tmp_path / "cleaned", [], older_than_days=3650)
+    directory, old, recent = folders["cleaned"]
+    assert directory.is_dir() and not old.exists() and recent.exists()
+    directory, old, recent = folders["served"]
+    with TestClient(create_app(tmp_path / "served"), base_url="http://127.0.0.1:8787") as client:
+        assert not old.exists() and recent.exists()
+        # A temporary file is never a report.
+        page = client.get(f"/api/runs/{directory.name}/report.html")
+        assert page.status_code == 200 and b"partial page" not in page.content
+        assert b'name="giraffe-export"' in page.content
+
+
+def test_report_json_is_hashed_in_chunks_never_read_whole_for_the_hash(tmp_path, monkeypatch):
+    directory = saved_run(tmp_path)
+    prerendered = tmp_path / "prerendered.html"
+    rendered = report_html.render_file(directory / "report.json", prerendered)
+
+    def render(source, temporary):
+        shutil.copyfile(prerendered, temporary)
+        return rendered
+
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def guarded(reader):
+        def read(self, *args, **kwargs):
+            assert self.name != "report.json", "report.json read whole to hash it"
+            return reader(self, *args, **kwargs)
+        return read
+
+    monkeypatch.setattr(Path, "read_bytes", guarded(read_bytes))
+    monkeypatch.setattr(Path, "read_text", guarded(read_text))
+    assert write_report_html(directory, render=render).status == WRITTEN
+    assert is_current(directory)
+
+
+def test_a_failed_page_download_is_a_500_with_its_reason_and_a_logged_warning(tmp_path, monkeypatch, caplog):
+    from fastapi.testclient import TestClient
+
+    directory = saved_run(tmp_path)
+
+    def failing(source, temporary, *group):
+        raise report_html.RenderFailed("MemoryError", "")
+
+    monkeypatch.setattr(report_html, "_render_in_child", failing)
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        with caplog.at_level(logging.WARNING, logger="giraffe.web"):
+            response = client.get(f"/api/runs/{directory.name}/report.html")
+        assert response.status_code == 500
+        assert response.json() == {"detail": "The HTML report could not be generated: MemoryError."}
+        logged = [record for record in caplog.records if record.name == "giraffe.web" and record.levelno == logging.WARNING]
+        assert logged and isinstance(logged[-1].exc_info[1], report_html.RenderFailed)
+        (directory / "report.json").unlink()
+        assert client.get(f"/api/runs/{directory.name}/report.html").status_code == 404
+
+
+def _hold_folder_lock(directory: Path) -> subprocess.Popen:
+    holder = subprocess.Popen([sys.executable, "-c", "import sys\nfrom giraffe.storage import run_folder_lock\n"
+                               "with run_folder_lock(sys.argv[1]):\n print('locked', flush=True)\n sys.stdin.read()",
+                               str(directory)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == "locked"
+    return holder
+
+
+def _waits_for_the_other_process(directory: Path, write, *, while_waiting=lambda: None) -> None:
+    holder = _hold_folder_lock(directory)
+    done = threading.Event()
+    worker = threading.Thread(target=lambda: (write(), done.set()))
+    try:
+        worker.start()
+        assert not done.wait(1), "the writer did not wait for the folder lock another process holds"
+        while_waiting()
+    finally:
+        holder.stdin.close()
+        holder.wait(10)
+    assert done.wait(30)
+    worker.join()
+
+
+@pytest.mark.parametrize("writer", ["final report.json", "comparison", "page"])
+def test_every_report_writer_waits_for_the_folder_lock_of_another_process(tmp_path, writer):
+    directory = saved_run(tmp_path)
+    saved = RunReport.model_validate_json((directory / "report.json").read_text())
+    write = {"final report.json": lambda: write_report(saved, directory),
+             "comparison": lambda: write_comparison_report(saved, directory, max_run_storage=0),
+             "page": lambda: write_report_html(directory)}[writer]
+    _waits_for_the_other_process(directory, write)
+    if writer == "page":
+        assert is_current(directory)
+
+
+def test_recovery_waits_for_the_folder_lock_of_another_process(interrupted_cli_run, capsys):
+    from giraffe.cli import main
+
+    directory = interrupted_cli_run
+
+    def not_saved_yet():
+        assert not (directory / "report.json").exists()
+
+    _waits_for_the_other_process(directory, lambda: main(["report", str(directory)]), while_waiting=not_saved_yet)
+    assert RunReport.model_validate_json((directory / "report.json").read_text()).overall == "inconclusive"
+
+
+def test_the_folder_lock_never_creates_a_deleted_folder(tmp_path):
+    from giraffe.storage import run_folder_lock
+
+    with pytest.raises(FileNotFoundError):
+        with run_folder_lock(tmp_path / "deleted"):
+            pass
+    assert not (tmp_path / "deleted").exists()
+
+
+def test_the_lock_file_is_not_storage_and_goes_with_its_run(tmp_path):
+    from giraffe.storage import RUN_LOCK_FILE, cleanup_plan, run_size
+
+    directory = saved_run(tmp_path)
+    lock = directory / RUN_LOCK_FILE
+    assert lock.is_file()
+    lock.write_text("x")  # Holds nothing; even with content it is not run data.
+    assert run_size(directory) == sum(path.stat().st_size for path in directory.iterdir() if path != lock)
+    plan = cleanup_plan(tmp_path, older_than_days=0)
+    assert [row["id"] for row in plan["candidates"]] == [directory.name]
+    assert apply_cleanup(tmp_path, [directory.name], older_than_days=0)["deleted"] == [directory.name]
+    assert not directory.exists()
+
+
+def test_a_page_rendered_for_a_replaced_report_never_removes_the_newer_page(tmp_path):
+    """The storage limit is checked only for the report.json the page was rendered from."""
+    directory = saved_run(tmp_path)
+
+    def newer_page_during_render(path, temporary):
+        result = report_html.render_file(path, temporary)
+        compared = RunReport.model_validate_json(path.read_text())
+        compared.warnings.append("NEWER-REPORT")
+        write_comparison_report(compared, directory, max_run_storage=0)
+        newer = tmp_path / "newer.html"  # Another process's writer saves the newer report's page.
+        report_html.render_file(path, newer)
+        newer.replace(directory / "report.html")
+        return result
+
+    result = write_report_html(directory, max_run_storage=1, render=newer_page_during_render)
+    assert result.status == DISCARDED and result.warning is None
+    assert is_current(directory)
+    assert "NEWER-REPORT" in json.dumps(page_payload((directory / "report.html").read_text())["detail"])
+
+
+def test_giraffe_report_uses_the_storage_limit_the_run_was_saved_with(tmp_path, capsys):
+    from giraffe.cli import main
+
+    directory = tmp_path / "limited"
+    write_report(tiny_report(), directory, max_run_storage=200_000)
+    assert json.loads((directory / "report.json").read_text())["manifest"]["storage"]["limit_bytes"] == 200_000
+    assert main(["report", str(directory), "--html"]) == 0
+    assert "would exceed the per-run storage limit (195.3 KiB)" in " ".join(capsys.readouterr().err.split())
+    assert not (directory / "report.html").exists()
+    # A report without a recorded limit uses the default limit.
+    raw = json.loads((directory / "report.json").read_text())
+    del raw["manifest"]["storage"]
+    (directory / "report.json").write_text(json.dumps(raw))
+    assert main(["report", str(directory), "--html"]) == 0
+    assert is_current(directory)
+
+
+async def test_a_server_started_again_renders_pages_again(tmp_path):
+    """Stopping renders at shutdown applies to that server lifetime only."""
+    directory = saved_run(tmp_path)
+    app = create_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        pass
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
+            page = await client.get(f"/api/runs/{directory.name}/report.html")
+    assert page.status_code == 200 and b'name="giraffe-export"' in page.content
+
+
+_SLOW_CHILD_UI = """\
+import sys
+from giraffe import report_html
+from giraffe.cli import main
+# Every page render runs (and keeps watching its stdin) for ten minutes.
+report_html._CHILD_PROGRAM = report_html._CHILD_PROGRAM.replace(
+    "from pathlib import Path\\n", "import time; time.sleep(600)\\nfrom pathlib import Path\\n", 1)
+raise SystemExit(main(["ui", "--no-browser", "--runs-dir", sys.argv[1], "--port", sys.argv[2]]))
+"""
+
+
+def test_ui_shutdown_is_bounded_with_a_download_render_in_flight(tmp_path):
+    """P3-2: Ctrl-C stops `giraffe ui` within the HTTP shutdown bound while a download is rendering;
+    the render's child process does not outlive the server."""
+    import socket
+    from giraffe.web import HTTP_SHUTDOWN_SECONDS
+
+    assert HTTP_SHUTDOWN_SECONDS == 10
+    directory = saved_run(tmp_path)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = subprocess.Popen([sys.executable, "-c", _SLOW_CHILD_UI, str(tmp_path), str(port)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        token = re.search(r"token=(\S+)", server.stdout.readline()).group(1)
+        result = {}
+
+        def download():
+            try:
+                result["response"] = httpx.get(f"http://127.0.0.1:{port}/api/runs/{directory.name}/report.html",
+                                               headers={"X-Giraffe-Token": token}, timeout=120)
+            except httpx.HTTPError as error:
+                result["error"] = error
+
+        client = threading.Thread(target=download, daemon=True)
+        client.start()
+        deadline = time.monotonic() + 30
+        while not (children := _children_of(server.pid)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert children, "the download did not start a child render"
+        stopping = time.monotonic()
+        server.send_signal(signal.SIGINT)
+        server.wait(timeout=HTTP_SHUTDOWN_SECONDS + 15)
+        assert time.monotonic() - stopping < HTTP_SHUTDOWN_SECONDS + 10
+        assert all(_exited(pid, 5) for pid in children)  # stopped, or gone with its parent via its stdin watch
+        client.join(10)
+        assert "response" not in result or result["response"].status_code != 200
+        assert not (directory / "report.html").exists() and not list(directory.glob("report.html.*.tmp"))
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()

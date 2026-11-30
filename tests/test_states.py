@@ -198,7 +198,7 @@ def test_describe():
 def test_javascript_run_state_vocabulary(name):
     expected = json.dumps(sorted(getattr(states, name)))
     assertions = f"assert.deepEqual([...{name}].sort(),{expected});"
-    run_browser_script(f"const page=browser();page.run({json.dumps(assertions)});")
+    run_browser_script(f"const page=await browser();page.run({json.dumps(assertions)});")
 
 
 def test_scale_down_phase_vocabulary():
@@ -287,13 +287,11 @@ def test_only_interrupted_runs_with_pending_evidence_are_recoverable(state, repo
 
 def test_metric_availability_vocabulary_is_shared_and_described():
     from giraffe.availability import CAUSES
-    from giraffe.performance_html import STATES
 
     description = states.describe()
     assert states.UNAVAILABLE_CAUSES == CAUSES
     assert description["unavailable_causes"] == list(CAUSES)
     assert description["metric_states"] == list(states.METRIC_STATES)
-    assert set(STATES) == set(states.METRIC_STATES) - {"measured", "estimated"}
     json.dumps(capabilities(), allow_nan=False)
 
 

@@ -23,16 +23,15 @@ def run_browser_script(script):
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
-const source=appSource();
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const defaults=CONFIG;
 const storage=new Map();
-function browser(config=defaults,hash='#new'){
+async function browser(config=defaults,hash='#new'){
   const nodes={},listeners={},windowListeners={},paths=[];
   for(const id of ['main','connection-error','suite-version','runner-location','active-run-link','run-count','nav-runs','nav-new','breadcrumb']){
     nodes['#'+id]={innerHTML:'',textContent:'',classList:{toggle(){}},setAttribute(){},querySelectorAll:()=>[]};
   }
-  const context={assert,structuredClone,...appModules,nodes,listeners,windowListeners,paths,
+  const context={assert,structuredClone,nodes,listeners,windowListeners,paths,
     location:{hash},setTimeout(){},clearTimeout(){},
     sessionStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     document:{body:{dataset:{}},querySelector:q=>nodes[q]||null,querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},
@@ -44,9 +43,9 @@ function browser(config=defaults,hash='#new'){
         {id:decodeURIComponent(path.slice('/api/runs/'.length)),state:'completed',report:{run_id:'suite-run',overall:'inconclusive',checks:[],requests:[],manifest:{config}}};
       return {ok:true,json:async()=>body};
     }};
-  vm.createContext(context);
-  vm.runInContext(source+`\ninitReticulate=()=>{};renderNew=()=>{nodes['#main'].innerHTML='New run: '+state.config.targets[0].url;};`,context);
-  return {...context,run:script=>vm.runInContext(script,context)};
+  const app=await loadApp(context);
+  app.run(`initReticulate=()=>{};renderNew=()=>{nodes['#main'].innerHTML='New run: '+state.config.targets[0].url;};`);
+  return {...context,run:app.run};
 }
 """.replace("FORM_PATH", json.dumps((STATIC / "form-config.mjs").as_uri())).replace(
         "APP_PATH", json.dumps(str(STATIC / "app.js"))).replace("CONFIG", json.dumps(config))
@@ -57,7 +56,7 @@ function browser(config=defaults,hash='#new'){
 
 def test_archived_run_only_watches_known_active_run_without_replacing_report():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   let callback;schedulePoll=fn=>{callback=fn;};
@@ -76,7 +75,7 @@ await page.run(`
 
 def test_live_detail_starts_delta_poll_after_minimum_delay_and_idle_archive_has_no_timer():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   const delays=[];schedulePoll=(fn,version,delay)=>delays.push([fn,delay]);
@@ -92,7 +91,7 @@ await page.run(`
 
 def test_enter_in_connection_fields_uses_connect_and_respects_disabled_button():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
 let connected=0,prevented=0,launched=0;
@@ -114,7 +113,7 @@ listeners.keydown({...event('model'),isComposing:true});assert.equal(connected,2
 
 def test_live_mosaic_paging_pauses_follow_and_returning_to_live_resumes_it():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
 state.detail={id:'live',state:'running',config:state.config,
@@ -139,7 +138,7 @@ assert.equal(runViewState.mosaicFollow,true);assert.equal(runViewState.mosaicPag
 
 def test_live_mosaic_controls_keep_following_after_programmatic_focus():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
 const spots={};
@@ -180,7 +179,7 @@ for(const action of ['mosaic-live','mosaic-next','mosaic-prev']){
 
 def test_live_mosaic_poll_preserves_keyboard_inspection_and_page_at_run_end():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
 state.detail={id:'live',state:'running',config:{...state.config,max_requests:600},
@@ -216,30 +215,30 @@ assert.doesNotMatch(nodes['#main'].innerHTML,/mosaic-live|Following live/);
 
 def test_bootstrap_defaults_scope_remembered_form_drafts_across_reloads():
     run_browser_script(r"""
-const first=browser();await first.run('init()');
+const first=await browser();await first.run('init()');
 first.run(`
 nodes['#new-run-form']={elements:{baseline_id:{value:''},mode:{value:'normal'},restart_target:{value:''}}};
 readForm=()=>({config:{...state.config,targets:[{...state.config.targets[0],url:'invalid stale address',model:'draft-model'}]}});
 windowListeners.pagehide();
 `);
 assert(storage.size>0);
-const reload=browser();await reload.run('init()');
+const reload=await browser();await reload.run('init()');
 assert.match(reload.nodes['#main'].innerHTML,/invalid stale address/);
 assert.equal(reload.run('state.config.targets[0].model'),'draft-model');
 // Object key order is immaterial; changed server defaults take precedence.
 const reordered=Object.fromEntries(Object.entries(defaults).reverse());
-const same=browser(reordered);await same.run('init()');
+const same=await browser(reordered);await same.run('init()');
 assert.match(same.nodes['#main'].innerHTML,/invalid stale address/);
 const changed=structuredClone(defaults);changed.targets[0].url='http://localhost:9000/v1';
-const fresh=browser(changed);await fresh.run('init()');
+const fresh=await browser(changed);await fresh.run('init()');
 assert.match(fresh.nodes['#main'].innerHTML,/http:\/\/localhost:9000\/v1/);
 assert.equal(fresh.run('state.config.targets[0].model'),'test-model');
 // Storage failures and malformed drafts must leave server defaults usable.
 fresh.run('windowListeners.pagehide()');
 for(const key of storage.keys())storage.set(key,'{broken');
-const malformed=browser(changed);await malformed.run('init()');
+const malformed=await browser(changed);await malformed.run('init()');
 assert.match(malformed.nodes['#main'].innerHTML,/localhost:9000/);
-const blocked=browser();blocked.sessionStorage.getItem=()=>{throw Error('blocked');};
+const blocked=await browser();blocked.sessionStorage.getItem=()=>{throw Error('blocked');};
 blocked.sessionStorage.setItem=()=>{throw Error('blocked');};
 await blocked.run('init()');assert.match(blocked.nodes['#main'].innerHTML,/localhost:8000/);
 blocked.run('windowListeners.pagehide()');
@@ -248,15 +247,15 @@ blocked.run('windowListeners.pagehide()');
 
 def test_initial_and_changed_hash_load_run_details_without_waiting_for_history():
     run_browser_script(r"""
-const page=browser(defaults,'#runs/saved%20run');
-page.run(`var fetchBefore=fetch;fetch=async(path,...args)=>path==='/api/runs'?new Promise(()=>{}):fetchBefore(path,...args);`);
+const page=await browser(defaults,'#runs/saved%20run');
+page.run(`globalThis.fetchBefore=fetch;fetch=async(path,...args)=>path==='/api/runs'?new Promise(()=>{}):fetchBefore(path,...args);`);
 await Promise.race([page.run('init()'),new Promise((_,reject)=>setTimeout(()=>reject(Error('Detail waited for Runs history')),2000))]);
 assert(page.paths.includes('/api/runs/saved%20run'));
 assert.match(page.nodes['#main'].innerHTML,/suite-run/);
 page.location.hash='#runs/next';await page.windowListeners.hashchange();
 assert(page.paths.includes('/api/runs/next'));assert.equal(page.run('state.detail.id'),'next');
 // A stale response must not replace the page selected by a newer hash.
-page.run(`var originalApi=api,finishOld;api=path=>path==='/api/runs/old'?new Promise(resolve=>finishOld=resolve):originalApi(path);`);
+page.run(`globalThis.originalApi=api;api=path=>path==='/api/runs/old'?new Promise(resolve=>globalThis.finishOld=resolve):originalApi(path);`);
 page.location.hash='#runs/old';const old=page.windowListeners.hashchange();
 page.location.hash='#runs/new';await page.windowListeners.hashchange();
 page.run(`finishOld({id:'old',state:'error',error:'Old response'});`);await old;
@@ -266,8 +265,8 @@ assert.equal(page.run('state.detail.id'),'new');
 
 def test_hash_changes_during_bootstrap_wait_for_config_then_open_latest_run():
     run_browser_script(r"""
-const page=browser(defaults,'#new');
-page.run(`var originalFetch=fetch,finishBootstrap;fetch=path=>path==='/api/bootstrap'?new Promise(resolve=>finishBootstrap=resolve):originalFetch(path);`);
+const page=await browser(defaults,'#new');
+page.run(`globalThis.originalFetch=fetch;fetch=path=>path==='/api/bootstrap'?new Promise(resolve=>globalThis.finishBootstrap=resolve):originalFetch(path);`);
 const initializing=page.run('init()');
 page.location.hash='#runs/latest';await page.windowListeners.hashchange();
 assert(!page.paths.includes('/api/runs/latest'));
@@ -279,8 +278,8 @@ assert.match(page.nodes['#main'].innerHTML,/suite-run/);
 
 def test_unknown_run_has_clear_state_and_link_back_without_hiding_server_errors():
     run_browser_script(r"""
-const page=browser(defaults,'#runs/missing');
-page.run(`var originalFetch=fetch;fetch=async(path,...args)=>path.startsWith('/api/runs/')?{ok:false,status:404,json:async()=>({detail:'Not Found'})}:originalFetch(path,...args);`);
+const page=await browser(defaults,'#runs/missing');
+page.run(`globalThis.originalFetch=fetch;fetch=async(path,...args)=>path.startsWith('/api/runs/')?{ok:false,status:404,json:async()=>({detail:'Not Found'})}:originalFetch(path,...args);`);
 await page.run('init()');
 assert.match(page.nodes['#main'].innerHTML,/<h1>Run not found<\/h1>/);
 assert.match(page.nodes['#main'].innerHTML,/href="#runs"/);
@@ -293,7 +292,7 @@ assert.match(page.nodes['#main'].innerHTML,/Disk unavailable/);
 
 def test_suite_label_and_validation_errors_are_readable_at_api_boundary():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 assert.equal(page.nodes['#suite-version'].textContent,'suite 0.3.0');
 assert.match(fs.readFileSync(INDEX_PATH,'utf8'),/id="suite-version">suite/);
 await page.run(`
@@ -312,7 +311,7 @@ await assert.rejects(api('/api/config/validate'),error=>error.message==='targets
 
 def test_run_summary_heads_connection_failures_without_capacity_wording():
     run_browser_script(r"""
-const page=browser(defaults,'#runs/connection-failure');await page.run('init()');
+const page=await browser(defaults,'#runs/connection-failure');await page.run('init()');
 page.run(`
 const report=state.detail.report;
 report.checks=[{id:'capacity',title:'Capacity',target:'local',status:'inconclusive',required:true,

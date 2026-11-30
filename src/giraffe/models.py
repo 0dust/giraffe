@@ -1206,6 +1206,15 @@ def migrate_concurrent_load(value):
 
 
 
+def migrated_values(values):
+    """Apply every saved-configuration migration: (values, notes, warnings)."""
+    values, limit_notes = migrate_run_limits(values)
+    values, load_notes, warnings = migrate_concurrent_load(values)
+    values, combined_notes, combined_warnings = migrate_load_test(values)
+    return values, limit_notes + load_notes + combined_notes, merge_migration_warnings(warnings, combined_warnings)
+
+
+
 class SessionDistribution(Model):
     """A finite distribution; omitted weights give every value equal probability."""
 

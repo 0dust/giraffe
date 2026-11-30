@@ -4,7 +4,6 @@ import asyncio
 import json
 import shlex
 import time
-from html import unescape
 
 import pytest
 
@@ -34,21 +33,10 @@ def test_baseline_visibly_explains_grouped_and_confounded_deployment_changes(con
     value = deployment_comparison(confounded=confounded)
     diff = value.baseline["targets"][0]["configuration_diff"]
     assert diff["confounded"] is confounded
-    _, path = write_report(value, tmp_path, html=True)
+    write_report(value, tmp_path)
     saved = load_report(tmp_path)
     assert saved.baseline['targets'][0]['configuration_diff'] == diff
     assert reproduction_export(saved)['deployments']['local']['intended_change'] == diff['intended_change']
-    html = unescape(path.read_text())
-    section = html.split('<section id="baseline">', 1)[1].split('</section>', 1)[0]
-    assert f'Deployment change: {", ".join(FIELDS)}' in section
-    if confounded:
-        assert 'Confounded: multiple unrelated changes' in section
-        assert '(one intended change)' not in section
-    else:
-        assert '(one intended change)' in section
-        assert 'Confounded:' not in section
-    assert 'not evidence of causality' in section
-    assert '<script' not in html and 'data:application/json' not in html
 
 
 def launch_setting_comparison(mode, *, intended=None):
@@ -88,28 +76,27 @@ def launch_setting_comparison(mode, *, intended=None):
 
 @pytest.mark.parametrize("mode", ["speculation", "batching", "whole", "legacy", "unverified", "mixed", "legacy_redaction"])
 def test_launch_setting_results_survive_json_html_and_cli(mode, tmp_path, capsys):
-    from giraffe.cli import _print_result
 
     value = launch_setting_comparison(mode)
     diff = value.baseline["targets"][0]["configuration_diff"]
-    json_path, html_path = write_report(value, tmp_path, html=True)
+    json_path = write_report(value, tmp_path)
     assert load_report(tmp_path).baseline["targets"][0]["configuration_diff"] == diff
-    _print_result(value, json_path, html_path, {})
-    html, cli = unescape(html_path.read_text()), " ".join(capsys.readouterr().out.split())
-    for output in (html, cli):
-        if mode in {"whole", "legacy"}:
+    from giraffe.cli import _print_result
+    _print_result(value, json_path, None, {}, directory=tmp_path)
+    output = " ".join(capsys.readouterr().out.split())
+    if mode in {"whole", "legacy"}:
+        assert "additional changes within that field are not checked separately" in output
+    elif mode in {"unverified", "mixed", "legacy_redaction"}:
+        assert "Launch setting comparison unverified" in output
+        assert "redacted" in output
+        assert "(one intended change)" not in output
+        if mode == "mixed":
             assert "additional changes within that field are not checked separately" in output
-        elif mode in {"unverified", "mixed", "legacy_redaction"}:
-            assert "Launch setting comparison unverified" in output
-            assert "redacted" in output
-            assert "(one intended change)" not in output
-            if mode == "mixed":
-                assert "additional changes within that field are not checked separately" in output
-        elif mode == "batching":
-            assert "--max-num-seqs" in output and "additional change" in output
-            assert "16" in output and "32" in output
-        else:
-            assert "--speculative-config" in output and "intended" in output
+    elif mode == "batching":
+        assert "--max-num-seqs" in output and "additional change" in output
+        assert "16" in output and "32" in output
+    else:
+        assert "--speculative-config" in output and "intended" in output
     assert diff["confounded"] is (mode in {"batching", "unverified"})
 
 
@@ -149,7 +136,7 @@ async def saved_launch_evidence_comparison(tmp_path, mode):
         report.manifest["config"] = config.model_dump(mode="json")
         report.observations = {"targets": {"local": {"deployment": evidence}}}
         runs.append(report)
-    baseline_path, _ = write_report(runs[0], tmp_path / "baseline")
+    baseline_path = write_report(runs[0], tmp_path / "baseline")
     return compare_baseline(runs[1], load_report(baseline_path))
 
 
@@ -157,7 +144,7 @@ async def saved_launch_evidence_comparison(tmp_path, mode):
 async def test_saved_launch_evidence_controls_deployment_summary(tmp_path, mode):
     redacted, confounded = LAUNCH_EVIDENCE_CASES[mode]
     comparison = await saved_launch_evidence_comparison(tmp_path, mode)
-    json_path, html_path = write_report(comparison, tmp_path / "comparison", html=True)
+    json_path = write_report(comparison, tmp_path / "comparison")
     diff = json.loads(json_path.read_text())["baseline"]["targets"][0]["configuration_diff"]
     launch = next(row for row in diff["fields"] if row["field"] == LAUNCH_FIELD)
     old, new = [launch[side]["configured"]["value"] for side in ("baseline", "current")]
@@ -174,16 +161,7 @@ async def test_saved_launch_evidence_controls_deployment_summary(tmp_path, mode)
     assert diff["confounded"] is confounded
     launch_comparison = diff["launch_comparison"]
     assert launch_comparison["status"] == ("unverified" if redacted else "not_requested")
-    html = unescape(html_path.read_text())
-    section = html.split('<section id="baseline">', 1)[1].split('</section>', 1)[0]
-    assert ("Launch setting comparison unverified" in section) == redacted
-    assert ("(one intended change)" in section) == (not (redacted or confounded))
-    assert ("Confounded: multiple unrelated changes" in section) == confounded
     warnings = launch_comparison["warnings"]
-    if redacted:
-        assert any("redacted" in warning and warning in section for warning in warnings)
-    else:
-        assert not warnings
 
 
 @pytest.mark.parametrize(("intended", "confounded"), [(FIELDS[-1], True), (FIELDS, False)])
@@ -191,16 +169,17 @@ def test_inspect_and_report_warn_about_legacy_whole_launch_field(intended, confo
     value = launch_setting_comparison("legacy", intended=intended)
     diff = value.baseline["targets"][0]["configuration_diff"]
     assert diff["confounded"] is confounded
-    json_path, _ = write_report(value, tmp_path)
+    json_path = write_report(value, tmp_path)
     original = json_path.read_bytes()
     warning = ("The whole serving.launch_arguments field was declared intended; additional changes "
                "within that field are not checked separately.")
 
     assert main(["report", str(json_path), "--html"]) == 0
-    html = unescape((tmp_path / "report.html").read_text())
-    assert html.count(warning) == 1
-    assert ("Confounded: multiple unrelated changes." in html) is confounded
     capsys.readouterr()
+    from tests.test_report_export import rendered_text
+    page = rendered_text(tmp_path, checks=False, selector="#report-results")
+    assert page.count(warning) == 1
+    assert ("Confounded: multiple unrelated changes." in page) is confounded
 
     assert main(["inspect", str(json_path)]) == 0
     inspected = json.loads(capsys.readouterr().out)
@@ -218,7 +197,7 @@ def test_inspect_preserves_existing_launch_comparison_shape(legacy, tmp_path, ca
     diff = value.baseline["targets"][0]["configuration_diff"]
     if legacy:
         diff.pop("launch_comparison")
-    json_path, _ = write_report(value, tmp_path)
+    json_path = write_report(value, tmp_path)
 
     assert main(["inspect", str(json_path)]) == 0
     inspected = json.loads(capsys.readouterr().out)
@@ -240,14 +219,3 @@ def gpu_series_limited_report():
         'targets': {'test': {'serving_telemetry': {'snapshots': [first, last]}}}})
 
 
-def test_series_limited_gpu_evidence_remains_in_checks_and_server_observations(tmp_path):
-    _, path = write_report(gpu_series_limited_report(), tmp_path, html=True)
-    html = unescape(path.read_text())
-    checks = html.split('<section id="checks">', 1)[1].split('<section id="baseline">', 1)[0]
-    assert 'GPU 7: XID changed during observation (value 79.0)' in checks
-    assert 'DCGM_FI_DEV_XID_ERRORS' in checks
-    server = html.split('>08 Server observations</h2>', 1)[1].split('</section>', 1)[0]
-    assert 'GPU device errors' in server and '>79 ' in server
-    assert 'Speculative decoding acceptance rate' in server
-    assert 'GPU device errors' not in html.split('<section id="checks">', 1)[0]
-    assert '<script' not in html and 'data:application/json' not in html

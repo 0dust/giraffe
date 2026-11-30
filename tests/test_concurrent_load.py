@@ -478,8 +478,13 @@ async def test_suite_wires_new_check_and_manifest_notes(monkeypatch):
     assert 'scenarios' not in check.metrics
     assert report.manifest['config_migration_notes'] == ['saved migration note']
     assert report.manifest['config_migration_warnings'] == c._migration_warnings
-    from giraffe.reporting import _render
-    assert '<strong>Warning:</strong> Some imported work was removed' in _render(report)
+    from tests.test_ux_results import run_render_checks
+    run_render_checks('const saved=' + report.model_dump_json() + ';' + r"""
+state.detail={id:'saved-run',state:'completed',report:saved};
+const container=document.createElement('div');container.innerHTML=renderConfig(saved);
+const notices=[...container.querySelectorAll('.notice.warning')].map(node=>node.textContent);
+assert(notices.includes('Some imported work was removed'),JSON.stringify(notices));
+""", dom=True)
     assert check.metrics['migration_notes'] == ['saved migration note']
     assert not {'fairness', 'buckets', 'mixed', 'token_stress'} & set(report.manifest['config']['checks'])
 

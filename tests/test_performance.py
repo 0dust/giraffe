@@ -1,7 +1,6 @@
 """Deterministic arithmetic/contract tests
     no endpoint or socket."""
 import json
-import re
 
 import pytest
 
@@ -207,7 +206,7 @@ def test_synthetic_thousand_preserves_full_dataset_and_reconciles():
 
 
 def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
-    from giraffe.reporting import _render, write_report
+    from giraffe.reporting import write_report
     from giraffe.cli import load_report
     from giraffe.performance import default_window_summaries
     from giraffe.report_stream import expanded_report_chunks
@@ -215,7 +214,7 @@ def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     value = report([record(output="private answer", reasoning="private thought", input_tokens=10, completion_tokens=2, output_tokens=2)])
     value.manifest["config"]["retention"] = "none"
     value.requests[0].first_output_ms = 100
-    path, html = write_report(value, tmp_path, html=True)
+    path = write_report(value, tmp_path)
     saved = load_report(path)
     # AM5 stores the default summary while avoiding a duplicate raw series.
     assert "performance" in json.loads(path.read_text())
@@ -229,10 +228,6 @@ def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     assert entry.unavailable and all(group.state and group.metrics and group.reason for group in entry.unavailable)
     # The standalone report renders the same KPI as a card, with its unit in
     # separate markup, rather than the Phase A placeholder's CLI-style line.
-    rendered = _render(saved)
-    throughput_card = re.search(r'<article class="html-kpi"><h3>Request throughput.*?</article>', rendered).group()
-    assert '<div class="html-value">1 <small>req/s</small></div>' in throughput_card
-    assert 'Performance overview</h2>' in html.read_text()
     assert not saved.requests[0].output and not saved.requests[0].reasoning
     assert summary(saved)["metrics"]["baseline_timing"]["state"] == "no_baseline"
     assert summary(saved)["metrics"]["websocket_rtt"]["state"] == "not_applicable"
@@ -566,28 +561,6 @@ def test_probe_measurement_scope_and_default_window(probe_only):
     assert scopes["performance_evidence_probe"] is False
     if not probe_only:
         assert scopes["initial"] is scopes["warm"] is True
-
-
-@pytest.mark.parametrize("eligibility", ["excluded", "legacy", "eligible", "default", "selected"])
-def test_html_measurement_catalog_uses_scope_and_preserves_selection(eligibility):
-    from giraffe.performance_html import render_performance
-
-    records = [record(scenario).model_copy(update={"scenario": scenario, "check_ids": []})
-               for scenario in ("initial", "warm", "performance_evidence_probe")]
-    value = report(records)
-    performance = build_performance(value, window="full:performance_evidence_probe" if eligibility == "selected" else None)
-    target = performance["targets"][0]
-    probe = next(row for row in target["cohorts"] if row["id"] == "performance_evidence_probe")
-    probe["measurement_scope"] = eligibility == "eligible"
-    if eligibility == "legacy":
-        probe.pop("measurement_scope")
-    if eligibility in {"default", "selected"}:
-        target[eligibility + "_window"] = "full:performance_evidence_probe"
-    for window in target["windows"]:
-        window["selection_label"] = "Catalog entry " + window["cohort_id"]
-    html = render_performance(performance)
-    assert ("Catalog entry performance_evidence_probe" in html) == (eligibility != "excluded")
-    assert "Catalog entry initial" in html and "Catalog entry warm" in html
 
 
 def test_mixed_probe_cohort_is_in_measurement_scope():

@@ -101,7 +101,7 @@ def test_baseline_groups_condition_rows_discloses_noise_and_links_to_section():
 def test_live_plan_fetch_retries_after_returning_to_same_run():
     run_render_checks(r"""
 (async()=>{
- fetch=()=>{};clearPoll=schedulePoll=updateNav=loadPerformance=()=>{};const pending=[];
+ fetch=()=>{};clearPoll=schedulePoll=updateNav=()=>{};const pending=[];
  const live={id:'A',state:'running',config:{checks:['access'],targets:[],max_requests:100},progress:{completed:4,request_counts:requestCounts({sent:3,budget_counted:3})},events:[]};
  api=async(path,options)=>{
   if(path==='/api/config/plan'){assert.equal(options.method,'POST');assert.equal(JSON.parse(options.body).max_requests,100);return new Promise(resolve=>pending.push(resolve));}

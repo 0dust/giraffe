@@ -16,7 +16,6 @@ def configuration():
 
 
 async def test_unconfigured_policy_is_unavailable_without_traffic(tmp_path, capsys):
-    from giraffe.cli import _print_result
     from giraffe.reporting import write_report, reproduction_export, compare_baseline
 
     config = configuration()
@@ -27,10 +26,10 @@ async def test_unconfigured_policy_is_unavailable_without_traffic(tmp_path, caps
     assert not report.requests
     row = next(row for row in request_plan(config)["rows"] if row["id"] == "gateway_policy")
     assert row["requests_per_target"] == 0 and "unavailable" in json.dumps(row)
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    assert "unavailable" in html_path.read_text()
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, directory=tmp_path)
     assert reproduction_export(report)["gateway_policy"]["proxy"]["qualification"] == "unavailable"
-    _print_result(report, json_path, html_path, {})
     assert "unavailable" in capsys.readouterr().out
     assert compare_baseline(report, report.model_copy(deep=True)).baseline["status"] == "inconclusive"
 
@@ -501,8 +500,8 @@ async def test_inline_policy_limit_preserves_saved_serving_comparison(monkeypatc
     raw[limit] = 1
     current = await run_suite(RunConfig.model_validate(raw))
 
-    baseline_path, _ = write_report(baseline, tmp_path / "baseline")
-    current_path, _ = write_report(current, tmp_path / "current")
+    baseline_path = write_report(baseline, tmp_path / "baseline")
+    current_path = write_report(current, tmp_path / "current")
     baseline, current = [RunReport.model_validate_json(path.read_bytes()) for path in (baseline_path, current_path)]
     assert sent[:3] == ["Bearer shared-secret"] * 3
     assert sent[3:] and all(auth != "Bearer shared-secret" for auth in sent[3:])

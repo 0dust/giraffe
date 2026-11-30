@@ -288,7 +288,6 @@ assert(preserved.includes('>Use suggested rates</button>'));assert(preserved.inc
 
 
 def test_load_results_disclose_saved_budgets_and_input_qualification_without_hiding_metrics():
-    from giraffe.reporting import _load_test_html
 
     budget = 'Saved question budget 256 tokens used instead of profile Short output cap 64'
     reason = 'Long input not exercised: actual median 2 tokens, target 2048 (Long ≥ 1024)'
@@ -305,12 +304,6 @@ def test_load_results_disclose_saved_budgets_and_input_qualification_without_hid
     point = {'id': 'shape', 'type': 'combinations', 'workload': 'long_short', 'shape': 'long_short',
              'pattern': 'concurrent', 'level': 1, 'rate': None, 'bursts': None, 'groups': [group], 'status': 'inconclusive', 'reason': reason}
     metrics = {'workload_source': 'saved questions', 'points': [point], 'highest_accepted': []}
-    html = _load_test_html(metrics)
-    assert budget in html
-    assert 'Input shape qualification' in html
-    assert '0 / 5 known-length valid responses' in html
-    assert reason in html
-    assert '12' in html and '34' in html and 'Scored 5 · correct 5' in html
     run_render_checks('const metrics='+json.dumps(metrics)+',budget='+json.dumps(budget)+r''';
 const html=renderLoadTestResults(metrics);
 assert(html.includes(budget));assert(html.includes('Input shape qualification'));

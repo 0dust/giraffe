@@ -81,7 +81,7 @@ assert.match(html,/\+30%/);assert.match(html,/-30%/);assert.match(html,/Regressi
 
 @pytest.mark.parametrize("comparison_status", ["pass", "fail", "inconclusive"])
 def test_headline_comparison_summary_keeps_current_failure_and_recorded_verdict(comparison_status):
-    from giraffe.web import _api_report
+    from giraffe.run_wire import api_report
     from tests.test_reporting import make_report
 
     value = make_report(count=6)
@@ -99,7 +99,7 @@ def test_headline_comparison_summary_keeps_current_failure_and_recorded_verdict(
             "status": comparison_status, "reason": "Sample variation crosses the threshold.",
         }]}],
     }
-    run_render_checks("const value=" + json.dumps(_api_report(value)) + ";" + r"""
+    run_render_checks("const value=" + json.dumps(api_report(value)) + ";" + r"""
 detail(value);
 const summary=$('.comparison-summary');assert(summary,'comparison summary must be visible near the headline');
 assert.match(summary.textContent,/Current acceptance:.*Failed/);
@@ -129,7 +129,7 @@ assert.equal($('#report-performance').hidden,false);
 
 
 def test_comparison_summary_evidence_links_clear_filters_and_reveal_the_metric_section():
-    from giraffe.web import _api_report
+    from giraffe.run_wire import api_report
     from tests.test_reporting import make_report
 
     value = make_report()
@@ -141,7 +141,7 @@ def test_comparison_summary_evidence_links_clear_filters_and_reveal_the_metric_s
              "baseline": 222.6, "current": 288.4, "status": "inconclusive",
              "reason": "Too few samples."},
         ]}]}
-    run_render_checks("const value=" + json.dumps(_api_report(value)) + ";" + r"""
+    run_render_checks("const value=" + json.dumps(api_report(value)) + ";" + r"""
 (async()=>{
 detail(value);chooseReportTab('performance');runViewState.comparisonFilter='without_warnings';runViewState.comparisonCheck='other';renderDetail();
 const evidence=$('.comparison-summary [data-comparison-summary-section="timing"]');assert(evidence);
@@ -174,7 +174,7 @@ assert.equal(document.activeElement,$('#report-baseline-reference summary'));
 def test_comparison_summary_load_metrics_reveal_their_category(
     metric, section, source, baseline, current, with_load_test, start_tab,
 ):
-    from giraffe.web import _api_report
+    from giraffe.run_wire import api_report
     from tests.test_reporting import make_report
     from tests.test_ui_report_tabs import PERFORMANCE
 
@@ -193,7 +193,7 @@ def test_comparison_summary_load_metrics_reveal_their_category(
         }]}
     value.baseline = {"run_id": "reference", "status": "fail", "targets": [target]}
     evidence_id = "comparison-" + ("output" if source == "observed_outputs" else "metric") + "-0-0"
-    run_render_checks(PERFORMANCE + "const value=" + json.dumps(_api_report(value)) + ";const expected=" +
+    run_render_checks(PERFORMANCE + "const value=" + json.dumps(api_report(value)) + ";const expected=" +
                       json.dumps({"section": section, "id": evidence_id, "metric": metric, "tab": start_tab,
                                   "withLoadTest": with_load_test}) + ";value.performance=performanceFixture();" + r"""
 (async()=>{
@@ -219,7 +219,7 @@ assert.equal(value.comparison_summary.rows.find(row=>row.evidence_id===expected.
 
 @pytest.mark.parametrize("evidence", ["traffic", "load", "load_no_points"])
 def test_comparison_summary_opens_exact_target_for_traffic_and_load_evidence(evidence):
-    from giraffe.web import _api_report
+    from giraffe.run_wire import api_report
     from tests.test_reporting import make_report
     from tests.test_ui_report_tabs import PERFORMANCE
 
@@ -254,7 +254,7 @@ def test_comparison_summary_opens_exact_target_for_traffic_and_load_evidence(evi
         {"target": "other", "comparisons": [{"check": "correctness", "metric": "correctness_rate",
             "baseline": 1, "current": 1, "status": "pass"}]}, target,
     ]}
-    run_render_checks(PERFORMANCE + "const value=" + json.dumps(_api_report(value)) + ";const expectedId=" +
+    run_render_checks(PERFORMANCE + "const value=" + json.dumps(api_report(value)) + ";const expectedId=" +
                       json.dumps(expected_id) + ";value.performance=performanceFixture();" + r"""
 (async()=>{
 detail(value);chooseReportTab('performance');
@@ -277,7 +277,7 @@ const ids=$$('[id]').map(node=>node.id);assert.equal(new Set(ids).size,ids.lengt
 
 @pytest.mark.parametrize("empty_side", ["baseline", "current"])
 def test_comparison_summary_output_evidence_skips_empty_work_before_a_valid_cohort(empty_side):
-    from giraffe.web import _api_report
+    from giraffe.run_wire import api_report
     from tests.test_reporting import make_report
 
     value = make_report()
@@ -291,7 +291,7 @@ def test_comparison_summary_output_evidence_skips_empty_work_before_a_valid_coho
         {"check": "correctness", "scenario": "valid-work", "metric": "latency_ms", "status": "pass",
          "baseline": 10, "current": 10, "output_work": {"baseline": previous, "current": current}},
     ]}]}
-    run_render_checks("const value=" + json.dumps(_api_report(value)) + ";" + r"""
+    run_render_checks("const value=" + json.dumps(api_report(value)) + ";" + r"""
 (async()=>{
 detail(value);const action=$('[data-comparison-summary-evidence="comparison-output-0-0"]');assert(action);
 await listeners.click({target:action,preventDefault(){}});await route();
@@ -306,12 +306,12 @@ assert.doesNotMatch(evidence.closest('[data-comparison-group]').textContent,/Emp
 @pytest.mark.parametrize("baseline", [None, {"run_id": "old", "status": "inconclusive", "targets": [{
     "target": "local", "status": "inconclusive", "reasons": ["Requested workload differs."]}]}])
 def test_comparison_summary_does_not_invent_missing_measurements(baseline):
-    from giraffe.web import _api_report
+    from giraffe.run_wire import api_report
     from tests.test_reporting import make_report
 
     value = make_report()
     value.baseline = baseline
-    run_render_checks("const value=" + json.dumps(_api_report(value)) + ";" + r"""
+    run_render_checks("const value=" + json.dumps(api_report(value)) + ";" + r"""
 detail(value);const summary=$('.comparison-summary');assert(summary);
 assert.match(summary.textContent,value.baseline?/Requested workload differs/:/No baseline selected/);
 assert.doesNotMatch(summary.textContent,/0 ms|0%|n=0|No material regression/);
@@ -401,7 +401,7 @@ def test_routes_rail_clicks_and_palette_follow_current_run_and_focus_heading():
  location.hash='#runs/A/results';await route();assertCurrent('A');
  location.hash='#runs/B/results';await route();assertCurrent('B');
  await listeners.click({target:$('#tab-performance'),preventDefault(){}});await route();
- assert.equal($('#report-sections').hidden,false);assert.equal($('#report-sections').querySelectorAll('a').length,9);
+ assert.equal($('#report-sections').hidden,false);assert.equal($('#report-sections').querySelectorAll('a').length,10);
  await listeners.click({target:$('#report-sections a'),preventDefault(){}});await route();assert.equal(state.detail.id,'B');assert.equal(runViewState.reportView.tab,'performance');
  const dialog=document.createElement('dialog');dialog.setAttribute('id','command-dialog');document.body.insertBefore(dialog,null);
  dialog.showModal=function(){this.open=true;$('#command-search').focus=()=>{};};

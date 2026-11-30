@@ -4,7 +4,7 @@ import json
 
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe.models import RunReport
-from giraffe.reporting import _render, _retained, compare_baseline, reproduction_export
+from giraffe.reporting import _retained, compare_baseline, reproduction_export
 from giraffe.storage import cleanup_plan, write_metadata
 from tests.test_scale_down import scenario, evaluate
 
@@ -24,14 +24,18 @@ def report_fixture(*, interrupted=False):
 
 def test_three_results_and_original_failed_request_are_visible_in_html():
     report = report_fixture(interrupted=True)
-    html = _render(_retained(report))
-    for label in ['Client-visible continuity', 'Backend drain semantics', 'Remaining capacity', 'Event timeline', 'router-boot-1', 'operator']:
-        assert label in html
-    assert 'peer closed' in html
-    assert 'Drain-window requests: pass; post-exit requests: pass.' in html
-    assert 'retained answer' not in html
     assert report.checks[0].metrics['results']['continuity']['status'] == 'fail'
     assert report.checks[0].metrics['results']['capacity']['status'] == 'pass'
+    from giraffe.reporting import _retained
+    from tests.test_ux_results import run_render_checks
+    run_render_checks('const saved=' + _retained(report).model_dump_json() + ';' + r"""
+const html=renderCheck(saved.checks[0],saved);
+for(const label of ['Client-visible continuity','Backend drain','Remaining capacity','Event timeline and request cohorts','router-boot-1','operator'])assert(html.includes(label),label);
+// The original interrupted request links to its evidence (its error, 'peer closed', is in that record).
+assert(html.includes(`data-request="${saved.requests[1].id}"`));
+assert.equal(saved.requests[1].error,'peer closed');
+assert(!html.includes('retained answer'));
+""")
 
 
 def test_reproduction_separates_executable_settings_from_historical_event():

@@ -441,8 +441,6 @@ async def test_missing_cap_usage_remedy_does_not_raise_output_budget(client, mon
     assert "raise max_output_tokens" not in check.summary
 
 
-
-
 async def test_budget_verdict_has_real_plan_minimum(client):
     from giraffe.planning import request_plan
 
@@ -453,8 +451,6 @@ async def test_budget_verdict_has_real_plan_minimum(client):
     assert check.status == "inconclusive"
     assert f"max_requests (or --max-requests) to at least {minimum}" in check.summary
     assert "select fewer checks" in check.summary
-
-
 
 
 async def test_sustained_verdict_names_required_duration(client):
@@ -524,8 +520,6 @@ async def test_all_unfinished_default_verdicts_offer_a_remedy(client):
     assert all("To conclude," in check.summary or "--max-duration" in check.summary for check in unfinished), [(check.id, check.summary) for check in unfinished]
 
 
-
-
 async def test_load_minimum_valid_gate_preserves_duration_window(client):
     report = await runner.run_suite(load_config(criteria={"min_valid_responses": 5}))
     group = load_group(report)
@@ -533,8 +527,6 @@ async def test_load_minimum_valid_gate_preserves_duration_window(client):
     assert group["status"] == "inconclusive"
     assert check(report, "load").metrics["highest_accepted"] == []
     assert not load_point(report)["cut_short"]
-
-
 
 
 async def test_versioned_recovery_prompt_has_stable_builtin_fingerprint(client):
@@ -581,10 +573,6 @@ def check(report, id, target="service"):
         merged = next(c for c in report.checks if c.id == "concurrency" and c.target == target)
         return CheckResult.model_validate(merged.metrics["scenarios"]["streaming_fairness"])
     return next(c for c in report.checks if c.id == id and c.target == target)
-
-
-
-
 
 
 @pytest.mark.parametrize("selected,allowed", [
@@ -868,10 +856,6 @@ async def test_observational_timing_and_separate_initial_samples(client):
     assert result.metrics["first_output_p95_ms"] == 2
     unbounded = await runner.run_suite(config(checks=["first_output"], limits=Limits(first_output_ms=None, min_samples=2)))
     assert check(unbounded, "first_output").status == "inconclusive"
-
-
-
-
 
 
 async def test_deliberate_deadline_and_cancellation_not_serving_failures():
@@ -1223,8 +1207,6 @@ async def test_one_sample_still_exercises_both_output_and_stop_limits():
     assert check(report, "cancellation").status == "pass"
 
 
-
-
 def test_sustained_semantic_corruption_fails_recovery(client, monkeypatch):
     from tests.virtual_clock import run_virtual
 
@@ -1390,8 +1372,6 @@ async def test_nonstreaming_recovery_cannot_pass_configured_gap_limit():
     result = check(report, "recovery")
     assert result.status == report.overall == "inconclusive"
     assert result.metrics["missing_timing_metrics"] == ["stream_gap_ms"]
-
-
 
 
 async def test_load_semantic_failures_are_not_acceptable(client, monkeypatch):
@@ -2076,8 +2056,6 @@ async def test_live_request_events_keep_identity_and_exclude_response_bodies(cli
         assert counts["sent"] == counts["budget_counted"] - counts["budget_counted_unsent"]
 
 
-
-
 @pytest.mark.parametrize("check_id,summary,options", [
     ("first_output", "Timing observed; no acceptance limit configured.", ["first_output_ms"]),
     ("generation", "Timing observed; no acceptance limit configured.",
@@ -2271,12 +2249,11 @@ async def test_endpoint_outage_through_transport_stops_and_saves_records(monkeyp
     failures = [r for r in report.requests if r.status in {"timeout", "failed"}]
     assert len(failures) >= 3 and all(r.score is None and r.error for r in failures)
     assert any(e["event"] == "run_stopping" and e["abort_reason"] == report.abort_reason for e in events)
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = json.loads(json_path.read_text())
     assert saved["abort_reason"] == report.abort_reason
     assert len(saved["requests"]) == len(report.requests)
     assert saved["observations"]["targets"]["service"]["endpoint_health"]["consecutive_failures"] >= 3
-    assert report.abort_reason in html_path.read_text()
 
 
 @pytest.mark.parametrize("failures,quiet_seconds,slow", [(1, .005, 0), (2, .005, 0), (3, 1, 0), (0, .005, .03)])
@@ -2614,9 +2591,8 @@ def test_silent_target_stops_independently_and_healthy_target_finishes(monkeypat
         assert any(e["event"] == "target_stopping" and e["target"] == "silent"
                    and e["abort_reason"] == reasons["silent"] for e in events)
         assert not any(e["event"] == "run_stopping" for e in events)
-        json_path, html_path = write_report(report, tmp_path, html=True)
+        json_path = write_report(report, tmp_path)
         assert json.loads(json_path.read_text())["observations"]["target_abort_reasons"] == reasons
-        assert reasons["silent"] in html_path.read_text()
 
     run_virtual(monkeypatch, scenario())
 
@@ -2743,7 +2719,7 @@ async def test_serving_transport_diagnostics_do_not_classify_requests_as_workloa
     assert all(r.valid for r in report.requests)
     assert not any(r.workload for r in report.requests)
     assert all(r.response_body_bytes > 0 for r in report.requests)
-    json_path, _ = write_report(report, tmp_path)
+    json_path = write_report(report, tmp_path)
     saved = json.loads(json_path.read_text())["requests"]
     assert all(not r["workload"] and r["response_body_bytes"] > 0 for r in saved)
 

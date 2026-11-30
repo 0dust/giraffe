@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import httpx
@@ -72,9 +73,11 @@ async def test_below_minimum_prompt_length_calibrates_short_and_warns_in_plan():
     assert not any(point(check)['input_class_floors'].values())
     assert point(check)['dispatched'] > 0
     assert calibration['method'] == 'local_tokenizer'
-    from giraffe.reporting import _load_test_html
-    from html import unescape
-    assert calibration['reason'] in unescape(_load_test_html(check.metrics))
+    from tests.test_ux_results import run_render_checks
+    run_render_checks('const loadCheck=' + check.model_dump_json() + ';const reason=' + json.dumps(calibration['reason']) + ';' + r"""
+const html=renderCheck(loadCheck,{manifest:{config:{}},requests:[]});
+assert(html.includes(escape(reason)),html);
+""")
     warnings = request_plan(configuration(load={'profile': c.load_test.profile.model_dump()}))['load_warnings']
     assert any('minimum prompt length' in w['msg'] and w['fields'] == ['load_test.profile.short.input_tokens'] for w in warnings)
 
@@ -432,7 +435,6 @@ def test_finite_arrival_corrections_revalidate_or_explain_impossible_minimum(rat
 
 
 # Fake inference clients in this module use the matching local tokenizer.
-
 
 
 def test_shared_slots_never_free_extension_ends_at_finite_cap(monkeypatch):

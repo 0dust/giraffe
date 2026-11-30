@@ -450,12 +450,14 @@ async def test_mtplx_invalid_timestamp_is_withheld_in_saved_report_and_later_suc
     snaps = [await telemetry.scrape(run, target, phase) for phase in ("idle", "success", "invalid")]
     value = report([record()], observations={"targets": {"t": {"serving_telemetry": {"snapshots": snaps}}}})
     value.manifest["config"]["targets"][0]["url"] = "http://inference/v1"
-    path, html_path = write_report(value, tmp_path, html=True)
+    path = write_report(value, tmp_path)
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(path.parent)
+    assert "private-timestamp" not in path.read_text() + export_text(path.parent)
     rows = {row["id"]: row for row in summary(load_report(path))["sections"]["server"]}
     row = rows["mtplx_latest_ttft_seconds"]
     assert row["value"] is None and row["state"] == "insufficient_evidence"
-    assert "invalid completion timestamp" in row["reason"] and row["reason"] in html_path.read_text()
-    assert "private-timestamp" not in path.read_text() + html_path.read_text()
     final = await telemetry.scrape(run, target, "recovered")
     assert len(requests) == 4 and final["status"] == "available"
     row = telemetry.derive_server_metrics({"snapshots": snaps + [final]})["mtplx_latest_ttft_seconds"]
@@ -490,20 +492,21 @@ def test_mtplx_latest_values_are_visible_server_observations_in_saved_html(tmp_p
                                "request_last_user_preview": "private-prompt"}), 0, "unknown")
     value = report([record()], observations={"targets": {"t": {"serving_telemetry": {"snapshots": [snap]}}}})
     value.manifest["config"]["targets"][0]["url"] = "http://inference/v1"
-    path, html_path = write_report(value, tmp_path, html=True)
+    path = write_report(value, tmp_path)
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(path.parent)
+    assert "private-prompt" not in path.read_text() + export_text(path.parent)
     rows = {r["id"]: r for r in summary(load_report(path))["sections"]["server"]}
     row = rows["mtplx_latest_ttft_seconds"]
     assert row["value"] == .2 and row["sample_count"] == row["eligible_count"] == 1
     assert "latest completed request" in row["source"]
     assert "not linked" in row["source"]
     assert rows["mtplx_latest_prompt_tokens"]["value"] is None
-    assert "MTPLX latest completed request TTFT" in html_path.read_text()
-    assert "private-prompt" not in path.read_text() + html_path.read_text()
 
 
 @pytest.mark.parametrize("latest", [None, {"ttft_s": 3}])
 def test_mtplx_latest_receipts_do_not_become_historical_series_in_saved_reports(tmp_path, latest):
-    from html import unescape
 
     from giraffe.cli import load_report
     from giraffe.reporting import write_report
@@ -515,18 +518,13 @@ def test_mtplx_latest_receipts_do_not_become_historical_series_in_saved_reports(
     value = report([record()], observations={"targets": {"t": {"serving_telemetry": data}}})
     value.manifest["config"]["targets"][0]["url"] = "http://inference/v1"
     value.manifest["config"]["targets"][0]["model"] = "test"
-    path, html_path = write_report(value, tmp_path, html=True)
+    path = write_report(value, tmp_path)
     saved = load_report(path)
     saved_data = saved.observations["targets"]["t"]["serving_telemetry"]
     assert saved_data["series"] == []
     row = {r["id"]: r for r in summary(saved)["sections"]["server"]}["mtplx_latest_ttft_seconds"]
     assert row["value"] == (latest or {}).get("ttft_s")
     assert row["sample_count"] == int(latest is not None)
-    details = html_path.read_text().partition(
-        "<summary>Serving telemetry, phases and collection coverage</summary><pre>")[2].partition("</pre>")[0]
-    assert details
-    series = unescape(details).partition('"series":')[2]
-    assert json.JSONDecoder().raw_decode(series)[0] == []
 
 
 def test_mtplx_latest_families_are_excluded_without_losing_other_gauge_history():
@@ -638,15 +636,17 @@ async def test_mtplx_error_receipt_is_withheld_in_saved_report_and_later_success
     value = report([record()], observations={"targets": {"t": {"serving_telemetry": {"snapshots": snaps}}}})
     value.manifest["config"]["targets"][0]["url"] = "http://inference/v1"
     value.manifest["config"]["targets"][0]["model"] = "test"
-    path, html_path = write_report(value, tmp_path, html=True)
+    path = write_report(value, tmp_path)
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(path.parent)
+    saved = path.read_text() + export_text(path.parent)
+    assert not any(private in saved for private in
+                   ("private-id", "private-session", "private-error", "private-prompt"))
     rows = {row["id"]: row for row in summary(load_report(path))["sections"]["server"]}
     row = rows["mtplx_latest_decode_tokens_per_second"]
     assert row["value"] is None and row["state"] == "insufficient_evidence"
     assert row["details"]["latest_outcome_flags"]["stream_error"] is True
-    assert "failed" in row["reason"] and row["reason"] in html_path.read_text()
-    saved = path.read_text() + html_path.read_text()
-    assert not any(private in saved for private in
-                   ("private-id", "private-session", "private-error", "private-prompt"))
     final = await telemetry.scrape(run, target, "recovered")
     assert len(requests) == 4 and final["status"] == "available"
     row = telemetry.derive_server_metrics({"snapshots": snaps + [final]})["mtplx_latest_decode_tokens_per_second"]

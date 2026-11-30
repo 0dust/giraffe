@@ -288,7 +288,7 @@ def test_report_command_shows_an_existing_html_and_hides_the_command(tmp_path, c
 def test_report_rows_name_the_files_written_for_a_run_directory_ending_in_json(tmp_path, capsys):
     run = tmp_path / "run.json"
     with FakeEndpoint(mode="healthy") as endpoint:
-        assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access", "--html",
+        assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access",
                      "--output", str(run), "--summary-md", str(tmp_path / "run.md")]) == 0
     assert (run / "report.json").is_file() and (run / "report.html").is_file()
     out = capsys.readouterr().out.splitlines()
@@ -404,11 +404,15 @@ def test_run_directory_regenerates_its_companion_over_legacy_or_other_run_html(t
     assert '<meta name="giraffe-run-id" content="mine">' in (tmp_path / "report.html").read_text()
 
 
-def test_legacy_same_run_html_is_listed_on_reopen(tmp_path, capsys):
+def test_legacy_same_run_html_is_not_listed_on_reopen(tmp_path, capsys):
+    """A page of the earlier Python renderer is never current (Phase 3 decision): the summary shows the
+    command that writes the page, and that command replaces the legacy page."""
     _saved(tmp_path / "report.json", "pass", "mine")
     (tmp_path / "report.html").write_text(LEGACY_HTML.format("mine"))
     assert main(["report", str(tmp_path)]) == 0
-    assert f"  HTML   {tmp_path / 'report.html'}" in capsys.readouterr().out.splitlines()
+    assert f"  HTML   giraffe report {tmp_path} --html" in capsys.readouterr().out.splitlines()
+    assert main(["report", str(tmp_path), "--html"]) == 0
+    assert '<meta name="giraffe-export"' in (tmp_path / "report.html").read_text()
 
 
 def test_default_destination_with_legacy_html_of_another_run_is_refused(tmp_path, capsys):
@@ -492,6 +496,13 @@ def test_ci_outputs_never_alias_the_input_or_each_other(tmp_path, capsys):
         assert main([*common, "--output", str(tmp_path / "new"), "--junit", str(tmp_path / "ci"),
                      "--summary-md", str(tmp_path / "ci")]) == 4
         assert main([*common, "--output", str(tmp_path / "new"), "--summary-md", str(tmp_path / "new" / "report.json")]) == 4
+        # Every run writes report.html, so a CI file there collides before the run starts; --no-html frees it.
+        assert main([*common, "--output", str(tmp_path / "new"), "--junit", str(tmp_path / "new" / "report.html")]) == 4
+        assert "HTML and --junit are the same file" in capsys.readouterr().err
+        assert not (tmp_path / "new").exists()
+        assert main([*common, "--output", str(tmp_path / "free"), "--no-html",
+                     "--junit", str(tmp_path / "free" / "report.html")]) == 0
+        assert (tmp_path / "free" / "report.html").read_text().startswith("<?xml")
     assert source.read_bytes() == before and not (tmp_path / "ci").exists() and not (tmp_path / "new" / "report.json").exists()
 
 
@@ -502,18 +513,23 @@ def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
     assert (run / "report.html").is_file() and not (tmp_path / "run.html").exists()
     assert main(["report", str(run / "report.json"), "--html"]) == 0
     assert f"HTML: {run / 'report.html'}" in capsys.readouterr().out
-    assert sorted(p.name for p in run.iterdir()) == ["report.html", "report.json"]
+    # Only the run's own page (and the writer's folder lock file); no second HTML file.
+    assert sorted(p.name for p in run.iterdir() if p.name != ".report.lock") == ["report.html", "report.json"]
 
 
-@pytest.mark.parametrize("stale", ["other run", "older", "no marker or title"])
+@pytest.mark.parametrize("stale", ["other run", "older", "report changed", "no marker or title"])
 def test_reopened_directory_lists_only_its_own_html(tmp_path, capsys, stale):
     _saved(tmp_path / "report.json", "pass", "mine")
     if stale == "other run":
         _saved(tmp_path / "other" / "report.json", "fail", "theirs")
         assert main(["report", str(tmp_path / "other"), "--html", "--output", str(tmp_path / "report.html")]) == 0
-    elif stale == "older":
-        assert main(["report", str(tmp_path), "--html"]) == 0
+    elif stale == "older":  # a page of the earlier renderer is current only while it is not older than its report
+        (tmp_path / "report.html").write_text("<!doctype html><title>Giraffe — mine</title>")
         os.utime(tmp_path / "report.html", (1, 1))
+    elif stale == "report changed":  # an exported page records the report.json it shows, whatever the times
+        assert main(["report", str(tmp_path), "--html"]) == 0
+        (tmp_path / "report.json").write_bytes((tmp_path / "report.json").read_bytes() + b"\n")
+        os.utime(tmp_path / "report.json", (1, 1))
     else:
         (tmp_path / "report.html").write_text("<html><title>mine</title></html>")
     capsys.readouterr()
@@ -1026,7 +1042,8 @@ def test_baseline_row_names_each_scope_part_once_like_the_run_page(tmp_path):
     value.baseline["targets"][0]["comparisons"] = [
         {"check": "correctness", "metric": "correctness_rate", "status": "fail", "baseline": 1.0, "current": 0.5}]
     from giraffe.reporting import comparison_summary
-    assert comparison_summary(value)["rows"][0]["scope"] == "local · Answer correctness · Answer correctness"
+    # The wire scope names each part once (A1); the terminal and the run page both show it as is.
+    assert comparison_summary(value)["rows"][0]["scope"] == "Answer correctness"
     text = " ".join(render_summary(value)[0].split())
     assert "Correct answers (Answer correctness): 100.0% -> 50.0%" in text
     assert "Answer correctness · Answer correctness" not in text
@@ -1036,14 +1053,23 @@ def test_baseline_row_names_each_scope_part_once_like_the_run_page(tmp_path):
     assert "Answer correctness · Answer correctness" not in path.read_text()
 
 
-def test_baseline_row_other_scopes_use_the_run_pages_wording():
+def test_baseline_row_scope_is_the_wire_scope_plus_the_run_pages_other_scopes_wording():
+    """A1: the scope is worded once, by the wire's comparison summary; the CLI shows it as is."""
+    from giraffe.run_wire import api_report
     from giraffe.summary_text import comparison_scope
 
-    single = build_run_summary(report([check("access", "pass")]))
-    row = {"scope": "local · Answer correctness · Warm-up", "other_scopes": 1}
-    assert comparison_scope(single, row) == "Answer correctness · Warm-up · same result in 1 other scope"
-    multi = build_run_summary(report([check("access", "pass")], targets=("alpha", "beta")))
-    assert comparison_scope(multi, {"scope": "alpha · Answer correctness · Answer correctness"}) == "alpha · Answer correctness"
+    assert comparison_scope({"scope": "Answer correctness · Warm-up", "other_scopes": 1}) == (
+        "Answer correctness · Warm-up · same result in 1 other scope")
+    assert comparison_scope({"scope": "alpha · Answer correctness", "other_scopes": 2}) == (
+        "alpha · Answer correctness · same result in 2 other scopes")
+    assert comparison_scope({"scope": "Answer correctness"}) == "Answer correctness"
+    for targets in (("local",), ("local", "beta")):
+        value = baseline_regression_report()
+        if len(targets) > 1:
+            value.manifest["config"]["targets"].append({**value.manifest["config"]["targets"][0], "name": "beta"})
+        wire = api_report(value)["comparison_summary"]["rows"][0]
+        assert wire["scope"] == ("local · " if len(targets) > 1 else "") + "Endpoint response · Warm-up"
+        assert f"({wire['scope']}): " in " ".join(render_summary(value)[0].split())
 
 
 @pytest.mark.parametrize("width", [60, 100])

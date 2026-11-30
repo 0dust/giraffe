@@ -10,7 +10,7 @@ OpenAI-compatible text endpoint; it does not start the inference engine.
 This example assumes Ollama already serves a model. Change the URL for your deployment:
 
 ```sh
-giraffe run --url http://127.0.0.1:11434/v1 --html
+giraffe run --url http://127.0.0.1:11434/v1
 ```
 
 Inference and judge URLs accept an `api-version` query in `YYYY-MM-DD` or
@@ -113,7 +113,7 @@ Generate a saved configuration, then review its endpoint, model and limits:
 giraffe init --engine ollama --url http://127.0.0.1:11434/v1
 giraffe validate --config giraffe.yaml
 giraffe preview --config giraffe.yaml
-giraffe run --config giraffe.yaml --html
+giraffe run --config giraffe.yaml
 ```
 
 Validate and preview send no test traffic. Preview shows effective settings,
@@ -238,6 +238,28 @@ giraffe report runs/before --html
 giraffe inspect runs/before/report.json
 ```
 
+## Run a saved run again
+
+`giraffe run --from RUN_DIR` reruns the configuration a saved run recorded, the same
+one the UI's **Run again** uses. The targets (endpoint, model and key) come from the saved
+run, so `--url`, `--model` and `--api-key-env` are refused. These flags override the rest;
+`--checks` replaces the checks:
+
+`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
+
+```sh
+giraffe run --from runs/before
+giraffe run --from runs/before --checks access,serving,correctness,json
+```
+
+`--from` reads `report.json` (or `.web.json` for a run that stopped before its report
+was saved) and validates it like `--config`. It cannot be combined with `--config` or
+`--manifest`.
+Saved configurations keep API keys as environment-variable names, so define those
+variables first. The new run always gets its own output directory. In `report.html`,
+**Choose checks for next run** builds this command for the checks you pick, and offers
+a portable command for people without the run folder.
+
 ## Compare with a baseline
 
 In the UI, open a completed run. Fully passing runs offer **Save baseline**; other
@@ -278,7 +300,7 @@ giraffe baseline save runs/before baselines/local.json
 
 # After changing your deployment:
 giraffe run --config examples/local.yaml --baseline baselines/local.json \
-  --output runs/after --html
+  --output runs/after
 ```
 
 Saving is explicit. Later runs do not replace the baseline; replacement requires
@@ -525,7 +547,7 @@ and fixture requirements.
 ```sh
 giraffe validate --config examples/scale-down.yaml
 giraffe preview --config examples/scale-down.yaml
-giraffe run --config examples/scale-down.yaml --html
+giraffe run --config examples/scale-down.yaml
 ```
 
 Preview reports the scenario's worst-case request/time allowance and any tighter

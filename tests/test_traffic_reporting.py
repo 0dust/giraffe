@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 
 import pytest
@@ -146,21 +147,6 @@ def test_pack_comparison_does_not_treat_incomplete_coverage_as_qualified():
     assert comparison(result)["delta_rps"] is None
 
 
-def test_report_shows_quiet_and_loaded_case_evidence(tmp_path):
-    report = packed_report()
-    report.checks[0].metrics["request_pack"] = {
-        "control_status": "pass", "coverage_complete": True, "all_cases_scored": True,
-        "cases": [{"case_id": "<script>private</script>", "quiet": {"status": "pass"},
-                   "stages": [{"rate_rps": 1, "planned": 5, "offered": 5,
-                               "started": 5, "valid": 5, "scored": 5, "correct": 4}]}],
-    }
-    _, html = write_report(report, tmp_path, html=True)
-    content = html.read_text()
-    assert "Quiet result" in content and "Planned / offered / started" in content
-    assert "&lt;script&gt;private&lt;/script&gt;" in content
-    assert "<script>private</script>" not in content
-
-
 @pytest.mark.parametrize("change", ["mix", "seed", "rates", "duration", "limits", "test_options", "effective"])
 def test_changed_planned_work_or_criteria_are_not_capacity_regressions(change):
     current, old = traffic_report(high_failure="latency"), traffic_report("baseline")
@@ -262,8 +248,11 @@ def test_legacy_concurrency_report_stays_readable_but_cannot_compare_arrival_cap
     old = traffic_report("baseline")
     old.suite_version = "0.1.3"
     old.checks[0].metrics = {"highest_tested_acceptable_concurrency": 4}
-    _, html = write_report(old, tmp_path, html=True)
-    assert "highest tested acceptable concurrency: 4" in html.read_text()
+    write_report(old, tmp_path)
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    assert write_report_html(tmp_path).status == "written"
+    assert "Highest accepted load4Highest tested; maximum capacity unknown" in rendered_text(tmp_path)
     result = compare_baseline(traffic_report(), old)
     assert result.baseline["status"] == "inconclusive"
     assert comparison(result)["delta_rps"] is None
@@ -272,16 +261,14 @@ def test_legacy_concurrency_report_stays_readable_but_cannot_compare_arrival_cap
 def test_portable_report_explains_traffic_accounting_and_capacity_change(tmp_path):
     result = compare_baseline(traffic_report(high_failure="latency"), traffic_report("baseline"))
     original = deepcopy(result)
-    _, html = write_report(result, tmp_path, html=True)
-    content = html.read_text()
-    assert "highest tested acceptable arrival rate: 1 requests/s" in content
-    assert "Scheduled / sent" in content
-    assert "Local / late / not offered" in content
-    assert "Cohort goodput" in content
-    assert "internal server queue time" in content
-    assert "Change: -3 requests/s (-75.0%)" in content
-    assert "Arrival cohort windows" in content
+    write_report(result, tmp_path)
     assert result == original
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    assert write_report_html(tmp_path).status == "written"
+    text = rendered_text(tmp_path)
+    for phrase in ("Scheduled / sent", "Cohort goodput", "Tested arrival capacity", "-3 req/s", "-75%"):
+        assert phrase in text, (phrase, text)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -440,7 +427,9 @@ def test_quiet_failure_cannot_claim_accepted_baseline_capacity(failed_run, tmp_p
     assert capacity[f"{failed_run}_highest_acceptable_rate_rps"] is None
     assert capacity["delta_rps"] is None
     assert failed.checks[0].metrics["highest_acceptable_rate_rps"] == original_rate
-    from giraffe.reporting import _traffic_baseline_html
-    html = _traffic_baseline_html({"target": "local", "traffic_capacity": capacity})
-    assert "Previously acceptable tested arrival rates remain acceptable" not in html
-    assert "not established" in html
+    from tests.test_ux_results import run_render_checks
+    run_render_checks("const capacity=" + json.dumps(capacity) + ";" + r"""
+const html=renderTrafficComparison(capacity);
+assert(!/remain acceptable/.test(html),html);
+assert.match(html,/Unconfirmed/);
+""")

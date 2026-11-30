@@ -445,10 +445,11 @@ def test_sigkilled_cli_run_is_recovered_from_its_evidence_journal(tmp_path, caps
     output = capsys.readouterr()
     recovered = int(re.search(r"Recovered (\d+) recorded requests", output.err).group(1))
     assert recovered >= 1
-    page = (directory / "report.html").read_text()
     saved = json.loads((directory / "report.json").read_text())
     counts = saved["observations"]["request_counts"]
     assert counts["complete"] is False and counts["available"] is True
+    from tests.test_report_export import page_payload
+    assert page_payload((directory / "report.html").read_text())["detail"]["report"]["request_counts"] == counts
     assert counts["sent"] > 1 + sum(record["sent"] for record in saved["requests"])
     assert counts["budget_exempt"] == 1
     assert counts["budget_exempt_by_reason"] == {"preflight": 1}
@@ -462,5 +463,4 @@ def test_sigkilled_cli_run_is_recovered_from_its_evidence_journal(tmp_path, caps
                                                for record in saved["requests"])
     assert "Requests:" in output.out
     assert " (recovered; may be incomplete)" in output.out
-    assert " (recovered; may be incomplete)" in page
     assert journal.is_file()

@@ -66,13 +66,19 @@ async def test_mixed_live_conversations_overlap_and_keep_actual_history_isolated
     if retention == "none":
         import json
 
-        write_report(report, tmp_path, html=True)
+        write_report(report, tmp_path)
         saved = json.loads((tmp_path / "report.json").read_text())
         assert all(not row["output"] for row in saved["requests"])
         assert next(row for row in saved["checks"] if row["id"] == "sessions")["metrics"]["conversation_performance"] == measured
-        html = (tmp_path / "report.html").read_text()
-        assert "Average generation speed per user:" in html
-        assert "Conversation performance by task and turn" in html
+    # The run view shows conversation performance; the per-task and per-turn breakdown stays in
+    # report.json (the UI never showed it; owner decision 2026-11-29).
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    write_report(report, tmp_path / "page")
+    assert write_report_html(tmp_path / "page").status == "written"
+    text = rendered_text(tmp_path / "page")
+    for phrase in ("Conversation performance", "Average generation speed per user", "Conversation completion4 / 4"):
+        assert phrase in text, phrase
 
 
 @pytest.mark.parametrize("sessions,expected", [(1, "inconclusive"), (2, "inconclusive")])

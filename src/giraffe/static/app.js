@@ -1,5 +1,5 @@
 import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
-import {escape, order, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, performanceNumber, finitePerformance, minMaxDecimate, performanceEvidenceLabel, performanceStructuredValue, performanceDisplay, performanceInfo, performanceCard, performanceMetricTable, performanceIntegerTicks, performanceNiceTicks, performanceAxes, performanceStepValue, measurementLabel, performanceWindowOptions, answerExcerpt, metric, renderGpuSnapshots, loadAcceptanceChangeLabel, isProbe, comparisonOutputs, comparisonChange, comparisonMetricLabel, comparisonWarnings, comparisonCategory, comparisonWarningSummary, comparisonPolicyOutcomes, comparisonTable, comparisonCohort, comparisonValue, renderDeploymentChange, renderLogprobEvidence, renderActualToolCalls, renderResponseEvents, memorySize, requestFilterStatus, conditionStatusClass, coatPolygons, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, spotGlyph, createRunView, inProgress, orderedRequests, conditionStatusNames, conditionStatusGlyphs, requestFilterOptions, conditionProgress, conditionIdentity, conditionDescription, isSetupCondition, conditionDisplayName, phaseNames, phasePurposes, phaseChecks, plainName, phaseName, fallbackConditionId, fallbackCheck, requestPositions, renderRequestTermination, checkGroups, checkGuide, catalogTitle, scaleDownLabels, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, loadPointIdentity, loadPointLabel, renderAcceptedLoad, loadOutputCoverage, renderLoadGroupQualification, renderGatewayPolicyResults, renderSessionResults, summaryReport, reportSummary, knownCounts, shortReason, storageOmission, checkViolationIds, isFailingRequest, requestPriority, findingRequests, checkHasFailingRequests, renderGatewayAttributionResults, comparisonLoadLabel, infoHelp, comparisonSections, resultActions, renderDiagnostics, renderResources, renderComparisonDetails, createRunViewState, mosaicPageSize, mosaicGeometry, reticulateCells, runOutcome, answerChecks} from './run-view.mjs';
+import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runOutcome, answerChecks} from './run-view.mjs';
 
 
 // A live run never moves backwards: stopping does not return to running/queued, and a terminal run does not become active again.
@@ -42,15 +42,16 @@ const runViewEnv={get document(){return document;},get window(){return window;},
   get ResizeObserver(){return typeof ResizeObserver==='undefined'?undefined:ResizeObserver;},get setTimeout(){return typeof setTimeout==='function'?(...args)=>setTimeout(...args):undefined;},now:()=>Date.now(),
   patch:(...args)=>patchHTML(...args),rerender:()=>renderDetail(),openLiveRequest:slot=>openLiveRequest(slot),guardHeroActions:guard=>{state.heroActionGuard=guard;}};
 // Server reads for the run report: the same endpoints and JSON shapes the report always used.
-const runViewData={get available(){return typeof fetch==='function';},
+const runViewData={
   loadPerformance:(target,window)=>{const params=Object.entries({target,window}).filter(([,value])=>value!=null).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&');return api(`${runPath(state.detail.id)}/performance${params?'?'+params:''}`);},
   loadRequest:id=>api(`${runPath(state.detail.id)}/requests/${encodeURIComponent(id)}`),
   loadConditionRequests:({conditionId,target,status,page,pageSize})=>api(`${runPath(state.detail.id)}/conditions/${encodeURIComponent(conditionId)}/requests?${Object.entries({target,status,page,page_size:pageSize}).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&')}`),
   loadFindingEvidence:ids=>ids.map(id=>runViewData.loadRequest(id))};
 // Server-side actions the run report offers; the UI keeps its existing dialogs and flows.
-const runViewActions={saveBaseline:()=>openBaselineDialog(),runAgain:options=>rerun(options),compareWithBaseline:()=>openComparisonDialog(),keepRun:()=>toggleKept(),chooseNextChecks:()=>rerun({step:2}),download:kind=>`${runPath(state.detail.id)}/report.${kind}`};
+const runViewActions={saveBaseline:()=>openBaselineDialog(),runAgain:options=>rerun(options),compareWithBaseline:()=>openComparisonDialog(),keepRun:()=>toggleKept(),chooseNextChecks:()=>rerun({step:2}),download:kind=>({href:`${runPath(state.detail.id)}/${{config:'config.json',reproduction:'reproduction.json'}[kind]||`report.${kind}`}`})};
 const runViewState=createRunViewState();
-let {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderTrafficStages,renderTrafficComparison,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadResults,renderLoadTestResults,renderConcurrentResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition}=createRunView({source:runViewSource,view:runViewState,env:runViewEnv,data:runViewData,actions:runViewActions});
+const runView=createRunView({source:runViewSource,view:runViewState,env:runViewEnv,data:runViewData,actions:runViewActions});
+const {badge,requestStatus,conditionInfo,testLabel,scenarioLabel,requestIdentityContent,renderRequestContext,renderPhases,renderLoadResults,renderLoadTestResults,reportConfig,userStopped,bestKnownCounts,renderRequestCounts,renderAllRequests,renderTests,refreshConditionDialog,closeConditionDialog,handleConditionClick,syncAllRequestsFilter,focusMosaicStart,keepButton,renderGuidance,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,chooseReportTab,syncPerformanceSelection,renderReportToolbar,hidePerformanceTooltip,handlePerformanceClick,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,renderReport,renderChecks,liveStopReasons,conditionEvidenceIdentityText,closeRequestEvidence,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel}=runView;
 state.setupWorkspace=null;
 function resetJsonDraft(){state.jsonDraft=null;state.jsonBase=null;}
 const diskSize = (value) => {const size=Number(value || 0),units=['B','KiB','MiB','GiB','TiB'],i=size>0?Math.min(4,Math.floor(Math.log(size)/Math.log(1024))):0;return `${number(size/1024**i,i?1:0)} ${units[i]}`;};
@@ -87,48 +88,10 @@ function landOnce(element,identity) {
   landingAnimations.add(animation);
   animation.finished.then(()=>{animation.cancel();landingAnimations.delete(animation);},()=>landingAnimations.delete(animation));
 }
-function liveNodeKey(node) {
-  if(node.nodeType!==1)return '#text';
-  const identity=['data-live-key','data-condition-key','data-load-point','data-load-result','data-status-slot'].map(name=>node.getAttribute(name)).find(value=>value!==null) ?? node.id;
-  return `${node.tagName}:${identity || node.getAttribute('class')?.split(' ')[0] || ''}`;
-}
 function patchHTML(parent,html,{landing=false}={}) {
   syncLiveRun();
-  if(!parent.firstChild){parent.innerHTML=html;return;}
-  const template=document.createElement('template');template.innerHTML=html;
-  const pendingLandings=[];
-  const patch=(parent,next,path)=>{
-    const available=new Map();
-    for(const child of parent.childNodes){const key=liveNodeKey(child);if(!available.has(key))available.set(key,[]);available.get(key).push(child);}
-    const pairs=[...next.childNodes].map(wanted=>({wanted,current:available.get(liveNodeKey(wanted))?.shift()}));
-    // Remove obsolete siblings before comparing positions, so a deletion never moves its survivors.
-    for(const children of available.values())for(const child of children)parent.removeChild(child);
-    let cursor=parent.firstChild;
-    for(const {wanted,current} of pairs){
-      const identity=`${path}/${liveNodeKey(wanted)}`;
-      if(!current){parent.insertBefore(wanted,cursor);continue;}
-      if(current!==cursor){
-        if(parent.moveBefore)parent.moveBefore(current,cursor);
-        else {const focused=current.contains(document.activeElement)?document.activeElement:null;parent.insertBefore(current,cursor);focused?.focus({preventScroll:true});}
-      }
-      cursor=current.nextSibling;
-      if(current.nodeType!==1){if(current.nodeValue!==wanted.nodeValue)current.nodeValue=wanted.nodeValue;continue;}
-      if(current.isEqualNode(wanted))continue;
-      if(current.getAttribute('data-request-id')!==wanted.getAttribute('data-request-id'))cancelLandings(current);
-      const before=current.getAttribute('data-state'),after=wanted.getAttribute('data-state'),land=landing&&RUN_IN_PROGRESS_STATES.includes(before)&&after&&!inProgress(after)&&after!=='idle';
-      for(const attr of [...current.attributes]){
-        if(current.tagName==='DETAILS'&&attr.name==='open'||attr.name==='tabindex'&&current.classList.contains('request-spot'))continue;
-        if(!wanted.hasAttribute(attr.name))current.removeAttribute(attr.name);
-      }
-      for(const attr of wanted.attributes){
-        if(current.tagName==='DETAILS'&&attr.name==='open'||attr.name==='tabindex'&&current.classList.contains('request-spot'))continue;
-        if(current.getAttribute(attr.name)!==attr.value)current.setAttribute(attr.name,attr.value);
-      }
-      patch(current,wanted,identity);
-      if(land)pendingLandings.push([current,`${identity}:${current.closest('[data-request-id]')?.getAttribute('data-request-id') || ''}`]);
-    }
-  };
-  patch(parent,template.content,liveNodeKey(parent));
+  const pendingLandings=patchMarkup(parent,html,{document,cancel:cancelLandings,landing:landing?(current,wanted)=>{const before=current.getAttribute('data-state'),after=wanted.getAttribute('data-state');return RUN_IN_PROGRESS_STATES.includes(before)&&after&&!inProgress(after)&&after!=='idle';}:null});
+  if(!pendingLandings)return;
   for(const popover of $$('.field-help:popover-open',parent))positionFieldHelp(popover);
   for(const [element,identity] of pendingLandings)landOnce(element,identity);
 }
@@ -383,20 +346,6 @@ function enterRoute() {
     element.dataset.countText=element.textContent;requestAnimationFrame(tick);
   }
 }
-// One shared tooltip for spots and dots: instant, and it reads the same label assistive tech hears.
-let spotTipTarget=null,spotTipPosition=null;
-function showSpotTip(target,x,y) {
-  const tip=$('#spot-tip'),label=target?.getAttribute('aria-label');if(!tip||!label)return;
-  spotTipTarget=target;spotTipPosition={x,y};
-  const outcome=['pass','fail','timeout','cancelled','skipped','inconclusive',RUN.RUNNING,RUN.QUEUED,'reserved',RUN.STOPPING,'idle'].find(name=>target.classList.contains(name)) || 'idle';
-  const split=label.indexOf('. Request '),head=split<0?label:label.slice(0,split),rest=split<0?[]:[label.slice(split+2)];
-  tip.innerHTML=`<span class="status-icon" aria-hidden="true">${statusIcons[outcome]}</span><span><strong>${escape(head.replace(/[.:]$/,''))}</strong>${rest.length?`<small>${escape(rest.join(' ').replace(/\.\s+/g,' · ').replace(/\.$/,''))}</small>`:''}</span>`;
-  tip.hidden=false;
-  const bounds=tip.getBoundingClientRect(),left=Math.min(window.innerWidth-bounds.width-12,Math.max(12,x+14)),top=y-bounds.height-14<12?y+18:y-bounds.height-14;
-  tip.style.transform=`translate(${Math.round(left)}px,${Math.round(top)}px)`;
-}
-function hideSpotTip() {const tip=$('#spot-tip');if(tip)tip.hidden=true;spotTipTarget=null;spotTipPosition=null;}
-function refreshSpotTip() {if($('#spot-tip')?.hidden===false){if(spotTipTarget?.isConnected)showSpotTip(spotTipTarget,spotTipPosition.x,spotTipPosition.y);else hideSpotTip();}}
 async function route() {
   if(location.hash!=='#new')pendingTimeoutSetting=null;
   if(state.setupWorkspace&&location.hash!=='#new'){
@@ -1002,14 +951,6 @@ function textField(name,label,value,{rows=4,maxLength,hint,help,helpKey=name,wra
   const description=hint ?? fieldDescription(helpKey).hint;
   const control=`<textarea id="field-${escape(name)}" name="${escape(name)}" rows="${rows}" ${maxLength?`maxlength="${maxLength}"`:''} ${description?`aria-describedby="${escape(hintId)}"`:''} spellcheck="false">${escape(value ?? '')}</textarea>`;
   return renderField(name,label,control,{hint,help,helpKey,wrapperId,hintId});
-}
-function positionFieldHelp(popover) {
-  const trigger=document.getElementById(popover.dataset.helpFor);if(!trigger)return;
-  const bounds=trigger.getBoundingClientRect(),gutter=12,width=Math.min(360,document.documentElement.clientWidth-gutter*2);
-  popover.style.width=`${width}px`;
-  const height=popover.getBoundingClientRect().height;
-  popover.style.left=`${Math.max(gutter,Math.min(bounds.left,document.documentElement.clientWidth-width-gutter))}px`;
-  popover.style.top=`${bounds.bottom+8+height<=window.innerHeight-gutter?bounds.bottom+8:Math.max(gutter,bounds.top-height-8)}px`;
 }
 function baselineOptions(selected='') {return `<option value="">No baseline · first or standalone run</option>${state.baselines.map(b=>`<option value="${escape(b.id)}" ${b.id===selected?'selected':''}>${escape(b.name)} · ${statusLabels[b.overall] || b.overall || 'saved'} · ${date(b.saved_at)}</option>`).join('')}`;}
 function schemaField(name,value,schema,{label,hint,help,helpKey=name,placeholder='Use run setting',includeLimitHelp=true,hintAction=''}={}) {
@@ -3706,14 +3647,7 @@ document.addEventListener('keydown',event=>{
     if(button&&!button.disabled&&!event.repeat)button.click();return;
   }
   if(event.key==='Escape'&&state.openTest&&event.target.closest?.('[data-test-editor]')&&!document.querySelector?.(':popover-open')){toggleTestEditor(state.openTest,true);return;}
-  const spot=event.target.closest('.request-spot, .swarm-dot');
-  if(spot&&['Enter',' ','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key)){
-    event.preventDefault();if(event.key==='Enter'||event.key===' '){spot.dispatchEvent(new MouseEvent('click',{bubbles:true}));return;}
-    const svg=spot.closest('svg'),spots=$$('[tabindex]',svg),index=spots.indexOf(spot),cols=Number(svg.dataset.columns || 1);
-    const delta=event.key==='ArrowLeft'?-1:event.key==='ArrowRight'?1:event.key==='ArrowUp'?-cols:cols;
-    const next=event.key==='Home'?0:event.key==='End'?spots.length-1:Math.max(0,Math.min(spots.length-1,index+delta));
-    spot.setAttribute('tabindex','-1');spots[next].setAttribute('tabindex','0');spots[next].focus();return;
-  }
+  if(handleSpotKeydown(event))return;
   if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();primaryAction();return;}
   if(!event.metaKey&&!event.ctrlKey&&!event.altKey&&!event.target.closest('input,textarea,select,[contenteditable="true"]')){
     const key=event.key.toLowerCase();
@@ -3725,25 +3659,20 @@ document.addEventListener('keydown',event=>{
   }
   const configTab=event.target.closest('[data-config-tab]');if(configTab&&['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();switchConfigView(event.key==='Home'?'form':event.key==='End'?'json':state.configView==='form'?'json':'form');return;}});
 document.addEventListener('toggle',event=>{
-    if(event.target.matches('.all-requests'))cancelLandings(event.target);
-  handleReportToggle(event);
+  if(event.target.matches('.all-requests'))cancelLandings(event.target);
+  handleToggle(event);
   if(event.target.matches('.judge-configuration'))state.judgeEditorOpen=event.target.open;
-  if(event.target.matches('.field-help')&&event.newState==='open')positionFieldHelp(event.target);
 },true);
-window.addEventListener('resize',()=>$$('.field-help:popover-open').forEach(positionFieldHelp));
-document.addEventListener('scroll',event=>{
-  if(event.target.closest?.('.field-help'))return;
-  for(const popover of $$('.field-help:popover-open'))popover.hidePopover();
-},true);
-document.addEventListener('close',event=>{if(event.target.id==='test-dialog'&&runViewState.conditionDialog)conditionDialogClosed();},true);
-document.addEventListener('cancel',event=>{if(event.target.id==='test-dialog'){event.preventDefault();closeConditionDialog();}if(event.target.id==='request-dialog'){event.preventDefault();closeRequestEvidence();}if(event.target.id==='storage-dialog')state.cleanup=null;if(event.target.id==='dataset-dialog')closeDatasetDialog();},true);
-document.addEventListener('focusout',event=>{if(event.target.closest?.('.request-spot, .swarm-dot'))hideSpotTip();if(event.target.closest?.('[data-performance-chart]'))hidePerformanceTooltip();});
-document.addEventListener('pointerout',event=>{if(event.target.closest?.('[data-performance-chart]')&&!event.relatedTarget?.closest?.('[data-performance-chart]'))hidePerformanceTooltip();if(event.target.closest?.('.condition-spot')&&!event.relatedTarget?.closest?.('.condition-spot'))hoverCondition(null);if(event.target.closest?.('.request-spot, .swarm-dot')&&!event.relatedTarget?.closest?.('.request-spot, .swarm-dot'))hideSpotTip();});
-document.addEventListener('pointerover',event=>{const spot=event.target.closest?.('.request-spot, .swarm-dot');if(spot){if(spot.classList?.contains('condition-spot'))hoverCondition(spot);showSpotTip(spot,event.clientX,event.clientY);}else hideSpotTip();});
-document.addEventListener('focusin',event=>{if(event.target.dataset?.liveSlot!==runViewState.mosaicAutoFocus)runViewState.mosaicAutoFocus=null;const spot=event.target.closest?.('.request-spot, .swarm-dot');if(!spot){hideSpotTip();refreshConditionSelection();const plot=event.target.closest?.('[data-performance-chart]');if(plot)inspectPerformanceChart(plot.dataset.performanceChart,performancePlotView(plot.dataset.performanceChart).index??0);return;}if(!spot.classList?.contains('condition-spot'))refreshConditionSelection();if(spot.classList?.contains('condition-spot'))updateConditionFocus(spot);const box=spot.getBoundingClientRect();showSpotTip(spot,box.left+box.width/2,box.top);});
+window.addEventListener('resize',handleResize);
+document.addEventListener('scroll',handleScroll,true);
+document.addEventListener('close',handleDialogClose,true);
+document.addEventListener('cancel',event=>{if(handleDialogCancel(event))return;if(event.target.id==='storage-dialog')state.cleanup=null;if(event.target.id==='dataset-dialog')closeDatasetDialog();},true);
+document.addEventListener('focusout',handleFocusOut);
+document.addEventListener('pointerout',handlePointerOut);
+document.addEventListener('pointerover',handlePointerOver);
+document.addEventListener('focusin',handleFocusIn);
 document.addEventListener('pointermove',event=>{
-  if(handlePerformancePointer(event))return;
-  if(!$('#spot-tip')?.hidden&&event.target.closest?.('.request-spot, .swarm-dot'))showSpotTip(event.target.closest('.request-spot, .swarm-dot'),event.clientX,event.clientY);
+  if(handlePointerMove(event))return;
   const coat=document.querySelector?.('.hero-coat');if(!coat)return;
   const bounds=coat.getBoundingClientRect();
   coat.style.setProperty('--mx',`${event.clientX-bounds.left}px`);coat.style.setProperty('--my',`${event.clientY-bounds.top}px`);

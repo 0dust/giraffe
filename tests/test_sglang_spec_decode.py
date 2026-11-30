@@ -111,17 +111,12 @@ def saved_gauge_report(*, multi=False):
 
 def test_gauges_survive_json_html_and_ui_with_qualifications(tmp_path):
     value = saved_gauge_report()
-    path, html_path = write_report(value, tmp_path, html=True)
+    path = write_report(value, tmp_path)
     rows = summary(load_report(path))['sections']['server']
     selected = {r['id']: r for r in rows}
     assert selected[RATE]['value'] == .75
     assert selected[RATE]['sample_unit'] == 'label series in latest scrape'
     assert selected[RATE]['details']['selected_window_attribution'] == 'not established'
-    html = html_path.read_text()
-    assert 'SGLang reported acceptance rate' in html
-    assert '75' in html and '<small>%</small>' in html
-    assert 'bonus token' in html and 'earlier scheduler interval' in html
-    assert 'not a run-window total' in html
     run_render_checks('const rows=' + json.dumps(rows) + r''';
 const markup=performanceMetricTable(rows);
 document.querySelector('#main').innerHTML=markup;
@@ -136,9 +131,7 @@ assert.match(text,/not a run-window total/);
 
 def test_replica_values_remain_readable_in_both_renderers(tmp_path):
     value = saved_gauge_report(multi=True)
-    _, html_path = write_report(value, tmp_path, html=True)
-    assert '75%' in html_path.read_text()
-    assert 'Tp rank' in html_path.read_text()
+    write_report(value, tmp_path)
     rows = summary(value)['sections']['server']
     run_render_checks('const rows=' + json.dumps(rows) + r''';
 const markup=performanceMetricTable(rows);

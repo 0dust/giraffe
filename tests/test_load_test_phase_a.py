@@ -29,7 +29,6 @@ from giraffe.models import (
 )
 from giraffe.planning import request_plan
 from giraffe.runner import _Run, _checks
-from giraffe.reporting import _load_test_html
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -689,12 +688,6 @@ async def test_html_report_data_and_measure_only_has_no_accepted_capacity():
     await execute(run, c.targets[0], client)
     check = result(run, c.targets[0])
     assert check.id == "load" and not check.metrics["highest_accepted"]
-    html = _load_test_html(check.metrics)
-    assert (
-        "local drops" in html
-        and "aggregate output tokens/sec" in html
-        and "endpoint-reported" in html
-    )
 
 
 def test_virtual_clock_run_suite_uses_unified_load_and_preserves_accounting(monkeypatch):
@@ -924,52 +917,30 @@ def test_legacy_steady_arrivals_notes_and_known_context_do_not_size_from_client(
     assert not warning.get("blocking")
 
 
-def test_old_report_renderers_remain_readable():
+def test_old_report_renderers_remain_readable(tmp_path):
     from giraffe.models import CheckResult
-    from giraffe.reporting import _render
+    from giraffe.report_html import write_report_html
+    from giraffe.reporting import write_report
+    from tests.test_report_export import rendered_text
     from tests.test_web import report
 
     c = config()
     saved = report(c)
     saved.checks = [
-        CheckResult(
-            id="concurrency",
-            title="Concurrent load",
-            target="local",
-            status="inconclusive",
-            summary="Legacy concurrent report",
-            metrics={
-                "load_types": {"combinations": {"title": "Old combinations", "points": []}},
-                "configured_load_seconds": 15,
-            },
-        ),
-        CheckResult(
-            id="capacity",
-            title="Capacity",
-            target="local",
-            status="inconclusive",
-            summary="Legacy capacity report",
-            metrics={"traffic_stages": []},
-        ),
-        CheckResult(
-            id="arrivals",
-            title="Arrivals",
-            target="local",
-            status="inconclusive",
-            summary="Legacy arrivals report",
-            metrics={"planned": 8, "issued": 4},
-        ),
+        CheckResult(id="concurrency", title="Concurrent load", target="local", status="inconclusive",
+                    summary="Legacy concurrent report",
+                    metrics={"load_types": {"combinations": {"title": "Old combinations", "points": []}},
+                             "configured_load_seconds": 15}),
+        CheckResult(id="capacity", title="Capacity", target="local", status="inconclusive",
+                    summary="Legacy capacity report", metrics={"traffic_stages": []}),
+        CheckResult(id="arrivals", title="Arrivals", target="local", status="inconclusive",
+                    summary="Legacy arrivals report", metrics={"planned": 8, "issued": 4}),
     ]
-    html = _render(saved)
-    assert all(
-        text in html
-        for text in (
-            "Old combinations",
-            "Legacy capacity report",
-            "Legacy arrivals report",
-            "How these are measured",
-        )
-    )
+    write_report(saved, tmp_path)
+    assert write_report_html(tmp_path).status == "written"
+    text = rendered_text(tmp_path)
+    assert all(phrase in text for phrase in ("Legacy concurrent report", "Legacy capacity report",
+                                              "Legacy arrivals report")), text
 
 
 def test_accepted_timeout_can_exceed_response_limit_even_when_errors_allowed():
@@ -1087,7 +1058,6 @@ async def test_concurrent_window_extends_until_minimum_requests_start(minimum, e
         assert any(note in (row.get("reason") or "") for row in saved.conditions)
         _print_result(saved, tmp_path / "report.json", None, {})
         assert note in " ".join(capsys.readouterr().out.split())
-        assert note in _load_test_html(obs)
         sending, drain = run.observations["local"]["schedule_transitions"]
         assert sending["end_ms"] == point["sending_end_ms"] == drain["start_ms"]
         assert sending["end_ms"] == pytest.approx(max(r.dispatch_ms for r in run.records), abs=2)

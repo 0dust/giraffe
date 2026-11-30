@@ -1,7 +1,6 @@
 """One declared deployment change survives collection and reproduction exports."""
 
 import json
-from html import unescape
 
 import pytest
 
@@ -48,15 +47,9 @@ async def test_grouped_change_survives_run_baseline_export_and_rerun(tmp_path, i
         assert "not evidence of causality" in diff["interpretation"]
         assert baseline.model_dump_json() == original
 
-        write_report(comparison, tmp_path, html=True)
+        write_report(comparison, tmp_path)
         saved = load_report(tmp_path)
         assert saved.baseline["targets"][0]["configuration_diff"] == diff
-        html = unescape((tmp_path / "report.html").read_text())
-        assert f'Deployment change: {", ".join(FIELDS)}' in html
-        assert ('(one intended change)' in html) is isinstance(intended, list)
-        assert 'Confounded: multiple unrelated changes' not in html
-        assert 'data:application/json' not in html and '<script' not in html
-        assert all(field in html for field in FIELDS)
         exported = reproduction_export(saved)
         assert exported["deployments"]["local"]["intended_change"] == intended
         rerun_config = RunConfig.model_validate(exported["config"])

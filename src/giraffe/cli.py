@@ -11,7 +11,6 @@ import json
 import logging
 import signal
 import secrets
-import shlex
 import ipaddress
 import importlib.util
 import sys
@@ -39,77 +38,17 @@ if _required_modules_available():
     import yaml
     from pydantic import ValidationError
 
-    from giraffe import __version__
     from giraffe.stop_cause import cause_of, finished_fields, stopping_fields
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
-    from giraffe.models import (CHECK_NAMES, ConfigDraft, RunConfig, RunReport, is_legacy_config,
-                               known_request_counts, migrate_concurrent_load, migrate_load_test, migrate_run_limits, migration_limit_notes, merge_migration_warnings)
-    from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size, parse_size
+    from giraffe.models import (CHECK_NAMES, ConfigDraft, RunConfig, RunReport,
+                               known_request_counts, migration_limit_notes)
+    from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
+    from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, load_configuration, load_report,
+                                    migrated_configuration, parser)
 else:
     raise SystemExit(states.EXIT_CODE_USAGE)
-
-
-class UsageError(SystemExit):
-    """An argument error that can use the caller's requested output format."""
-
-    def __init__(self, message: str):
-        super().__init__(states.EXIT_CODE_USAGE)
-        self.message = message
-
-    def __str__(self) -> str:
-        return self.message
-
-
-class ModelSelectionError(ValueError):
-    """A URL-only run needs an explicit model choice before it can start."""
-
-
-class LegacyNonstream(argparse.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        namespace.stream = False
-        namespace._legacy_nonstream = True
-
-
-class FullHelp(argparse.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        parser.show_advanced = True
-        parser.print_help()
-        parser.exit()
-
-
-class ArgumentParser(argparse.ArgumentParser):
-    def format_help(self) -> str:
-        hidden = [(action, action.help) for action in self._actions
-                  if getattr(action, "advanced", False) and not getattr(self, "show_advanced", False)]
-        try:
-            for action, _ in hidden:
-                action.help = argparse.SUPPRESS
-            return super().format_help()
-        finally:
-            for action, help_text in hidden:
-                action.help = help_text
-
-    def error(self, message: str) -> None:
-        raise UsageError(message)
-
-
-def _nonnegative(value: str) -> int:
-    number = int(value)
-    if number < 0:
-        raise ValueError("must be non-negative")
-    return number
-
-
-def _cleanup_size(value: str) -> int:
-    try:
-        size = parse_size(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("Cleanup --max-total must be positive; use --older-than 0 to remove all unprotected runs") from None
-    if not size:
-        raise argparse.ArgumentTypeError("Cleanup --max-total must be positive; use --older-than 0 to remove all unprotected runs")
-    return size
 
 
 logger = logging.getLogger(__name__)
@@ -126,25 +65,6 @@ def _heartbeat(path: Path):
         heartbeat.close()
 
 
-def _storage_flags(command: argparse.ArgumentParser) -> None:
-    for name, label in (("max_total_storage", "saved runs on disk, excluding baselines"),
-                        ("min_free_disk", "free disk required before starting"),
-                        ("max_run_storage", "retained JSON per run on disk")):
-        command.add_argument("--" + name.replace("_", "-"), type=parse_size,
-                             default=DEFAULT_LIMITS[name], metavar="SIZE",
-                             help=f"Limit for {label}; bytes or e.g. 500MiB, 2GiB; 0 disables "
-                                  f"(default: {DEFAULT_LIMITS[name]} bytes)")
-
-
-def _auto_cleanup_flags(command: argparse.ArgumentParser) -> None:
-    command.add_argument("--auto-cleanup-keep-latest", type=_nonnegative, metavar="N",
-                         help="After each run, delete eligible runs beyond newest N (default: off)")
-    command.add_argument("--auto-cleanup-older-than", type=_nonnegative, metavar="DAYS",
-                         help="After each run, delete eligible runs older than DAYS (default: off)")
-    command.add_argument("--auto-cleanup-max-total", type=_cleanup_size, metavar="SIZE",
-                         help="After each run, delete oldest eligible runs to reach SIZE (default: off)")
-
-
 def _auto_cleanup_policy(args: argparse.Namespace) -> dict:
     names = {"keep_latest": "auto_cleanup_keep_latest", "older_than_days": "auto_cleanup_older_than",
              "max_total_bytes": "auto_cleanup_max_total"}
@@ -153,224 +73,6 @@ def _auto_cleanup_policy(args: argparse.Namespace) -> dict:
 
 def _storage_limits(args: argparse.Namespace) -> dict:
     return {name: getattr(args, name) for name in DEFAULT_LIMITS}
-
-
-def parser() -> argparse.ArgumentParser:
-    app = ArgumentParser(
-        prog="giraffe", description="Run a bounded, built-in health suite against your LLM endpoint."
-    )
-    app.add_argument("--version", action="version", version=__version__)
-    commands = app.add_subparsers(dest="command", required=True)
-    commands.add_parser("describe", help="Print checks, defaults and the full configuration schema as JSON")
-    marker = commands.add_parser("mark-scale-down", help="Mark an external replica removal in an active run")
-    marker.add_argument("run_dir", type=Path)
-    marker.add_argument("--event-id", required=True)
-    marker.add_argument("--replica-id")
-    marker.add_argument("--source", default="operator")
-    marker.add_argument("--operator-at", help="Optional operator timestamp; retained separately from worker receipt time")
-    marker.add_argument("--wait-seconds", type=float, default=5)
-    marker.add_argument("--output-format", choices=["text", "json"], default="text")
-    traces = commands.add_parser("sglang-traces", help="Collect local SGLang terminal traces (optional tracing extra)")
-    traces.add_argument("--output", required=True, type=Path)
-    traces.add_argument("--port", type=int, default=4318)
-    validate = commands.add_parser("validate", help="Validate and normalize a configuration without traffic")
-    validate.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
-    validate.add_argument("--output-format", choices=["text", "json"], default="text")
-    validate.add_argument("--show-config", action="store_true", help="Print the normalized configuration in text mode")
-    validate.add_argument("--runs-dir", type=Path, help="Use recent run observations from this directory")
-    preview = commands.add_parser("preview", help="Preview a draft configuration without traffic")
-    preview.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
-    preview.add_argument("--output-format", choices=["text", "json"], default="json")
-    preview.add_argument("--runs-dir", type=Path, help="Use recent run observations from this directory")
-    importer = commands.add_parser("import-dataset", help="Preview CSV or JSON dataset import as JSON without traffic")
-    importer.add_argument("--file", required=True, type=Path)
-    importer.add_argument("--input-field")
-    importer.add_argument("--expected-field")
-    importer.add_argument("--scorer", choices=["judge", "exact"], default="judge")
-    trial = commands.add_parser("try-example", help="Run one dataset example against one target")
-    trial.add_argument("--config", required=True, type=Path)
-    trial.add_argument("--case", required=True, dest="fixture_id")
-    trial.add_argument("--target", required=True, dest="target_name")
-    trial.add_argument("--output", type=Path)
-    trial.add_argument("--output-format", choices=["text", "json"], default="text")
-    _storage_flags(trial)
-    web = commands.add_parser("ui", aliases=["web"], help="Open the local web interface")
-    web.add_argument("--port", type=int, default=8765)
-    web.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
-    web.add_argument("--no-browser", action="store_true", help="Print the access link without opening a browser")
-    web.add_argument("--allow-restart-command", action="store_true", help="Allow configured server restart commands")
-    web.add_argument("--runs-dir", type=Path, default=Path("runs"))
-    web.add_argument("--config", type=Path, help="Prefill the run form from a YAML/JSON config")
-    _storage_flags(web)
-    _auto_cleanup_flags(web)
-    init = commands.add_parser("init", help="Write a starter configuration")
-    from giraffe.init_config import ENGINES
-    init.add_argument("--engine", choices=list(ENGINES), default="ollama")
-    init.add_argument("--url", help="Endpoint to discover the served model from")
-    init.add_argument("--output", type=Path, default=Path("giraffe.yaml"))
-    init.add_argument("--force", action="store_true", help="Replace an existing configuration")
-    storage = commands.add_parser("storage", help=argparse.SUPPRESS)
-    storage.add_argument("--runs-dir", type=Path, default=Path("runs"))
-    storage.add_argument("--output-format", choices=["text", "json"], default="text")
-    _storage_flags(storage)
-    _auto_cleanup_flags(storage)
-    cleanup = commands.add_parser("cleanup", help=argparse.SUPPRESS)
-    cleanup.add_argument("--runs-dir", type=Path, default=Path("runs"))
-    cleanup.add_argument("--older-than", type=_nonnegative, dest="older_than_days", metavar="DAYS")
-    cleanup.add_argument("--keep-latest", type=_nonnegative, metavar="N",
-                         help="Keep newest N runs; protected runs count toward N too")
-    cleanup.add_argument("--max-total", type=_cleanup_size, dest="max_total_bytes", metavar="SIZE",
-                         help="Positive target size on disk; use --older-than 0 to remove all unprotected runs")
-    cleanup.add_argument("--yes", action="store_true", help="Delete the previewed candidates")
-    keep = commands.add_parser("keep", help=argparse.SUPPRESS)
-    keep.add_argument("run_dir", type=Path, metavar="RUN_DIR")
-    keep.add_argument("--off", action="store_true", help="Remove the cleanup protection marker")
-    runs = commands.add_parser("runs", help="List, clean up or protect saved runs")
-    run_actions = runs.add_subparsers(dest="runs_action", required=True)
-    for name, parent, description in (("list", storage, "Show saved-run sizes and limits"),
-                                       ("cleanup", cleanup, "Preview or delete old runs"),
-                                       ("keep", keep, "Protect a run from cleanup")):
-        nested = run_actions.add_parser(name, parents=[parent], add_help=False, help=description)
-        nested.set_defaults(command={"list": "storage"}.get(name, name))
-    hidden_commands = {"storage", "cleanup", "keep"}
-    commands._choices_actions[:] = [action for action in commands._choices_actions
-                                   if action.dest not in hidden_commands]
-    for name in ("run", "cold-start"):
-        run = commands.add_parser(name, help="Run the suite" if name == "run" else
-                                  "Explicitly restart one configured target and test readiness",
-                                  formatter_class=argparse.RawDescriptionHelpFormatter,
-                                  epilog="""Examples:
-  giraffe run --url http://127.0.0.1:11434/v1 --model llama3.2:3b
-  giraffe run --config giraffe.yaml
-  giraffe run --config giraffe.yaml --baseline runs/previous
-
-Reasoning models: set reasoning_effort or chat_template_kwargs under YAML
-request_options. Example:
-https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml
-
-Exit codes:
-  0  pass
-  1  fail
-  2  inconclusive
-  3  blocked (including preflight failure)
-  4  usage or configuration error
-  130  cancelled (Ctrl+C)
-
-Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
-        source = run.add_mutually_exclusive_group()
-        source.add_argument("--config", type=Path, help="YAML or JSON run configuration; - reads stdin")
-        source.add_argument("--manifest", type=Path, help="Rerun the configuration in a saved report")
-        run.add_argument("--url", help="OpenAI-compatible origin, API base, or chat-completions URL")
-        run.add_argument("--model", help="Model name served by the endpoint")
-        run.add_argument("--api-key-env", help="Name of an environment variable containing the key")
-        run.add_argument("--concurrency", type=int, help="Set both the simultaneous-request limit and default check concurrency (legacy)")
-        run.add_argument("--simultaneous-limit", "--max-concurrency", type=int, help="Simultaneous limit across the suite (default: Not set)")
-        run.add_argument("--default-concurrency", type=int, help="Default parallelism for checks (default: 4)")
-        run.add_argument("--no-simultaneous-limit", action="store_true", help="Leave simultaneous target requests without a suite ceiling")
-        run.add_argument("--max-requests", type=int, help="Maximum inference requests charged across all targets. Not charged: the connection preflight and the readiness probe after a cold-start restart; the report lists them as exempt (default: Not set)")
-        run.add_argument("--no-max-requests", action="store_true", help="Leave the suite request budget Not set")
-        run.add_argument("--no-max-duration", action="store_true", help="Leave the suite traffic duration Not set")
-        run.add_argument("--max-memory", type=int, dest="max_memory_mb",
-                         help="Maximum memory (RAM growth during this run) in MiB (default: 4096); 0 disables. Only unfinished work stops when sampled RAM growth exceeds the limit; completed checks keep their results")
-        run.add_argument("--max-duration", type=float, dest="max_duration_seconds", help="Maximum duration in seconds (default: Not set). Stops new requests and cancels in-progress requests when reached. Excludes AI evaluation and report saving")
-        run.add_argument("--request-timeout", type=float, dest="request_timeout_seconds", help="Request timeout in seconds (default per request); per-check overrides and load_test.request_timeout_seconds take precedence")
-        run.add_argument("--max-output-tokens", type=int, help="Maximum output tokens per request (default); check and saved-request overrides apply")
-        run.add_argument("--context-limit", type=int, help="Context window for context and history checks; Concurrent load uses profile token targets")
-        run.add_argument("--samples", type=int, help="Samples for count-based checks; Concurrent load uses its configured duration")
-        run.add_argument("--sustained-seconds", type=float, help="Duration of sustained recovery load in seconds")
-        run.add_argument("--stop-after-errors", type=int, help="Stop after this many request errors")
-        run.add_argument("--unresponsive-after-failures", type=int,
-                         help="Consecutive no-body inference failures before stopping a target, together with the silence interval (default: 5; 0 disables)")
-        run.add_argument("--unresponsive-for", type=float, dest="unresponsive_for_seconds",
-                         help="Minimum seconds without response body data before stopping a target (default: 45; headers and readiness polls do not reset it)")
-        run.add_argument("--checks", metavar="CHECKS", help="Comma-separated names: " + ", ".join(CHECK_NAMES))
-        run.add_argument("--structured-output", action="store_true", default=None, dest="structured_json",
-                         help="Include structured JSON output checks")
-        run.add_argument("--skip-preflight", action="store_true", help="Skip the bounded connection/model probe")
-        run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
-        run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
-        run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
-        run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
-        run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx"], help="Metrics format used by the statistics endpoint")
-        run.add_argument("--tool-calling", action="store_true", default=None, help="Include tool-calling capability checks")
-        run.add_argument("--metrics", action="store_true", default=None, help="Include GPU metrics observations")
-        run.add_argument("--nonstream", action=LegacyNonstream, nargs=0, default=None, dest="stream", help=argparse.SUPPRESS)
-        run.add_argument("--no-stream", action="store_false", default=None, dest="stream", help="Disable streaming responses")
-        run.add_argument("--overlap-models", action="store_true", default=None, help="Run targets concurrently within the shared request limit")
-        run.add_argument("--fixtures", dest="custom_fixtures", help="Optional custom fixture JSON")
-        run.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
-                         help="Import local request-pack JSON into the portable configuration")
-        run.add_argument("--retention", choices=["all", "failures", "none"], help="Keep response text for all requests, failures only, or none; request metadata (timings, status, scores) is always saved. Retention does not cap disk usage; storage limits do")
-        run.add_argument("--ca-bundle", help="TLS CA certificate bundle path")
-        run.add_argument("--proxy", help="HTTP proxy URL")
-        for option in ("first-output-ms", "latency-ms", "stream-gap-ms",
-                       "min-output-tokens-per-second", "max-error-rate", "min-correctness",
-                       "regression-percent", "regression-rate-points"):
-            run.add_argument("--" + option, type=float, help="Threshold for " + option.replace("-", " "))
-        run.add_argument("--baseline", type=Path, help="Compare to this explicitly saved report")
-        run.add_argument("--output", type=Path, help="New report directory (never overwrites a run)")
-        run.add_argument("--save-config", type=Path, help="Write the normalized version-2 run configuration as JSON")
-        run.add_argument("--output-format", choices=["text", "json"], default="text", help="Result format on stdout; progress is written to stderr")
-        run.add_argument("--json", action="store_const", const="json", dest="output_format",
-                         help="Alias for --output-format json")
-        run.add_argument("--quiet", action="store_true", help="Print only the final verdict; warnings stay on stderr")
-        run.add_argument("--fail-on", choices=["fail", "inconclusive", "never"], default="inconclusive",
-                         help="Gate on fail/inconclusive (default), fail only, or never; errors still exit nonzero")
-        run.add_argument("--junit", type=Path, metavar="PATH", help="Write JUnit XML")
-        run.add_argument("--summary-md", type=Path, metavar="PATH", help="Write a Markdown summary")
-        run.add_argument("--help-all", action=FullHelp, nargs=0, help="Show advanced options too")
-        run.add_argument("--verbose", action="store_true", help="Show internal stages and memory observations")
-        _storage_flags(run)
-        _auto_cleanup_flags(run)
-        run.add_argument("--runs-dir", type=Path, help="Explicit root for automatic cleanup; output must be a direct child")
-        run.add_argument("--html", action="store_true", help="Also save a standalone HTML report")
-        if name == "cold-start":
-            run.add_argument("--restart", required=True, help="Name of target with restart_command")
-        legacy = {"--concurrency", "--metrics", "--structured-output", "--tool-calling", "--nonstream"}
-        common = {"help", "help_all", "config", "url", "model", "api_key_env", "simultaneous_limit",
-                  "default_concurrency", "max_requests", "max_duration_seconds", "request_timeout_seconds",
-                  "max_output_tokens", "checks", "stream", "baseline", "output", "output_format", "verbose",
-                  "quiet", "fail_on", "junit", "summary_md", "html", "skip_preflight", "restart"}
-        advanced = run.add_argument_group("advanced (shown with --help-all)")
-        for action in list(run._actions):
-            if legacy.intersection(action.option_strings):
-                action.help = argparse.SUPPRESS
-            elif action.dest not in common:
-                action.advanced = True
-                for group in run._action_groups:
-                    if action in group._group_actions:
-                        group._group_actions.remove(action)
-                advanced._group_actions.append(action)
-    report = commands.add_parser("report", help="Print a saved or recovered run summary; optionally export HTML or CI artifacts",
-                                 description="Print the verdict, request counts and check results for a saved or recovered run without sending model requests. Optionally export HTML or CI artifacts.")
-    report.add_argument("run_dir", type=Path, metavar="RUN_DIR")
-    report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
-    report.add_argument("--junit", type=Path, metavar="PATH")
-    report.add_argument("--summary-md", type=Path, metavar="PATH")
-    report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <file name>.report.html beside any other report file; never the input or a non-Giraffe file)")
-    export = commands.add_parser("export", help="Print a sanitized reproduction snapshot as JSON")
-    export.add_argument("report", type=Path)
-    inspect = commands.add_parser("inspect", help="Print recorded deployment, per-user outcomes, telemetry and comparison JSON")
-    inspect.add_argument("report", type=Path)
-    baseline = commands.add_parser("baseline", help="Explicitly save a run for future comparisons")
-    actions = baseline.add_subparsers(dest="action", required=True)
-    save = actions.add_parser("save", help="Save a chosen report; never changes it during runs")
-    save.add_argument("report", type=Path)
-    save.add_argument("destination", type=Path)
-    save.add_argument("--replace", action="store_true", help="Explicitly replace an existing baseline")
-    save.add_argument("--output-format", choices=["text", "json"], default="text")
-    commands.metavar = "{" + ",".join(name for name in commands.choices if name not in hidden_commands) + "}"
-    return app
-
-
-def load_report(path: Path) -> RunReport:
-    source = path / "report.json" if path.is_dir() else path
-    try:
-        return RunReport.model_validate_json(source.read_text())
-    except ValidationError as error:
-        if any(item["type"] == "json_invalid" for item in error.errors(include_input=False, include_url=False)):
-            raise ValueError(f"Invalid JSON in report file: {source.resolve()}") from None
-        raise
 
 
 def _report_for_render(path: Path) -> RunReport:
@@ -382,9 +84,9 @@ def _report_for_render(path: Path) -> RunReport:
             raise
         from giraffe.evidence import recover_evidence
         from giraffe.reporting import write_report
-        from giraffe.storage import _read, pid_alive, run_alive, update_metadata
+        from giraffe.storage import pid_alive, read_metadata, run_alive, update_metadata
 
-        meta = _read(path / ".web.json")
+        meta = read_metadata(path)
         pid = meta.get("owner_pid")
         if (meta.get("owner_host") == socket.gethostname()
                 and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
@@ -404,164 +106,45 @@ def _report_for_render(path: Path) -> RunReport:
                         remove=("recovery_attempts", "recovery_retry_at", "error", "error_id"))
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
+        recovered._recovered_now = True
         return recovered
 
 
-def load_configuration(path: Path) -> dict:
-    if path != Path("-") and not path.exists():
-        raise ValueError(f"config file not found: {path}")
-    values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_text())
-    if not isinstance(values, dict):
-        raise ValueError("Configuration must be a YAML/JSON object")
-    return values
+def _saved_run_storage_limit(report) -> int:
+    """The per-run storage limit a run was saved with (its manifest's storage record), else the default."""
+    value = (report.manifest.get("storage") or {}).get("limit_bytes")
+    return value if type(value) is int and value >= 0 else DEFAULT_LIMITS["max_run_storage"]
 
 
-def _migrated_values(values):
-    values, limit_notes = migrate_run_limits(values)
-    values, load_notes, warnings = migrate_concurrent_load(values)
-    values, combined_notes, combined_warnings = migrate_load_test(values)
-    return values, limit_notes + load_notes + combined_notes, merge_migration_warnings(warnings, combined_warnings)
+def _write_report_html(directory: Path, *, max_run_storage: int, output: Path | None = None,
+                       source: Path | None = None, progress_at: float | None = None) -> tuple[Path | None, str | None]:
+    """Write report.html; Ctrl-C during the render skips only the page. Returns (path, warning).
 
+    ``progress_at``: seconds since the run started, for the "Writing report.html" stage line; no line when None."""
+    from giraffe.report_html import INTERRUPTED, HTMLInterrupted, html_warning, write_report_html
 
-def _configuration_notes(config, notes, warnings, *, startup=False, verbose=False, path=None):
-    config._migration_notes = list(dict.fromkeys([*notes, *config._migration_notes]))
-    config._migration_warnings = merge_migration_warnings(warnings, config._migration_warnings)
-    for warning in config._migration_warnings:
-        _warn(warning["msg"])
-    visible = migration_limit_notes(config._migration_notes)
-    details = [note for note in config._migration_notes if note not in visible]
-    for note in (visible if startup and not verbose else config._migration_notes):
-        _say(f"Migration: {note}")
-    if startup and not verbose and details:
-        settings = "setting was" if len(details) == 1 else "settings were"
-        summary = f"Migration: {len(details)} other {settings} converted from an earlier Giraffe version."
-        if path is not None:
-            summary += f" Run giraffe preview --config {shlex.quote(str(path))} to list them."
-        _say(summary)
-    return config
+    if progress_at is not None:
+        from .terminal_summary import progress_line
 
+        _console().write([progress_line(progress_at, "Writing report.html")])
 
-def migrated_configuration(values, model=RunConfig, **note_options):
-    values, notes, warnings = _migrated_values(values)
-    return _configuration_notes(model.model_validate(values), notes, warnings, **note_options)
+    def stop(signum, frame):
+        raise HTMLInterrupted
 
-
-def configuration(args: argparse.Namespace) -> RunConfig:
-    for dest, flag, replacement in (("structured_json", "--structured-output", "--checks json"),
-                                     ("tool_calling", "--tool-calling", "--checks tools"),
-                                     ("metrics", "--metrics", "--checks gpu")):
-        if getattr(args, dest, None):
-            print(f"Deprecated: {flag}; use {replacement}.", file=sys.stderr)
-    if getattr(args, "_legacy_nonstream", False):
-        print("Deprecated: --nonstream; use --no-stream.", file=sys.stderr)
-    values, notes = {}, []
-    if args.config:
-        values = load_configuration(args.config)
-    elif args.manifest:
-        values = dict(load_report(args.manifest).manifest["config"])
-    else:
-        values["config_version"] = 2
-    if args.concurrency is not None and is_legacy_config(values):
-        # Rebuild inherited legacy parallelism from the overridden limit while
-        # preserving settings the saved input explicitly assigned to checks.
-        values["concurrency"] = args.concurrency
-    values, notes, warnings = _migrated_values(values)
-    if values.get("restart_target"):
-        if args.command != "cold-start":
-            raise ValueError("Restart requires the explicit cold-start --restart TARGET command")
-        values.pop("restart_target", None)
-    if args.url or args.model or args.api_key_env:
-        if "targets" in values:
-            raise ValueError("Use targets in the config, or --url/--model; do not combine them")
-        if not args.url:
-            raise ValueError("Provide --url with --model, or use --config")
-        model = args.model or _discover_model(args, values)
-        values["targets"] = [{"name": "local", "url": args.url, "model": model,
-                              "api_key_env": args.api_key_env}]
-    if "targets" not in values:
-        raise ValueError("Provide --url, or --config with at least one target")
-    for target in values["targets"] if isinstance(values["targets"], list) else []:
-        if isinstance(target, dict) and not target.get("model"):
-            target["model"] = _discover_model(args, values, target)
-    for name in RunConfig.model_fields:
-        value = getattr(args, name, None)
-        if value is not None and name not in {"checks", "limits"}:
-            values[name] = value
-    if args.concurrency is not None:
-        values["default_concurrency"] = args.concurrency
-        notes.append(f"--concurrency {args.concurrency} sets both the simultaneous-request limit and default_concurrency; use --simultaneous-limit to set only the ceiling.")
-    if args.default_concurrency is not None:
-        values["default_concurrency"] = args.default_concurrency
-    if args.simultaneous_limit is not None:
-        values["concurrency"] = args.simultaneous_limit
-    for flag, field in (("no_max_requests", "max_requests"),
-                        ("no_max_duration", "max_duration_seconds"),
-                        ("no_simultaneous_limit", "concurrency")):
-        if getattr(args, flag):
-            values[field] = None
-    if args.checks is not None:
-        values["checks"] = [part.strip() for part in args.checks.split(",") if part.strip()]
-    elif "checks" in values:
-        # Explicit CLI opt-ins can extend a saved selection. An explicit --checks
-        # list remains authoritative, including when it deselects optional tests.
-        values["checks"] = list(values["checks"])
-        for flag, check in (("structured_json", "json"), ("metrics", "gpu"), ("tool_calling", "tools")):
-            if getattr(args, flag, None) and check not in values["checks"]:
-                values["checks"].append(check)
-    limits = dict(values.get("limits") or {})
-    for name in RunConfig.model_fields["limits"].annotation.model_fields:
-        value = getattr(args, name, None)
-        if value is not None:
-            limits[name] = value
-    values["limits"] = limits
-    if args.request_pack_file is not None:
-        if values.get("request_pack") is not None:
-            raise ValueError("Do not combine an inline request_pack with --request-pack")
-        if values.get("custom_fixtures"):
-            raise ValueError("request_pack cannot be combined with custom_fixtures")
-        if "://" in args.request_pack_file:
-            raise ValueError("--request-pack requires a local JSON file path")
-        from giraffe.request_pack import load_request_pack
-
-        values["request_pack"] = load_request_pack(args.request_pack_file).model_dump(mode="json")
-        values["request_source"] = "request_pack"
-    if args.command == "cold-start":
-        values["restart_target"] = args.restart
-    if getattr(args, "deployment_file", None):
-        from giraffe.deployment import load_metadata
-        values["targets"][0].setdefault("deployment", {}).update(load_metadata(args.deployment_file))
-    for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
-        if getattr(args, key, None) is not None:
-            values["targets"][0][key] = getattr(args, key)
-    args._configuration_input = values
-    return _configuration_notes(RunConfig.model_validate(values), notes, warnings,
-                                startup=args.command == "run", verbose=getattr(args, "verbose", False), path=args.config)
-
-
-def _discover_model(args: argparse.Namespace, values: dict | None = None, target: dict | None = None) -> str:
-    from giraffe.preflight import ModelDiscovery, PreflightError, discover_models
-
-    values, target = values or {}, target or {}
-    body = ModelDiscovery(url=target.get("url") or args.url,
-                          api_key_env=args.api_key_env or target.get("api_key_env"),
-                          headers_env=target.get("headers_env") or {},
-                          ca_bundle=args.ca_bundle if args.ca_bundle is not None else values.get("ca_bundle"),
-                          proxy=args.proxy if args.proxy is not None else values.get("proxy"))
+    previous = {}
     try:
-        discovered = asyncio.run(discover_models(body, allow_manual=True))
-    except PreflightError as error:
-        message = str(error).rstrip(". ")
-        if "environment variable" in message and "is not set" in message:
-            raise ModelSelectionError(message) from None
-        raise ModelSelectionError(f"{message}. Provide --model to select the served model.") from None
-    models = discovered["models"]
-    if len(models) > 1:
-        raise ModelSelectionError("Choose --model: " + ", ".join(models))
-    if not models:
-        raise ModelSelectionError("No model could be discovered. Provide --model with the served model name.")
-    if not getattr(args, "quiet", False):
-        _say(f"Using model {models[0]} (only model served)")
-    return models[0]
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                previous[sig] = signal.signal(sig, stop)
+            except ValueError:  # Not on the main thread: the render cannot be interrupted separately.
+                break
+        result = write_report_html(directory, max_run_storage=max_run_storage, output=output, source=source)
+    except HTMLInterrupted:
+        return None, html_warning(INTERRUPTED, directory=directory)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return result.path, result.warning
 
 
 async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool = False, quiet: bool = False,
@@ -1037,7 +620,7 @@ def _main(argv: list[str] | None = None) -> int:
                 migration_warnings = resolved._migration_warnings
                 defaults["restart_target"] = None
             import uvicorn
-            from giraffe.web import create_app
+            from giraffe.web import HTTP_SHUTDOWN_SECONDS, create_app
 
             with socket.socket(socket.AF_INET6 if ":" in args.host else socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1065,8 +648,8 @@ def _main(argv: list[str] | None = None) -> int:
                 print(f"Giraffe UI: {access_url} — open in your browser\n"
                       f"Local runs: {args.runs_dir.resolve()}\n"
                       "Review the plan, then choose Launch.", flush=True)
-                server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port,
-                                                       log_level="warning"))
+                server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning",
+                                                       timeout_graceful_shutdown=HTTP_SHUTDOWN_SECONDS))
                 try:
                     server.run(sockets=[listener])
                 except KeyboardInterrupt:
@@ -1076,28 +659,40 @@ def _main(argv: list[str] | None = None) -> int:
             if args.output and not args.html:
                 raise ValueError("--output requires --html")
             report = _report_for_render(args.run_dir)
-            html_path = None
-            from giraffe.summary_model import default_html_path, output_collision
-            source = args.run_dir / "report.json" if args.run_dir.is_dir() else args.run_dir
-            if collision := output_collision({"--junit": args.junit, "--summary-md": args.summary_md,
-                                              "HTML": (args.output or default_html_path(args.run_dir)) if args.html else None},
-                                             [source]):
-                raise ValueError(collision)
-            if args.html:
-                from giraffe.reporting import _atomic_write, _render
-                from giraffe.summary_model import default_html_path, html_write_refusal
-                output = args.output or default_html_path(args.run_dir)
-                if refusal := html_write_refusal(output, args.run_dir, report.run_id, default=args.output is None):
-                    raise ValueError(refusal)
-                _atomic_write(output, _render(report))
-                print(f"HTML: {output.resolve()}")
-                html_path = output
-            # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
+            html_path = None
+            from giraffe.report_html import companion_html, default_html_path, html_write_refusal, output_collision
+            source = args.run_dir / "report.json" if args.run_dir.is_dir() else args.run_dir
+            destination = args.output or default_html_path(args.run_dir)
+            if collision := output_collision({"--junit": args.junit, "--summary-md": args.summary_md,
+                                              "HTML": destination if args.html else None}, [source]):
+                raise ValueError(collision)
+            if args.html and (refusal := html_write_refusal(destination, args.run_dir, report.run_id,
+                                                            default=args.output is None)):
+                raise ValueError(refusal)
+            # A run recovered just now gets its page once, like every finished run, unless its
+            # report.html is not safe to replace: then the run records why the page was not written.
+            recovered_page = not args.html and getattr(report, "_recovered_now", False)
+            if recovered_page and (refusal := html_write_refusal(destination, args.run_dir, report.run_id, default=True)):
+                from giraffe.report_html import REFUSED, html_warning as page_warning, record_html_warning
+                recovered_page = False
+                warning = page_warning(REFUSED, directory=directory, detail=refusal.removesuffix(
+                    "; pass a different --output."))
+                _warn(warning)
+                record_html_warning(directory, warning)
+            if args.html or recovered_page:
+                html_path, html_warning = _write_report_html(
+                    directory, max_run_storage=_saved_run_storage_limit(report),
+                    output=destination if args.html else None,
+                    source=args.run_dir if args.run_dir.is_file() else None)
+                if html_warning:
+                    _warn(html_warning)
+                elif args.html:
+                    print(f"HTML: {html_path.resolve()}")
+            # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
-            from giraffe.summary_model import companion_html
             if html_path is None and args.run_dir.is_dir():
-                html_path = companion_html(json_path, report.run_id)
+                html_path = companion_html(json_path)
             _ci_outputs(report, args, json_path, html_path, directory)
             _print_result(report, json_path, html_path, {}, directory=directory)
             return 0
@@ -1161,11 +756,11 @@ def _main(argv: list[str] | None = None) -> int:
                              "without --runs-dir, --output must be inside the default runs directory")
         if directory.exists() and any(directory.iterdir()):
             raise ValueError(f"Output directory is not empty: {directory}; choose a new directory")
-        from giraffe.summary_model import output_collision
+        from giraffe.report_html import output_collision
         baseline_file = (args.baseline / "report.json" if args.baseline.is_dir() else args.baseline) \
             if getattr(args, "baseline", None) else None
         if collision := output_collision({"report JSON": directory / "report.json",
-                                          "HTML": directory / "report.html" if getattr(args, "html", False) else None,
+                                          "HTML": None if getattr(args, "no_html", False) else directory / "report.html",
                                           "--junit": getattr(args, "junit", None),
                                           "--summary-md": getattr(args, "summary_md", None)}, [baseline_file]):
             raise ValueError(collision)
@@ -1283,7 +878,7 @@ def _main(argv: list[str] | None = None) -> int:
 
             console = _console()
             console.write(run_header_lines(config, console.term), separate=True)
-        from giraffe.reporting import _retained, compare_baseline, html_failure_warning, save_failure_summary, write_report
+        from giraffe.reporting import _retained, compare_baseline, report_write_warning, save_failure_summary, write_report
 
         warning = None
         cancelled = None
@@ -1351,14 +946,14 @@ def _main(argv: list[str] | None = None) -> int:
 
                 try:
                     with sampler:
-                        json_path, html_path = write_report(report, directory, max_run_storage=args.max_run_storage,
-                                                           html=getattr(args, "html", False),
-                                                           **({"preserve_evidence": True} if "scale_down" in config.checks else {}))
+                        json_path = write_report(report, directory, max_run_storage=args.max_run_storage,
+                                                 **({"preserve_evidence": True} if "scale_down" in config.checks else {}))
+                        html_path = None
                 except OSError as error:
                     logger.exception("CLI report export failed")
                     export_resources()
                     if getattr(error, "json_complete", False):
-                        warning = html_failure_warning(error)
+                        warning = report_write_warning(error)
                         warnings.append(warning)
                         json_path, html_path = directory / "report.json", None
                         _warn(warning)
@@ -1382,9 +977,31 @@ def _main(argv: list[str] | None = None) -> int:
             export_resources()
             if interrupted["requested"]:
                 cancelled = asyncio.CancelledError()
-            from giraffe.storage import automatic_cleanup
+            from giraffe.storage import automatic_cleanup, update_metadata
 
             policy = _auto_cleanup_policy(args)
+            metadata_saved = True
+            try:
+                save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
+                           **({"error": warning} if warning else {}), resources={
+                    "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
+                    "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})
+            except OSError as error:
+                metadata_saved = False
+                warning = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
+                warnings.append(warning)
+                _warn(warning)
+            if not getattr(args, "no_html", False) and json_path.is_file() and not (directory / "summary.json").exists():
+                html_path, html_warning = _write_report_html(
+                    directory, max_run_storage=args.max_run_storage,
+                    progress_at=None if json_output or getattr(args, "quiet", False) else
+                    (datetime.now(timezone.utc) - datetime.fromisoformat(started_at)).total_seconds())
+                if html_warning:
+                    warnings.append(html_warning)
+                    _warn(html_warning)
+                    if metadata_saved:
+                        from giraffe.report_html import record_html_warning
+                        record_html_warning(directory, html_warning)
             cleanup_result = None
             if policy and cancelled is None:
                 try:
@@ -1395,16 +1012,12 @@ def _main(argv: list[str] | None = None) -> int:
                 for identifier in cleanup_result["deleted"]:
                     if not json_output and not getattr(args, "quiet", False):
                         print(f"Automatic cleanup deleted run: {identifier}")
-            try:
-                save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
-                           **({"auto_cleanup": cleanup_result, "auto_cleanup_policy": policy} if policy else {}),
-                           **({"error": warning} if warning else {}), resources={
-                    "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
-                    "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})
-            except OSError as error:
-                warning = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
-                warnings.append(warning)
-                _warn(warning)
+                if metadata_saved:
+                    try:
+                        update_metadata(directory, {"auto_cleanup": cleanup_result, "auto_cleanup_policy": policy},
+                                        create=False)
+                    except (OSError, ValueError) as error:
+                        logger.warning("Could not save the automatic cleanup result for %s: %s", directory, error)
             from giraffe.runner import model_identity_warnings
             model_warnings = model_identity_warnings(config, report.requests)
             for item in model_warnings:

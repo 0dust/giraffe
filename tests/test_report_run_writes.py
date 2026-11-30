@@ -356,6 +356,23 @@ def test_same_visit_comparison_closes_and_focuses_own_dialog_and_preserves_keep(
 """, dom=True)
 
 
+def test_a_comparison_warning_is_the_message_shown_after_compare():
+    """The server's report.html warning for the comparison replaces the usual confirmation."""
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const warning='HTML report could not be saved: disk full; report.json is complete';
+ api=async(url)=>{
+  if(url==='/api/baselines')return {baselines:[{id:'reference',name:'Reference'}]};
+  if(url.endsWith('/compare'))return {warning};
+  return {...initial,baseline_id:'reference',report:{...initial.report,baseline:{run_id:'baseline-run',status:'pass',targets:[]}}};
+ };
+ await openComparisonDialog();const dialog=$('#comparison-dialog');
+ await compareSavedRun({preventDefault(){},target:dialog.querySelector('form')});
+ assert.deepEqual(messages,[warning]);
+})()
+""", dom=True)
+
+
 def test_older_detail_reader_retains_ledger_and_uses_newer_server_truth():
     run_render_checks(REPORT_REPLY_SETUP + r"""
 (async()=>{
@@ -566,7 +583,7 @@ def test_contended_detail_keeps_private_snapshot_and_returns_distinct_reuse():
  reconcileRunDetail(reused);assert.equal(entry.detail,null);assert.equal(runWrites.has(initial.id),false);
  assert.equal(entry.reads.size,0);
 })()
-""", dom=True, strict=True)
+""", dom=True)
 
 
 @pytest.mark.parametrize('blocker', ['write', 'list', 'newer-read'])

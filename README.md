@@ -58,7 +58,7 @@ python -m pip install "giraffe-llm==0.1.0a2"
 This example uses Ollama with a model already installed. Replace the URL for your server.
 
 ```sh
-giraffe run --url http://127.0.0.1:11434/v1 --html
+giraffe run --url http://127.0.0.1:11434/v1
 ```
 
 The model is auto-detected when only one is served; otherwise add `--model MODEL_ID`.
@@ -99,7 +99,7 @@ Generate a starter configuration from your installed package:
 ```sh
 giraffe init --engine vllm --url http://127.0.0.1:8000/v1
 giraffe validate --config giraffe.yaml
-giraffe run --config giraffe.yaml --html
+giraffe run --config giraffe.yaml
 ```
 
 `init` discovers the model when exactly one is served; otherwise edit the model
@@ -121,10 +121,10 @@ Edit the generated `giraffe.yaml` for your endpoint, model, checks and limits:
 
 ```sh
 giraffe run --config giraffe.yaml \
-  --output runs/before --html
+  --output runs/before
 ```
 
-Giraffe reads the run settings from YAML; `--output` chooses where to save the results, and `--html` adds an HTML report.
+Giraffe reads the run settings from YAML; `--output` chooses where to save the results. Every run also saves `report.html`, a standalone copy of the results page; add `--no-html` to skip it.
 
 **Reasoning models:** set options such as `reasoning_effort` and
 `chat_template_kwargs` under YAML `request_options`; see
@@ -206,13 +206,13 @@ To run the same settings from the CLI, choose **Copy terminal command** in the U
 or **Save setup** and run the downloaded file:
 
 ```sh
-giraffe run --config giraffe-config.json --html
+giraffe run --config giraffe-config.json
 ```
 
 Run this from the folder containing the downloaded file, or pass its full path.
 For a YAML starting point, download [session-distributions.yaml](https://github.com/0dust/giraffe/blob/main/examples/session-distributions.yaml)
 from GitHub, update its endpoint and model, then run
-`giraffe run --config session-distributions.yaml --html` from that folder.
+`giraffe run --config session-distributions.yaml` from that folder.
 Repository examples are not installed into your working directory by pip.
 See [conversation settings](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#sampled-conversation-traffic) for
 weights, seeds and token-length limits.
@@ -228,7 +228,7 @@ giraffe baseline save runs/before baselines/before.json
 
 # After changing your deployment:
 giraffe run --config giraffe.yaml \
-  --baseline baselines/before.json --output runs/after --html
+  --baseline baselines/before.json --output runs/after
 ```
 
 The new report shows acceptance results and changes against the saved baseline. Keep the workload comparable; incompatible measurements stay inconclusive.

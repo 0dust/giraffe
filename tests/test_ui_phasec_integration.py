@@ -39,13 +39,13 @@ assert.doesNotMatch(markup,/name="host_metrics_url"[^>]*required/);
 
 def test_host_exporter_setting_survives_form_snapshot_and_can_be_cleared():
     run_browser_logic(r"""
-state.bootstrap={...state.bootstrap,config:{traffic:{}},session_workloads:{defaults:{}},checks:[]};
+state.bootstrap={...state.bootstrap,config:{traffic:{}},session_workloads:{defaults:{}}};
 state.config={targets:[{name:'local',model:'test',url:'http://localhost/v1',host_metrics_url:null}],checks:[],limits:{},concurrency:4,max_requests:10,max_duration_seconds:30};
-const values=new Map([['url','http://localhost/v1'],['model','test'],['name','local']]);
-FormData=class {get(key){return values.get(key) ?? null;} has(key){return values.has(key);} set(key,value){values.set(key,value);}};
+const values=new Map([['url','http://localhost/v1'],['model','test'],['name','local'],['check','access']]);
+FormData=class {get(key){return values.get(key) ?? null;} getAll(key){return values.has(key)?[values.get(key)]:[];} has(key){return values.has(key);} set(key,value){values.set(key,value);}};
 const exporter={value:'  http://node:9100/metrics  '};
 nodes['#new-run-form']={elements:{metrics_url:{value:''},host_metrics_url:exporter},querySelectorAll:()=>[]};
-configureTests=configureLoadTest=configureJudging=configureProfiles=configureSessions=c=>c;
+
 let payload=readForm();assert.equal(payload.config.targets[0].host_metrics_url,'http://node:9100/metrics');assert.equal(state.config.targets[0].host_metrics_url,null);
 exporter.value='';payload=readForm();assert.equal(payload.config.targets[0].host_metrics_url,null);
 """)

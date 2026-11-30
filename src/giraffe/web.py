@@ -27,7 +27,7 @@ from collections import OrderedDict
 from concurrent.futures import Future, InvalidStateError
 from contextvars import copy_context
 from copy import deepcopy
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from email.utils import formatdate
 from functools import lru_cache
@@ -69,7 +69,7 @@ from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
 from giraffe.preflight import APIKeyInput, ConnectionTest, ModelDiscovery, PreflightError, TokenizerSelection, attach_api_key
 from giraffe.preflight import check_connection as _check_connection, discover_models as _discover_models
-from giraffe.reporting import (refresh_saved_observations, _render, compare_baseline, comparison_summary, html_failure_warning, reproduction_export,
+from giraffe.reporting import (refresh_saved_observations, compare_baseline, report_write_warning, reproduction_export,
                                save_baseline_report, save_failure_summary, write_comparison_report, write_report)
 from giraffe.report_stream import expanded_report_chunks
 from giraffe.request_pack import pack_preview
@@ -79,8 +79,9 @@ from giraffe.runner import (record_sink, request_counts_sink, stop_cause_sink, S
                             stopping_fields, finished_fields, latch_report_cancellation)
 from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
+from giraffe import report_html, run_wire
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
-                             is_giraffe_run, run_alive, run_size, set_kept, storage_summary,
+                             is_giraffe_run, remove_abandoned_pages, run_alive, set_kept, storage_summary, update_metadata,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock)
 
 
@@ -538,11 +539,6 @@ ConfigDraftInput = Annotated[ConfigDraft, WrapValidator(_config_input)]
 
 
 
-def _job_stop(job: dict) -> dict:
-    """Initialize announced fields for new and reconstructed jobs alike."""
-    return job.setdefault("stop", {key: job.get("meta", {}).get(key) for key in stopping_fields(None)})
-
-
 def _valid_budget_slot(slot, max_requests: int | None, *, source: str, run: dict) -> int | None:
     """Apply the same slot invariant at every live evidence boundary."""
     if type(slot) is not int or slot < 0:
@@ -622,38 +618,12 @@ def _track_live_request(job: dict, event: dict, max_requests: int | None, *, sou
 
 
 
-def _public_progress(event: dict) -> dict:
-    """Expose accounting only through one validated request_counts object."""
-    event = {key: value for key, value in event.items() if key not in {
-        "performance", "budget_used", "sent", "budget_exempt", "attempted", "dropped_offers"}}
-    if "request_counts" in event:
-        counts = known_request_counts(event["request_counts"]) or unavailable_request_counts(event["request_counts"])
-        if counts is None:
-            event.pop("request_counts")
-        else:
-            event["request_counts"] = counts
-    return event
-
-
-def _remember_request_counts(job: dict, counts: dict | None) -> None:
-    """Keep the latest known snapshot independently of replaceable progress."""
-    if counts is not None and counts["available"] is True:
-        job["request_counts"] = counts
-
-
-def _progress_snapshot(job: dict) -> dict:
-    progress = dict(job.get("progress", {}))
-    if job.get("request_counts") is not None:
-        progress["request_counts"] = job["request_counts"]
-    return progress
-
-
 def _track_live_progress(job: dict, event: dict, max_requests: int | None) -> dict:
     """Bound live web metadata independently of the configured arrival count."""
     # Derived performance is requested separately, never copied into polling
     # progress/events (including events from third-party runner integrations).
-    event = _public_progress(event)
-    _remember_request_counts(job, event.get("request_counts"))
+    event = run_wire.public_progress(event)
+    run_wire.remember_request_counts(job, event.get("request_counts"))
     if event.get("event") == "timeout_warning" and isinstance(event.get("timeout_warning"), dict):
         warning = deepcopy(event["timeout_warning"])
         warnings = job.setdefault("live_timeout_warnings", OrderedDict())
@@ -719,6 +689,11 @@ def _validated_plan(config: RunConfig | ConfigDraft, *, pack_details: dict | Non
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0," + str(MAX_WEB_IDENTIFIER_CHARS - 1) + r"}\Z")
 _SHUTDOWN_SECONDS = 5
+# On shutdown, report.html renders still running after this are stopped.
+_SHUTDOWN_RENDER_SECONDS = 10
+# `giraffe ui` stops waiting for in-flight HTTP requests (a report.html download rendering, say) after this;
+# shutdown then stops their renders.
+HTTP_SHUTDOWN_SECONDS = 10
 _LOCAL_AUTHORITY = re.compile(
     r"(?P<host>localhost|[0-9.]+|\[[0-9a-f:.]+\])(?::(?P<port>[0-9]+))?",
     re.IGNORECASE | re.ASCII,
@@ -851,57 +826,6 @@ def _directory(root: Path, identifier: str) -> Path:
 
 
 
-def _merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal=False, reason=None) -> list[dict]:
-    """Keep configured cell order through completion; evidence owns verdicts."""
-    rows = {(row.get("target"), (row.get("condition") or {}).get("id")): row for row in planned}
-    for observed_row in observed:
-        key = (observed_row.get("target"), (observed_row.get("condition") or {}).get("id"))
-        prior = rows.get(key, {})
-        row = {**prior, **observed_row}
-        if (key[1] != "gateway_access" and prior.get("planned") is not None
-                and (row.get("planned") is None or row["planned"] < prior["planned"])):
-            row.update(planned=prior["planned"], planned_kind=prior["planned_kind"])
-        rows[key] = row
-    result = []
-    for row in rows.values():
-        lifecycle = row.get("status") if row.get("status") in states.CONDITION_LIFECYCLE else row.get("lifecycle_status", row.get("status"))
-        row = {**row, "status": lifecycle}
-        if terminal and lifecycle in states.CONDITION_UNFINISHED:
-            row.update(status="finished", running=0,
-                       reason=reason or "Work was not completed before the run ended.")
-            # A stale running aggregate is never a terminal passing verdict.
-            row.pop("aggregate_status", None)
-        verdict = {states.CONDITION_AGGREGATE_PASSED: "pass", states.CONDITION_AGGREGATE_FAILED: "fail"}.get(
-            row.get("aggregate_status"), row.get("aggregate_status"))
-        result.append(condition_aggregate(row, verdict=verdict))
-    return result
-
-
-def _api_report(report: RunReport) -> dict:
-    """Keep dispatch/condition metadata; fetch retained evidence on demand."""
-    result = report.model_dump(mode="json", exclude={"requests"})
-    result["comparison_summary"] = comparison_summary(report)
-    fields = {"id", "target", "fixture_id", "scenario", "condition_id", "check_ids", "status",
-              "valid", "score", "elapsed_ms", "first_output_ms", "max_stream_gap_ms", "dispatch_ms", "completed_ms",
-              "started_at", "completed_at", "intentional", "http_status", "error", "score_message",
-              "output_chars", "stream", "finish_reason", "input_tokens", "output_tokens", "evaluation_error",
-              "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
-              "traffic_stage", "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms", "load_point", "workload"}
-    counts = (known_request_counts(report.observations.get("request_counts"))
-              or unavailable_request_counts(report.observations.get("request_counts")))
-    if counts is None:
-        result["observations"].pop("request_counts", None)
-    else:
-        result["observations"]["request_counts"] = counts
-    result.update(request_counts=counts, requests_compact=True,
-                  requests=[{**row.model_dump(mode="json", include=fields, exclude_defaults=True),
-                             "valid": row.valid, **({"sent": False} if row.sent is False else {}),
-                             "elapsed_ms": row.elapsed_ms, "output_chars": row.output_chars,
-                             "generation_tokens_per_second": row.generation_tokens_per_second}
-                            for row in report.requests])
-    return result
-
-
 def _report(path: Path) -> RunReport:
     if path.is_symlink():
         raise HTTPException(404, "Report unavailable")
@@ -947,30 +871,55 @@ async def _finish_shielded(task):
     return result, cancelled
 
 
+class _PageNotGenerated(Exception):
+    """A download could not produce report.html; the message is its one-line reason."""
+
+
 class _ReportDownload(Response):
-    def __init__(self, path, extension, identifier, lock, record_resources):
+    """report.json streamed, or report.html: the saved page when current, else a child-process render."""
+
+    def __init__(self, path, extension, identifier, json_lock, render, record_resources):
         super().__init__()
         self.path, self.extension, self.identifier = path, extension, identifier
-        self.lock, self.record_resources = lock, record_resources
+        self.json_lock, self.render, self.record_resources = json_lock, render, record_resources
 
     def generate(self, output):
+        if self.extension == "html":
+            directory = self.path.parent
+            # A report.json replaced during the render discards that page; the newer one is exported.
+            for _ in range(2):
+                result = report_html.write_report_html(directory, output=output, render=self.render,
+                                                       reuse_current=True)
+                if result.status == report_html.WRITTEN:
+                    return
+                if isinstance(result.error, report_html.ReportUnreadable):
+                    raise result.error  # Unreadable like a missing report: 404, as for report.json.
+                if result.status != report_html.DISCARDED:
+                    logger.warning("report.html for %s could not be generated: %s", directory,
+                                   result.detail, exc_info=result.error)
+                    raise _PageNotGenerated(result.detail or result.status)
+                if not self.path.is_file():
+                    raise FileNotFoundError(self.path)
+            raise _PageNotGenerated("the report changed while it was exported; try again")
         with output.open("x", encoding="utf-8") as stream:
-            if self.extension == "html":
-                stream.write(_render(_report(self.path)))
-            else:
-                with closing(expanded_report_chunks(self.path)) as chunks:
-                    for chunk in chunks:
-                        stream.write(chunk)
+            with closing(expanded_report_chunks(self.path)) as chunks:
+                for chunk in chunks:
+                    stream.write(chunk)
 
     async def __call__(self, scope, receive, send):
         with tempfile.TemporaryDirectory(prefix="giraffe-response-") as temporary:
             output = Path(temporary) / ("report." + self.extension)
-            async with self.lock:
+            # JSON downloads stream in this process, one at a time. HTML renders are
+            # bounded by report_html itself and never wait behind a JSON download.
+            async with self.json_lock if self.extension == "json" else nullcontext():
                 sampler = PhaseSampler("download_" + self.extension)
                 try:
                     with sampler:
                         _, cancelled = await _finish_shielded(asyncio.create_task(
                             run_in_threadpool(self.generate, output)))
+                except _PageNotGenerated as error:
+                    reason = str(error).rstrip(".")
+                    raise HTTPException(500, f"The HTML report could not be generated: {reason}.") from error
                 except (OSError, ValueError) as error:
                     message = "Report unavailable or unreadable"
                     if "SHA-256 mismatch" in str(error):
@@ -1042,7 +991,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     feeds: OrderedDict[str, dict] = OrderedDict()
     start_lock = asyncio.Lock()
     recovery_pause = threading.Event()
-    download_lock = asyncio.Lock()
+    json_download_lock = asyncio.Lock()
+    # report.html is rendered only in these child processes, never in the server (L1).
+    page_renders = report_html.ChildRenders()
     # Starts that have been admitted to the queue for start_lock (waiting or
     # holding it). Reserved before awaiting the lock so a later probe cannot
     # overtake an earlier start while cleanup or comparison holds the lock.
@@ -1151,7 +1102,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                             continue
                         if isinstance(value, dict) and value.get("type") == "request_counts":
                             counts = known_request_counts({key: child for key, child in value.items() if key != "type"})
-                            _remember_request_counts(cached, counts)
+                            run_wire.remember_request_counts(cached, counts)
                             continue
                         event = value.get("progress", {}) if isinstance(value, dict) else {}
                         if not isinstance(event, dict):
@@ -1182,7 +1133,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         **{key: cached[key] for key in stopping_fields(None)},
                         "idle": after == cached["seq"] and not reset,
                         "timeout_warnings": deepcopy(list(cached["warnings"].values())),
-                        "requests": deepcopy(requests), "progress": deepcopy(_progress_snapshot(cached)),
+                        "requests": deepcopy(requests), "progress": deepcopy(run_wire.progress_snapshot(cached)),
                         "live_request_count": cached["live_request_count"],
                         "live_request_summary": deepcopy(cached["live_request_summary"])}
             except OSError:
@@ -1332,7 +1283,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if event.get("event") in {"run_stopping", "run_finished"}:
             kind = event.get("stop_kind")
             fields = finished_fields(StopCause(kind, "") if kind else None, event.get("abort_reason"))
-            changed = fields != _job_stop(job)
+            changed = fields != run_wire.job_stop(job)
             job["stop"] = fields
             job["meta"].update(fields)
             if changed:
@@ -1356,7 +1307,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     def api_report(path: str, modified: int, size: int, inode: int, changed: int) -> dict:
         return _report_cache.get(("api", path, modified, size, inode, changed), max(size * 8, 1024),
-                                lambda: _api_report(_report(Path(path))))
+                                lambda: run_wire.api_report(_report(Path(path))))
 
     def cached_context_windows(config):
         from giraffe.client import models_url
@@ -1395,14 +1346,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @lru_cache(maxsize=64)
     def saved_metadata(path: str, modified: int, size: int, inode: int, changed: int) -> dict:
-        value = _read(Path(path))
-        if isinstance(value.get("progress"), dict):
-            value["progress"] = _public_progress(value["progress"])
-            _remember_request_counts(value, value["progress"].get("request_counts"))
-        if isinstance(value.get("events"), list):
-            value["events"] = [{key: child for key, child in _public_progress(event).items()
-                                if key != "request_counts"} for event in value["events"]]
-        return value
+        return run_wire.public_metadata(_read(Path(path)))
 
     def metadata(directory: Path) -> dict:
         with metadata_lock:
@@ -1493,6 +1437,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if meta.get("recovery_retry_at", 0) > time.time():
                 pending = True
                 continue
+            recovered_html = False
             try:
                 saved = _report(directory / "report.json")
             except HTTPException:
@@ -1508,6 +1453,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         write_report(recovered, directory, max_run_storage=max_run_storage)
                         meta.update(run_id=recovered.run_id, error=recovered.abort_reason,
                                     **finished_fields(cause_of(recovered), recovered.abort_reason))
+                        recovered_html = True
                 except Exception as error:
                     attempts = meta.get("recovery_attempts", 0) + 1
                     terminal = attempts >= 5
@@ -1535,6 +1481,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except OSError:
                 pending = True
                 unsaved_metadata[directory.name] = meta
+            else:
+                if recovered_html:
+                    recovered_pages.append(directory)
         return pending
 
     async def retry_recovery(pending):
@@ -1544,6 +1493,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if states.admission_conflict("recovery", server_activities()) is None and not start_lock.locked():
                 recovery_pause.clear()
                 pending = await run_in_threadpool(recover_interrupted)
+                write_recovered_pages()
+
+    def write_recovered_pages():
+        """report.html for runs recovery just saved, tracked like every post-run page."""
+        while recovered_pages:
+            task = asyncio.create_task(run_in_threadpool(finish_run_html, recovered_pages.pop(0)))
+            html_tasks.add(task)
+            task.add_done_callback(finished_after_run)
 
     def reconcile_feed(identifier, meta, *, request_counts=None):
         feed = feeds.get(identifier)
@@ -1552,10 +1509,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         fields = {key: meta.get(key) for key in stopping_fields(None)}
         counts_changed = (request_counts is not None and request_counts["available"] is True
                           and request_counts != feed.get("request_counts"))
-        changed = (fields != _job_stop(feed) or counts_changed
+        changed = (fields != run_wire.job_stop(feed) or counts_changed
                    or any(feed["meta"].get(key) != value for key, value in meta.items()))
         feed["meta"].update(meta)
-        _remember_request_counts(feed, request_counts)
+        run_wire.remember_request_counts(feed, request_counts)
         if not changed:
             return
         feed["stop"] = fields
@@ -1578,12 +1535,24 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         job["progress"].update(event="saving_partial_report", phase="saving_partial_report",
                                message="Saving partial report…", state=states.RUN_STOPPING)
         publish(job, job["progress"], None)
-        job["meta"]["progress"] = _progress_snapshot(job)
+        job["meta"]["progress"] = run_wire.progress_snapshot(job)
         return max(0, job["partial_report_deadline"] - time.monotonic())
+
+    html_tasks: set[asyncio.Task] = set()
+    recovered_pages: list[Path] = []
+
+    def finished_after_run(task: asyncio.Task) -> None:
+        html_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Finishing a run's report.html and cleanup failed", exc_info=task.exception())
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        nonlocal page_renders
+        page_renders = report_html.ChildRenders()  # The previous lifespan's renders were stopped.
+        await run_in_threadpool(remove_abandoned_pages, root)
         pending = await run_in_threadpool(recover_interrupted)
+        write_recovered_pages()
         recovery = asyncio.create_task(retry_recovery(pending))
         try:
             yield
@@ -1615,6 +1584,13 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         pass
                     except Exception:
                         logger.exception("Run finalization failed during shutdown for %s", job["id"])
+            if html_tasks:
+                # Pages being written get a short grace period; then their renders stop
+                # and each run records why its page was not written.
+                await asyncio.wait(set(html_tasks), timeout=_SHUTDOWN_RENDER_SECONDS)
+            page_renders.stop()
+            if html_tasks:
+                await asyncio.gather(*html_tasks, return_exceptions=True)
             await run_in_threadpool(run_loop.close)
             await run_in_threadpool(report_process.close)
 
@@ -1749,10 +1725,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @lru_cache(maxsize=64)
     def saved_summary(path: str, modified: int, size: int, inode: int, changed: int) -> dict:
-        value = _read(Path(path))
-        value["request_counts"] = (known_request_counts(value.get("request_counts"))
-                                   or unavailable_request_counts(value.get("request_counts")))
-        return value
+        return run_wire.public_summary(_read(Path(path)))
 
     def pending_recovery(directory: Path, *, report_available: bool | None = None,
                          summary_available: bool | None = None,
@@ -1762,9 +1735,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             state = metadata(directory).get("state")
         if journal_present is None:
             journal_present = (directory / "evidence.jsonl").is_file()
-        if (directory / "summary.json").is_file() if summary_available is None else summary_available:
-            return False  # Recovery leaves a final verdict summary in charge.
-        if state == states.RUN_INTERRUPTED and journal_present and report_available is None:
+        if (report_available is None and state == states.RUN_INTERRUPTED and journal_present
+                and not ((directory / "summary.json").is_file() if summary_available is None else summary_available)):
             # A listing summary does not validate the full report accepted by recovery.
             try:
                 _report(directory / "report.json")
@@ -1772,127 +1744,20 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 report_available = False
             else:
                 report_available = True
-        return states.run_recoverable(state, journal_present, bool(report_available))
+        return run_wire.pending_recovery(directory, state, report_available=bool(report_available),
+                                         summary_available=summary_available, journal_present=journal_present)
 
     def run_detail(identifier: str, *, listing: bool = False, snapshot: dict | None = None,
                    journal_after: int | None = None) -> dict:
         directory = _directory(root, identifier)
-        # Check journal existence before report/summary reads so concurrent
-        # recovery (which writes report.json then removes evidence.jsonl) cannot
-        # produce a snapshot with neither report nor journal.
-        journal_present = (directory / "evidence.jsonl").is_file()
-        meta = metadata(directory)
-        meta_state = meta.get("state")
-        report_path = directory / "report.json"
-        summary_path = directory / "summary.json"
-        summary = None
-        summary_present = summary_path.is_file()
-        if summary_present and not summary_path.is_symlink():
-            try:
-                summary = deepcopy(saved_summary(str(summary_path), *_file_revision(summary_path)))
-                meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
-                        or "The report could not be saved. Only check summaries are available."}
-            except (OSError, ValueError):
-                pass
-        if not meta and not report_path.is_file():
-            raise HTTPException(404, "Unknown run")
-        persisted = None
-        if report_path.is_file() and summary is None:
-            try:
-                if listing:
-                    persisted = listing_report(str(report_path), *_file_revision(report_path))
-                    if persisted is None:
-                        raise HTTPException(404, "Saved report is unreadable")
-                else:
-                    persisted = dict(api_report(str(report_path), *_file_revision(report_path)))
-            except (HTTPException, FileNotFoundError, NotADirectoryError):
-                meta = {**meta, "state": states.RUN_ERROR, "error": "Saved report is unreadable."}
-        snapshot = snapshot or {}
-        live = snapshot if snapshot.get("id") == identifier else {}
-        state = live.get("state", meta.get("state", states.RUN_COMPLETED))
-        control = live.get("scale_down_control", meta.get("scale_down_control"))
-        if control is None and not live and not listing:
-            from .scale_down_control import MAX_STATUS_BYTES, STATUS_FILE, _read as read_control
-            try:
-                candidate = read_control(directory / STATUS_FILE, MAX_STATUS_BYTES)
-                expected_run = (persisted or summary or {}).get("run_id") or meta.get("run_id")
-                config = meta.get("config") or (persisted or {}).get("manifest", {}).get("config", {})
-                expected_target = (config.get("scale_down") or {}).get("target")
-                if (all(isinstance(candidate.get(key), str) and 0 < len(candidate[key]) <= 256
-                        for key in ("run_id", "target", "nonce", "phase"))
-                        and (expected_run is None or candidate["run_id"] == expected_run)
-                        and (expected_target is None or candidate["target"] == expected_target)
-                        and (state in states.RUN_IN_PROGRESS_STATES or candidate["phase"] == "finished")):
-                    control = {key: candidate.get(key) for key in
-                               ("run_id", "target", "nonce", "phase", "acknowledgment")}
-            except (OSError, ValueError, UnicodeError):
-                pass  # A missing, partial or unsafe standalone status is unavailable.
-        condition_rows = list(live["conditions"].values()) if live.get("conditions") else meta.get("conditions", [])
-        if not listing:
-            condition_rows = _merged_condition_rows(condition_rows, (persisted or {}).get("conditions", []),
-                terminal=state not in states.RUN_IN_PROGRESS_STATES,
-                reason=(persisted or {}).get("abort_reason") or meta.get("error"))
-            if persisted is not None:
-                persisted["conditions"] = condition_rows
-        if summary and meta.get("error_id") and meta.get("error") and meta["error_id"] not in meta["error"]:
-            meta = {**meta, "error": meta["error"] + f' [error {meta["error_id"]}]'}
-        timeout_warnings = list(live["live_timeout_warnings"].values()) if "live_timeout_warnings" in live else meta.get("live_timeout_warnings", [])
-        journal = {}
-        if not live and state in states.RUN_IN_PROGRESS_STATES:
-            if not listing:
-                journal = journal_live_state(directory, journal_after)
-                timeout_warnings = journal.get("timeout_warnings") or timeout_warnings
-            elif persisted is None and summary is None and ("stop_kind" not in meta or "abort_reason" not in meta):
-                journal = journal_stop_fields(directory)
-        request_feed = live or journal
-        if persisted is not None:
-            stop_kind = persisted.get("stop_kind") if listing else stop_kind_of(persisted)
-            abort_reason = persisted.get("abort_reason")
-        elif summary is not None:
-            stop_kind = summary.get("stop_kind")
-            abort_reason = summary.get("abort_reason")
-        elif live:
-            stop_kind = _job_stop(live)["stop_kind"]
-            abort_reason = _job_stop(live)["abort_reason"]
-        else:
-            stop_kind = meta.get("stop_kind", journal.get("stop_kind"))
-            abort_reason = meta.get("abort_reason", journal.get("abort_reason"))
-        progress = _progress_snapshot(meta)
-        progress.update(_progress_snapshot(journal))
-        if live:
-            progress = _progress_snapshot(live)
-        return {"id": identifier, "state": state,
-                **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
-                   if journal_after is not None else {}),
-                "timeout_warnings": timeout_warnings,
-                "abort_reason": abort_reason,
-                "stop_kind": stop_kind,
-                "error": meta.get("error"), "error_id": meta.get("error_id"),
-                "seq": request_feed.get("seq", meta.get("seq", 0)),
-                "progress": progress,
-                "scale_down_control": control,
-                "events": live.get("events", meta.get("events", [])),
-                "live_preparations": list(live["live_preparations"].values()) if "live_preparations" in live else meta.get("live_preparations", []),
-                "live_requests": list(request_feed.get("requests", {}).values()),
-                "live_request_summary": request_feed.get("live_request_summary", meta.get("live_request_summary", {})),
-                "live_request_count": request_feed.get("live_request_count", meta.get("live_request_count", 0)),
-                "live_conditions": condition_rows,
-                "live_checks": list(live.get("checks", {}).values()),
-                "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
-                "terminal": state in states.RUN_TERMINAL_STATES,
-                "recoverable": pending_recovery(directory,
-                    report_available=None if listing else persisted is not None,
-                    summary_available=summary_present,
-                    journal_present=journal_present,
-                    state=meta_state),
-                "phases": live.get("phases", meta.get("phases", [])),
-                "config": meta.get("config") or (persisted or {}).get("manifest", {}).get("config") or journal.get("config", {}),
-                "baseline_id": ((persisted or {}).get("baseline") or {}).get("saved_baseline_id", meta.get("baseline_id")),
-                "report": persisted, "summary": summary,
-                "resources": meta.get("resources", {}), "auto_cleanup": meta.get("auto_cleanup"),
-                "bytes": run_size(directory), "kept": (directory / ".keep").is_file(),
-                "started_at": (persisted or summary or {}).get("started_at", meta.get("started_at")),
-                "finished_at": (persisted or summary or {}).get("finished_at", meta.get("finished_at"))}
+        return run_wire.run_detail(
+            directory, identifier, metadata=lambda: metadata(directory), listing=listing, snapshot=snapshot,
+            journal_after=journal_after,
+            read_api_report=lambda path: api_report(str(path), *_file_revision(path)),
+            read_listing_report=lambda path: listing_report(str(path), *_file_revision(path)),
+            read_summary=lambda path: saved_summary(str(path), *_file_revision(path)),
+            journal_live_state=journal_live_state, journal_stop_fields=journal_stop_fields,
+            recoverable=pending_recovery)
 
     # Two selections per run, four runs total. Cache derived values only, never
     # expanded retained request evidence. File identity invalidates saved values.
@@ -1945,7 +1810,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 finished_at=_now(), overall="inconclusive", manifest={"config": live["meta"]["config"]},
                 requests=records, observations={"targets": targets}), context={"metadata_only": True})
         try:
-            value = build_performance(report, target=target, window=window)
+            value = (run_wire.saved_performance(report, target=target, window=window) if live is None
+                     else build_performance(report, target=target, window=window))
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
         # Window selections share the target series object in the cache as
@@ -2009,7 +1875,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     async def execute(job: dict, config: RunConfig, baseline: RunReport | None) -> None:
         nonlocal active
-        _job_stop(job)
+        run_wire.job_stop(job)
         try:
             with run_logging(job["directory"]):
                 try:
@@ -2028,10 +1894,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             try:
                 if job is active:
                     try:
-                        kind = job["meta"].get("stop_kind", _job_stop(job)["stop_kind"])
+                        kind = job["meta"].get("stop_kind", run_wire.job_stop(job)["stop_kind"])
                         publish(job, {"event": "run_finished", "state": job["state"],
                                       **finished_fields(StopCause(kind, "") if kind else None,
-                                                        job["meta"].get("abort_reason", _job_stop(job)["abort_reason"])),
+                                                        job["meta"].get("abort_reason", run_wire.job_stop(job)["abort_reason"])),
                                       "error": job["meta"].get("error"), "error_id": job["meta"].get("error_id")}, config.max_requests)
                     except Exception:
                         logger.exception("Could not publish final status for %s", job["id"])
@@ -2049,6 +1915,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     active = {}
                 if job["worker"].thread is None and not job["future"].done():
                     job["future"].set_result(None)
+                if job.get("finished"):
+                    task = asyncio.create_task(after_run(job))
+                    html_tasks.add(task)
+                    task.add_done_callback(finished_after_run)
 
     async def execute_logged(job: dict, config: RunConfig, baseline: RunReport | None) -> None:
         meta = dict(job["meta"])
@@ -2079,7 +1949,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             report.manifest["open_files"] = job["open_files"]
             if baseline is not None:
                 report = compare_baseline(report, baseline)
-            merged = _merged_condition_rows(condition_rows, report.conditions,
+            merged = run_wire.merged_condition_rows(condition_rows, report.conditions,
                 terminal=True, reason=report.abort_reason)
             targets = report.observations.setdefault("targets", {})
             for target in config.targets:
@@ -2095,7 +1965,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except OSError as error:
                 logger.exception("Report export failed [error %s]", export_error_id)
                 if getattr(error, "json_complete", False):
-                    result = dict(state=states.RUN_COMPLETED, finished_at=_now(), error=html_failure_warning(error))
+                    result = dict(state=states.RUN_COMPLETED, finished_at=_now(), error=report_write_warning(error))
                 else:
                     message = save_failure_summary(report, job["directory"], error)
                     result = dict(state=states.RUN_ERROR, finished_at=_now(), error=message)
@@ -2192,7 +2062,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 stop_wait_attempted = True
                 worker.request_stop(cancel=True)
                 remaining = saving_partial(job)
-                meta.update(state=states.RUN_STOPPING, progress=_progress_snapshot(job))
+                meta.update(state=states.RUN_STOPPING, progress=run_wire.progress_snapshot(job))
                 await run_in_threadpool(save_metadata, job["directory"], meta)
                 # Validators may synchronously build a large partial report.
                 done, _ = await asyncio.wait({waiting}, timeout=remaining)
@@ -2225,7 +2095,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         error=f"Run could not finish ({type(error).__name__}). Review the configuration and retry. [error {error_id}]")
         finally:
             async def finalize():
-                nonlocal cancelled
                 if (writer is not None and not writer_close_attempted
                         and (job["worker"].thread is None or job["future"].done())):
                     try:
@@ -2234,7 +2103,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         logger.exception("Could not close evidence writer for %s", job["id"])
                 if writer is not None:
                     meta["evidence_dropped_count"] = writer.dropped_count
-                meta.update(progress=_progress_snapshot(job), events=job["events"], phases=job["phases"],
+                meta.update(progress=run_wire.progress_snapshot(job), events=job["events"], phases=job["phases"],
                             live_preparations=list(job.get("live_preparations", {}).values()),
                             live_timeout_warnings=list(job.get("live_timeout_warnings", {}).values()),
                             conditions=list(job["conditions"].values()),
@@ -2246,10 +2115,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 def persist_final():
                     nonlocal status_warning_added
                     if "run_id" not in meta:
-                        meta.update(_job_stop(job))
+                        meta.update(run_wire.job_stop(job))
                     else:
                         for key in stopping_fields(None):
-                            meta.setdefault(key, _job_stop(job)[key])
+                            meta.setdefault(key, run_wire.job_stop(job)[key])
                     warning = "Run status could not be saved to disk."
                     with metadata_lock:
                         payload = dict(meta)
@@ -2275,18 +2144,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
                 try:
                     await run_in_threadpool(persist_final)
-                    if policy and cancelled is None:
-                        try:
-                            task = asyncio.create_task(run_in_threadpool(
-                                automatic_cleanup, root, policy, active_id=job["id"]))
-                            result, cleanup_cancelled = await _finish_shielded(task)
-                            cancelled = cleanup_cancelled or cancelled
-                        except Exception as error:
-                            logger.exception("Automatic cleanup failed for %s", job["id"])
-                            result = {"deleted": [], "error": f"Automatic cleanup failed ({type(error).__name__})."}
-                        meta.update(auto_cleanup=result, auto_cleanup_policy=policy)
-                        last_auto_cleanup.clear()
-                        last_auto_cleanup.update(result)
                 finally:
                     try:
                         # Persist the completion cursor before waking the final poll.
@@ -2312,8 +2169,45 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             finally:
                 job["meta"] = dict(meta)
                 job["state"] = meta["state"]
+        # report.html and automatic cleanup follow once the run releases the active slot (see execute).
+        job["finished"] = cancelled is None and meta.get("state") in states.RUN_TERMINAL_STATES
         if cancelled is not None:
             raise cancelled
+
+    def finish_run_html(directory: Path) -> str | None:
+        """Write report.html in a child process and record its warning (never render in the server process)."""
+        result = report_html.write_report_html(directory, max_run_storage=max_run_storage,
+                                               render=page_renders.render)
+        if result.warning:
+            report_html.record_html_warning(directory, result.warning)
+            if directory.name in unsaved_metadata:
+                unsaved_metadata[directory.name]["error"] = " ".join(
+                    filter(None, (unsaved_metadata[directory.name].get("error"), result.warning)))
+        return result.warning
+
+    async def after_run(job: dict) -> None:
+        """report.html, then automatic cleanup, so the page counts toward storage."""
+        directory = job["directory"]
+        if (directory / "report.json").is_file() and not (directory / "summary.json").exists():
+            if await run_in_threadpool(finish_run_html, directory):
+                reconcile_feed(job["id"], {"error": metadata(directory).get("error")})
+        if not policy:
+            return
+        try:
+            result = await run_in_threadpool(automatic_cleanup, root, policy, active_id=job["id"])
+        except Exception as error:
+            logger.exception("Automatic cleanup failed for %s", job["id"])
+            result = {"deleted": [], "error": f"Automatic cleanup failed ({type(error).__name__})."}
+        last_auto_cleanup.clear()
+        last_auto_cleanup.update(result)
+        changes = {"auto_cleanup": result, "auto_cleanup_policy": policy}
+        try:
+            await run_in_threadpool(update_metadata, directory, changes, create=False)
+        except (OSError, ValueError):
+            logger.exception("Could not save the automatic cleanup result for %s", job["id"])
+            if job["id"] in unsaved_metadata:
+                unsaved_metadata[job["id"]].update(changes)
+        reconcile_feed(job["id"], changes)
 
     def disk_active_id():
         candidates = []
@@ -2697,7 +2591,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 "checks": list(checks.values()), "state": feed["state"],
                 "terminal": feed["state"] in states.RUN_TERMINAL_STATES,
                 "recoverable": recoverable,
-                "progress": _progress_snapshot(feed), "live_request_count": feed["live_request_count"],
+                "progress": run_wire.progress_snapshot(feed), "live_request_count": feed["live_request_count"],
                 "scale_down_control": feed.get("scale_down_control", feed["meta"].get("scale_down_control")),
                 "live_request_summary": feed["live_request_summary"],
                 "live_preparations": list(feed["live_preparations"].values()),
@@ -2731,9 +2625,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.post("/api/runs/{identifier}/compare")
     async def compare_saved_run(identifier: str, body: CompareRun):
-        # Serialize with cleanup/start and report downloads. Comparison uses only
-        # saved evidence; it must never start a suite or replace a reference.
-        async with start_lock, download_lock:
+        # Serialize with cleanup and start. Comparison uses only saved evidence; it
+        # must never start a suite or replace a reference. Its page is written after
+        # start_lock is released, so a long render never holds up cleanup or a start.
+        async with start_lock:
             admit("compare")
             detail = run_detail(identifier)
             if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
@@ -2748,15 +2643,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 raise HTTPException(422, "Choose a baseline from a different run")
             report = await run_in_threadpool(compare_baseline, current, baseline)
             report.baseline.update(saved_baseline_id=body.baseline_id, saved_baseline_name=reference["name"])
-            warning = None
             try:
                 await run_in_threadpool(write_comparison_report, report, directory, max_run_storage=max_run_storage)
-            except OSError as error:
-                if not getattr(error, "json_complete", False):
-                    raise HTTPException(507, "Comparison could not be saved. Check storage limits and write permissions.") from None
-                warning = html_failure_warning(error)
-            return {"id": identifier, "baseline_id": body.baseline_id,
-                    "status": report.baseline["status"], "warning": warning}
+            except OSError:
+                raise HTTPException(507, "Comparison could not be saved. Check storage limits and write permissions.") from None
+        result = await run_in_threadpool(report_html.write_report_html, directory,
+                                         max_run_storage=max_run_storage, render=page_renders.render)
+        await run_in_threadpool(report_html.record_html_warning, directory, result.warning)
+        return {"id": identifier, "baseline_id": body.baseline_id,
+                "status": report.baseline["status"], "warning": result.warning}
 
     @app.get("/api/runs/{identifier}/requests/{request_id}")
     def request_evidence(identifier: str, request_id: str):
@@ -2793,7 +2688,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(404, "Report is not available")
         index = saved_condition_requests(str(path), *_file_revision(path))
         meta = metadata(directory)
-        for summary in _merged_condition_rows(meta.get("conditions", []), list(index.summaries.values()),
+        for summary in run_wire.merged_condition_rows(meta.get("conditions", []), list(index.summaries.values()),
                 terminal=True, reason=meta.get("error") or (meta.get("progress") or {}).get("reason")):
             index.summary({**summary, "status": summary["lifecycle_status"]})
         return condition_page(index, condition_id, target, status, page, page_size)
@@ -2835,7 +2730,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             job["state"] = states.RUN_STOPPING
             job["meta"]["state"] = states.RUN_STOPPING
             job["worker"].request_stop()
-            announced = dict(_job_stop(job))
+            announced = dict(run_wire.job_stop(job))
             publish(job, {"event": "run_stopping", "state": states.RUN_STOPPING, **announced}, None)
             try:
                 await run_in_threadpool(save_metadata, job["directory"], dict(job["meta"]))
@@ -2854,7 +2749,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         path = directory / "report.json"
         if path.is_symlink() or not path.is_file():
             raise HTTPException(404, "Report is not available yet")
-        return _ReportDownload(path, extension, identifier, download_lock, record_download_resources)
+        return _ReportDownload(path, extension, identifier, json_download_lock, page_renders.render,
+                               record_download_resources)
 
     @app.get("/api/runs/{identifier}/reproduction.json")
     def export_reproduction(identifier: str):

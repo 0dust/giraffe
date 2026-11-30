@@ -57,7 +57,6 @@ def test_async_performance_baseline_reveal_runs_once_for_current_route_only(leav
 (async()=>{
  fetch=()=>{};clearPoll=schedulePoll=updateNav=()=>{};let finish,focuses=0;
  const originalFocus=Object.getPrototypeOf($('#main')).focus;Object.getPrototypeOf($('#main')).focus=function(...args){if(this.closest('#performance-baseline'))focuses++;return originalFocus.apply(this,args);};
- const original=renderPerformance;renderPerformance=()=>runViewState.reportView.performance?original():'<section id="report-performance" role="tabpanel" aria-labelledby="tab-performance">Loading</section>';
  api=async path=>path.includes('/performance')?new Promise(resolve=>finish=resolve):({id:'B',state:'completed',report:report([check('access','pass')])});
  location.hash='#runs/B/performance/baseline';await route();assert.equal(focuses,0);
  if(LEAVE){location.hash='#runs/B/results';await route();}
@@ -73,8 +72,8 @@ def test_performance_navigation_fetches_once_but_explicit_refresh_can_queue(entr
     run_render_checks(PERFORMANCE + r"""
 (async()=>{
  fetch=()=>{};clearPoll=schedulePoll=updateNav=()=>{};
- const paths=[],responses=[],tasks=[],originalLoad=loadPerformance;
- loadPerformance=(...args)=>{const task=originalLoad(...args);tasks.push(task);return task;};
+ const paths=[],responses=[];
+ const settled=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
  api=path=>path.includes('/performance')?new Promise(resolve=>{paths.push(path);responses.push(resolve);}):Promise.resolve({id:'B',state:'completed',report:report([check('access','pass')])});
  if(ENTRY==='deep_link'){
    location.hash='#runs/B/performance/baseline';await route();
@@ -84,7 +83,7 @@ def test_performance_navigation_fetches_once_but_explicit_refresh_can_queue(entr
    else{await listeners.click({target:$('#tab-performance'),preventDefault(){}});await route();}
  }
  assert.equal(paths.length,1);
- responses[0](performanceFixture());await Promise.all(tasks.slice());
+ responses[0](performanceFixture());await settled();
  assert.equal(paths.length,1,'navigation must not queue a duplicate performance request');
  assert.equal(runViewState.reportView.pending,false);assert(!runViewState.reportView.again);
  renderDetail();await route();assert.equal(paths.length,1,'rendering and the settled route do not refetch');
@@ -92,7 +91,7 @@ def test_performance_navigation_fetches_once_but_explicit_refresh_can_queue(entr
  await loadPerformance({force:true});assert.equal(paths.length,2,'explicit refresh stays serial while pending');
  responses[1](performanceFixture());await refresh;
  assert.equal(paths.length,3,'explicit refresh queued while pending is retained');
- responses[2](performanceFixture());await Promise.all(tasks.slice());
+ responses[2](performanceFixture());await settled();
  assert.equal(runViewState.reportView.pending,false);assert.equal(runViewState.reportView.again,false);
 })()
 """.replace('ENTRY', repr(entry)), dom=True)
@@ -105,8 +104,8 @@ def test_saved_comparison_invalidates_selected_performance_without_duplicate_fet
  fetch=()=>{};clearPoll=schedulePoll=updateNav=toast=()=>{};
  const dialog=document.createElement('dialog');dialog.setAttribute('id','comparison-dialog');document.body.insertBefore(dialog,null);
  globalThis.FormData=class{get(){return 'reference';}};
- const value=report([check('access','pass')]),responses=[],tasks=[],originalLoad=loadPerformance;
- loadPerformance=(...args)=>{const task=originalLoad(...args);tasks.push(task);return task;};
+ const value=report([check('access','pass')]),responses=[];
+ const settled=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
  api=(path,options)=>{
    if(path.includes('/performance'))return new Promise(resolve=>responses.push(resolve));
    if(path==='/api/baselines')return Promise.resolve({baselines:[{id:'reference',run_id:'old',name:'Reference'}]});
@@ -114,16 +113,16 @@ def test_saved_comparison_invalidates_selected_performance_without_duplicate_fet
    return Promise.resolve({id:'saved-run',state:'completed',report:{...value,baseline:{run_id:'old',targets:[]}}});
  };
  detail(value);chooseReportTab('performance');assert.equal(responses.length,1);
- if(!PENDING){responses[0](performanceFixture());await Promise.all(tasks.slice());}
+ if(!PENDING){responses[0](performanceFixture());await settled();}
  await openComparisonDialog();await compareSavedRun({preventDefault(){},target:dialog.querySelector('form')});
  assert.equal(runViewState.reportView.tab,'results');assert.equal(responses.length,1,'saving comparison does not fetch hidden performance');
- if(PENDING){responses[0](performanceFixture());await Promise.all(tasks.slice());}
+ if(PENDING){responses[0](performanceFixture());await settled();}
  assert.equal(runViewState.reportView.performance,null,'a pre-comparison summary cannot restore invalidated data');
  assert.equal(runViewState.reportView.pending,false);
  await listeners.click({target:$('#tab-performance'),preventDefault(){}});await route();
  assert.equal(responses.length,2,'reopening Performance requests one fresh comparison summary');
  const latest=performanceFixture();latest.targets[0].summaries.full.metrics.throughput.value=88;
- responses[1](latest);await Promise.all(tasks.slice());
+ responses[1](latest);await settled();
  assert.equal(responses.length,2);assert.equal(runViewState.reportView.pending,false);
  assert.equal(selectedPerformance().summary.metrics.throughput.value,88);
 })()
@@ -134,6 +133,7 @@ def test_same_run_tab_hash_change_preserves_armed_stop_confirmation():
     run_render_checks(r"""
 (async()=>{
  let now=1000;Date.now=()=>now;setTimeout=()=>1;clearTimeout=()=>{};let stops=0;api=async()=>{stops++;return {state:'stopping'};};schedulePoll=()=>{};
+ runViewData.loadPerformance=()=>new Promise(()=>{});
  location.hash='#runs/live/results';state.detail={id:'live',state:'running',config:{targets:[]},progress:{},events:[]};renderDetail();await confirmStop();const confirmation=state.stopConfirmation;
  chooseReportTab('performance');await listeners['window:hashchange']();assert.equal(state.stopConfirmation,confirmation);assert.match($('[data-action="stop"]').textContent,/Confirm stop/);
  now+=301;await confirmStop();assert.equal(stops,1);

@@ -1,0 +1,583 @@
+"""report.html is the UI run view plus an embedded payload; no second renderer."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+import yaml
+
+from giraffe.cli import load_report, main
+from giraffe import run_wire
+from giraffe.report_export import CSP, packed_payload, script_json, unpacked_payload
+from giraffe.report_html import SKIPPED, WRITTEN, write_report_html
+from giraffe.web import create_app
+from tests.fake_endpoint import FakeEndpoint
+
+ROOT = Path(__file__).parents[1]
+INJECTION = ['</script><script>alert(1)</script>', '"><img src=x onerror=alert(1)>', 'line separator', '<!-- open']
+
+
+def node():
+    path = shutil.which("node")
+    if not path:
+        pytest.skip("Node is needed to mount the exported report")
+    return path
+
+
+def run(arguments: list[str]) -> int:
+    return main(["run", *arguments])
+
+
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory):
+    """A pass run, a failing load run, a two-target run and a baseline comparison, all real CLI runs."""
+    root = tmp_path_factory.mktemp("runs")
+    with FakeEndpoint() as healthy, FakeEndpoint(mode="wrong") as wrong:
+        assert run(["--url", healthy.url, "--model", "fake-model", "--output", str(root / "pass")]) == 0
+        run(["--url", wrong.url, "--model", "fake-model", "--checks", "access,load", "--max-requests", "80",
+             "--output", str(root / "load")])
+        config = root / "multi.yaml"
+        config.write_text(yaml.safe_dump({"targets": [{"name": "alpha", "url": healthy.url, "model": "fake-model"},
+                                                      {"name": "beta", "url": healthy.url, "model": "fake-model-b"}],
+                                          "checks": ["access", "serving", "correctness"]}))
+        run(["--config", str(config), "--output", str(root / "multi")])
+        run(["--url", healthy.url, "--model", "fake-model", "--checks", "serving,first_output,correctness",
+             "--baseline", str(root / "pass"), "--output", str(root / "baseline")])
+    return root
+
+
+def mount(path: Path, assertions: str, *, edit: str = "") -> None:
+    script = """
+import assert from 'node:assert/strict';
+import {mountExport} from %s;
+const page=await mountExport(%s,{edit:payload=>{%s}});
+const {$,$$,document,fire,payload,location}=page;
+const text=()=>$('#main').textContent;
+%s
+""" % (json.dumps((ROOT / "tests/export_dom.mjs").as_uri()), json.dumps(str(path)), edit, assertions)
+    result = subprocess.run([node(), "--input-type=module", "-"], input=script, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stderr[:2500]
+
+
+COMMON = r'''
+const report=payload.detail.report;
+assert.equal(document.title,`${$('#main h1').textContent} · ${[...new Set(report.manifest.config.targets.map(t=>t.model))].join(', ')} · Giraffe`);
+assert.equal($('.export-generated').textContent.startsWith('Exported report · '),true);
+assert.equal($('.rail-nav'),null);assert.equal($('.command-trigger'),null);
+// Check list: one card per selected check.
+const selected=report.checks.filter(c=>c.id!=='baseline'&&c.status!=='skipped');
+assert.equal($$('.finding-check').length,selected.length);
+// Not selected row and the chooser.
+assert($('.checks-not-selected'));
+const choose=$('[data-action="choose-next-checks"]');assert(choose);
+await fire('click',choose);
+const dialog=$('#command-dialog');assert(dialog.open);
+assert.equal(dialog.querySelector('h2').textContent,'Choose checks for next run');
+const configured=report.manifest.config.checks;
+const boxes=$$('#command-dialog input[data-next-check]');
+assert.deepEqual(boxes.filter(box=>box.checked).map(box=>box.getAttribute('value')).sort(),[...configured].sort());
+assert.match(dialog.querySelector('.command-block').textContent,/^giraffe (run|cold-start --restart=\S+) --from \S+ --checks /);
+await fire('click',dialog.querySelector('[data-command-action="close"]'));assert(!dialog.open);
+// Downloads: report.json only, no HTML download.
+assert.equal($$('a[href="report.json"]').length,1);assert.equal($('a[href$="report.html"]'),null);
+assert(!$$('a[href]').some(a=>/^(https?:|\/api\/)/.test(a.getAttribute('href'))));
+// Coverage limits and Answered by.
+assert.match($('.coverage-limits').textContent,/^Coverage limits · \d+/);
+assert.match($('.deployment-answered-by').textContent,/^Answered by /);
+// Performance tab, By scenario and the optional measurement card come from the payload.
+await fire('click',$('#tab-performance'));
+assert.equal(location.hash,`#runs/${payload.detail.id}/performance`);
+assert($$('.performance-kpi').length>=4,'performance cards');
+assert($('#performance-window'));
+const scenarios=$('#performance-scenarios');assert(scenarios);
+assert.equal(scenarios.querySelectorAll('tbody tr').length,report.scenario_measurements.length);
+'''
+
+
+def test_export_of_a_passing_run_mounts_the_ui_view(runs):
+    mount(runs / "pass" / "report.html", COMMON + r'''
+assert.equal($('#main h1').textContent,'Selected acceptance checks passed');
+assert.match(text(),/Optional measurements unavailable/);
+// Every window the select offers is embedded.
+for(const option of $$('#performance-window option')){
+  const select=$('#performance-window');select.value=option.getAttribute('value');
+  await fire('change',select);
+  assert.equal($('#performance-overview .empty-state'),null,option.getAttribute('value'));
+}
+''')
+
+
+def test_export_of_a_failing_load_run(runs):
+    mount(runs / "load" / "report.html", COMMON + r'''
+await fire('click',$('#tab-results'));
+assert.equal($('#main h1').textContent,'Load test failed');
+assert($$('.finding-check.fail').length>=1);
+''')
+
+
+def test_export_of_a_multi_target_run_names_targets(runs):
+    mount(runs / "multi" / "report.html", COMMON + r'''
+assert(report.manifest.config.targets.length===2);
+assert.equal($$('.deployment-answered-by').length,2);
+assert($$('#performance-scenarios tbody th').every(th=>/^(alpha|beta)$/.test(th.querySelector('small').textContent)));
+assert($$('#performance-target option').length===2);
+await fire('click',$('#tab-results'));await fire('click',$('[data-action="choose-next-checks"]'));
+assert.equal($('#command-dialog .mono').textContent,'2 targets');
+''')
+
+
+def test_export_of_a_baseline_comparison(runs):
+    mount(runs / "baseline" / "report.html", COMMON + r'''
+await fire('click',$('#tab-results'));
+assert(report.baseline);
+assert($('#report-baseline-reference').hasAttribute('open'));
+assert($('#baseline-content').textContent.length>50);
+''')
+
+
+def test_export_actions_are_copyable_cli_commands(runs):
+    from giraffe.report_export import display_path
+
+    directory = (runs / "pass").resolve()
+    mount(runs / "pass" / "report.html", r"""
+const open=async action=>{await fire('click',$(`[data-action="${action}"]`));return $('#command-dialog');};
+const command=dialog=>dialog.querySelector('[data-command-output] .command-block').textContent;
+let dialog=await open('rerun');
+assert.equal(dialog.querySelector('h2').textContent,'Run again');
+assert.equal(command(dialog),`giraffe run --from ${DIR}`);
+// Command form: two tabs, this run folder first; the command block is the tab panel.
+const tabs=[...dialog.querySelectorAll('.command-form-tabs [role="tab"]')];
+assert.equal(tabs.map(tab=>tab.textContent).join('|'),'This run folder|Portable');
+assert.equal(dialog.querySelector('.command-form-tabs').getAttribute('role'),'tablist');
+assert.equal(tabs[0].getAttribute('aria-selected'),'true');assert.equal(tabs[0].getAttribute('tabindex'),'0');assert.equal(tabs[1].getAttribute('tabindex'),'-1');
+const panel=dialog.querySelector('[data-command-output]');
+assert.equal(panel.getAttribute('role'),'tabpanel');assert.equal(panel.getAttribute('aria-labelledby'),'command-form-folder');
+assert.match(dialog.querySelector('#field-command_form-help').textContent,/This run folder: reuses the saved settings in pass\. Portable: the full configuration inline, for use on another machine\. Secrets stay as environment variable names\./);
+await fire('keydown',tabs[0],{key:'ArrowRight'});
+assert.equal(dialog.querySelector('#command-form-portable').getAttribute('aria-selected'),'true');
+assert.equal(panel.getAttribute('aria-labelledby'),'command-form-portable');
+assert.match(command(dialog),/^giraffe run --url \S+ --model fake-model .*--checks /);
+await fire('keydown',dialog.querySelector('#command-form-portable'),{key:'ArrowLeft'});
+assert.equal(command(dialog),`giraffe run --from ${DIR}`);
+await fire('click',dialog.querySelector('#command-form-portable'));
+await fire('click',dialog.querySelector('[data-command-action="copy"]'));
+assert.equal(page.copied.at(-1),command(dialog));
+assert.match(dialog.querySelector('[data-command-action="copy"]').textContent,/Copied/);
+assert.equal($('#command-announcement').textContent,'Command copied');
+await fire('click',dialog.querySelector('[data-command-action="close"]'));
+dialog=await open('baseline-dialog');
+assert.equal(dialog.querySelector('.dialog-body > p').textContent,'Saves this run as a baseline file. Saving again under another name is fine.');
+assert.equal(command(dialog),`giraffe baseline save ${DIR} <baseline-name>.json`);
+assert.equal(dialog.querySelector('[data-command-form]'),null);
+await fire('click',dialog.querySelector('[data-command-action="close"]'));
+dialog=await open('compare-saved');
+assert.equal(command(dialog),`giraffe run --from ${DIR} --baseline <baseline-file>`);
+assert.equal(dialog.querySelector('[data-command-form]'),null);
+await fire('click',dialog.querySelector('[data-command-action="close"]'));
+// The export carries no keep state: the dialog offers keeping and releasing.
+assert.equal(payload.detail.kept,undefined);
+dialog=await open('keep-run');
+assert.equal(dialog.querySelector('h2').textContent,'Keep or release this run');
+assert.equal(dialog.querySelector('.dialog-body > p').textContent,'Kept runs are skipped by automatic cleanup.');
+assert.equal(command(dialog),`giraffe runs keep ${DIR}`);
+const also=dialog.querySelector('[data-command-also]');
+assert.equal(also.textContent,`giraffe runs keep ${DIR} --off`);
+assert.equal(also.parentNode.childNodes[also.parentNode.childNodes.indexOf(also)-1].textContent,'To release it');
+assert.equal(dialog.querySelector('[data-command-form]'),null);
+await fire('click',dialog.querySelector('[data-command-action="copy"]'));assert.equal(page.copied.at(-1),`giraffe runs keep ${DIR}`);
+await fire('click',dialog.querySelector('[data-command-action="close"]'));
+// The chooser follows every change; an empty selection has no command.
+await fire('click',$('[data-action="choose-next-checks"]'));
+dialog=$('#command-dialog');
+assert(dialog.querySelector('.dialog-body > .export-check-list .export-check-groups'),'the list scrolls by itself');
+assert(dialog.querySelector('.dialog-body > .export-command-region [data-command-output]'),'the command stays outside the list');
+for(const box of $$('#command-dialog input[data-next-check]')){box.checked=false;await fire('change',box);}
+assert.equal(dialog.querySelector('[data-command-output] .command-block'),null);
+assert.equal(dialog.querySelector('[data-command-empty]').textContent,'Select at least one check.');
+assert(dialog.querySelector('[data-command-action="copy"]').hasAttribute('disabled'));
+const json=$$('#command-dialog input[data-next-check]').find(box=>box.getAttribute('value')==='json');json.checked=true;await fire('change',json);
+assert.equal(command(dialog),`giraffe run --from ${DIR} --checks json`);
+""".replace("${DIR}", display_path(directory)))
+
+
+def test_chooser_disables_checks_the_saved_run_cannot_add(runs):
+    """U6: a check whose settings the saved configuration lacks is listed, disabled and explained."""
+    mount(runs / "pass" / "report.html", r"""
+const blocked=Object.entries(payload.next_run.needs_settings).filter(([,reason])=>reason).map(([id])=>id);
+assert(blocked.includes('scale_down'),JSON.stringify(payload.next_run.needs_settings));
+assert.equal(payload.next_run.needs_settings.scale_down,'Scale-down continuity requires its scenario configuration.');
+await fire('click',$('[data-action="choose-next-checks"]'));
+for(const id of blocked){
+  const box=$$('#command-dialog input[data-next-check]').find(input=>input.getAttribute('value')===id);
+  assert(box.hasAttribute('disabled'),id);
+  const row=box.closest('.export-check-row');assert(row.classList.contains('is-disabled'));
+  assert.match(row.textContent,/Needs settings/);
+  // The reason names checks as the catalogue does, never by their ids.
+  for(const check of payload.catalog.checks){
+    if(check.id.includes('_'))assert(!payload.next_run.needs_settings[id].includes(check.id),payload.next_run.needs_settings[id]);
+  }
+  const help=row.querySelector('.field-help');
+  assert.equal(help.querySelector('p').textContent,payload.next_run.needs_settings[id]);
+  assert.match(help.textContent,/Add it in giraffe ui → Choose checks, or in a config file\./);
+}
+// Focus starts on the first unchecked check that can be added.
+const focused=document.activeElement;
+assert.equal(focused.hasAttribute('disabled'),false);assert.equal(focused.checked,false);
+""")
+
+
+def test_every_enabled_chooser_check_yields_a_valid_command_and_every_disabled_one_does_not(runs):
+    """The U6 parity test: what the chooser offers is exactly what --from accepts."""
+    import contextlib
+    import io
+
+    from giraffe.cli_parser import configuration, parser
+
+    payload = page_payload((runs / "pass" / "report.html").read_text())
+    checks = list(payload["detail"]["report"]["manifest"]["config"]["checks"])
+    assert any(payload["next_run"]["needs_settings"].values()) and not all(payload["next_run"]["needs_settings"].values())
+    for check, reason in payload["next_run"]["needs_settings"].items():
+        args = parser().parse_args(["run", "--from", str(runs / "pass"), "--checks",
+                                    ",".join(dict.fromkeys([*checks, check]))])
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                configuration(args)
+        except Exception:
+            assert reason, check
+        else:
+            assert reason is None, (check, reason)
+
+
+def test_command_blocks_break_lines_between_words_not_inside_flags():
+    """U7: a long path may still wrap, but `--checks` or `access,serving` never split at the line end."""
+    css = (ROOT / "src/giraffe/static/styles.css").read_text()
+    rules = re.findall(r"([^{}]*\.command-block[^{}]*)\{([^}]*)\}", css)
+    wraps = [re.search(r"overflow-wrap:\s*([\w-]+)", body) for _, body in rules]
+    assert [match.group(1) for match in wraps if match] == ["break-word"]
+    assert re.search(r"(^|\n)pre \{[^}]*overflow-wrap: anywhere", css)  # Other blocks keep their wrapping.
+
+
+def test_check_ids_in_validator_reasons_become_catalogue_titles():
+    from giraffe.report_export import _with_check_titles
+
+    assert _with_check_titles("scale_down requires its scenario configuration.") == (
+        "Scale-down continuity requires its scenario configuration.")
+    assert _with_check_titles("load needs more requests than the run allows.") == (
+        "Load test needs more requests than the run allows.")
+    # Ordinary words that are also short check ids stay words.
+    assert _with_check_titles("The request budget cannot cover the load windows.") == (
+        "The request budget cannot cover the load windows.")
+
+
+def test_print_hides_only_controls_of_the_exported_page():
+    css = (ROOT / "src/giraffe/static/styles.css").read_text()
+    rule = re.search(r"@media print \{ \.exported-report :is\(([^)]*)\) \{ display: none !important; \} \}", css)
+    assert rule, "print rule scoped to the exported report"
+    hidden = [part.strip() for part in rule.group(1).split(",")]
+    assert hidden == [".export-topbar", ".export-json-note", "main .actions", ".report-toolbar", "[data-action]",
+                      ".field-info", ".field-help", "dialog"]
+    # Content buttons (check titles, request links) and disclosure summaries are never hidden.
+    assert "button" not in hidden and not any(name in part for part in hidden
+                                              for name in ("data-check", "summary", "data-request"))
+    assert css.count("@media print") == 1
+
+
+def test_a_link_naming_another_run_keeps_only_its_tab_and_section(runs):
+    """A8: the export shows one run; a hash with another run id still opens the tab and section."""
+    script = """
+import assert from 'node:assert/strict';
+import {mountExport} from %s;
+const page=await mountExport(%s,{hash:'#runs/some-other-run/performance'});
+assert(page.$('#main h1'),'the run is shown');
+assert.equal(page.location.hash,`#runs/${encodeURIComponent(page.payload.detail.id)}/performance`);
+assert.equal(page.$('#tab-performance').getAttribute('aria-selected'),'true');
+""" % (json.dumps((ROOT / "tests/export_dom.mjs").as_uri()), json.dumps(str(runs / "pass" / "report.html")))
+    result = subprocess.run([node(), "--input-type=module", "-"], input=script, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr[-3000:]
+
+
+def test_export_clipboard_failure_selects_the_command(runs):
+    script = r'''
+import assert from 'node:assert/strict';
+import {mountExport} from %s;
+const page=await mountExport(%s,{clipboard:false});
+await page.fire('click',page.$('[data-action="keep-run"]'));
+await page.fire('click',page.$('[data-command-action="copy"]'));
+assert.equal(page.$('[data-copy-fallback]').hasAttribute('hidden'),false);
+assert.equal(page.$('[data-copy-fallback]').textContent,'Press ⌘C / Ctrl+C to copy');
+''' % (json.dumps((ROOT / "tests/export_dom.mjs").as_uri()), json.dumps(str(runs / "pass" / "report.html")))
+    result = subprocess.run([node(), "--input-type=module", "-"], input=script, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr[-3000:]
+
+
+async def api_detail(root: Path, identifier: str) -> dict:
+    app = create_app(root)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as client:
+            response = await client.get(f"/api/runs/{identifier}")
+            assert response.status_code == 200
+            return response.json()
+
+
+@pytest.mark.parametrize("name", ["pass", "multi", "baseline"])
+def test_payload_detail_is_the_api_run_detail_without_state_written_after_the_report(runs, tmp_path, name):
+    root = tmp_path / "runs"
+    shutil.copytree(runs / name, root / name)
+    directory = root / name
+    (directory / ".keep").write_text("")
+    # The same wire function serves the API and the export.
+    assert run_wire.saved_run_detail(directory, load_report(directory)) == asyncio.run(api_detail(root, name))
+    # The export leaves out what can change after report.json is final: keep, size, cleanup, later warnings.
+    meta = json.loads((directory / ".web.json").read_text())
+    assert "resources" in meta
+    meta.update(error="Later warning", error_id="later-id", auto_cleanup={"deleted": []})
+    (directory / ".web.json").write_text(json.dumps(meta))
+    assert write_report_html(directory).status == WRITTEN
+    page = (directory / "report.html").read_text()
+    detail = page_payload(page)["detail"]
+    for key in run_wire.VOLATILE_METADATA:
+        meta.pop(key, None)
+    (directory / ".web.json").write_text(json.dumps(meta))
+    (directory / ".keep").unlink()
+    expected = asyncio.run(api_detail(root, name))
+    left_out = {"kept", "bytes", *run_wire.VOLATILE_METADATA}
+    assert detail == {key: value for key, value in expected.items() if key not in left_out}
+    assert not left_out & set(detail)
+    assert "Later warning" not in page and "later-id" not in page
+
+
+def test_export_has_a_strict_csp_and_loads_nothing_from_the_network(runs):
+    html = (runs / "pass" / "report.html").read_text()
+    assert f'<meta http-equiv="Content-Security-Policy" content="{CSP.replace(chr(39), "&#x27;")}">' in html
+    assert "default-src 'none'" in CSP and "connect-src" not in CSP
+    assert not re.search(r"<link\b", html) and not re.search(r"\ssrc=", html)
+    imports = json.loads(re.search(r'<script type="importmap">(.*?)</script>', html, re.S).group(1))["imports"]
+    assert set(imports) == {"giraffe:run-view", "giraffe:report-view"}
+    assert all(url.startswith("data:text/javascript;base64,") for url in imports.values())
+    css = re.search(r"<style>(.*?)</style>", html, re.S).group(1)
+    assert all(url.startswith(("data:", "'data:", '"data:')) for url in re.findall(r"url\(([^)]*)\)", css))
+    # Outside the payload, the only http(s) strings are the SVG namespace inside data: URLs.
+    outside = re.sub(r'<script type="application/json" id="giraffe-report">.*?</script>', "", html, flags=re.S)
+    assert set(re.findall(r"https?://[^\s'\")]+", outside)) <= {"http://www.w3.org/2000/svg"}
+    assert "fetch(" not in (ROOT / "src/giraffe/static/report-view.mjs").read_text()
+
+
+def injected_run(source: Path, target: Path) -> Path:
+    shutil.copytree(source, target)
+    report = json.loads((target / "report.json").read_text())
+    record = next(r for r in report["requests"] if r.get("check_ids"))
+    text = " ".join(INJECTION)
+    record["output"] = text
+    for message in (record.get("evaluation") or {}).get("messages") or []:
+        message["content"] = text
+    report["checks"][0]["summary"] = text
+    report["checks"][0]["status"] = "fail"
+    report["checks"][0]["evidence_ids"] = [record["id"]]
+    report["warnings"] = [text]
+    (target / "report.json").write_text(json.dumps(report))
+    assert write_report_html(target).status == WRITTEN
+    return target
+
+
+def test_untrusted_text_stays_inert_in_the_export_and_its_payload(runs, tmp_path):
+    directory = injected_run(runs / "pass", tmp_path / "evil")
+    html = (directory / "report.html").read_text()
+    assert "</script><script>alert" not in html and "onerror=alert" not in html and "<!-- open" not in html
+    # The payload element is one JSON string of base64; plain JSON payloads escape too.
+    plain = script_json({"text": " ".join(INJECTION)})
+    assert "<" not in plain and ">" not in plain and " " not in plain and "&" not in plain
+    assert json.loads(plain)["text"] == " ".join(INJECTION)
+    assert unpacked_payload(packed_payload({"text": INJECTION}))["text"] == INJECTION
+    mount(directory / "report.html", r'''
+const all=node=>[node,...node.childNodes.flatMap(all)];
+const dangerous=()=>all(document.body).filter(node=>node.nodeType===1&&(['SCRIPT','IMG'].includes(node.tagName)||node.attributes.some(({name})=>name.startsWith('on'))));
+assert(text().includes('</script><script>alert(1)</script>'));
+assert.deepEqual(dangerous(),[]);
+const request=$('[data-request]');assert(request,'inline evidence request');
+await fire('click',request);
+assert($('#request-dialog').open);
+assert($('#request-dialog').textContent.includes('"><img src=x onerror=alert(1)>'));
+assert.deepEqual(dangerous(),[]);
+''')
+
+
+def test_html_report_respects_the_per_run_storage_limit(runs, tmp_path):
+    directory = tmp_path / "limited"
+    shutil.copytree(runs / "pass", directory)
+    result = write_report_html(directory, max_run_storage=(directory / "report.json").stat().st_size + 10)
+    assert result.status == SKIPPED and result.path is None
+    assert not (directory / "report.html").exists()  # The older page described the same report but no longer fits.
+    assert result.warning.startswith("HTML report skipped: report.html (")
+    assert "report.json is complete" in result.warning
+
+
+def test_cli_report_recovers_an_interrupted_run_and_writes_its_html(tmp_path, monkeypatch):
+    from tests.test_ci_cli import interrupted_cli_run
+
+    directory = interrupted_cli_run.__wrapped__(tmp_path, monkeypatch)
+    assert main(["report", str(directory)]) == 0
+    assert (directory / "report.json").is_file() and (directory / "report.html").is_file()
+    mount(directory / "report.html", r'''
+assert.match(text(),/Requests: 2 sent · 1 counted toward the limit · 1 exempt · 1 saved observation \(recovered; may be incomplete\)/);
+''')
+
+
+async def test_ui_started_run_writes_report_html_and_download_serves_it(tmp_path, monkeypatch):
+    from tests.test_web import browser, finished, start, successful_runner
+
+    monkeypatch.setattr("giraffe.web.run_suite", successful_runner)
+    async with browser(tmp_path) as client:
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        path = tmp_path / identifier / "report.html"
+        for _ in range(200):
+            if path.is_file():
+                break
+            await asyncio.sleep(0.01)
+        assert path.is_file()
+        download = await client.get(f"/api/runs/{identifier}/report.html")
+        assert download.status_code == 200 and download.content == path.read_bytes()
+        # A changed report.json (for example after a comparison) is never served a stale page.
+        report_path = tmp_path / identifier / "report.json"
+        report_path.write_bytes(report_path.read_bytes() + b"\n")
+        fresh = await client.get(f"/api/runs/{identifier}/report.html")
+        assert fresh.status_code == 200 and b'id="giraffe-report"' in fresh.content and fresh.content != download.content
+        # A legacy renderer's page is regenerated even when it is newer than report.json.
+        path.write_text("<!doctype html><title>Giraffe — legacy</title>")
+        legacy = await client.get(f"/api/runs/{identifier}/report.html")
+        assert b'<meta name="giraffe-export"' in legacy.content and b"legacy" not in legacy.content[:200]
+
+
+def test_cli_storage_limit_skips_html_with_one_warning(tmp_path, capsys):
+    with FakeEndpoint() as endpoint:
+        output = tmp_path / "limited"
+        code = run(["--url", endpoint.url, "--model", "fake-model", "--checks", "access",
+                    "--max-run-storage", "200000", "--output", str(output)])
+    assert code == 0
+    assert (output / "report.json").is_file() and not (output / "report.html").exists()
+    err = capsys.readouterr().err
+    text = " ".join(err.split())  # warnings wrap to the terminal width
+    assert text.count("Warning: HTML report skipped") == 1 and text.count("report.json is complete") == 1
+    # One user-facing warning: no log record repeats it on the terminal. The stage line comes first.
+    assert re.findall(r"^ +\S+  Writing report\.html$", err, re.M) and text.count("report.html") == 2
+    assert err.index("Writing report.html") < err.index("Warning: HTML report skipped")
+    assert "report.json is complete" in json.loads((output / ".web.json").read_text())["error"]
+
+
+def test_max_run_storage_help_names_both_report_files(capsys):
+    with pytest.raises(SystemExit):
+        main(["run", "--help-all"])
+    assert "Limit for report.json and report.html per run on disk" in " ".join(capsys.readouterr().out.split())
+
+
+def export_text(directory: Path) -> str:
+    """report.html with its payload decompressed: everything the exported page can show."""
+    html = (Path(directory) / "report.html").read_text()
+    embedded = re.search(r'<script type="application/json" id="giraffe-report">(.*?)</script>', html, re.S).group(1)
+    return html + json.dumps(unpacked_payload(json.loads(embedded)), ensure_ascii=False)
+
+
+def page_payload(html: str) -> dict:
+    """The payload of an exported page's text."""
+    embedded = re.search(r'<script type="application/json" id="giraffe-report">(.*?)</script>', html, re.S).group(1)
+    return unpacked_payload(json.loads(embedded))
+
+
+def rendered_text(directory: Path, *, hash: str = "", checks: bool = True, selector: str = "#main") -> str:
+    """The text of the exported page as the browser shows it (run-view rendered from the embedded payload).
+
+    The text after selecting each check in turn is included (check details show for the selected
+    check), and every <details> is opened, as a reader expanding the page would.
+    """
+    script = """
+import {mountExport} from %s;
+const page=await mountExport(%s,{hash:%s});
+const main=page.document.querySelector('#main'),texts=[];
+const read=()=>{for(const details of main.querySelectorAll('details'))details.setAttribute('open','');texts.push(page.document.querySelector(%s).textContent);};
+read();
+const ids=%s?[...new Set(main.querySelectorAll('[data-check]').map(node=>node.dataset.check))]:[];
+for(const id of ids){await page.fire('click',main.querySelectorAll('[data-check]').find(node=>node.dataset.check===id));read();}
+console.log(JSON.stringify(texts.join('\\n')));
+""" % (json.dumps((ROOT / "tests/export_dom.mjs").as_uri()), json.dumps(str(Path(directory) / "report.html")),
+       json.dumps(hash), json.dumps(selector), json.dumps(checks))
+    result = subprocess.run([node(), "--input-type=module", "-"], input=script, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stderr[-3000:]
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize("outcome", ["pass", "fail", "stopped"])
+def test_the_page_without_javascript_leads_with_the_cli_and_run_page_headline(tmp_path, capsys, outcome):
+    """A7: the noscript fallback uses run_headline, the Python port of the run page's mainFinding."""
+    from giraffe.reporting import write_report
+    from giraffe.summary_model import run_headline
+    from tests.summary_fixtures import check, report
+
+    value = report([check("access", "pass"), check("correctness", "fail" if outcome == "fail" else "pass")],
+                   overall="fail" if outcome == "fail" else "pass",
+                   **({"abort_reason": "cancelled by user"} if outcome == "stopped" else {}))
+    value.checks[1].metrics = {"scored": 4, "correct": 1} if outcome == "fail" else {}
+    directory = tmp_path / "run"
+    write_report(value, directory)
+    assert write_report_html(directory).status == WRITTEN
+    page = (directory / "report.html").read_text()
+    headline = re.search(r'<noscript><main class="export-noscript"><h1>([^<]*)</h1>', page).group(1)
+    assert headline == run_headline(value) == {"pass": "Selected acceptance checks passed",
+                                               "fail": "Answer correctness: 1 of 4 correct",
+                                               "stopped": "Stopped by you"}[outcome]
+    assert main(["report", str(directory)]) == 0
+    assert capsys.readouterr().out.splitlines()[0].split("  ", 1)[1] == headline
+
+
+def _report_rows(out: str) -> dict[str, str]:
+    lines = out.splitlines()
+    section = lines[lines.index("Report") + 1:]
+    return dict(line.strip().split(None, 1) for line in section if line.startswith("  ") and line.strip())
+
+
+def test_the_report_section_names_report_html_whenever_it_was_written(tmp_path, monkeypatch, capsys):
+    """A9: the HTML row is the page written (or the run's current page); otherwise the command that writes it."""
+    from tests.test_ci_cli import interrupted_cli_run
+
+    with FakeEndpoint() as endpoint:
+        common = ["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access"]
+        for name, extra in (("written", []), ("no-html", ["--no-html"]), ("limited", ["--max-run-storage", "200000"])):
+            capsys.readouterr()
+            assert main([*common, "--output", str(tmp_path / name), *extra]) == 0
+            rows = _report_rows(capsys.readouterr().out)
+            assert rows["JSON"] == str((tmp_path / name / "report.json").resolve())
+            if name == "written":
+                assert rows["HTML"] == str((tmp_path / name / "report.html").resolve())
+            else:
+                assert not (tmp_path / name / "report.html").exists()
+                assert rows["HTML"] == f"giraffe report {(tmp_path / name).resolve()} --html"
+    directory = interrupted_cli_run.__wrapped__(tmp_path / "recovered", monkeypatch)
+    capsys.readouterr()
+    assert main(["report", str(directory)]) == 0  # recovers the run and writes its page once
+    assert _report_rows(capsys.readouterr().out)["HTML"] == str((directory / "report.html").resolve())
+
+
+def test_recovery_never_replaces_a_file_at_report_html_that_is_not_a_giraffe_page(tmp_path, monkeypatch, capsys):
+    """The recovery's page write runs the write guard like every other; a refusal is a not-written warning."""
+    from tests.test_ci_cli import interrupted_cli_run
+
+    plain = interrupted_cli_run.__wrapped__(tmp_path / "plain", monkeypatch)
+    assert main(["report", str(plain)]) == 0
+    expected = capsys.readouterr()
+    directory = interrupted_cli_run.__wrapped__(tmp_path / "guarded", monkeypatch)
+    stranger = b'{"not": "a Giraffe page"}\n'
+    (directory / "report.html").write_bytes(stranger)
+    assert main(["report", str(directory)]) == 0  # the same exit code as a recovery that writes its page
+    out, err = capsys.readouterr()
+    assert (directory / "report.html").read_bytes() == stranger and (directory / "report.json").is_file()
+    warning = f"report.html not written: {directory / 'report.html'} exists and is not a Giraffe HTML report"
+    assert " ".join(err.split()).count("Warning: " + warning) == 1
+    assert warning in json.loads((directory / ".web.json").read_text())["error"]
+    assert _report_rows(out)["HTML"] == f"giraffe report {directory.resolve()} --html"
+    assert out.splitlines()[0] == expected.out.splitlines()[0]

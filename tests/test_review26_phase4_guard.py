@@ -139,10 +139,10 @@ async def test_web_summary_and_lifecycle_metadata_share_one_lock(tmp_path, monke
         calls.append("report export")
         return original_report(*args, **kwargs)
 
-    def write_metadata(directory, values):
+    def write_metadata(directory, values, **options):
         assert metadata_lock._is_owned()
         calls.append("report summary" if "latency_summary" in values else "lifecycle metadata")
-        return original_write(directory, values)
+        return original_write(directory, values, **options)
 
     monkeypatch.setattr(web, "write_report", write_report)
     monkeypatch.setattr(storage, "_write_metadata", write_metadata)

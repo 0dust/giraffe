@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import contextvars
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -22,12 +23,21 @@ from typing import Any, Callable
 from . import states
 from . import models
 
+try:
+    import fcntl
+except ImportError:  # Native Windows: the CLI and UI do not run there; reports are read and exported only.
+    fcntl = None
+
 
 DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3,
                   "max_run_storage": 256 * 1024 ** 2}
-# HTML remains recognized for legacy runs and explicit CLI exports.
+# The empty file `run_folder_lock` locks; it is not storage and goes with its run.
+RUN_LOCK_FILE = ".report.lock"
+# A report.html temporary file older than this was left by a writer that stopped.
+ABANDONED_PAGE_SECONDS = 3600
 _FILES = {"report.json", "report.html", ".web.json", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
-          ".scale-down-event.json", ".scale-down-status.json"}
+          ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE}
+_PAGE_TEMPORARY = re.compile(r"report\.html\.[A-Za-z0-9_-]+\.tmp")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 logger = logging.getLogger(__name__)
 _metadata_lock = threading.RLock()
@@ -48,8 +58,9 @@ def fsync_directory(directory: Path | str) -> None:
         os.close(descriptor)
 
 
-def _write_metadata(directory: Path, values: dict) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
+def _write_metadata(directory: Path, values: dict, *, create: bool = True) -> None:
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".web.json.",
@@ -82,7 +93,12 @@ def write_metadata_unless(directory: Path | str, values: dict,
         return True
 
 
-def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = ()) -> dict:
+def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = (),
+                    append_error: str | None = None, create: bool = True) -> dict:
+    """Merge `changes` into `.web.json`; `append_error` adds a sentence to the saved error.
+
+    With `create=False` a missing run folder raises FileNotFoundError instead of being created.
+    """
     with _metadata_lock:
         directory = Path(directory)
         values = _read(directory / ".web.json")
@@ -91,8 +107,65 @@ def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, 
         values |= changes
         for key in remove:
             values.pop(key, None)
-        _write_metadata(directory, values)
+        if append_error and append_error not in (values.get("error") or ""):
+            values["error"] = " ".join(filter(None, (values.get("error"), append_error)))
+        _write_metadata(directory, values, create=create)
         return values
+
+
+def read_metadata(directory: Path | str) -> dict:
+    """A run folder's `.web.json`, or {} when it is missing, unreadable or not an object."""
+    return _read(Path(directory) / ".web.json")
+
+
+_process_locks: dict[Path, threading.Lock] = {}
+_process_locks_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def run_folder_lock(directory: Path | str):
+    """Hold a run folder's report lock, shared by every Giraffe process and thread.
+
+    Every writer of report.json and report.html replaces its file while holding
+    it, so a page is published only for the report.json it was rendered from.
+    The lock is an `flock` on RUN_LOCK_FILE inside the folder; the folder itself
+    is never created, so a deleted run raises FileNotFoundError. Hold it only
+    briefly: never while rendering.
+    """
+    path = Path(directory) / RUN_LOCK_FILE
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o644)
+    try:
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+            return
+        with _process_locks_guard:
+            lock = _process_locks.setdefault(path.resolve(), threading.Lock())
+        with lock:
+            yield
+    finally:
+        os.close(descriptor)  # Closing the descriptor releases the flock.
+
+
+def remove_abandoned_page_temporaries(directory: Path | str, *, now: float | None = None) -> None:
+    """Delete report.html temporary files a stopped writer left behind (older than ABANDONED_PAGE_SECONDS)."""
+    cutoff = (time.time() if now is None else now) - ABANDONED_PAGE_SECONDS
+    try:
+        children = list(Path(directory).iterdir())
+    except OSError:
+        return
+    for child in children:
+        if not _PAGE_TEMPORARY.fullmatch(child.name):
+            continue
+        try:
+            info = child.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                child.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning("Could not remove the abandoned %s", child, exc_info=True)
 
 
 class Heartbeat:
@@ -170,7 +243,8 @@ def _file_sizes(directory: Path) -> dict[tuple[int, int], int]:
         except (FileNotFoundError, NotADirectoryError):
             continue
         if stat.S_ISREG(info.st_mode):
-            sizes[(info.st_dev, info.st_ino)] = info.st_size
+            if child.name != RUN_LOCK_FILE:
+                sizes[(info.st_dev, info.st_ino)] = info.st_size
         elif stat.S_ISDIR(info.st_mode):
             sizes.update(_file_sizes(child))
     return sizes
@@ -438,6 +512,19 @@ def _disk_usage(root: Path):
     return shutil.disk_usage(root)
 
 
+def remove_abandoned_pages(root: Path | str) -> None:
+    """remove_abandoned_page_temporaries for every run folder listed under `root`."""
+    try:
+        directories = list(Path(root).iterdir())
+    except OSError:
+        return
+    for directory in directories:
+        # The folders `_run` lists: visible, real directories with a report or run status.
+        if (not directory.name.startswith(".") and not directory.is_symlink() and directory.is_dir()
+                and any((directory / name).exists() for name in ("report.json", ".web.json"))):
+            remove_abandoned_page_temporaries(directory)
+
+
 def storage_summary(root: Path | str, *, active_id: str | None = None, limits: dict,
                     auto_cleanup: dict | None = None) -> dict:
     root = Path(root).resolve()
@@ -537,6 +624,7 @@ def apply_cleanup(root: Path | str, ids: list[str], *,
     plan = cleanup_plan(root, **criteria)
     candidates = {run["id"]: run for run in plan["candidates"]}
     protected = {run["id"]: run for run in plan["protected"]}
+    remove_abandoned_pages(root)
     deleted, skipped = [], []
 
     def stored_bytes():
