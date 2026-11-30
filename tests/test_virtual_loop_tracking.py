@@ -80,6 +80,50 @@ def test_cancelled_executor_job_keeps_the_clock_frozen_until_its_thread_ends(mon
     assert run_virtual(monkeypatch, scenario()) == (True, 1)
 
 
+def spin_until(condition, seconds=5):
+    end = time.perf_counter() + seconds
+    while not condition() and time.perf_counter() < end:
+        pass
+
+
+@pytest.mark.parametrize("handoff", ["run_in_executor", "wrap_future"])
+def test_clock_stays_frozen_until_the_loop_receives_the_executor_result(monkeypatch, handoff):
+    # Reviewer repro: the worker has returned, but asyncio's cross-thread post of the
+    # result is held back. A 10 ms virtual deadline must not expire in that gap.
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop_thread, post, run_once = threading.get_ident(), loop.call_soon_threadsafe, loop._run_once
+        turns, wrapped = [], threading.Event()
+        wrapped.held = False  # hold back only the result's post
+
+        def counted_run_once():
+            turns.append(loop.time())
+            run_once()
+        loop._run_once = counted_run_once
+
+        def held_post(callback, *args, **kwargs):
+            if threading.get_ident() != loop_thread and not wrapped.held:
+                wrapped.held, seen = True, len(turns)
+                post(lambda: None)  # wake the loop, then let it run three iterations
+                spin_until(lambda: len(turns) >= seen + 3)
+            return post(callback, *args, **kwargs)
+        loop.call_soon_threadsafe = held_post
+
+        def job():
+            spin_until(wrapped.is_set)  # finish only once asyncio is waiting on the handoff
+            return 7
+        if handoff == "run_in_executor":
+            work = loop.run_in_executor(None, job)
+            wrapped.set()
+            return await asyncio.wait_for(work, .01), clock.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            work = asyncio.wrap_future(pool.submit(job))
+            wrapped.set()
+            return await asyncio.wait_for(work, .01), clock.monotonic()
+
+    assert run_virtual(monkeypatch, scenario()) == (7, 0)
+
+
 @pytest.mark.parametrize("work", [0, .002, .02, .1])
 def test_wrap_future_from_a_foreign_pool_is_deterministic(monkeypatch, work):
     # Reviewer repro (adv0c test_zz_virtual_race): the verdict no longer depends on thread speed.

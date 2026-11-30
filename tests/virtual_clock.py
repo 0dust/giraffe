@@ -114,11 +114,27 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         with self._foreign_lock:
             self._foreign.pop(token, None)
 
-    def track_future(self, future, label):
-        """Freeze the clock until a ``concurrent.futures.Future`` is done (or cancelled unstarted)."""
-        self.track_foreign(future, label)
-        # Runs in the completing thread before asyncio's wake-up is posted (callback order).
-        future.add_done_callback(self.release_foreign)
+    def track_handoff(self, future, label, delivered):
+        """Freeze the clock until ``future`` is done *and* ``delivered`` (its asyncio
+        wrapper) is done on this loop.
+
+        Releasing when the concurrent future completes would leave a gap before
+        asyncio's cross-thread post of the result reaches the loop, in which the
+        clock could jump past a deadline. Waiting for the concurrent future too keeps
+        a cancelled wrapper's still-running job frozen until its thread ends.
+        """
+        token, pending = object(), [2]
+        lock = threading.Lock()
+        self.track_foreign(token, label)
+
+        def one_done(_):
+            with lock:
+                pending[0] -= 1
+                last = pending[0] == 0
+            if last:
+                self.release_foreign(token)
+        future.add_done_callback(one_done)
+        delivered.add_done_callback(one_done)
 
     def run_in_executor(self, executor, func, *args):
         # Same as BaseEventLoop.run_in_executor, but keeps the concurrent future (V3).
@@ -132,8 +148,9 @@ class VirtualLoop(asyncio.SelectorEventLoop):
                 executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="asyncio")
                 self._default_executor = executor
         job = executor.submit(func, *args)
-        self.track_future(job, getattr(func, "__qualname__", repr(func)))
-        return asyncio.futures.wrap_future(job, loop=self)
+        delivered = asyncio.futures.wrap_future(job, loop=self)
+        self.track_handoff(job, getattr(func, "__qualname__", repr(func)), delivered)
+        return delivered
 
     async def _make_subprocess_transport(self, *args, **kwargs):
         transport = await super()._make_subprocess_transport(*args, **kwargs)
@@ -194,10 +211,11 @@ def _tracked_wrap_future(future, *, loop=None):
             target = asyncio.get_running_loop()
         except RuntimeError:
             target = None
-    if (isinstance(target, VirtualLoop) and isinstance(future, concurrent.futures.Future)
-            and not future.done()):
-        target.track_future(future, f"wrap_future {future!r}")
-    return _wrap_future(future, loop=loop)
+    pending = isinstance(future, concurrent.futures.Future) and not future.done()
+    delivered = _wrap_future(future, loop=loop)
+    if isinstance(target, VirtualLoop) and pending:
+        target.track_handoff(future, f"wrap_future {future!r}", delivered)
+    return delivered
 
 
 class VirtualSource:
