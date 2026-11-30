@@ -473,13 +473,18 @@ def _parsed_tool_arguments(arguments: Any, schema: dict) -> dict:
 
 
 def reasoning_budget(record: RequestRecord) -> bool:
+    from giraffe.client import NO_ANSWER_ERROR, REASONING_BUDGET_ERROR
     if record.valid or record.finish_reason != "length":
         return False
     answer, stripped, _ = final_answer(record.output)
-    return (not answer.strip()
-        and (bool(record.reasoning.strip()) or stripped or record.reasoning_stripped or (record.reasoning_tokens or 0) > 0) and (
-        record.status == "completed" and record.error == "reasoning exhausted the output budget before an answer"
-        or record.status == "failed" and record.error == "response contained no useful answer output"))
+    if answer.strip():
+        return False
+    if record.status == "completed" and record.error == REASONING_BUDGET_ERROR:
+        # The client writes this diagnostic only after observing reasoning, so it
+        # is itself the evidence; retention may since have cleared the reasoning.
+        return True
+    return (record.status == "failed" and record.error == NO_ANSWER_ERROR
+        and (bool(record.reasoning.strip()) or stripped or record.reasoning_stripped or (record.reasoning_tokens or 0) > 0))
 
 
 def matched_calls(expected: list, names: list, values: list) -> list[int] | None:

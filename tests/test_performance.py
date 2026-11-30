@@ -639,3 +639,21 @@ def test_window_summary_exposes_shared_precondition_without_dropping_row_copy():
         row = window['metrics'][key]
         assert {field: row[field] for field in ('cause', 'reason', 'action')} == note
     assert summary(report([record(stream=True, timing_schema=1)]))['availability'] is None
+
+
+OUTCOME_COUNT_ROWS = ("completed", "failed", "timed_out", "cancelled", "reasoning_budget_exhausted",
+                      "intentional_stop", "not_dispatched", "rate_limited")
+
+
+@pytest.mark.parametrize("stopped,row", [
+    ({"status": "cancelled", "valid": False, "intentional": True}, "intentional_stop"),
+    ({"status": "failed", "valid": False, "not_dispatched": True}, "not_dispatched"),
+])
+def test_outcome_rows_account_for_deliberate_stops_and_preparation_failures(stopped, row):
+    data = summary(report([record("ok"), record("stop", 100, 600).model_copy(update=stopped)]))
+    metrics, section = data["metrics"], data["sections"]["outcomes"]
+    assert metrics["attempted"]["value"] == 2 and metrics["completed"]["value"] == 1
+    assert metrics[row]["value"] == 1 and metrics["cancelled"]["value"] == 0
+    assert {"intentional_stop", "not_dispatched"} <= {item["id"] for item in section}
+    assert sum(metrics[key]["value"] for key in OUTCOME_COUNT_ROWS) == metrics["attempted"]["value"]
+    assert metrics["error_rate"]["value"] == 0

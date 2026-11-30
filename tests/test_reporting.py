@@ -74,7 +74,8 @@ def test_scenario_error_counts_follow_declared_outcomes(tmp_path):
     _, html_path = write_report(report, tmp_path, html=True)
     html = html_path.read_text()
     scenario_table = html.split('<section id="measurements">', 1)[1].split('</section>', 1)[0]
-    assert '<td>7</td><td>1</td><td>1 / 1</td><td>1</td>' in scenario_table
+    assert ('<td>7</td><td>1</td><td>1 / 1</td><td>1<br><small>1 deliberately stopped</small>'
+            '<br><small>1 reasoning budget exhausted</small><br><small>1 not sent (local preparation failed)</small></td>') in scenario_table
 
 
 @pytest.mark.parametrize("status,error", [

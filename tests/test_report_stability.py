@@ -45,19 +45,22 @@ def test_main_schema_three_fixture_preserves_checks_outcome_and_conditions():
         for window, summary in target["summaries"].items():
             frozen = frozen_target["summaries"][window]
             added = set(summary["metrics"]) - set(frozen["metrics"])
-            assert added == spec_keys | {"rate_limited"}
+            assert added == spec_keys | {"rate_limited", "intentional_stop", "not_dispatched"}
             assert all(summary["metrics"][key]["value"] is None for key in spec_keys)
             assert summary["metrics"]["rate_limited"]["value"] == 0
+            assert summary["metrics"]["intentional_stop"]["value"] == summary["metrics"]["not_dispatched"]["value"] == 0
             original_server_rows = len(frozen["sections"]["server"])
             assert summary["sections"]["server"][original_server_rows:] == [
                 summary["metrics"][key] for key, _, _ in SPEC_DECODE_ROWS]
             summary["sections"]["server"] = summary["sections"]["server"][:original_server_rows]
             rate_limited_row = summary["metrics"]["rate_limited"]
             outcome_ids = [row["id"] for row in summary["sections"]["outcomes"]]
-            assert outcome_ids.index("rate_limited") == outcome_ids.index("cancelled") + 1
+            assert outcome_ids[outcome_ids.index("cancelled") + 1:outcome_ids.index("rate_limited") + 1] == [
+                "intentional_stop", "not_dispatched", "rate_limited"]
             assert summary["sections"]["outcomes"][outcome_ids.index("rate_limited")] == rate_limited_row
             summary["sections"]["outcomes"] = [
-                row for row in summary["sections"]["outcomes"] if row["id"] != "rate_limited"]
+                row for row in summary["sections"]["outcomes"]
+                if row["id"] not in {"rate_limited", "intentional_stop", "not_dispatched"}]
             summary["metrics"] = {key: value for key, value in summary["metrics"].items() if key not in added}
             error_rate = frozen["metrics"]["error_rate"]
             assert error_rate["source"] == "Existing outcome accounting; failures + timeouts / non-cancelled, non-reasoning-budget requests"

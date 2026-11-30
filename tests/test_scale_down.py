@@ -330,15 +330,16 @@ def test_retained_output_budget_exhaustion_is_not_endpoint_failure():
     assert "Some responses exhausted Giraffe's output budget before an answer; they are not endpoint failures." in windows["post_removal"]["limitations"]
 
 
-def test_budget_error_text_without_reasoning_evidence_uses_canonical_invalid_outcome():
+def test_completed_budget_diagnostic_is_its_own_reasoning_evidence():
+    # The client writes this diagnostic only after observing reasoning; a
+    # `retention: none` record saved by main keeps it without the reasoning.
     settings, evidence, records = scenario()
     records[2] = records[2].model_copy(update=dict(
         status="completed", valid=False, error=REASONING_BUDGET_ERROR, finish_reason="length",
         output="", reasoning="", reasoning_tokens=None, score=None, answer_chars=0))
-    assert records[2].outcome == "invalid"
+    assert records[2].outcome == "budget_exhausted"
     result = evaluate(settings, evidence, records)
-    assert result.status == "fail"
-    assert result.metrics["results"]["capacity"]["status"] == "fail"
+    assert result.metrics["results"]["capacity"]["status"] == "inconclusive"
 
 
 @pytest.mark.parametrize("phase,dispatch", [("drain", 250), ("post_removal", 500)])

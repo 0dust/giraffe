@@ -548,3 +548,61 @@ def test_serving_without_evaluated_requests_is_inconclusive(updates):
     check = next(c for c in runner._checks(run, target) if c.id == "serving")
     assert check.metrics["evaluated"] == 0
     assert check.status == "inconclusive"
+
+
+# Main saved a `retention: none` budget stop with the reasoning cleared, no token
+# count, and no `reasoning_stripped` key; the completed diagnostic is the evidence.
+MAIN_NONE_BUDGET = {"status": "completed", "valid": False, "finish_reason": "length", "output": "",
+                    "reasoning": "", "reasoning_tokens": None, "score": None,
+                    "error": "reasoning exhausted the output budget before an answer"}
+
+
+def _main_saved(updates):
+    data = record(**updates).model_dump(mode="json")
+    data.pop("reasoning_stripped", None)
+    data.pop("outcome", None)
+    return RequestRecord.model_validate(data)
+
+
+def test_main_saved_retention_none_budget_record_keeps_budget_outcome():
+    saved = _main_saved(MAIN_NONE_BUDGET)
+    assert not saved.reasoning_stripped
+    assert request_outcome(saved) == "budget_exhausted"
+    assert count_outcomes([saved])["budget_exhausted"] == 1
+
+
+def test_main_shaped_journal_recovery_stays_inconclusive(tmp_path):
+    from tests.test_scale_down import statuses
+    from tests.test_scale_down_reporting import journal_report, report_fixture
+    report = report_fixture()
+    report.requests[2] = _main_saved({**report.requests[2].model_dump(), **MAIN_NONE_BUDGET})
+    recovered = journal_report(tmp_path, report)
+    post = next(item for item in recovered.requests if item.id == "post")
+    assert post.outcome == "budget_exhausted"
+    check = next(item for item in recovered.checks if item.id == "scale_down")
+    assert statuses(check)["capacity"] == "inconclusive"
+    assert recovered.overall == "inconclusive"
+
+
+def test_main_saved_retention_all_vs_none_baselines_compare_equal():
+    from giraffe.reporting import compare_baseline
+    from tests.test_reporting import make_report
+    current, baseline = make_report(count=8), make_report("baseline", count=8)
+    current.requests[0] = _main_saved({**current.requests[0].model_dump(), **MAIN_NONE_BUDGET})
+    baseline.requests[0] = _main_saved({**baseline.requests[0].model_dump(), **MAIN_NONE_BUDGET,
+                                        "reasoning": "thinking", "reasoning_tokens": 12})
+    compared = compare_baseline(current, baseline)
+    rows = {row["metric"]: row for row in compared.baseline["targets"][0]["comparisons"]}
+    assert rows["error_rate"]["current"] == rows["error_rate"]["baseline"]
+    assert not any(row["status"] == "fail" for row in rows.values())
+    assert compared.overall != "fail"
+
+
+def test_scenario_measurement_table_names_outcomes_without_a_column():
+    from giraffe.reporting import _render
+    from tests.test_reporting import make_report
+    report = make_report(count=4)
+    report.requests[1] = report.requests[1].model_copy(update={"status": "cancelled", "valid": False, "intentional": True})
+    report.requests[2] = report.requests[2].model_copy(update={"status": "failed", "valid": False, "not_dispatched": True})
+    table = _render(report).split('id="measurements"')[1]
+    assert "1 deliberately stopped" in table and "1 not sent (local preparation failed)" in table

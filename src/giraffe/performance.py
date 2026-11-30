@@ -446,7 +446,9 @@ def _window_summary(report, target, window, records, series, observation):
     put("attempted", n, "Requests started", "requests")
     for key, label in (("completed", "Valid completions"),
                        ("failed", "Failed / invalid"), ("timed_out", "Timeouts"),
-                       ("cancelled", "Cancelled"), ("reasoning_budget_exhausted", "Reasoning budget exhausted")):
+                       ("cancelled", "Cancelled"), ("reasoning_budget_exhausted", "Reasoning budget exhausted"),
+                       ("intentional_stop", "Deliberately stopped"),
+                       ("not_dispatched", "Not sent (local preparation failed)")):
         put(key, stats[key], label, "requests")
     put("rate_limited", n - len(outcome_records), "Rate-limited ordinary requests", "requests",
         "HTTP 429 responses during ordinary traffic")
@@ -553,7 +555,7 @@ def _window_summary(report, target, window, records, series, observation):
     _baseline_rows(report, target, window, population, put)
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
-        "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
+        "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
         "token_accounting": ("input_tokens", "answer_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cached_share", "reasoning_tokens", "missing_usage"),
         "throughput_capacity": ("input_throughput", "completion_throughput", "total_throughput", "output_rate", "output_per_in_flight", "total_per_in_flight", "goodput", "knee", "highest_acceptable_rate"),
         "conversations": ("turn_latency", "turn_generation", "conversation_completion", "user_fairness", "workload_occupancy", "decode_interference", "response_interference", "recovery_ratios", "cancel_followup"),
