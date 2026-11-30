@@ -52,3 +52,9 @@ def test_reports_without_a_recorded_cause_keep_text_classification():
     assert code(report(abort_reason=states.STOP_MAX_DURATION)) == "max_duration"
     assert code(report(request_limit_scopes=["a"])) == "request_budget"
     assert code(report(abort_reason=FREE_TEXT)) is None
+
+
+@pytest.mark.parametrize("kind", ["duration", None])
+def test_explicit_null_target_abort_reasons_is_no_target_abort(kind):
+    value = report(kind, target_abort_reasons=None, limits_reached=["max_duration_seconds"])
+    assert code(value, "target") == "max_duration"

@@ -640,10 +640,15 @@ def _incomplete_counts(counts: dict | None) -> dict | None:
     return {**counts, "complete": False} if counts is not None and counts.get("complete") is True else counts
 
 
+def _counts_for_state(job: dict, counts: dict | None) -> dict | None:
+    """The counts a job in its current state stores and publishes."""
+    return _incomplete_counts(counts) if job.get("state") == states.RUN_INTERRUPTED else counts
+
+
 def _remember_request_counts(job: dict, counts: dict | None) -> None:
     """Keep the latest known snapshot independently of replaceable progress."""
     if counts is not None and counts["available"] is True:
-        job["request_counts"] = _incomplete_counts(counts) if job.get("state") == states.RUN_INTERRUPTED else counts
+        job["request_counts"] = _counts_for_state(job, counts)
 
 
 def _progress_snapshot(job: dict) -> dict:
@@ -1491,6 +1496,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 meta.update(state=state, finished_at=saved.finished_at, run_id=saved.run_id,
                             **finished_fields(cause_of(saved), saved.abort_reason))
                 meta.pop("error", None)
+            if (meta.get("state") == states.RUN_INTERRUPTED and isinstance(meta.get("progress"), dict)
+                    and meta["progress"].get("request_counts") is not None):
+                meta["progress"] = {**meta["progress"],
+                                    "request_counts": _incomplete_counts(meta["progress"].get("request_counts"))}
             try:
                 save_metadata(directory, meta)
             except OSError:
@@ -1511,7 +1520,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return
         fields = {key: meta.get(key) for key in stopping_fields(None)}
         counts_changed = (request_counts is not None and request_counts["available"] is True
-                          and request_counts != feed.get("request_counts"))
+                          and _counts_for_state(feed, request_counts) != feed.get("request_counts"))
         changed = (fields != _job_stop(feed) or counts_changed
                    or any(feed["meta"].get(key) != value for key, value in meta.items()))
         feed["meta"].update(meta)

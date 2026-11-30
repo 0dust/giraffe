@@ -11,6 +11,8 @@ _STOP_MESSAGES = {
     "request_budget": "The run used its request budget (--max-requests) before this window finished.",
     "error_threshold": "The run stopped after reaching its error threshold (--stop-after-errors).",
 }
+
+
 @cache
 def _recorded_stop_codes():
     """Recorded stop kinds (states.STOP_KIND_*) -> explanation codes.
@@ -36,14 +38,14 @@ def run_stop_cause(report, target=None):
     if kind is not None:
         # The recorded latch decides; only per-target endpoint aborts stay target-scoped.
         code = _recorded_stop_codes().get(kind)
-        if code not in {"user_stop", "memory"} and observations.get("target_abort_reasons", {}).get(target):
+        if code not in {"user_stop", "memory"} and (observations.get("target_abort_reasons") or {}).get(target):
             code = "endpoint_unresponsive"
         return (code, _STOP_MESSAGES[code]) if code else None
     if report.abort_reason in {states.STOP_CANCELLED_BY_USER, states.STOP_RUN_CANCELLED} or observations.get("user_stop_scope"):
         return "user_stop", _STOP_MESSAGES["user_stop"]
     if observations.get("resources", {}).get("memory_limit_reached"):
         return "memory", _STOP_MESSAGES["memory"]
-    if observations.get("target_abort_reasons", {}).get(target):
+    if (observations.get("target_abort_reasons") or {}).get(target):
         return "endpoint_unresponsive", _STOP_MESSAGES["endpoint_unresponsive"]
     if "max_duration_seconds" in report.limits_reached or report.abort_reason == states.STOP_MAX_DURATION:
         return "max_duration", _STOP_MESSAGES["max_duration"]

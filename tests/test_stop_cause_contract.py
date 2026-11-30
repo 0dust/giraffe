@@ -384,7 +384,7 @@ async def test_interrupted_run_never_reports_live_request_counts_as_complete(tmp
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
 
     def not_complete(counts):
-        assert counts is not None and counts["complete"] is False
+        assert counts is not None and counts["available"] is True and counts["complete"] is False
 
     app = web.create_app(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
@@ -402,6 +402,8 @@ async def test_interrupted_run_never_reports_live_request_counts_as_complete(tmp
                 if (tmp_path / identifier / "report.json").exists():
                     break
                 await asyncio.sleep(.01)
+            else:
+                pytest.fail(f"Recovery never saved a report for {identifier}")
             poll = (await api.get(f"/api/runs/{identifier}/events")).json()
             not_complete(poll["progress"].get("request_counts"))
             detail = (await api.get(f"/api/runs/{identifier}")).json()
@@ -419,8 +421,9 @@ async def test_interrupted_run_never_reports_live_request_counts_as_complete(tmp
     # Metadata written by an older server carries complete counts for an interrupted run.
     directory = tmp_path / identifier
     meta = json.loads((directory / ".web.json").read_text())
-    meta["progress"]["request_counts"] = {**meta["progress"].get("request_counts", {}), "available": True, "complete": True}
-    meta["progress"]["request_counts"].setdefault("sent", 0)
+    counts = meta["progress"]["request_counts"]
+    assert counts["available"] is True
+    meta["progress"]["request_counts"] = {**counts, "complete": True}
     from giraffe.storage import write_metadata
     write_metadata(directory, meta)
     async with browser(tmp_path) as api:
@@ -545,3 +548,76 @@ def test_cli_summary_only_failure_preserves_stop_kind(tmp_path, monkeypatch, cap
     assert final["stop_kind"] == summary["stop_kind"] == meta["stop_kind"] == "user"
     assert final["abort_reason"] == summary["abort_reason"] == meta["abort_reason"] == "cancelled by user"
     assert not (directory / "report.json").exists()
+
+
+async def test_interrupted_feed_poll_is_idempotent_after_disk_state_leaves_interrupted(tmp_path, monkeypatch):
+    """Normalized feed counts must not make every /events poll append another run_finished."""
+    suite = runner.run_suite
+
+    async def interrupted(config, *, progress, stop_event, **kwargs):
+        def stop(event):
+            progress(event)
+            if event["event"] == "request_started":
+                stop_event.set()
+        await suite(config, progress=stop, stop_event=stop_event, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "run_suite", interrupted)
+    app = web.create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
+        async with app.router.lifespan_context(app):
+            identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+            assert (await finished(api, identifier))["state"] == "interrupted"
+            directory = tmp_path / identifier
+            (directory / "evidence.jsonl").unlink(missing_ok=True)
+            meta = json.loads((directory / ".web.json").read_text())
+            counts = meta["progress"].get("request_counts")
+            assert counts is not None and counts["available"] is True
+            meta["state"] = "completed"
+            meta["progress"]["request_counts"] = {**counts, "complete": True}
+            from giraffe.storage import write_metadata
+            write_metadata(directory, meta)
+            first = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+            assert first["recoverable"] is False
+            polls = [(await api.get(f"/api/runs/{identifier}/events?after=0")).json() for _ in range(3)]
+    assert {poll["seq"] for poll in polls} == {first["seq"]}
+    assert [event["event"] for event in polls[-1]["events"]].count("run_finished") == \
+        [event["event"] for event in first["events"]].count("run_finished")
+
+
+async def test_recovery_never_persists_complete_counts_for_interrupted_run(tmp_path, monkeypatch):
+    from giraffe.evidence import EvidenceWriter
+    from giraffe.storage import write_metadata
+
+    suite, write = runner.run_suite, web.write_report
+
+    async def interrupted(config, *, progress, stop_event, **kwargs):
+        def stop(event):
+            progress(event)
+            if event["event"] == "request_started":
+                stop_event.set()
+        await suite(config, progress=stop, stop_event=stop_event, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(web, "run_suite", interrupted)
+    monkeypatch.setattr(web, "write_report", lambda *args, **kwargs: write(*args, **{**kwargs, "preserve_evidence": True}))
+    monkeypatch.setattr(EvidenceWriter, "request_counts_snapshot", lambda self, counts: None)
+    async with browser(tmp_path) as api:
+        identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
+        detail = await finished(api, identifier)
+    assert detail["state"] == "interrupted" and detail["recoverable"]
+    directory = tmp_path / identifier
+    assert not (directory / "report.json").exists()
+    # Metadata written by an older server carries complete counts for an interrupted run.
+    meta = json.loads((directory / ".web.json").read_text())
+    counts = meta["progress"].get("request_counts")
+    assert counts is not None and counts["available"] is True
+    meta["progress"]["request_counts"] = {**counts, "complete": True}
+    write_metadata(directory, meta)
+    async with browser(tmp_path):
+        pass  # Startup recovery rewrites the run's metadata.
+    assert (directory / "report.json").exists()
+    saved = json.loads((directory / ".web.json").read_text())
+    assert saved["state"] == "interrupted"
+    assert saved["progress"]["request_counts"]["available"] is True
+    assert saved["progress"]["request_counts"]["complete"] is False
