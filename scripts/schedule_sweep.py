@@ -9,7 +9,9 @@ The JSON summary maps every node id to its executions, failing ``[schedule, jitt
 seed pairs, and a classification:
 ``pass`` (never failed), ``every-seed`` (failed at every pair with the same
 failure message), ``every-seed-varied`` (failed everywhere, messages differ) or
-``seed-dependent``; ``skipped`` (never executed). A skipped case is not an
+``seed-dependent``; ``incomplete`` (uniform over the pairs that ran, but some
+pairs did not execute, so ``every-seed``/``pass`` cannot be claimed); ``skipped``
+(never executed). A skipped case is not an
 execution: it is counted under ``skips`` and the node is reported as missing
 runs for that pair. A lane that crashes (exit outside 0/1, or no junitxml) is a
 failure of every requested id at that pair. Exit status is non-zero when any
@@ -73,8 +75,10 @@ def lane(repo: str, python: str, files: list[str], schedule: int, jitter: int, o
 
 
 def summarise(results: dict[str, list[tuple[int, int, str | None]]],
-              skips: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, dict]:
-    """``results``: executed (non-skipped) runs per node; ``skips``: skipped seed pairs per node."""
+              skips: dict[str, list[tuple[int, int]]] | None = None,
+              pairs: int | None = None) -> dict[str, dict]:
+    """``results``: executed (non-skipped) runs per node; ``skips``: skipped seed pairs per node;
+    ``pairs``: seed pairs requested, so a node that executed fewer is labelled ``incomplete``."""
     skips = skips or {}
     summary = {}
     for node in sorted(set(results) | set(skips)):
@@ -82,12 +86,14 @@ def summarise(results: dict[str, list[tuple[int, int, str | None]]],
         failing = [(s, j, m) for s, j, m in runs if m is not None]
         if not runs:
             kind = "skipped"
+        elif failing and len(failing) < len(runs):
+            kind = "seed-dependent"  # passed at some executed pair and failed at another
+        elif pairs is not None and len(runs) < pairs:
+            kind = "incomplete"  # uniform over the pairs that ran, but not every pair ran
         elif not failing:
             kind = "pass"
         elif len(failing) == len(runs):
             kind = "every-seed" if len({m for _, _, m in failing}) == 1 else "every-seed-varied"
-        else:
-            kind = "seed-dependent"
         summary[node] = {"runs": len(runs), "skips": len(skips.get(node, [])), "kind": kind,
                          "failures": len(failing),
                          "failing_seeds": [[s, j] for s, j, _ in failing],
@@ -120,10 +126,10 @@ def main(argv: list[str] | None = None) -> int:
                     skips.setdefault(node, []).append((s, j))
                 else:
                     results.setdefault(node, []).append((s, j, message))
-    summary = summarise(results, skips)
+    summary = summarise(results, skips, len(pairs))
     with open(args.out, "w") as out:
         json.dump({"files": args.files, "pairs": [list(p) for p in pairs], "nodes": summary}, out, indent=1)
-    bad = {n: v for n, v in summary.items() if v["kind"] not in ("pass", "skipped")}
+    bad = {n: v for n, v in summary.items() if v["failures"]}
     short = {n: v for n, v in summary.items() if v["runs"] != len(pairs)}
     print(f"{len(summary)} nodes x {len(pairs)} seed pairs, {len(bad)} failing, {len(short)} with missing runs")
     for node, v in sorted(bad.items()):

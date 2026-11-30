@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     for r in sorted(rows, key=lambda r: r["test"]):
         print(f"  {expected}/{r['executions']}\t{r['skips']} skipped\t{r['test']}")
     for r in flaky:
-        print(f"{r['fails']}/{r['runs']}\t{r['test']}")
+        print(f"{r['fails']}/{r['executions']}\t{r['test']}")
     for name, (e, a) in sorted(short.items()):
         print(f"SHORTFALL {name}: expected {e}, got {a}", file=sys.stderr)
     return 1 if short else 0

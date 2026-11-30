@@ -283,6 +283,48 @@ def test_sweep_counts_skips_apart_and_reports_missing_runs(tmp_path, capsys):
     assert "MISSING tests/test_skip.py::test_s: 0/2 executed, 2 skipped" in capsys.readouterr().err
 
 
+# Reviewer repro: the first execution fails, the second is skipped (state kept in a marker file).
+FAIL_THEN_SKIP = (
+    "import pathlib, pytest\n\n\n"
+    "def test_f():\n"
+    "    marker = pathlib.Path(__file__).with_suffix('.ran')\n"
+    "    if marker.exists():\n"
+    "        pytest.skip('second run')\n"
+    "    marker.touch()\n"
+    "    assert False, 'first run'\n")
+
+
+@pytest.mark.realtime(reason="runs the harness against a real pytest subprocess")
+def test_flake_rate_failure_summary_uses_executions_not_runs(tmp_path, capsys):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_fs.py").write_text(FAIL_THEN_SKIP)
+    out = tmp_path / "o.json"
+    assert flake_rate.main(["--python", sys.executable, "--repo", str(tmp_path), "--iterations", "2",
+                            "--workers", "1", "--burners", "0", "--out", str(out), "tests/test_fs.py"]) == 1
+    printed = capsys.readouterr().out
+    assert "1/1\ttests/test_fs.py::test_f" in printed and "1/2\t" not in printed
+
+
+@pytest.mark.realtime(reason="runs the harness against a real pytest subprocess")
+def test_sweep_labels_a_failure_with_missing_pairs_incomplete(tmp_path, capsys):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_fs.py").write_text(FAIL_THEN_SKIP)
+    out = tmp_path / "o.json"
+    assert schedule_sweep.main(["--python", sys.executable, "--repo", str(tmp_path), "--schedule-seeds", "2",
+                                "--jitter-seeds", "1", "--lanes", "1", "--out", str(out),
+                                "tests/test_fs.py"]) == 1
+    node = json.loads(out.read_text())["nodes"]["tests/test_fs.py::test_f"]
+    assert (node["runs"], node["skips"], node["kind"], node["failures"]) == (1, 1, "incomplete", 1)
+    assert "MISSING tests/test_fs.py::test_f: 1/2 executed, 1 skipped" in capsys.readouterr().err
+
+
+def test_sweep_incomplete_never_claims_every_seed_or_pass():
+    results = {"f": [(1, 1, "boom")], "p": [(1, 1, None)], "d": [(1, 1, None), (2, 1, "boom")]}
+    summary = schedule_sweep.summarise(results, {"f": [(2, 1)], "p": [(2, 1)]}, pairs=3)
+    assert {k: v["kind"] for k, v in summary.items()} == {"f": "incomplete", "p": "incomplete",
+                                                         "d": "seed-dependent"}
+
+
 # --- schedule_sweep -------------------------------------------------------------------------------
 
 def test_sweep_classifies_seed_dependence():
