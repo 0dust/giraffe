@@ -1850,6 +1850,16 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             persisted = _with_state_counts(persisted, state)
             if isinstance(persisted.get("observations"), dict):
                 persisted["observations"] = _with_state_counts(persisted["observations"], state)
+        # One derivation for every surface: the finalized report's validated counts
+        # when present, else the summary, else the metadata/journal/live snapshot.
+        sources = ((persisted or {}).get("observations", {}).get("request_counts"),
+                   (persisted or {}).get("request_counts"),
+                   (summary or {}).get("request_counts"),
+                   progress.get("request_counts"))
+        counts = next((value for value in sources if value is not None and value["available"] is True),
+                      next((value for value in sources if value is not None), None))
+        if counts is not None:
+            progress = {**progress, "request_counts": _counts_for_state(state, counts)}
         return {"id": identifier, "state": state,
                 **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                    if journal_after is not None else {}),
@@ -1959,22 +1969,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def saved_condition_requests(path: str, modified: int, size: int, inode: int, changed: int) -> ConditionRequestIndex:
         return ConditionRequestIndex.from_report(_report(Path(path)))
 
-    def detail_request_counts(detail: dict) -> dict | None:
-        # These sources were normalised at report/summary/event ingestion.
-        sources = ((detail["report"] or {}).get("observations", {}).get("request_counts"),
-                   (detail["report"] or {}).get("request_counts"),
-                   (detail["summary"] or {}).get("request_counts"),
-                   detail["progress"].get("request_counts"))
-        counts = next((value for value in sources if value is not None and value["available"] is True),
-                      next((value for value in sources if value is not None), None))
-        return _counts_for_state(detail["state"], counts)
-
     def run_summary(detail: dict) -> dict:
         report = detail["report"] or detail["summary"] or {}
         counts = dict.fromkeys(states.CHECK_STATUSES, 0)
         for check in report.get("checks", []):
             counts[check["status"]] += 1
-        request_counts = detail_request_counts(detail)
+        request_counts = detail["progress"].get("request_counts")
         return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
                                              "started_at", "finished_at", "bytes", "kept")} | {
             "run_id": report.get("run_id"), "overall": report.get("overall"),
@@ -2652,13 +2652,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         "live_request_summary": detail["live_request_summary"],
                         "live_request_count": detail["live_request_count"]}
             recoverable = False
-            if feed.get("terminal") and feed["state"] == states.RUN_INTERRUPTED:
+            if feed.get("terminal") and feed["state"] in {states.RUN_INTERRUPTED, states.RUN_ERROR}:
+                # Recovery (here or from the CLI on another host) can rewrite either
+                # state; the retained feed follows the on-disk truth for both.
                 detail = await run_in_threadpool(run_detail, identifier)
                 recoverable = detail["recoverable"]
                 if not recoverable:
                     reconcile_feed(identifier, {key: detail.get(key) for key in (
                         "abort_reason", "stop_kind", "error", "error_id")},
-                        state=detail["state"], request_counts=detail_request_counts(detail))
+                        state=detail["state"], request_counts=detail["progress"].get("request_counts"))
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1
             reset = after < oldest - 1 or after > seq
