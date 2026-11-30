@@ -8,13 +8,12 @@ def test_limits_resolve_nullable_nested_and_list_schema_fields():
     limits = capabilities()["limits"]
     assert limits["concurrency"] == {"type": "integer", "minimum": 1, "maximum": 512}
     assert limits["max_duration_seconds"] == {"type": "number", "exclusiveMinimum": 0}
-    assert limits["arrivals.requests"]["maximum"] == 10000
-    assert limits["arrivals.burst_size"]["maximum"] == 1024
+    assert limits["load_test.patterns.bursts.size"]["maximum"] == 1024
     assert limits["sessions.workloads"]["maxItems"] == 16
     assert limits["sessions.workloads[].turns"]["maxItems"] == 32
     assert limits["judging.concurrency"]["maximum"] == 512
-    assert limits["concurrent_load.profile.long.output_tokens"]["maximum"] == 65536
-    assert limits["concurrent_load.interference.max_slowdown"]["exclusiveMinimum"] == 1
+    assert limits["load_test.profile.long.output_tokens"]["maximum"] == 65536
+    assert limits["load_test.workloads.interference.max_slowdown"]["exclusiveMinimum"] == 1
 
 
 def test_each_check_exposes_only_its_supported_request_and_pass_fields():
@@ -25,22 +24,21 @@ def test_each_check_exposes_only_its_supported_request_and_pass_fields():
             assert limits[f"test_options.{check}.{field}"] == schema
         for field in CHECK_LIMIT_FIELDS[check]:
             assert limits[f"test_options.{check}.limits.{field}"] == limits[f"limits.{field}"]
-    assert "test_options.arrivals.concurrency" not in limits
     assert "test_options.sessions.max_output_tokens" not in limits
 
 
 def test_validator_and_payload_caps_have_discoverable_limits():
     limits = capabilities()["limits"]
-    assert limits["traffic.rates"] == {
+    assert limits["load_test.patterns.rates"] == {
         "type": "array", "minItems": 1, "maxItems": 16,
         "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 10000},
     }
-    assert limits["traffic.planned_arrivals"]["maximum"] == 100000
-    for field in ("concurrent_load.schedule.levels", "consistency.levels"):
+    assert limits["load_test.planned_arrivals"]["maximum"] == 100000
+    for field in ("load_test.patterns.concurrent.levels", "consistency.levels"):
         assert limits[field]["minItems"] == 1
         assert limits[field]["maxItems"] == 16
         assert limits[field]["items"] == limits["default_concurrency"]
-    assert limits["concurrent_load.mixed.shares.long_short"]["maximum"] == 100
+    assert limits["load_test.workloads.mixed.shares.long_short"]["maximum"] == 100
     assert limits["tool_checks.fixtures"]["maxItems"] == 16
     assert limits["tool_checks.bytes"]["maximum"] == 65536
     assert limits["request_pack.bytes"]["maximum"] == 1024 * 1024

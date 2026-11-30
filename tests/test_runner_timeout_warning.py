@@ -56,17 +56,11 @@ def test_timeout_provenance_follows_explicit_override_even_if_equal(scenario, ch
     assert run.timeout_origin(spec(scenario=scenario, checks=checks, request_timeout_seconds=2))[:2] == (source, check)
 
 
-def test_load_timeout_provenance_and_migrated_config_path():
-    cfg = config(load_test={"request_timeout_seconds": 3, "migrated_tests": [
-        {"source": "arrivals", "settings": {"request_timeout_seconds": 4}}]})
+def test_load_timeout_provenance_and_config_path():
+    cfg = config(load_test={"request_timeout_seconds": 3})
     run = runner._Run(cfg, None, None)
     assert run.timeout_origin(spec(checks=["load"], request_timeout_seconds=3)) == ("load", None, "load_test.request_timeout_seconds")
-    assert run.timeout_origin(spec(checks=["load"], request_timeout_seconds=4, load_point={"source": "legacy_0_arrivals"})) == (
-        "load", None, "load_test.migrated_tests.0.settings.request_timeout_seconds")
     assert run.timeout_origin(spec(checks=["load"], request_timeout_seconds=2)) == ("run", None, None)
-    assert run.timeout_origin(spec(checks=["load"], request_timeout_seconds=4, deadline_source="load",
-                                  load_point={"source": "legacy_0_arrivals"})) == (
-        "load", None, "load_test.migrated_tests.0.settings.request_timeout_seconds")
 
 
 @pytest.mark.asyncio
@@ -77,7 +71,7 @@ async def test_finished_report_contains_shared_warning(monkeypatch):
     warning = [event["timeout_warning"] for event in events if event["event"] == "timeout_warning"][-1]
     assert format_timeout_warning(warning) in report.warnings
     assert report.manifest["fixture_pack"]["builtin_sha256"] == (
-        "d23bf06ae324964c23c19b2ffed1327d752cb7f45f47ee93d38c14d9de74e515")
+        "42fd0ea0c99a673a5e6b38e09045c08ccd281268214eabdb328c9a5ecce30989")
     assert next(i for i, event in enumerate(events) if event["event"] == "timeout_warning") < next(
         i for i, event in enumerate(events) if event["event"] == "run_finished")
 
@@ -275,7 +269,7 @@ def test_unstamped_timeout_matches_actual_config_source():
     assert disabled.timeout_origin(spec(scenario="sustained", checks=["recovery"], request_timeout_seconds=2)) == ("run", None, None)
 
 
-@pytest.mark.parametrize("consumer,source", [("correctness", "run"), ("capacity", "load"), ("load", "load")])
+@pytest.mark.parametrize("consumer,source", [("correctness", "run"), ("load", "load")])
 def test_pack_producer_carries_explicit_timeout_owner(consumer, source):
     from giraffe.request_pack import pack_specs
     cfg = config(checks=[consumer], request_source="request_pack",
@@ -383,8 +377,7 @@ def test_fixture_timeout_marker_survives_copy_without_changing_identity(tmp_path
     assert fixture_hash(serialized) == fixture_hash(plain.model_dump())
 
 
-@pytest.mark.parametrize("source", ["native", "legacy_0_arrivals"])
-def test_load_builder_overrides_equal_fixture_timeout_provenance(tmp_path, source):
+def test_load_builder_overrides_equal_fixture_timeout_provenance(tmp_path):
     import json
     from giraffe.fixtures import load_custom_fixtures
     from giraffe.load_test import build_spec
@@ -393,18 +386,14 @@ def test_load_builder_overrides_equal_fixture_timeout_provenance(tmp_path, sourc
     path.write_text(json.dumps([{"fixture_id": "one", "scorer": "none",
         "messages": [{"role": "user", "content": "hi"}], "request_timeout_seconds": .025}]))
     cfg = config(checks=["load"], request_timeout_seconds=.025, custom_fixtures=str(path),
-        load_test={"request_timeout_seconds": .025, "migrated_tests": [
-            {"source": "arrivals", "settings": {"request_timeout_seconds": .025}}]})
+        load_test={"request_timeout_seconds": .025})
     run = runner._Run(cfg, None, None)
     fixture = load_custom_fixtures(str(path))[0]
-    settings = cfg.load_test if source == "native" else cfg.load_test.migrated_tests[0].settings
     point = {"id": "load-one", "type": "constant", "workload": "combinations",
-             "pattern": "constant", "level": 1, "rate": 1, "bursts": None, "source": source}
-    request = build_spec(run, settings, point, "short_short", {}, frozen_sources=[fixture])
+             "pattern": "constant", "level": 1, "rate": 1, "bursts": None}
+    request = build_spec(run, cfg.load_test, point, "short_short", {}, frozen_sources=[fixture])
     assert request.request_timeout_seconds == request._fixture_request_timeout_seconds == .025
-    setting = ("load_test.request_timeout_seconds" if source == "native" else
-               "load_test.migrated_tests.0.settings.request_timeout_seconds")
-    assert run.timeout_origin(request) == ("load", None, setting)
+    assert run.timeout_origin(request) == ("load", None, "load_test.request_timeout_seconds")
 
 
 @pytest.mark.parametrize("window,explicit,intentional", [(3, False, False), (.005, False, True), (.005, True, True)])

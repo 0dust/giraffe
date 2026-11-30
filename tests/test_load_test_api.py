@@ -1,7 +1,6 @@
 """ASGI transport only: structured config errors and migration/planning I/O."""
 
 import json
-from copy import deepcopy
 from datetime import datetime, timezone
 
 import httpx
@@ -50,35 +49,6 @@ async def test_load_burst_ceiling_error_names_both_fields_and_actions(tmp_path, 
     assert error["fields"] == ["load_test.patterns.bursts.size", "concurrency"]
     assert {a["field"] for a in error["actions"]} == set(error["fields"])
     assert error["values"]["concurrency"] == 4
-
-
-async def test_load_api_migration_notes_and_independent_schedules_roundtrip(tmp_path):
-    payload = {
-        "targets": values()["targets"],
-        "config_version": 2,
-        "checks": ["capacity", "arrivals"],
-        "traffic": {"rates": [3], "duration_seconds": 5, "arrival": "poisson"},
-        "arrivals": {"mode": "burst", "burst_size": 2, "requests": 8, "interval_seconds": 3},
-    }
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url="http://127.0.0.1:8787"
-    ) as client:
-        response = await client.post("/api/config/validate", json=payload)
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["migration_notes"]
-        assert "not blended" in " ".join(body["migration_notes"])
-        assert body["config"]["checks"] == ["load"]
-        assert body["config"]["load_test"]["schedule"]["duration_seconds"] == 5
-        assert (
-            body["config"]["load_test"]["migrated_tests"][0]["settings"]["schedule"][
-                "duration_seconds"
-            ]
-            == 12
-        )
-        again = await client.post("/api/config/validate", json=body["config"])
-    assert again.status_code == 200, again.text
-    assert again.json()["config"]["load_test"] == body["config"]["load_test"]
 
 
 async def test_budget_and_time_conflicts_warn_before_start_with_field_actions(tmp_path):
@@ -376,22 +346,6 @@ async def test_timeout_shortfalls_group_per_timeout_field(tmp_path):
     assert warning['actions'] == [{
         'label': 'Set timeout to 9 s', 'field': 'load_test.request_timeout_seconds', 'value': 9,
     }]
-
-
-async def test_migrated_shortfalls_use_source_settings_paths(tmp_path):
-    payload = values()
-    load = payload['load_test']
-    load['schedule']['duration_seconds'] = 20
-    load['pass_criteria']['min_valid_responses'] = 5
-    migrated = deepcopy(load)
-    migrated['request_timeout_seconds'] = 5
-    load['migrated_tests'] = [{'source': 'concurrency', 'settings': migrated}]
-    warnings = await shortfall_preview(tmp_path, payload, [('short_short', 1, 6400, 6400)])
-    assert [(row['kind'], row['fields']) for row in warnings] == [
-        ('load_sample_shortfall', ['load_test.schedule.duration_seconds']),
-        ('load_timeout_shortfall', ['load_test.migrated_tests.0.settings.request_timeout_seconds']),
-    ]
-    assert warnings[1]['actions'][0]['field'] == warnings[1]['fields'][0]
 
 
 async def test_group_uses_smallest_estimate_and_largest_required_duration(tmp_path):

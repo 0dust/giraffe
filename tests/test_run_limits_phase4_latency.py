@@ -200,12 +200,14 @@ def test_summary_separates_actual_spec_dimensions_and_condition_level():
     current = report([
         record(0), record(1, stream=False), record(2, requested_max_tokens=256),
         record(3, input_chars=1000),
-        record(4, condition_id="load_combo_short_short_c8", scenario="load_combo_short_short_c8"),
+        record(4, condition_id="load_combo_short_short_c8", scenario="load_combo_short_short_c8",
+               load_point={"point_id": "load_combo_short_short_c8", "type": "combinations",
+                           "pattern": "concurrent", "level": 8}),
     ])
     measurements = latency_summary(current)["targets"][0]["measurements"]
     assert len(measurements) == 5
     assert sum(entry["n"] for entry in measurements) == 5
-    assert next(entry for entry in measurements if entry["family"] == "concurrency")["concurrency"] == 8
+    assert next(entry for entry in measurements if entry["family"] == "load.combinations.concurrent")["concurrency"] == 8
     assert next(entry for entry in measurements if entry["output_cap"] == 256)["p50_ms"] == 300
     assert next(entry for entry in measurements if entry["input_bucket"] == input_bucket(1000))["p50_ms"] == 400
     assert next(entry for entry in measurements if not entry["stream"])["p50_ms"] == 200

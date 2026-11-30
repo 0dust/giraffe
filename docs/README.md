@@ -17,7 +17,6 @@ describe the current configuration contract (`config_version: 2`).
 Engine configurations live in [`examples/`](../examples/). Edit their endpoint,
 model and limits for your deployment, then use `giraffe validate` and
 `giraffe preview` before running them. Validation and preview send no test traffic.
-The workload guide identifies examples that still exercise legacy migration.
 
 ## Live validation
 
@@ -30,7 +29,6 @@ The workload guide identifies examples that still exercise legacy migration.
 | Archive | Scope |
 | --- | --- |
 | [October 8 engine validation](validation/2026-10-08.md) | Results from the earlier suite on local Ollama and vLLM-Metal; not current-release qualification |
-| [Concurrent load design](concurrent-load-design.md) | Superseded design retained for context; use the current Load test reference for configuration |
 
 Live engine results apply to the recorded runtime, model and workload. A runnable
 example or passing automated test does not qualify every engine or deployment.

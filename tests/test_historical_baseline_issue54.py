@@ -16,7 +16,7 @@ from tests.test_web import browser, finished
 
 VERSION_REASON = (
     "Baseline recorded configuration has an unsupported config_version; comparison requires "
-    "version 2 or an unversioned legacy configuration. Rerun the baseline run with a supported configuration."
+    "config_version 2. Rerun the baseline run with a supported configuration."
 )
 INVALID_REASON = (
     "Baseline recorded configuration is invalid; comparability is unknown. "
@@ -80,7 +80,7 @@ def test_supported_historical_configuration_remains_comparable(version):
 def test_new_configuration_still_rejects_historical_unsupported_versions(version):
     with pytest.raises(ValidationError) as raised:
         RunConfig.model_validate(historical_report(version).manifest["config"])
-    assert any(error["loc"] == ("config_version",) for error in raised.value.errors())
+    assert any(error["ctx"]["fields"] == ["config_version"] for error in raised.value.errors())
 
 
 @pytest.mark.parametrize("version", [1, 3, 2, "unversioned"])

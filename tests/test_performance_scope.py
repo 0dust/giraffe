@@ -213,41 +213,6 @@ def test_unrelated_stage_does_not_create_carry_over_window_or_intent():
     assert [row['intended_concurrency'] for row in data['intended_concurrency']] == [4]
 
 
-def test_rate_sweep_has_one_cohort_but_different_workload_roles_do_not():
-    rows = [record(str(i), start=i * 1000, end=(i + 1) * 1000) for i in range(3)]
-    for index, row in enumerate(rows):
-        row.scenario = f'traffic_stage_{index}'
-        row.condition_id = row.scenario
-        row.traffic_stage = index
-        row.check_ids = ['capacity']
-        row.workload = {'rate_rps': index + 1}
-    target, data = selected(report(rows))
-    assert len(target['cohorts']) == 1
-    assert data['window']['request_count'] == 3
-
-
-def test_legacy_bucket_levels_are_windows_of_the_same_shape():
-    rows = [record(str(level), start=level * 1000, end=level * 1000 + 1000) for level in (4, 8)]
-    for level, row in zip((4, 8), rows):
-        row.scenario = row.condition_id = f'bucket_c{level}_short_short'
-        row.check_ids = ['concurrency']
-    target, data = selected(report(rows))
-    assert len(target['cohorts']) == 1
-    assert data['window']['request_count'] == 2
-    assert data['window']['workload_label'] == 'Concurrency · Short input / short output'
-
-
-def test_legacy_traffic_sweep_is_one_workload_without_inventing_stage_timing():
-    from tests.test_traffic_reporting import traffic_report
-
-    target, data = selected(traffic_report())
-    assert len(target['cohorts']) == 1
-    assert data['window']['request_count'] == 25
-    assert data['metrics']['highest_acceptable_rate']['value'] == 4
-    assert data['metrics']['request_throughput']['value'] is None
-    assert len(target['windows']) == 1  # No monotonic schedule bounds were saved.
-
-
 def test_actual_request_sources_and_roles_do_not_merge_or_lose_readable_identity():
     rows = [load_record('builtin', level=4, start=0), load_record('custom', level=8, start=1000),
             load_record('pack', level=8, start=2000), load_record('control', level=8, start=3000)]

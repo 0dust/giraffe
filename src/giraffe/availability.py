@@ -42,35 +42,11 @@ class Explanation:
     phase: str = "requests"
 
 
-def canonical_check(check):
-    from .models import LOAD_CHECK_ALIASES
-    return LOAD_CHECK_ALIASES.get(check, check)
-
-
-def _migrated_manifest_config(config):
-    """Normalize saved legacy Load configs via the existing workload migration."""
-    if not isinstance(config, dict) or config.get("load_test"):
-        return config if isinstance(config, dict) else {}
-    from pydantic import ValidationError
-    from .models import LOAD_CHECK_ALIASES, migrate_load_test
-    checks = config.get("checks")
-    has_legacy_checks = isinstance(checks, (list, tuple, set)) and any(c in LOAD_CHECK_ALIASES for c in checks)
-    has_legacy_blocks = any(config.get(key) is not None for key in
-                            ("concurrent_workloads", "buckets", "concurrent_load", "traffic", "arrivals"))
-    if not has_legacy_checks and not has_legacy_blocks:
-        return config
-    try:
-        migrated, _, _ = migrate_load_test(config)
-        return migrated if isinstance(migrated, dict) else config
-    except (ValidationError, ValueError, TypeError):
-        return config
-
-
 def window_check_ids(window, cohort):
     """Checks owning a window, independent of its completed-reply population."""
     if window.get("check_ids") is not None:
-        return frozenset(canonical_check(check) for check in window["check_ids"])
-    ids = {canonical_check(check) for record in cohort for check in record.check_ids}
+        return frozenset(window["check_ids"])
+    ids = {check for record in cohort for check in record.check_ids}
     if any(record.load_point for record in cohort):
         ids.add("load")
     return frozenset(ids)
@@ -98,7 +74,7 @@ class WindowFacts:
 
     def __post_init__(self):
         from . import states
-        from .models import CHECK_NAMES, LEGACY_CONCURRENT_LOAD_CHECKS
+        from .models import CHECK_NAMES
         self.cohort = self.population if self.cohort is None else self.cohort
         self.dispatched = ([r for r in self.cohort if r.dispatch_ms is not None]
                            if self.dispatched is None else self.dispatched)
@@ -111,7 +87,6 @@ class WindowFacts:
                      and (r.completed_ms > end if self.window.get("end_inclusive") else r.completed_ms >= end)]
         self.in_flight = [r for r in self.dispatched if r.completed_ms is None]
         self.config = self.report.manifest.get("config", {})
-        migrated_config = _migrated_manifest_config(self.config)
         target = self.window.get("target") or (self.cohort[0].target if self.cohort else None)
         self.evidence = RunEvidence.from_report(self.report, target, self.good)
         self.run_stop, self.scoring = self.evidence.stop, self.evidence.scoring
@@ -129,15 +104,13 @@ class WindowFacts:
                      and (start is None or (stop_ms is not None and stop_ms <= start)))
         self.stop_affected = bool(self.run_stop and (interrupted or unreached))
         selection = self.report.manifest.get("effective_checks") or self.config.get("checks") or ()
-        if not selection and migrated_config is not self.config:
-            selection = migrated_config.get("checks") or ()
-        self.selected = tuple(dict.fromkeys(canonical_check(check) for check in selection))
-        self.run_checks = {canonical_check(check) for r in self.report.requests for check in r.check_ids}
+        self.selected = tuple(dict.fromkeys(selection))
+        self.run_checks = {check for r in self.report.requests for check in r.check_ids}
         if any(r.load_point for r in self.report.requests):
             self.run_checks.add("load")
         # Keep the authoritative selection, then recover omitted selection metadata
         # from recorded checks. All hints use the same canonical, ordered list.
-        recorded = (canonical_check(check) for r in self.report.requests for check in r.check_ids)
+        recorded = (check for r in self.report.requests for check in r.check_ids)
         self.hint_checks = tuple(dict.fromkeys((*(c for c in self.selected if c in CHECK_NAMES),
                                                *(c for c in recorded if c in CHECK_NAMES),
                                                *(("load",) if "load" in self.run_checks else ()))))
@@ -148,8 +121,8 @@ class WindowFacts:
         self.stream_intended = tuple(self.configured_stream and not designed for designed in self.nonstreaming_by_design)
         self.streamed = any(r.stream for r in self.dispatched or self.cohort)
         self.timing_versioned = any(r.timing_schema >= 1 for r in self.cohort)
-        self.nonstreaming_check = next((CHECK_NAMES[canonical_check(c)] for r, intended in zip(self.cohort, self.stream_intended)
-                                       for c in r.check_ids if canonical_check(c) in CHECK_NAMES and not intended), "This workload")
+        self.nonstreaming_check = next((CHECK_NAMES[c] for r, intended in zip(self.cohort, self.stream_intended)
+                                       for c in r.check_ids if c in CHECK_NAMES and not intended), "This workload")
         self.token_evidence = {key: Counter(r.workload.get("token_evidence", {}).get(key, "not_recorded")
                                           for r in self.good) for key in ("usage", "logprobs", "reason")}
         self.reasoning_records = tuple(self.has_reasoning(r) for r in self.population)
@@ -174,28 +147,7 @@ class WindowFacts:
         self.answer_scored = any(r.score is not None for r in self.good)
         self.answer_scoring_configured = any(fact["scorer"] not in (None, "none") for fact in self.scoring)
         self.load_window = self.owns("load")
-        raw_load = self.config.get("load_test")
-        has_raw_load = isinstance(raw_load, dict) and bool(raw_load)
-        load = raw_load if has_raw_load else (migrated_config.get("load_test") or {})
-        sources = {"primary": load, **{f"legacy_{i}_{item['source']}": item["settings"]
-                                       for i, item in enumerate(load.get("migrated_tests", []))}}
-        legacy_by_source = {
-            settings["legacy_source"]: settings
-            for settings in (load, *(item["settings"] for item in load.get("migrated_tests", [])))
-            if isinstance(settings, dict) and settings.get("legacy_source")
-        }
-
-        def _record_load_settings(record):
-            if record.load_point:
-                return sources.get(record.load_point.get("source", "primary"), load)
-            if not has_raw_load and legacy_by_source:
-                for check in record.check_ids:
-                    source = "concurrency" if check in LEGACY_CONCURRENT_LOAD_CHECKS else check
-                    if source in legacy_by_source:
-                        return legacy_by_source[source]
-            return load
-
-        self.load_settings = [_record_load_settings(r) for r in self.cohort] or [load]
+        load = self.config.get("load_test") or {}
         self.patterns = {pattern for r in self.cohort
                          if (pattern := (r.load_point or {}).get("pattern") or r.workload.get("pattern"))}
         observation = self.report.observations.get("targets", {}).get(self.window.get("target") or
@@ -209,18 +161,8 @@ class WindowFacts:
         elif not self.patterns:
             self.patterns.update(transition_patterns)
         if not self.patterns:
-            self.patterns = {name for settings in self.load_settings for name, pattern in settings.get("patterns", {}).items()
+            self.patterns = {name for name, pattern in load.get("patterns", {}).items()
                              if isinstance(pattern, dict) and pattern.get("enabled")}
-        cohort_raw_checks = {c for r in self.cohort for c in r.check_ids}
-        if not self.patterns and not has_raw_load:
-            if "capacity" in cohort_raw_checks:
-                arrival = (self.config.get("traffic") or {}).get("arrival")
-                self.patterns.add(arrival if arrival in {"constant", "poisson"} else "constant")
-            if "arrivals" in cohort_raw_checks:
-                mode = (self.config.get("arrivals") or {}).get("mode")
-                self.patterns.add("bursts" if mode == "burst" else "constant")
-            if (set(LEGACY_CONCURRENT_LOAD_CHECKS) | {"concurrency"}).intersection(cohort_raw_checks):
-                self.patterns.add("concurrent")
         arrival_patterns = {"constant", "poisson", "bursts", "steady_with_bursts"}
         if self.scheduled and not transition_patterns and not self.patterns.intersection(arrival_patterns):
             self.patterns.add("constant")
@@ -229,32 +171,15 @@ class WindowFacts:
         self.bursts_only = bool(self.patterns) and self.patterns <= {"bursts"}
         self.all_bursty = bool(points) and all(point.get("bursts") or point.get("pattern") == "bursts" for point in points)
         self.held_concurrency = self.load_window and not self.arrival_pattern
-        criteria = [settings.get("pass_criteria", {}) for settings in self.load_settings]
-        if has_raw_load or any(r.load_point for r in self.cohort):
-            self.latency_limits = any(c.get(key) is not None for c in criteria for key in ("max_first_answer_ms", "max_completion_ms"))
-        elif {"capacity", "arrivals"}.intersection(cohort_raw_checks):
-            effective = self.report.manifest.get("effective_checks") or {}
-            limit_sources = [effective[check].get("limits", {}) for check in ("capacity", "arrivals")
-                             if check in cohort_raw_checks and isinstance(effective.get(check), dict)]
-            if not limit_sources:
-                limit_sources = [self.config.get("limits") or {}]
-            self.latency_limits = any(limits.get(key) is not None for limits in limit_sources
-                                      for key in ("first_output_ms", "latency_ms"))
-        else:
-            self.latency_limits = False
-        legacy_interference = (
-            not has_raw_load
-            and (bool({"fairness", "mixed"}.intersection(cohort_raw_checks))
-                 or bool(((self.config.get("concurrent_load") or {}).get("interference") or {}).get("enabled", False)))
-        )
+        criteria = load.get("pass_criteria", {})
+        self.latency_limits = any(criteria.get(key) is not None for key in ("max_first_answer_ms", "max_completion_ms"))
+        interference = load.get("workloads", {}).get("interference", {})
         self.interference_enabled = (
-            any(settings.get("workloads", {}).get("interference", {}).get("enabled", False)
-                for settings in self.load_settings)
+            interference.get("enabled", False)
             or any(point.get("type") == "interference" or point.get("pattern") == "interference" for point in points)
-            or legacy_interference
         )
         self.interference_mode = next((point["interference_mode"] for point in points if point.get("interference_mode")),
-                                      self.load_settings[0].get("workloads", {}).get("interference", {}).get("mode"))
+                                      interference.get("mode"))
 
     @staticmethod
     def has_reasoning(record):
@@ -283,14 +208,12 @@ class WindowFacts:
         return self.n - self.n_good
 
     def owns(self, check):
-        return canonical_check(check) in self.owned_checks
+        return check in self.owned_checks
 
     def ran(self, check):
-        check = canonical_check(check)
         return check in self.selected or self.owns(check) or check in self.run_checks
 
     def checks_flag(self, add):
-        add = canonical_check(add)
         command = "--checks " + ",".join(dict.fromkeys((*self.hint_checks, add)))
         self.__dict__.setdefault("issued_commands", set()).add(command)
         return command

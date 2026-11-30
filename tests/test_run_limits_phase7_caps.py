@@ -114,7 +114,6 @@ def test_capabilities_publish_every_schema_bound():
 
 @pytest.mark.parametrize("model, field", [
     ("RunConfig", "concurrency"), ("RunConfig", "default_concurrency"),
-    ("Arrival", "max_in_flight"), ("TrafficConfig", "max_in_flight"),
     ("CheckOptions", "concurrency"), ("JudgingConfig", "concurrency"), ("Sessions", "concurrency"),
 ])
 def test_simultaneous_fields_share_measured_ceiling(model, field):
@@ -128,26 +127,9 @@ def test_simultaneous_fields_share_measured_ceiling(model, field):
         adapter.validate_python(MAX_SIMULTANEOUS_REQUESTS + 1)
 
 
-def test_arrival_and_session_decisions():
+def test_session_decisions():
     from pydantic import ValidationError
-    from giraffe.models import Arrival, Sessions, LoadSchedule, Consistency
-    from giraffe.planning import request_plan
-
-    assert Arrival(requests=10000, burst_size=1024, max_pending=256).burst_size == 1024
-    # Legacy bursts load under their old safety settings; the merged run uses
-    # the global admission ceiling and reports drops without a pending queue.
-    config = RunConfig(targets=[TARGET], checks=["arrivals"], arrivals={
-        "mode": "burst", "requests": 1024, "burst_size": 1024,
-        "max_in_flight": 512, "max_pending": 256})
-    assert config.checks == ["load"]
-    assert config.load_test.patterns.bursts.size == 1024
-    plan = request_plan(config)
-    assert plan['load_test']['expected_scheduled_requests'] == 1024
-    assert any('max_pending' in note and 'no pending queue' in note for note in config._migration_notes)
-    assert not plan['errors']
-    for field, value in (("requests", 10001), ("burst_size", 1025), ("max_pending", 257)):
-        with pytest.raises(ValidationError):
-            Arrival(**{field: value})
+    from giraffe.models import Sessions, Consistency
     assert Sessions(sessions=32, concurrency=512).concurrency == 512
     configured = RunConfig(targets=[TARGET], checks=["sessions"],
                            sessions={"sessions": 32, "concurrency": 512})
@@ -158,7 +140,7 @@ def test_arrival_and_session_decisions():
     for field in ("sessions",):
         with pytest.raises(ValidationError):
             Sessions(**{field: 33})
-    for model in (LoadSchedule, Consistency):
+    for model in (Consistency,):
         assert model(levels=[1, 512]).levels == [1, 512]
         with pytest.raises(ValidationError):
             model(levels=[513])

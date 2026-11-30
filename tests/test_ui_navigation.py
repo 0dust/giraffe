@@ -315,8 +315,8 @@ def test_run_summary_heads_connection_failures_without_capacity_wording():
 const page=browser(defaults,'#runs/connection-failure');await page.run('init()');
 page.run(`
 const report=state.detail.report;
-report.checks=[{id:'capacity',title:'Capacity',target:'local',status:'inconclusive',required:true,
-  summary:'Highest tested acceptable arrival rate: not established',metrics:{highest_acceptable_rate_rps:null}}];
+report.checks=[{id:'load',title:'Load test',target:'local',status:'inconclusive',required:true,
+  summary:'Highest tested acceptable arrival rate: not established',metrics:{points:[]}}];
 report.requests=[{id:'failed-request',fixture_id:'short',target:'local',scenario:'initial',status:'failed',error:'ConnectError',elapsed_ms:1}];
 const summary='Could not connect to <local> (ConnectError); no checks could run';
 report.observations={summary};
@@ -333,7 +333,7 @@ assert.equal(JSON.stringify(report),before);
 for(const observations of [undefined,{}, {summary:''}, {summary:'  '}, {summary:null}]){
   report.observations=observations;renderDetail();
   const fallback=nodes['#main'].innerHTML.split('<div class="report-toolbar')[0];
-  assert.match(fallback,/<h1>Capacity under load is inconclusive<\\/h1>/);
+  assert.match(fallback,/<h1>Load test is inconclusive<\\/h1>/);
   assert.match(nodes['#main'].innerHTML,/Highest tested acceptable arrival rate: not established/);
 }
 `);

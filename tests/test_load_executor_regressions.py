@@ -47,7 +47,7 @@ async def test_blank_calibration_output_uses_received_prompt_usage():
             if spec.scenario.startswith('load_calibration_'):
                 r.status, r.valid, r.output, r.error, r.http_status = 'failed', False, '', 'response contained no useful answer output', 200
             return r
-    run, check, _, _ = await perform(configuration(checks=["access", "serving", "concurrency"], stop_after_errors=1), Blank())
+    run, check, _, _ = await perform(configuration(checks=["access", "serving", "load"], stop_after_errors=1), Blank())
     assert run.errors == 0
     assert all(r.check_ids == ["load"] for r in run.records)
     assert check.metrics['calibrations'][0]['status'] == 'calibrated'
@@ -332,7 +332,7 @@ async def test_real_client_blank_answer_counts_as_error_without_inference_calibr
         return httpx.Response(200, headers={'content-type': 'text/event-stream'},
             stream=Stream(json.loads(request.content), calls == 1))
     monkeypatch.setattr(LLMClient, '_create_client', lambda self: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
-    c = short_windows(configuration(checks=['access', 'serving', 'concurrency'], max_output_tokens=1, max_requests=12,
+    c = short_windows(configuration(checks=['access', 'serving', 'load'], max_output_tokens=1, max_requests=12,
         stop_after_errors=1, load={'profile': {s: {'input_tokens': n, 'output_tokens': o}
             for s, n, o in [('short', 64, 1), ('medium', 96, 2), ('long', 128, 3)]}}))
     run = _Run(c, None, None)

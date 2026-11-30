@@ -243,13 +243,6 @@ assert(!localSettingErrors().some(issue=>issue.fields.includes('load_test.patter
 """)
 
 
-def test_historical_condition_labels_remain_readable_without_active_legacy_traffic():
-    from giraffe.conditions import condition_for
-    config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'])
-    assert condition_for('arrival',{'requests_per_second':2},config)['label']=='Arrivals · 2 per second'
-    assert condition_for('traffic_stage_0',{'rate_rps':3},config)['label']=='3 requests/s'
-
-
 @pytest.mark.parametrize('poisson,label,headline',[(False,'20','20 requests planned'),(True,'≈ 20','≈ 20 requests')])
 def test_local_preparation_preserves_exact_and_expected_scheduled_counts(poisson,label,headline):
     config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'],

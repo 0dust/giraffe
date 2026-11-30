@@ -174,23 +174,6 @@ def test_interference_missing_evidence_and_changed_work_have_distinct_verdicts(m
         assert all(detail["side"] == "current" for detail in matching)
 
 
-@pytest.mark.parametrize("legacy_side", ["current", "baseline"])
-def test_previous_workload_format_records_its_actual_side(legacy_side):
-    from giraffe.models import CheckResult
-
-    current = make_report()
-    current.checks.append(CheckResult(id="concurrency", target="local", title="Concurrent workloads",
-                                      status="pass", summary="Measured", metrics={"load_types": {}}))
-    previous = current.model_copy(deep=True)
-    (current if legacy_side == "current" else previous).checks[-1].metrics = {}
-    target = compare_baseline(current, previous).baseline["targets"][0]
-    assert target["reasons"][0] == "baseline uses the previous Concurrent workloads format"
-    assert target["reason_details"][0] == {
-        "code": "workload_format_changed", "side": legacy_side,
-        "text": "baseline uses the previous Concurrent workloads format"}
-    assert target["comparability"] == "not_comparable"
-
-
 def test_repeated_user_reason_preserves_each_missing_side():
     from copy import deepcopy
     from tests.test_multi_user_reporting import user_report

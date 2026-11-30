@@ -6,30 +6,6 @@ from giraffe.reporting import _render
 from tests.test_reporting import make_report
 
 
-@pytest.mark.parametrize('before,after,verdict,delta', [(1, 4, 'Better', '+300.0%'), (4, 1, 'Worse', '-75.0%')])
-def test_capacity_comparison_direction_and_delta_in_html(before, after, verdict, delta):
-    report = make_report(count=1)
-    report.baseline = dict(run_id='old', targets=[dict(target='local', traffic_capacity=dict(
-        status='pass' if after > before else 'fail',
-        baseline_highest_acceptable_rate_rps=before, current_highest_acceptable_rate_rps=after,
-        delta_rps=after-before, change_percent=(after-before)/before*100, reason='Matched complete stages.'))])
-    html = _render(report)
-    assert f'>{verdict}</strong>' in html
-    assert delta in html
-    summary = html.split('class="comparison-summary"', 1)[1].split('<div id="html-results"', 1)[0]
-    assert 'Current acceptance:</strong> <span class="badge pass">pass</span>' in summary
-    assert 'Baseline comparison:</strong> Inconclusive' in summary  # No aggregate verdict was recorded in this legacy fixture.
-    assert ('No material regression' if after > before else 'Regression detected') in summary
-    assert f'<dt>Baseline</dt><dd>{before:.1f} req/s</dd>' in summary
-    assert f'<dt>Current</dt><dd>{after:.1f} req/s</dd>' in summary
-    assert f'<dt>Observed change</dt><dd>{after - before:+.1f} req/s</dd>' in summary
-    assert 'Matched complete stages.' in summary
-    assert 'Open full comparison (1 recorded rows)' in summary
-    assert 'href="#comparison-traffic-0">Open metric evidence</a>' in summary
-    assert html.count('id="comparison-traffic-0"') == 1
-    assert 'Did each run meet its requirements?' in html
-
-
 def test_html_distinguishes_unsaved_truncated_and_empty_responses():
     report = make_report(count=1)
     record = report.requests[0]

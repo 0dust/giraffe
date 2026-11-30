@@ -22,7 +22,7 @@ function reset(){
   for(const key of Object.keys(nodes))delete nodes[key];
   state.config=clone(initialConfig);state.config.targets[0].model='current-model';
   const saved=clone(initialConfig);saved.targets[0].model='saved-model';
-  state.detail={id:'saved',report:{manifest:{config:saved,config_migration_warnings:[]}},baseline_id:'saved-parent'};
+  state.detail={id:'saved',report:{manifest:{config:saved}},baseline_id:'saved-parent'};
   state.baselines=[{id:'saved-baseline',run_id:'saved'}];
   state.prefillBaseline='current-baseline';state.setupStep=3;state.focusSetupOnEntry=true;
   state.migrationNotes=['initial-note'];state.gatewayAccessDraft={};
@@ -33,7 +33,7 @@ function reset(){
 api=(path,options)=>new Promise((resolve,reject)=>{
   const body=JSON.parse(options.body);
   requests.push({path,body,
-    succeed:()=>resolve({config:clone(body),migration_notes:[body.targets[0].model+'-note'],migration_warnings:[],migration_limit_notes:[]}),
+    succeed:()=>resolve({config:clone(body),migration_notes:[body.targets[0].model+'-note']}),
     fail:()=>reject(new Error(body.targets[0].model+'-error'))});
 });
 function click(action){return listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action}}:null}});}

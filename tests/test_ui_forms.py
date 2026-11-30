@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from giraffe.models import ConcurrentLoad, LoadTest
+from giraffe.models import LoadTestSettings
 from giraffe.models import CHECK_LIMIT_FIELDS, CHECK_NAMES, CHECK_OPTION_FIELDS, RunConfig
 
 
@@ -49,7 +49,7 @@ config.load_test.profile.long.output_tokens=config.max_output_tokens+1;
 assert.doesNotMatch(renderSettingIssues(loadTestIssues(config,bootstrap.load_test.defaults,bootstrap.limits)),/output cap.*run.*cap/i);
 assert.doesNotMatch(renderSettingIssues(loadTestIssues(config,bootstrap.load_test.defaults,bootstrap.limits)),/data-setting-path="max_output_tokens"/);
 config.load_test.profile.long.output_tokens=512;
-const plan={{count_kind:'exact',planned_per_target:164,planned_total:164,known_per_target:164,known_total:164,request_limit:20,required_request_limit:164,target_quotas:{{local:20}},rows:[{{id:'initial',title:'Connection check',requests_per_target:1,kind:'exact',source:'generated examples',summary:'One generated request checks the connection.'}},{{id:'access',title:'Shared accounting',requests_per_target:0,kind:'exact',source:'generated examples',summary:'Adds no requests.'}}],bucket_cases:[{{input_chars:64,actual_input_chars:96,output_tokens:16}}],bucket_levels:[],evaluator:{{active:true,ready:true,call_upper_bound:12,judge_count:1,readiness_errors:[]}},warnings:[]}};
+const plan={{count_kind:'exact',planned_per_target:164,planned_total:164,known_per_target:164,known_total:164,request_limit:20,required_request_limit:164,target_quotas:{{local:20}},rows:[{{id:'initial',title:'Connection check',requests_per_target:1,kind:'exact',source:'generated examples',summary:'One generated request checks the connection.'}},{{id:'access',title:'Shared accounting',requests_per_target:0,kind:'exact',source:'generated examples',summary:'Adds no requests.'}}],evaluator:{{active:true,ready:true,call_upper_bound:12,judge_count:1,readiness_errors:[]}},warnings:[]}};
 config.max_requests=20;
 plan.request_warnings=[{{kind:'incomplete_coverage',fields:['max_requests'],msg:'The request budget leaves checks unfinished.',actions:[{{label:'Use 164 total requests',field:'max_requests',value:164}}]}}];
 plan.estimated_seconds=0;plan.estimated_low_seconds=0;plan.estimated_high_seconds=0;plan.confidence='unknown';
@@ -59,7 +59,7 @@ assert.match(nodes['#request-plan'].innerHTML,/164 requests/);
 assert.match(nodes['#request-plan'].innerHTML,/12 evaluator calls/);
 assert.match(nodes['#request-plan'].innerHTML,/data-action="use-request-budget"/);
 assert.match(nodes['#request-plan'].innerHTML,/<details class="(?:[^"]* +)?request-planning(?: +[^"]*)?">/);
-assert.match(nodes['#request-plan'].innerHTML,/96 characters sent/);assert.match(nodes['#request-plan'].innerHTML,/64 configured, plus instructions/);
+
 assert.match(nodes['#request-plan'].innerHTML,/Initial request/);assert.match(nodes['#request-plan'].innerHTML,/data-plan-phase="initial"/);assert.match(nodes['#request-plan'].innerHTML,/1 request per endpoint/);assert.match(nodes['#request-plan'].innerHTML,/One generated request checks the connection/);assert.doesNotMatch(nodes['#request-plan'].innerHTML,/Shared accounting/);
 configChanged();assert.match(nodes['#request-plan'].innerHTML,/stale/i);
 assert.doesNotMatch(nodes['#request-plan'].innerHTML,/data-action="use-request-budget"|164 requests/);
@@ -126,8 +126,7 @@ assert.equal(state.requestPreview,null);
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("capacity_limit", [700, None])
-def test_setup_presets_render_one_control_per_value_and_keep_real_form_state(capacity_limit):
+def test_setup_presets_render_one_control_per_value_and_keep_real_form_state():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to exercise browser setup behavior")
@@ -139,9 +138,7 @@ def test_setup_presets_render_one_control_per_value_and_keep_real_form_state(cap
                                       "messages": [{"role": "user", "content": "Private <question>"}],
                                       "scorer": "exact", "expected": "Answer"}]},
                        limits={"latency_ms": 2000, "first_output_ms": 1000},
-                       test_options={"recovery": {"sustained_seconds": 2},
-                                     "capacity": {"limits": {"latency_ms": capacity_limit,
-                                                              "first_output_ms": 300}}})
+                       test_options={"recovery": {"sustained_seconds": 2}})
     script = rf"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -465,9 +462,8 @@ def test_browser_configuration_behavior(scenario):
         pytest.skip("Node is needed to execute browser configuration behavior")
     config = RunConfig(targets=[{"name": "a", "url": "http://localhost:8000/v1", "model": "a"},
                                 {"name": "b", "url": "http://localhost:8001/v1", "model": "b"}],
-                       checks=["correctness", "capacity"], limits={"latency_ms": 1000},
-                       arrivals={"requests_per_second": 3}, prefix={"repeats": 7},
-                       concurrent_load={"schedule": {"levels": [1]}}, sessions={"sessions": 3},
+                       checks=["correctness", "load"], limits={"latency_ms": 1000},
+                       prefix={"repeats": 7}, sessions={"sessions": 3},
                        consistency={"repetitions": 8},
                        test_options={"correctness": {"samples": 9},
                                      "recovery": {"sustained_seconds": 2}})
@@ -481,7 +477,6 @@ def test_browser_configuration_behavior(scenario):
 import assert from 'node:assert/strict';
 import {{configureTests, configureLoadTest, loadFieldName, optionValue, limitValue, sameConfig}} from {json.dumps(module)};
 const {{source, checks}} = {json.dumps(context)};
-const defaults=structuredClone(source.traffic);
 function valuesFor(config) {{
   const values=new FormData();
   for(const id of config.checks) values.append('check',id);
@@ -489,11 +484,6 @@ function valuesFor(config) {{
     values.set(`test_mode_${{check.id}}`,config.test_options?.[check.id]?'custom':'default');
     for(const name of check.option_fields) values.set(`test_${{check.id}}_${{name}}`,optionValue(config,check,name) ?? '');
     for(const name of check.limit_fields) values.set(`test_${{check.id}}_limit_${{name}}`,limitValue(config,check,name) ?? '');
-  }}
-  values.set('traffic_mode',sameConfig(config.traffic,defaults)?'default':'custom');
-  for(const [name,value] of Object.entries(config.traffic)) {{
-    if(name==='mix')for(const [kind,weight] of Object.entries(value)) values.set(`traffic_mix_${{kind}}`,weight);
-    else values.set(`traffic_${{name}}`,Array.isArray(value)?value.join(', '):value ?? '');
   }}
   return values;
 }}
@@ -505,7 +495,7 @@ function loadValues() {{
   else if(value&&typeof value==='object')walk(value,p);else values.set(name,typeof value==='boolean'?(value?'on':'off'):value??'');
  }}}}walk(s);
 }}
-const build=()=>configureLoadTest(configureTests(source,values,checks,defaults),values,{json.dumps(LoadTest().model_dump(mode="json"))});
+const build=()=>configureLoadTest(configureTests(source,values,checks),values,{json.dumps(LoadTestSettings().model_dump(mode="json"))});
 const before=JSON.stringify(source);
 switch ({json.dumps(scenario)}) {{
   case 'request_pack': {{
@@ -513,19 +503,14 @@ switch ({json.dumps(scenario)}) {{
     source.request_pack={{version:1,cases:[{{fixture_id:'one',messages:[{{role:'user',content:'secret literal <tag>'}}],weight:1,scorer:'exact',expected:'answer'}}]}};
     source.test_options.correctness.concurrency=4;
     values.set('test_correctness_samples','100');values.set('test_correctness_concurrency','100');
-    values.set('traffic_mode','custom');values.set('traffic_mix_short','9');
-    values.set('traffic_long_input_chars','999');values.set('traffic_rates','3, 6');
     let result=build();
     assert.deepEqual(result.request_pack,source.request_pack);
     assert.deepEqual(result.test_options.correctness,source.test_options.correctness);
-    assert.deepEqual(result.traffic.mix,source.traffic.mix);
-    assert.equal(result.traffic.long_input_chars,source.traffic.long_input_chars);
-    assert.deepEqual(result.traffic.rates,source.traffic.rates); // Retired traffic controls cannot edit Load test.
     values.delete('check');
-    result=configureTests(result,values,checks,defaults,{{allowEmpty:true}});
+    result=configureTests(result,values,checks,{{allowEmpty:true}});
     assert.deepEqual(result.checks,[]);assert.deepEqual(result.request_pack,source.request_pack);
     result.request_source='builtin';
-    const roundtrip=configureTests(result,valuesFor(result),checks,defaults,{{allowEmpty:true}});
+    const roundtrip=configureTests(result,valuesFor(result),checks,{{allowEmpty:true}});
     assert.equal(roundtrip.request_source,'builtin');assert.deepEqual(roundtrip.request_pack,source.request_pack);
     break;
   }}
@@ -539,7 +524,7 @@ switch ({json.dumps(scenario)}) {{
     assert.equal(result.test_options.cancellation.trace_file,'/tmp/sglang traces.jsonl');
     assert.equal(result.test_options.cancellation.cleanup_seconds,1);
     assert.equal(result.test_options.cancellation.backend_verification,'required');
-    const again=configureTests(result,valuesFor(result),checks,defaults);
+    const again=configureTests(result,valuesFor(result),checks);
     assert.deepEqual(again.test_options.cancellation,result.test_options.cancellation);
     break;
   }}
@@ -565,20 +550,20 @@ switch ({json.dumps(scenario)}) {{
     loadValues();values.set('load_pass_criteria_max_completion_ms','');values.set('load_pass_criteria_max_first_answer_ms','500');
     const result=build();assert.equal(result.load_test.pass_criteria.max_completion_ms,null);assert.equal(result.load_test.pass_criteria.max_first_answer_ms,500);
     assert.equal(result.limits.latency_ms,1000);
-    assert.deepEqual(configureLoadTest(result,values,{json.dumps(LoadTest().model_dump(mode="json"))}).load_test,result.load_test);
+    assert.deepEqual(configureLoadTest(result,values,{json.dumps(LoadTestSettings().model_dump(mode="json"))}).load_test,result.load_test);
     break;
   }}
   case 'traffic': {{
     loadValues();values.set('load_patterns_rates','2, 5, 8');values.set('load_patterns_poisson_enabled','on');values.set('load_patterns_poisson_seed','17');
     let result=build();assert.deepEqual(result.load_test.patterns.rates,[2,5,8]);assert.equal(result.load_test.patterns.poisson.enabled,true);assert.equal(result.load_test.patterns.poisson.seed,17);
     assert.equal(result.load_test.patterns.max_in_flight,undefined);assert.equal(result.load_test.patterns.max_pending,undefined);
-    assert.deepEqual(configureLoadTest(result,values,{json.dumps(LoadTest().model_dump(mode="json"))}).load_test,result.load_test);
+    assert.deepEqual(configureLoadTest(result,values,{json.dumps(LoadTestSettings().model_dump(mode="json"))}).load_test,result.load_test);
     values.set('load_patterns_rates','2, Infinity');assert.throws(build,/positive, increasing/);
     break;
   }}
   case 'empty_selection': {{
     values.delete('check');assert.throws(build,/Select at least one test/);
-    const preview=configureTests(source,values,checks,defaults,{{allowEmpty:true}});
+    const preview=configureTests(source,values,checks,{{allowEmpty:true}});
     assert.deepEqual(preview.checks,[]);
     assert.deepEqual(preview.test_options,source.test_options);
     break;
@@ -590,16 +575,16 @@ switch ({json.dumps(scenario)}) {{
     values.delete('check');values.append('check','prefix');values.append('check','tools');
     let result=build();
     assert.deepEqual(result.checks,['prefix','tools']);assert.equal(result.tool_calling,true);
-    for(const key of ['arrivals','prefix','concurrency','sessions','consistency'])assert.deepEqual(result[key],source[key]);
+    for(const key of ['prefix','concurrency','sessions','consistency'])assert.deepEqual(result[key],source[key]);
     assert.deepEqual(result.targets,source.targets);
     const next=valuesFor(result);next.delete('check');next.append('check','correctness');
-    result=configureTests(result,next,checks,defaults);
+    result=configureTests(result,next,checks);
     assert.deepEqual(result.checks,['correctness']);assert.equal(result.tool_calling,false);
     assert.deepEqual(result.prefix,source.prefix);assert.deepEqual(result.targets,source.targets);
     break;
   }}
   case 'round_trip': {{
-    const first=build(),second=configureTests(first,valuesFor(first),checks,defaults);
+    const first=build(),second=configureTests(first,valuesFor(first),checks);
     assert.deepEqual(first,second);
     assert(sameConfig({{a:1,b:{{c:2}}}},{{b:{{c:2}},a:1}}));
     assert(!sameConfig([1,2],[2,1]));
@@ -612,7 +597,7 @@ switch ({json.dumps(scenario)}) {{
     assert result.returncode == 0, result.stderr
 
 
-def test_form_inheritance_and_capacity_comparison_rendering():
+def test_form_inheritance_and_comparison_rendering():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser configuration behavior")
@@ -628,10 +613,10 @@ for(const [name,value] of Object.entries({{
   context_limit:4096,concurrency:8,max_requests:160,max_duration_seconds:300,
   request_timeout_seconds:30,max_output_tokens:128,limit_latency_ms:2000,
   test_correctness_samples:9,test_correctness_concurrency:4,
-  test_capacity_limit_latency_ms:1000,test_capacity_limit_first_output_ms:500,
+  test_first_output_limit_latency_ms:1000,test_first_output_limit_first_output_ms:500,
 }})) elements[name]={{value:String(value),dataset:{{inherited:'true'}}}};
 elements.test_correctness_samples.dataset.inherited='false';
-elements.test_capacity_limit_first_output_ms.dataset.inherited='false';
+elements.test_first_output_limit_first_output_ms.dataset.inherited='false';
 const form={{elements}};
 const context={{...appModules,structuredClone,optionDefault,elements,assert,
   document:{{querySelector:()=>form,addEventListener:()=>{{}}}},
@@ -641,29 +626,22 @@ vm.runInNewContext(source+`
 state.config={{samples:6,default_concurrency:3,concurrency:4,limits:{{latency_ms:1000,first_output_ms:null}}}};
 state.bootstrap={{checks:[
   {{id:'correctness',option_fields:['samples','concurrency'],limit_fields:[],defaults:{{}}}},
-  {{id:'capacity',option_fields:[],limit_fields:['latency_ms','first_output_ms'],defaults:{{}}}}
+  {{id:'first_output',option_fields:[],limit_fields:['latency_ms','first_output_ms'],defaults:{{}}}}
 ]}};
 refreshInheritedFields('correctness',true);
-refreshInheritedFields('capacity',true);
+refreshInheritedFields('first_output',true);
 assert.equal(elements.test_correctness_samples.value,'9');
 assert.equal(elements.test_correctness_concurrency.value,3);
-assert.equal(elements.test_capacity_limit_latency_ms.value,2000);
-assert.equal(elements.test_capacity_limit_first_output_ms.value,'500');
+assert.equal(elements.test_first_output_limit_latency_ms.value,2000);
+assert.equal(elements.test_first_output_limit_first_output_ms.value,'500');
 refreshInheritedFields('correctness');
 assert.equal(elements.test_correctness_samples.value,6);
 assert.equal(elements.test_correctness_samples.dataset.inherited,'true');
-// A capacity-only comparison has stage evidence, not an empty metric table.
 const target={{target:'local',status:'pass',comparisons:[],
-  summary:'No material regression detected in 0 comparable metrics.',
-  traffic_capacity:{{status:'pass',reason:'Both rates remained acceptable.',
-    stages:[{{rate_rps:10,status:'pass'}},{{rate_rps:20,status:'pass'}}]}}}};
+  summary:'No material regression detected in 0 comparable metrics.'}};
 const report={{checks:[],baseline:{{run_id:'before',status:'pass',targets:[target]}}}};
 runViewState.comparisonFilter='all';
-let markup=renderComparison(report);
-assert.match(markup,/Tested arrival capacity/);
-assert(markup.includes('10 req/s'));assert(markup.includes('20 req/s'));
-assert.match(markup,/Both rates remained acceptable/);
-assert.doesNotMatch(markup,/0 recorded metric comparisons|0 comparable metrics|No metric rows|id="comparison-outcome"|comparison-values/);
+let markup;
 target.comparisons.push({{check:'correctness',metric:'error_rate',status:'pass'}});
 markup=renderComparison(report);
 assert.match(markup,/comparison-filters/);
@@ -675,7 +653,6 @@ markup=renderComparison(report);
 assert.match(markup,/runtime.version/);assert.match(markup,/Confounded experiment/);
 assert.match(markup,/partial/);
 assert.match(markup,/Deployment and comparison details/);
-assert.match(markup,/Tested arrival capacity/);
 state.detail={{id:'run-one'}};
 const configMarkup=renderConfig({{manifest:{{config:{{}}}},observations:{{targets:{{local:{{deployment:{{runtime:'vllm'}},serving_telemetry:{{coverage:'partial'}}}}}}}}}});
 assert.match(configMarkup,/Deployment and serving observations/);
@@ -739,7 +716,7 @@ const source=appSource();
 const context={{...appModules,structuredClone,optionDefault,optionValue,limitValue,sameConfig,
   document,window:{{addEventListener(){{}}}},assert,checks,traffic,cards,elements,form,samples,latency,rates,levels,listeners}};
 vm.runInNewContext(source+`
-state.bootstrap={{checks,config:{{traffic}},concurrent_load:{{defaults:{json.dumps(ConcurrentLoad().model_dump())}}},option_schema:{{properties:{{samples:{{type:'integer',minimum:1}}}}}},
+state.bootstrap={{checks,config:{{traffic}},option_schema:{{properties:{{samples:{{type:'integer',minimum:1}}}}}},
  limits_schema:{{properties:{{latency_ms:{{anyOf:[{{type:'number'}},{{type:'null'}}]}}}}}},
  traffic_schema:{{properties:{{rates:{{type:'array'}},arrival:{{enum:['steady','poisson']}}}},$defs:{{TrafficMix:{{properties:{{short:{{type:'number'}},long_input:{{type:'number'}},long_output:{{type:'number'}}}}}}}}}}}};
 state.config={{checks:['first_output'],targets:[{{}}],samples:6,concurrency:8,max_output_tokens:128,traffic,limits:{{latency_ms:null,min_samples:5}},test_options:{{correctness:{{samples:9}}}}}};
@@ -781,19 +758,15 @@ assert.equal(cards.correctness.editor.hidden,true);
 assert.equal(cards.correctness.fieldset.disabled,true);
 assert.equal(samples.value,'9');
 assert.equal(cards.first_output.editor.hidden,false);
-rates.value='2, 5';editTestField(rates);
-assert.equal(elements.traffic_mode.value,'custom');
 toggleTestEditor('first_output',true);
 assert.equal(cards.first_output.trigger.focused,true);
 assert.equal(cards.first_output.editor.hidden,true);
-assert.equal(rates.value,'2, 5');
 toggleTestEditor('correctness');
 assert.equal(samples.value,'9');
 listeners.click({{target:{{closest(q){{return q==='[data-reset-test]'?{{dataset:{{resetTest:'correctness'}}}}:null;}}}}}});
 assert.equal(elements.test_mode_correctness.value,'default');
 assert.equal(samples.value,6);
 assert.equal(samples.dataset.inherited,'true');
-assert.equal(elements.traffic_mode.value,'custom');
 // Labels reflect serialized overrides, not sticky edit flags, even after closing/reopening.
 const effective=structuredClone(state.config);effective.checks=['correctness','first_output'];
 effective.test_options={{}};
@@ -892,21 +865,21 @@ await importConfig({{text:async()=>'{{"checks":[]}}'}});
 assert.equal(JSON.stringify(state.config),before);assert.equal(state.jsonDraft,base);
 // Input arriving during async validation wins over an older Apply response.
 let resolve;api=()=>new Promise(done=>resolve=done);
-state.jsonDraft='{{"checks":["capacity"]}}';state.configRevision++;
+state.jsonDraft='{{"checks":["load"]}}';state.configRevision++;
 const pending=applyConfig();
 state.jsonDraft='{{"checks":["correctness"]}}';state.configRevision++;
-resolve({{config:{{checks:['capacity']}}}});await pending;
+resolve({{config:{{checks:['load']}}}});await pending;
 assert.equal(JSON.stringify(state.config),before);
 assert.equal(state.jsonDraft,'{{"checks":["correctness"]}}');
 // Successful import makes an explicit restart intent visible.
 discardConfig();let renders=0;
 renderNew=()=>{{renders++;state.jsonDraft=JSON.stringify({{...state.config,restart_target:state.formRestartTarget}});state.jsonBase=state.jsonDraft;}};
-api=async()=>({{config:{{targets:[{{name:'local',model:'b'}}],checks:['capacity'],restart_target:'local'}}}});
+api=async()=>({{config:{{targets:[{{name:'local',model:'b'}}],checks:['load'],restart_target:'local'}}}});
 await importConfig({{text:async()=>'{{"restart_target":"local"}}'}});
 assert.equal(renders,1);assert.equal(state.formMode,'cold-start');assert.equal(state.formRestartTarget,'local');
 assert.equal(state.config.restart_target,null);
 // Export and CLI use the current form snapshot, including shared baseline/execution settings.
-current={{config:{{targets:[{{name:'local',model:'current'}}],checks:['capacity'],restart_target:null}},baseline_id:'before',mode:'cold-start',restart_target:'local'}};
+current={{config:{{targets:[{{name:'local',model:'current'}}],checks:['load'],restart_target:null}},baseline_id:'before',mode:'cold-start',restart_target:'local'}};
 const requests=[];api=async(path,options)=>{{const body=JSON.parse(options.body);requests.push({{path,body}});return path==='/api/config/cli'?{{command:'giraffe cold-start --config -'}}:{{config:body}};}};
 await exportConfig();assert.equal(downloads.length,1);
 assert.equal(requests[0].path,'/api/config/draft');
@@ -923,7 +896,7 @@ await applyConfig();assert.equal(requests.at(-1).path,'/api/config/draft');
 assert.equal(state.config.targets[0].model,'');assert.equal(state.config.checks.length,0);
 await exportConfig();assert.equal(downloads.length,2);
 assert.equal(JSON.parse(await downloads[1].text()).targets[0].model,'');
-current.config.checks=['capacity'];state.configView='json';
+current.config.checks=['load'];state.configView='json';
 const beforeCopy=requests.length;await copyCli();
 assert.equal(requests.length,beforeCopy);assert.equal(state.configView,'form');
 assert.equal(form.elements.model.focused,true);
@@ -1026,7 +999,7 @@ changeRequestSource('builtin');assert.equal(state.config.request_source,'builtin
 changeRequestSource('request_pack');assert.equal(state.config.request_source,'request_pack');assert.equal(state.config.checks.length,0);
 changeRequestSource('builtin',{remove:true});assert.equal(state.config.request_pack,null);assert.equal(state.config.checks.length,0);
 // Run uses the strict validated snapshot, then previews that same snapshot before sending.
-current={...initial,targets:[{name:'local',model:'model'}],checks:['capacity'],request_source:'request_pack',request_pack:pack};state.config=current;
+current={...initial,targets:[{name:'local',model:'model'}],checks:['load'],request_source:'request_pack',request_pack:pack};state.config=current;
 validateRunForm=()=>true;setActive=()=>{};const sent=[];
 state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,plan:{}};
 api=async(path,options)=>{const config=JSON.parse(options.body);sent.push({path,config});if(path==='/api/runs')return {id:'done'};return {config,request_pack_preview:preview};};
@@ -1042,26 +1015,8 @@ assert(!sent.includes('/api/runs'));assert.match(nodes['#form-error'].textConten
 const rendered=renderPackResults({control_status:'fail',cases:[{case_id:'<unsafe>',quiet:{status:'fail',correct:0,scored:1,valid:1},stages:[{rate_rps:2,correct:0,scored:0,valid:0}]}]});
 assert.match(rendered,/&lt;unsafe&gt;/);assert.match(rendered,/insufficient evidence/);assert.match(rendered,/Quiet control/);
 
-// Service throughput and scored-subset goodput remain separate human-facing claims.
-const stage={rate_rps:2,status:'inconclusive',valid_throughput_rps:1.8,scored_subset_correct_goodput_rps:.7,goodput_rps:.7,all_cases_scored:false};
-const mixedPack={control_status:'inconclusive',all_cases_scored:false,cases:[]};
-let stageMarkup=renderTrafficStages([stage],mixedPack);
-assert.match(stageMarkup,/Valid throughput/);assert.match(stageMarkup,/Scored-subset correct goodput/);
-assert(stageMarkup.includes('1.8 req/s'));assert(stageMarkup.includes('0.7 req/s'));
-assert.doesNotMatch(stageMarkup,/Cohort goodput/);
-const failedQuiet={control_status:'fail',all_cases_scored:true,cases:[]};
-const capacity={id:'capacity',title:'Capacity',target:'local',status:'fail',required:true,metrics:{highest_acceptable_rate_rps:2,request_pack:failedQuiet,traffic_stages:[{...stage,status:'pass',all_cases_scored:true}]}};
-assert(keyMetric(capacity).includes('2 requests/s loaded · quiet failed'));
-const detail=renderCheck(capacity,{requests:[],manifest:{config:{}}});
-assert.match(detail,/Highest acceptable tested loaded rate · quiet failed/);
-assert.match(detail,/Loaded result · quiet failed/);
-assert(!detail.includes('Highest accepted arrival rate'));assert(!detail.includes('requests/s accepted'));
-assert(detail.includes('<th>Correct goodput</th>'));
-assert.doesNotMatch(detail,/class="status pass"/);
-const builtin=renderTrafficStages([{...stage,status:'pass'}]);
-assert.match(builtin,/Cohort goodput/);assert.doesNotMatch(builtin,/Scored-subset correct goodput/);
 // Preview has one warming explanation and names only the pack subtotal.
-state.config=current;state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:current,data:{...preview,active:true,consumers:['capacity'],planned_requests_per_target:12,warnings:['Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.','Other selected checks consume additional shared request and time budget.']}};
+state.config=current;state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:current,data:{...preview,active:true,consumers:['load'],planned_requests_per_target:12,warnings:['Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.','Other selected checks consume additional shared request and time budget.']}};
 renderRequestPreview();const previewMarkup=nodes['#request-pack-preview'].innerHTML;
 assert.match(previewMarkup,/Pack requests per target: 12/);
 assert.doesNotMatch(previewMarkup,/Known selected-check subtotal/);

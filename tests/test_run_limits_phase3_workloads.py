@@ -24,7 +24,6 @@ def configuration(check, **values):
         "targets": [TARGET], "checks": [check], "samples": 2,
         "max_output_tokens": 32, "request_timeout_seconds": .01,
         "context_limit": 8192, "limits": {"min_samples": 2, "latency_ms": 50},
-        "arrivals": {"requests": 2, "mode": "burst", "burst_size": 2},
         "prefix": {"repeats": 3, "prefix_chars": 256, "history_turns": 2},
         "sessions": {"sessions": 2, "concurrency": 2, "modes": ["fixed"],
                      "turns": ["Remember the name.", "Repeat the name."], "delay_seconds": 0},
@@ -170,13 +169,13 @@ async def test_logprob_consistency_uses_its_effective_output_timeout_and_context
 async def test_concurrent_load_profile_caps_and_timeout_are_own_settings():
     from giraffe.load_test import execute
 
-    config = configuration("concurrency", concurrent_load={
+    config = configuration("load", load_test={
         "profile": {"short": {"input_tokens": 64, "output_tokens": 96},
                     "medium": {"input_tokens": 96, "output_tokens": 128},
                     "long": {"input_tokens": 128, "output_tokens": 256}},
-        "schedule": {"levels": [1], "duration_seconds": 1},
-        "combinations": {"selected": ["short_short"]}, "mixed": {"enabled": False}},
-        test_options={"concurrency": {"request_timeout_seconds": .5}})
+        "patterns": {"concurrent": {"levels": [1]}, "constant": {"enabled": False}},
+        "schedule": {"duration_seconds": 1}, "request_timeout_seconds": .5,
+        "workloads": {"combinations": {"selected": ["short_short"]}}})
     run, client = _Run(config, None, None), Client()
     run.deadline = time.monotonic() + .03
     # Let the finite sending window progress without a large zero-latency request loop.

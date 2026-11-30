@@ -174,7 +174,7 @@ def test_finite_user_request_comparisons_keep_phase_and_cohort():
     from giraffe.reporting import _groups
     source, records = recovery_observation()
     for r in records:
-        r.traffic_stage = 0
+        r.traffic_rate_rps = 1
         r.workload['cohort'] = 'shared'
     groups = _groups(records, 'service')
     assert len(groups) == 9
