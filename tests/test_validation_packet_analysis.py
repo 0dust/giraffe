@@ -201,6 +201,7 @@ def test_tcp_declared_length_detects_hidden_fin_payload():
         decode_payload('', '305')
 
 
+@pytest.mark.realtime(reason="Runs the installed TShark subprocess to decode a capture fixture")
 def test_real_tshark_extracts_data_bearing_fin(tmp_path):
     from validation_suite.packet_analysis import decode_capture
     from validation_suite.packet_capture import WIRESHARK, file_hash
