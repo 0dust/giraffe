@@ -6,6 +6,7 @@ JUnit exports, so they cannot disagree. It holds facts and the one-line finding;
 """
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,7 +18,7 @@ from .conditions import condition_labels
 from .deployment import redact_url
 from .models import CHECK_NAMES, CheckResult, RunReport
 from .performance import UnavailableKpis, default_window_summaries
-from .reporting import comparison_summary, request_count_lines
+from .reporting import HTML_RUN_ID_META, comparison_summary, request_count_lines
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
     states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE, states.CHECK_SKIPPED, states.CHECK_PASS))}
@@ -277,6 +278,31 @@ def _sections(report: RunReport) -> list[ExtraSection]:
         sections.append(ExtraSection("baseline", "", {"summary": comparison_summary(report),
                                                       "targets": report.baseline.get("targets", [])}))
     return sections
+
+
+HTML_MARKER_BYTES = 64 * 1024
+
+
+def default_html_path(source: Path) -> Path:
+    """Where ``giraffe report SOURCE --html`` writes without --output: ``report.html`` for a run directory or its
+    ``report.json``; ``<stem>.html`` beside any other report file, so an archive never overwrites the run's HTML."""
+    if source.is_dir():
+        return source / "report.html"
+    return source.parent / ("report.html" if source.name == "report.json" else f"{source.stem}.html")
+
+
+def companion_html(json_path: Path, run_id: str) -> Path | None:
+    """The run directory's ``report.html`` only when it was rendered from this run and is not older than its JSON."""
+    path = json_path.parent / "report.html"
+    try:
+        if not path.is_file() or path.stat().st_mtime < json_path.stat().st_mtime:
+            return None
+        with path.open("rb") as handle:
+            head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return None
+    match = re.search(r'<meta name="' + HTML_RUN_ID_META + r'" content="([^"]*)">', head)
+    return path if match and html.unescape(match.group(1)) == run_id else None
 
 
 def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_path: Path | None = None,

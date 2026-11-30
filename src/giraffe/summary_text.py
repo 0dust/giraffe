@@ -5,6 +5,7 @@ Section lines carry a depth (0 is the section's own level) and each renderer ind
 """
 from __future__ import annotations
 
+import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -124,7 +125,7 @@ def report_files(summary: RunSummary) -> list[tuple[str, str]]:
     elif summary.json_path or summary.directory:
         reopen = (summary.directory if summary.directory and summary.json_path in {None, summary.directory / "report.json"}
                   else summary.json_path)
-        files.append(("HTML", f"giraffe report {reopen.resolve()} --html"))
+        files.append(("HTML", f"giraffe report {shlex.quote(str(reopen.resolve()))} --html"))
     return files
 
 

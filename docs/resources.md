@@ -67,7 +67,8 @@ samples saved during cleanup instead of overwriting them. Resources appear as
 never create a cached lifecycle state. Temporary lookup files and response files
 are closed and removed after errors or cancellation.
 
-Use `giraffe report RUN_DIR --html [--output PATH]` for a standalone HTML file, or
+Use `giraffe report RUN_DIR --html [--output PATH]` for a standalone HTML file (without `--output`:
+`report.html` for a run directory or its `report.json`, `<name>.html` beside any other report file), or
 `giraffe run ... --html` to write one at completion. Generated HTML links to
 `report.json` for full retained evidence; keep them together when sharing files.
 

@@ -1,6 +1,8 @@
 """The terminal, Markdown and JUnit views of a run come from one summary model."""
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -276,7 +278,8 @@ def test_report_command_shows_an_existing_html_and_hides_the_command(tmp_path, c
     (tmp_path / "report.json").write_text(report([check("access", "pass")]).model_dump_json())
     assert main(["report", str(tmp_path)]) == 0
     assert f"  HTML   giraffe report {tmp_path} --html" in capsys.readouterr().out
-    (tmp_path / "report.html").write_text("<html></html>")
+    assert main(["report", str(tmp_path), "--html"]) == 0
+    capsys.readouterr()
     assert main(["report", str(tmp_path)]) == 0
     written = capsys.readouterr().out
     assert f"  HTML   {tmp_path / 'report.html'}" in written and "giraffe report" not in written
@@ -303,6 +306,76 @@ def test_report_rows_name_the_report_file_opened_whatever_its_suffix(tmp_path, c
     assert f"  JSON   {archived}" in out and f"  HTML   giraffe report {archived} --html" in out
     markdown = (tmp_path / "archived.md").read_text().splitlines()
     assert f"- JSON: {archived}" in markdown and f"- HTML: giraffe report {archived} --html" in markdown
+
+
+def _saved(path, status, run_id):
+    value = report([check("access", status)], overall=status)
+    value.run_id = run_id
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value.model_dump_json())
+
+
+def _html_row(lines, prefix):
+    return next(line for line in lines if line.startswith(prefix)).split(prefix, 1)[1].strip()
+
+
+def _run_printed(command):
+    """Run a printed ``giraffe ...`` command exactly as a shell would, with this interpreter's giraffe."""
+    return subprocess.run(f"{shlex.quote(sys.executable)} -m giraffe.cli {command.split(' ', 1)[1]}", shell=True,
+                          capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("name, html_name", [("archived.snapshot", "archived.html"),
+                                              ("archived report.snapshot", "archived report.html")])
+def test_archived_report_html_never_replaces_its_directorys_html(tmp_path, capsys, name, html_name):
+    """An archive beside a run gets its own HTML; the printed command runs as one argument even with a space;
+    reopening the run still lists only the HTML rendered from its own report.json."""
+    run = tmp_path / "runs" / "pass"
+    _saved(run / "report.json", "pass", "passrun")
+    assert main(["report", str(run), "--html"]) == 0
+    own_html = (run / "report.html").read_text()
+    capsys.readouterr()
+    archived = run / name
+    _saved(archived, "fail", "failrun")
+    assert main(["report", str(archived), "--summary-md", str(tmp_path / "archive.md")]) == 0
+    terminal = _html_row(capsys.readouterr().out.splitlines(), "  HTML   ")
+    markdown = _html_row((tmp_path / "archive.md").read_text().splitlines(), "- HTML: ")
+    assert terminal == markdown == f"giraffe report {shlex.quote(str(archived))} --html"
+    result = _run_printed(markdown)
+    assert result.returncode == 0, result.stderr
+    assert "failrun" in (run / html_name).read_text() and (run / "report.html").read_text() == own_html
+    assert main(["report", str(run), "--summary-md", str(tmp_path / "reopened.md")]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("PASS") and f"  HTML   {run / 'report.html'}" in out
+    assert f"- HTML: {run / 'report.html'}" in (tmp_path / "reopened.md").read_text().splitlines()
+
+
+def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
+    run = tmp_path / "run.json"  # a run directory named like a file
+    _saved(run / "report.json", "pass", "a")
+    assert main(["report", str(run), "--html"]) == 0
+    assert (run / "report.html").is_file() and not (tmp_path / "run.html").exists()
+    assert main(["report", str(run / "report.json"), "--html"]) == 0
+    assert f"HTML: {run / 'report.html'}" in capsys.readouterr().out
+    assert sorted(p.name for p in run.iterdir()) == ["report.html", "report.json"]
+
+
+@pytest.mark.parametrize("stale", ["other run", "older", "no marker"])
+def test_reopened_directory_lists_only_its_own_html(tmp_path, capsys, stale):
+    _saved(tmp_path / "report.json", "pass", "mine")
+    if stale == "other run":
+        _saved(tmp_path / "other" / "report.json", "fail", "theirs")
+        assert main(["report", str(tmp_path / "other"), "--html", "--output", str(tmp_path / "report.html")]) == 0
+    elif stale == "older":
+        assert main(["report", str(tmp_path), "--html"]) == 0
+        os.utime(tmp_path / "report.html", (1, 1))
+    else:
+        (tmp_path / "report.html").write_text("<html><title>Giraffe — mine</title></html>")
+    capsys.readouterr()
+    assert main(["report", str(tmp_path), "--summary-md", str(tmp_path / "s.md")]) == 0
+    command = f"giraffe report {shlex.quote(str(tmp_path))} --html"
+    assert f"  HTML   {command}" in capsys.readouterr().out.splitlines()
+    assert f"- HTML: {command}" in (tmp_path / "s.md").read_text().splitlines()
 
 
 def test_quiet_keeps_the_machine_line_and_request_counts(tmp_path, capsys):

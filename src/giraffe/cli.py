@@ -11,6 +11,7 @@ import json
 import logging
 import signal
 import secrets
+import shlex
 import ipaddress
 import importlib.util
 import sys
@@ -346,7 +347,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
-    report.add_argument("--output", type=Path, metavar="PATH")
+    report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <name>.html beside a report file not named report.json)")
     export = commands.add_parser("export", help="Print a sanitized reproduction snapshot as JSON")
     export.add_argument("report", type=Path)
     inspect = commands.add_parser("inspect", help="Print recorded deployment, per-user outcomes, telemetry and comparison JSON")
@@ -435,7 +436,7 @@ def _configuration_notes(config, notes, warnings, *, startup=False, verbose=Fals
         settings = "setting was" if len(details) == 1 else "settings were"
         summary = f"Migration: {len(details)} other {settings} converted from an earlier Giraffe version."
         if path is not None:
-            summary += f" Run giraffe preview --config {path} to list them."
+            summary += f" Run giraffe preview --config {shlex.quote(str(path))} to list them."
         _say(summary)
     return config
 
@@ -1078,15 +1079,17 @@ def _main(argv: list[str] | None = None) -> int:
             html_path = None
             if args.html:
                 from giraffe.reporting import _atomic_write, _render
-                output = args.output or (args.run_dir if args.run_dir.is_dir() else args.run_dir.parent) / "report.html"
+                from giraffe.summary_model import default_html_path
+                output = args.output or default_html_path(args.run_dir)
                 _atomic_write(output, _render(report))
                 print(f"HTML: {output.resolve()}")
                 html_path = output
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
-            if html_path is None and args.run_dir.is_dir() and (directory / "report.html").is_file():
-                html_path = directory / "report.html"
+            from giraffe.summary_model import companion_html
+            if html_path is None and args.run_dir.is_dir():
+                html_path = companion_html(json_path, report.run_id)
             _ci_outputs(report, args, json_path, html_path, directory)
             _print_result(report, json_path, html_path, {}, directory=directory)
             return 0
