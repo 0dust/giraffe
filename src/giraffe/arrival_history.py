@@ -59,7 +59,7 @@ def measurements(report, target_name):
             rows.append({"family": "arrival_history", "workload_key": key, "shape": group.get("shape"),
                 "rate": point.get("rate"),
                 **{name: group.get(name) for name in ("scheduled", "dispatched", "not_sent", "local_drops",
-                    "late_arrivals", "not_offered", "completed", "scored", "correct", "completion_p95_ms")}})
+                    "late_arrivals", "not_offered", "not_dispatched", "completed", "scored", "correct", "completion_p95_ms")}})
     return rows
 
 
@@ -74,7 +74,8 @@ def _valid(row):
     rate = row.get("rate")
     return (type(rate) in {int, float} and math.isfinite(rate) and rate > 0
             and row["scheduled"] > 0 and row["dispatched"] + row["not_sent"] == row["scheduled"]
-            and row["not_sent"] == row["local_drops"] + row["late_arrivals"] + row["not_offered"]
+            and row["not_sent"] == (row["local_drops"] + row["late_arrivals"] + row["not_offered"]
+                                    + (row.get("not_dispatched") or 0))
             and row["correct"] <= row["scored"] <= row["completed"] <= row["dispatched"]
             and (latency is None or type(latency) in {int, float} and math.isfinite(latency) and latency >= 0))
 

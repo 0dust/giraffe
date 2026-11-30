@@ -6,7 +6,7 @@ import uuid
 from collections import Counter
 from giraffe.stats import distribution, median, percentile
 
-from giraffe.request_outcome import count_outcomes, request_outcome
+from giraffe.request_outcome import count_outcomes, dispatched_count, dispatched_records, request_outcome
 from giraffe.models import RequestSpec, load_shape_label
 from giraffe.local_tokenizer import prepare_messages
 from giraffe.overlap import answer_window, peak_evidenced_concurrency, scheduling_delay_windows
@@ -244,7 +244,7 @@ def measurements(run, target, settings, point, records):
             "input_tokens": _distribution([r.input_tokens for r in cohort if r.input_tokens is not None]),
             "output_tokens": _distribution([r.completion_tokens for r in cohort if r.completion_tokens is not None]),
             "cached_prompt_tokens": _distribution([r.cached_prompt_tokens for r in cohort if r.cached_prompt_tokens is not None])}
-    point.update(sent=len(records), completed=len(completed), failed=failed, timed_out=timeouts, cancelled=cancelled,
+    point.update(sent=dispatched_count(records), completed=len(completed), failed=failed, timed_out=timeouts, cancelled=cancelled,
         valid=len(valid), required=settings.pass_criteria.min_valid_responses, scored=len(scored), correct=sum(r.score is True for r in scored),
         reasoning_budget_exhausted=outcomes["budget_exhausted"], intentional_stop=outcomes["intentional_stop"],
         not_dispatched=outcomes["not_dispatched"], outcome_counts=outcomes, error_denominator=outcomes["evaluated"],
@@ -276,9 +276,10 @@ def measurements(run, target, settings, point, records):
         durations = Counter()
         for r in records:
             durations[r.load_point["shape"]] += max(0, ((r.completed_ms or 0) - (r.dispatch_ms or 0)) / 1000)
-        counts, total = Counter(r.load_point["shape"] for r in records), sum(durations.values())
+        sent = dispatched_records(records)
+        counts, total = Counter(r.load_point["shape"] for r in sent), sum(durations.values())
         point["observed_mix"] = {s: {"requested_percent": settings.mixed.shares[s], "sent": counts[s],
-            "sent_percent": counts[s] / len(records) * 100 if records else None,
+            "sent_percent": counts[s] / len(sent) * 100 if sent else None,
             "inflight_seconds": durations[s], "inflight_percent": durations[s] / total * 100 if total else None} for s in sorted(settings.mixed.shares)}
     if point["type"] == "stress" and point["workload"] == "output":
         threshold = math.ceil(settings.profile.long.output_tokens * settings.stress.min_output_percent / 100)

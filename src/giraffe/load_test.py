@@ -28,7 +28,9 @@ from giraffe.concurrent_load import (
     window_cause,
 )
 from giraffe.fixtures import deterministic_options
-from giraffe.request_outcome import count_outcomes, preparation_failure_reason, request_outcome
+from giraffe.request_outcome import (
+    count_outcomes, dispatched_count, preparation_failure_reason, request_outcome,
+)
 from giraffe.models import (
     CheckResult,
     MAX_PLANNED_ARRIVALS,
@@ -1349,8 +1351,10 @@ def measurements(run, target, settings, point, records, shape):
         shape=shape,
         requested=scheduled_count(settings, point) if point["type"] != "mixed" else None,
         scheduled=len(offers) if arrival else len(rows),
-        dispatched=len(rows),
-        not_sent=local + late + not_offered,
+        dispatched=dispatched_count(rows),
+        # Local preparation failures were recorded but never sent, so
+        # scheduled == dispatched + not_sent still holds.
+        not_sent=local + late + not_offered + outcomes["not_dispatched"],
         local_drops=local,
         late_arrivals=late,
         not_offered=not_offered,
@@ -1504,7 +1508,7 @@ def score_group(settings, point, group, records):
             window_cause(point.get("window_reason")),
             "Test truncated: " + (point.get("window_reason") or "run limit"),
         )
-    if point.get("schedule_overflow") or group["not_sent"]:
+    if point.get("schedule_overflow") or group["not_sent"] > group.get("not_dispatched", 0):
         return result(
             "inconclusive",
             "incomplete_delivery",
@@ -1609,11 +1613,11 @@ def assess_point(run, target, settings, point, records):
     point["observed_mix"] = {
         s: {
             "requested_percent": v,
-            "dispatched": sum(r.load_point["shape"] == s for r in records),
-            "observed_percent": sum(r.load_point["shape"] == s for r in records)
-            / len(records)
+            "dispatched": dispatched_count(r for r in records if r.load_point["shape"] == s),
+            "observed_percent": dispatched_count(r for r in records if r.load_point["shape"] == s)
+            / dispatched_count(records)
             * 100
-            if records
+            if dispatched_count(records)
             else None,
         }
         for s, v in weights.items()

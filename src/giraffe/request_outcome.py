@@ -38,6 +38,19 @@ def count_outcomes(records: Iterable[Any]) -> dict:
             "error_rate": errors / evaluated if evaluated else None}
 
 
+def dispatched_records(records: Iterable[Any]) -> list:
+    """Return records that left the client; local preparation failures never did."""
+    # ``not_dispatched`` is the single rule, not ``sent``: a record cancelled or
+    # stopped while waiting for a slot is unsent but was never a preparation failure,
+    # and those cases are already reported by their own outcome.
+    return [record for record in records if not record.not_dispatched]
+
+
+def dispatched_count(records: Iterable[Any]) -> int:
+    """Count records presented as dispatched; see ``dispatched_records``."""
+    return len(dispatched_records(records))
+
+
 def preparation_failure_reason(records: Iterable[Any]) -> str | None:
     """Explain why local preparation failures prevent a passing assessment."""
     count = sum(request_outcome(record) == "not_dispatched" for record in records)
