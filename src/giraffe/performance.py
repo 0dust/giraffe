@@ -405,17 +405,15 @@ def _window_summary(report, target, window, records, series, observation):
     # Generation pace requires cumulative usage at both answer-read boundaries.
     # Direct/token-event metrics additionally require the newer timing schema.
     generation_rates = [r.generation_tokens_per_second for r in good]
-    legacy_rates = [r.generation_tokens_per_second for r in good if getattr(r, "timing_schema", 0) < 1]
-    legacy_source = "; from saved generation-rate estimate; older run" if any(rate is not None for rate in legacy_rates) else ""
     estimates = [1000 / rate if rate else None for rate in generation_rates]
     direct = [getattr(r, "tpot_direct_ms", None) for r in modern]
-    dist("tpot_estimate", estimates, "TPOT estimate", "ms/token", "1000 / generation_tokens_per_second" + legacy_source, state="estimated")
+    dist("tpot_estimate", estimates, "TPOT estimate", "ms/token", "1000 / generation_tokens_per_second", state="estimated")
     dist("tpot_direct", direct, "Direct TPOT", "ms/token", "(last answer receipt − first answer receipt) / (answer tokens − 1); proven first event token boundary")
     selected_tpot = metrics["tpot_direct"] if metrics["tpot_direct"]["value"] is not None else metrics["tpot_estimate"]
     metrics["tpot"] = {**selected_tpot, "id": "tpot", "label": "Time per output token (TPOT)"}
     metrics["tpot_direct"]["exclusion_reasons"] = dict(Counter(r.tpot_direct_reason for r in good if r.tpot_direct_reason))
     dist("generation_pace", generation_rates, "Generation pace", "tok/s",
-         "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads" + legacy_source, state="estimated")
+         "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads", state="estimated")
     itl = [gap for r in modern for gap in (getattr(r, "itl_ms", None) or [])]
     evidence_states = Counter(r.workload.get("token_evidence", {}).get("logprobs", "not_recorded") for r in good)
     dist("itl", itl, "Inter-token latency (ITL)", "ms/token", "Proven single-token events in separate reads; usage reconciled")

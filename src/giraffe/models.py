@@ -79,7 +79,8 @@ def report_schema_error(value: Any) -> str | None:
     """Reports from other schemas are not migrated; older runs must be rerun."""
     if is_supported_schema(value):
         return None
-    if not isinstance(value, bool) and isinstance(value, (str, int)) and str(value).isdigit() and int(value) < int(CURRENT_SCHEMA):
+    text = str(value) if not isinstance(value, bool) and isinstance(value, (str, int)) else ""
+    if text.isascii() and text.isdigit() and int(text) < int(CURRENT_SCHEMA):
         return f"This run was saved by an older Giraffe (report schema {value}); rerun it."
     return f"Unsupported report schema version: {value}"
 
@@ -1824,10 +1825,11 @@ class RunConfig(Model):
         for key, subject in REMOVED_LOAD_SETTINGS.items():
             if key in value:
                 problems.append((key, f"{key!r} was removed; configure {subject} under load_test."))
-        options = value.get("test_options")
-        for check in options if isinstance(options, dict) else []:
-            if check in REMOVED_LOAD_CHECKS:
-                problems.append((f"test_options.{check}", f"'test_options.{check}' was removed; configure it under load_test."))
+        for field in ("test_options", "limits"):  # Maps that may be keyed by check id.
+            options = value.get(field)
+            for check in options if isinstance(options, dict) else []:
+                if check in REMOVED_LOAD_CHECKS:
+                    problems.append((f"{field}.{check}", f"'{field}.{check}' was removed; configure it under load_test."))
         if problems:
             raise PydanticCustomError("removed_setting", "{message}", {
                 "message": " ".join(dict.fromkeys(message for _, message in problems)),

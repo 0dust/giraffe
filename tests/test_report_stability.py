@@ -300,3 +300,76 @@ def test_empty_comparison_summary_separates_excluded_metrics_with_a_period():
     assert result.baseline["targets"][0]["comparisons"]
 
 
+
+
+@pytest.mark.parametrize(("version", "older"), [
+    (5, True), ("5", True), ("0", True), ("05", True), (6, None), ("6", None),
+    ("²", False), ("٣", False), ("-1", False), (-1, False), ("7", False), (7, False), ("", False),
+    (True, False), (False, False), (None, False), (5.0, False), ("5.0", False), (["5"], False), ({}, False),
+])
+def test_report_schema_error_is_total(version, older):
+    from giraffe.models import report_schema_error
+    error = report_schema_error(version)
+    if older is None:
+        assert error is None
+    elif older:
+        assert error == f"This run was saved by an older Giraffe (report schema {version}); rerun it."
+    else:
+        assert error.startswith("Unsupported report schema version")
+
+
+def _write_run(directory, raw):
+    directory.mkdir()
+    (directory / "report.json").write_text(json.dumps(raw))
+
+
+def test_one_bad_schema_report_does_not_break_listings_or_run_start(tmp_path):
+    from fastapi.testclient import TestClient
+    from giraffe import storage
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    _write_run(tmp_path / "good-run", raw)
+    _write_run(tmp_path / "bad-run", {**raw, "run_id": "bad", "schema_version": "²"})
+    storage.check_start(tmp_path, {"max_total_storage": 10 ** 12})
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        runs = client.get("/api/runs")
+        disk = client.get("/api/storage")
+    assert runs.status_code == 200 and disk.status_code == 200
+    rows = {row["id"]: row for row in runs.json()["runs"]}
+    assert rows["bad-run"]["error"] == "Unsupported report schema version: ²"
+    assert rows["good-run"]["state"] != "error"
+    assert {"good-run", "bad-run"} <= {row["id"] for row in disk.json()["runs"]}
+
+
+def test_complete_older_schema_report_is_never_recovered_by_web_startup(tmp_path):
+    from fastapi.testclient import TestClient
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    raw["schema_version"] = "5"
+    directory = tmp_path / "old-run"
+    _write_run(directory, raw)
+    (directory / "evidence.jsonl").write_text(json.dumps({"type": "header", "run_id": raw["run_id"], "started_at": raw["started_at"]}) + "\n")
+    (directory / ".web.json").write_text(json.dumps({"id": "old-run", "state": "running", "run_id": raw["run_id"],
+                                                     "started_at": raw["started_at"],
+                                                     "heartbeat_at": "2000-01-01T00:00:00+00:00"}))
+    before = {name: (directory / name).read_bytes() for name in ("report.json", "evidence.jsonl")}
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        row = next(row for row in client.get("/api/runs").json()["runs"] if row["id"] == "old-run")
+    assert {name: (directory / name).read_bytes() for name in before} == before
+    assert "This run was saved by an older Giraffe (report schema 5); rerun it." in json.dumps(row)
+    assert not row.get("recoverable")
+
+
+def test_interrupted_older_schema_report_is_not_offered_for_recovery(tmp_path):
+    from fastapi.testclient import TestClient
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    raw["schema_version"] = "5"
+    directory = tmp_path / "old-run"
+    _write_run(directory, raw)
+    (directory / "evidence.jsonl").write_text("{}\n")
+    (directory / ".web.json").write_text(json.dumps({"id": "old-run", "state": "interrupted", "run_id": raw["run_id"],
+                                                     "started_at": raw["started_at"]}))
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        detail = client.get("/api/runs/old-run").json()
+    assert detail["recoverable"] is False

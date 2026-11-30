@@ -146,6 +146,8 @@ def test_python_check_collection_inputs_keep_the_canonical_list_contract(contain
                            ("buckets", "request sizes"), ("traffic", "traffic"), ("arrivals", "arrivals")]],
     ({"test_options": {"capacity": {"samples": 2}}}, "test_options.capacity",
      "'test_options.capacity' was removed; configure it under load_test."),
+    ({"limits": {"fairness": {}}}, "limits.fairness",
+     "'limits.fairness' was removed; configure it under load_test."),
     ({"config_version": 1}, "config_version", version_message(1)),
 ])
 def test_removed_load_settings_and_versions_name_their_replacement(parse, updates, field, message):

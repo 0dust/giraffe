@@ -1482,7 +1482,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 continue
             try:
                 saved = _report(directory / "report.json")
-            except HTTPException:
+            except HTTPException as exc:
+                if exc.status_code == 410:
+                    continue  # A complete report from another schema is never rewritten.
                 if (directory / "summary.json").is_file():
                     continue  # A final verdict summary owns this run's outcome.
                 meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(),
@@ -1755,8 +1757,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             # A listing summary does not validate the full report accepted by recovery.
             try:
                 _report(directory / "report.json")
-            except HTTPException:
-                report_available = False
+            except HTTPException as exc:
+                report_available = exc.status_code == 410  # Unsupported schema is complete, not recoverable.
             else:
                 report_available = True
         return states.run_recoverable(state, journal_present, bool(report_available))
@@ -1783,7 +1785,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 pass
         if not meta and not report_path.is_file():
             raise HTTPException(404, "Unknown run")
-        persisted = None
+        persisted, unsupported = None, False
         if report_path.is_file() and summary is None:
             try:
                 if listing:
@@ -1796,7 +1798,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     persisted = dict(api_report(str(report_path), *_file_revision(report_path)))
             except (HTTPException, FileNotFoundError, NotADirectoryError) as exc:
                 persisted = None
-                error = exc.detail if isinstance(exc, HTTPException) and exc.status_code == 410 else "Saved report is unreadable."
+                unsupported = isinstance(exc, HTTPException) and exc.status_code == 410
+                error = exc.detail if unsupported else "Saved report is unreadable."
                 meta = {**meta, "state": states.RUN_ERROR, "error": error}
         snapshot = snapshot or {}
         live = snapshot if snapshot.get("id") == identifier else {}
@@ -1872,7 +1875,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
                 "terminal": state in states.RUN_TERMINAL_STATES,
                 "recoverable": pending_recovery(directory,
-                    report_available=None if listing else persisted is not None,
+                    report_available=None if listing else persisted is not None or unsupported,
                     summary_available=summary_present,
                     journal_present=journal_present,
                     state=meta_state),
