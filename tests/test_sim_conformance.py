@@ -10,7 +10,6 @@ import asyncio
 import json
 import re
 import socket as sockets
-import time
 import types
 
 import httpcore
@@ -137,7 +136,11 @@ def test_stream_coalesced_into_one_socket_read_still_conforms(monkeypatch):
             async def block_after_request():
                 while not real_endpoint.requests:
                     await asyncio.sleep(0)
-                time.sleep(FIRST + 4 * CHUNK + .3)  # deliberately blocks the loop past the stream
+                # Deliberately block the loop until the server has written the whole stream,
+                # so the client finds every answer chunk already buffered (bounded hang guard).
+                with real_endpoint._settled:
+                    assert real_endpoint._settled.wait_for(
+                        lambda: real_endpoint.request_finished_at, timeout=10), "server never finished the stream"
             blocker = asyncio.create_task(block_after_request())
             records = await execute(real_endpoint)
             await blocker
