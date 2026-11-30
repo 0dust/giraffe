@@ -10,6 +10,7 @@ import asyncio
 import json
 import re
 import socket as sockets
+import time
 import types
 
 import httpcore
@@ -20,7 +21,7 @@ from giraffe import outbound
 from giraffe.client import LLMClient
 from giraffe.models import RequestSpec, RunConfig, Target
 from tests.fake_endpoint import FakeEndpoint
-from tests.sim_endpoint import CONNECT_SECONDS, NETWORK, PIPE_CAPACITY, SimEndpoint
+from tests.sim_endpoint import CONNECT_SECONDS, JITTER_SEED_ENV, NETWORK, PIPE_CAPACITY, SimEndpoint
 from tests.virtual_clock import run_virtual
 
 REALTIME = pytest.mark.realtime(reason="sim/socket conformance")
@@ -66,7 +67,12 @@ def endpoint_kwargs(kwargs):
     return {"first_token_delay": FIRST, "chunk_delay": CHUNK, **kwargs}
 
 
-def sim(monkeypatch, kwargs, config, count=1):
+def sim(monkeypatch, kwargs, config, count=1, *, fixed_delays=True):
+    # Conformance compares against the socket endpoint's fixed delays and checks exact
+    # scenario gaps, so by default the sim side runs unjittered even in a jitter sweep
+    # (schedule seeds still apply). tests/test_sim_jitter.py passes fixed_delays=False.
+    if fixed_delays:
+        monkeypatch.delenv(JITTER_SEED_ENV, raising=False)
     with SimEndpoint(**endpoint_kwargs(kwargs)) as endpoint:
         records = run_virtual(monkeypatch, execute(endpoint, count, **config))
     assert outbound.network_backend is None
@@ -101,6 +107,10 @@ def test_socket_and_sim_records_match(monkeypatch, name):
     (virtual_record,), sim_endpoint = sim(monkeypatch, kwargs, config)
     (real,), real_endpoint = socket(kwargs, config)
 
+    assert_conformant(name, virtual_record, sim_endpoint, real, real_endpoint)
+
+
+def assert_conformant(name, virtual_record, sim_endpoint, real, real_endpoint):
     assert projection(virtual_record) == projection(real)
     assert len(sim_endpoint.requests) == len(real_endpoint.requests) == 1
     assert sim_endpoint.requests == real_endpoint.requests  # identical request bodies, parsed
@@ -108,13 +118,33 @@ def test_socket_and_sim_records_match(monkeypatch, name):
     assert sim_endpoint.active == real_endpoint.active == 0
     sim_gaps, real_gaps = read_gaps(virtual_record), read_gaps(real)
     # Socket side, pace-invariant only: a loaded loop may merge SSE events into one
-    # read, so reads can only be fewer, never more, and stay in order.
+    # read (even all of them), so reads can only be fewer, never more, and stay in order.
     assert all(gap >= 0 for gap in real_gaps)
     if name == "streaming":
-        assert 0 < len(real_gaps) <= len(sim_gaps)
+        assert 1 <= len(real.answer_read_timestamps_ms) <= len(virtual_record.answer_read_timestamps_ms)
         # Virtual side: the scenario's chunk gaps and first-token time, exactly.
         assert sim_gaps == pytest.approx([CHUNK * 1000] * len(sim_gaps))
         assert virtual_record.first_token_ms == pytest.approx((CONNECT_SECONDS + FIRST) * 1000, abs=1e-6)
+
+
+@REALTIME
+def test_stream_coalesced_into_one_socket_read_still_conforms(monkeypatch):
+    """Reviewer repro: the client loop is blocked while the whole stream arrives, so the
+    socket side reads every answer chunk at once; that is a valid, conformant stream."""
+    (virtual_record,), sim_endpoint = sim(monkeypatch, {}, {})
+    with FakeEndpoint(**endpoint_kwargs({})) as real_endpoint:
+        async def blocked_client():
+            async def block_after_request():
+                while not real_endpoint.requests:
+                    await asyncio.sleep(0)
+                time.sleep(FIRST + 4 * CHUNK + .3)  # deliberately blocks the loop past the stream
+            blocker = asyncio.create_task(block_after_request())
+            records = await execute(real_endpoint)
+            await blocker
+            return records
+        (real,) = asyncio.run(blocked_client())
+    assert len(real.answer_read_timestamps_ms) == 1  # the case under test: one read
+    assert_conformant("streaming", virtual_record, sim_endpoint, real, real_endpoint)
 
 
 def test_stall_is_released_by_the_client_deadline_not_the_stall(monkeypatch):

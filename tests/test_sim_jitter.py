@@ -13,7 +13,7 @@ def streaming(monkeypatch, seed):
     else:
         monkeypatch.setenv(JITTER_SEED_ENV, str(seed))
     monkeypatch.setattr(sim_endpoint, "_ENDPOINTS", {})  # each call is endpoint 0 of a fresh test
-    (record,), _ = sim(monkeypatch, {}, {})
+    (record,), _ = sim(monkeypatch, {}, {}, fixed_delays=False)
     return record.first_token_ms, read_gaps(record)
 
 
