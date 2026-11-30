@@ -1292,13 +1292,11 @@ def _main(argv: list[str] | None = None) -> int:
         def save_state(state: str, *, preserve_terminal: bool = False, **details) -> None:
             nonlocal last_saved_state
             from giraffe.reporting import _atomic_write
-            from giraffe.storage import run_lock, write_metadata_unless
+            from giraffe.storage import read_run_metadata, run_lock, write_metadata_unless
 
             with run_lock(directory):
-                try:
-                    saved = json.loads((directory / ".web.json").read_text())
-                except (OSError, ValueError):
-                    saved = {}
+                # Strict: an unreadable file raises instead of being replaced (fields lost).
+                saved = read_run_metadata(directory / ".web.json")
                 states.check_run_transition(last_saved_state, state)
                 contents = json.dumps(
                     {"id": directory.name, "state": state, "started_at": started_at,

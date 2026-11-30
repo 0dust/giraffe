@@ -12,6 +12,7 @@ import time
 
 from . import states
 from .models import ScaleDownMarker
+from .storage import MAX_RUN_METADATA_BYTES
 
 EVENT_FILE = ".scale-down-event.json"
 STATUS_FILE = ".scale-down-status.json"
@@ -169,7 +170,7 @@ def submit_marker(directory: Path, *, event_id: str, replica_id: str | None = No
         return result
     if (status.get("acknowledgment") or {}).get("accepted"):
         raise ValueError("A different marker has already been accepted")
-    meta = _read(directory / ".web.json", 1024 * 1024)
+    meta = _read(directory / ".web.json", MAX_RUN_METADATA_BYTES)
     if (status.get("phase") in states.SCALE_DOWN_CLOSING_PHASES
             or meta.get("state") != "running" or not run_alive(directory, meta)):
         raise ValueError("The scale-down run is not active")

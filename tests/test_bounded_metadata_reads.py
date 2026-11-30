@@ -39,7 +39,9 @@ def test_journal_intact_accepts_an_oversized_complete_header_only(tmp_path, term
 
 
 def oversized(path):
-    path.write_text(json.dumps({"id": path.parent.name, "pad": "p" * (storage.MAX_METADATA_BYTES + 1)}))
+    # .web.json has its own, larger cap (MAX_RUN_METADATA_BYTES; legitimate runs near 1 MiB).
+    limit = storage.MAX_RUN_METADATA_BYTES if path.name == ".web.json" else storage.MAX_METADATA_BYTES
+    path.write_text(json.dumps({"id": path.parent.name, "pad": "p" * (limit + 1)}))
 
 
 def test_storage_metadata_read_is_bounded(tmp_path):

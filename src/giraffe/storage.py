@@ -181,7 +181,7 @@ def write_metadata_unless(directory: Path | str, values: dict,
     """Replace metadata unless its current contents match, in one cross-process transaction."""
     directory = Path(directory)
     with _run_lock(directory):
-        if predicate(_read(directory / ".web.json")):
+        if predicate(read_run_metadata(directory / ".web.json")):
             return False
         _write_metadata(directory, values)
         return True
@@ -201,7 +201,7 @@ def update_metadata_if(directory: Path | str, expected: dict, changes: dict,
     except FileNotFoundError:
         return False
     try:
-        current = _read(directory / ".web.json")
+        current = read_run_metadata(directory / ".web.json")
         if current != expected:
             return False
         if "state" in changes:
@@ -221,7 +221,7 @@ def update_metadata_if(directory: Path | str, expected: dict, changes: dict,
 def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = ()) -> dict:
     directory = Path(directory)
     with _run_lock(directory):
-        values = _read(directory / ".web.json")
+        values = read_run_metadata(directory / ".web.json")
         if "state" in changes:
             states.check_run_transition(values.get("state"), changes["state"])
         values |= changes
@@ -418,6 +418,12 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
             (directory / "summary.json").unlink(missing_ok=True)
         except OSError:
             pass
+    try:
+        read_run_metadata(directory / ".web.json")
+    except UnreadableMetadataError as error:
+        # Unreadable metadata is "no change": never adopted, derived from or rewritten.
+        logger.warning("Not reconciling %s: %s", directory.name, error)
+        return None
     for _ in range(RECONCILE_ATTEMPTS):
         meta, changes, remove = derived_run_metadata(directory, report=report, alive=alive, now=now)
         if not meta or meta.get("id") != directory.name:
@@ -448,11 +454,15 @@ class Heartbeat:
         while not self._stop.is_set():
             try:
                 with _run_lock(self.directory):
-                    values = _read(self.directory / ".web.json")
+                    values = read_run_metadata(self.directory / ".web.json")
                     if values.get("state") not in states.RUN_OWNED_STATES:
                         return
                     values["heartbeat_at"] = datetime.now(timezone.utc).isoformat()
                     _write_metadata(self.directory, values)
+            except UnreadableMetadataError as error:
+                # Logged once: retrying every interval cannot fix the file.
+                logger.error("Stopped heartbeat for %s: %s", self.directory.name, error)
+                return
             except Exception:
                 logger.exception("Could not save heartbeat for %s", self.directory.name)
             self._stop.wait(self.interval)
@@ -518,21 +528,30 @@ def run_size(directory: Path | str, *, seen: set[tuple[int, int]] | None = None)
     return total
 
 
-# Run metadata files (.web.json, summary.json) are small JSON objects; the same 1 MiB
-# bound scale_down_control already applies to .web.json keeps a corrupt or hostile
-# file from being loaded whole on GET /api/runs, run detail, events or the sweep.
+# Bounded metadata reads keep a corrupt or hostile file from being loaded whole on
+# GET /api/runs, run detail, events or the sweep. summary.json and baseline.json are
+# small JSON objects: 1 MiB.
 MAX_METADATA_BYTES = 1024 * 1024
+# .web.json is not small: a web run keeps MAX_LIVE_EVENTS (100) progress events,
+# up to MAX_LIVE_CONDITIONS (2048) live conditions, phases, config and the latency
+# summary. Real runs measured 0.94 MiB (events 0.78 MiB, conditions 0.17 MiB at ~800
+# of 2048 conditions), so 1 MiB would make legitimate runs unreadable. 64 MiB is far
+# above any file the writers produce yet still bounds a runaway or hostile file.
+MAX_RUN_METADATA_BYTES = 64 * 1024 * 1024
 # Bound on the journal prefix journal_intact holds in memory.
 MAX_JOURNAL_PROBE_BYTES = 1024 * 1024
 _JOURNAL_SCAN_CHUNK = 64 * 1024
 
 
-def read_json_object(path: Path | str, limit: int = MAX_METADATA_BYTES) -> dict:
+def read_json_object(path: Path | str, limit: int | None = None) -> dict:
     """Read a bounded regular JSON-object file; never follows a symlink or blocks on a FIFO.
 
-    Raises OSError, or ValueError when the file is not regular, exceeds ``limit``
-    bytes or is not a JSON object.
+    ``limit`` defaults to ``MAX_RUN_METADATA_BYTES`` for .web.json and
+    ``MAX_METADATA_BYTES`` otherwise. Raises OSError, or ValueError when the file is
+    not regular, exceeds ``limit`` bytes or is not a JSON object.
     """
+    if limit is None:
+        limit = MAX_RUN_METADATA_BYTES if Path(path).name == ".web.json" else MAX_METADATA_BYTES
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(descriptor, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -546,7 +565,31 @@ def read_json_object(path: Path | str, limit: int = MAX_METADATA_BYTES) -> dict:
     return value
 
 
+class UnreadableMetadataError(OSError):
+    """.web.json exists but cannot be read as a JSON object (oversize, corrupt,
+    truncated, not an object, a symlink, FIFO or other non-regular file, or an I/O
+    error). Read-modify-write paths raise it instead of merging into ``{}`` and
+    erasing every other field; the file is left byte-identical. An OSError so
+    existing writer error handling reports it."""
+
+
+def read_run_metadata(path: Path | str) -> dict:
+    """Strict read for read-modify-write paths: ``{}`` only when the file is absent.
+
+    Raises UnreadableMetadataError for any file that exists but is unreadable.
+    """
+    try:
+        return read_json_object(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except (OSError, ValueError) as error:
+        raise UnreadableMetadataError(errno.EIO, f"Run metadata is unreadable ({error}); not rewriting it",
+                                      str(path)) from error
+
+
 def _read(path: Path) -> dict:
+    """Lenient read for display and derivation only: unreadable reads as ``{}``
+    ("unknown"). Never use its result as the base of a write."""
     try:
         return read_json_object(path)
     except (OSError, ValueError):

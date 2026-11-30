@@ -85,6 +85,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              is_giraffe_run, run_alive, run_size, set_kept, storage_summary,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock,
                              derived_run_metadata, update_metadata_if, run_lock, journal_intact, is_baseline_path,
+                             read_run_metadata, UnreadableMetadataError,
                              _read as read_saved_metadata)
 from giraffe import storage as _storage
 
@@ -1442,10 +1443,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # raises for a missing directory and write_existing_metadata never mkdirs.
         with run_lock(directory):
             meta = dict(meta)
-            try:
-                saved = _read(directory / ".web.json")
-            except (OSError, ValueError):
-                saved = {}
+            # Strict: an unreadable file raises UnreadableMetadataError (an OSError the
+            # callers report) instead of being replaced by ``meta`` alone.
+            saved = read_run_metadata(directory / ".web.json")
             with metadata_lock:
                 cached = deepcopy(unsaved_metadata.get(directory.name, {}))
             if (saved.get("state") in states.RUN_TERMINAL_STATES
@@ -1515,6 +1515,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return
 
     server_loop_ref: dict = {}
+    unreadable_logged: set = set()
 
     def flush_unsaved(directory: Path) -> bool:
         """Persist a cached final status once the disk accepts it again (F10)."""
@@ -1551,6 +1552,17 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if is_baseline_path(directory):
             return False  # Baselines are never reconciled, recovered or logged into.
         meta = read_saved_metadata(directory / ".web.json")
+        if not meta:
+            try:
+                read_run_metadata(directory / ".web.json")
+            except UnreadableMetadataError as error:
+                # Never adopted or rewritten; logged once per file revision, not every sweep.
+                with contextlib.suppress(OSError):
+                    key = (directory.name, *_file_revision(directory / ".web.json"))
+                    if key not in unreadable_logged:
+                        unreadable_logged.add(key)
+                        logger.warning("Skipping run %s: %s", directory.name, error)
+            return False
         # A latency-only row (standalone write_report) has no lifecycle to reconcile.
         if not meta.get("state") or not is_giraffe_run(directory, meta):
             return False

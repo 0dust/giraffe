@@ -631,14 +631,14 @@ def test_compare_and_set_returns_false_when_run_vanishes_mid_lock(tmp_path, monk
     import shutil
 
     directory = run_dir(tmp_path, meta(states.RUN_RUNNING))
-    original = storage._read
+    original = storage.read_run_metadata
 
     def read_then_delete(path):
         value = original(path)
         shutil.rmtree(directory)
         return value
 
-    monkeypatch.setattr(storage, "_read", read_then_delete)
+    monkeypatch.setattr(storage, "read_run_metadata", read_then_delete)
     assert storage.update_metadata_if(directory, meta(states.RUN_RUNNING), {"x": 1}) is False
     assert not directory.exists()
 
