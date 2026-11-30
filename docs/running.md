@@ -240,7 +240,8 @@ giraffe inspect runs/before/report.json
 
 ## Run a saved run again
 
-`giraffe run --from RUN_DIR` reruns the configuration a saved run recorded, the same
+`giraffe run --from RUN_DIR` (or `--from REPORT.json`, a saved report file) reruns the
+configuration a saved run recorded, the same
 one the UI's **Run again** uses. The targets (endpoint, model and key) come from the saved
 run, so `--url`, `--model` and `--api-key-env` are refused. These flags override the rest;
 `--checks` replaces the checks:
@@ -250,10 +251,11 @@ run, so `--url`, `--model` and `--api-key-env` are refused. These flags override
 ```sh
 giraffe run --from runs/before
 giraffe run --from runs/before --checks access,serving,correctness,json
+giraffe run --from backups/before.json
 ```
 
-`--from` reads `report.json` (or `.web.json` for a run that stopped before its report
-was saved) and validates it like `--config`. It cannot be combined with `--config` or
+`--from` reads a run folder's `report.json` (or `.web.json` for a run that stopped before
+its report was saved), or the report file it is given, and validates it like `--config`. It cannot be combined with `--config` or
 `--manifest`.
 Saved configurations keep API keys as environment-variable names, so define those
 variables first. The new run always gets its own output directory. In `report.html`,

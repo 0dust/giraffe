@@ -274,7 +274,7 @@ def _with_check_titles(text: str) -> str:
 
 
 def _check_blockers(saved: dict, checks: list[str], catalog: list[str], mode: str, restart_target: str | None,
-                    directory: Path) -> dict[str, str | None]:
+                    source: Path) -> dict[str, str | None]:
     """For each catalog check: None when `--from` with it added validates, else the validator's reason."""
     from giraffe.configuration_errors import configuration_errors
 
@@ -284,7 +284,7 @@ def _check_blockers(saved: dict, checks: list[str], catalog: list[str], mode: st
             result[check] = None
             continue
         try:
-            _configured(["--from", str(directory), "--checks", ",".join([*checks, check])], mode, restart_target,
+            _configured(["--from", str(source), "--checks", ",".join([*checks, check])], mode, restart_target,
                         saved=saved)
         except ValidationError as error:
             items = error.errors(include_input=False, include_url=False)
@@ -296,10 +296,11 @@ def _check_blockers(saved: dict, checks: list[str], catalog: list[str], mode: st
     return result
 
 
-def next_run(report: RunReport, directory: Path, catalog: list[str]) -> dict:
+def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_file: Path | None = None) -> dict:
     """Commands for Run again / Choose checks for next run; the page only adds checks.
 
-    `from` reruns the saved folder (`giraffe run --from DIR`). `portable` is a
+    `from` reruns the saved folder (`giraffe run --from DIR`), or for a named
+    report file that file (`--from FILE`, `source_kind` "file"). `portable` is a
     self-contained command: flags when they rebuild the exact configuration,
     otherwise the configuration as a quoted here-document (`--config -`).
     `needs_settings` names, per catalog check, why `--from` cannot add it.
@@ -308,9 +309,11 @@ def next_run(report: RunReport, directory: Path, catalog: list[str]) -> dict:
     restart_target = saved.get("restart_target")
     mode = "cold-start" if restart_target else "normal"
     program = f"giraffe cold-start --restart={shlex.quote(restart_target)}" if restart_target else "giraffe run"
-    run_dir = display_path(directory)
-    result: dict[str, Any] = {"mode": mode, "checks": list(saved.get("checks") or []), "run_dir_shell": run_dir,
-                              "run_dir_name": directory.name, "from": f"{program} --from {run_dir}",
+    source = report_file or directory
+    result: dict[str, Any] = {"mode": mode, "checks": list(saved.get("checks") or []),
+                              "run_dir_shell": display_path(directory), "run_dir_name": source.name,
+                              "source_shell": display_path(source), "source_kind": "file" if report_file else "folder",
+                              "from": f"{program} --from {display_path(source)}",
                               "portable": None, "needs_settings": {}}
     try:
         values, _, _ = migrated_values(deepcopy(saved))  # Migration must not change the report being exported.
@@ -319,7 +322,7 @@ def next_run(report: RunReport, directory: Path, catalog: list[str]) -> dict:
     except (ValueError, TypeError):
         return result
     result["checks"] = list(config.checks)
-    result["needs_settings"] = _check_blockers(saved, list(config.checks), catalog, mode, restart_target, directory)
+    result["needs_settings"] = _check_blockers(saved, list(config.checks), catalog, mode, restart_target, source)
     flags = flags_command(config, mode=mode, restart_target=restart_target)
     if flags is not None:
         result["portable"] = {"kind": "flags", "command": program + " " + shlex.join(flags)}
@@ -348,21 +351,32 @@ def check_catalog(report: RunReport) -> dict:
     return {"checks": checks, "suite_version": values.get("suite_version"), "baselines": baselines}
 
 
+def named_report_file(directory: Path, report_path: Path | None) -> Path | None:
+    """The report file a page is exported from when it is not `directory`'s report.json, else None.
+
+    A named file is the only authority for its page: nothing beside it in its folder is read."""
+    if report_path is None or Path(report_path).resolve() == (Path(directory) / "report.json").resolve():
+        return None
+    return Path(report_path)
+
+
 def export_payload(report: RunReport, directory: Path, *, source_sha256: str, generated_at: str | None = None,
                    report_path: Path | None = None) -> dict:
-    """Everything the exported page shows, for the report.json of `directory` (hash `source_sha256`)."""
+    """Everything the exported page shows, for the report.json of `directory` or the named report file
+    `report_path` (hash `source_sha256`)."""
     directory = Path(directory)
-    detail = run_wire.saved_run_detail(directory, report, stable=True, report_path=report_path)
+    named = named_report_file(directory, report_path)
+    detail = run_wire.saved_run_detail(None if named else directory, report, stable=True, report_path=named)
     by_id = {record.id: record for record in report.requests}
     catalog = check_catalog(report)
     return {"schema": 2, "detail": detail, "performance": performance_selections(report),
             "requests": {rid: by_id[rid].model_dump(mode="json") for rid in embedded_request_ids(report)},
             "conditions": condition_pages(report, detail), "catalog": catalog,
-            "next_run": next_run(report, directory, [check["id"] for check in catalog["checks"]]),
+            "next_run": next_run(report, directory, [check["id"] for check in catalog["checks"]], report_file=named),
             "reproduction": reproduction_export(report),
             "meta": {"suite_version": __version__,
                      "generated_at": generated_at or datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                     "run_dir_name": directory.name,
+                     "run_dir_name": directory.name, "report_file": (named or directory / "report.json").name,
                      "source": {"report_sha256": source_sha256, "run_dir": display_path(directory)}}}
 
 
@@ -390,13 +404,13 @@ def page_source(head: str) -> dict | None:
     return {"report_sha256": match.group(2), "run_dir": html.unescape(match.group(3))}
 
 
-def _noscript(report: RunReport) -> str:
+def _noscript(report: RunReport, report_file: str) -> str:
     """Without JavaScript: the run page's headline (``mainFinding``, as the CLI summary words it), models and run."""
     models = ", ".join(str(t.get("model", "")) for t in (report.manifest.get("config") or {}).get("targets", []))
     return (f'<noscript><main class="export-noscript"><h1>{html.escape(run_headline(report))}</h1>'
             f'<p>{html.escape(models)} · run {html.escape(report.run_id)}</p>'
-            '<p>Enable JavaScript to read this report. The complete record is in report.json next to this file.</p>'
-            '</main></noscript>')
+            f'<p>Enable JavaScript to read this report. The complete record is in {html.escape(report_file)} '
+            'next to this file.</p></main></noscript>')
 
 
 def render_report_html(report: RunReport, directory: Path, *, source_sha256: str, generated_at: str | None = None,
@@ -420,4 +434,4 @@ def render_report_html(report: RunReport, directory: Path, *, source_sha256: str
             f'<script type="application/json" id="giraffe-report">{script_json(packed_payload(payload))}</script>'
             "<script type=\"module\">import {mountReport, readPayload} from 'giraffe:report-view';"
             "mountReport(await readPayload(document.getElementById('giraffe-report').textContent));</script>"
-            f"</head><body>{_noscript(report)}</body></html>\n")
+            f"</head><body>{_noscript(report, payload['meta']['report_file'])}</body></html>\n")

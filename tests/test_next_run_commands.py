@@ -125,7 +125,7 @@ def test_from_reruns_a_saved_run_with_overrides(tmp_path):
 
 def test_from_errors_and_partial_runs(tmp_path, capsys):
     assert run_cli("--from", str(tmp_path / "missing")) == 4
-    assert "Run folder not found" in capsys.readouterr().err
+    assert "Run folder or report file not found" in capsys.readouterr().err
     corrupt = tmp_path / "corrupt"
     corrupt.mkdir()
     (corrupt / "report.json").write_text("{not json")

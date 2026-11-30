@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -205,6 +206,58 @@ assert(dialog.querySelector('[data-command-action="copy"]').hasAttribute('disabl
 const json=$$('#command-dialog input[data-next-check]').find(box=>box.getAttribute('value')==='json');json.checked=true;await fire('change',json);
 assert.equal(command(dialog),`giraffe run --from ${DIR} --checks json`);
 """.replace("${DIR}", display_path(directory)))
+
+
+def test_a_named_report_file_is_the_only_authority_for_its_export(runs, tmp_path):
+    """F3: the selected file alone decides the page, its rerun command, its form label and its JSON link,
+    whether it is on its own or beside another run's files; `--from FILE` reruns it."""
+    from giraffe.cli import configuration, parser
+    from giraffe.report_export import display_path
+
+    passing = runs / "pass" / "report.json"
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    shutil.copy(passing, alone / "backup.json")
+    beside = tmp_path / "beside"
+    shutil.copytree(runs / "load", beside, ignore=shutil.ignore_patterns("report.html", ".report.lock"))
+    (beside / "summary.json").write_text(json.dumps({"run_id": "other-run", "overall": "fail", "state": "error",
+                                                     "error": "Another run could not finish", "checks": []}))
+    (beside / ".web.json").write_text(json.dumps({"id": "beside", "state": "error",
+                                                  "error": "Another run could not finish"}))
+    shutil.copy(passing, beside / "backup.json")
+    passing_id = load_report(passing).run_id
+    other_id = load_report(runs / "load").run_id
+    for folder in (alone, beside):
+        assert main(["report", str(folder / "backup.json"), "--html"]) == 0
+        page = folder / "backup.json.report.html"
+        payload = page_payload(page.read_text())
+        detail, next_value = payload["detail"], payload["next_run"]
+        assert detail["state"] == "completed" and detail["summary"] is None and detail.get("error") is None
+        assert detail["id"] == detail["report"]["run_id"] == passing_id and detail["report"]["overall"] == "pass"
+        text = json.dumps(payload)
+        assert "Another run could not finish" not in text and other_id not in text
+        source = folder / "backup.json"
+        assert next_value["from"] == f"giraffe run --from {display_path(source)}"
+        assert (next_value["source_kind"], next_value["run_dir_name"], payload["meta"]["report_file"]) == (
+            "file", "backup.json", "backup.json")
+        rebuilt = configuration(parser().parse_args(shlex.split(next_value["from"])[1:]))
+        assert rebuilt.model_dump(mode="json")["checks"] == load_report(passing).manifest["config"]["checks"]
+        mount(page, r"""
+assert.equal($('#main h1').textContent,'Selected acceptance checks passed');
+assert.equal($$('a[href="backup.json"]').length,1);assert.equal($$('a[href="report.json"]').length,0);
+assert.equal($('.export-json-note').textContent,'Keep backup.json next to this file.');
+await fire('click',$('[data-action="rerun"]'));
+const dialog=$('#command-dialog');
+assert.equal(dialog.querySelector('[data-command-output] .command-block').textContent,payload.next_run.from);
+assert.equal([...dialog.querySelectorAll('.command-form-tabs [role="tab"]')].map(tab=>tab.textContent).join('|'),'This report file|Portable');
+assert.match(dialog.querySelector('#field-command_form-help').textContent,/This report file: reuses the saved settings in backup\.json\./);
+""")
+    with FakeEndpoint() as endpoint:
+        raw = json.loads((alone / "backup.json").read_text())
+        raw["manifest"]["config"]["targets"][0]["url"] = endpoint.url
+        (alone / "backup.json").write_text(json.dumps(raw))
+        assert run(["--from", str(alone / "backup.json"), "--output", str(tmp_path / "again")]) == 0
+    assert load_report(tmp_path / "again").manifest["config"]["checks"] == raw["manifest"]["config"]["checks"]
 
 
 def test_chooser_disables_checks_the_saved_run_cannot_add(runs):

@@ -814,3 +814,207 @@ def test_ui_shutdown_is_bounded_with_a_download_render_in_flight(tmp_path):
         if server.poll() is None:
             server.kill()
             server.wait()
+
+
+@pytest.mark.parametrize("where", ["read-only folder", "missing folder", "read-only run folder"])
+def test_an_explicit_export_that_cannot_be_written_fails_with_exit_4_naming_the_file(tmp_path, capsys, where):
+    from giraffe.cli import main
+
+    directory = saved_run(tmp_path)
+    if where == "read-only run folder":  # the default destination: the run's own page
+        source, destination, locked = directory, directory / "report.html", directory
+    else:
+        locked = tmp_path / "read-only" if where == "read-only folder" else None
+        folder = locked or tmp_path / "missing"
+        source, destination = directory / "report.json", folder / "page.html"
+    if locked is not None:
+        locked.mkdir(exist_ok=True)
+        locked.chmod(0o555)
+    try:
+        extra = [] if where == "read-only run folder" else ["--output", str(destination)]
+        assert main(["report", str(source), "--html", *extra]) == 4
+    finally:
+        if locked is not None:
+            locked.chmod(0o755)
+    out, err = capsys.readouterr()
+    reason = "No such file or directory" if where == "missing folder" else "Permission denied"
+    assert err.strip().splitlines() == [f"giraffe: HTML report not written to {destination}: {reason}"]
+    assert "Traceback" not in out + err and "HTML:" not in out
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("overall,code", [("pass", 0), ("fail", 1)])
+def test_a_run_whose_page_cannot_be_saved_keeps_its_exit_status_and_records_the_warning(
+        tmp_path, monkeypatch, capsys, local_tokenizer, overall, code):
+    from giraffe.cli import main
+    from tests.test_storage_cli_regressions import report, run_arguments
+
+    async def run(config, **kwargs):
+        return report(overall)
+
+    replace = Path.replace
+
+    def read_only(self, target):
+        if Path(target).name == "report.html":
+            raise PermissionError(13, "Permission denied")
+        return replace(self, target)
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    monkeypatch.setattr(Path, "replace", read_only)
+    directory = tmp_path / "one"
+    assert main(run_arguments(directory)) == code
+    output = json.loads(capsys.readouterr().out)
+    warning = "HTML report could not be saved: permission denied; report.json is complete"
+    assert output["outcome"] == overall and output["report_paths"]["html"] is None
+    assert output["warnings"].count(warning) == 1
+    assert warning in json.loads((directory / ".web.json").read_text())["error"]
+    assert not (directory / "report.html").exists() and json.loads((directory / "report.json").read_text())["overall"] == overall
+
+
+NOT_GIRAFFE = b"<html><body>my notes, not Giraffe's</body></html>\n"
+
+
+def _not_written(path: Path) -> str:
+    return f"report.html not written: {path} exists and is not a Giraffe HTML report"
+
+
+def test_the_writer_never_replaces_or_removes_a_file_that_is_not_giraffe_html(tmp_path):
+    """Every caller gets the check: before rendering, and again just before the replacement (here the file
+    appears while the page renders); a page over the storage limit removes only Giraffe HTML."""
+    directory = saved_run(tmp_path)
+    page = directory / "report.html"
+    page.write_bytes(NOT_GIRAFFE)
+    renders = []
+
+    def counted(source, temporary):
+        renders.append(source)
+        return report_html.render_file(source, temporary)
+
+    for limit in (0, 1):
+        result = write_report_html(directory, max_run_storage=limit, render=counted)
+        assert (result.status, result.path, result.warning) == (report_html.REFUSED, None, _not_written(page))
+        assert page.read_bytes() == NOT_GIRAFFE and not renders  # refused before anything was rendered
+    page.unlink()
+
+    def appears(source, temporary):
+        value = report_html.render_file(source, temporary)
+        page.write_bytes(NOT_GIRAFFE)
+        return value
+
+    for limit in (0, 1):
+        page.unlink(missing_ok=True)
+        result = write_report_html(directory, max_run_storage=limit, render=appears)
+        assert result.status == report_html.REFUSED and result.warning == _not_written(page)
+        assert page.read_bytes() == NOT_GIRAFFE and not list(directory.glob("*.tmp"))
+    # Giraffe HTML of another run is replaced by the folder's own page; over the limit it is removed.
+    page.write_text("<!doctype html><title>Giraffe — another run</title>")
+    assert write_report_html(directory, max_run_storage=1).status == SKIPPED and not page.exists()
+
+
+async def test_ui_recovery_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(tmp_path):
+    from giraffe.evidence import EvidenceWriter
+    from tests.test_evidence import record
+    from tests.test_web import browser
+
+    directory = tmp_path / "crashed"
+    directory.mkdir()
+    writer = EvidenceWriter(directory, {"config": {"retention": "all"}}, run_id="crashed")
+    writer.record_finished(record().model_copy(update={"sent": True}))
+    writer.close()
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as owner:
+        owner.wait(timeout=5)
+    import socket
+    (directory / ".web.json").write_text(json.dumps({
+        "id": "crashed", "state": "running", "owner_pid": owner.pid, "owner_host": socket.gethostname(),
+        "started_at": "2026-01-01T00:00:00+00:00", "heartbeat_at": "2000-01-01T00:00:00Z"}))
+    (directory / "report.html").write_bytes(NOT_GIRAFFE)
+    warning = _not_written(directory / "report.html")
+    async with browser(tmp_path) as client:
+        for _ in range(500):
+            detail = (await client.get("/api/runs/crashed")).json()
+            if warning in (detail.get("error") or ""):
+                break
+            await asyncio.sleep(0.02)
+        assert warning in detail["error"] and detail["report"] is not None
+    assert (directory / "report.json").is_file() and (directory / "report.html").read_bytes() == NOT_GIRAFFE
+    assert json.loads((directory / ".web.json").read_text())["error"].count(warning) == 1
+
+
+async def test_a_comparison_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(tmp_path):
+    from tests.test_web import browser, saved_comparison_fixture
+
+    saved_comparison_fixture(tmp_path, "before")
+    saved_comparison_fixture(tmp_path, "after")
+    page = tmp_path / "after" / "report.html"
+    page.write_bytes(NOT_GIRAFFE)
+    async with browser(tmp_path) as client:
+        baseline = (await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})).json()
+        compared = await client.post("/api/runs/after/compare", json={"baseline_id": baseline["id"]})
+        assert compared.status_code == 200 and compared.json()["warning"] == _not_written(page)
+        assert _not_written(page) in (await client.get("/api/runs/after")).json()["error"]
+    assert json.loads((tmp_path / "after" / "report.json").read_text())["baseline"]["saved_baseline_id"] == baseline["id"]
+    assert page.read_bytes() == NOT_GIRAFFE
+
+
+@pytest.mark.parametrize("overall,code", [("pass", 0), ("fail", 1)])
+def test_a_cli_run_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(
+        tmp_path, monkeypatch, capsys, local_tokenizer, overall, code):
+    from giraffe.cli import main
+    from tests.test_storage_cli_regressions import report, run_arguments
+
+    directory = tmp_path / "one"
+
+    async def run(config, **kwargs):
+        (directory / "report.html").write_bytes(NOT_GIRAFFE)  # written into the run folder while the run ran
+        return report(overall)
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    assert main(run_arguments(directory)) == code
+    output = json.loads(capsys.readouterr().out)
+    warning = _not_written(directory / "report.html")
+    assert output["outcome"] == overall and output["report_paths"]["html"] is None
+    assert output["warnings"].count(warning) == 1
+    assert warning in json.loads((directory / ".web.json").read_text())["error"]
+    assert (directory / "report.html").read_bytes() == NOT_GIRAFFE and (directory / "report.json").is_file()
+
+
+async def test_queued_page_downloads_hold_no_server_worker_and_reuse_the_page_being_rendered(tmp_path, monkeypatch):
+    """F4: render admission is awaited on the event loop, so downloads queued behind a render take no worker
+    thread and other requests stay responsive; after admission each finds the page that render saved."""
+    from tests.test_web import browser, saved_comparison_fixture
+
+    saved_comparison_fixture(tmp_path, "before")
+    saved_comparison_fixture(tmp_path, "after")
+    entered, release = threading.Event(), threading.Event()
+    renders = []
+
+    def paused(source, temporary, *group):
+        renders.append(source.parent.name)
+        entered.set()
+        assert release.wait(10)
+        return report_html.render_file(source, temporary)
+
+    monkeypatch.setattr(report_html, "_render_in_child", paused)
+    async with browser(tmp_path) as client:
+        baseline = (await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})).json()
+        comparing = asyncio.create_task(client.post("/api/runs/after/compare", json={"baseline_id": baseline["id"]}))
+        assert await asyncio.to_thread(entered.wait, 10)  # the comparison's page is rendering
+        downloads = [asyncio.create_task(client.get("/api/runs/after/report.html")) for _ in range(45)]
+        try:
+            await asyncio.sleep(0.5)  # every download has reached the render queue
+            assert not any(task.done() for task in downloads)
+            started = time.perf_counter()
+            detail = await asyncio.wait_for(client.get("/api/runs/before"), 2)
+            elapsed = time.perf_counter() - started
+            assert detail.status_code == 200 and elapsed < 0.2, elapsed
+            abandoned = downloads.pop()  # a client that disconnects while queued gives its place back
+            abandoned.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await abandoned
+        finally:
+            release.set()
+        assert (await comparing).status_code == 200
+        responses = await asyncio.wait_for(asyncio.gather(*downloads), 60)
+    page = (tmp_path / "after" / "report.html").read_bytes()
+    assert all(response.status_code == 200 and response.content == page for response in responses)
+    assert len(responses) == 44 and renders == ["after"]  # one render: every queued download copied its page

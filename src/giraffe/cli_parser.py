@@ -209,8 +209,8 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         source = run.add_mutually_exclusive_group()
         source.add_argument("--config", type=Path, help="YAML or JSON run configuration; - reads stdin")
         source.add_argument("--manifest", type=Path, help="Rerun the configuration in a saved report")
-        from_run = source.add_argument("--from", type=Path, dest="from_run", metavar="RUN_DIR",
-                                       help="Rerun a saved run folder's configuration")
+        from_run = source.add_argument("--from", type=Path, dest="from_run", metavar="RUN_DIR|REPORT",
+                                       help="Rerun the configuration saved in a run folder or a report JSON file")
         run.add_argument("--url", help="OpenAI-compatible origin, API base, or chat-completions URL")
         run.add_argument("--model", help="Model name served by the endpoint")
         run.add_argument("--api-key-env", help="Name of an environment variable containing the key")
@@ -293,8 +293,8 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
                     if action in group._group_actions:
                         group._group_actions.remove(action)
                 advanced._group_actions.append(action)
-        from_run.help = ("Rerun a saved run folder's configuration. Its targets (endpoint, model, key) come "
-                         "from the saved run; these flags override the rest: "
+        from_run.help = ("Rerun the configuration saved in a run folder or a report JSON file. Its targets "
+                         "(endpoint, model, key) come from the saved run; these flags override the rest: "
                          + ", ".join(from_overrides(run)))
     report = commands.add_parser("report", help="Print a saved or recovered run summary; optionally export HTML or CI artifacts",
                                  description="Print the verdict, request counts and check results for a saved or recovered run without sending model requests. Optionally export HTML or CI artifacts.")
@@ -328,13 +328,21 @@ def load_report(path: Path) -> RunReport:
         raise
 
 
+def saved_run_source(path: Path) -> Path:
+    """The file `--from PATH` reads: a report file itself, else the folder's report.json, else its run status
+    (a run that stopped before its report was saved still recorded its configuration)."""
+    if not path.is_dir():
+        return path
+    return path / "report.json" if (path / "report.json").is_file() else path / ".web.json"
+
+
 def saved_run_configuration(path: Path) -> dict:
-    """The configuration a saved run folder recorded, as the UI's Run again uses it."""
+    """The configuration a saved run folder or report file recorded, as the UI's Run again uses it."""
     if not path.exists():
-        raise ValueError(f"Run folder not found: {path}")
+        raise ValueError(f"Run folder or report file not found: {path}")
     directory = path if path.is_dir() else path.parent
-    report_path = path if path.is_file() else directory / "report.json"
-    if report_path.is_file():
+    report_path = saved_run_source(path)
+    if report_path != directory / ".web.json":
         try:
             config = load_report(report_path).manifest.get("config")
         except (ValidationError, ValueError) as error:

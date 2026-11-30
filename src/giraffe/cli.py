@@ -110,6 +110,21 @@ def _report_for_render(path: Path) -> RunReport:
         return recovered
 
 
+def _run_inputs(args: argparse.Namespace) -> dict[str, Path | None]:
+    """Every file a run reads its configuration or comparison from, by what it is."""
+    from giraffe.cli_parser import saved_run_source
+
+    def report_file(path: Path | None) -> Path | None:
+        return path / "report.json" if path is not None and path.is_dir() else path
+
+    config = getattr(args, "config", None)
+    from_run = getattr(args, "from_run", None)
+    return {"the --config file": None if config == Path("-") else config,
+            "the --manifest report": report_file(getattr(args, "manifest", None)),
+            "the --from report": saved_run_source(from_run) if from_run is not None else None,
+            "the --baseline report": report_file(getattr(args, "baseline", None))}
+
+
 def _saved_run_storage_limit(report) -> int:
     """The per-run storage limit a run was saved with (its manifest's storage record), else the default."""
     value = (report.manifest.get("storage") or {}).get("limit_bytes")
@@ -117,11 +132,11 @@ def _saved_run_storage_limit(report) -> int:
 
 
 def _write_report_html(directory: Path, *, max_run_storage: int, output: Path | None = None,
-                       source: Path | None = None, progress_at: float | None = None) -> tuple[Path | None, str | None]:
-    """Write report.html; Ctrl-C during the render skips only the page. Returns (path, warning).
+                       source: Path | None = None, chosen: bool = False, progress_at: float | None = None):
+    """Write report.html; Ctrl-C during the render skips only the page. Returns the writer's HTMLResult.
 
     ``progress_at``: seconds since the run started, for the "Writing report.html" stage line; no line when None."""
-    from giraffe.report_html import INTERRUPTED, HTMLInterrupted, html_warning, write_report_html
+    from giraffe.report_html import INTERRUPTED, HTMLInterrupted, HTMLResult, html_warning, write_report_html
 
     if progress_at is not None:
         from .terminal_summary import progress_line
@@ -138,13 +153,28 @@ def _write_report_html(directory: Path, *, max_run_storage: int, output: Path | 
                 previous[sig] = signal.signal(sig, stop)
             except ValueError:  # Not on the main thread: the render cannot be interrupted separately.
                 break
-        result = write_report_html(directory, max_run_storage=max_run_storage, output=output, source=source)
+        return write_report_html(directory, max_run_storage=max_run_storage, output=output, source=source,
+                                 chosen=chosen)
     except HTMLInterrupted:
-        return None, html_warning(INTERRUPTED, directory=directory)
+        warning = html_warning(INTERRUPTED, directory=directory)
+        return HTMLResult(INTERRUPTED, warning=warning, detail=warning)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-    return result.path, result.warning
+
+
+def _export_failure(result, destination: Path) -> str | None:
+    """Why an explicit `giraffe report --html` did not write its page (exit 4), naming the file; None when it
+    wrote it, or when the page was skipped or interrupted (a warning, not a failure)."""
+    from giraffe.report_html import DISCARDED, FAILED, REFUSED
+
+    if result.status == REFUSED:
+        return f"{result.detail}; pass a different --output."
+    if result.status not in {FAILED, DISCARDED}:
+        return None
+    error = result.error
+    reason = error.strerror if isinstance(error, OSError) and error.strerror else result.detail
+    return f"HTML report not written to {destination}: {reason}"
 
 
 async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool = False, quiet: bool = False,
@@ -661,32 +691,28 @@ def _main(argv: list[str] | None = None) -> int:
             report = _report_for_render(args.run_dir)
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
             html_path = None
-            from giraffe.report_html import companion_html, default_html_path, html_write_refusal, output_collision
+            from giraffe.report_html import companion_html, default_html_path, output_collision, record_html_warning
             source = args.run_dir / "report.json" if args.run_dir.is_dir() else args.run_dir
             destination = args.output or default_html_path(args.run_dir)
             if collision := output_collision({"--junit": args.junit, "--summary-md": args.summary_md,
-                                              "HTML": destination if args.html else None}, [source]):
+                                              "HTML": destination if args.html else None},
+                                             {"the report being read": source}):
                 raise ValueError(collision)
-            if args.html and (refusal := html_write_refusal(destination, args.run_dir, report.run_id,
-                                                            default=args.output is None)):
-                raise ValueError(refusal)
-            # A run recovered just now gets its page once, like every finished run, unless its
-            # report.html is not safe to replace: then the run records why the page was not written.
+            # A run recovered just now gets its page once, like every finished run; a page that is not
+            # written (its report.html not safe to replace, say) leaves the run a warning, as after a run.
             recovered_page = not args.html and getattr(report, "_recovered_now", False)
-            if recovered_page and (refusal := html_write_refusal(destination, args.run_dir, report.run_id, default=True)):
-                from giraffe.report_html import REFUSED, html_warning as page_warning, record_html_warning
-                recovered_page = False
-                warning = page_warning(REFUSED, directory=directory, detail=refusal.removesuffix(
-                    "; pass a different --output."))
-                _warn(warning)
-                record_html_warning(directory, warning)
             if args.html or recovered_page:
-                html_path, html_warning = _write_report_html(
+                result = _write_report_html(
                     directory, max_run_storage=_saved_run_storage_limit(report),
-                    output=destination if args.html else None,
+                    output=destination if args.html else None, chosen=args.output is not None,
                     source=args.run_dir if args.run_dir.is_file() else None)
-                if html_warning:
-                    _warn(html_warning)
+                html_path = result.path
+                if args.html and (not_written := _export_failure(result, destination)):
+                    raise ValueError(not_written)
+                if result.warning:
+                    _warn(result.warning)
+                    if recovered_page:
+                        record_html_warning(directory, result.warning)
                 elif args.html:
                     print(f"HTML: {html_path.resolve()}")
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
@@ -744,8 +770,6 @@ def _main(argv: list[str] | None = None) -> int:
         else:
             config = configuration(args)
             baseline = load_report(args.baseline) if args.baseline else None
-        if getattr(args, "save_config", None):
-            args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n")
         runs_root = getattr(args, "runs_dir", None) or Path("runs")
         directory = args.output or runs_root / datetime.now(timezone.utc).strftime(
             "%Y%m%dT%H%M%S.%fZ"
@@ -757,13 +781,15 @@ def _main(argv: list[str] | None = None) -> int:
         if directory.exists() and any(directory.iterdir()):
             raise ValueError(f"Output directory is not empty: {directory}; choose a new directory")
         from giraffe.report_html import output_collision
-        baseline_file = (args.baseline / "report.json" if args.baseline.is_dir() else args.baseline) \
-            if getattr(args, "baseline", None) else None
+        # Nothing this run writes may be a file it read: checked before any output is written.
         if collision := output_collision({"report JSON": directory / "report.json",
                                           "HTML": None if getattr(args, "no_html", False) else directory / "report.html",
                                           "--junit": getattr(args, "junit", None),
-                                          "--summary-md": getattr(args, "summary_md", None)}, [baseline_file]):
+                                          "--summary-md": getattr(args, "summary_md", None),
+                                          "--save-config": getattr(args, "save_config", None)}, _run_inputs(args)):
             raise ValueError(collision)
+        if getattr(args, "save_config", None):
+            args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n")
         from giraffe.storage import check_start
 
         check_start(directory.parent, _storage_limits(args))
@@ -992,10 +1018,11 @@ def _main(argv: list[str] | None = None) -> int:
                 warnings.append(warning)
                 _warn(warning)
             if not getattr(args, "no_html", False) and json_path.is_file() and not (directory / "summary.json").exists():
-                html_path, html_warning = _write_report_html(
+                page = _write_report_html(
                     directory, max_run_storage=args.max_run_storage,
                     progress_at=None if json_output or getattr(args, "quiet", False) else
                     (datetime.now(timezone.utc) - datetime.fromisoformat(started_at)).total_seconds())
+                html_path, html_warning = page.path, page.warning
                 if html_warning:
                     warnings.append(html_warning)
                     _warn(html_warning)
