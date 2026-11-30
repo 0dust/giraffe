@@ -68,7 +68,7 @@ def test_aggregate_progress_never_scans_request_evidence_and_counts_stay_whole_c
 (async()=>{
  const requests=new Proxy([],{get(){throw Error('must use aggregate without scanning requests');}});
  renderTests(requests,{live:true,conditions:[aggregate]});
- openConditionDialog([...conditionViews.keys()][0]);await settle();
+ openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();
  const dialog=$('#test-dialog');assert(dialog.open);assert.match(dialog.textContent,/RUNNING/);
  for(const label of ['Planned','Started','Running','Completed','Failed / timed out','Not started'])assert(dialog.textContent.includes(label));
  assert.equal($$('tbody tr',dialog).length,10);assert.match(dialog.textContent,/1–10 of 1,000 requests/);
@@ -81,17 +81,17 @@ def test_aggregate_progress_never_scans_request_evidence_and_counts_stay_whole_c
 def test_dialog_pagination_jump_sizes_filters_empty_state_and_validation():
     run_render_checks(DIALOG_SETUP+r"""
 (async()=>{
- openConditionDialog([...conditionViews.keys()][0]);await settle();
- click('last');await settle();assert.equal(conditionDialog.page,100);assert.match($('#test-dialog').textContent,/991–1,000 of 1,000 requests/);assert.equal($$('tbody tr').length,10);
- click('prev');await settle();assert.equal(conditionDialog.page,99);
- click('first');await settle();assert.equal(conditionDialog.page,1);
- const jump=$('#condition-page-number');jump.value='100';click('go');await settle();assert.equal(conditionDialog.page,100);
- jump.value='101';click('go');assert.match($('#condition-page-error').textContent,/Enter a page from 1 to 100/);assert.equal(conditionDialog.page,100);
- for(const size of [25,50,10]){jump.value='2';click('go');await settle();const select=$('#condition-page-size');select.value=String(size);handleConditionChange({target:select});await settle();assert.equal(conditionDialog.page,1);assert.equal(jump.value,'1','row-count reset updates the visible page');assert.equal($$('tbody tr').length,size);assert.match(calls.at(-1),new RegExp('page_size='+size));click('go');await settle();assert.equal(conditionDialog.validation,'');assert.equal(conditionDialog.page,1);}
+ openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();
+ click('last');await settle();assert.equal(runViewState.conditionDialog.page,100);assert.match($('#test-dialog').textContent,/991–1,000 of 1,000 requests/);assert.equal($$('tbody tr').length,10);
+ click('prev');await settle();assert.equal(runViewState.conditionDialog.page,99);
+ click('first');await settle();assert.equal(runViewState.conditionDialog.page,1);
+ const jump=$('#condition-page-number');jump.value='100';click('go');await settle();assert.equal(runViewState.conditionDialog.page,100);
+ jump.value='101';click('go');assert.match($('#condition-page-error').textContent,/Enter a page from 1 to 100/);assert.equal(runViewState.conditionDialog.page,100);
+ for(const size of [25,50,10]){jump.value='2';click('go');await settle();const select=$('#condition-page-size');select.value=String(size);handleConditionChange({target:select});await settle();assert.equal(runViewState.conditionDialog.page,1);assert.equal(jump.value,'1','row-count reset updates the visible page');assert.equal($$('tbody tr').length,size);assert.match(calls.at(-1),new RegExp('page_size='+size));click('go');await settle();assert.equal(runViewState.conditionDialog.validation,'');assert.equal(runViewState.conditionDialog.page,1);}
  jump.value='2';click('go');await settle();empty=true;const filter=$('#condition-filter');filter.value='failed';handleConditionChange({target:filter});await settle();
- assert.equal(conditionDialog.filter,'failed');assert.equal(conditionDialog.page,1);assert.equal(jump.value,'1','empty filter reset updates the visible page');click('go');await settle();assert.equal(conditionDialog.validation,'');assert.match($('#test-dialog').textContent,/No requests match this status/);assert.match($('#test-dialog').textContent,/0–0 of 0 requests/);assert.equal($$('[data-condition-request]').length,0);
+ assert.equal(runViewState.conditionDialog.filter,'failed');assert.equal(runViewState.conditionDialog.page,1);assert.equal(jump.value,'1','empty filter reset updates the visible page');click('go');await settle();assert.equal(runViewState.conditionDialog.validation,'');assert.match($('#test-dialog').textContent,/No requests match this status/);assert.match($('#test-dialog').textContent,/0–0 of 0 requests/);assert.equal($$('[data-condition-request]').length,0);
  assert.match($('#test-dialog').textContent,/1,000/,'whole-condition counts survive empty filter');
- jump.value='2';empty=false;filter.value='all';handleConditionChange({target:filter});await settle();assert.equal(jump.value,'1','restoring all statuses resets a dirty page');assert.equal(conditionDialog.page,1);assert.equal($$('tbody tr').length,10);
+ jump.value='2';empty=false;filter.value='all';handleConditionChange({target:filter});await settle();assert.equal(jump.value,'1','restoring all statuses resets a dirty page');assert.equal(runViewState.conditionDialog.page,1);assert.equal($$('tbody tr').length,10);
 })()
 """, dom=True)
 
@@ -99,17 +99,17 @@ def test_dialog_pagination_jump_sizes_filters_empty_state_and_validation():
 def test_dialog_live_updates_preserve_filter_size_focus_and_clamp_shrinking_page():
     run_render_checks(DIALOG_SETUP+r"""
 (async()=>{
- openConditionDialog([...conditionViews.keys()][0]);await settle();
+ openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();
  $('#condition-page-size').value='25';handleConditionChange({target:$('#condition-page-size')});await settle();
- $('#condition-filter').value='running';handleConditionChange({target:$('#condition-filter')});await settle();click('last');await settle();assert.equal(conditionDialog.page,40);
+ $('#condition-filter').value='running';handleConditionChange({target:$('#condition-filter')});await settle();click('last');await settle();assert.equal(runViewState.conditionDialog.page,40);
  const focused=$('#condition-page-number');focused.value='39';focused.focus({preventScroll:true});
  let release;const normal=api;api=path=>new Promise(resolve=>release=async()=>resolve(await normal(path)));
- const pending=refreshConditionDialog({force:true});draw();await refreshConditionDialog();assert.equal(focused.value,'39','pending live refresh preserves an unsubmitted edit');release();await pending;await settle();api=normal;assert.equal(focused.value,'39');assert.equal(conditionDialog.page,40);assert.equal(document.activeElement,focused);
+ const pending=refreshConditionDialog({force:true});draw();await refreshConditionDialog();assert.equal(focused.value,'39','pending live refresh preserves an unsubmitted edit');release();await pending;await settle();api=normal;assert.equal(focused.value,'39');assert.equal(runViewState.conditionDialog.page,40);assert.equal(document.activeElement,focused);
  remaining=27;aggregate={...aggregate,running:27,completed:973};draw();await refreshConditionDialog({force:true});
- assert.equal(conditionDialog.page,2);assert.equal(conditionDialog.size,25);assert.equal(conditionDialog.filter,'running');assert.equal(document.activeElement,focused);assert.equal(focused.value,'2');assert.match($('#test-dialog').textContent,/26–27 of 27 requests/);
+ assert.equal(runViewState.conditionDialog.page,2);assert.equal(runViewState.conditionDialog.size,25);assert.equal(runViewState.conditionDialog.filter,'running');assert.equal(document.activeElement,focused);assert.equal(focused.value,'2');assert.match($('#test-dialog').textContent,/26–27 of 27 requests/);
  assert.equal($$('tbody tr').length,2);assert.match($('#test-dialog').textContent,/973/);
  remaining=1000;await refreshConditionDialog({force:true});focused.value='40';click('go');await settle();document.body.focus({preventScroll:true});remaining=27;await refreshConditionDialog({force:true});
- assert.equal(conditionDialog.page,2);assert.equal(focused.value,'2','API clamping updates a blurred dirty page');click('go');await settle();assert.equal(conditionDialog.validation,'');assert.equal(conditionDialog.page,2);
+ assert.equal(runViewState.conditionDialog.page,2);assert.equal(focused.value,'2','API clamping updates a blurred dirty page');click('go');await settle();assert.equal(runViewState.conditionDialog.validation,'');assert.equal(runViewState.conditionDialog.page,2);
  closeConditionDialog();assert(!$('#test-dialog').open);assert.equal(document.activeElement,$('.condition-spot'));
 })()
 """, dom=True)
@@ -124,7 +124,10 @@ def test_dialog_keyboard_navigation_tooltips_request_evidence_and_escape_focus_r
  cells[0].focus({preventScroll:true});key(cells[0],'ArrowRight');assert.equal(document.activeElement,cells[1]);assert.equal(cells[1].getAttribute('tabindex'),'0');assert.equal(cells[0].getAttribute('tabindex'),'-1');
  assert.match($('title',cells[1]).textContent,/Concurrent load|Input|output|1,000/);
  key(cells[1],'Enter');await settle();assert($('#test-dialog').open);
- let request=null;openRequest=id=>request=id;handleConditionClick({target:$('[data-condition-request]')});assert.equal(request,'r1');assert($('#test-dialog').open);
+ if(!$('#request-dialog')){const dialog=document.createElement('dialog');dialog.setAttribute('id','request-dialog');document.body.insertBefore(dialog,null);}
+ let request=null;const loadRequest=runViewData.loadRequest;runViewData.loadRequest=id=>{request=id;return new Promise(()=>{});};
+ handleConditionClick({target:$('[data-condition-request]')});assert.equal(request,'r1');assert($('#test-dialog').open);assert($('#request-dialog').open);
+ $('#request-dialog').close();runViewData.loadRequest=loadRequest;
  key($('#condition-page-number'),'Escape');assert(!$('#test-dialog').open);assert.equal(document.activeElement,cells[1]);assert(prevented>=3);
 })()
 """, dom=True)
@@ -135,7 +138,7 @@ def test_saved_and_legacy_conditions_use_same_skin_without_promoting_finished_to
 const conditions=[{target:'local',condition:{id:'a',label:'Explicit pass',check:'buckets'},status:'finished',planned:32,started:32,completed:32,failed:0},{target:'local',condition:{id:'b',label:'Unscored',check:'buckets'},status:'finished',planned:null,started:32,completed:32,failed:0}];
 const saved=report([check('concurrency','fail',{metrics:{scenarios:{size_matrix:{id:'buckets',status:'fail',metrics:{buckets:{a:{status:'pass'}}}}}}})],{conditions});
 let html=renderTests([],{report:saved});const cells=html.match(/<g class="condition-spot[\s\S]*?<\/g>/g);assert.equal(cells.length,2);assert.match(cells[0],/request-spot pass/);assert.match(cells[1],/request-spot inconclusive/);
-assert.equal(conditionViews.get(JSON.stringify(['local','b'])).summary.planned,null);
+assert.equal(runViewState.conditionViews.get(JSON.stringify(['local','b'])).summary.planned,null);
 const legacy=[{id:'one',target:'local',scenario:'short',status:'completed'},{id:'two',target:'local',scenario:'short',status:'timeout'},{id:'three',target:'other',scenario:'short',status:'completed'}];
 html=renderTests(legacy,{report:report([],{requests:legacy})});assert.equal((html.match(/class="condition-spot /g)||[]).length,2);assert.match(html,/request-spot fail/);assert.match(html,/request-spot inconclusive/);
 assert.doesNotMatch(html,/test-condition|condition-requests/);
@@ -145,7 +148,7 @@ assert.doesNotMatch(html,/test-condition|condition-requests/);
 def test_partial_unknown_upper_bound_and_failed_counts_are_honest_in_dialog():
     run_render_checks(DIALOG_SETUP+r"""
 (async()=>{
- aggregate={...aggregate,aggregate_status:'stopped',status:'stopped',planned:32,planned_kind:'upper_bound',started:24,running:0,completed:24,failed:3,not_started:8,reasons:['sending window ended']};remaining=24;draw();openConditionDialog([...conditionViews.keys()][0]);await settle();
+ aggregate={...aggregate,aggregate_status:'stopped',status:'stopped',planned:32,planned_kind:'upper_bound',started:24,running:0,completed:24,failed:3,not_started:8,reasons:['sending window ended']};remaining=24;draw();openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();
  assert.match($('#test-dialog').textContent,/up to 32/);assert.match($('#test-dialog').textContent,/8 not sent: sending window ended/);assert.match($('#test-dialog').textContent,/STOPPED/);
  assert.match($('#test-dialog').innerHTML,/<dt>Completed<\/dt><dd>24<\/dd>/);assert.match($('#test-dialog').innerHTML,/<dt>Failed \/ timed out<\/dt><dd>3<\/dd>/);
  aggregate={...aggregate,planned:null,planned_kind:'unknown',not_started:null};draw();await refreshConditionDialog({force:true});assert.match($('#test-dialog').innerHTML,/<dt>Planned<\/dt><dd>—<\/dd>/);assert.match($('#test-dialog').innerHTML,/<dt>Not started<\/dt><dd>—<\/dd>/);
@@ -154,14 +157,14 @@ def test_partial_unknown_upper_bound_and_failed_counts_are_honest_in_dialog():
 def test_card_request_focus_does_not_pause_individual_request_mosaic_following():
     run_render_checks(r"""
 const records=[{slot:0,status:'completed'},{slot:240,status:'running'}];
-state.mosaicPage=0;state.mosaicFollow=true;state.mosaicAutoFocus=null;
+runViewState.mosaicPage=0;runViewState.mosaicFollow=true;runViewState.mosaicAutoFocus=null;
 document.activeElement={dataset:{liveSlot:'0'},closest:q=>q==='.condition-requests'?{}:null};
 renderMosaic(records,{live:true,budget:600});
-assert.equal(state.mosaicFollow,true);assert.equal(state.mosaicPage,1);
-state.mosaicPage=0;state.mosaicFollow=true;
+assert.equal(runViewState.mosaicFollow,true);assert.equal(runViewState.mosaicPage,1);
+runViewState.mosaicPage=0;runViewState.mosaicFollow=true;
 document.activeElement={dataset:{liveSlot:'0'},closest:q=>q==='.request-mosaic'?{}:null};
 renderMosaic(records,{live:true,budget:600});
-assert.equal(state.mosaicFollow,false);assert.equal(state.mosaicPage,0);
+assert.equal(runViewState.mosaicFollow,false);assert.equal(runViewState.mosaicPage,0);
 """)
 
 
@@ -187,7 +190,7 @@ for(const terminal of ['completed','failed','cancelled','interrupted','error']){
   assert.equal(document.body.getAnimations({subtree:true}).length,0);assert.equal(state.active,null);assert($('#active-run-link').hidden);assert.equal($('#active-run-link').innerHTML,'');assert.doesNotMatch(document.title,/In progress/);assert(!$('#request-dialog').open);
   renderDetail();assert.equal($$('.is-entering').length,0);
   // Fresh saved view, including malformed unfinished evidence.
-  state.enteredRun=null;state.mosaicAnimated=null;state.liveRendered=null;renderDetail();
+  runViewState.enteredRun=null;runViewState.mosaicAnimated=null;state.liveRendered=null;renderDetail();
   for(const name of ['running','queued','stopping','is-live','is-landing'])assert.equal($$('.'+name).length,0);
   renderDetail();assert.equal($$('.is-entering').length,0);
 }
@@ -253,11 +256,11 @@ def test_pending_dialog_fetches_are_bounded_and_stale_pages_do_not_overwrite_fil
 (async()=>{
  let release,pending=0,peak=0;const normal=api;
  api=async path=>{pending++;peak=Math.max(peak,pending);if(!release)await new Promise(resolve=>release=resolve);const result=await normal(path);pending--;return result;};
- openConditionDialog([...conditionViews.keys()][0]);assert.equal(pending,1);
+ openConditionDialog([...runViewState.conditionViews.keys()][0]);assert.equal(pending,1);
  $('#condition-filter').value='failed';handleConditionChange({target:$('#condition-filter')});
  $('#condition-page-size').value='50';handleConditionChange({target:$('#condition-page-size')});
  await refreshConditionDialog({force:true});assert.equal(pending,1);release();for(let i=0;i<12;i++)await settle();
- assert.equal(peak,1);assert.equal(conditionDialog.filter,'failed');assert.equal(conditionDialog.size,50);assert.match(calls.at(-1),/status=failed&page=1&page_size=50/);assert.equal(conditionDialog.payload.page_size,50);
+ assert.equal(peak,1);assert.equal(runViewState.conditionDialog.filter,'failed');assert.equal(runViewState.conditionDialog.size,50);assert.match(calls.at(-1),/status=failed&page=1&page_size=50/);assert.equal(runViewState.conditionDialog.payload.page_size,50);
 })()
 """, dom=True)
 
@@ -266,7 +269,7 @@ def test_nonstandard_filter_remains_selected_when_live_population_reaches_zero()
     run_render_checks(DIALOG_SETUP+r"""
 (async()=>{
  const normal=api;api=async path=>({...await normal(path),totals:{cancelled:remaining}});
- openConditionDialog([...conditionViews.keys()][0]);await settle();assert.match($('#condition-filter').textContent,/Cancelled/);
+ openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();assert.match($('#condition-filter').textContent,/Cancelled/);
  $('#condition-filter').value='cancelled';handleConditionChange({target:$('#condition-filter')});await settle();remaining=0;empty=true;await refreshConditionDialog({force:true});
  assert.equal($('#condition-filter').value,'cancelled');assert.match($('#condition-filter').textContent,/Cancelled/);assert.match($('#test-dialog').textContent,/No requests match this status/);
 })()

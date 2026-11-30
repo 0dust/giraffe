@@ -335,6 +335,7 @@ def fake_runner(monkeypatch):
 
 @pytest.mark.parametrize("path", [
     "/", "/static/index.html", "/static/styles.css", "/static/app.js", "/static/form-config.mjs",
+    "/static/run-view.mjs",
 ])
 async def test_frontend_assets_require_revalidation_without_losing_validators(tmp_path, path):
     async with browser(tmp_path) as client:
@@ -363,7 +364,8 @@ async def test_frontend_assets_require_revalidation_without_losing_validators(tm
 
 @pytest.mark.parametrize("path,expected_text", [
     ("/", "<title>Giraffe · Endpoint checks</title>"),
-    ("/static/app.js", "pass:'✓'"),
+    ("/static/app.js", "Go to…"),
+    ("/static/run-view.mjs", "pass:'✓'"),
 ])
 async def test_frontend_text_assets_use_utf8_with_a_non_utf8_locale(
     tmp_path, monkeypatch, path, expected_text,
@@ -395,13 +397,17 @@ async def test_frontend_entrypoints_and_module_dependency_have_versioned_content
         assert form_match
         form = await client.get(urljoin(str(app.url), form_match[1]))
         assert form.status_code == 200
+        view_match = re.search(r"from ['\"]([^'\"]+run-view\.mjs\?[^'\"]+)['\"];", app.text)
+        assert view_match
+        view = await client.get(urljoin(str(app.url), view_match[1]))
+        assert view.status_code == 200
         versions = [parse_qs(urlsplit(str(asset.url)).query).get("v", [None])[0]
-                    for asset in (app, style, form)]
+                    for asset in (app, style, form, view)]
         import hashlib
         from giraffe import __version__
         assert versions == [f"{__version__}-{hashlib.sha256(asset.content).hexdigest()[:16]}"
-                            for asset in (app, style, form)]
-        for asset in (app, style, form):
+                            for asset in (app, style, form, view)]
+        for asset in (app, style, form, view):
             assert asset.headers.get("cache-control") == "no-cache"
 
 

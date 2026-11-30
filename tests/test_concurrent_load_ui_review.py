@@ -157,12 +157,12 @@ def test_old_records_group_with_their_original_check_and_concurrency():
     run_render_checks(r'''
 const r={id:'old',target:'local',scenario:'bucket_c1_short_short',check_ids:['concurrency'],status:'completed',valid:true,elapsed_ms:10};
 assert.equal(conditionInfo(r).check,'concurrency');
-let html=renderTests([r]);let view=[...conditionViews.values()][0];
+let html=renderTests([r]);let view=[...runViewState.conditionViews.values()][0];
 assert.equal(view.checkName,'Concurrent load');assert.equal(view.description,'1 at once');
 assert.match(html,/aria-label="Condition #01 · Concurrent load · Short input \/ short output · 1 at once/);
 // Historical bucket ownership and concurrency survive without any condition summary.
 const bucket={...r,check_ids:['buckets']};
-html=renderTests([bucket]);view=[...conditionViews.values()][0];assert.equal(view.condition.check,'buckets');
+html=renderTests([bucket]);view=[...runViewState.conditionViews.values()][0];assert.equal(view.condition.check,'buckets');
 assert.equal(view.description,'1 at once');assert.match(html,/>1 test condition</);assert.doesNotMatch(html,/— at once|>1 tests</);
 html=renderTests([bucket,{...bucket,id:'old2',scenario:'bucket_c1_long_short'}]);assert.match(html,/>2 test conditions</);
 assert.equal((html.match(/class="condition-spot request-spot /g)||[]).length,2);

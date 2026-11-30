@@ -17,13 +17,14 @@ def test_restore_draft_normalizes_old_rate_threshold_without_losing_custom_value
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {sameConfig} from MODULE;
 const bootstrap={config_version:2,targets:[{name:'one'}],limits:{regression_percent:10}};
 let stored;
 const storage={getItem(){return stored},setItem(key,value){stored=value},removeItem(){stored=null}};
-const context={assert,structuredClone,sameConfig,sessionStorage:storage,
+const context={...appModules,assert,structuredClone,sameConfig,sessionStorage:storage,
  document:{querySelector(){return null},addEventListener(){}},window:{addEventListener(){}}};
-const source=fs.readFileSync(PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 await vm.runInNewContext(source+`
 (async()=>{
 state.bootstrap={config:{...bootstrap,limits:{...bootstrap.limits,regression_rate_points:5}},
@@ -56,10 +57,11 @@ def test_legacy_session_storage_draft_uses_the_config_io_boundary_before_restore
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 let stored=JSON.stringify({bootstrap:{concurrency:4},config:{targets:[{name:'one',model:'m'}],checks:['correctness'],concurrency:40}});
-const context={assert,structuredClone,sessionStorage:{getItem(){return stored},setItem(key,value){stored=value},removeItem(){throw Error('Legacy draft was discarded')}},
+const context={...appModules,assert,structuredClone,sessionStorage:{getItem(){return stored},setItem(key,value){stored=value},removeItem(){throw Error('Legacy draft was discarded')}},
  document:{querySelector(){return null},addEventListener(){}},window:{addEventListener(){}}};
-const source=fs.readFileSync(PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 await vm.runInNewContext(source+`
 (async()=>{
 state.bootstrap={config:{config_version:2,concurrency:null,max_requests:null,max_duration_seconds:null}};

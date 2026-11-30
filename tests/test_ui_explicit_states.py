@@ -143,16 +143,16 @@ def test_new_performance_load_clears_error_but_dropped_load_keeps_it():
   renderDetail();
   api=async()=>{throw Error('Old performance failure');};
   await loadPerformance({force:true});
-  assert.equal(reportView.error,'Old performance failure');assert.equal(reportView.pending,false);
+  assert.equal(runViewState.reportView.error,'Old performance failure');assert.equal(runViewState.reportView.pending,false);
   assert(document.querySelector('#report-performance').textContent.includes('Old performance failure'));
-  await loadPerformance();assert.equal(reportView.error,'Old performance failure');
-  reportView.target='other-target';reportView.window='other-window';
+  await loadPerformance();assert.equal(runViewState.reportView.error,'Old performance failure');
+  runViewState.reportView.target='other-target';runViewState.reportView.window='other-window';
   let resolve;api=()=>new Promise(done=>{resolve=done;});
   const pending=loadPerformance({force:true});
-  assert.equal(reportView.pending,true);assert.equal(reportView.error,'');
+  assert.equal(runViewState.reportView.pending,true);assert.equal(runViewState.reportView.error,'');
   assert(!renderPerformance().includes('Old performance failure'));
   assert(!document.querySelector('#report-performance').textContent.includes('Old performance failure'));
-  resolve({targets:[]});await pending;assert.equal(reportView.pending,false);
+  resolve({targets:[]});await pending;assert.equal(runViewState.reportView.pending,false);
 """)
 
 
@@ -166,8 +166,8 @@ await page.run(`
   state.detail={id:'saved',state:transition==='terminal'?'running':'completed'};
   syncReportView();
   let finishOld;api=()=>new Promise(resolve=>{finishOld=resolve;});
-  const old=loadPerformance({force:true}),sequence=reportView.sequence;
-  assert.equal(reportView.pending,true);
+  const old=loadPerformance({force:true}),sequence=runViewState.reportView.sequence;
+  assert.equal(runViewState.reportView.pending,true);
   if(transition==='run'){
     state.detail={id:'different',state:'completed'};syncReportView();
   }else if(transition==='terminal'){
@@ -182,13 +182,13 @@ await page.run(`
     await compareSavedRun({preventDefault(){},target:{dataset:{runId:'saved'},querySelector:()=>button}});
     assert.equal(pendingComparisons.size,0);assert.equal(button.disabled,false);
   }
-  assert(reportView.sequence>sequence);assert.equal(reportView.pending,false);
+  assert(runViewState.reportView.sequence>sequence);assert.equal(runViewState.reportView.pending,false);
   let finishNew;api=()=>new Promise(resolve=>{finishNew=resolve;});
-  const fresh=loadPerformance({force:true});assert.equal(reportView.pending,true);
+  const fresh=loadPerformance({force:true});assert.equal(runViewState.reportView.pending,true);
   finishOld({targets:[{name:'obsolete'}]});await old;
-  assert.equal(reportView.pending,true);assert.equal(reportView.performance,null);
+  assert.equal(runViewState.reportView.pending,true);assert.equal(runViewState.reportView.performance,null);
   const result={targets:[]};finishNew(result);await fresh;
-  assert.equal(reportView.pending,false);assert.equal(reportView.performance,result);
+  assert.equal(runViewState.reportView.pending,false);assert.equal(runViewState.reportView.performance,result);
 })()
 `);
 """.replace('SUPERSEDE', supersede))

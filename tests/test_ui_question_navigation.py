@@ -33,7 +33,7 @@ def navigation_browser(body, config=None):
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from FORM_PATH;
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {browserDOM} from DOM_PATH;
 const listeners={},windowListeners={},timers=[],requests=[],messages=[],scrolls=[];
 const document=browserDOM(listeners),proto=Object.getPrototypeOf(document.body);
@@ -81,12 +81,12 @@ class NativeFormData extends FormData {
 const window={innerWidth:1280,innerHeight:800,scrollY:0,scrollX:0,
  addEventListener:(kind,fn)=>windowListeners[kind]=fn,matchMedia:()=>({matches:true}),
  scrollTo(x,y){const top=typeof x==='object'?x.top:y;this.scrollY=top??0;scrolls.push(this.scrollY);}};
-const context={assert,structuredClone,...formConfig,document,window,listeners,windowListeners,timers,requests,messages,scrolls,
+const context={assert,structuredClone,...appModules,document,window,listeners,windowListeners,timers,requests,messages,scrolls,
  FormData:NativeFormData,AbortController,URL,console,location:{hash:'#new'},
  requestAnimationFrame:fn=>fn(),cancelAnimationFrame(){},setTimeout(fn){timers.push(fn);return timers.length;},clearTimeout(){},
  fetch:()=>{throw Error('No real network requests are permitted in this fixture');}};
 context.bootstrap=BOOTSTRAP;context.config=CONFIG;
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 await vm.runInNewContext(source+`
 state.bootstrap=bootstrap;state.bootstrap.config=config;state.config=structuredClone(config);
 state.setupStep=2;state.openTest='correctness';state.showAvailableTests=true;

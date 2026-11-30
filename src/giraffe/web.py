@@ -2956,11 +2956,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         digest = hashlib.sha256(content if content is not None else (static / name).read_bytes()).hexdigest()[:16]
         return f"/static/{name}?v={__version__}-{digest}"
 
+    app_modules = ("form-config.mjs", "run-view.mjs")
+
     def app_script() -> bytes:
-        # Version the module dependency too; hash these served bytes for the entry URL.
+        # Version the module dependencies too; hash these served bytes for the entry URL.
         content = (static / "app.js").read_text(encoding="utf-8")
-        dependency = asset_url("form-config.mjs").removeprefix("/static/")
-        return re.sub(r"\./form-config\.mjs(?:\?[^']*)?", f"./{dependency}", content, count=1).encode()
+        for module in app_modules:
+            dependency = asset_url(module).removeprefix("/static/")
+            content = re.sub(rf"\./{re.escape(module)}(?:\?[^']*)?", f"./{dependency}", content, count=1)
+        return content.encode()
 
     static_files = StaticFiles(directory=static, check_dir=False)
 
@@ -2979,7 +2983,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.api_route("/static/app.js", methods=["GET", "HEAD"])
     def application_script(request: Request):
-        return versioned_response(app_script(), "text/javascript", request, ("app.js", "form-config.mjs"))
+        return versioned_response(app_script(), "text/javascript", request, ("app.js", *app_modules))
 
     app.mount("/static", static_files, name="static")
 
@@ -3000,6 +3004,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             url = asset_url(name, app_script() if name == "app.js" else None)
             content = content.replace(f'"/static/{name}"', f'"{url}"')
         return versioned_response(content.encode(), "text/html", request,
-                                  ("index.html", "boot.js", "styles.css", "app.js", "form-config.mjs"))
+                                  ("index.html", "boot.js", "styles.css", "app.js", *app_modules))
 
     return app
