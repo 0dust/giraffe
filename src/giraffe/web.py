@@ -30,7 +30,7 @@ from copy import deepcopy
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from email.utils import formatdate
-from functools import lru_cache
+from functools import lru_cache, partial
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from typing import Annotated, Literal
@@ -46,7 +46,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, Redirec
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
-from anyio import CancelScope
+from anyio import CancelScope, from_thread
 from pydantic import Field, ValidationError, WrapValidator
 
 from . import states
@@ -84,7 +84,7 @@ from giraffe import report_html, run_wire
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
                              is_giraffe_run, remove_abandoned_pages, run_alive, set_kept, storage_summary, update_metadata,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
-                             run_folder_lock, run_folder_lock_async)
+                             run_folder_lock, take_run_folder_lock)
 
 
 logger = logging.getLogger(__name__)
@@ -691,7 +691,8 @@ def _validated_plan(config: RunConfig | ConfigDraft, *, pack_details: dict | Non
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0," + str(MAX_WEB_IDENTIFIER_CHARS - 1) + r"}\Z")
 _SHUTDOWN_SECONDS = 5
-# On shutdown, report.html renders still running after this are stopped.
+# On shutdown, report.html renders still running after this are stopped, and from then on no folder
+# operation waits for a run folder's lock another holder has (see _FolderOperations).
 _SHUTDOWN_RENDER_SECONDS = 10
 # `giraffe ui` stops waiting for in-flight HTTP requests (a report.html download rendering, say) after this;
 # shutdown then stops their renders.
@@ -873,6 +874,117 @@ async def _finish_shielded(task):
     return result, cancelled
 
 
+class _FolderOperations:
+    """I3: every UI write in a run folder under its .report.lock is one operation, and the server owns it.
+
+    An operation is a task of this registry, never of the request that asked for it. In order it waits for
+    the folder's lock on the event loop (no worker thread waits), runs its writer in a worker thread holding
+    the lock, publishes or discards the page it prepared, and releases the lock in its own `finally`, only
+    once that worker returned. The caller awaits the result shielded: cancelling the request neither
+    cancels nor splits the operation (the caller re-raises its cancellation once the operation finished).
+
+    A lock file that cannot be opened or locked (an OSError such as ENOSPC) does not stop the operation: the
+    writer's own `run_folder_lock` raises it (storage.FolderLock), so each writer handles it exactly as a
+    failed write of its own.
+
+    Shutdown (`stop`, then `drain`): `grace` seconds after shutdown started, an operation waiting for a
+    lock another holder has stops waiting, and from then on none waits: a page records that report.html was
+    not written (interrupted); a JSON write is cancelled. An operation whose worker runs is awaited: the
+    render child is stopped at shutdown and JSON writes are short.
+    """
+
+    def __init__(self):
+        self._tasks: set[asyncio.Task] = set()
+        self._stopping = asyncio.Event()
+        self._timer: asyncio.TimerHandle | None = None
+
+    async def write(self, directory: Path, write, *, wait: bool = True):
+        """`write()` in a worker thread holding the folder's lock; its result. FolderBusy when `wait` is off
+        and another holder has the lock (nothing is written)."""
+        return await self._owned(self._write(directory, write, wait))
+
+    async def page(self, directory: Path, admission: asyncio.Semaphore, **options) -> report_html.HTMLResult:
+        """report.html for a run folder: render admission, then the render in a worker thread (no lock), then
+        the folder's lock and the replacement in a worker thread. Admission is kept through the replacement,
+        so a download admitted next finds the published page."""
+        return await self._owned(self._page(directory, admission, options))
+
+    @property
+    def tasks(self) -> set[asyncio.Task]:
+        return set(self._tasks)
+
+    def stop(self, grace: float) -> None:
+        """Shutdown started: lock waits end `grace` seconds from now."""
+        if self._timer is None and not self._stopping.is_set():
+            self._timer = asyncio.get_running_loop().call_later(grace, self._stopping.set)
+
+    async def drain(self) -> None:
+        """Every operation finished (bounded once `stop` was called)."""
+        while self._tasks:
+            await asyncio.wait(set(self._tasks))
+        if self._timer is not None:
+            self._timer.cancel()
+        self._stopping.set()
+
+    async def _owned(self, operation):
+        task = asyncio.create_task(operation)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        result, cancelled = await _finish_shielded(task)
+        if cancelled is not None:
+            raise cancelled
+        return result
+
+    async def _write(self, directory, write, wait):
+        lock = await self._lock(directory, wait)
+        if lock is None:
+            raise asyncio.CancelledError("the UI server stopped before the folder's lock was free")
+        with lock:
+            return await self._worker(write)
+
+    async def _page(self, directory, admission, options):
+        async with admission:
+            prepared = await self._worker(report_html.prepare_report_html, directory, **options)
+            if isinstance(prepared, report_html.HTMLResult):
+                return prepared
+            try:
+                lock = await self._lock(directory, True) if prepared.in_folder else nullcontext()
+                if lock is None:
+                    return report_html.HTMLResult(report_html.INTERRUPTED, detail="interrupted", warning=(
+                        report_html.html_warning(report_html.INTERRUPTED, directory=directory)))
+                with lock:
+                    try:
+                        return await self._worker(prepared.publish)
+                    finally:
+                        prepared.discard()
+            finally:
+                prepared.discard()
+
+    async def _lock(self, directory, wait):
+        """The folder's lock, waited for on the event loop; None once shutdown's grace period ended while
+        another holder has it. FolderBusy when `wait` is off and another holder has it."""
+        delay = 0.002
+        while (lock := take_run_folder_lock(directory)) is None:
+            if not wait:
+                raise FolderBusy(f"{directory} is locked by another writer")
+            if self._stopping.is_set():
+                return None
+            try:
+                await asyncio.wait_for(self._stopping.wait(), delay)
+            except TimeoutError:
+                pass
+            delay = min(delay * 2, 0.05)
+        return lock
+
+    @staticmethod
+    async def _worker(function, *args, **kwargs):
+        """`function` in a worker thread; a cancellation is delivered only once it returned."""
+        result, cancelled = await _finish_shielded(asyncio.create_task(run_in_threadpool(function, *args, **kwargs)))
+        if cancelled is not None:
+            raise cancelled
+        return result
+
+
 class _PageNotGenerated(Exception):
     """A download could not produce report.html; the message is its one-line reason."""
 
@@ -1032,21 +1144,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     # thread: queued renders wait without one, and at most CONCURRENT_RENDERS render at once.
     render_admission = asyncio.Semaphore(report_html.CONCURRENT_RENDERS)
 
+    # Every write under a run folder's .report.lock (a run's final report, recovery, a comparison, a page).
+    folder_operations = _FolderOperations()
+
     async def write_page(directory: Path, **options) -> report_html.HTMLResult:
-        """report.html for a run folder, with no worker thread ever waiting: render admission and then the
-        folder's lock are awaited on the event loop; worker threads only render and then replace the page."""
-        # Admission is kept through the replacement, so a download admitted next finds the published page.
-        async with render_admission:
-            prepared = await run_in_threadpool(report_html.prepare_report_html, directory, **options)
-            if isinstance(prepared, report_html.HTMLResult):
-                return prepared
-            try:
-                async with run_folder_lock_async(directory) if prepared.in_folder else nullcontext():
-                    return await run_in_threadpool(prepared.publish)
-            except (FileNotFoundError, NotADirectoryError):
-                return report_html.HTMLResult(report_html.DISCARDED, detail=report_html.CHANGED)  # The run is gone.
-            finally:
-                prepared.discard()
+        """report.html for a run folder, as one operation of the server (see _FolderOperations)."""
+        return await folder_operations.page(directory, render_admission, **options)
     # Starts that have been admitted to the queue for start_lock (waiting or
     # holding it). Reserved before awaiting the lock so a later probe cannot
     # overtake an earlier start while cleanup or comparison holds the lock.
@@ -1503,10 +1606,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     if recovery_pause.is_set():
                         return True
                     if recovered is not None:
-                        # Never waits in this worker thread: a folder another writer holds is recovered
+                        # A folder operation that never waits: a folder another writer holds is recovered
                         # on the next pass (retry_recovery), with nothing saved and no attempt counted.
-                        with run_folder_lock(directory, blocking=False):
-                            write_report(recovered, directory, max_run_storage=max_run_storage)
+                        write = partial(write_report, recovered, directory, max_run_storage=max_run_storage)
+                        from_thread.run(partial(folder_operations.write, directory, write, wait=False))
                         meta.update(run_id=recovered.run_id, error=recovered.abort_reason,
                                     **finished_fields(cause_of(recovered), recovered.abort_reason))
                         recovered_html = True
@@ -1607,9 +1710,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal page_renders, render_admission
+        nonlocal page_renders, render_admission, folder_operations
         page_renders = report_html.ChildRenders()  # The previous lifespan's renders were stopped.
         render_admission = asyncio.Semaphore(report_html.CONCURRENT_RENDERS)  # for this lifespan's loop
+        folder_operations = _FolderOperations()  # The previous lifespan's operations were drained.
         await run_in_threadpool(remove_abandoned_pages, root)
         pending = await run_in_threadpool(recover_interrupted)
         write_recovered_pages()
@@ -1617,6 +1721,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         try:
             yield
         finally:
+            # From the end of the grace period no folder operation waits for a lock another holder has.
+            folder_operations.stop(_SHUTDOWN_RENDER_SECONDS)
+            recovery_pause.set()  # Recovery stops at its next folder or journal line.
             recovery.cancel()
             await asyncio.gather(recovery, return_exceptions=True)
             if active:
@@ -1644,13 +1751,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         pass
                     except Exception:
                         logger.exception("Run finalization failed during shutdown for %s", job["id"])
-            if html_tasks:
-                # Pages being written get a short grace period; then their renders stop
-                # and each run records why its page was not written.
-                await asyncio.wait(set(html_tasks), timeout=_SHUTDOWN_RENDER_SECONDS)
+            if pending := set(html_tasks) | folder_operations.tasks:
+                # Pages being written (and other folder operations) get a short grace period; then their
+                # renders stop and each run records why its page was not written.
+                await asyncio.wait(pending, timeout=_SHUTDOWN_RENDER_SECONDS)
             page_renders.stop()
             if html_tasks:
                 await asyncio.gather(*html_tasks, return_exceptions=True)
+            await folder_operations.drain()  # Requests' operations too: a comparison, its page.
             await run_in_threadpool(run_loop.close)
             await run_in_threadpool(report_process.close)
 
@@ -2109,9 +2217,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 refresh_saved_observations(report)
                 condition_rows = list(job["conditions"].values())
                 export_error_id = uuid.uuid4().hex[:8]
-                # write_report's folder lock is awaited on the event loop, never in a worker thread.
-                async with run_folder_lock_async(job["directory"], missing_ok=True):
-                    meta.update(await run_in_threadpool(export, report))
+                # export's write_report runs as a folder operation; a lock that cannot be taken is its failure.
+                meta.update(await folder_operations.write(job["directory"], partial(export, report)))
 
             worker = job["worker"]
             worker.operation = measured
@@ -2698,18 +2805,33 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if reference is None:
                 raise HTTPException(404, "Unknown saved baseline")
             directory = _directory(root, identifier)
-            current = _report(directory / "report.json")
+            path = directory / "report.json"
+            def revision_of():  # report.json is only ever replaced by rename (a baseline's link changes ctime)
+                return _file_revision(path)[:3]
+            try:
+                revision = revision_of()  # before reading: a later replacement is never overwritten
+            except OSError:
+                revision = None
+            current = _report(path)
             baseline = _report(_directory(baseline_root, body.baseline_id) / "report.json")
             if current.run_id == baseline.run_id:
                 raise HTTPException(422, "Choose a baseline from a different run")
             report = await run_in_threadpool(compare_baseline, current, baseline)
             report.baseline.update(saved_baseline_id=body.baseline_id, saved_baseline_name=reference["name"])
+
+            def save():
+                # Under the operation's lock: a report.json another writer saved meanwhile is never replaced.
+                with run_folder_lock(directory):
+                    if revision_of() != revision:
+                        return False
+                    write_comparison_report(report, directory, max_run_storage=max_run_storage)
+                    return True
             try:
-                # The folder's lock is awaited here, on the event loop, never in a worker thread.
-                async with run_folder_lock_async(directory):
-                    await run_in_threadpool(write_comparison_report, report, directory, max_run_storage=max_run_storage)
+                saved = await folder_operations.write(directory, save)
             except OSError:
                 raise HTTPException(507, "Comparison could not be saved. Check storage limits and write permissions.") from None
+            if not saved:
+                raise HTTPException(409, "The report changed while it was compared; compare again")
         result = await write_page(directory, max_run_storage=max_run_storage, render=page_renders.render)
         await run_in_threadpool(report_html.record_html_warning, directory, result.warning)
         return {"id": identifier, "baseline_id": body.baseline_id,
