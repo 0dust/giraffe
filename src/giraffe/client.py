@@ -689,6 +689,11 @@ class LLMClient:
                 "No qualifying streamed generated-content event was observed." if stream else
                 "Non-streamed replies do not provide first-token arrival timing."),
         )
+
+        def unsent(record: RequestRecord) -> RequestRecord:
+            # Every exit before transport records how long local preparation took.
+            record.client_preparation_ms = (time.perf_counter() - preparation_start) * 1000
+            return record
         selected_headers = None
         attribution = spec.identity is not None and "gateway_attribution" in spec.check_ids
         access_probe = spec.identity is not None and "gateway_access" in spec.check_ids
@@ -701,13 +706,13 @@ class LLMClient:
                 selected_headers = identity_headers(self.target, spec.identity)
             except ValueError:
                 record.error = "Test identity credentials are unavailable."
-                return record
+                return unsent(record)
             if access_probe:
                 from .gateway_access import IDENTITY_CHANGED, credential_digest, denial_kind, routing_issue
 
                 if credential_digest(selected_headers) != spec._gateway_access_credential_digest:
                     record.error = IDENTITY_CHANGED
-                    return record
+                    return unsent(record)
             if attribution:
                 from .identities import litellm_key_fingerprint
 
@@ -1488,7 +1493,7 @@ class LLMClient:
             if transport_started:
                 record.elapsed_ms = (now - start) * 1000
             else:
-                record.client_preparation_ms = (now - preparation_start) * 1000
+                unsent(record)
             record.output_chars = len(record.output)
             record.tool_calls = [tool_parts[index] for index in sorted(tool_parts)]
             # Answer timing excludes inline reasoning and counts network reads,
@@ -1503,7 +1508,8 @@ class LLMClient:
                     and record.completion_tokens != 0)
                     or (previous_reasoning and record.reasoning_tokens is None)):
                 record.output_tokens = None
-            record.reasoning_stripped = record.reasoning_stripped or stripped
+            if stripped:
+                record.reasoning_stripped = True
             reasoning_spans = _reasoning_spans(spans, len(record.output))
             reasoning_output = _mask_reasoning_tags(record.output) if stripped else ""
             # Inline reasoning is known only once all fragments/tags have been

@@ -402,10 +402,12 @@ async def test_arrivals_dispatch_wait_tolerance(threshold,wait,achieved):
     assert p['groups'][0]['dispatch_delay_ms']['median'] == wait
 
 
-@pytest.mark.parametrize('tokens,stream,missing', [(1, True, False), (2, True, False),
-    (3, True, True), (None, True, True), (2, False, True)])
-def test_single_chunk_gap_is_inapplicable_only_for_known_short_stream(tokens, stream, missing):
-    response = record(fixture(), '4', stream=stream, answer_chunks=1,
+@pytest.mark.parametrize('tokens,stream,reads,missing', [(1, True, 1, False), (2, True, 1, False),
+    (3, True, 1, True), (None, True, 1, True), (2, False, 1, True),
+    # Unrecorded reads: one token cannot span two reads; two tokens might have.
+    (1, True, None, False), (2, True, None, True)])
+def test_single_chunk_gap_is_inapplicable_only_for_known_short_stream(tokens, stream, reads, missing):
+    response = record(fixture(), '4', stream=stream, answer_chunks=1, answer_reads=reads,
                       completion_tokens=tokens, max_stream_gap_ms=None)
     assert ('stream_gap_ms' in runner._missing_timing([response], Limits(stream_gap_ms=50))) is missing
 

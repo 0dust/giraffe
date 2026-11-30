@@ -3,7 +3,7 @@ import json
 import pytest
 
 from giraffe.fixtures import FIXTURE_VERSION, builtin_fixtures, load_custom_fixtures, score_response
-from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
+from giraffe.models import EMPTY_RESPONSE_EVIDENCE, RequestRecord, RequestSpec, RunConfig, Target
 
 
 def config(**overrides):
@@ -16,7 +16,8 @@ def record(spec, output, **overrides):
         check_ids=spec.check_ids, started_at="2026-10-04T00:00:00Z", status="completed",
         valid=True, output=output,
     )
-    return RequestRecord(**(values | overrides))
+    # Models a live client record, which always records response evidence.
+    return RequestRecord(**(dict(EMPTY_RESPONSE_EVIDENCE) | values | overrides))
 
 
 def custom_file(tmp_path, value):

@@ -31,7 +31,7 @@ def test_inline_reasoning_is_removed_before_all_text_scoring(tag, scorer, expect
     assert scored.score is True
     assert scored.reasoning_stripped is True
     assert scored.output == original.output and scored.reasoning == original.reasoning
-    assert original.score is None and original.reasoning_stripped is None
+    assert original.score is None and original.reasoning_stripped is False
 
 
 @pytest.mark.parametrize("scorer,expected,answer", [

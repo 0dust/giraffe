@@ -3343,7 +3343,7 @@ def _session_performance_html(data: dict[str, Any]) -> str:
                 f'{_number(data["mean_user_generation_tokens_per_second"])} tok/s</strong> '
                 f'({_e(data["users_with_measured_generation"])} measured users). '
                 f'{_e(data["completed_conversations"])} / {_e(data["planned_conversations"])} '
-                f'conversations completed; {_e(data["achieved_request_overlap"])} / '
+                f'conversations completed; {_e("Not recorded" if data.get("achieved_request_overlap") is None else data["achieved_request_overlap"])} / '
                 f'{_e(data["configured_concurrency"])} concurrent requests observed/configured.</p>'
                 f'<p class="muted">{_e(data["interpretation"])}</p>')
     if data.get("sampling"):

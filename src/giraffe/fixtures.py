@@ -705,7 +705,7 @@ REFUSAL_SCORE_MESSAGE = "Model refused the request."
 
 
 def is_refusal(record: RequestRecord, answer: str) -> bool:
-    return record.refused or bool(_REFUSAL_OPENING.match(answer))
+    return record.refused is True or bool(_REFUSAL_OPENING.match(answer))
 
 
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
@@ -741,7 +741,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
     # Judge rubrics decide whether a refusal is acceptable.
-    if record.refused and spec.scorer != "judge":
+    if record.refused is True and spec.scorer != "judge":
         return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})
     if spec.scorer == "label":
         if is_refusal(record, answer):

@@ -585,7 +585,9 @@ def _track_live_request(job: dict, event: dict, max_requests: int | None, *, sou
                    "scenario": event.get("scenario"), "condition_id": event.get("condition_id"),
                    "fixture_id": event.get("fixture_id")}
     elif event.get("request"):
-        request = {**event["request"], "slot": slot, "intentional": event.get("intentional")}
+        # A top-level intentional wins; otherwise keep the request's own (or unrecorded) value.
+        request = {**event["request"], "slot": slot, "intentional": event["intentional"] if "intentional" in event
+                   else event["request"].get("intentional")}
     else:
         return
     if isinstance(event.get("user"), dict):

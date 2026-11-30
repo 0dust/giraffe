@@ -3411,7 +3411,12 @@ class RequestRecord(PersistedModel):
 
     @property
     def stream_gap_applicable(self) -> bool:
-        return not (self.stream and self.answer_reads is not None and self.answer_reads <= 1 and self.completion_tokens in (1, 2))
+        if not self.stream or self.completion_tokens not in (1, 2):
+            return True
+        if self.answer_reads is None:
+            # One token cannot span two reads; two unrecorded reads stay unproven.
+            return self.completion_tokens != 1
+        return self.answer_reads > 1
 
     @property
     def measured_stream_gap(self) -> bool:

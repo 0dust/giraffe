@@ -409,7 +409,7 @@ async def test_legacy_sse_counts_are_not_network_read_evidence():
         check_ids=["generation"], started_at="now", status="completed", valid=True,
         output="abcd", output_tokens=4, completion_tokens=4, answer_chunks=4,
         first_output_ms=500, last_output_ms=750, max_stream_gap_ms=0)
-    assert record.answer_reads == 0 and record.generation_tokens_per_second is None
+    assert record.answer_reads is None and record.generation_tokens_per_second is None
     assert runner._missing_timing([record], Limits(stream_gap_ms=20)) == ["stream_gap_ms"]
 
 

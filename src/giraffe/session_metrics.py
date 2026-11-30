@@ -64,10 +64,12 @@ def performance(observation, records, stats):
             turns.append(dict(_summary([r for r in selected if r.workload.get("turn_id", 0) == turn], stats),
                               task_type=task_type, mode=mode, turn=turn + 1))
     result = _summary(records, stats)
+    overlaps = [r.overlap for r in records if r.overlap is not None]
     result.update(
         kind=observation.get("kind", "correctness"),
         configured_concurrency=observation.get("configured_concurrency"),
-        achieved_request_overlap=max((r.overlap for r in records if r.overlap is not None), default=0),
+        # None when records exist but none recorded overlap (older reports).
+        achieved_request_overlap=max(overlaps) if overlaps else (None if records else 0),
         planned_conversations=observation.get("planned_sessions", len(sessions)),
         started_conversations=len(sessions),
         completed_conversations=sum(row["conversation_completed"] for row in users),

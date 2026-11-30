@@ -109,7 +109,9 @@ async def judge_records(
         if record.fixture_id not in by_id or not record.valid or record.status != "completed":
             continue
         answer, stripped, _ = final_answer(record.output)
-        record.reasoning_stripped = record.reasoning_stripped or stripped
+        if stripped:
+            # Never turn an unrecorded (None) value into an observed False.
+            record.reasoning_stripped = True
         reason = (REASONING_WITHOUT_ANSWER if stripped and not answer.strip() else
                   TRUNCATED_ANSWER if record.finish_reason == "length" else None)
         if reason:

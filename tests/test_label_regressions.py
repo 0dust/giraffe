@@ -7,7 +7,7 @@ import json
 import pytest
 
 from giraffe.conditions import condition_for
-from giraffe.models import RequestRecord, RequestSpec
+from giraffe.models import EMPTY_RESPONSE_EVIDENCE, RequestRecord, RequestSpec
 from giraffe.runner import _Run
 from giraffe.workloads import spec
 from tests.test_condition_tracking import configuration
@@ -18,7 +18,7 @@ class RecordingClient:
     async def execute(self, request, first_output_event=None):
         return RequestRecord(id="request", target="local", fixture_id=request.fixture_id,
             scenario=request.scenario, check_ids=request.check_ids, started_at="",
-            status="completed", valid=True, input_chars=request.input_chars)
+            status="completed", valid=True, input_chars=request.input_chars, **EMPTY_RESPONSE_EVIDENCE)
 
 
 async def test_plain_requests_keep_empty_workloads_and_live_record_contract():
