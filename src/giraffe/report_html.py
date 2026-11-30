@@ -30,6 +30,7 @@ import os
 import re
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -69,10 +70,41 @@ def default_html_path(source: Path) -> Path:
     return source.parent / ("report.html" if source.name == "report.json" else f"{source.name}.report.html")
 
 
-def html_run_id(path: Path) -> str | None:
-    """The run id a Giraffe HTML report was rendered from; ``None`` when ``path`` is not one."""
+def _open_regular(path: Path):
+    """`path` opened for reading only when it is itself a regular file: never through a symbolic link (dangling
+    or not), and never a directory or other special file; ``None`` otherwise. Every check of a destination or a
+    page reads through this, so a path is judged by what it is, not by what it points to."""
     try:
-        with path.open("rb") as handle:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            return None
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _is_symlink(path: Path) -> bool:
+    """Whether the destination itself is a symbolic link, dangling or not (lstat; never follows it)."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def html_run_id(path: Path) -> str | None:
+    """The run id a Giraffe HTML report was rendered from; ``None`` when ``path`` is not one (a symbolic link
+    never is one, whatever it points to)."""
+    handle = _open_regular(path)
+    if handle is None:
+        return None
+    try:
+        with handle:
             head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
     except OSError:
         return None
@@ -96,13 +128,17 @@ def html_write_refusal(destination: Path, source: Path, run_id: str | None, *, d
     (``run_id``; ``None`` before the report is read, when only that comparison is left out); a destination the
     user chose (``default=False``) any Giraffe HTML. `write_report_html` checks this before rendering and again
     just before replacing the page.
+    A destination is judged by what it is (lstat), never by what it points to: a symbolic link there, dangling
+    or not, is refused before anything else is looked at, and is never replaced.
     """
+    if _is_symlink(destination):
+        return f"{destination} is a symbolic link, not a Giraffe HTML report"
     if destination.resolve() == source.resolve() or (
             destination.exists() and source.exists() and os.path.samefile(destination, source)):
         return f"{destination} is the report being read"
     canonical = source.name == "report.json" and destination.resolve() == (source.parent / "report.html").resolve()
-    if destination.exists():
-        found = html_run_id(destination) if destination.is_file() and not destination.is_symlink() else None
+    if os.path.lexists(destination):
+        found = html_run_id(destination)
         if found is None:
             return f"{destination} exists and is not a Giraffe HTML report"
         if default and not canonical and run_id is not None and found != run_id:
@@ -113,7 +149,7 @@ def html_write_refusal(destination: Path, source: Path, run_id: str | None, *, d
 def remove_giraffe_page(page: Path) -> None:
     """Remove `page` only when it is Giraffe HTML (never a symlink, nor any other file); logs a failure."""
     try:
-        if page.is_symlink() or html_run_id(page) is None:
+        if _is_symlink(page) or html_run_id(page) is None:
             return
         page.unlink(missing_ok=True)
     except OSError:
@@ -121,12 +157,17 @@ def remove_giraffe_page(page: Path) -> None:
 
 
 def output_collision(outputs: dict[str, Path | None], inputs: dict[str, Path | None]) -> str | None:
-    """Why these output paths cannot all be written: one is an input (by path or as the same file), or two
+    """Why these output paths cannot all be written: one is a symbolic link (judged before anything else, dangling
+    or not: an output is never written through one), one is an input (by path or as the same file), or two
     outputs are the same file. `inputs` maps what each input is ("the report being read") to its path."""
     def same(a: Path, b: Path) -> bool:
         return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
 
     items = [(label, path) for label, path in outputs.items() if path is not None]
+    for label, path in items:
+        if _is_symlink(path):
+            return (f"{label} {path} is a symbolic link; pass a different "
+                    f"{'--output' if label == 'HTML' else 'path'}.")
     for label, path in items:
         for what, item in inputs.items():
             if item is not None and same(path, item):
@@ -402,7 +443,8 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
     source = Path(source) if source is not None else directory / "report.json"
     output = Path(output) if output is not None else directory / "report.html"
     # The folder's own page; only it is replaced under the folder's lock and counts toward its storage.
-    in_folder = output.resolve() == (directory / "report.html").resolve()
+    # Judged by the path itself (its folder resolved, never the file): a link there is not the folder's page.
+    in_folder = output.parent.resolve() / output.name == directory.resolve() / "report.html"
     copies_folder_page = reuse_current and not in_folder and source == directory / "report.json"
     render = render or (_render_in_child if isolate else render_file)
     if copies_folder_page and (copied := copy_current_page(directory, output)):
@@ -505,11 +547,12 @@ def is_current(directory: Path, page: Path | None = None) -> bool:
 
     directory = Path(directory)
     page = page or directory / "report.html"
+    handle = _open_regular(page)  # a symbolic link is never current, whatever it points to
+    if handle is None:
+        return False
     try:
-        if page.is_symlink():
-            return False
-        with open(page, "rb") as stream:
-            head = stream.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
+        with handle:
+            head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
     except OSError:
         return False
     source = page_source(head)

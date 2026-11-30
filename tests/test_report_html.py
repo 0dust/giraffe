@@ -1039,3 +1039,138 @@ def test_ctrl_c_during_an_explicit_export_exits_130_and_leaves_no_file(tmp_path,
     assert err.strip().splitlines() == [f"giraffe: HTML report not written to {destination} (interrupted)."]
     assert "HTML:" not in out and not destination.exists()
     assert not list(directory.glob("*.tmp")) and not list(tmp_path.glob("*.tmp"))
+
+
+# I3: a destination path is judged by what it is (lstat), never by what it points to.
+_DESTINATIONS = ("giraffe page", "legacy page", "unrelated file", "link to giraffe page", "link to json",
+                 "dangling link", "directory")
+_REPLACEABLE = {"giraffe page", "legacy page"}
+
+
+def _place_destination(kind: str, page: Path, outside: Path) -> dict:
+    """Put a `kind` file at `page` (a run folder's report.html); returns what must survive when it is refused."""
+    outside.mkdir(exist_ok=True)
+    other = saved_run(outside, "other-run")
+    write_report_html(other)
+    giraffe_page = (other / "report.html").read_bytes()
+    if kind == "giraffe page":
+        page.write_bytes(giraffe_page)
+    elif kind == "legacy page":
+        page.write_text("<!doctype html><title>Giraffe — legacy</title>")
+    elif kind == "unrelated file":
+        page.write_bytes(NOT_GIRAFFE)
+    elif kind == "directory":
+        page.mkdir()
+        (page / "keep.txt").write_text("mine")
+    else:
+        target = {"link to giraffe page": outside / "target.html", "link to json": outside / "target.json",
+                  "dangling link": outside / "missing.html"}[kind]
+        if kind == "link to giraffe page":
+            target.write_bytes(giraffe_page)
+        elif kind == "link to json":
+            target.write_bytes((other / "report.json").read_bytes())
+        os.symlink(target, page)
+        return {"link": os.readlink(page), "target": target,
+                "target_bytes": target.read_bytes() if target.exists() else None}
+    return {"bytes": None if kind == "directory" else page.read_bytes()}
+
+
+def _assert_kept(kind: str, page: Path, kept: dict) -> None:
+    if kind == "directory":
+        assert page.is_dir() and not page.is_symlink() and (page / "keep.txt").read_text() == "mine"
+    elif "link" in kept:
+        assert page.is_symlink() and os.readlink(page) == kept["link"], kind  # the link itself is preserved
+        target = kept["target"]
+        assert (target.read_bytes() if target.exists() else None) == kept["target_bytes"], kind
+    else:
+        assert not page.is_symlink() and page.read_bytes() == kept["bytes"], kind
+    assert not list(page.parent.glob("report.html.*.tmp"))
+
+
+@pytest.mark.parametrize("kind", _DESTINATIONS)
+@pytest.mark.parametrize("path", ["cli report --html", "run final write", "stale removal"])
+def test_every_destination_check_judges_the_path_not_what_it_points_to(tmp_path, capsys, kind, path):
+    from giraffe.cli import _write_report_html, main
+
+    directory = saved_run(tmp_path, "mine")
+    page = directory / "report.html"
+    kept = _place_destination(kind, page, tmp_path / "outside")
+    if path == "cli report --html":
+        code = main(["report", str(directory), "--html"])
+        assert code == (0 if kind in _REPLACEABLE else 4), (kind, capsys.readouterr())
+    elif path == "run final write":
+        result = _write_report_html(directory, max_run_storage=0)
+        assert result.status == (WRITTEN if kind in _REPLACEABLE else report_html.REFUSED), (kind, result)
+    else:  # a newer report.json removes the page that described the old one, and only Giraffe HTML
+        saved = RunReport.model_validate_json((directory / "report.json").read_text())
+        write_comparison_report(saved, directory, max_run_storage=0)
+        report_html._remove_stale(directory, page)
+        if kind in _REPLACEABLE:
+            assert not os.path.lexists(page)
+        else:
+            _assert_kept(kind, page, kept)
+        return
+    if kind in _REPLACEABLE:
+        assert not page.is_symlink() and is_current(directory)
+    else:
+        _assert_kept(kind, page, kept)
+
+
+async def test_ui_recovery_judges_report_html_by_what_it_is(tmp_path):
+    """UI recovery column of the destination matrix: one crashed run per destination kind, recovered at start."""
+    from tests.test_web import browser
+
+    pages = {}
+    for index, kind in enumerate(_DESTINATIONS):
+        directory = _crashed_ui_run(tmp_path, f"crashed{index}")
+        pages[kind] = (directory, _place_destination(kind, directory / "report.html", tmp_path / f".out{index}"))
+    async with browser(tmp_path) as client:
+        for kind, (directory, _) in pages.items():
+            for _ in range(500):
+                detail = (await client.get(f"/api/runs/{directory.name}")).json()
+                if (is_current(directory) if kind in _REPLACEABLE else "report.html not written" in (detail.get("error") or "")):
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail(f"recovery did not finish for {kind}: {detail.get('error')}")
+    for kind, (directory, kept) in pages.items():
+        assert (directory / "report.json").is_file()
+        if kind in _REPLACEABLE:
+            assert is_current(directory)
+        else:
+            _assert_kept(kind, directory / "report.html", kept)
+
+
+def _crashed_ui_run(root: Path, name: str) -> Path:
+    import socket
+
+    from giraffe.evidence import EvidenceWriter
+    from tests.test_evidence import record
+
+    directory = root / name
+    directory.mkdir()
+    writer = EvidenceWriter(directory, {"config": {"retention": "all"}}, run_id=name)
+    writer.record_finished(record().model_copy(update={"sent": True}))
+    writer.close()
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as owner:
+        owner.wait(timeout=5)
+    (directory / ".web.json").write_text(json.dumps({
+        "id": name, "state": "running", "owner_pid": owner.pid, "owner_host": socket.gethostname(),
+        "started_at": "2026-01-01T00:00:00+00:00", "heartbeat_at": "2000-01-01T00:00:00Z"}))
+    return directory
+
+
+@pytest.mark.parametrize("kind", ["dangling link", "link to json", "link to giraffe page"])
+def test_no_output_is_written_through_a_symbolic_link(tmp_path, capsys, kind):
+    """CLI outputs (--html --output, --summary-md, --junit) refuse a link at the destination before any write."""
+    from giraffe.cli import main
+
+    directory = saved_run(tmp_path, "mine")
+    for flag in (["--html", "--output"], ["--summary-md"], ["--junit"]):
+        destination = tmp_path / "dest"
+        kept = _place_destination(kind, destination, tmp_path / "outside")
+        assert main(["report", str(directory), *flag, str(destination)]) == 4, flag
+        assert "is a symbolic link" in capsys.readouterr().err
+        assert destination.is_symlink() and os.readlink(destination) == kept["link"]
+        assert (kept["target"].read_bytes() if kept["target"].exists() else None) == kept["target_bytes"]
+        destination.unlink()
