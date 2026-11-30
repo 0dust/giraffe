@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -1170,3 +1171,98 @@ def test_rerun_hint_keeps_its_checks_command_whole_at_60_columns(tmp_path, monke
     path = tmp_path / "summary.md"
     write_summary_md(value, path, None)
     assert f"To add checks, rerun with `{command}`." in path.read_text()
+
+
+def _journal_only_run(directory: Path, config: dict) -> Path:
+    """A run folder whose writer died before report.json: its status (with the configuration) and journal."""
+    import socket
+
+    from giraffe.evidence import EvidenceWriter
+    from tests.test_evidence import record
+
+    directory.mkdir()
+    writer = EvidenceWriter(directory, {"config": config}, run_id="pending")
+    writer.record_finished(record().model_copy(update={"sent": True}))
+    writer.close()
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as owner:
+        owner.wait(timeout=5)
+    (directory / ".web.json").write_text(json.dumps({
+        "id": "pending", "state": "running", "owner_pid": owner.pid, "owner_host": socket.gethostname(),
+        "started_at": "2026-01-01T00:00:00+00:00", "heartbeat_at": "2000-01-01T00:00:00Z", "config": config}))
+    return directory
+
+
+@pytest.mark.parametrize("output", ["--summary-md", "--junit", "--save-config", "run folder"])
+@pytest.mark.parametrize("kind", ["--config file", "--manifest folder", "--manifest file", "--from folder",
+                                  "--from folder recovered after the read", "--from file", "--baseline folder",
+                                  "--baseline file"])
+def test_a_run_never_writes_over_the_exact_file_it_read(tmp_path, monkeypatch, capsys, kind, output):
+    """I1: the output check uses the paths the loaders opened, never resolved again. With recovery finishing
+    between the read of a journal-only --from folder and the check (injected at that boundary), the status file
+    read and the recovered report.json are both protected; nothing is written and the run never starts."""
+    from giraffe import cli_parser
+    from giraffe.cli import _report_for_render
+
+    saved = report([check("access", "pass")], overall="pass")
+    config = RunConfig(targets=[{"name": "local", "url": "http://127.0.0.1:9", "model": "fake-model"}],
+                       checks=["access"]).model_dump(mode="json")
+    saved.manifest = {"config": config}
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "report.json").write_text(saved.model_dump_json())
+    (old / ".web.json").write_text(json.dumps({"id": "old", "state": "completed", "config": config}))
+    (tmp_path / "backup.json").write_text(saved.model_dump_json())
+    (tmp_path / "run.json").write_text(json.dumps(config))
+    pending = tmp_path / "pending"
+    use_config = ["--config", str(tmp_path / "run.json")]
+    source, targets = {
+        "--config file": (use_config, [tmp_path / "run.json"]),
+        "--manifest folder": (["--manifest", str(old)], [old / "report.json"]),
+        "--manifest file": (["--manifest", str(tmp_path / "backup.json")], [tmp_path / "backup.json"]),
+        "--from folder": (["--from", str(old)], [old / "report.json", old / ".web.json"]),
+        "--from folder recovered after the read": (["--from", str(pending)], [pending / ".web.json", pending / "report.json"]),
+        "--from file": (["--from", str(tmp_path / "backup.json")], [tmp_path / "backup.json"]),
+        "--baseline folder": ([*use_config, "--baseline", str(old)], [old / "report.json"]),
+        "--baseline file": ([*use_config, "--baseline", str(tmp_path / "backup.json")], [tmp_path / "backup.json"]),
+    }[kind]
+    if kind.endswith("after the read"):
+        _journal_only_run(pending, config)
+        read = cli_parser.saved_run_configuration
+
+        def recovered_after_the_read(*args, **kwargs):
+            value = read(*args, **kwargs)
+            _report_for_render(pending)  # a real journal recovery finishes between the read and the check
+            return value
+
+        monkeypatch.setattr(cli_parser, "saved_run_configuration", recovered_after_the_read)
+    for target in targets:
+        if kind.endswith("after the read") and (pending / "report.json").exists():
+            shutil.rmtree(pending)
+            _journal_only_run(pending, config)
+        if output == "run folder":
+            flags = ["--output", str(target.parent)]
+        else:
+            flags = ["--output", str(tmp_path / "new"), output, str(target)]
+        capsys.readouterr()
+        read_files = [path for path in tmp_path.rglob("*") if path.is_file() and ".report.lock" not in path.name]
+
+        def recovered(path):
+            return path.parent == pending and path.name in {"report.json", ".web.json"}
+
+        before = {path: path.read_bytes() for path in read_files}
+        assert main(["run", *source, *flags]) == 4, (kind, output, target)
+        err = capsys.readouterr().err
+        if output == "run folder":
+            assert "Output directory is not empty" in err, err
+        else:
+            assert f"{target} is " in err and "pass a different path" in err, err
+        after = {path: path.read_bytes() for path in tmp_path.rglob("*")
+                 if path.is_file() and ".report.lock" not in path.name}
+        # Every file read is byte-identical; a recovered file is exactly what recovery saved.
+        for path, content in before.items():
+            if not recovered(path):
+                assert after[path] == content, path
+        if kind.endswith("after the read"):
+            assert RunReport.model_validate_json((pending / "report.json").read_bytes()).run_id
+            assert json.loads((pending / ".web.json").read_text())["state"] == "interrupted"
+        assert not (tmp_path / "new").exists()  # the run never started

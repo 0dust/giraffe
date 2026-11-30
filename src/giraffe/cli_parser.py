@@ -328,20 +328,34 @@ def load_report(path: Path) -> RunReport:
         raise
 
 
-def saved_run_source(path: Path) -> Path:
-    """The file `--from PATH` reads: a report file itself, else the folder's report.json, else its run status
-    (a run that stopped before its report was saved still recorded its configuration)."""
-    if not path.is_dir():
-        return path
-    return path / "report.json" if (path / "report.json").is_file() else path / ".web.json"
+def report_file(path: Path) -> Path:
+    """The file a report input reads: a run folder's report.json, else the report file given."""
+    return path / "report.json" if path.is_dir() else path
 
 
-def saved_run_configuration(path: Path) -> dict:
-    """The configuration a saved run folder or report file recorded, as the UI's Run again uses it."""
+# A run folder's records: --from reads one of the first two, and recovery may write both from the journal.
+RUN_RECORDS = ("report.json", ".web.json", "evidence.jsonl")
+
+
+def saved_run_configuration(path: Path, *, opened: dict[str, Path] | None = None) -> dict:
+    """The configuration a saved run folder or report file recorded, as the UI's Run again uses it.
+
+    It reads a report file itself, else the folder's report.json, else its run status (a run that stopped before
+    its report was saved still recorded its configuration). `opened` receives the file actually read, and for a
+    folder its other records too (recovery may save report.json and the status after the read), so a caller's
+    output check never resolves the input again."""
     if not path.exists():
         raise ValueError(f"Run folder or report file not found: {path}")
-    directory = path if path.is_dir() else path.parent
-    report_path = saved_run_source(path)
+    if path.is_dir():
+        directory = path
+        report_path = path / "report.json" if (path / "report.json").is_file() else path / ".web.json"
+        if opened is not None:
+            opened.update({f"a record of the --from run ({name})": path / name for name in RUN_RECORDS})
+    else:
+        directory, report_path = path.parent, path
+    if opened is not None:
+        opened.pop(f"a record of the --from run ({report_path.name})", None)
+        opened["the --from report"] = report_path
     if report_path != directory / ".web.json":
         try:
             config = load_report(report_path).manifest.get("config")
@@ -421,10 +435,12 @@ def from_overrides(command: argparse.ArgumentParser) -> list[str]:
             if action.dest in OVERRIDE_DESTINATIONS and action.option_strings and action.help != argparse.SUPPRESS]
 
 
-def configuration(args: argparse.Namespace, *, saved: dict | None = None) -> RunConfig:
+def configuration(args: argparse.Namespace, *, saved: dict | None = None,
+                  opened: dict[str, Path] | None = None) -> RunConfig:
     """The RunConfig for parsed run arguments.
 
-    `saved` is the configuration of the `--from` run when the caller already read it.
+    `saved` is the configuration of the `--from` run when the caller already read it. `opened` receives every
+    file this read (by what it is), exactly as opened, for the run's output check.
     """
     for dest, flag, replacement in (("structured_json", "--structured-output", "--checks json"),
                                      ("tool_calling", "--tool-calling", "--checks tools"),
@@ -434,14 +450,18 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None) -> Run
     if getattr(args, "_legacy_nonstream", False):
         print("Deprecated: --nonstream; use --no-stream.", file=sys.stderr)
     values, notes = {}, []
+    opened = {} if opened is None else opened
     if args.config:
+        if args.config != Path("-"):
+            opened["the --config file"] = args.config
         values = load_configuration(args.config)
     elif args.manifest:
-        values = dict(load_report(args.manifest).manifest["config"])
+        opened["the --manifest report"] = source = report_file(args.manifest)
+        values = dict(load_report(source).manifest["config"])
     elif getattr(args, "from_run", None) is not None:
         if any(getattr(args, name, None) for name in TARGET_FLAGS):
             raise ValueError("--from reruns the saved run's targets; remove --url, --model and --api-key-env")
-        values = deepcopy(saved) if saved is not None else saved_run_configuration(args.from_run)
+        values = deepcopy(saved) if saved is not None else saved_run_configuration(args.from_run, opened=opened)
     else:
         values["config_version"] = 2
     if args.concurrency is not None and is_legacy_config(values):
