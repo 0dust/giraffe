@@ -246,6 +246,8 @@ def test_a_named_report_file_is_the_only_authority_for_its_export(runs, tmp_path
 assert.equal($('#main h1').textContent,'Selected acceptance checks passed');
 assert.equal($$('a[href="backup.json"]').length,1);assert.equal($$('a[href="report.json"]').length,0);
 assert.equal($('.export-json-note').textContent,'Keep backup.json next to this file.');
+// Keeping applies to run folders: a report file on its own offers no Keep run and no keep command.
+assert.equal($('[data-action="keep-run"]'),null);assert(!document.body.innerHTML.includes('giraffe runs keep'));
 await fire('click',$('[data-action="rerun"]'));
 const dialog=$('#command-dialog');
 assert.equal(dialog.querySelector('[data-command-output] .command-block').textContent,payload.next_run.from);
