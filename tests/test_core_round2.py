@@ -10,6 +10,7 @@ from giraffe.client import LLMClient
 from giraffe.fixtures import final_answer, score_response
 from tests.test_fixtures import config, record
 from tests.test_scoring_reliability import fixture
+from tests.clock_helpers import patch_clock
 
 
 @pytest.mark.parametrize('tag', ['think', 'thinking', 'reasoning'])
@@ -282,8 +283,7 @@ async def test_gpu_observation_waits_only_for_remaining_window(monkeypatch):
         raise TimeoutError
     async def scrape(state, target, phase, **kwargs):
         return snapshot(elapsed=clock['now']-run.start) | {'phase': phase, 'status': 'available'}
-    from types import SimpleNamespace
-    monkeypatch.setattr(runner, 'time', SimpleNamespace(monotonic=lambda: clock['now']))
+    patch_clock(monkeypatch, monotonic=lambda: clock['now'])
     monkeypatch.setattr(runner.asyncio, 'wait_for', wait_for)
     monkeypatch.setattr(telemetry, 'scrape', scrape)
     await runner._finish_gpu_observation(run, run.config.targets[0])

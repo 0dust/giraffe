@@ -21,6 +21,7 @@ from giraffe.models import CheckResult, GatewayEvidence, RequestSpec, RunConfig,
 from giraffe.planning import request_plan
 from giraffe.reporting import _settings_reasons, compare_baseline, write_report
 from giraffe.runner import _Run, _checks, run_suite
+from tests.virtual_clock import run_virtual
 from tests.test_gateway_attribution import config, immediate_spend_polls, spend_page
 
 
@@ -668,61 +669,64 @@ async def test_collection_does_not_dispatch_next_page_after_deadline(monkeypatch
 
 
 @pytest.mark.parametrize("reader,cap", [("unsupported", 5), ("verified", 8), ("later_unsupported", 8)])
-async def test_attribution_preserves_shared_sessions_and_uses_spare_budget(monkeypatch, local_tokenizer, reader, cap):
-    cfg = config(stream=True)
-    cfg.checks = ["access", "sessions", "gateway_attribution"]
-    cfg.sessions = Sessions(sessions=2, concurrency=2, modes=["fixed"], delay_seconds=0)
-    cfg.max_requests = cap
-    cfg.gateway_attribution.settle_seconds = .2
-    cfg.limits.min_samples = 2
-    for ref in ("ALICE", "BOB", "OBSERVER"):
-        monkeypatch.setenv(ref, "secret-" + ref)
-    traffic, rows = [], []
+def test_attribution_preserves_shared_sessions_and_uses_spare_budget(monkeypatch, local_tokenizer, reader, cap):
+    async def scenario():
+        cfg = config(stream=True)
+        cfg.checks = ["access", "sessions", "gateway_attribution"]
+        cfg.sessions = Sessions(sessions=2, concurrency=2, modes=["fixed"], delay_seconds=0)
+        cfg.max_requests = cap
+        cfg.gateway_attribution.settle_seconds = .2
+        cfg.limits.min_samples = 2
+        for ref in ("ALICE", "BOB", "OBSERVER"):
+            monkeypatch.setenv(ref, "secret-" + ref)
+        traffic, rows = [], []
 
-    class Answer(httpx.AsyncByteStream):
-        def __init__(self, answer):
-            self.answer = answer
+        class Answer(httpx.AsyncByteStream):
+            def __init__(self, answer):
+                self.answer = answer
 
-        async def __aiter__(self):
-            for part in (self.answer[:1], self.answer[1:]):
-                await asyncio.sleep(.01)
-                yield ("data: " + json.dumps({"choices": [{"delta": {"content": part}}]}) + "\n\n").encode()
-            yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
-            yield b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5}}\n\ndata: [DONE]\n\n'
+            async def __aiter__(self):
+                for part in (self.answer[:1], self.answer[1:]):
+                    await asyncio.sleep(.01)
+                    yield ("data: " + json.dumps({"choices": [{"delta": {"content": part}}]}) + "\n\n").encode()
+                yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                yield b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5}}\n\ndata: [DONE]\n\n'
 
-    def handler(request):
-        if request.method == "GET":
-            if request.url.path != "/spend/logs/v2":
-                return httpx.Response(404)
-            traffic.append("reader")
-            if reader == "unsupported" or reader == "later_unsupported" and rows:
-                return httpx.Response(404)
-            return spend_page(request, rows)
-        if "x-litellm-trace-id" in request.headers:
-            traffic.append("identity")
-            key = request.headers["authorization"].removeprefix("Bearer ")
-            rows.append({"request_id": str(len(rows)), "session_id": request.headers["x-litellm-trace-id"],
-                "metadata": {"spend_logs_metadata": json.loads(request.headers["x-litellm-spend-logs-metadata"])},
-                "api_key": hashlib.sha256(key.encode()).hexdigest(), "prompt_tokens": 3,
-                "completion_tokens": 5, "total_tokens": 8, "status": "success"})
-        else:
-            traffic.append("shared")
-        body = json.loads(request.content)
-        marker = re.search(r"Session_\d+_fixed", body["messages"][0]["content"])
-        return httpx.Response(200, stream=Answer(marker[0] if marker else "OK"))
+        def handler(request):
+            if request.method == "GET":
+                if request.url.path != "/spend/logs/v2":
+                    return httpx.Response(404)
+                traffic.append("reader")
+                if reader == "unsupported" or reader == "later_unsupported" and rows:
+                    return httpx.Response(404)
+                return spend_page(request, rows)
+            if "x-litellm-trace-id" in request.headers:
+                traffic.append("identity")
+                key = request.headers["authorization"].removeprefix("Bearer ")
+                rows.append({"request_id": str(len(rows)), "session_id": request.headers["x-litellm-trace-id"],
+                    "metadata": {"spend_logs_metadata": json.loads(request.headers["x-litellm-spend-logs-metadata"])},
+                    "api_key": hashlib.sha256(key.encode()).hexdigest(), "prompt_tokens": 3,
+                    "completion_tokens": 5, "total_tokens": 8, "status": "success"})
+            else:
+                traffic.append("shared")
+            body = json.loads(request.content)
+            marker = re.search(r"Session_\d+_fixed", body["messages"][0]["content"])
+            return httpx.Response(200, stream=Answer(marker[0] if marker else "OK"))
 
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
-    report = await run_suite(cfg)
-    checks = {check.id: check for check in report.checks}
-    assert checks["access"].status == checks["sessions"].status == "pass"
-    attribution = checks["gateway_attribution"]
-    assert attribution.metrics["state"] == ("verified" if reader == "verified" else "unsupported")
-    assert attribution.required is (reader == "verified")
-    assert report.overall == "pass"
-    shared_count = 5 if reader == "unsupported" else 6
-    assert traffic[:shared_count + 1] == ["shared"] * shared_count + ["reader"]
-    assert traffic.count("identity") == (0 if reader == "unsupported" else 2)
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+        report = await run_suite(cfg)
+        checks = {check.id: check for check in report.checks}
+        assert checks["access"].status == checks["sessions"].status == "pass"
+        attribution = checks["gateway_attribution"]
+        assert attribution.metrics["state"] == ("verified" if reader == "verified" else "unsupported")
+        assert attribution.required is (reader == "verified")
+        assert report.overall == "pass"
+        shared_count = 5 if reader == "unsupported" else 6
+        assert traffic[:shared_count + 1] == ["shared"] * shared_count + ["reader"]
+        assert traffic.count("identity") == (0 if reader == "unsupported" else 2)
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("overlap,reader_delay", [(False, .36), (False, .01), (True, .01)])

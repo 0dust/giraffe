@@ -8,6 +8,7 @@ import pytest
 from giraffe.reporting import write_report
 from giraffe.web import create_app
 from tests.performance_fixture import synthetic_report_1000
+from tests.clock_helpers import patch_clock
 
 
 @pytest.mark.asyncio
@@ -93,7 +94,6 @@ async def test_saved_selection_cache_is_small_and_invalidated_by_file_revision(t
 @pytest.mark.asyncio
 async def test_live_performance_is_on_demand_debounced_and_discloses_bounded_coverage(tmp_path, monkeypatch):
     import asyncio
-    from types import SimpleNamespace
     from giraffe import web
 
     fixture = synthetic_report_1000()
@@ -101,7 +101,7 @@ async def test_live_performance_is_on_demand_debounced_and_discloses_bounded_cov
     dispatched = threading.Event()
     updated = threading.Event()
     now = [1.0]
-    monkeypatch.setattr(web, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    patch_clock(monkeypatch, monotonic=lambda: now[0])
     monkeypatch.setattr(web, 'MAX_LIVE_REQUESTS', 1)
 
     async def runner(config, *, progress, stop_event):

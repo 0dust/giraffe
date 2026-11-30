@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 
 import pytest
 
-from giraffe import runner, states
+from giraffe import clock, runner, states
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
+from tests.virtual_clock import run_virtual
 
 
 class FakeClient:
@@ -42,7 +43,7 @@ class FakeClient:
         cls.active += 1
         cls.peak = max(cls.peak, cls.active)
         cls.scenarios.append((self.target.name, spec.scenario))
-        started = time.monotonic()
+        started = clock.monotonic()
         status = "completed"
         termination_reason = None
         try:
@@ -68,7 +69,7 @@ class FakeClient:
                       else "blue" if spec.fixture_id.startswith("limits.stop.") else "1 2")
         if cls.bad_target == self.target.name and spec.scorer != "none":
             output = "wrong"
-        elapsed = (time.monotonic()-started)*1000
+        elapsed = (clock.monotonic()-started)*1000
         if cls.bad_sustained and spec.scenario == "sustained":
             elapsed = 500
         first_output = 500 if cls.initial_slow and spec.scenario == "initial" else 2
@@ -165,9 +166,9 @@ async def test_serialized_server_overlap_remedy_preserves_sequential_scope(clien
     original, lock = client.execute, asyncio.Lock()
 
     async def serialized(self, spec, **kwargs):
-        queued = time.monotonic()
+        queued = clock.monotonic()
         async with lock:
-            waited = (time.monotonic() - queued) * 1000
+            waited = (clock.monotonic() - queued) * 1000
             record = await original(self, spec, **kwargs)
             return record.model_copy(update={field: getattr(record, field) + waited
                 for field in ("elapsed_ms", "first_output_ms", "last_output_ms", "stream_end_ms")})
@@ -277,7 +278,7 @@ async def test_core_runs_compare_measurements_after_grading_limit_change(client)
     assert any(target["comparisons"] for target in compared.baseline["targets"])
 
 
-async def test_saved_version_three_timing_baseline_requires_rerun(client, monkeypatch, tmp_path):
+def test_saved_version_three_timing_baseline_requires_rerun(client, monkeypatch, tmp_path):
     from giraffe.models import RunReport
     from giraffe.reporting import compare_baseline, save_baseline_report
     from tests.test_reporting import baseline_check
@@ -293,7 +294,8 @@ async def test_saved_version_three_timing_baseline_requires_rerun(client, monkey
 
     monkeypatch.setattr(client, "execute", timed)
     settings = config(checks=["first_output"], samples=6)
-    baseline = await runner.run_suite(settings)
+    # Virtual time: the 5 s run cap and 2 s request timeout can't cut a run short under load.
+    baseline = run_virtual(monkeypatch, runner.run_suite(settings))
     historical = baseline.model_copy(deep=True)
     historical.manifest["timing_measurement_version"] = 3
     # The previous timer included time spent waiting for a connection.
@@ -307,7 +309,7 @@ async def test_saved_version_three_timing_baseline_requires_rerun(client, monkey
     save_baseline_report(source, saved)
 
     first_output_ms = 45
-    current = await runner.run_suite(settings)
+    current = run_virtual(monkeypatch, runner.run_suite(settings))
     result = compare_baseline(current, RunReport.model_validate_json(saved.read_bytes()))
     assert baseline_check(result).status == "inconclusive"
     assert "rerun the baseline" in baseline_check(result).summary
@@ -736,10 +738,11 @@ async def test_shared_request_concurrency_budget_and_replica_separation(client):
     assert all(row["other_replicas"] == "unverified" for row in report.observations["replica_coverage"])
 
 
-async def test_global_duration_closes_active_client_and_preserves_attempt(client):
+def test_global_duration_closes_active_client_and_preserves_attempt(client, monkeypatch):
     client.delay = 1
-    report = await runner.run_suite(config(max_duration_seconds=.035))
-    assert report.observations["inference_duration_seconds"] < .2
+    report = run_virtual(monkeypatch, runner.run_suite(config(max_duration_seconds=.035)))
+    # Exact on virtual time: the cap, not the 1 s request, ends inference.
+    assert report.observations["inference_duration_seconds"] == pytest.approx(.035)
     assert "duration" in report.abort_reason
     assert len(report.requests) == 1
     assert report.requests[0].status in {"timeout", "cancelled"}
@@ -1301,9 +1304,10 @@ async def test_operator_stop_is_missing_evidence_not_endpoint_failure(client, mo
     assert result.metrics["failed"] == result.metrics["timed_out"] == 0
 
 
-async def test_run_duration_cutoff_is_not_a_request_timeout_failure(client):
+def test_run_duration_cutoff_is_not_a_request_timeout_failure(client, monkeypatch):
     client.delay = .5
-    report = await runner.run_suite(config(max_duration_seconds=.02))
+    # Virtual time: cold-start setup (first test in a process) no longer eats the 20 ms cap.
+    report = run_virtual(monkeypatch, runner.run_suite(config(max_duration_seconds=.02)))
     assert report.overall == "inconclusive"
     assert report.requests[0].status == "cancelled"
     assert check(report, "serving").metrics["timed_out"] == 0
@@ -1578,10 +1582,10 @@ def test_metrics_trickle_has_a_total_deadline(monkeypatch):
         target = Target(name="service", model="local", url="http://localhost:1234",
                         metrics_url="http://localhost:1234/metrics")
         state = runner._Run(config(targets=[target], max_duration_seconds=.03), None, None)
-        started = time.monotonic()
+        started = clock.monotonic()
         await metrics(state, target, "before")
         snapshot = state.observations["service"]["metrics"][0]
-        assert time.monotonic()-started < .1
+        assert clock.monotonic()-started < .1
         assert 0 < len(chunks) < 20
         assert snapshot["status"] == "connection_failure"
         assert "TimeoutError" in snapshot["reason"]
@@ -2142,7 +2146,7 @@ async def test_disconnected_sustained_endpoint_aborts_and_keeps_partial_evidence
 async def test_run_deadline_during_readiness_is_reported_before_monitor_tick(client, monkeypatch):
     async def restart(run, target):
         run.observations[target.name]["restart"] = {
-            "status": "hook_completed", "started_monotonic": time.monotonic()}
+            "status": "hook_completed", "started_monotonic": clock.monotonic()}
         return True
 
     async def not_ready(self, deadline):
@@ -2345,7 +2349,7 @@ async def test_intentional_no_response_timeouts_do_not_trigger_watchdog(client, 
         **({"cancel_after_ms": 1} if intent == "cancel_ms" else
            {"cancel_after_chunks": 2} if intent == "cancel_chunks" else {}))
     arguments = ({"timeout_override": .02} if intent == "deadline_probe" else
-                 {"deadline_override": time.monotonic() + .02} if intent == "phase_deadline" else {})
+                 {"deadline_override": clock.monotonic() + .02} if intent == "phase_deadline" else {})
     if intent == "user_stop":
         async def stopped(self, spec, **kwargs):
             state.stop.set()
@@ -2400,7 +2404,7 @@ async def test_run_deadline_bounds_each_target_traffic_phase(
 
     def arm_phase_deadline(self, event, target="", scenario="", **extra):
         if event == "request_started" and scenario.startswith(phase) and "armed_at" not in observed:
-            observed["armed_at"] = time.monotonic()
+            observed["armed_at"] = clock.monotonic()
             self.deadline = observed["armed_at"] + self.config.max_duration_seconds
         return original_emit(self, event, target, scenario, **extra)
 
@@ -2487,7 +2491,7 @@ async def test_slow_cold_start_does_not_consume_watchdog_window(monkeypatch):
 
     async def restart(run, target):
         run.observations[target.name]["restart"] = {
-            "status": "hook_completed", "started_monotonic": time.monotonic()}
+            "status": "hook_completed", "started_monotonic": clock.monotonic()}
         return True
 
     async def handler(request):

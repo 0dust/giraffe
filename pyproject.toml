@@ -45,7 +45,10 @@ packages = ["src/giraffe"]
 asyncio_mode = "auto"
 asyncio_debug = true
 testpaths = ["tests"]
-markers = ["timing_isolation: socket-free run-loop timing acceptance for CI"]
+markers = [
+    "timing_isolation: socket-free run-loop timing acceptance for CI",
+    "realtime(reason): test deliberately runs on real time and real sockets",
+]
 
 [tool.ruff]
 target-version = "py311"

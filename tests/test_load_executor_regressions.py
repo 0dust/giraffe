@@ -11,6 +11,7 @@ from giraffe.models import RequestRecord
 from giraffe.planning import request_plan
 from giraffe.runner import _Run
 from tests.test_concurrent_load import Client, configuration, perform, point, short_windows
+from tests.clock_helpers import seam_time
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -182,7 +183,7 @@ def test_waiting_for_shared_slots_ends_with_point_window(monkeypatch):
     from tests.virtual_clock import run_virtual
 
     async def scenario():
-        monkeypatch.setattr("tests.test_concurrent_load.time", load.time)
+        monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
         clock = asyncio.get_running_loop().time
         c = short_windows(configuration(load={'schedule': {'levels': [2]}}), .03)
         c.load_test.pass_criteria.min_valid_responses = 1
@@ -273,7 +274,6 @@ async def test_endpoint_failures_are_measured_requests_after_local_preparation(s
 
 @pytest.mark.parametrize('buffered,expected', [(1, 'pass'), (4, 'inconclusive')])
 def test_interference_buffering_scoring_uses_majority(buffered, expected, monkeypatch):
-    from giraffe import runner
     from tests.virtual_clock import run_virtual
 
     class Buffered(Client):
@@ -284,7 +284,7 @@ def test_interference_buffering_scoring_uses_majority(buffered, expected, monkey
             return r
     async def scenario():
         # Buffering classification must not depend on wall-clock scheduling jitter.
-        monkeypatch.setattr("tests.test_concurrent_load.time", runner.time)
+        monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
         _, check, _, _ = await perform(configuration(load={
             'combinations': {'enabled': False}, 'interference': {'enabled': True},
             'schedule': {'levels': [2]}}), Buffered())
