@@ -1834,7 +1834,7 @@ main > #report-results { padding-top:20px; }
 .export-command-dialog .dialog-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .export-command-dialog .dialog-body > * { flex: none; }
 .export-command-dialog .dialog-body > .export-check-list { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
-.export-command-region { display: grid; gap: 10px; }
+.export-command-region { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .export-command-region .command-block { max-height: calc(9 * 1.5em + 28px); line-height: 1.5; }
 .export-command-form { display: flex; align-items: center; gap: 8px; }
 .export-command-form .command-form-tabs { margin: 0; }
