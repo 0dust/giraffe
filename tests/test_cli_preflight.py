@@ -63,7 +63,7 @@ def test_run_only_surfaces_actionable_model_warning(tmp_path, monkeypatch, capsy
     assert main(["run", "--url", "http://server", "--model", "tiny", "--skip-preflight",
                  "--output", str(tmp_path / "run"), *(["--json"] if json_output else [])]) == 0
     captured = capsys.readouterr()
-    assert (warning in captured.err) == (observed_model == "actual")
+    assert (warning in " ".join(captured.err.split())) == (observed_model == "actual")
     assert caveat not in captured.err
     if observed_model == "tiny":
         assert "Warning:" not in captured.err
@@ -330,14 +330,14 @@ async def test_progress_throttles_text_and_preserves_json_events(json_progress, 
     from giraffe.models import RunConfig, RunReport
 
     now = [10.0]
-    monkeypatch.setattr("giraffe.cli.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("giraffe.terminal_summary.time.monotonic", lambda: now[0])
     events = []
 
     async def run(config, *, progress, stop_event):
         for stage, instant in [("warm", 10), ("warm", 11), ("warm", 14.9), ("warm", 15),
-                               ("generation", 15.1), ("generation", 16)]:
+                               ("generation", 15.1), ("generation", 16), ("generation", 45.2), ("generation", 46)]:
             now[0] = instant
-            event = {"target": "local", "scenario": stage, "completed": len(events),
+            event = {"event": "request_started", "target": "local", "scenario": stage, "completed": len(events),
                      "elapsed_seconds": instant}
             events.append(event)
             progress(event)
@@ -349,8 +349,10 @@ async def test_progress_throttles_text_and_preserves_json_events(json_progress, 
     if json_progress:
         assert [json.loads(line) for line in output] == events
     else:
-        assert len(output) == 3
-        assert "Warm-up" in output[0] and "Warm-up" in output[1] and "Generation" in output[2]
+        # A line per stage change, one heartbeat after 30 s, and never the stage title again.
+        assert len(output) == 3  # no header was printed here, so no blank line either
+        assert "Warm-up" in output[0] and "Generation" in output[1]
+        assert output[2] == "     45.2s    still running"
 
 
 @pytest.mark.parametrize("command", ["inspect", "export", "baseline", "manifest", "compare"])
@@ -405,12 +407,11 @@ def test_run_surfaces_optional_overall_summary(summary, output_format, tmp_path,
         if summary is None:
             assert "summary" not in result
     else:
-        lines = output.splitlines()
-        assert lines[0].startswith("BLOCKED  0 checks passed · report: ")
-        assert lines[1] == "Requests: not recorded for this report"
-        assert lines[2] == "Stopped: stopped"
+        lines = [line.strip() for line in output.splitlines()]
+        assert lines[0].startswith("BLOCKED  ")  # the blank line after the header is on stderr
+        assert lines[1:4] == ["tiny · http://server", "Requests: not recorded for this report", "Stopped: stopped"]
         if summary:
-            assert lines[3] == summary
+            assert summary in lines[0] or lines[4] == summary
         assert "RAM" not in output
 
 
@@ -555,9 +556,8 @@ def test_cli_prints_the_retained_check_summary(policy, retained, tmp_path, monke
     assert main(["run", "--config", str(path), "--skip-preflight", "--output", str(directory), "--html"]) == 1
     captured = capsys.readouterr()
     saved = json.loads((directory / "report.json").read_text())
-    assert saved["checks"][0]["summary"] in captured.out
-    lines = captured.out.splitlines()
-    assert lines[0].startswith("FAIL  0 checks passed · report: ")
+    assert " ".join(saved["checks"][0]["summary"].split()) in " ".join(captured.out.split())
+    assert captured.out.startswith("FAIL  Answer correctness failed\n")  # the separating blank line is on stderr
     assert "RAM" not in captured.out
     for secret in ["EXPECTED_SECRET", "RECEIVED_SECRET"]:
         assert (secret in captured.out) == retained
@@ -651,7 +651,7 @@ def test_run_probes_context_after_preflight_only_for_load(tmp_path, monkeypatch,
         messages = [w for w in json.loads(captured.out)["warnings"] if "16-token context window" in w]
         assert messages and "Context window unknown" not in captured.err
         for message in messages:
-            assert captured.err.count("Warning: " + message + "\n") == 1
+            assert " ".join(captured.err.split()).count("Warning: " + message) == 1
     assert "/private/model" not in captured.out + captured.err
 
 

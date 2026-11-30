@@ -82,7 +82,7 @@ def test_main_schema_three_fixture_preserves_checks_outcome_and_conditions():
         if isinstance(value, dict):
             # Availability states now follow the cause; measured states and all
             # numeric evidence remain part of this frozen comparison.
-            omitted = {"reason", "action", "cause", "detail", "availability"}
+            omitted = {"reason", "action", "action_commands", "cause", "detail", "availability"}
             if value.get("kind") in {"full", "stage"} and "cohort_id" in value:
                 omitted.update({"check_ids", "cohort_check", "target"})
                 if value["kind"] == "full":

@@ -94,8 +94,8 @@ def test_launch_setting_results_survive_json_html_and_cli(mode, tmp_path, capsys
     diff = value.baseline["targets"][0]["configuration_diff"]
     json_path, html_path = write_report(value, tmp_path, html=True)
     assert load_report(tmp_path).baseline["targets"][0]["configuration_diff"] == diff
-    _print_result(value, json_path, html_path, tmp_path, {})
-    html, cli = unescape(html_path.read_text()), capsys.readouterr().out
+    _print_result(value, json_path, html_path, {})
+    html, cli = unescape(html_path.read_text()), " ".join(capsys.readouterr().out.split())
     for output in (html, cli):
         if mode in {"whole", "legacy"}:
             assert "additional changes within that field are not checked separately" in output

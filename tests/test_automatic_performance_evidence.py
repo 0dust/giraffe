@@ -360,9 +360,12 @@ async def test_saved_probe_condition_explains_streamed_evidence(monkeypatch, tmp
     assert "Streamed token and usage support" not in catalog
     assert "First request" in catalog and "Warm" in catalog
     from giraffe.cli import _print_result
-    _print_result(report, path, html_path, tmp_path, {})
-    assert f'  test / streamed token and usage support: {status} — {probe["reason"]}' in capsys.readouterr().out
-    _print_result(report, path, html_path, tmp_path, {}, quiet=True)
+    _print_result(report, path, html_path, {})
+    printed = " ".join(capsys.readouterr().out.split())
+    # The terminal shows the measurement only when it is unavailable, as the run page does.
+    assert ("Optional measurements unavailable" in printed) == (status != "passed")
+    assert (f'Streamed token and usage support: {probe["reason"]}' in printed) == (status != "passed")
+    _print_result(report, path, html_path, {}, quiet=True)
     assert "streamed token and usage support" not in capsys.readouterr().out
 
 
@@ -609,6 +612,6 @@ async def test_nonstreamed_run_has_no_probe_summary(monkeypatch, tmp_path, capsy
     report = await run_suite(RunConfig(targets=[target], checks=["serving"], samples=1,
                                       max_requests=6, max_duration_seconds=5, metrics=False, stream=False))
     path, html_path = write_report(report, tmp_path, html=True)
-    _print_result(report, path, html_path, tmp_path, {})
-    assert "streamed token and usage support:" not in capsys.readouterr().out
+    _print_result(report, path, html_path, {})
+    assert "treamed token and usage support" not in capsys.readouterr().out
     assert "Streamed token and usage support:" not in html_path.read_text()

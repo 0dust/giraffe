@@ -131,9 +131,7 @@ def test_a4_save_config_and_manifest_roundtrip_null_limits(tmp_path, monkeypatch
     monkeypatch.setattr("giraffe.cli._run", run)
     assert main(BASE + ["--skip-preflight", "--save-config", str(saved), "--output", str(tmp_path / "run")]) == 0
     text = capsys.readouterr()
-    assert "Maximum requests: Not set" in text.err
-    assert "Simultaneous limit: Not set" in text.err
-    assert "Maximum duration: Not set" in text.err
+    assert "Requests not set · Simultaneous not set · Duration not set" in text.err
     values = json.loads(saved.read_text())
     assert values["config_version"] == 2
     assert values["max_requests"] is values["max_duration_seconds"] is values["concurrency"] is None

@@ -193,9 +193,9 @@ def test_comparison_summary_does_not_claim_a_policy_change_without_baseline_evid
     assert _api_report(compared)["comparison_summary"] == summary
     html = _baseline_summary_html(compared)
     assert "<dt>Observed change</dt><dd>Not comparable</dd>" in html
-    _print_result(compared, tmp_path / "report.json", None, tmp_path, {})
+    _print_result(compared, tmp_path / "report.json", None, {})
     output = capsys.readouterr().out
-    assert "(Not comparable); Inconclusive" in output
+    assert "(Not comparable); Inconclusive" in " ".join(output.split())
     assert "Same qualification" not in output and "Qualification changed" not in output
     assert compared.model_dump(mode="json") == before
 
@@ -2001,7 +2001,7 @@ def test_written_request_counts_are_explicit_and_match_cli_summaries(tmp_path, c
     assert report.observations["request_counts"] == saved["observations"]["request_counts"]
     assert report.observations["request_counts"]["saved_observations"] == count
     assert report.observations["request_counts"]["targets"]["local"]["saved_observations"] == count
-    _print_result(report, json_path, html_path, tmp_path, {}, quiet=True)
+    _print_result(report, json_path, html_path, {}, quiet=True)
     live = capsys.readouterr().out
     main(["report", str(tmp_path)])
     replay = capsys.readouterr().out
@@ -2026,8 +2026,8 @@ def test_unavailable_recovered_counts_render_without_inventing_totals(tmp_path, 
     }
     line = "Requests: counts unavailable for this recovered run · 1 saved observation"
     assert request_count_lines(report) == [line]
-    assert _request_counts_html(report) == f'<div class="muted">{line}</div>'
-    _print_result(report, tmp_path / "report.json", None, tmp_path, {}, quiet=True)
+    assert line in _request_counts_html(report)
+    _print_result(report, tmp_path / "report.json", None, {}, quiet=True)
     output = capsys.readouterr().out
     assert line in output
     assert "requests sent" not in output
