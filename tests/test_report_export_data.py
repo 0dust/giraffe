@@ -168,6 +168,7 @@ def test_condition_pages_raise_instead_of_skipping_a_broken_condition(tmp_path, 
         report_export.condition_pages(report, detail)
 
 
+@pytest.mark.realtime(reason="renders the export in a Node subprocess")
 def test_export_condition_paging_matches_the_server_index(tmp_path):
     """report-view's conditionPage applies the same status and page rules as ConditionRequestIndex.page."""
     node = shutil.which("node")

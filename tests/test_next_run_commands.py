@@ -75,6 +75,7 @@ def parsed(command: str) -> RunConfig:
         return configuration(parser().parse_args(words[1:]))
 
 
+@pytest.mark.realtime(reason="runs the export's command builder in a Node subprocess")
 @pytest.mark.parametrize("case", list(CASES))
 def test_portable_commands_rebuild_the_chosen_configuration(case, monkeypatch):
     values, kind = CASES[case]
@@ -103,6 +104,7 @@ def run_cli(*arguments: str) -> int:
     return main(["run", *arguments])
 
 
+@pytest.mark.realtime(reason="runs the export's command builder in a Node subprocess")
 def test_from_reruns_a_saved_run_with_overrides(tmp_path):
     with FakeEndpoint() as endpoint:
         first = tmp_path / "first"

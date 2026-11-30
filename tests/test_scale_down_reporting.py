@@ -2,6 +2,8 @@
 from copy import deepcopy
 import json
 
+import pytest
+
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe.models import RunReport
 from giraffe.reporting import _retained, compare_baseline, reproduction_export
@@ -22,6 +24,7 @@ def report_fixture(*, interrupted=False):
         requests=records, checks=[check], observations={'targets':{'service':{'scale_down':evidence}}})
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_three_results_and_original_failed_request_are_visible_in_html():
     report = report_fixture(interrupted=True)
     assert report.checks[0].metrics['results']['continuity']['status'] == 'fail'
