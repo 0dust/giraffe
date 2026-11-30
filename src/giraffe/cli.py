@@ -132,11 +132,11 @@ def _saved_run_storage_limit(report) -> int:
 
 
 def _write_report_html(directory: Path, *, max_run_storage: int, output: Path | None = None,
-                       source: Path | None = None, progress_at: float | None = None) -> tuple[Path | None, str | None]:
-    """Write report.html; Ctrl-C during the render skips only the page. Returns (path, warning).
+                       source: Path | None = None, progress_at: float | None = None):
+    """Write report.html; Ctrl-C during the render skips only the page. Returns the writer's HTMLResult.
 
     ``progress_at``: seconds since the run started, for the "Writing report.html" stage line; no line when None."""
-    from giraffe.report_html import INTERRUPTED, HTMLInterrupted, html_warning, write_report_html
+    from giraffe.report_html import INTERRUPTED, HTMLInterrupted, HTMLResult, html_warning, write_report_html
 
     if progress_at is not None:
         from .terminal_summary import progress_line
@@ -153,13 +153,25 @@ def _write_report_html(directory: Path, *, max_run_storage: int, output: Path | 
                 previous[sig] = signal.signal(sig, stop)
             except ValueError:  # Not on the main thread: the render cannot be interrupted separately.
                 break
-        result = write_report_html(directory, max_run_storage=max_run_storage, output=output, source=source)
+        return write_report_html(directory, max_run_storage=max_run_storage, output=output, source=source)
     except HTMLInterrupted:
-        return None, html_warning(INTERRUPTED, directory=directory)
+        warning = html_warning(INTERRUPTED, directory=directory)
+        return HTMLResult(INTERRUPTED, warning=warning, detail=warning)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-    return result.path, result.warning
+
+
+def _export_failure(result, destination: Path) -> str | None:
+    """Why an explicit `giraffe report --html` did not write its page (exit 4), naming the file; None when it
+    wrote it, or when the page was skipped or interrupted (a warning, not a failure)."""
+    from giraffe.report_html import FAILED, DISCARDED
+
+    if result.status not in {FAILED, DISCARDED}:
+        return None
+    error = result.error
+    reason = error.strerror if isinstance(error, OSError) and error.strerror else result.detail
+    return f"HTML report not written to {destination}: {reason}"
 
 
 async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool = False, quiet: bool = False,
@@ -697,13 +709,16 @@ def _main(argv: list[str] | None = None) -> int:
                 _warn(warning)
                 record_html_warning(directory, warning)
             if args.html or recovered_page:
-                html_path, html_warning = _write_report_html(
+                result = _write_report_html(
                     directory, max_run_storage=_saved_run_storage_limit(report),
                     output=destination if args.html else None,
                     source=args.run_dir if args.run_dir.is_file() else None)
-                if html_warning:
-                    _warn(html_warning)
-                elif args.html:
+                html_path = result.path
+                if args.html and (not_written := _export_failure(result, destination)):
+                    raise ValueError(not_written)
+                if result.warning:
+                    _warn(result.warning)
+                elif args.html and html_path is not None:
                     print(f"HTML: {html_path.resolve()}")
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
@@ -1008,10 +1023,11 @@ def _main(argv: list[str] | None = None) -> int:
                 warnings.append(warning)
                 _warn(warning)
             if not getattr(args, "no_html", False) and json_path.is_file() and not (directory / "summary.json").exists():
-                html_path, html_warning = _write_report_html(
+                page = _write_report_html(
                     directory, max_run_storage=args.max_run_storage,
                     progress_at=None if json_output or getattr(args, "quiet", False) else
                     (datetime.now(timezone.utc) - datetime.fromisoformat(started_at)).total_seconds())
+                html_path, html_warning = page.path, page.warning
                 if html_warning:
                     warnings.append(html_warning)
                     _warn(html_warning)

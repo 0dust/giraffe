@@ -814,3 +814,58 @@ def test_ui_shutdown_is_bounded_with_a_download_render_in_flight(tmp_path):
         if server.poll() is None:
             server.kill()
             server.wait()
+
+
+@pytest.mark.parametrize("where", ["read-only folder", "missing folder", "read-only run folder"])
+def test_an_explicit_export_that_cannot_be_written_fails_with_exit_4_naming_the_file(tmp_path, capsys, where):
+    from giraffe.cli import main
+
+    directory = saved_run(tmp_path)
+    if where == "read-only run folder":  # the default destination: the run's own page
+        source, destination, locked = directory, directory / "report.html", directory
+    else:
+        locked = tmp_path / "read-only" if where == "read-only folder" else None
+        folder = locked or tmp_path / "missing"
+        source, destination = directory / "report.json", folder / "page.html"
+    if locked is not None:
+        locked.mkdir(exist_ok=True)
+        locked.chmod(0o555)
+    try:
+        extra = [] if where == "read-only run folder" else ["--output", str(destination)]
+        assert main(["report", str(source), "--html", *extra]) == 4
+    finally:
+        if locked is not None:
+            locked.chmod(0o755)
+    out, err = capsys.readouterr()
+    reason = "No such file or directory" if where == "missing folder" else "Permission denied"
+    assert err.strip().splitlines() == [f"giraffe: HTML report not written to {destination}: {reason}"]
+    assert "Traceback" not in out + err and "HTML:" not in out
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("overall,code", [("pass", 0), ("fail", 1)])
+def test_a_run_whose_page_cannot_be_saved_keeps_its_exit_status_and_records_the_warning(
+        tmp_path, monkeypatch, capsys, local_tokenizer, overall, code):
+    from giraffe.cli import main
+    from tests.test_storage_cli_regressions import report, run_arguments
+
+    async def run(config, **kwargs):
+        return report(overall)
+
+    replace = Path.replace
+
+    def read_only(self, target):
+        if Path(target).name == "report.html":
+            raise PermissionError(13, "Permission denied")
+        return replace(self, target)
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    monkeypatch.setattr(Path, "replace", read_only)
+    directory = tmp_path / "one"
+    assert main(run_arguments(directory)) == code
+    output = json.loads(capsys.readouterr().out)
+    warning = "HTML report could not be saved: permission denied; report.json is complete"
+    assert output["outcome"] == overall and output["report_paths"]["html"] is None
+    assert output["warnings"].count(warning) == 1
+    assert warning in json.loads((directory / ".web.json").read_text())["error"]
+    assert not (directory / "report.html").exists() and json.loads((directory / "report.json").read_text())["overall"] == overall

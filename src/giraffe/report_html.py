@@ -130,12 +130,15 @@ class HTMLInterrupted(BaseException):
         self.reason = reason
 
 
+# Why a page was discarded: a newer report.json gets its own page from its own writer.
+CHANGED = "the report changed or was removed while the page was rendered"
+
+
 @dataclass(frozen=True)
 class HTMLResult:
-    """What happened to report.html; `warning` is the one line to show, when any.
-
-    `detail` is a one-line description of a failure or interruption, for logs and
-    HTTP errors; `error` is the exception behind a failure.
+    """What happened to report.html: `path` is set exactly when it was WRITTEN; otherwise `detail` is the
+    one-line reason it was not (for logs, HTTP errors and a failed explicit export) and `error` is the
+    exception behind a failure. `warning` is the one line to show a reader of the run, when any.
     """
     status: str
     path: Path | None = None
@@ -391,11 +394,10 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
             return copied
         try:
             handle = tempfile.NamedTemporaryFile(prefix=output.name + ".", suffix=".tmp", dir=output.parent, delete=False)
-        except (FileNotFoundError, NotADirectoryError):
-            return HTMLResult(DISCARDED)  # The folder is gone; never recreate it.
         except OSError as error:
-            return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
-                              detail=str(error), error=error)
+            if in_folder and isinstance(error, (FileNotFoundError, NotADirectoryError)):
+                return HTMLResult(DISCARDED, detail=CHANGED)  # The run folder is gone; never recreate it.
+            return _failed(directory, error)
         temporary = Path(handle.name)
         handle.close()
         try:
@@ -415,40 +417,43 @@ def _render_and_replace(directory: Path, source: Path, output: Path, temporary: 
                           detail=_interruption(interruption.reason))
     except Exception as error:
         if not source.is_file():
-            return HTMLResult(DISCARDED)
+            return HTMLResult(DISCARDED, detail=CHANGED)
         logger.debug("report.html could not be generated for %s", directory, exc_info=True)
         return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
                           detail=" ".join(str(error).split()) or type(error).__name__, error=error)
     peak = rendered.get("peak_rss_bytes")
     if rendered.get("sha256") is None:
-        return HTMLResult(DISCARDED)
+        return HTMLResult(DISCARDED, detail=CHANGED)
     try:
         # A page in the folder is replaced under its lock, so no report.json writer can
         # come between the check and the replacement; a copy elsewhere needs no lock.
         with run_folder_lock(directory) if in_folder else contextlib.nullcontext():
             if _source_hash(source) != rendered["sha256"]:
-                return HTMLResult(DISCARDED, peak_rss_bytes=peak)
+                return HTMLResult(DISCARDED, peak_rss_bytes=peak, detail=CHANGED)
             if max_run_storage and source.stat().st_size + rendered["size"] > max_run_storage:
                 with contextlib.suppress(FileNotFoundError):
                     output.unlink()  # A page that does not fit is not kept, even an older one.
-                return HTMLResult(SKIPPED, warning=html_warning(
-                    SKIPPED, directory=directory, detail=(rendered["size"], max_run_storage)), peak_rss_bytes=peak)
+                warning = html_warning(SKIPPED, directory=directory, detail=(rendered["size"], max_run_storage))
+                return HTMLResult(SKIPPED, warning=warning, peak_rss_bytes=peak, detail=warning)
             try:
                 temporary.replace(output)
                 fsync_directory(output.parent)
-            except (FileNotFoundError, NotADirectoryError):
-                raise
             except OSError as error:
+                if in_folder and isinstance(error, (FileNotFoundError, NotADirectoryError)):
+                    raise  # The run folder is gone.
                 logger.debug("report.html could not be saved for %s", directory, exc_info=True)
                 _remove_stale(directory, output)
-                return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
-                                  peak_rss_bytes=peak, detail=str(error), error=error)
+                return _failed(directory, error, peak)
     except (FileNotFoundError, NotADirectoryError):
-        return HTMLResult(DISCARDED, peak_rss_bytes=peak)  # The folder or its report is gone.
+        return HTMLResult(DISCARDED, peak_rss_bytes=peak, detail=CHANGED)  # The folder or its report is gone.
     except OSError as error:
-        return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
-                          peak_rss_bytes=peak, detail=str(error), error=error)
+        return _failed(directory, error, peak)
     return HTMLResult(WRITTEN, path=output, peak_rss_bytes=peak)
+
+
+def _failed(directory: Path, error: OSError, peak: int | None = None) -> HTMLResult:
+    return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
+                      peak_rss_bytes=peak, detail=str(error), error=error)
 
 
 def _remove_stale(directory: Path, page: Path) -> None:
