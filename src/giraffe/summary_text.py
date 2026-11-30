@@ -189,10 +189,14 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
     return " · ".join(parts)
 
 
-def extra_section(summary: RunSummary, section: ExtraSection) -> tuple[str, list[SectionLine]]:
-    """Title and depth-tagged lines of a gateway, multi-user or baseline section."""
+def extra_section(summary: RunSummary, section: ExtraSection, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
+    """Title and depth-tagged lines of a gateway, multi-user or baseline section.
+
+    ``detail=False`` leaves out multi-user per-conversation, per-turn and per-request listings (Markdown)."""
     if section.kind == "baseline":
         return _baseline_section(summary, section.data)
+    if section.kind == "multi_user":
+        return _multi_user(section.data, section.target if summary.multi else "", detail=detail)
     return _SECTIONS[section.kind](section.data, section.target if summary.multi else "")
 
 
@@ -219,8 +223,11 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
-def _multi_user(users: dict, target: str) -> tuple[str, list[SectionLine]]:
+def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
     out: list[SectionLine] = []
+
+    def requests(ids) -> str:
+        return f" · requests: {', '.join(ids) or 'none'}" if detail else ""
 
     def add(depth: int, text: str) -> None:
         out.append((depth, text))
@@ -248,7 +255,7 @@ def _multi_user(users: dict, target: str) -> tuple[str, list[SectionLine]]:
                 add(2, f"{user['user_id']}: {user['status']} · {user['matched_samples']} matched samples · "
                        f"slowdown {user['slowdown']} · {' '.join(user['reasons'])}")
                 for label, values in user["phases"].items():
-                    add(3, f"{label}: {values} · requests: {', '.join(user.get(label+'_request_ids', []))}")
+                    add(3, f"{label}: {values}" + (f" · requests: {', '.join(user.get(label+'_request_ids', []))}" if detail else ""))
         if evidence := window.get("interference"):
             add(1, f"Matched noisy-neighbor comparison: {evidence['status']}")
             for reason in evidence.get("reasons", []):
@@ -264,7 +271,7 @@ def _multi_user(users: dict, target: str) -> tuple[str, list[SectionLine]]:
                        f"{user.get('heavy_output_median_tokens')} tokens")
                 for reason in user.get("reasons", []):
                     add(3, f"{reason}")
-                for name in ("control_request_ids", "probe_request_ids", "heavy_request_ids"):
+                for name in ("control_request_ids", "probe_request_ids", "heavy_request_ids") if detail else ():
                     add(3, f"{name}: {', '.join(user.get(name, [])) or 'none'}")
         if evidence := window.get("cancellation"):
             add(1, f"Selected user: {evidence.get('selected_user_id')} · {evidence['status']}")
@@ -272,7 +279,7 @@ def _multi_user(users: dict, target: str) -> tuple[str, list[SectionLine]]:
                                 ("peer_continuation", "Peer continuation"), ("followup", "Same-user follow-up")):
                 item = evidence.get(key, {})
                 add(2, f"{label}: {item.get('status', 'inconclusive')} · "
-                       f"{' '.join(item.get('reasons', []))} · requests: {', '.join(item.get('request_ids', [])) or 'none'}")
+                       f"{' '.join(item.get('reasons', []))}" + requests(item.get('request_ids', [])))
             add(2, "Backend compute and memory release: unverified")
         fairness = window.get("fairness")
         if fairness:
@@ -297,7 +304,7 @@ def _multi_user(users: dict, target: str) -> tuple[str, list[SectionLine]]:
                    f"{outcome.get('completed', 0)}/{outcome.get('attempted', 0)} completed · "
                    f"{outcome.get('errors', 0)} errors · ready first/completion p95 {timing} ms · "
                    f"{user.get('coverage', {}).get('status', 'unknown')}")
-            for item in user.get("conversations", []):
+            for item in user.get("conversations", []) if detail else ():
                 add(2, f"Conversation {item['id']} · {item['mode']} · "
                        f"{len(item['turns'])}/{item['planned_turns']} turns · "
                        f"{item.get('stop_reason') or 'completed'}")

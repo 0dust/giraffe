@@ -1,5 +1,6 @@
 """CI exports preserve verdicts without exposing endpoint credentials."""
 from pathlib import Path
+import re
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -312,3 +313,50 @@ def test_markdown_and_junit_name_checks_from_the_same_model(tmp_path):
     titles = [case.find("system-out").text.removeprefix("Title: ") for case in ET.parse(junit).findall(".//testcase")]
     assert titles == ["Answer correctness", "Endpoint response"]
     assert all(f"| {title} |" in markdown.read_text() for title in titles)
+
+
+def _many_users_report():
+    """32 users x 30 fixed conversations x 32 turns: 30,720 turn entries in one measurement window."""
+    from tests.summary_fixtures import check, report
+    users = [{"user_id": f"user-{u:02d}", "profile": "steady", "status": "pass", "output_tokens_per_second": 12.5,
+              "outcomes": {"completed": 30, "attempted": 30, "errors": 0},
+              "latency": {"ready_first_answer_ms": {"p95": 120.0}, "ready_completion_ms": {"p95": 900.0}},
+              "coverage": {"status": "complete"},
+              "conversations": [{"id": f"u{u}-c{c}", "mode": "fixed", "planned_turns": 32,
+                                 "turns": [f"req-{u:02d}-{c:02d}-{k:02d}-0123456789abcdef" for k in range(32)]}
+                                for c in range(30)]} for u in range(32)]
+    window = {"phase": "measurement", "population": 32, "duration_seconds": 120, "planned_duration_seconds": 120,
+              "users": users}
+    return report([check("multi_user", "pass", metrics={"multi_user": {
+        "worst_user": {"user_id": "user-07", "population": 32, "status": "pass"}, "windows": [window]}})])
+
+
+def test_step_summary_for_a_large_multi_user_run_stays_under_github_limit(tmp_path):
+    path = tmp_path / "summary.md"
+    write_summary_md(_many_users_report(), path, tmp_path / "many-users.json")
+    text = path.read_text()
+    assert path.stat().st_size < 1024 * 1024
+    assert text.startswith("## PASS · ") and "| Multi-user | Passed |" in text
+    assert "- Worst served user: user-07 at 32 users · pass" in text and "- 32 users · 120 / 120 planned seconds" in text
+    assert "user-00 · steady · pass · 12.5 tok/s · 30/30 completed" in text
+    assert f"- Turn-by-turn evidence: {tmp_path / 'many-users.json'}" in text
+    assert f"  - 22 more in {tmp_path / 'many-users.json'}" in text
+    assert "Conversation " not in text and "Turn 1:" not in text and "req-00-00-00" not in text
+
+
+def test_step_summary_backstop_drops_whole_sections_from_the_end(tmp_path, monkeypatch):
+    from giraffe import ci_output
+    value = _many_users_report()
+    full = tmp_path / "full.md"
+    write_summary_md(value, full, tmp_path / "report.json")
+    sections = full.read_text().split("\n### ")
+    limit = len(full.read_text().encode()) - len(sections[-2].encode())  # too small for the Multi-user section
+    monkeypatch.setattr(ci_output, "STEP_SUMMARY_LIMIT_BYTES", limit)
+    path = tmp_path / "bounded.md"
+    write_summary_md(value, path, tmp_path / "report.json")
+    text = path.read_text()
+    assert len(text.encode()) <= limit and text.startswith("## PASS · ") and "### Report" in text
+    assert "### Multi-user" not in text and "| Multi-user | Passed |" in text
+    assert f"Some sections were left out to fit the GitHub step summary limit; see {tmp_path / 'report.json'}." in text
+    for table in re.findall(r"(?:^\|.*\n)+", text, re.M):  # every kept table keeps its header and separator
+        assert table.splitlines()[1].startswith("| ---")

@@ -95,6 +95,65 @@ def _md_hint(hint: Hint) -> str:
                    for text, command in hint.parts())
 
 
+STEP_SUMMARY_LIMIT_BYTES = 1_000_000  # GitHub rejects step summaries over 1 MiB
+MD_LIST_LIMIT = 10  # sibling items per list before "N more in <report>"
+
+
+def _report_location(summary: RunSummary) -> str:
+    path = summary.html_path or summary.json_path
+    return str(path.resolve()) if path else "the saved report"
+
+
+def _capped(lines: list[tuple[int, str]], where: str) -> list[tuple[int, str]]:
+    """At most MD_LIST_LIMIT siblings under each parent; the rest, with their children, become one "N more" line."""
+    out: list[tuple[int, str]] = []
+    counts: list[int] = []  # siblings seen at each open depth
+    omitted: list[int] = []
+    skipping: int | None = None  # depth of an omitted item whose children are skipped too
+
+    def close(depth: int) -> None:
+        while len(counts) > depth + 1:
+            level = len(counts) - 1
+            if omitted[level]:
+                out.append((level, f"{omitted[level]} more in {where}"))
+            counts.pop(), omitted.pop()
+
+    for depth, text in lines:
+        if skipping is not None and depth > skipping:
+            continue
+        skipping = None
+        close(depth)
+        while len(counts) <= depth:
+            counts.append(0), omitted.append(0)
+        counts[depth] += 1
+        if counts[depth] > MD_LIST_LIMIT:
+            omitted[depth] += 1
+            skipping = depth
+        else:
+            out.append((depth, text))
+    close(-1)
+    return out
+
+
+def _bounded(lines: list[str], where: str) -> list[str]:
+    """Drop whole detail sections from the end until the Markdown fits STEP_SUMMARY_LIMIT_BYTES.
+
+    The verdict block and the Report section always stay; a section is never cut part-way, so no table is split."""
+    def size(parts: list[str]) -> int:
+        return len("\n".join(parts).encode("utf-8"))
+
+    if size(lines) <= STEP_SUMMARY_LIMIT_BYTES:
+        return lines
+    starts = [index for index, line in enumerate(lines) if line.startswith("### ")]
+    head, sections = lines[:starts[0]] if starts else lines, [lines[a:b] for a, b in zip(starts, [*starts[1:], len(lines)])]
+    keep = [section for section in sections if section[0] == "### Report"]
+    details = [section for section in sections if section[0] != "### Report"]
+    note = [_md(f"Some sections were left out to fit the GitHub step summary limit; see {where}."), ""]
+    while details and size([*head, *(line for part in details for line in part), *note, *(line for part in keep for line in part)]) > STEP_SUMMARY_LIMIT_BYTES:
+        details.pop()
+    return [*head, *(line for part in details for line in part), *note, *(line for part in keep for line in part)]
+
+
 def _md_lines(summary: RunSummary) -> list[str]:
     """Markdown for exactly the sections the terminal shows by default, in the same order."""
     lines = [f"## {_md(summary.status.upper())} · {_md(summary.headline)}", ""]
@@ -127,10 +186,13 @@ def _md_lines(summary: RunSummary) -> list[str]:
                          f"{'<br>'.join(_md_hint(hint) for hint in hints)} |"
                          for state, metrics, hints in unavailable_rows(block))
         lines.append("")
+    where = _report_location(summary)
     for extra in summary.sections:
-        title, section_lines = extra_section(summary, extra)
+        title, section_lines = extra_section(summary, extra, detail=False)
         lines.extend([f"### {_md(title)}", ""])
-        lines.extend(f"{'  ' * depth}- {_md(text)}" for depth, text in section_lines)
+        lines.extend(f"{'  ' * depth}- {_md(text)}" for depth, text in _capped(section_lines, where))
+        if extra.kind == "multi_user":
+            lines.append(f"- {_md(f'Turn-by-turn evidence: {where}')}")
         lines.append("")
     for target in summary.targets:
         if target in summary.telemetry:
@@ -155,7 +217,8 @@ def write_summary_md(report: RunReport, path: Path, json_path: Path | None = Non
     ``directory`` is the run directory, by default the one holding ``json_path``."""
     if directory is None and json_path is not None:
         directory = Path(json_path).parent
-    lines = _md_lines(build_run_summary(report, json_path=json_path, html_path=html_path, directory=directory))
+    summary = build_run_summary(report, json_path=json_path, html_path=html_path, directory=directory)
+    lines = _bounded(_md_lines(summary), _report_location(summary))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")
