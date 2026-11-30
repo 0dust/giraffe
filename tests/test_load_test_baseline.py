@@ -135,9 +135,13 @@ def test_load_acceptance_qualifies_only_the_point_with_changed_stream_options():
             record.requested_stream_logprobs = False
             record.arrival_elapsed_ms = 130
 
-    target = compare_baseline(current, baseline).baseline["targets"][0]
+    compared = compare_baseline(current, baseline).baseline
+    target = compared["targets"][0]
     assert not target["reasons"] and target["status"] == "inconclusive"
     assert [row["acceptance_change"] for row in target["load_test"]["points"]] == ["unchanged_accepted", "work_changed"]
+    # The changed 50 req/s work carries no reason prose but still bounds the verdict.
+    assert target["reason_details"] == []
+    assert target["comparability"] == compared["comparability"] == "not_comparable"
     latency_rows = {row["load_point"]["rate"]: row for row in target["comparisons"] if row["metric"] == "latency_ms"}
     assert latency_rows[10]["status"] == "pass"
     assert latency_rows[50]["status"] == "inconclusive"

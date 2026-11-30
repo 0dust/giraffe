@@ -10,12 +10,12 @@ import os
 import re
 import shutil
 import sys
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from giraffe import clock as _clock
 from . import states
 from .conditions import condition_for
 from .deployment import redact_url
@@ -355,7 +355,7 @@ class ProgressLines:
 
     def __init__(self, console: Console, config, *, verbose: bool = False, clock: Callable[[], float] | None = None):
         self.console, self.config, self.verbose = console, config, verbose
-        self.clock = clock or time.monotonic
+        self.clock = clock or _clock.monotonic
         self.stage: dict[str, str] = {}  # last title printed per target
         self.announced: dict[str, set[tuple[str, str]]] = {}  # stage instances already printed per target
         self.last: dict[str, float] = {}
