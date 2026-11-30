@@ -118,8 +118,6 @@ def _page_run_id(head: str) -> str | None:
     if not re.match(r"\ufeff?\s*<!doctype html", head, re.IGNORECASE):
         return None  # JSON or any other file quoting Giraffe's markers is never Giraffe HTML
     match = re.search(r'<meta name="' + HTML_RUN_ID_META + r'" content="([^"]*)">', head)
-    # HTML from the renderer before the marker existed is recognised by its title.
-    match = match or re.search(r"<title>Giraffe — ([^<]*)</title>", head)
     return html.unescape(match.group(1)) if match else None
 
 
@@ -603,8 +601,7 @@ def is_current(directory: Path, page: Path | None = None) -> bool:
     """Whether a saved page shows the current report.json of `directory`: the one freshness test.
 
     Only a page from this exporter can be current: the hash and folder it records must match report.json
-    now. A page of the earlier Python renderer records neither and is never current (it is still a Giraffe
-    page for `html_write_refusal`, so it can be regenerated over).
+    now.
     """
     handle = open_current_page(directory, page)
     if handle is None:

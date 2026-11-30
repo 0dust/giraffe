@@ -504,10 +504,6 @@ async def test_ui_started_run_writes_report_html_and_download_serves_it(tmp_path
         report_path.write_bytes(report_path.read_bytes() + b"\n")
         fresh = await client.get(f"/api/runs/{identifier}/report.html")
         assert fresh.status_code == 200 and b'id="giraffe-report"' in fresh.content and fresh.content != download.content
-        # A legacy renderer's page is regenerated even when it is newer than report.json.
-        path.write_text("<!doctype html><title>Giraffe — legacy</title>")
-        legacy = await client.get(f"/api/runs/{identifier}/report.html")
-        assert b'<meta name="giraffe-export"' in legacy.content and b"legacy" not in legacy.content[:200]
 
 
 def test_cli_storage_limit_skips_html_with_one_warning(tmp_path, capsys):

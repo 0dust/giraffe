@@ -81,15 +81,13 @@ def test_the_export_names_its_run_in_an_escaped_marker_not_through_its_title(tmp
     head = (directory / "report.html").read_text()[:report_html.HTML_MARKER_BYTES]
     assert '<meta name="giraffe-run-id" content="a &quot;quoted&quot; &lt;run&gt; &amp; id">' in head
     assert html_run_id(directory / "report.html") == value.run_id
-    # Without the marker the page is not recognised: the legacy title rule does not match the export's title.
+    # Without the marker the page is not Giraffe HTML.
     stripped = re.sub(r'<meta name="giraffe-run-id"[^>]*>', "", head)
-    assert report_html._page_run_id(stripped) is None and "<title>Giraffe — " not in stripped
+    assert report_html._page_run_id(stripped) is None
 
 
 async def test_one_freshness_test_for_the_summary_listing_the_download_and_its_reuse(tmp_path, capsys):
-    """Only an exported page whose recorded report.json hash and folder match is current, whatever the times.
-    A page of the earlier Python renderer is never current: not listed, re-rendered on download, and replaced
-    by giraffe report --html (it is a Giraffe page, so the write guard lets it be regenerated over)."""
+    """Only an exported page whose recorded report.json hash and folder match is current, whatever the times."""
     from giraffe.cli import main
     from giraffe.report_html import companion_html, html_run_id
 
@@ -122,16 +120,6 @@ async def test_one_freshness_test_for_the_summary_listing_the_download_and_its_r
     json_path.write_bytes(json_path.read_bytes() + b"\n")  # same run id and times can follow; the hash does not
     assert not is_current(directory) and companion_html(json_path) is None and not listed()
 
-    # A page of the earlier renderer for this very run, newer than report.json.
-    legacy = f"<!doctype html><html><head><title>Giraffe — {run_id}</title></head><body>old page</body></html>"
-    page.write_text(legacy)
-    assert html_run_id(page) == run_id
-    assert not is_current(directory) and companion_html(json_path) is None and not listed()
-    regenerated = await downloaded()
-    assert b'<meta name="giraffe-export"' in regenerated and b"old page" not in regenerated
-    assert page.read_text() == legacy  # the download renders a copy; the folder's page is replaced by a writer
-    assert main(["report", str(directory), "--html"]) == 0
-    assert is_current(directory) and b"old page" not in page.read_bytes() and listed()
 
 
 def test_report_json_replaced_during_the_render_discards_the_page_silently(tmp_path):
@@ -1042,9 +1030,9 @@ def test_ctrl_c_during_an_explicit_export_exits_130_and_leaves_no_file(tmp_path,
 
 
 # I3: a destination path is judged by what it is (lstat), never by what it points to.
-_DESTINATIONS = ("giraffe page", "legacy page", "unrelated file", "link to giraffe page", "link to json",
+_DESTINATIONS = ("giraffe page", "unrelated file", "link to giraffe page", "link to json",
                  "dangling link", "directory")
-_REPLACEABLE = {"giraffe page", "legacy page"}
+_REPLACEABLE = {"giraffe page"}
 
 
 def _place_destination(kind: str, page: Path, outside: Path) -> dict:
@@ -1055,8 +1043,6 @@ def _place_destination(kind: str, page: Path, outside: Path) -> dict:
     giraffe_page = (other / "report.html").read_bytes()
     if kind == "giraffe page":
         page.write_bytes(giraffe_page)
-    elif kind == "legacy page":
-        page.write_text("<!doctype html><title>Giraffe — legacy</title>")
     elif kind == "unrelated file":
         page.write_bytes(NOT_GIRAFFE)
     elif kind == "directory":
