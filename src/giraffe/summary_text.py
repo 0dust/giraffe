@@ -5,6 +5,7 @@ Section lines carry a depth (0 is the section's own level) and each renderer ind
 """
 from __future__ import annotations
 
+import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -146,6 +147,12 @@ def stage_name(scenario: str, config=None) -> str | None:
     return "Running checks"
 
 
+# Same identity and wording as loadPointIdentity / loadPointLabel in static/app.js.
+_LOAD_POINT = re.compile(r"^load_(?P<source>primary|legacy_.+?)_(?:combinations|mixed|stress)_[a-z_]+?_"
+                         r"(?P<pattern>concurrent|constant|poisson|bursts)(?P<bursts>_bursts)?_(?:c[0-9]+|r[0-9.e+-]+|only)(?:\.|$)")
+LOAD_PATTERN_LABELS = {"constant": "Constant", "poisson": "Poisson", "bursts": "Bursts only"}
+
+
 def progress_stage_title(scenario: str, config=None, *, preparing: bool = False) -> str | None:
     """Stage name plus what distinguishes this condition within its check."""
     title = stage_name(scenario, config)
@@ -159,10 +166,17 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
     parts = [title]
     if detail not in {title, scenario}:
         parts.append(detail)
+    traffic = _LOAD_POINT.match(condition["id"])
     if (concurrency := condition["parameters"].get("concurrency")) is not None:
         parts.append(f"{concurrency} concurrent")
     elif (rate := condition.get("rate_rps")) is not None:
         parts.append(f"{rate:g} req/s")
+    if traffic and traffic["pattern"] != "concurrent":
+        # The run page's traffic label (loadPointLabel in app.js): equal rates of two patterns stay distinct.
+        parts.append(LOAD_PATTERN_LABELS[traffic["pattern"]]
+                     + (" + bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""))
+    if traffic and traffic["source"] != "primary":
+        parts.append(traffic["source"].replace("_", " ").capitalize())
     return " · ".join(parts)
 
 

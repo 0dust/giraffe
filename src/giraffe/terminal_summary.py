@@ -395,20 +395,19 @@ class ProgressLines:
             instance = self._instance(kind, scenario, event)
         if self.held and (title or kind in self.END_EVENTS):
             held_target, held_title, _ = self.held
-            if not (title and held_target == target and title.startswith(held_title + " · ")):
+            if not (title and held_target == target and (title == held_title or title.startswith(held_title + " · "))):
                 self._release_held()
             else:
                 self.held = None
         announced = self.announced.setdefault(target, set())
-        if title and instance not in announced:
+        if title and instance not in announced:  # keyed by condition id only: two conditions never share a line
             announced.add(instance)
-            if self.stage.get(target) != title:
-                self.stage[target], self.last[target] = title, now
-                if kind == "scenario_started":
-                    self.held = (target, title, seconds)
-                else:
-                    self._line(seconds, self._where(target) + title)
-                return
+            self.stage[target], self.last[target] = title, now
+            if kind == "scenario_started":
+                self.held = (target, title, seconds)
+            else:
+                self._line(seconds, self._where(target) + title)
+            return
         if target in self.stage and now - self.last[target] >= HEARTBEAT_SECONDS:
             parts = [f"{self._where(target)}still running"]
             if (counts := event.get("request_counts")) is not None:

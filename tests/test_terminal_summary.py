@@ -473,6 +473,45 @@ def test_interleaved_requests_of_two_active_conditions_print_one_line_each(verbo
     assert len(stages) == 2 and len(set(stages)) == 2, stages
 
 
+def _load_progress(conditions, events):
+    config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}])
+    clock = Clock()
+    progress, lines = progress_console(config, clock)
+    for step, scenario in enumerate(events):
+        clock.now = step / 10
+        if scenario in conditions:
+            conditions.remove(scenario)
+            progress({"event": "condition_started", "target": "local", "scenario": scenario, "elapsed_seconds": clock.now,
+                      "condition": {"id": scenario}})
+        progress({"event": "request_started", "target": "local", "scenario": scenario, "condition_id": scenario,
+                  "elapsed_seconds": clock.now})
+    return lines[2:]
+
+
+def test_equal_rate_conditions_of_different_patterns_print_one_line_each():
+    """Constant and Poisson at the same rate are distinct conditions, named with the run page's pattern label."""
+    constant, poisson = ("load_primary_combinations_short_short_constant_r5",
+                         "load_primary_combinations_short_short_poisson_r5")
+    stages = _load_progress([constant, poisson], [constant, constant, poisson, poisson])
+    assert stages == ["     0.00s  Load test · Short input / short output · 5 req/s · Constant",
+                      "     0.20s  Load test · Short input / short output · 5 req/s · Poisson"]
+
+
+def test_interleaved_requests_of_one_condition_print_one_line():
+    poisson = "load_primary_combinations_short_short_poisson_r5"
+    assert _load_progress([poisson], [poisson] * 8) == ["     0.00s  Load test · Short input / short output · 5 req/s · Poisson"]
+
+
+def test_load_titles_tell_every_traffic_pattern_apart():
+    from giraffe.summary_text import progress_stage_title
+    ids = [f"load_primary_combinations_short_short_{tail}" for tail in
+           ("constant_r5", "poisson_r5", "constant_bursts_r5", "poisson_bursts_r5", "bursts_only", "concurrent_c5")]
+    ids.append("load_legacy_capacity_combinations_short_short_constant_r5")
+    titles = [progress_stage_title(value) for value in ids]
+    assert len(set(titles)) == len(titles), titles
+    assert titles[2].endswith("5 req/s · Constant + bursts") and titles[4].endswith("· Bursts only")
+
+
 def test_session_turns_are_one_condition_with_one_line():
     """Turns of interleaved sessions are one condition; announcing each turn repeated them all run long."""
     config = RunConfig(targets=[{"name": "local", "url": "http://x/v1", "model": "tiny"}], checks=["sessions"],
