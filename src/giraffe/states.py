@@ -137,7 +137,7 @@ CHECK_PHASE_TRANSITIONS: Final = {
     CHECK_PHASE_DONE: frozenset({CHECK_PHASE_DONE}),
 }
 # These checks wait for judging when the request pack contains judge-scored specs.
-JUDGED_CHECKS: Final = frozenset({"correctness", "capacity", "load"})
+JUDGED_CHECKS: Final = frozenset({"correctness", "load"})
 
 # Run lifecycle: .web.json state and run API state.
 RUN_QUEUED: Final = "queued"

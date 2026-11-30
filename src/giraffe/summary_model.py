@@ -230,9 +230,8 @@ def checks_with_baseline_notes(report: RunReport) -> list[tuple[CheckResult, str
         target = next((target for target in baseline.get("targets", [])
                        if target.get("target") == comparison.target), {})
         regressed = {row.get("check") for row in target.get("comparisons", []) if row.get("status") == states.CHECK_FAIL}
-        for key, check_id, points in (("traffic_capacity", "capacity", "stages"), ("load_test", "load", "points")):
-            if any(row.get("status") == states.CHECK_FAIL for row in (target.get(key) or {}).get(points, [])):
-                regressed.add(check_id)
+        if any(row.get("status") == states.CHECK_FAIL for row in (target.get("load_test") or {}).get("points", [])):
+            regressed.add("load")
         affected = [check for check in target_checks if check.id in regressed]
         # Legacy comparison records may not identify a check; annotate a real check rather than invent one.
         for check in affected or target_checks[:1]:

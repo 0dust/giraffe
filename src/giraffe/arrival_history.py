@@ -4,7 +4,7 @@ import math
 
 from .deployment import fixture_hash
 from .fixtures import FIXTURE_VERSION
-from .load_test import admission_limit, point_shapes, settings_sets, test_points
+from .load_test import admission_limit, point_shapes, test_points
 from .models import RunConfig
 
 
@@ -26,16 +26,14 @@ def workload_keys(config):
         "targets": [{key: target.model_dump(mode="json").get(key) for key in
                      ("name", "url", "model", "tokenizer", "identity", "route", "parent", "api_key_env", "headers_env")}
                     for target in config.targets]})
-    settings_keys = {}
-    for source, settings in settings_sets(config.load_test):
-        values = settings.model_dump(mode="json")
-        values.pop("pass_criteria", None)
-        # Other rate points can change the automatic pool used at this point.
-        values["admission_limit"] = admission_limit(config, settings)
-        values["patterns"].pop("rates", None)
-        settings_keys[source] = fixture_hash(values)
-    return {point["id"]: fixture_hash({"shared": shared, "settings": settings_keys[point["source"]],
-            "point": {key: point.get(key) for key in ("source", "type", "workload", "pattern", "bursts")}})
+    values = config.load_test.model_dump(mode="json")
+    values.pop("pass_criteria", None)
+    # Other rate points can change the automatic pool used at this point.
+    values["admission_limit"] = admission_limit(config, config.load_test)
+    values["patterns"].pop("rates", None)
+    settings_key = fixture_hash(values)
+    return {point["id"]: fixture_hash({"shared": shared, "settings": settings_key,
+            "point": {key: point.get(key) for key in ("type", "workload", "pattern", "bursts")}})
             for point in test_points(config.load_test)}
 
 
@@ -81,7 +79,6 @@ def guidance(config, observations):
 
     if "load" not in config.checks:
         return []
-    own = dict(settings_sets(config.load_test))
     keys = workload_keys(config)
     rows = []
     for target in config.targets:
@@ -100,7 +97,7 @@ def guidance(config, observations):
                 continue
             latest = max(matches, key=lambda entry: _datetime(entry["finished_at"]))
             cohort = [entry for entry in matches if entry["cohort"] == latest["cohort"]]
-            expected_shapes = set(point_shapes(own[point["source"]], point))
+            expected_shapes = set(point_shapes(config.load_test, point))
             if len(cohort) != len(expected_shapes) or {entry["shape"] for entry in cohort} != expected_shapes:
                 rows.append({"target": target.name, "point_id": point["id"], "status": "unknown",
                              "message": "Previous arrival evidence is incomplete for the selected workload shapes."})

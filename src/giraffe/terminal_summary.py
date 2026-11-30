@@ -20,7 +20,6 @@ from . import states
 from .conditions import condition_for
 from .deployment import redact_url
 from .display_format import display_width, elapsed, number, pad
-from .load_test import settings_sets
 from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary
@@ -430,7 +429,7 @@ def run_header_lines(config, term: Terminal) -> list[str]:
     overrides = []
     for check_id in config.checks:
         if check_id == "load":
-            timeouts = [(f"load/{name}", settings.request_timeout_seconds) for name, settings in settings_sets(config.load_test)]
+            timeouts = [("load", config.load_test.request_timeout_seconds)]
         else:
             timeouts = [(check_id, config.effective_check(check_id).get("request_timeout_seconds"))]
         overrides += [f"{name} {timeout:g}s" for name, timeout in timeouts

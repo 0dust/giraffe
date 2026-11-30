@@ -159,7 +159,7 @@ def stage_name(scenario: str, config=None) -> str | None:
 
 
 # Same identity and wording as loadPointIdentity / loadPointLabel in static/app.js.
-_LOAD_POINT = re.compile(r"^load_(?P<source>primary|legacy_.+?)_(?:combinations|mixed|stress)_[a-z_]+?_"
+_LOAD_POINT = re.compile(r"^load_primary_(?:combinations|mixed|stress)_[a-z_]+?_"
                          r"(?P<pattern>concurrent|constant|poisson|bursts)(?P<bursts>_bursts)?_(?:c[0-9]+|r[0-9.e+-]+|only)(?:\.|$)")
 LOAD_PATTERN_LABELS = {"constant": "Constant", "poisson": "Poisson", "bursts": "Bursts only"}
 
@@ -186,8 +186,6 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
         # The run page's traffic label (loadPointLabel in app.js): equal rates of two patterns stay distinct.
         parts.append(LOAD_PATTERN_LABELS[traffic["pattern"]]
                      + (" + bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""))
-    if traffic and traffic["source"] != "primary":
-        parts.append(traffic["source"].replace("_", " ").capitalize())
     return " · ".join(parts)
 
 

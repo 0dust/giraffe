@@ -942,7 +942,6 @@ class Limits(Model):
     min_output_tokens_per_second: float | None = Field(default=None, gt=0)
     max_error_rate: float = Field(default=0, ge=0, le=1)
     min_correctness: float = Field(default=1, ge=0, le=1)
-    fairness_max_ratio: float | None = Field(default=None, gt=1)
     recovery_max_ratio: float | None = Field(default=None, gt=1)
     gpu_max_temperature_c: float | None = Field(default=None, gt=0)
     regression_percent: float = Field(default=20, ge=0)
@@ -979,15 +978,11 @@ class TrafficConfig(Model):
     duration_seconds: float = Field(default=5, gt=0, le=MAX_STAGE_SECONDS)
     arrival: Literal["steady", "poisson"] = "steady"
     max_in_flight: int | None = Field(default=None, ge=1, le=MAX_SIMULTANEOUS_REQUESTS)
-    expected_response_seconds: float | None = Field(default=None, gt=0,
-        description="Optional response-time estimate for capacity risk; does not change traffic.")
     seed: int = Field(default=42, ge=0)
     mix: TrafficMix = Field(default_factory=TrafficMix)
     scheduler_lag_tolerance_ms: float = Field(default=100, gt=0)
     drain_timeout_seconds: float | None = Field(default=None, gt=0,
         description="Legacy traffic drain limit; null lets each request finish or reach its own timeout.")
-    long_input_chars: int = Field(default=4096, ge=128, le=1_000_000)
-    long_output_words: int = Field(default=32, ge=2, le=4096)
 
     @model_validator(mode="after")
     def validate_schedule(self) -> TrafficConfig:
@@ -2415,7 +2410,6 @@ class RequestRecord(PersistedModel):
     input_chars: int = 0
     requested_max_tokens: int = 0
     stream: bool = True
-    traffic_stage: int | None = None
     traffic_rate_rps: float | None = None
     traffic_class: str | None = None
     scheduled_offset_ms: float | None = None

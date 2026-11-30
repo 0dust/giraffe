@@ -67,8 +67,6 @@ def configured_metrics(limits: Limits, check: str | None = None) -> tuple[str, .
               "max_stream_gap_ms": limits.stream_gap_ms,
               "generation_tokens_per_second": limits.min_output_tokens_per_second}
     metrics = [key for key, value in values.items() if value is not None]
-    if check in {"fairness", "mixed"} and limits.fairness_max_ratio is not None:
-        metrics.append("latency_ms")
     if check == "recovery" and limits.recovery_max_ratio is not None:
         metrics.extend(("latency_ms", "first_output_ms"))
     return tuple(dict.fromkeys(metrics))

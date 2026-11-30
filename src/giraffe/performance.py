@@ -188,10 +188,7 @@ def _cohort(record):
     if _preparation(record):
         return identity
     if point or _PERFORMANCE_CHECKS.intersection(record.check_ids):
-        if record.traffic_stage is not None and re.fullmatch(r"traffic(?:_stage_|-)\d+", identity):
-            identity = "traffic"
         identity = re.sub(r"_stage_\d+$", "", identity)
-        identity = re.sub(r"^bucket_c\d+_(?=(?:short|medium|long)_(?:short|medium|long)$)", "bucket_", identity)
         identity = re.sub(r"_c\d+(?=\.|$)", "", identity)
         identity = re.sub(r"_r[0-9.e+-]+(?=\.|$)", "", identity)
         # Concurrent, fixed-rate, Poisson and burst delivery alter the schedule,
@@ -199,10 +196,10 @@ def _cohort(record):
         if identity.startswith("load_"):
             identity = re.sub(r"_(?:concurrent|constant|poisson|bursts)(?:_bursts)?(?:_only)?$", "", identity)
         parts = [identity]
-        parts.extend(f"{key}={point[key]}" for key in ("source", "type", "workload", "shape", "phase", "role")
+        parts.extend(f"{key}={point[key]}" for key in ("type", "workload", "shape", "phase", "role")
                      if point.get(key) is not None and not (key == "role" and point[key] == "request"))
         parts.append("check=" + ",".join(sorted(record.check_ids)))
-        parts.extend(f"{key}={record.workload[key]}" for key in ("source", "request_source", "input_shape", "output_shape", "role", "phase")
+        parts.extend(f"{key}={record.workload[key]}" for key in ("request_source", "input_shape", "output_shape", "role", "phase")
                      if record.workload.get(key) is not None)
         return ":".join(parts)
     return identity
@@ -235,13 +232,11 @@ def _cohort_label(group, observation):
         if role:
             label += " · " + str(role).replace("_", " ").capitalize()
         return check, label
-    if first.traffic_stage is not None or first.scenario.startswith("traffic_stage_"):
-        return check, check_label
     saved = next((row.get("condition", {}).get("label") for row in observation.get("conditions", [])
                   if row.get("condition", {}).get("id") == first.condition_id), None)
     label = saved or condition_for(first.scenario, first.workload)["label"]
     label = re.sub(r"(?: · | at )\d+(?: concurrent requests?| at once| per second).*?$", "", label)
-    if re.fullmatch(r"(?:synthetic|traffic)_stage_\d+", first.scenario):
+    if re.fullmatch(r"synthetic_stage_\d+", first.scenario):
         label = saved.split(" · ")[0] if saved else "Comparable request workload"
     return check, f"{check_label} · {label}" if check in _PERFORMANCE_CHECKS and label != check_label else label
 
@@ -435,7 +430,7 @@ def _window_summary(report, target, window, records, series, observation):
             row["sample_unit"] = "gaps"
     outcome_records = [
         r for r in population
-        if not (r.http_status == 429 and not r.intentional and not r.load_point and r.traffic_stage is None
+        if not (r.http_status == 429 and not r.intentional and not r.load_point and r.traffic_rate_rps is None
                 and "load" not in r.check_ids and _ordinary_rate_limit_scope(r.scenario))
     ]
     stats = _stats(outcome_records)
@@ -591,7 +586,6 @@ def _bind_existing(report, target, window, records, observation, put):
     """Expose existing qualification, never infer capacity from observed rates."""
     checks = [c for c in report.checks if c.target == target]
     by_id = {c.id: c.metrics for c in checks}
-    ids = {r.id for r in records}
     cohort = window["cohort_id"]
     user_summary = by_id.get("multi_user", {}).get("multi_user", observation.get("multi_user", {}).get("summary", {}))
     user_window = next((value for value in user_summary.get("windows", [])
@@ -599,18 +593,9 @@ def _bind_existing(report, target, window, records, observation, put):
     load = by_id.get("load", observation.get("load_test", {}))
     point_ids = {(row.load_point or {}).get("point_id") for row in records}
     points = [p for p in load.get("points", []) if str(p.get("id")) in point_ids]
-    capacity_records = [row for row in records if "capacity" in row.check_ids and row.traffic_stage is not None]
-    stage_ids = {row.traffic_stage for row in capacity_records}
-    stage_entries = [(s.get("stage_index", index), s) for index, s in enumerate(
-        by_id.get("capacity", {}).get("traffic_stages", observation.get("capacity", [])))
-        if isinstance(s, dict) and s.get("stage_index", index) in stage_ids]
-    stages = [stage for _, stage in stage_entries]
     if points:
         delivery = [{key: p.get(key) for key in ("id", "scheduled", "dispatched", "not_sent", "local_drops", "late_drops", "not_offered", "window_reason", "reason", "reason_code")}
                     for p in points]
-    elif stages:
-        delivery = [{key: s.get(key) for key in ("stage_index", "scheduled", "started", "dispatched", "dropped_local", "dropped_late", "local_drops", "late_drops", "not_offered", "reasons")}
-                    for s in stages]
     elif user_window.get("offer_accounting") and (window["kind"] == "full" or not window.get("includes_drain")):
         offers = user_window.get("offers")
         if window["kind"] == "stage" and offers is not None:
@@ -627,45 +612,20 @@ def _bind_existing(report, target, window, records, observation, put):
         samples=len(delivery or ()), state="measured" if delivery else "not_applicable")
     accepted = [p for p in points if p.get("status") == "pass"]
     rate_findings = [p.get("rate") for p in accepted if p.get("rate") is not None and p.get("pattern") in {"constant", "poisson"} and not p.get("bursts")]
-    rate_findings += [s.get("rate_rps") for s in stages if s.get("accepted") and s.get("rate_rps") is not None]
     put("highest_acceptable_rate", max(rate_findings, default=None), "Highest acceptable arrival rate", "req/s",
         "Existing qualified acceptance at tested rates for this cohort; not maximum deployment capacity",
         samples=len(rate_findings), state="measured" if rate_findings else "insufficient_evidence",
         reason=None if rate_findings else "No accepted arrival-rate evidence for this cohort.")
-    goodput, legacy_coverage = [], []
+    goodput = []
     missing_goodput = set()
-    capacity_config = (report.manifest.get("effective_checks", {}).get("capacity")
-                       or report.manifest.get("config", {}))
-    capacity_limits = capacity_config.get("limits", {})
-    limited = any(capacity_limits.get(key) is not None for key in ("first_output_ms", "latency_ms"))
-    valid_counts, scored_counts = Counter(), Counter()
-    if stage_entries:
-        for record in capacity_records:
-            if record.valid and record.status == states.REQUEST_COMPLETED:
-                valid_counts[record.traffic_stage] += 1
-                scored_counts[record.traffic_stage] += record.score is not None
-    for stage_index, stage in stage_entries:
-        stage_valid, stage_scored = valid_counts[stage_index], scored_counts[stage_index]
-        legacy_coverage.append({"scored": stage_scored, "valid": stage_valid, "unscored": stage_valid-stage_scored})
-        if not limited:
-            missing_goodput.add("No first-answer or completion latency limit is established.")
-        if not stage_scored:
-            missing_goodput.add("Answers are unscored; answer correctness is unknown.")
-        if stage.get("goodput_rps") is not None and not stage.get("generator_limited") and limited and stage_scored:
-            goodput.append(stage["goodput_rps"])
-        elif limited and stage_scored:
-            missing_goodput.add("No client-qualified goodput rate was recorded for this load point.")
     shapes = {(row.load_point or {}).get("shape") for row in records} - {None}
     point_groups = [group for point in points for group in point.get("groups", [])
                     if not shapes or group.get("shape") in shapes]
     load_config = report.manifest.get("config", {}).get("load_test")
-    settings = {"primary": load_config} if isinstance(load_config, dict) else {}
-    for index, migrated in enumerate(settings.get("primary", {}).get("migrated_tests", [])):
-        settings[f"legacy_{index}_{migrated['source']}"] = migrated["settings"]
+    criteria = load_config.get("pass_criteria") if isinstance(load_config, dict) else None
     for point in points:
         groups = [group for group in point.get("groups", []) if not shapes or group.get("shape") in shapes]
         seconds = point.get("observation_seconds")
-        criteria = (settings.get(point.get("source", "primary")) or {}).get("pass_criteria")
         limited = (any(criteria.get(key) is not None for key in ("max_first_answer_ms", "max_completion_ms"))
                    if criteria is not None else False)
         scored = any((_number(group.get("scored")) and group["scored"] > 0)
@@ -680,7 +640,7 @@ def _bind_existing(report, target, window, records, observation, put):
             goodput.append(sum(g["correct_work_meeting_limits"] for g in groups)/seconds)
         elif not missing_goodput:
             missing_goodput.add("Complete observation duration and qualified client timing are required.")
-    coverage_groups = point_groups + legacy_coverage
+    coverage_groups = point_groups
     partial_scoring = any(group.get("unscored", 0) > 0 for group in coverage_groups)
     reason = (" ".join(sorted(missing_goodput)) if missing_goodput else
               "Separate load-point rates are not pooled; select one load-point window." if len(goodput) > 1 else
@@ -691,13 +651,13 @@ def _bind_existing(report, target, window, records, observation, put):
         scored_count = sum(group["scored"] for group in coverage_groups)
         valid_count = sum(group["valid"] for group in coverage_groups)
         request_coverage = {"sample": scored_count, "eligible": valid_count, "missing": valid_count-scored_count}
-    coverage_note = (f"{len(goodput)} / {len(points)+len(stages)} eligible load points"
+    coverage_note = (f"{len(goodput)} / {len(points)} eligible load points"
                      + (f" · {request_coverage['sample']} / {request_coverage['eligible']} scored valid requests"
                         if request_coverage is not None else ""))
     put("goodput", goodput[0] if available_goodput else None,
         "Scored-subset correct goodput" if partial_scoring and goodput else "Goodput", "req/s",
         "Valid, correct answers meeting configured latency limits per observation second; unscored answers are excluded",
-        samples=len(goodput), eligible=len(points)+len(stages), sample_unit="load points", request_coverage=request_coverage,
+        samples=len(goodput), eligible=len(points), sample_unit="load points", request_coverage=request_coverage,
         scored_subset=partial_scoring, display_note=coverage_note,
         state="measured" if available_goodput else "insufficient_evidence",
         reason=None if available_goodput else reason,
@@ -738,8 +698,7 @@ def _bind_existing(report, target, window, records, observation, put):
             reason=None if complete else "Not every planned user has a known shared-window output rate.",
             window_policy=user_summary.get("window_policy"))
     matched = [p for p in points if p.get("interference")]
-    legacy = by_id.get("concurrency", {}).get("load_types", {}).get("interference", {}).get("points", [])
-    interference = [p.get("interference") for p in matched] or [p.get("interference", p) for p in legacy if ids.intersection(p.get("request_ids", []))]
+    interference = [p.get("interference") for p in matched]
     for key, field, label in (("decode_interference", "slowdown", "Decode interference slowdown"),
                               ("response_interference", "response_time_ratio", "Response-time interference ratio")):
         values = []
@@ -900,7 +859,7 @@ def _baseline_rows(report, target, window, records, put):
             scenario = row.get("scenario")
             return (check, scenario) in check_scenarios or (check in checks and scenario == cohort)
         point = row.get("load_point") or {}
-        fields = ("source", "type", "workload", "shape", "pattern", "level", "rate", "bursts")
+        fields = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
         return bool(point) and any(
             (point["point_id"] == other.get("point_id") if point.get("point_id")
              else all(point.get(key) == other.get(key) for key in fields))
@@ -911,9 +870,6 @@ def _baseline_rows(report, target, window, records, put):
 
     # Existing comparisons already carry sample/shape/timing qualifications.
     comparisons = [r for r in entry.get("comparisons", []) if matches(r)]
-    capacity_stage_ids = {record.traffic_stage for record in records if "capacity" in record.check_ids}
-    traffic = [row for index, row in enumerate(entry.get("traffic_capacity", {}).get("stages", []))
-               if index in capacity_stage_ids and row.get("status") in {"pass", "fail"}]
     mapping = (("baseline_throughput", "Throughput change",
                 {"output_tokens_per_second", "shared_window_output_tokens_per_second"}),
                ("baseline_timing", "Latency / first-output change", {"latency_ms", "first_output_ms", "max_stream_gap_ms",
@@ -923,10 +879,6 @@ def _baseline_rows(report, target, window, records, put):
     for key, label, names in mapping:
         rows = [r for r in comparisons if r.get("metric") in names]
         qualified = [r for r in rows if r.get("status") in {"pass", "fail"} and "worsening" in r]
-        if key == "baseline_throughput":
-            qualified += [{"goodput_delta_rps": row.get("goodput_delta_rps"), "rate_rps": row.get("rate_rps"),
-                           "kind": "qualified arrival goodput change", "status": row["status"]} for row in traffic
-                          if row.get("goodput_delta_rps") is not None]
         qualification = ("Shared-window delivery compares completed output per user in the common measurement interval."
                          if key == "baseline_throughput" and window["kind"] == "full" and user_cohorts else
                          "Output-token rates in existing comparisons are per-request end-to-end rates; goodput deltas use requests/s. No aggregate throughput delta is invented.")
@@ -939,7 +891,6 @@ def _baseline_rows(report, target, window, records, put):
                 if (r.get("current") or {}).get("id") in point_ids
                 and (r.get("acceptance_change") in {"gained", "lost", "unchanged_accepted", "unchanged_not_accepted"}
                      or ("acceptance_change" not in r and r.get("status") in {"pass", "fail"}))]
-    capacity += traffic
     put("baseline_capacity", capacity or None, "Accepted capacity change", "tested load", "Existing qualified tested-load baseline; not inferred saturation",
         samples=len(capacity), state="measured" if capacity else ("no_baseline" if baseline is None else "insufficient_evidence"))
 

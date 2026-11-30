@@ -16,7 +16,7 @@ from giraffe import states
 from giraffe.concurrent_load import OutputProgress, calibrate
 from giraffe.load_test import _shape_sources, build_spec
 from giraffe.models import (
-    CheckResult, LoadTestSettings, Limits, _steady_offer_count, scheduled_multi_user_slots,
+    CheckResult, LoadTestSettings, _steady_offer_count, scheduled_multi_user_slots,
 )
 from giraffe.traffic import ExplicitTrafficStage, run_stage
 
@@ -314,7 +314,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
             else:
                 point = {"id": scenario, "type": "combinations", "workload": "combinations",
                          "pattern": "concurrent", "level": window["population"], "rate": None,
-                         "bursts": False, "source": "primary", "_source_index": sequence}
+                         "bursts": False, "_source_index": sequence}
                 nonce = uuid.uuid4().hex if window.get("role") else None
                 spec = build_spec(run, load_settings, point, user["profile"], calibration,
                                   frozen_sources=(sources_by_profile or {}).get(user["profile"]),
@@ -481,7 +481,7 @@ async def run_arrival_window(run, target, client, settings, load_settings, calib
         offer = offers[index]
         point = {"id": window["id"], "type": "combinations", "workload": "combinations",
                  "pattern": "constant", "level": window["population"], "rate": window["requests_per_second"],
-                 "bursts": offer["origin"] == "burst", "source": "primary",
+                 "bursts": offer["origin"] == "burst",
                  "_source_index": offer["matched_work_sequence"]-1}
         recovery = window["scenario"] == "recovery"
         nonce = (uuid.uuid4().hex if recovery else hashlib.sha256(
@@ -515,7 +515,6 @@ async def run_arrival_window(run, target, client, settings, load_settings, calib
         def finished(record):
             annotate(record)
             # This schedule uses its own window ID and offer ledger.
-            record.traffic_stage = None
             record.traffic_rate_rps = None
             offer["request_id"] = record.id
             user["request_ids"].append(record.id)
@@ -542,10 +541,10 @@ async def run_arrival_window(run, target, client, settings, load_settings, calib
         max_in_flight=max_in_flight,
         scheduler_lag_tolerance_ms=lag_tolerance_ms),
         rate_rps=per_user_rate*activations[0],
-        stage_index=0, fixtures={}, execute=send, reserve_offer=reserve, try_acquire=run.try_acquire_slot,
-        release=run.release_slot, stop_reason=stop, deadline=run.deadline, limits=Limits(),
+        stage_index=0, execute=send, reserve_offer=reserve, try_acquire=run.try_acquire_slot,
+        release=run.release_slot, stop_reason=stop, deadline=run.deadline,
         schedule_override=[(o["offset_seconds"], o["profile"]) for o in offers], spec_factory=build,
-        check_id="multi_user", scenario=window["id"], run_start=run.start, return_evidence=True,
+        check_id="multi_user", scenario=window["id"], run_start=run.start,
         on_drop=lambda: run.drop_offer(target.name, window["id"]),
         schedule_observations=stage_rows, schedule_stage_id=window["id"],
         schedule_label=window["role"], schedule_pattern="steady_with_bursts" if bursts else "constant")
@@ -691,8 +690,7 @@ async def execute(run, target, client):
                                      request_timeout_seconds=run.config.request_timeout_seconds)
     if run.config.custom_fixtures:
         from giraffe.fixtures import load_custom_fixtures
-        run.load_custom_specs = load_custom_fixtures(run.config.custom_fixtures,
-            legacy_max_output_tokens=run.config.legacy_custom_fixture_max_output_tokens)
+        run.load_custom_specs = load_custom_fixtures(run.config.custom_fixtures)
     sources = run.pack_specs or getattr(run, "load_custom_specs", [])
     # Resolve candidates once from saved inputs, never from later peer results.
     profiles = {user["profile"] for window in windows for user in window["users"]}
