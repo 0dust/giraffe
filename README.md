@@ -8,9 +8,7 @@
 <h3 align="center">Check whether your self-hosted LLM performs as expected.</h3>
 
 <p align="center">
-  Throughput benchmarks don't read the answers. Eval suites don't apply production load.<br>
-  Giraffe does both in one run: it sends your prompts at the load you expect, grades every answer,<br>
-  times every response and compares the result with your last good run.
+  Grade every answer and time every response under real load, then compare with your last good run.
 </p>
 
 <p align="center">
