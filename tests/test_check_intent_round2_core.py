@@ -385,7 +385,8 @@ async def test_v2_socket_free_server_release_precedes_client_cleanup(monkeypatch
             slot.release()
             yield DONE
         async def aclose(self):
-            await asyncio.sleep(.006)
+            # Cleanup far slower than the margin below: timing that waited for it lands >= 60 ms late.
+            await asyncio.sleep(.06)
     async def handler(request):
         await slot.acquire()
         return httpx.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"})
@@ -396,7 +397,7 @@ async def test_v2_socket_free_server_release_precedes_client_cleanup(monkeypatch
         rows = await asyncio.gather(*(client.execute(spec) for _ in range(4)))
     for r in rows:
         r.timing_start_ms = r._timing_started_monotonic * 1000
-        assert r.valid and 0 <= r.elapsed_ms-r.stream_end_ms < 4
+        assert r.valid and 0 <= r.elapsed_ms-r.stream_end_ms < 30
     assert peak_evidenced_concurrency(rows) <= 1 if serial else peak_evidenced_concurrency(rows) == 4
     assert max_evidenced_overlap(rows, rows) == (1 if serial else 2)
 
