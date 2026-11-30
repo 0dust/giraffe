@@ -23,8 +23,8 @@ def run_browser_script(script):
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from FORM_PATH;
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const source=appSource();
 const defaults=CONFIG;
 const storage=new Map();
 function browser(config=defaults,hash='#new'){
@@ -32,7 +32,7 @@ function browser(config=defaults,hash='#new'){
   for(const id of ['main','connection-error','suite-version','runner-location','active-run-link','run-count','nav-runs','nav-new','breadcrumb']){
     nodes['#'+id]={innerHTML:'',textContent:'',classList:{toggle(){}},setAttribute(){},querySelectorAll:()=>[]};
   }
-  const context={assert,structuredClone,...formConfig,nodes,listeners,windowListeners,paths,
+  const context={assert,structuredClone,...appModules,nodes,listeners,windowListeners,paths,
     location:{hash},setTimeout(){},clearTimeout(){},
     sessionStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     document:{body:{dataset:{}},querySelector:q=>nodes[q]||null,querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},
@@ -120,18 +120,18 @@ await page.run(`
 state.detail={id:'live',state:'running',config:state.config,
  progress:{request_counts:{available:true,complete:true,sent:254,budget_counted:254,budget_counted_unsent:0,budget_exempt:0,saved_observations:250,budget_exempt_by_reason:{},targets:{}}},
  live_requests:Array.from({length:254},(_,slot)=>({slot,status:slot<250?'completed':'running'}))};
-state.detail.config.max_requests=600;renderDetail();assert.equal(state.mosaicPage,1);
+state.detail.config.max_requests=600;renderDetail();assert.equal(runViewState.mosaicPage,1);
 let focused=0;
 nodes['.request-mosaic [tabindex="0"]']={focus(options){assert.equal(options.preventScroll,true);focused++;}};
 const click=action=>listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action}}:null}});
-await click('mosaic-next');assert.equal(state.mosaicPage,2);assert.equal(state.mosaicFollow,false);
-renderDetail();assert.equal(state.mosaicPage,2);
-await click('mosaic-live');assert.equal(state.mosaicPage,1);assert.equal(state.mosaicFollow,true);
-await click('mosaic-prev');assert.equal(state.mosaicPage,0);assert.equal(state.mosaicFollow,false);
-await click('mosaic-next');assert.equal(state.mosaicPage,1);assert.equal(state.mosaicFollow,true);
+await click('mosaic-next');assert.equal(runViewState.mosaicPage,2);assert.equal(runViewState.mosaicFollow,false);
+renderDetail();assert.equal(runViewState.mosaicPage,2);
+await click('mosaic-live');assert.equal(runViewState.mosaicPage,1);assert.equal(runViewState.mosaicFollow,true);
+await click('mosaic-prev');assert.equal(runViewState.mosaicPage,0);assert.equal(runViewState.mosaicFollow,false);
+await click('mosaic-next');assert.equal(runViewState.mosaicPage,1);assert.equal(runViewState.mosaicFollow,true);
 assert.equal(focused,4);
-state.mosaicFollow=false;location.hash='#runs/another';await route();
-assert.equal(state.mosaicFollow,true);assert.equal(state.mosaicPage,0);
+runViewState.mosaicFollow=false;location.hash='#runs/another';await route();
+assert.equal(runViewState.mosaicFollow,true);assert.equal(runViewState.mosaicPage,0);
 })()
 `);
 """)
@@ -147,31 +147,31 @@ for(const slot of [240,480,481,720]){
  const spot={dataset:{liveSlot:String(slot)},closest:()=>spot,getAttribute:()=>null,getBoundingClientRect:()=>({left:0,top:0,width:10}),
   focus(options){assert.equal(options.preventScroll,true);document.activeElement=this;listeners.focusin({target:this});}};
  spots[slot]=spot;
- Object.defineProperty(nodes,'[data-live-slot="'+slot+'"]',{get:()=>Math.floor(slot/240)===state.mosaicPage?spot:null});
+ Object.defineProperty(nodes,'[data-live-slot="'+slot+'"]',{get:()=>Math.floor(slot/240)===runViewState.mosaicPage?spot:null});
 }
-Object.defineProperty(nodes,'.request-mosaic [tabindex="0"]',{get:()=>spots[state.mosaicPage*240]});
+Object.defineProperty(nodes,'.request-mosaic [tabindex="0"]',{get:()=>spots[runViewState.mosaicPage*240]});
 const click=action=>listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action}}:null}});
 for(const action of ['mosaic-live','mosaic-next','mosaic-prev']){
- document.activeElement=null;state.mosaicFollow=false;state.mosaicPage=action==='mosaic-prev'?2:0;
+ document.activeElement=null;runViewState.mosaicFollow=false;runViewState.mosaicPage=action==='mosaic-prev'?2:0;
  state.detail={id:'live',state:'running',config:{...state.config,max_requests:960},
   progress:{request_counts:{available:true,complete:true,sent:254,budget_counted:254,budget_counted_unsent:0,budget_exempt:0,saved_observations:250,budget_exempt_by_reason:{},targets:{}}},
   live_requests:Array.from({length:254},(_,slot)=>({slot,status:slot<250?'completed':'running'}))};
  renderDetail();await click(action);
- assert.equal(state.mosaicPage,1);assert.equal(state.mosaicFollow,true);assert.equal(document.activeElement,spots[240]);
+ assert.equal(runViewState.mosaicPage,1);assert.equal(runViewState.mosaicFollow,true);assert.equal(document.activeElement,spots[240]);
  let next={...state.detail,live_requests:[...state.detail.live_requests,{slot:480,status:'running'}]};
  api=async path=>path.includes('/events?')?{seq:(state.detail.seq || 0)+1,state:next.state,records:next.live_requests || [],events:[],checks:[]}:next;refreshRuns=async()=>{};
  await pollDetail(state.routeVersion);
- assert.equal(state.mosaicPage,2);assert.equal(state.mosaicFollow,true);
- assert.equal(document.activeElement,spots[480]);assert.equal(state.mosaicAutoFocus,'480');
+ assert.equal(runViewState.mosaicPage,2);assert.equal(runViewState.mosaicFollow,true);
+ assert.equal(document.activeElement,spots[480]);assert.equal(runViewState.mosaicAutoFocus,'480');
  // The transferred focus must also follow the next page boundary.
  next={...next,live_requests:[...next.live_requests,{slot:720,status:'running'}]};
  await pollDetail(state.routeVersion);
- assert.equal(state.mosaicPage,3);assert.equal(state.mosaicFollow,true);assert.equal(document.activeElement,spots[720]);
+ assert.equal(runViewState.mosaicPage,3);assert.equal(runViewState.mosaicFollow,true);assert.equal(document.activeElement,spots[720]);
  // A user focus change clears the exemption, even if they return to that spot.
- state.mosaicPage=2;state.mosaicFollow=true;state.mosaicAutoFocus='480';
+ runViewState.mosaicPage=2;runViewState.mosaicFollow=true;runViewState.mosaicAutoFocus='480';
  spots[481].focus({preventScroll:true});spots[480].focus({preventScroll:true});
  await pollDetail(state.routeVersion);
- assert.equal(state.mosaicPage,2);assert.equal(state.mosaicFollow,false);assert.equal(document.activeElement,spots[480]);
+ assert.equal(runViewState.mosaicPage,2);assert.equal(runViewState.mosaicFollow,false);assert.equal(document.activeElement,spots[480]);
 }
 })()
 `);
@@ -185,29 +185,29 @@ await page.run(`
 (async()=>{
 state.detail={id:'live',state:'running',config:{...state.config,max_requests:600},
  live_requests:Array.from({length:240},(_,slot)=>({slot,status:slot===239?'running':'completed'}))};
-renderDetail();assert.equal(state.mosaicPage,0);
+renderDetail();assert.equal(runViewState.mosaicPage,0);
 let restored=0;
 const spot={dataset:{liveSlot:'239'},closest:q=>q==='.request-mosaic'?{}:null,focus(options){assert.equal(options.preventScroll,true);document.activeElement=this;restored++;}};
 document.activeElement=spot;nodes['[data-live-slot="239"]']=spot;
 let next={...state.detail,live_requests:[...state.detail.live_requests,{slot:240,status:'running'}]};
 api=async path=>path.includes('/events?')?{seq:(state.detail.seq || 0)+1,state:next.state,records:next.live_requests || [],events:[],checks:[]}:next;refreshRuns=async()=>{};
 await pollDetail(state.routeVersion);
-assert.equal(state.mosaicFollow,false);assert.equal(state.mosaicPage,0);assert.equal(state.mosaicLivePage,1);
+assert.equal(runViewState.mosaicFollow,false);assert.equal(runViewState.mosaicPage,0);assert.equal(runViewState.mosaicLivePage,1);
 assert.equal(document.activeElement,spot);assert.equal(restored,1);assert.match(nodes['#main'].innerHTML,/data-live-slot="239"/);
 next={...next,live_requests:[...next.live_requests,{slot:490,status:'running'}]};
-await pollDetail(state.routeVersion);assert.equal(state.mosaicPage,0);assert.equal(state.mosaicLivePage,2);
+await pollDetail(state.routeVersion);assert.equal(runViewState.mosaicPage,0);assert.equal(runViewState.mosaicLivePage,2);
 // Explicitly returning to live overrides inspection of an earlier spot.
 nodes['.request-mosaic [tabindex="0"]']={focus(options){assert.equal(options.preventScroll,true);document.activeElement={dataset:{liveSlot:'480'}};}};
 await listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action:'mosaic-live'}}:null}});
-assert.equal(state.mosaicPage,2);assert.equal(state.mosaicFollow,true);
+assert.equal(runViewState.mosaicPage,2);assert.equal(runViewState.mosaicFollow,true);
 // With no spot focused, polls follow the frontier across a page boundary.
-document.activeElement=null;state.mosaicPage=0;
-await pollDetail(state.routeVersion);assert.equal(state.mosaicPage,2);assert.equal(state.mosaicFollow,true);
+document.activeElement=null;runViewState.mosaicPage=0;
+await pollDetail(state.routeVersion);assert.equal(runViewState.mosaicPage,2);assert.equal(runViewState.mosaicFollow,true);
 // Ending a run keeps the shown page even when following was enabled.
-state.mosaicPage=0;
+runViewState.mosaicPage=0;
 next={id:'live',state:'completed',report:{run_id:'live',overall:'inconclusive',checks:[],
  requests:Array.from({length:600},(_,i)=>({id:'request-'+i,status:'completed'})),manifest:{config:state.config}}};
-await pollDetail(state.routeVersion);assert.equal(state.mosaicPage,0);
+await pollDetail(state.routeVersion);assert.equal(runViewState.mosaicPage,0);
 assert.doesNotMatch(nodes['#main'].innerHTML,/mosaic-live|Following live/);
 })()
 `);

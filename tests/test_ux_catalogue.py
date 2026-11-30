@@ -27,14 +27,14 @@ def browser_logic(body, config=None):
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from MODULE_PATH;
+const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={},groups={},listeners={},storage=new Map();
-const context={assert,structuredClone,FormData,AbortController,...formConfig,nodes,groups,listeners,console,
+const context={assert,structuredClone,FormData,AbortController,...appModules,nodes,groups,listeners,console,
   sessionStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
   document:{querySelector:q=>nodes[q],querySelectorAll:q=>groups[q] || [],addEventListener:(event,fn)=>listeners[event]=fn},
   window:{addEventListener(){}},location:{hash:'#new'},setTimeout(){},clearTimeout(){}};
 context.bootstrap=BOOTSTRAP;context.config=CONFIG;
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
+const source=appSource();
 await vm.runInNewContext(source+'\nstate.bootstrap=bootstrap;state.bootstrap.config=config;state.config=config;\n(async()=>{'+BODY+'\n})()',context);
 """
     substitutions = {

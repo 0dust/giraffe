@@ -45,7 +45,7 @@ for(const [scope,prefix] of [['results','results'],['performance','performance-c
  for(const details of article.querySelectorAll('details:not([open])'))details.parentNode.removeChild(details);
  assert.equal(article.textContent.split(row.reason.trim()).length-1,1);
 }
-state.comparisonCheck='gateway_attribution';
+runViewState.comparisonCheck='gateway_attribution';
 const filtered=renderComparison(result);
 assert.match(filtered,/id="results-gateway-policy-outcomes"/);
 assert.match(filtered,/No measurements match these filters/);

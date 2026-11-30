@@ -25,7 +25,7 @@ def render_assertions(performance, assertions):
     setup = "const fixture=" + json.dumps(performance) + ";\n" + r"""
 state.detail={id:'SYNTHETIC-1000-NOT-A-BENCHMARK',state:'completed',report:report([],{performance:fixture})};
 syncReportView();
-reportView.tab='performance';
+runViewState.reportView.tab='performance';
 const draw=()=>{document.querySelector('#main').innerHTML=renderPerformance();};
 draw();
 const selected=fixture.targets[0],summary=selected.summaries[selected.selected_window||selected.default_window];
@@ -182,7 +182,7 @@ def test_window_cohort_is_not_silently_expanded_to_all_request_series():
     render_assertions(value, r"""
 assert.equal(selected.request_series.length,1000);
 assert(summary.request_row_indices.length>0&&summary.request_row_indices.length<1000);
-assert.equal(performanceCharts.get('timing').rows.length,summary.request_row_indices.length);
+assert.equal(runViewState.performanceCharts.get('timing').rows.length,summary.request_row_indices.length);
 assert.match($('#performance-timing').textContent,new RegExp(summary.request_row_indices.length+' requests'));
 const chart=$('[data-performance-chart="timing"]');
 handlePerformanceKeydown({target:chart,key:'End',preventDefault(){}});
@@ -309,7 +309,7 @@ def test_zoom_inspection_holds_recorded_step_values_at_window_boundaries():
 state.detail={id:'zoom',state:'completed'};
 const rows=[{x:0,values:{actual:8}},{x:3,values:{intended:4}},{x:20,values:{actual:0}},{x:20,values:{intended:0}}];
 $('#main').innerHTML=renderPerformanceLineChart('concurrency','Actual and intended','Recorded steps',rows,[{key:'actual',label:'Actual',unit:'requests',color:'var(--accent)'},{key:'intended',label:'Intended',unit:'requests',color:'var(--text-2)'}],{step:true,bounds:[5,10]});
-const chart=performanceCharts.get('concurrency');assert.equal(chart.ymax,8);assert.equal(chart.rows[0].x,5);assert.equal(chart.rows.at(-1).x,10);
+const chart=runViewState.performanceCharts.get('concurrency');assert.equal(chart.ymax,8);assert.equal(chart.rows[0].x,5);assert.equal(chart.rows.at(-1).x,10);
 handlePerformanceKeydown({target:$('[data-performance-chart="concurrency"]'),key:'End',preventDefault(){}});
 assert.match($('#performance-inspection-concurrency').textContent,/Actual: 8 requests/);assert.match($('#performance-inspection-concurrency').textContent,/Intended: 4 requests/);
 """, dom=True)

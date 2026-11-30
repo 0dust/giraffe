@@ -102,7 +102,8 @@ def scoring_gap(f, check):
     n = f"{count}/{len(relevant)}"
     from .run_evidence import stop_ends_phase, run_stop_action
     stop = getattr(f, "run_stop", None)
-    stop = stop if stop_ends_phase(stop, "judging") else None
+    # A recorded judging interruption (e.g. memory after a deadline latched) explains unjudged replies.
+    stop = getattr(f, "judging_stop", stop if stop_ends_phase(stop, "judging") else None)
     pending_reason = (f"{n} replies were never judged: {stop[1]}" if stop else
                       f"{n} replies were never judged: judging was pending or cancelled when the run ended.")
     pending_action = "Rerun judging; check judging.max_duration_seconds allows the judge phase to finish."

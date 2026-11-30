@@ -97,7 +97,7 @@ def test_extension_reason_renders_in_condition_dialog_and_point():
 (async()=>{
  const reason='Sending continued 0.2 s past the 1 s window so 5 requests could start.';
  aggregate={...aggregate,reason,reasons:[reason],status:'passed',aggregate_status:'passed',running:0,completed:5,started:5};
- draw();openConditionDialog([...conditionViews.keys()][0]);await settle();
+ draw();openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();
  assert($('#test-dialog').textContent.includes(reason));
  const html=renderLoadTestResults({points:[{id:'load',type:'combinations',pattern:'concurrent',level:1,status:'pass',reason,groups:[]}]});
  assert(html.includes(reason));

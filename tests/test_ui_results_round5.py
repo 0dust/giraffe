@@ -16,7 +16,7 @@ const value=report([check('tools','fail',{evidence_ids:['client','wrong'],metric
  {id:'client',target:'local',status:'completed',valid:true,score:true,elapsed_ms:12000},
  {id:'wrong',target:'local',status:'completed',valid:true,score:false,output:'wrong'}
 ]});detail(value);assert.equal(checkViolationIds(value.checks[0],value).size,0);
-state.selectedCheck='local:tools';state.failingRequestsOnly=true;const html=renderCheck(value.checks[0],value);
+runViewState.selectedCheck='local:tools';runViewState.failingRequestsOnly=true;const html=renderCheck(value.checks[0],value);
 assert.doesNotMatch(html,/data-request="client"|Too slow/);assert.match(html,/data-request="wrong"/);
 """)
 
