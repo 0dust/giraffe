@@ -439,7 +439,8 @@ def test_cli_forced_cancel_without_signal_handlers_saves_partial_report(tmp_path
         assert result["report_paths"] == {"json": str(directory / "report.json"), "html": None}
         assert result["auto_cleanup"] is None
     else:
-        assert f"INCONCLUSIVE  0 checks passed · 0 requests sent · report: {directory / 'report.json'}" in output.out
+        assert output.out.startswith("INCONCLUSIVE  Stopped\n")
+        assert str(directory / "report.json") in output.out
         assert "Stopped: run cancelled" in output.out
         assert "Partial evidence saved." in output.out
 

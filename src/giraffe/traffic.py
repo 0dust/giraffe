@@ -9,12 +9,12 @@ from __future__ import annotations
 import asyncio
 import math
 import random
-import time
 from statistics import mean
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from giraffe import clock
 from .stats import median, percentile
 from .models import MAX_PLANNED_ARRIVALS, Limits, RequestRecord, RequestSpec, TrafficConfig
 from .timing import qualify, qualified_violations
@@ -261,7 +261,7 @@ async def run_stage(
     if case_specs is not None:
         schedule = [(offset, spec.workload["case_id"])
                     for (offset, _), spec in zip(schedule, selected_specs, strict=True)]
-    started_at = time.monotonic()
+    started_at = clock.monotonic()
     intent = ScheduleObservation(
         schedule_observations, start=started_at,
         origin=run_start if run_start is not None else started_at,
@@ -293,13 +293,13 @@ async def run_stage(
         reasons.append("The Poisson schedule exceeded the finite arrival bound.")
 
     def interruption() -> str | None:
-        return stop_reason() or ("Global duration reached." if time.monotonic() >= deadline else None)
+        return stop_reason() or ("Global duration reached." if clock.monotonic() >= deadline else None)
 
     async def wait_until(when: float) -> str | None:
-        while time.monotonic() < when:
+        while clock.monotonic() < when:
             if reason := interruption():
                 return reason
-            await asyncio.sleep(min(.05, max(0, when - time.monotonic())))
+            await asyncio.sleep(min(.05, max(0, when - clock.monotonic())))
         return interruption()
 
     def missed_arrival(offset: float, now: float) -> bool:
@@ -335,7 +335,7 @@ async def run_stage(
     def finish_sending() -> float:
         nonlocal sending_finished_at
         if sending_finished_at is None:
-            now = time.monotonic()
+            now = clock.monotonic()
             sending_finished_at = max(started_at, min(now, stage_cutoff)) if explicit else now
             intent.begin_drain(sending_finished_at)
         return sending_finished_at
@@ -372,7 +372,7 @@ async def run_stage(
 
     async def dispatch(index: int, kind: str, offset: float):
         nonlocal execution_errors
-        dispatched = time.monotonic()
+        dispatched = clock.monotonic()
         lag_ms = max(0.0, (dispatched - started_at - offset) * 1000)
         offer_lags_ms[index] = lag_ms
         if outcome := blocked_offer(offset, dispatched):
@@ -390,7 +390,7 @@ async def run_stage(
 
             refusal = None
             if explicit:
-                ready = time.monotonic()
+                ready = clock.monotonic()
                 lag_ms = max(0.0, (ready - started_at - offset) * 1000)
                 offer_lags_ms[index] = lag_ms
                 if outcome := blocked_offer(offset, ready):
@@ -399,7 +399,7 @@ async def run_stage(
 
                 def check_admission():
                     nonlocal refusal
-                    now = time.monotonic()
+                    now = clock.monotonic()
                     refusal = blocked_offer(offset, now)
                     if refusal is not None:
                         offer_lags_ms[index] = max(0.0, (now - started_at - offset) * 1000)
@@ -410,7 +410,7 @@ async def run_stage(
                 record = await execute(spec, annotate_record)
             if record is None:
                 if explicit and refusal is None:
-                    refused = time.monotonic()
+                    refused = clock.monotonic()
                     offer_lags_ms[index] = max(0.0, (refused-started_at-offset)*1000)
                     refusal = blocked_offer(offset, refused, refused=True)
                 drop(index, refusal or "not_offered")
@@ -428,7 +428,7 @@ async def run_stage(
             # callback unexpectedly escapes without leaking transport text.
             execution_errors += 1
         finally:
-            lifetimes[index] = (dispatched - started_at, time.monotonic() - started_at)
+            lifetimes[index] = (dispatched - started_at, clock.monotonic() - started_at)
 
     def finished(task: asyncio.Task):
         # A done callback also runs when cancellation happens before the task's
@@ -448,7 +448,7 @@ async def run_stage(
                     reasons.append("Request budget stopped the planned arrivals.")
                     interrupted = True
                     break
-                now = time.monotonic()
+                now = clock.monotonic()
                 offer_lags_ms[index] = max(0, (now - started_at - offset) * 1000)
                 if outcome := blocked_offer(offset, now):
                     drop(index, outcome)
@@ -478,7 +478,7 @@ async def run_stage(
                 reasons.append(reason)
                 interrupted = True
                 break
-            remaining = drain_deadline - time.monotonic()
+            remaining = drain_deadline - clock.monotonic()
             if remaining <= 0:
                 reasons.append("Admitted requests exceeded the drain deadline.")
                 drain_expired = True
@@ -504,7 +504,7 @@ async def run_stage(
                 except asyncio.CancelledError:
                     reasons.append("Traffic stage cancelled.")
                     interrupted = True
-        intent.finish(time.monotonic())
+        intent.finish(clock.monotonic())
 
     # A task cancelled before its coroutine starts still consumed an offer.
     for index, outcome in enumerate(outcomes):
@@ -520,7 +520,7 @@ async def run_stage(
     evidence = StageEvidence(
         stage_index=stage_index, rate_rps=rate_rps,
         duration_seconds=traffic.duration_seconds,
-        observation_seconds=time.monotonic() - started_at,
+        observation_seconds=clock.monotonic() - started_at,
         schedule=tuple(schedule), outcomes=tuple(outcomes), records=tuple(records),
         lifetimes=tuple(lifetimes.values()), reasons=tuple(reasons), peak=peak,
         execution_errors=execution_errors, overflow=overflow, interrupted=interrupted,

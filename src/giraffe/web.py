@@ -34,7 +34,6 @@ from functools import lru_cache
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from typing import Annotated, Literal
-from time import perf_counter, time_ns
 from urllib.parse import urlsplit
 
 import httpx
@@ -48,6 +47,7 @@ from starlette.datastructures import Headers
 from anyio import CancelScope
 from pydantic import Field, ValidationError, WrapValidator
 
+from giraffe import clock
 from . import states
 from giraffe import __version__
 
@@ -85,6 +85,8 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
 
 
 logger = logging.getLogger(__name__)
+# Event-loop runner for the web's loop threads; tests may inject a factory (e.g. a virtual loop).
+_RUN_LOOP_FACTORY = asyncio.Runner
 _EVENT_WAIT_SECONDS = 10.0
 _SCALE_DOWN_ACK_SECONDS = 5.0
 _RECOVERY_SECONDS = 5.0
@@ -111,9 +113,9 @@ def _measurement_gc():
     def collected(phase, info):
         nonlocal began
         if phase == "start":
-            began = perf_counter()
+            began = clock.perf_counter()
         elif began is not None:
-            elapsed = (perf_counter() - began) * 1000
+            elapsed = (clock.perf_counter() - began) * 1000
             pauses["gc_pause_count"] += 1
             pauses["gc_pause_total_ms"] += elapsed
             pauses["gc_pause_max_ms"] = max(pauses["gc_pause_max_ms"], elapsed)
@@ -250,11 +252,11 @@ class _ReportProcess:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     size = (root / identifier / "report.json").stat().st_size
-                    deadline = time.monotonic() + 30 + size / (10 * 1024**2)
+                    deadline = clock.monotonic() + 30 + size / (10 * 1024**2)
                     def read_exact(size):
                         chunks = []
                         while size:
-                            if not selector.select(max(0, deadline - time.monotonic())):
+                            if not selector.select(max(0, deadline - clock.monotonic())):
                                 raise HTTPException(504, "Report too large to open in the UI within "
                                                     "its time limit; use giraffe report.")
                             chunk = os.read(process.stdout.fileno(), min(size, 64 * 1024))
@@ -306,7 +308,7 @@ def _report_process_main(protocol):
                                      headers={"X-Giraffe-Token": apps[root].state.giraffe_token}) as client:
             response = await client.get(path, params=params)
             return response.status_code, response.content
-    with asyncio.Runner() as runner:
+    with _RUN_LOOP_FACTORY() as runner:
         for line in sys.stdin.buffer:
             request = json.loads(line)
             if request == {"identity": True}:
@@ -377,7 +379,7 @@ class _RunLoop:
             thread.join(timeout=2.0)
 
     def _run(self):
-        with asyncio.Runner() as runner:
+        with _RUN_LOOP_FACTORY() as runner:
             while True:
                 try:
                     worker = self.jobs.get(timeout=.1)
@@ -1070,6 +1072,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     start_lock = asyncio.Lock()
     recovery_pause = threading.Event()
     download_lock = asyncio.Lock()
+    # Starts that have been admitted to the queue for start_lock (waiting or
+    # holding it). Reserved before awaiting the lock so a later probe cannot
+    # overtake an earlier start while cleanup or comparison holds the lock.
+    starting = 0
     connection_pending = False
     unsaved_metadata: dict[str, dict] = {}
     metadata_lock = storage_metadata_lock
@@ -1082,7 +1088,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     slot_invariant_log = (OrderedDict(), threading.Lock())
     # Microsecond epoch remains exact in JavaScript numbers. Allocate cursors
     # across journal generations so replacement/reopened files invalidate clients.
-    journal_cursor = time_ns() // 1000
+    journal_cursor = clock.time_ns() // 1000
 
     def journal_live_state(directory: Path, after: int | None = None) -> dict:
         """Tail CLI warnings and bounded request measurements without retaining bodies."""
@@ -1291,6 +1297,47 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return {}
     context_window_cache: dict[tuple[str, str, str], tuple[dict, float]] = {}
 
+    admission_details = {
+        ("start_run", states.SERVER_RUN_ACTIVE): "A run is already active; stop it or wait for its report",
+        ("start_run", states.SERVER_RUN_STOPPING): "Previous run still stopping; wait for it to finish",
+        ("start_run", states.SERVER_CONNECTION_TEST): (
+            "A connection test is running. Wait for its result before starting a run."),
+        ("test_connection", states.SERVER_RUN_ACTIVE): (
+            "A run is active. Wait for it to finish or stop it before testing another connection."),
+        ("test_connection", states.SERVER_RUN_STARTING): (
+            "A run is active. Wait for it to finish or stop it before testing another connection."),
+        ("test_connection", states.SERVER_CONNECTION_TEST): (
+            "A connection test is already running. Wait for its result."),
+        ("tokenizer_preview", states.SERVER_RUN_ACTIVE): (
+            "A run is active. Wait for it to finish or stop it before preparing another tokenizer."),
+        ("compare", states.SERVER_RUN_ACTIVE): "Wait for the active run to finish before comparing saved reports",
+    }
+
+    def server_activities() -> frozenset[str]:
+        return frozenset(code for code, present in (
+            (states.SERVER_RUN_ACTIVE, bool(active)),
+            (states.SERVER_RUN_STARTING, starting > 0),
+            (states.SERVER_RUN_STOPPING, run_loop.busy()),
+            (states.SERVER_CONNECTION_TEST, connection_pending),
+        ) if present)
+
+    @asynccontextmanager
+    async def start_reservation():
+        # Entered without yielding to the event loop; released on success,
+        # failure, and cancellation while waiting for start_lock.
+        nonlocal starting
+        starting += 1
+        try:
+            yield
+        finally:
+            starting -= 1
+
+    def admit(operation: str) -> None:
+        code = states.admission_conflict(operation, server_activities())
+        if code is not None:
+            raise HTTPException(409, admission_details[operation, code],
+                                headers={"X-Giraffe-Error-Code": code})
+
     def live_snapshot() -> dict:
         if not active:
             return {}
@@ -1452,7 +1499,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 pass  # Resource-only failures never cache a possibly stale lifecycle state.
 
     def recover_interrupted(active_id=None) -> bool:
-        if active_id is not None or run_loop.busy() or disk_active_id() is not None:
+        if (active_id is not None or states.admission_conflict("recovery", server_activities()) is not None
+                or disk_active_id() is not None):
             return True
         pending = False
         try:
@@ -1522,7 +1570,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     async def retry_recovery(pending):
         while pending:
             await asyncio.sleep(_RECOVERY_SECONDS)
-            if not active and not run_loop.busy() and not start_lock.locked():
+            # Cleanup also holds start_lock and must not overlap recovery.
+            if states.admission_conflict("recovery", server_activities()) is None and not start_lock.locked():
                 recovery_pause.clear()
                 pending = await run_in_threadpool(recover_interrupted)
 
@@ -1553,7 +1602,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # neither shorten report construction nor restart the waiting window.
         if "partial_report_deadline" not in job:
             count = max(job.get("live_request_count", 0), job.get("progress", {}).get("completed", 0))
-            job["partial_report_deadline"] = time.monotonic() + _PARTIAL_REPORT_SECONDS + min(90, count / 1000)
+            job["partial_report_deadline"] = clock.monotonic() + _PARTIAL_REPORT_SECONDS + min(90, count / 1000)
         job["state"] = job["meta"]["state"] = states.RUN_STOPPING
         # Preserve run counters without replaying a stale request/condition event.
         job["progress"] = {key: value for key, value in job["progress"].items()
@@ -1562,7 +1611,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                message="Saving partial report…", state=states.RUN_STOPPING)
         publish(job, job["progress"], None)
         job["meta"]["progress"] = _progress_snapshot(job)
-        return max(0, job["partial_report_deadline"] - time.monotonic())
+        return max(0, job["partial_report_deadline"] - clock.monotonic())
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -1586,7 +1635,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 except Exception:
                     logger.exception("Run worker failed during server shutdown for %s", job["id"])
                 finally:
-                    remaining = (max(0, job["partial_report_deadline"] - time.monotonic())
+                    remaining = (max(0, job["partial_report_deadline"] - clock.monotonic())
                                  if "partial_report_deadline" in job else _SHUTDOWN_SECONDS)
                     done, _ = await asyncio.wait({task}, timeout=remaining)
                     if not done:
@@ -1920,7 +1969,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             performance_cache.popitem(last=False)
         selections = cached["selections"]
         selection = (target, window)
-        now = time.monotonic()
+        now = clock.monotonic()
         prior = selections.get(selection)
         # Debounce live requests independently of incoming request event volume.
         if prior is not None and (live is None or now - prior[0] < .5):
@@ -2356,9 +2405,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         from giraffe.local_tokenizer import TokenizerUnavailable, preview_tokenizer
 
         async with start_lock:
-            if active:
-                raise HTTPException(409, "A run is active. Wait for it to finish or stop it "
-                                    "before preparing another tokenizer.")
+            admit("tokenizer_preview")
         try:
             return await preview_tokenizer(body.model, body.token_id)
         except TokenizerUnavailable as error:
@@ -2367,11 +2414,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @app.post("/api/targets/test-connection")
     async def target_connection(body: ConnectionTest):
         nonlocal connection_pending
-        if active or start_lock.locked():
-            raise HTTPException(409, "A run is active. Wait for it to finish or stop it "
-                                "before testing another connection.")
-        if connection_pending:
-            raise HTTPException(409, "A connection test is already running. Wait for its result.")
+        admit("test_connection")
         # No await between checking and reserving: probes and runs share the event loop.
         connection_pending = True
         try:
@@ -2531,20 +2574,13 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @app.post("/api/runs", status_code=202)
     async def start_run(body: StartRun):
         nonlocal active
-        async with start_lock:
+        # The reservation is taken before awaiting start_lock, so a probe that
+        # arrives while this start waits behind storage work sees run_starting.
+        async with start_reservation(), start_lock:
             # Recovery cooperatively stops at the next journal line; admission
             # never waits for parsing. The idle retry clears this pause.
             recovery_pause.set()
-            if active:
-                raise HTTPException(409, "A run is already active; stop it or wait for its report",
-                                    headers={"X-Giraffe-Error-Code": "run_active"})
-            if run_loop.busy():
-                raise HTTPException(409, "Previous run still stopping; wait for it to finish",
-                                    headers={"X-Giraffe-Error-Code": "run_stopping"})
-            if connection_pending:
-                raise HTTPException(409, "A connection test is running. Wait for its result "
-                                    "before starting a run.",
-                                    headers={"X-Giraffe-Error-Code": "connection_test_running"})
+            admit("start_run")
             config, baseline = await run_in_threadpool(prepare_run, body)
             if "load" in config.checks:
                 windows = await probe_context_windows(config)
@@ -2741,8 +2777,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # Serialize with cleanup/start and report downloads. Comparison uses only
         # saved evidence; it must never start a suite or replace a reference.
         async with start_lock, download_lock:
-            if active:
-                raise HTTPException(409, "Wait for the active run to finish before comparing saved reports")
+            admit("compare")
             detail = run_detail(identifier)
             if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
                 raise HTTPException(409, "Wait for a completed report before comparing")

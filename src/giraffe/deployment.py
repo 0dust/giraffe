@@ -16,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from giraffe import clock, outbound
 from . import states
 from .launch_settings import (
     LAUNCH_FIELD, LAUNCH_SIZE_LIMIT, TENSOR_PARALLEL_FLAG, compare_launch_settings,
@@ -115,20 +116,7 @@ def sanitize(value, *, depth=0, bounded=True):
             for v in (value[:MAX_SANITIZE_ITEMS] if bounded else value)
         ]
     if isinstance(value, str):
-
-        def clean_url(match):
-            try:
-                url = urlsplit(match.group())
-                if url.username or url.password or url.query or url.fragment:
-                    host = url.hostname or "redacted"
-                    if url.port:
-                        host += f":{url.port}"
-                    return urlunsplit((url.scheme, host, url.path, "", "")) + "[redacted]"
-            except ValueError:
-                return REDACTED
-            return match.group()
-
-        return _SECRET_TEXT.sub(REDACTED, _URL.sub(clean_url, value))[:MAX_SANITIZE_STRING_CHARS]
+        return _SECRET_TEXT.sub(REDACTED, _URL.sub(lambda match: redact_url(match.group()), value))[:MAX_SANITIZE_STRING_CHARS]
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return "[unsupported value]"
@@ -553,7 +541,6 @@ def _ollama_model_name(name):
 
 async def model_residency(target, config, *, deadline=None, stop=None):
     """Observe residency without issuing an inference request."""
-    import time
     from .client import _headers
 
     result = unknown_residency(target, "Residency discovery is not enabled for this runtime.")
@@ -561,7 +548,7 @@ async def model_residency(target, config, *, deadline=None, stop=None):
         return result
     remaining = config.metrics_timeout_seconds
     if deadline is not None:
-        remaining = min(remaining, deadline - time.monotonic())
+        remaining = min(remaining, deadline - clock.monotonic())
     if remaining <= 0 or stop is not None and stop.is_set():
         result["reason"] = "Run stopped before residency could be observed."
         return result
@@ -733,7 +720,7 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
         return _finish_snapshot(result, target, config)
     parsed = urlsplit(target.url)
     origin = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
-    remaining = min(config.metrics_timeout_seconds, deadline - time.monotonic())
+    remaining = min(config.metrics_timeout_seconds, deadline - clock.monotonic())
     if stop.is_set() or remaining <= 0:
         if lifecycle_enabled:
             result["scale_down_limitations"] = ["Run stopped before lifecycle collection."]
@@ -832,9 +819,9 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
                     # Separate configured collector never inherits inference credentials.
                     client.headers.clear()
                     client.cookies.clear()
-                    collected_start, wall_start = time.monotonic(), time.time()
+                    collected_start, wall_start = clock.monotonic(), time.time()
                     export = await _read(client, deployment.collector_url)
-                    collected_end, wall_end = time.monotonic(), time.time()
+                    collected_end, wall_end = clock.monotonic(), time.time()
                     if not isinstance(export, dict):
                         raise ValueError("Collector export must be an object")
                     if lifecycle_enabled:
@@ -897,9 +884,9 @@ def _discovery_client(config, timeout):
 
     # Discovery can run beside inference on other targets. TLS setup is blocking.
     verify = ssl.create_default_context(cafile=config.ca_bundle) if config.ca_bundle else True
-    return httpx.AsyncClient(
+    return outbound.attach(httpx.AsyncClient(
         timeout=timeout, verify=verify, proxy=config.proxy, follow_redirects=False,
-    )
+    ))
 
 
 def observed_signature(snapshot):

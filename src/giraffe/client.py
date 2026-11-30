@@ -14,9 +14,7 @@ from http.cookiejar import CookieJar
 import os
 import re
 import ssl
-import time
 import uuid
-from time import monotonic
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
@@ -24,6 +22,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from giraffe import clock, outbound
 from . import states
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
@@ -135,7 +134,7 @@ async def _limited_body(response: httpx.Response, *, on_read=None, on_body=None)
             if chunk and on_body is not None:
                 on_body(len(chunk))
             if on_read is not None:
-                on_read(time.perf_counter())
+                on_read(clock.perf_counter())
             if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
                 raise _ProtocolError("response exceeded the 4 MiB safety limit")
             body.extend(chunk)
@@ -163,7 +162,7 @@ async def _sse_events(
 
     async with aclosing(chunks_with_eof()) as chunks:
         async for chunk, final in chunks:
-            observed_at = time.perf_counter()
+            observed_at = clock.perf_counter()
             consumed += len(chunk)
             if consumed > _MAX_RESPONSE_BYTES:
                 raise _ProtocolError("response exceeded the 4 MiB safety limit")
@@ -572,13 +571,13 @@ class LLMClient:
             cookies = CookieJar()
 
         def factory():
-            return httpx.AsyncClient(
+            return outbound.attach(httpx.AsyncClient(
                 headers=headers, cookies=cookies,
                 timeout=httpx.Timeout(None, connect=min(self.config.request_timeout_seconds * .9, 10)),
                 verify=verify, proxy=self.config.proxy,
                 trust_env=True, follow_redirects=False,
                 limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-            )
+            ))
 
         return HTTPClientPool(factory, self.max_connections)
 
@@ -637,7 +636,7 @@ class LLMClient:
         """Poll the advertised model route without spending an inference request."""
         if self._client is None:
             raise RuntimeError("Use LLMClient as an async context manager")
-        remaining = deadline - time.monotonic()
+        remaining = deadline - clock.monotonic()
         if remaining <= 0:
             return False
         try:
@@ -675,7 +674,7 @@ class LLMClient:
     ) -> RequestRecord:
         if self._client is None:
             raise RuntimeError("Use LLMClient as an async context manager")
-        preparation_start = time.perf_counter()
+        preparation_start = clock.perf_counter()
         stream = spec.stream if spec.workload.get("logprobs") else self.config.stream and spec.stream
         budget = spec.max_tokens if spec.max_tokens is not None else self.config.max_output_tokens
         record = RequestRecord(
@@ -819,7 +818,7 @@ class LLMClient:
                 terminal = kind == "terminal"
                 lifecycle_observer(RequestLifecycleEvent(
                     kind=kind, request_id=record.id, target=record.target,
-                    monotonic_seconds=monotonic(), stream=stream,
+                    monotonic_seconds=clock.monotonic(), stream=stream,
                     backend_id=record.backend_id, server_request_id=record.server_request_id,
                     status=record.status if terminal else None,
                     valid=record.valid if terminal else None,
@@ -1220,7 +1219,7 @@ class LLMClient:
                             # can be buffered by a forwarding proxy before the origin sees it.
                             sending_post = traced.method == b"POST" and traced.url.target.startswith(b"/")
                         elif name == "send_request_body.complete" and sending_post:
-                            record._request_body_sent_monotonic = monotonic()
+                            record._request_body_sent_monotonic = clock.monotonic()
                             sending_post = False
 
                     request.extensions["trace"] = observe_send
@@ -1232,8 +1231,8 @@ class LLMClient:
                         _before_send()
                         request_deadline.reschedule(asyncio.get_running_loop().time() + timeout)
                     # The pool calls this after leasing a connection lane.
-                    start = time.perf_counter()
-                    record._timing_started_monotonic = monotonic()
+                    start = clock.perf_counter()
+                    record._timing_started_monotonic = clock.monotonic()
                     record.started_at = datetime.now(timezone.utc).isoformat()
                     record.client_preparation_ms = (start - preparation_start) * 1000
                     transport_started = True
@@ -1353,9 +1352,9 @@ class LLMClient:
                                 # Finish and [DONE] may already have arrived in this read.
                                 if (chunk_limit is not None and record.generation_chunks >= chunk_limit
                                         and record.finish_reason is None):
-                                    record.client_cancelled_ms = (time.perf_counter() - start) * 1000
-                                    record.client_cancelled_at_ns = time.time_ns()
-                                    record.client_cancelled_monotonic_ns = time.monotonic_ns()
+                                    record.client_cancelled_ms = (clock.perf_counter() - start) * 1000
+                                    record.client_cancelled_at_ns = clock.time_ns()
+                                    record.client_cancelled_monotonic_ns = clock.monotonic_ns()
                                     raise _IntentionalCancellation
                                 continue
                             if event_type == "error":
@@ -1389,7 +1388,7 @@ class LLMClient:
                         def body_read(at):
                             record.stream_end_ms = (at - start) * 1000
                         body = await _limited_body(response, on_read=body_read, on_body=body_received)
-                        observed_at = start + record.stream_end_ms / 1000 if record.stream_end_ms is not None else time.perf_counter()
+                        observed_at = start + record.stream_end_ms / 1000 if record.stream_end_ms is not None else clock.perf_counter()
                         data = (_object(body, strict_gateway_json=True)
                                 if attribution or policy_probe or access_probe else _object(body))
                         receive(data, streaming=False, observed_at=observed_at)
@@ -1483,7 +1482,7 @@ class LLMClient:
                 if not record.valid and evidence.status == "available":
                     evidence = evidence.model_copy(update={"status": "incomplete", "reason": "Response did not complete validly."})
                 record.logprob_evidence = self.logprob_budget.retain(evidence)
-            now = time.perf_counter()
+            now = clock.perf_counter()
             if transport_started:
                 record.elapsed_ms = (now - start) * 1000
             else:

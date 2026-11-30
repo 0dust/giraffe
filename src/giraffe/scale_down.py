@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-import time
 from bisect import bisect_right
 from dataclasses import dataclass
 
+from giraffe import clock
 from . import states
 from .caps import MAX_SANITIZE_ITEMS
 from .client import REASONING_BUDGET_ERROR
@@ -471,7 +471,7 @@ class ScaleDownController:
         from copy import deepcopy
         from pydantic import ValidationError
         from .models import ScaleDownMarker
-        received = max(0, (time.monotonic() - self.run_start) * 1000)
+        received = max(0, (clock.monotonic() - self.run_start) * 1000)
         ack = dict(accepted=False, event_id=None, reason=None, received_ms=received,
                    accepted_ms=None, marker=None)
         try:
@@ -490,7 +490,7 @@ class ScaleDownController:
         elif self.phase != "armed":
             ack["reason"] = "The scenario is not armed."
         else:
-            ack.update(accepted=True, accepted_ms=max(received, (time.monotonic()-self.run_start)*1000))
+            ack.update(accepted=True, accepted_ms=max(received, (clock.monotonic()-self.run_start)*1000))
             self._ack = deepcopy(ack)
             self.set_phase("observing")
         return deepcopy(ack)
@@ -578,7 +578,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
     stage = None
     sending_done = False
     published_snapshots = 0
-    begin = time.monotonic()
+    begin = clock.monotonic()
     deadline = min(run.deadline, begin + settings.max_duration_seconds)
     arm_deadline = min(deadline, begin + settings.baseline_timeout_seconds)
 
@@ -588,7 +588,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         health = getattr(run, "timing_health", None)
         if health is not None:
             if status["phase"] == "finished":
-                health.sample(time.monotonic())
+                health.sample(clock.monotonic())
             evidence.timing_health = health.snapshot()
             evidence.timing_threshold_ms = threshold([record for record in run.records if record.target == target.name])
         ack = status["acknowledgment"]
@@ -645,7 +645,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         publish()
         baseline = []
         for _ in range(settings.min_baseline_samples):
-            if reason() or time.monotonic() >= arm_deadline:
+            if reason() or clock.monotonic() >= arm_deadline:
                 break
             record = await run.request(target, client, request_spec(followup_fixture, "baseline"),
                                        deadline_override=arm_deadline, lifecycle_observer=observer("baseline"))
@@ -660,7 +660,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         for _ in range(settings.long_cohort_size):
             tasks.append(asyncio.create_task(run.request(target, client, request_spec(long_fixture, "long"),
                 lifecycle_observer=observer("long"))))
-        traffic = TrafficConfig(duration_seconds=max(.001, begin + settings.max_sending_seconds-time.monotonic()),
+        traffic = TrafficConfig(duration_seconds=max(.001, begin + settings.max_sending_seconds-clock.monotonic()),
             rates=[settings.requests_per_second], max_in_flight=min(settings.concurrency, run.slots.maxsize)-settings.long_cohort_size,
             drain_timeout_seconds=settings.completion_seconds)
 
@@ -683,9 +683,9 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
             check_id="scale_down", scenario="scale_down_followup", run_start=run.start,
             return_evidence=True, on_drop=dropped,
             schedule_observations=observation.setdefault("schedule_transitions", [])))
-        while time.monotonic() < arm_deadline and not reason():
+        while clock.monotonic() < arm_deadline and not reason():
             if len(active_answers) >= settings.min_overlap_samples:
-                evidence.armed_ms = (time.monotonic()-run.start)*1000
+                evidence.armed_ms = (clock.monotonic()-run.start)*1000
                 control.set_phase("armed")
                 break
             if all(task.done() for task in tasks):
@@ -694,15 +694,15 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         if control.phase != "armed" and control.phase != "observing":
             evidence.limitations.append("No sufficient active long-answer cohort before the arming deadline.")
             return
-        event_deadline = min(deadline, time.monotonic()+settings.event_timeout_seconds)
-        while time.monotonic() < event_deadline and not reason() and evidence.marker is None:
+        event_deadline = min(deadline, clock.monotonic()+settings.event_timeout_seconds)
+        while clock.monotonic() < event_deadline and not reason() and evidence.marker is None:
             await pause()
         if evidence.marker is None:
             evidence.limitations.append("No accepted external removal marker before the event deadline.")
             return
-        removal_deadline = min(deadline, time.monotonic()+settings.grace_seconds)
+        removal_deadline = min(deadline, clock.monotonic()+settings.grace_seconds)
         checked_snapshots = -1
-        while time.monotonic() < removal_deadline and not reason():
+        while clock.monotonic() < removal_deadline and not reason():
             await pause()
             if len(evidence.snapshots) == checked_snapshots:
                 continue
@@ -713,12 +713,12 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
                        and event.sequence > initial and (evidence.marker.replica_id is None
                        or event.replica_id == evidence.marker.replica_id)]
             if len(removed) == 1 and not history.conflicts and _bracket(removed[0], history):
-                evidence.post_started_ms = (time.monotonic()-run.start)*1000
+                evidence.post_started_ms = (clock.monotonic()-run.start)*1000
                 control.set_phase("post_removal")
-                post_deadline = min(deadline, time.monotonic()+settings.post_seconds)
-                while time.monotonic() < post_deadline and not reason():
+                post_deadline = min(deadline, clock.monotonic()+settings.post_seconds)
+                while clock.monotonic() < post_deadline and not reason():
                     await pause()
-                evidence.post_ended_ms = (time.monotonic()-run.start)*1000
+                evidence.post_ended_ms = (clock.monotonic()-run.start)*1000
                 break
         if evidence.post_started_ms is None:
             evidence.limitations.append("Replica termination was not confirmed within the observation allowance.")
@@ -728,8 +728,8 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         control.set_phase("finalizing")
         pending = [*tasks, *([stage] if stage else [])]
         try:
-            finish = min(deadline, time.monotonic()+settings.completion_seconds)
-            while any(not task.done() for task in pending) and time.monotonic() < finish:
+            finish = min(deadline, clock.monotonic()+settings.completion_seconds)
+            while any(not task.done() for task in pending) and clock.monotonic() < finish:
                 stop_reason = reason()
                 if stop_reason and stop_reason != states.STOP_REQUEST_BUDGET:
                     break
@@ -743,11 +743,11 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
             # A response arriving after client completion may have been captured
             # earlier. Wait for this sampler to start a new collection after the
             # client join, within the same cleanup window.
-            clients_completed_ms = (time.monotonic()-run.start)*1000
+            clients_completed_ms = (clock.monotonic()-run.start)*1000
             history = observation.get("scale_down_deployment_history", [])
             collected = len(history)
             while (target.deployment.collector_url and collector_task is not None
-                   and not collector_task.done() and time.monotonic() < finish
+                   and not collector_task.done() and clock.monotonic() < finish
                    and not observation["serving_telemetry"].get("sample_limit_reached")
                    and len(history) < min(run.config.metrics_max_samples, MAX_SCALE_DOWN_SNAPSHOTS)
                    and not any((row.get("scale_down_lifecycle") or {}).get("collected_start_ms", -math.inf)

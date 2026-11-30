@@ -14,6 +14,7 @@ from giraffe.models import Consistency, Limits, Prefix, Sessions
 from giraffe.planning import request_plan
 from giraffe.runner import run_suite
 from tests.test_workloads import check, config
+from tests.clock_helpers import patch_clock
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -377,7 +378,7 @@ async def test_round2_overlap_is_time_weighted_over_each_request_lifetime(monkey
         return SimpleNamespace(id=str(index), target=target.name, timing_start_ms=0,
                                first_output_ms=.1, last_output_ms=now, elapsed_ms=now, stream_end_ms=now, workload={})
 
-    monkeypatch.setattr(workload, 'time', SimpleNamespace(monotonic=lambda: now))
+    patch_clock(monkeypatch, monotonic=lambda: now)
     run = SimpleNamespace(allowed=lambda _: True, request=request)
     task = asyncio.create_task(workload.refill(run, SimpleNamespace(name='local'), None,
         [spec('p', 's', 'buckets')], 3, 3, condition_plan=False))

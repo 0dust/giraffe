@@ -1085,8 +1085,8 @@ async def test_concurrent_window_extends_until_minimum_requests_start(minimum, e
                            conditions=list(run.conditions.values()), performance={"available_targets": []})
         saved = RunReport.model_validate_json(report.model_dump_json())
         assert any(note in (row.get("reason") or "") for row in saved.conditions)
-        _print_result(saved, tmp_path / "report.json", None, tmp_path, {})
-        assert note in capsys.readouterr().out
+        _print_result(saved, tmp_path / "report.json", None, {})
+        assert note in " ".join(capsys.readouterr().out.split())
         assert note in _load_test_html(obs)
         sending, drain = run.observations["local"]["schedule_transitions"]
         assert sending["end_ms"] == point["sending_end_ms"] == drain["start_ms"]

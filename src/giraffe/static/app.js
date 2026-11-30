@@ -3622,7 +3622,7 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   const tokenizerMode=target.tokenizer==null||target.tokenizer==='auto'?'auto':target.tokenizer==='builtin'?'builtin':'custom';
   const tokenizerName=tokenizerMode==='custom'?target.tokenizer:$('#new-run-form')?.elements.tokenizer_custom?.value || '';
   if(sessionAPIKey && !apiKeyFor(target.url))clearAPIKey();
-  $('#main').innerHTML=`<div id="run-setup-content">${renderHeroCoat()}<div class="page-heading setup-page-heading"><div><h1 id="setup-title">Test your endpoint</h1><p class="setup-lede" id="setup-lede"></p></div><button type="button" class="text-button setup-import" data-action="import-config">Load saved setup</button></div>
+  $('#main').innerHTML=`${renderHeroCoat()}<div id="run-setup-content"><div class="page-heading setup-page-heading"><div><h1 id="setup-title">Test your endpoint</h1><p class="setup-lede" id="setup-lede"></p></div><button type="button" class="text-button setup-import" data-action="import-config">Load saved setup</button></div>
   <div class="notice" id="new-active-notice" ${state.active||state.diskActive?'':'hidden'}>${newActiveNotice()}</div>
   <form id="new-run-form" novalidate>
   <ol class="setup-stepper" aria-label="Run setup">${['Connect','Checks','Launch'].map((label,index)=>`<li><button type="button" class="setup-step" data-setup-step="${index+1}" aria-label="Step ${index+1}: ${label}" aria-controls="setup-panel-${index+1}"><span class="setup-step-index" aria-hidden="true">${index+1}</span><strong>${label}</strong></button></li>`).join('')}</ol>
@@ -3792,7 +3792,7 @@ function mainFinding(report) {
 function unselectedCheck(check,report) {
   if(check.status!=='skipped')return false;
   const configured=reportConfig(report).checks;
-  return Array.isArray(configured)?!configured.includes(check.id):/^Not selected for this run\.?$/i.test(check.summary || '');
+  return Array.isArray(configured)?!configured.includes(check.id):/^Not selected(?: for this run)?\.?$/i.test(check.summary || '');
 }
 function userStopped(report) {
   const detail=state.detail || {};

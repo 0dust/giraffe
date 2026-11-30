@@ -13,7 +13,7 @@ import pytest
 
 from giraffe.availability import CAUSES, FORBIDDEN_TEXT, LIMITS, NO_ACTION_OK, WindowFacts, explain_window
 from giraffe.models import CHECK_NAMES, RequestRecord
-from giraffe.performance import KPI_IDS, build_performance, cli_summary, metric
+from giraffe.performance import KPI_IDS, build_performance, metric
 from giraffe.states import METRIC_STATES
 from tests.performance_fixture import synthetic_report_1000
 from tests.test_performance import report, summary
@@ -55,11 +55,14 @@ def test_issue_default_checks_no_usage_streamed():
         assert rows[key]["cause"] == "data_missing"
         assert "no token counts" in rows[key]["reason"]
     assert rows["request_throughput"]["value"] is not None
-    text = "\n".join(cli_summary(value))
-    assert "Output token throughput: not measured - " + output["reason"] in text
+    from tests.summary_fixtures import render_summary
+
+    rendered = render_summary(value)[0]
+    text = " ".join(rendered.split())
+    assert "Not measured " in rendered and "Output token throughput" in rendered
+    assert " ".join(output["reason"].split()) in text
     assert "Next:" in text and "--checks access,serving,correctness,first_output,load" in text
     assert "Availability:" not in text
-    assert "  Not available:" in text
 
 
 PACE_BASE = dict(stream=True, timing_schema=1, answer_reads=2, first_output_ms=10,

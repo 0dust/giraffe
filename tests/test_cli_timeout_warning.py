@@ -6,6 +6,7 @@ import pytest
 
 from giraffe.cli import _run
 from giraffe.models import RunConfig, RunReport
+from tests.clock_helpers import patch_clock
 
 
 def warning(count, *, key="local|30.0|run"):
@@ -22,6 +23,17 @@ def warning(count, *, key="local|30.0|run"):
     }
 
 
+def warnings_in(text):
+    """Each warning as one line: wrapped continuation lines are joined back."""
+    found = []
+    for line in text.splitlines():
+        if line.startswith("Warning: "):
+            found.append(line)
+        elif found and line.startswith(" " * 9):
+            found[-1] += " " + line.strip()
+    return found
+
+
 async def emit_events(monkeypatch, events, *, final_payloads=None, **options):
     async def run(config, *, progress, stop_event):
         for event in events:
@@ -34,13 +46,13 @@ async def emit_events(monkeypatch, events, *, final_payloads=None, **options):
 
 
 async def test_timeout_progress_bypasses_throttle_and_only_reprints_at_doubling(monkeypatch, capsys):
-    monkeypatch.setattr("giraffe.cli.time.monotonic", lambda: 10.0)
+    patch_clock(monkeypatch, monotonic=lambda: 10.0)
     events = [{"event": "request_completed", "target": "local", "scenario": "generation"}]
     events += [warning(count) for count in [3, 4, 5, 6, 7, 11, 12]]
     events += [warning(3, key="other|30.0|run")]
     await emit_events(monkeypatch, events)
     output = capsys.readouterr().err
-    lines = [line for line in output.splitlines() if line.startswith("Warning: ")]
+    lines = warnings_in(output)
     assert len(lines) == 4
     assert [line.split(" requests hit")[0].rsplit(": ", 1)[-1] for line in lines] == [
         "3 of 5", "6 of 8", "12 of 14", "3 of 5",
@@ -64,7 +76,7 @@ async def test_timeout_progress_json_is_unchanged(monkeypatch, capsys):
 
 async def test_final_timeout_counts_print_after_live_doubling(monkeypatch, capsys):
     await emit_events(monkeypatch, [warning(count) for count in [3, 4, 5, 6, 7]])
-    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("Warning: ")]
+    lines = warnings_in(capsys.readouterr().err)
     assert [line.split(" requests hit")[0].rsplit(": ", 1)[-1] for line in lines] == [
         "3 of 5", "6 of 8", "7 of 9"]
 
@@ -74,16 +86,16 @@ async def test_final_warning_updates_finished_count_and_does_not_repeat_identica
     changed = warning(6)
     changed["timeout_warning"]["finished"] = 12
     await emit_events(monkeypatch, events + [changed])
-    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("Warning: ")]
+    lines = warnings_in(capsys.readouterr().err)
     assert len(lines) == 3 and "6 of 12 requests" in lines[-1]
     await emit_events(monkeypatch, events)
-    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("Warning: ")]
+    lines = warnings_in(capsys.readouterr().err)
     assert len(lines) == 2
 
 
 async def test_final_warning_uses_latest_report_counts(monkeypatch, capsys):
     await emit_events(monkeypatch, [warning(3), warning(6)], final_payloads=[warning(7)["timeout_warning"]])
-    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("Warning: ")]
+    lines = warnings_in(capsys.readouterr().err)
     assert len(lines) == 3 and "7 of 9 requests" in lines[-1]
 
 
@@ -102,7 +114,7 @@ async def test_success_only_updates_print_only_activation_and_changed_final_coun
         event["timeout_warning"].update(finished=finished, update=finished - 2)
         events.append(event)
     await emit_events(monkeypatch, events, final_payloads=[events[-1]["timeout_warning"]])
-    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("Warning: ")]
+    lines = warnings_in(capsys.readouterr().err)
     assert len(lines) == 2
     assert "3 of 3 requests" in lines[0]
     assert "3 of 23 requests" in lines[1]

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import os
 import signal
 from pathlib import Path
@@ -207,16 +208,24 @@ def test_final_block_starts_with_verdict_collapses_unselected_and_gates_ram(outc
         for check in ("json", "cancellation"):
             checks.append(CheckResult(id=check, target=target, title=check, status="skipped", summary="Not selected." if target == "local" else "Not selected for this run."))
     value = report(checks=checks)
+    value.manifest = {"config": {"checks": ["access", "first_output"]}}
     value.overall = outcome
-    _print_result(value, Path("runs/run/report.json"), Path("runs/run/report.html"), Path("runs/run"), {}, verbose=verbose)
+    _print_result(value, Path("runs/run/report.json"), Path("runs/run/report.html"), {}, verbose=verbose)
     output = capsys.readouterr().out
-    assert output.splitlines()[0] == f"{outcome.upper()}  1 checks passed · report: runs/run/report.html"
-    assert output.count("Not selected: json, cancellation") == 1
+    lines = output.splitlines()
+    assert lines[0] == {"pass": "PASS  Selected acceptance checks passed", "fail": "FAIL  First answer failed",
+                        "inconclusive": "INCONCLUSIVE  First answer is inconclusive"}[outcome]
+    assert lines[1].endswith("2 targets") and lines[2].endswith("Requests: not recorded for this report")
+    assert output.count("\nNot selected\n") == 1
+    assert "JSON correctness (json), Cancellation & timeouts (cancellation)" in output
     assert "skipped — Not selected" not in output
+    assert "--checks access,first_output,<check id>" in output
     assert ("Peak memory (RAM)" in output) == verbose
     if outcome != "pass":
-        assert output.splitlines()[1] == "Requests: not recorded for this report"
-        assert output.splitlines()[2] == f"  local / first_output: {outcome} — First output exceeded its limit."
+        glyph, label = {"fail": ("✗", ""), "inconclusive": ("!", "Inconclusive · ")}[outcome]
+        assert "Checks · local · 1 need attention" in lines
+        # Problems come first, then passes.
+        assert lines.index(f"  {glyph} First answer        {label}First output exceeded its limit.") < lines.index("  ✓ Endpoint response   Connected.")
 
 
 @pytest.mark.parametrize("with_baseline", [False, True])
@@ -228,12 +237,13 @@ def test_final_block_prints_compact_baseline_comparison(with_baseline, tmp_path,
             "targets": [{"target": "local", "configuration_diff": {"fields": [], "confounded": False},
                 "comparisons": [{"metric": "latency_ms", "check": "correctness", "scenario": scope,
                     "baseline": 200, "current": 260, "status": "fail"} for scope in ("warm", "cold", "other")]}]}
-    _print_result(value, tmp_path / "report.json", None, tmp_path, {})
+    _print_result(value, tmp_path / "report.json", None, {})
     output = capsys.readouterr().out
     if with_baseline:
-        assert "Baseline comparison vs Before upgrade: Regression detected; current acceptance: pass" in output
-        assert "  Full response time (local · Answer correctness · Warm-up): 200.0 ms -> 260.0 ms (+30%); Regression detected [also 2 other scopes]" in output
-        assert "  2 more comparisons in the full report." in output
+        assert "\nBaseline comparison vs Before upgrade\n  Regression detected; current acceptance: pass\n" in output
+        text = " ".join(output.split())
+        assert "Full response time (Answer correctness · Warm-up · same result in 2 other scopes): 200.0 ms -> 260.0 ms (+30%); Regression detected" in text
+        assert "2 more comparisons in the full report." in text
     else:
         assert "Baseline comparison vs" not in output
 
@@ -242,7 +252,7 @@ def test_final_block_prints_compact_baseline_comparison(with_baseline, tmp_path,
 async def test_progress_uses_human_names_and_hides_unknown_stages(verbose, monkeypatch, capsys):
     async def run(config, *, progress, stop_event):
         for stage in ("runtime_metrics_discovery", "initial", "warm", "correctness_c1"):
-            progress({"target": "local", "scenario": stage})
+            progress({"event": "request_started", "target": "local", "scenario": stage})
         return report()
 
     monkeypatch.setattr("giraffe.runner.run_suite", run)
@@ -331,12 +341,12 @@ sys.exit(cli.main(['run', '--url', 'http://server', '--model', 'tiny', '--skip-p
                                       'tool_calling', 'traffic_stage_1'])
 async def test_long_phases_have_human_progress_without_unset_budget_noise(scenario, monkeypatch, capsys):
     async def run(config, *, progress, stop_event):
-        progress({'target': 'local', 'scenario': scenario, 'completed': 3})
+        progress({'event': 'request_started', 'target': 'local', 'scenario': scenario, 'completed': 3})
         return report()
     monkeypatch.setattr('giraffe.runner.run_suite', run)
     await _run(RunConfig(targets=[{'name': 'local', 'url': 'http://server', 'model': 'tiny'}]))
     output = capsys.readouterr().err
-    assert 'local:' in output
+    assert re.search(r'^ +[0-9.]+s  \S', output, re.M)
     assert scenario not in output and 'no request limit set' not in output
 
 
@@ -368,9 +378,9 @@ def test_config_model_discovery_uses_saved_transport_and_auth(tmp_path, monkeypa
 def test_performance_headers_hide_internal_window_ids(scenario, verbose, capsys):
     from tests.test_check_intent_round2_core import record
     value = report(requests=[record(target='local', scenario=scenario)])
-    _print_result(value, Path('runs/report.json'), None, Path('runs'), {}, verbose=verbose)
+    _print_result(value, Path('runs/report.json'), None, {}, verbose=verbose)
     output = capsys.readouterr().out
-    assert 'Performance · local ·' in output
+    assert '\nPerformance · ' in output
     assert ('full:' in output) == verbose
     if not verbose:
         assert scenario not in output

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from itertools import combinations
 
+from giraffe import clock
 from giraffe.logprobs import compare_samples, comparison_status
 from giraffe.overlap import NEEDS_STREAM, evidenced_overlap, peak_evidenced_concurrency, scheduling_delay_windows
 
@@ -25,7 +25,7 @@ async def refill(run, target, client, specs, count, level, *, end=None, conditio
 
     def tick():
         nonlocal area, last, begin
-        now = time.monotonic()
+        now = clock.monotonic()
         if last is not None:
             area += len(active) * (now - last)
         else:
@@ -34,7 +34,7 @@ async def refill(run, target, client, specs, count, level, *, end=None, conditio
 
     async def worker():
         nonlocal issued
-        while issued < count and run.allowed(target.name) and (end is None or time.monotonic() < end):
+        while issued < count and run.allowed(target.name) and (end is None or clock.monotonic() < end):
             index = issued
             issued += 1
             request = specs[index % len(specs)].model_copy(deep=True)
@@ -53,7 +53,7 @@ async def refill(run, target, client, specs, count, level, *, end=None, conditio
                     record = await run.request(target, client, request, on_start=started)
                 else:
                     async with run.slot(False, end) as admitted:
-                        if not admitted or time.monotonic() >= end:
+                        if not admitted or clock.monotonic() >= end:
                             break
                         record = await run.request(target, client, request, on_start=started,
                                                    slot_reserved=True)
@@ -79,7 +79,7 @@ async def refill(run, target, client, specs, count, level, *, end=None, conditio
         if condition_plan and specs:
             run.finish_condition(target.name, specs[0].scenario, specs[0].workload,
                 run.condition_reason(target.name, "sending window ended")
-                if end is not None and time.monotonic() >= end and len(records) < count else None)
+                if end is not None and clock.monotonic() >= end and len(records) < count else None)
     average = area / (last - begin) if begin is not None and last > begin else 0
     delays = scheduling_delay_windows(run)
     peak = peak_evidenced_concurrency(records, delays)

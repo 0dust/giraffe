@@ -11,7 +11,6 @@ import re
 import platform
 import socket
 import ssl
-import time
 import uuid
 from collections import Counter, defaultdict
 from contextlib import asynccontextmanager, contextmanager, nullcontext
@@ -19,10 +18,12 @@ from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Literal
+from types import MappingProxyType
+from typing import Callable, Iterable
 
 import httpx
 
+from giraffe import clock
 from . import states
 from .stop_cause import (StopCause as StopCause, cause_of as cause_of, finished_fields as finished_fields,
                          latch_cause as latch_cause, stop_kind_of as stop_kind_of, stopping_fields as stopping_fields)
@@ -393,7 +394,7 @@ class _Run:
         self.stage_evidence = defaultdict(list)
         self.progress = progress
         self.stop = stop_event or asyncio.Event()
-        self.start = time.monotonic()
+        self.start = clock.monotonic()
         self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         peak = required_concurrency(config)
         pool_size = min(peak["peak"], config.concurrency) if config.concurrency is not None else peak["peak"]
@@ -438,8 +439,10 @@ class _Run:
         self.memory_sampling_done = False
         self.rss_at_start_bytes = None
         self.memory_interrupted_checks = set()
-        self.pending_checks: dict[tuple[str, str], Literal["inference", "judging"]] = {
-            (target.name, check): "inference" for target in config.targets for check in config.checks}
+        self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
+            (target.name, check): states.CHECK_PHASE_INFERENCE
+            for target in config.targets for check in config.checks
+        })
         self.judging_pending = any(spec.scorer == "judge" for spec in self.pack_specs)
         self.counts = Counter()
         if config.max_requests is None:
@@ -591,7 +594,7 @@ class _Run:
         stop_kind = states.STOP_REASON_KIND.get(getattr(self, "reason", None))
         if self.stop.is_set() or stop_kind == states.STOP_KIND_USER:
             return states.CONDITION_STOP_RUN
-        if time.monotonic() >= self.deadline or stop_kind == states.STOP_KIND_DURATION:
+        if clock.monotonic() >= self.deadline or stop_kind == states.STOP_KIND_DURATION:
             return states.CONDITION_STOP_TIME_LIMIT
         if self.remaining(target) == 0 or stop_kind == states.STOP_KIND_REQUEST_BUDGET:
             return states.CONDITION_STOP_REQUEST_BUDGET
@@ -660,17 +663,17 @@ class _Run:
             boundaries = self.observations[target]["phase_boundaries"]
             if len(boundaries)<512:
                 boundaries.append({"event": event, "phase": scenario,
-                                   "elapsed_seconds": time.monotonic()-self.start})
+                                   "elapsed_seconds": clock.monotonic()-self.start})
         if self.progress:
             self.progress({"event": event, "target": target, "scenario": scenario,
                            "completed": len(self.records),
                            "request_counts": self.request_counts(saved_counts=self.saved_counts),
                            "max_requests": self.config.max_requests,
-                           "elapsed_seconds": round(time.monotonic() - self.start, 3), **extra})
+                           "elapsed_seconds": round(clock.monotonic() - self.start, 3), **extra})
 
     def preparation(self, target, scenario, step, status, reason=None, **metadata):
         """Publish preparation independently from planned workload execution."""
-        now = time.monotonic() - self.start
+        now = clock.monotonic() - self.start
         previous = self.observations[target].get("preparation", {})
         continuing = previous.get("status") == "running" and previous.get("scenario") == scenario
         started = previous["started_elapsed_seconds"] if continuing else now
@@ -690,25 +693,70 @@ class _Run:
         self.unfinished[target].update(check for check in checks if not self.memory_limit_reached
                                       or (target, check) in self.memory_interrupted_checks)
 
-    def finish_checks(self, target, checks):
+    @property
+    def check_phases(self) -> MappingProxyType[tuple[str, str], str]:
+        return self._check_phases
+
+    @property
+    def pending_checks(self) -> dict[tuple[str, str], str]:
+        phases = self._check_phases
+        return {key: phase for key, phase in phases.items() if phase != states.CHECK_PHASE_DONE}
+
+    def _set_check_phases(self, updates: Iterable[tuple[str, str, str]]) -> None:
+        current = self._check_phases
+        updated: dict[tuple[str, str], str] | None = None
+        for target, check, phase in updates:
+            key = target, check
+            if key not in current:
+                continue
+            previous = current[key] if updated is None else updated[key]
+            states.check_check_phase_transition(previous, phase)
+            if previous != phase:
+                if updated is None:
+                    updated = current.copy()
+                updated[key] = phase
+        if updated is not None:
+            self._check_phases = MappingProxyType(updated)
+
+    def _set_check_phase(self, target: str, check: str, phase: str) -> None:
+        self._set_check_phases(((target, check, phase),))
+
+    def _finish_updates(self, target: str, checks: Iterable[str]) -> list[tuple[str, str, str]]:
+        current = self._check_phases
+        updates = []
         for check in checks:
             key = target, check
-            if self.judging_pending and check in {"correctness", "capacity", "load"}:
-                if key in self.pending_checks:
-                    self.pending_checks[key] = "judging"
+            if self.judging_pending and check in states.JUDGED_CHECKS:
+                if current.get(key, states.CHECK_PHASE_DONE) != states.CHECK_PHASE_DONE:
+                    updates.append((target, check, states.CHECK_PHASE_JUDGING))
             else:
-                self.pending_checks.pop(key, None)
+                updates.append((target, check, states.CHECK_PHASE_DONE))
+        return updates
+
+    def _retire_watchdog_if_inference_done(self, target: str) -> None:
         if (self.config.unresponsive_after_failures and target not in self._retired_endpoint_watchdogs
-                and not any(name == target and phase == "inference"
+                and not any(name == target and phase == states.CHECK_PHASE_INFERENCE
                             and check != "gpu" and check not in SHARED_BASELINE_EXCLUDED_WORKLOADS
-                            for (name, check), phase in self.pending_checks.items())):
+                            for (name, check), phase in self._check_phases.items())):
             self.retire_endpoint_watchdog(target)
+
+    def finish_checks(self, target, checks):
+        self._set_check_phases(self._finish_updates(target, checks))
+        self._retire_watchdog_if_inference_done(target)
+
+    def finish_judging(self, targets: Iterable[str], checks: Iterable[str]) -> None:
+        targets, checks = tuple(targets), tuple(checks)
+        self.judging_pending = False
+        self._set_check_phases(
+            update for target in targets for update in self._finish_updates(target, checks))
+        for target in targets:
+            self._retire_watchdog_if_inference_done(target)
 
     @contextmanager
     def gateway_limit_phase(self):
         non_inference = SHARED_BASELINE_EXCLUDED_WORKLOADS | {"gpu"}
         restart = self.observations.get(self.config.restart_target, {}).get("restart")
-        if (any(check not in non_inference and phase == "inference"
+        if (any(check not in non_inference and phase == states.CHECK_PHASE_INFERENCE
                 for (_, check), phase in self.pending_checks.items())
                 or any(checks - non_inference for checks in self.unfinished.values())
                 or any(target.get("client_error") for target in self.observations.values())
@@ -717,7 +765,7 @@ class _Run:
             return
         # Attribute a deadline or user stop to the phase that owned it,
         # including when the monitor has not had a chance to wake.
-        if self.stop.is_set() or time.monotonic() >= self.deadline:
+        if self.stop.is_set() or clock.monotonic() >= self.deadline:
             self.stop_reason()
         previous = self._gateway_only_phase
         self._gateway_only_phase = True
@@ -725,7 +773,7 @@ class _Run:
             yield
         finally:
             try:
-                if self.stop.is_set() or time.monotonic() >= self.deadline:
+                if self.stop.is_set() or clock.monotonic() >= self.deadline:
                     self.stop_reason()
             finally:
                 self._gateway_only_phase = previous
@@ -762,7 +810,7 @@ class _Run:
         # A full offer budget must not hide a real stop during the drain.
         user_latched = self.stop.is_set() and self._latch_stop(
             states.STOP_KIND_USER, replace_soft=not self.inference_finished)
-        if time.monotonic() >= self.deadline:
+        if clock.monotonic() >= self.deadline:
             self.limits_reached.add("max_duration_seconds")
             if self.duration_limit_scope is None:
                 self.duration_limit_scope = "gateway" if self._gateway_only_phase else "shared"
@@ -798,7 +846,7 @@ class _Run:
         since = health["last_response_seconds"]
         if since is None:
             since = health["first_attempt_seconds"]
-        silence = time.monotonic() - self.start - since if since is not None else 0
+        silence = clock.monotonic() - self.start - since if since is not None else 0
         if silence >= self.config.unresponsive_for_seconds:
             health["abort_reason"] = (f"Endpoint {target} unresponsive: no response for {silence:.3g}s "
                 f"after {health['consecutive_failures']} consecutive failed requests")
@@ -815,13 +863,13 @@ class _Run:
     def endpoint_attempt(self, target):
         health = self.endpoint_health[target]
         if health["first_attempt_seconds"] is None:
-            health["first_attempt_seconds"] = time.monotonic() - self.start
+            health["first_attempt_seconds"] = clock.monotonic() - self.start
 
     def endpoint_response(self, target):
         health = self.endpoint_health[target]
         if health["first_attempt_seconds"] is None or health["abort_reason"]:
             return
-        health.update(last_response_seconds=time.monotonic() - self.start,
+        health.update(last_response_seconds=clock.monotonic() - self.start,
                       consecutive_failures=0, failure_request_ids=[])
 
     def observe_http_status(self, target: str, status: int, retry_after: float | None, *, count_toward_stop: bool) -> None:
@@ -833,7 +881,7 @@ class _Run:
         self.endpoint_response(target)
         delay = _RATE_LIMIT_FALLBACK_SECONDS if retry_after is None else retry_after
         self.rate_limit_until[target] = max(self.rate_limit_until.get(target, 0.0),
-                                            time.monotonic() + delay)
+                                            clock.monotonic() + delay)
         if not count_toward_stop:
             return
         self.consecutive_rate_limits[target] += 1
@@ -842,11 +890,11 @@ class _Run:
             self.stop_reason()
 
     async def wait_for_rate_limit(self, target: str, deadline: float, *, scheduled: bool = False) -> bool:
-        while (until := self.rate_limit_until.get(target, 0.0)) > time.monotonic():
+        while (until := self.rate_limit_until.get(target, 0.0)) > clock.monotonic():
             # Scheduled offers must never be replayed together after cooldown.
             if scheduled or self.stop_reason(target) not in {None, states.STOP_REQUEST_BUDGET}:
                 return False
-            now = time.monotonic()
+            now = clock.monotonic()
             wake_at = min(until, deadline)
             if now >= wake_at:
                 return False
@@ -944,7 +992,7 @@ class _Run:
             except TimeoutError:
                 yield False
                 return
-            if cooldown_target is None or self.rate_limit_until.get(cooldown_target, 0.0) <= time.monotonic():
+            if cooldown_target is None or self.rate_limit_until.get(cooldown_target, 0.0) <= clock.monotonic():
                 break
             # A 429 can arrive before an occupied slot becomes available.
             self.release_slot()
@@ -1064,11 +1112,11 @@ class _Run:
             # An offered arrival owns its budget even if a later arrival exhausts
             # the ceiling. Only a real stop condition can prevent its dispatch.
             reason = self.stop_reason(target.name)
-            stopped = not admitted or time.monotonic() >= slot_deadline or (
+            stopped = not admitted or clock.monotonic() >= slot_deadline or (
                 reason is not None and reason != states.STOP_REQUEST_BUDGET)
             if stopped or (not defer_attempt and not budget_reserved and not budget_exempt
                            and not self.reserve_offer(target.name, gateway_probe=gateway_probe)):
-                if (admission_deadline is None and not budget_reserved) or time.monotonic() >= self.deadline or reason not in {None, states.STOP_REQUEST_BUDGET}:
+                if (admission_deadline is None and not budget_reserved) or clock.monotonic() >= self.deadline or reason not in {None, states.STOP_REQUEST_BUDGET}:
                     self.mark_unfinished(target.name, _scenario_checks(spec))
                 return None
             charged_offer_reserved = not budget_exempt and (budget_reserved or not defer_attempt)
@@ -1088,7 +1136,7 @@ class _Run:
             def admission_clock():
                 reason = self.stop_reason(target.name)
                 stopping = reason not in {None, states.STOP_REQUEST_BUDGET}
-                now = time.monotonic()
+                now = clock.monotonic()
                 if now >= slot_deadline or stopping:
                     if now >= self.deadline or stopping:
                         self.mark_unfinished(target.name, _scenario_checks(spec))
@@ -1127,8 +1175,8 @@ class _Run:
             def preparation_failure(kind):
                 if task.cancelling() > cancellations:
                     raise asyncio.CancelledError
-                if self.stop.is_set() or time.monotonic() >= slot_deadline or deadline is not None and deadline.expired():
-                    if self.stop.is_set() or time.monotonic() >= self.deadline:
+                if self.stop.is_set() or clock.monotonic() >= slot_deadline or deadline is not None and deadline.expired():
+                    if self.stop.is_set() or clock.monotonic() >= self.deadline:
                         self.mark_unfinished(target.name, _scenario_checks(spec))
                     return None
                 if charged_offer_reserved:
@@ -1163,9 +1211,9 @@ class _Run:
                                    else self.config.request_timeout_seconds)
                 if deadline_override is not None:
                     timeout_override = min(timeout_override or request_timeout,
-                                           deadline_override - time.monotonic())
+                                           deadline_override - clock.monotonic())
                 intentional_deadline_applies = timeout_override is not None and timeout_override < request_timeout
-                remaining = self.deadline - time.monotonic()
+                remaining = self.deadline - clock.monotonic()
                 global_deadline = remaining <= min(request_timeout, timeout_override or request_timeout)
                 timeout = max(.001, min(request_timeout, timeout_override or request_timeout, remaining))
                 return timeout
@@ -1175,7 +1223,7 @@ class _Run:
                 nonlocal charged_offer_reserved
                 if token is not None:
                     raise RuntimeError("begin_attempt cannot assign a request slot twice")
-                next_started = admission_clock() if defer_attempt else time.monotonic()
+                next_started = admission_clock() if defer_attempt else clock.monotonic()
                 if defer_attempt:
                     if not budget_reserved and not budget_exempt:
                         if not self.reserve_offer(target.name, gateway_probe=gateway_probe):
@@ -1260,7 +1308,7 @@ class _Run:
                     if record.status == "cancelled":
                         if task.cancelling() > cancellations:
                             raise asyncio.CancelledError
-                        if time.monotonic() >= self.deadline:
+                        if clock.monotonic() >= self.deadline:
                             self.mark_unfinished(target.name, _scenario_checks(spec))
                         return None
                     if on_preparation_failure is not None:
@@ -1300,7 +1348,7 @@ class _Run:
                         status="cancelled" if isinstance(exc, asyncio.CancelledError) or run_deadline_expired else "timeout",
                         sent=sent,
                         error="run cancelled" if isinstance(exc, asyncio.CancelledError)
-                        else (states.STOP_MAX_DURATION if run_deadline_expired else "request deadline exceeded"), elapsed_ms=(time.monotonic()-started)*1000,
+                        else (states.STOP_MAX_DURATION if run_deadline_expired else "request deadline exceeded"), elapsed_ms=(clock.monotonic()-started)*1000,
                         input_chars=spec.input_chars, requested_max_tokens=output_cap, stream=spec.stream,
                     )
             except Exception as exc:
@@ -1316,7 +1364,7 @@ class _Run:
                         id=uuid.uuid4().hex, target=target.name, fixture_id=spec.fixture_id,
                         scenario=spec.scenario, check_ids=spec.check_ids, started_at=started_at,
                         status="failed", sent=sent, error=f"client failure ({type(exc).__name__})",
-                        elapsed_ms=(time.monotonic()-started)*1000,
+                        elapsed_ms=(clock.monotonic()-started)*1000,
                         input_chars=spec.input_chars, requested_max_tokens=output_cap,
                     )
             finally:
@@ -1327,7 +1375,7 @@ class _Run:
                 if pending_start is not None:
                     # An immediate transport result must still emit its start
                     # before the terminal progress event.
-                    completed_before_progress = _now(), (time.monotonic()-self.start)*1000
+                    completed_before_progress = _now(), (clock.monotonic()-self.start)*1000
                     pending_start.cancel()
                     emit_scheduled_start()
             # The transport catches cancellation to preserve partial output. Restore
@@ -1339,7 +1387,7 @@ class _Run:
             if isinstance(failure, asyncio.CancelledError):
                 failure.giraffe_record = record
             # A transport may catch cancellation to preserve partial streamed output.
-            if time.monotonic() >= self.deadline and record.status == "cancelled":
+            if clock.monotonic() >= self.deadline and record.status == "cancelled":
                 record.error = states.STOP_MAX_DURATION
             record.completed_at = completed_before_progress[0] if completed_before_progress else _now()
             record.identity = spec.identity
@@ -1370,7 +1418,7 @@ class _Run:
                 if self.stop.is_set() or reason == states.STOP_CANCELLED_BY_USER:
                     record.termination_reason, record.termination_limit_seconds = "user_stop", None
                     record.error = states.STOP_CANCELLED_BY_USER
-                elif time.monotonic() >= self.deadline:
+                elif clock.monotonic() >= self.deadline:
                     record.termination_reason = "run_duration_limit"
                     record.termination_limit_seconds = self.config.max_duration_seconds
                     record.error = states.STOP_MAX_DURATION
@@ -1403,7 +1451,7 @@ class _Run:
             if record._request_body_sent_monotonic is not None:
                 record.request_body_sent_ms = (record._request_body_sent_monotonic - self.start) * 1000
             record.completed_ms = (completed_before_progress[1] if completed_before_progress
-                                   else (time.monotonic()-self.start)*1000)
+                                   else (clock.monotonic()-self.start)*1000)
             record.workload = {**spec.workload, **record.workload}
             record.load_point = dict(spec.load_point) if spec.load_point else None
             record.requested_input_tokens = spec.requested_input_tokens
@@ -1443,7 +1491,7 @@ class _Run:
                         and not intentional and timeout_override is None
                         and deadline_override is None and spec.cancel_after_ms is None
                         and spec.cancel_after_chunks is None and not self.stop.is_set()
-                        and time.monotonic() < self.deadline):
+                        and clock.monotonic() < self.deadline):
                     self.endpoint_failure(target.name, record.id)
                 if record.status == "cancelled" and not intentional and timeout_override is None:
                     reason = self.stop_reason(target.name)
@@ -1470,11 +1518,11 @@ class _Run:
                     statuses = condition.setdefault("request_statuses", {})
                     statuses[result_status] = statuses.get(result_status, 0) + 1
                     if record.status == "cancelled" and not intentional and (
-                            self.stop.is_set() or self.reason or time.monotonic() >= self.deadline):
+                            self.stop.is_set() or self.reason or clock.monotonic() >= self.deadline):
                         condition["reason"] = self.condition_reason(target.name)
                 # Live visualization gets measurements only, never retained response bodies.
                 try:
-                    warning = self.timeout_watch.observe(record, (time.monotonic() - self.start),
+                    warning = self.timeout_watch.observe(record, (clock.monotonic() - self.start),
                         readiness=readiness, evidence_probe=evidence_probe)
                     if warning is not None:
                         self.observations[target.name]["timeout_warnings"] = [
@@ -1582,7 +1630,7 @@ class _Run:
         cancelled_targets = set()
         while not all(task.done() for task in tasks):
             await asyncio.sleep(.05)
-            now = time.monotonic()
+            now = clock.monotonic()
             self.timing_health.sample(now)
             self.max_lag_ms = max(self.max_lag_ms, self.timing_health.max_lag_ms)
             if all(task.done() for task in tasks):
@@ -1613,15 +1661,15 @@ async def _restart(run: _Run, target: Target) -> bool:
         observation["reason"] = "No remaining run budget for restart and readiness"
         return False
     process = None
-    started = time.monotonic()
+    started = clock.monotonic()
     try:
         process = await asyncio.create_subprocess_exec(
             *target.restart_command, stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
         await asyncio.wait_for(process.wait(), min(run.config.request_timeout_seconds,
-                                                  max(.001, run.deadline-time.monotonic())))
-        observation["hook_ms"] = round((time.monotonic()-started)*1000, 3)
+                                                  max(.001, run.deadline-clock.monotonic())))
+        observation["hook_ms"] = round((clock.monotonic()-started)*1000, 3)
         if process.returncode:
             observation["reason"] = f"Restart hook exited with status {process.returncode}"
             return False
@@ -1676,8 +1724,8 @@ async def _finish_gpu_observation(run, target):
     first = next((snap["elapsed_seconds"] for snap in data["snapshots"] if _gpu_scraped(snap)), None)
     window = run.config.gpu_min_observation_seconds
     if first is not None and not run.stop_reason(target.name):
-        delay = min(max(0, window-(time.monotonic()-run.start-first)),
-                    max(0, run.deadline-time.monotonic()-.01))
+        delay = min(max(0, window-(clock.monotonic()-run.start-first)),
+                    max(0, run.deadline-clock.monotonic()-.01))
         if delay:
             try:
                 await asyncio.wait_for(run.stop.wait(), delay)
@@ -1854,17 +1902,17 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 response_config = _response_config(config, initial=True)
                 initial_specs = builtin_fixtures(response_config)["short"]
                 if restart and restart["status"] == states.RESTART_HOOK_COMPLETED:
-                    ready_deadline = min(run.deadline, time.monotonic() + config.readiness_timeout_seconds)
+                    ready_deadline = min(run.deadline, clock.monotonic() + config.readiness_timeout_seconds)
                     backoff = .1
                     initial = []
                     restart["health_polls"] = []
-                    while time.monotonic() < ready_deadline and not run.stop_reason(target.name):
+                    while clock.monotonic() < ready_deadline and not run.stop_reason(target.name):
                         try:
                             async with asyncio.timeout_at(ready_deadline):
                                 ready = await client.ready(ready_deadline)
                         except TimeoutError:
                             ready = False
-                        restart["health_polls"].append({"elapsed_seconds": time.monotonic()-run.start,
+                        restart["health_polls"].append({"elapsed_seconds": clock.monotonic()-run.start,
                                                         "ready": ready})
                         if ready:
                             probe = _spec(initial_specs[0], states.SETUP_PROBE_READINESS).model_copy(update={"check_ids": []})
@@ -1875,10 +1923,10 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                                     if name in enabled]
                                 initial = [record]
                             break
-                        await asyncio.sleep(min(backoff, max(0, ready_deadline-time.monotonic())))
+                        await asyncio.sleep(min(backoff, max(0, ready_deadline-clock.monotonic())))
                         backoff = min(5, backoff * 2)
                     restart["status"] = states.RESTART_READY if initial else states.RESTART_BLOCKED
-                    restart["readiness_ms"] = round((time.monotonic()-restart.pop("started_monotonic"))*1000, 3)
+                    restart["readiness_ms"] = round((clock.monotonic()-restart.pop("started_monotonic"))*1000, 3)
                     if restart["status"] == states.RESTART_BLOCKED:
                         restart["reason"] = "No successful inference within readiness budget"
                         run.stop_reason(target.name)
@@ -1889,20 +1937,20 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             if config.stream and not gateway_only and hasattr(client, "token_evidence_probe"):
                 # A one-token inference can still have a slow first response.
                 # Share one configured timeout across compatibility retries.
-                probe_end = min(run.deadline, time.monotonic() + config.request_timeout_seconds)
+                probe_end = min(run.deadline, clock.monotonic() + config.request_timeout_seconds)
                 run.preparation(target.name, states.SETUP_PROBE_PERFORMANCE_EVIDENCE, "Checking streamed token and usage support", "running")
                 client.on_response = None
                 probe_count = 0
                 planned_reserve = run.token_evidence_reserve(target)
                 probe_failure = None
                 try:
-                    while (run.allowed(target.name) and time.monotonic() < probe_end
+                    while (run.allowed(target.name) and clock.monotonic() < probe_end
                            and (run.remaining(target.name) is None or run.remaining(target.name) > max(
                                1, planned_reserve - (run.budget_counts[target.name] - probe_count)))):
                         spec = client.token_evidence_probe()
                         if spec is None:
                             break
-                        spec = spec.model_copy(update={"request_timeout_seconds": min(spec.request_timeout_seconds, max(.001, probe_end - time.monotonic()))})
+                        spec = spec.model_copy(update={"request_timeout_seconds": min(spec.request_timeout_seconds, max(.001, probe_end - clock.monotonic()))})
                         record = await run.request(target, client, spec, deadline_override=probe_end)
                         if record is None:
                             break
@@ -1927,7 +1975,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                     else:
                         remaining = run.remaining(target.name)
                         reserve = max(1, planned_reserve - (run.budget_counts[target.name] - probe_count))
-                        if time.monotonic() >= probe_end or remaining is not None and remaining <= reserve:
+                        if clock.monotonic() >= probe_end or remaining is not None and remaining <= reserve:
                             phase = "retry" if probe_count else "probe"
                             reason = f"No request budget or preparation time remained for a token-evidence compatibility {phase}."
                         else:
@@ -2043,7 +2091,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 )[target.name]
                 if "cancellation" in enabled and not run.stop_reason(target.name):
                     cleanup = config.effective_check("cancellation")["cleanup_seconds"]
-                    await asyncio.sleep(max(0, min(5, cleanup, run.deadline - time.monotonic())))
+                    await asyncio.sleep(max(0, min(5, cleanup, run.deadline - clock.monotonic())))
                 remaining = run.remaining(target.name)
                 if remaining is None or remaining > (
                         later_reserve + 2 * effective.samples
@@ -2067,11 +2115,11 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                     "deadline_source": "check" if effective._request_timeout_check else "run",
                     "timeout_check": effective._request_timeout_check})
                     for spec in heavy["long_input"] + heavy["long_output"]]
-                end = min(run.deadline, time.monotonic() + effective.sustained_seconds)
+                end = min(run.deadline, clock.monotonic() + effective.sustained_seconds)
                 dispatched, exhausted = 0, False
                 async def worker():
                     nonlocal dispatched, exhausted
-                    while time.monotonic() < end:
+                    while clock.monotonic() < end:
                         if (allowance is not None and dispatched >= allowance) or not run.allowed(target.name):
                             if allowance is not None and dispatched >= allowance:
                                 run.mark_request_limit()
@@ -2104,7 +2152,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 # Dispatch/refill and drain edges make an exact time average of C
                 # impossible. Require >=90% occupancy as well as the observed peak.
                 loaded = enough and weighted >= effective.concurrency*.9 and run.peak[(target.name, "sustained")] >= effective.concurrency
-                elapsed = time.monotonic() >= end and end < run.deadline
+                elapsed = clock.monotonic() >= end and end < run.deadline
                 successful = sum(r.status == "completed" and r.valid for r in sustained)
                 occupied = weighted >= effective.concurrency*.9 and run.peak[(target.name, "sustained")] >= effective.concurrency
                 complete = successful >= effective.limits.min_samples and ((elapsed and occupied) or (exhausted and loaded))
@@ -2129,7 +2177,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
         gateway_deadline = (run.duration_limit_scope == "gateway"
                             and states.STOP_REASON_KIND.get(run.reason) == states.STOP_KIND_DURATION)
         run.unfinished[target.name].update(check for (name, check), phase in run.pending_checks.items()
-                                           if name == target.name and (phase == "inference" or not gateway_deadline))
+                                           if name == target.name and (phase == states.CHECK_PHASE_INFERENCE or not gateway_deadline))
         raise
     except Exception as exc:
         _target_error(run, target, enabled, exc)
@@ -3558,7 +3606,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     finally:
         # A blocked callback may complete all requests before the monitor wakes.
         # Capture that final interval before cancelling the monitor.
-        run.timing_health.sample(time.monotonic())
+        run.timing_health.sample(clock.monotonic())
         run.max_lag_ms = max(run.max_lag_ms, run.timing_health.max_lag_ms)
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)
@@ -3569,7 +3617,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
 
         for target in config.targets:
             record_unstarted(run, target)
-    inference_duration = time.monotonic() - run.start
+    inference_duration = clock.monotonic() - run.start
     sampler.set_phase("scoring")
     consume_samples()
     run.inference_finished = True
@@ -3617,9 +3665,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
             if row["failed"] != failures[key]:
                 row["failed"] = failures[key]
                 run.emit_condition("condition_finished", row["condition"]["id"], row)
-    run.judging_pending = False
-    for target in config.targets:
-        run.finish_checks(target.name, config.checks)
+    run.finish_judging((target.name for target in config.targets), config.checks)
     consume_samples()
     run.verdict_budget_guidance = _budget_guidance(config)
     checks = [check for target in config.targets for check in _checks(run, target)]

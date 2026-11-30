@@ -6,6 +6,7 @@ import pytest
 
 from giraffe.models import RunConfig, required_concurrency
 from giraffe.scale_down import ScaleDownController
+from tests.clock_helpers import seam_time
 
 
 def advance_scale_down(control, phase):
@@ -398,7 +399,7 @@ def test_stale_final_polls_keep_existing_cleanup_boundaries(monkeypatch, stop_at
     from tests.virtual_clock import run_virtual
 
     async def scenario():
-        monkeypatch.setattr('tests.test_scale_down_runner.time', scale_down.time)
+        monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
         limits = {'max_duration_seconds': .3} if stop_at == 'run_deadline' else {}
         run, target, client, fixtures, _ = make_run(global_limits=limits)
         run.config.scale_down.completion_seconds = .6

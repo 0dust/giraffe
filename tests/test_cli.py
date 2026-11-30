@@ -358,7 +358,7 @@ def test_run_json_outcome_has_saved_report_paths_and_preserves_exit_code(
     assert json.loads(Path(result["report_paths"]["json"]).read_text())["run_id"] == "machine-run"
     assert result["report_paths"]["html"] is None
     assert not (tmp_path / "report.html").exists()
-    assert "Giraffe:" in captured.err
+    assert "Giraffe · tiny at http://localhost" in captured.err
     assert captured_config[0].restart_target == ("local" if command == "cold-start" else None)
 
 
@@ -513,9 +513,8 @@ def test_run_banner_distinguishes_default_and_effective_load_timeout(tmp_path, c
                  "--checks", "load", "--request-timeout", "1", "--skip-preflight",
                  "--output", str(tmp_path)]) == 0
     stderr = capsys.readouterr().err
-    assert "Request timeout: 1s" in stderr
-    assert "Per-check request timeouts: load/primary=300s" in stderr
-    assert "Saved requests may override these" in stderr
+    assert "Requests   1s timeout · 128 output tokens max (checks override some values)" in stderr
+    assert "Timeouts   load/primary 300s (saved requests may override these)" in stderr
 
 
 def operator_pack():

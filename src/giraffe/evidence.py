@@ -179,10 +179,10 @@ class EvidenceWriter:
                 fsync_directory(self.directory)
                 pending = 0
                 last_dropped = 0
-                last_sync = time.monotonic()
+                last_sync = time.monotonic()  # clock: real-time (evidence writer thread fsync cadence)
                 while True:
                     timeout = min(QUEUE_WAIT_SECONDS, max(0, self.fsync_seconds - (
-                        time.monotonic() - last_sync))) if pending else QUEUE_WAIT_SECONDS
+                        time.monotonic() - last_sync))) if pending else QUEUE_WAIT_SECONDS  # clock: real-time (evidence writer thread fsync cadence)
                     try:
                         item = self._queue.get(timeout=timeout)
                     except queue.Empty:
@@ -231,7 +231,7 @@ class EvidenceWriter:
                     with self._snapshots_lock:
                         snapshots_pending = bool(self._dirty_snapshots)
                     sync = (pending or snapshots_pending) and (pending >= self.fsync_records
-                            or time.monotonic() - last_sync >= self.fsync_seconds)
+                            or time.monotonic() - last_sync >= self.fsync_seconds)  # clock: real-time (evidence writer thread fsync cadence)
                     snapshots = {}
                     if has_records or sync or closing:
                         snapshot_lines, snapshots = self._snapshot_lines(
@@ -244,7 +244,7 @@ class EvidenceWriter:
                         stream.flush()
                         os.fsync(stream.fileno())
                         pending = 0
-                        last_sync = time.monotonic()
+                        last_sync = time.monotonic()  # clock: real-time (evidence writer thread fsync cadence)
                     if closing:
                         break
         except Exception as error:

@@ -127,7 +127,7 @@ async def test_full_runner_keeps_policy_separate_and_preserves_exports(monkeypat
     assert exported["gateway_access"]["proxy"]["cases"][1]["observed"] == "deny"
     assert RunConfig.model_validate(exported["config"]).gateway_access == cfg.gateway_access
     json_path, html_path = write_report(report, tmp_path, html=True)
-    _print_result(report, json_path, html_path, tmp_path, {})
+    _print_result(report, json_path, html_path, {})
     cli = capsys.readouterr().out
     assert "expected deny, observed deny" in cli
     assert "Declared access cases" in html_path.read_text()
