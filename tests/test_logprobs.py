@@ -271,6 +271,8 @@ async def test_retention_and_export_preserve_measurements_without_token_leakage(
     stored = json.loads(data)
     assert next(c for c in stored['checks'] if c['id'] == 'consistency')['metrics']['logprobs']['conditions'][0]['max_absolute_delta'] == .06
     example = next(c for c in stored['checks'] if c['id'] == 'consistency')['metrics']['logprobs']['conditions'][0]['examples'][0]
+    saved_ids = {r['id'] for r in stored['requests']}
+    assert example['request_ids'] and set(example['request_ids']) <= saved_ids  # each example opens a saved request
     assert workload_records(report.requests)[0].logprob_evidence.tokens  # export does not mutate in-memory evidence
 
 
