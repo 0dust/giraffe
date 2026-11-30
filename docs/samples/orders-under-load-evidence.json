@@ -1,0 +1,96 @@
+{
+ "scenario": "Extract order_id, status and integer quantity from six sample orders as JSON.",
+ "scope": "Local demonstration on one Mac with six authored sample orders and an illustrative 6-second completion limit; not customer traffic or a customer SLO.",
+ "recorded_on": "2026-11-30",
+ "giraffe_commit": "351ed45a12cde868381d6ecbb89465884ae35b5e",
+ "runtime": "Ollama 0.40.17",
+ "model": "qwen2.5:32b-instruct (Q4_K_M)",
+ "hardware": "Apple M5 Pro, 64 GB unified memory",
+ "only_change": "OLLAMA_NUM_PARALLEL 1 -> 4 (server restarted; same URL, model, prompts, limits and Giraffe config)",
+ "protocol": "Restart Ollama with the setting; send each of the six prompts twice, serially, to warm the prompt cache; run Giraffe. The four-slot run compares against the one-slot run saved as a baseline.",
+ "requirements": {
+  "max_completion_ms": 6000,
+  "min_correct_percent": 100,
+  "max_error_percent": 0
+ },
+ "load_stages": "60 s at 1 request in flight, then 60 s at 4 requests in flight",
+ "runs": [
+  {
+   "role": "one-slot",
+   "run_id": "f91a862e7aed415086ab80caadc89e8c",
+   "overall": "fail",
+   "load_points": [
+    {
+     "requests_in_flight": 1,
+     "requests": 32,
+     "correct": 32,
+     "over_6000_ms": 0,
+     "completion_median_ms": 1839.2,
+     "completion_p95_ms": 2213.1,
+     "completion_max_ms": 2244.5
+    },
+    {
+     "requests_in_flight": 4,
+     "requests": 34,
+     "correct": 34,
+     "over_6000_ms": 32,
+     "completion_median_ms": 7820.9,
+     "completion_p95_ms": 8349.2,
+     "completion_max_ms": 8462.3
+    }
+   ]
+  },
+  {
+   "role": "four-slots",
+   "run_id": "67269ea55d684817a20ab5a08b7a84e4",
+   "overall": "pass",
+   "load_points": [
+    {
+     "requests_in_flight": 1,
+     "requests": 31,
+     "correct": 31,
+     "over_6000_ms": 0,
+     "completion_median_ms": 1865.5,
+     "completion_p95_ms": 2246.5,
+     "completion_max_ms": 2292.2
+    },
+    {
+     "requests_in_flight": 4,
+     "requests": 63,
+     "correct": 63,
+     "over_6000_ms": 0,
+     "completion_median_ms": 3814.9,
+     "completion_p95_ms": 4489.2,
+     "completion_max_ms": 4829.6
+    }
+   ]
+  },
+  {
+   "role": "ui-recording-one-slot",
+   "run_id": "f8ab318c53d04549aff8824658b1ebfd",
+   "overall": "fail",
+   "load_points": [
+    {
+     "requests_in_flight": 1,
+     "requests": 31,
+     "correct": 31,
+     "over_6000_ms": 0,
+     "completion_median_ms": 1875.5,
+     "completion_p95_ms": 2243.6,
+     "completion_max_ms": 2300.6
+    },
+    {
+     "requests_in_flight": 4,
+     "requests": 33,
+     "correct": 33,
+     "over_6000_ms": 31,
+     "completion_median_ms": 7936.3,
+     "completion_p95_ms": 8674.2,
+     "completion_max_ms": 8755.9
+    }
+   ]
+  }
+ ],
+ "baseline_comparison": "four-slots vs one-slot: No material regression; 4-request stage newly accepted; full response time median 7,820.9 -> 3,814.9 ms (-51.2%) at 4 in flight.",
+ "ui_recording": "The README GIF is a separate one-slot run (ui-recording-one-slot) launched from the browser UI with the same config but without the cache warm-up. Playback is compressed; frames are unedited."
+}

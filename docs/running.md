@@ -116,6 +116,11 @@ giraffe preview --config giraffe.yaml
 giraffe run --config giraffe.yaml --html
 ```
 
+`init` discovers the model when exactly one is served; otherwise edit the model
+placeholder. It refuses to overwrite `giraffe.yaml` without `--force`. Supported
+engines are `ollama`, `vllm`, `sglang`, `llamacpp`, `tgi`, `lmdeploy` and
+`tensorrt-llm`.
+
 Validate and preview send no test traffic. Preview shows effective settings,
 request estimates and limit warnings. Current examples use the current schema;
 older configurations can also show migration notes.
@@ -431,6 +436,29 @@ reports and CI exports is unchanged by the exit policy.
 
 `--quiet` prints only the final verdict block (or final JSON object) on stdout.
 It suppresses progress on stderr; warnings and deprecation notices remain.
+
+### GitHub Action
+
+The composite Action installs the selected package release, adds a job summary
+and uploads run artifacts, including when checks fail. Choose a package version
+containing the CLI options you use. To gate a deployment on a saved baseline, pass
+its report path as `baseline`:
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+  - uses: 0dust/giraffe@main
+    with:
+      url: http://127.0.0.1:8000/v1
+      model: your-model
+      checks: access,serving,correctness,first_output
+      baseline: baselines/before.json
+      fail-on: inconclusive
+      python-version: '3.12'
+      version: latest
+```
+
+The run directory is available as the step output `run-dir`.
 
 ## Common and advanced CLI options
 

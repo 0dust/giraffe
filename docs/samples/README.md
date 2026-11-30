@@ -4,7 +4,57 @@ Download a ZIP, extract it, and open its `report.html` in a browser. Each report
 includes the matching `report.json` and run configuration; viewing it sends no
 inference requests.
 
-## Order extraction under load
+## Orders under load: one Ollama setting, before and after
+
+[Download all three reports](orders-under-load.zip?raw=true) ·
+[Counts, percentiles, protocol and run IDs](orders-under-load-evidence.json) ·
+[Six prompts and expected answers](order-extraction-questions.json)
+
+This is the example on the README. An order-extraction app needs the correct
+`order_id`, `status` and integer `quantity` in a JSON answer, within 6 seconds.
+The six authored sample orders and the 6-second limit illustrate an application
+requirement; they are not customer traffic or a customer service-level agreement.
+
+The November 30, 2026 runs used Qwen2.5 32B Instruct (Q4_K_M) on Ollama 0.40.17,
+on an Apple M5 Pro with 64 GB of memory, with Giraffe built from `main`. Each load
+stage ran for 60 seconds. The only change between the two compared runs was
+`OLLAMA_NUM_PARALLEL`, from 1 to 4. For each run, Ollama was restarted with the
+setting and every prompt was sent twice, serially, to warm the prompt cache. The
+four-slot run was compared with the one-slot run saved as a baseline. Both used the
+same URL, model, prompts, limits and Giraffe configuration.
+
+| At four requests in flight | One Ollama slot | Four Ollama slots |
+| --- | ---: | ---: |
+| Correct JSON answers | 34 / 34 | 63 / 63 |
+| Responses over 6 seconds | 32 / 34 | 0 / 63 |
+| Median completion | 7.82 s | 3.81 s |
+| p95 completion | 8.35 s | 4.49 s |
+| Slowest completion | 8.46 s | 4.83 s |
+| Load test | Failed | Passed |
+
+At one request in flight, both runs answered every request correctly within
+2.3 seconds. The baseline comparison reported no material regression and the
+four-request stage newly accepted. Giraffe's comparison also warns that the
+baseline server ran one request at a time against four requested, so the two
+timing populations differ; that difference is the change being tested. These
+runs do not establish a maximum capacity or a general effect of this setting.
+
+The README animation is a third run, launched from the browser UI with the
+one-slot setting and the same configuration but without the cache warm-up. At
+four requests in flight it recorded 33 of 33 correct answers and 31 over 6
+seconds. Its playback is compressed; frames are not edited. Every report is in
+the download.
+
+### Cold caches after a restart
+
+An earlier four-slot attempt skipped the warm-up and was compared with an earlier
+one-slot baseline. It passed both load stages, but Giraffe reported a material
+regression: the median time to the first answer in the quiet serial phase rose
+from 82.5 ms to 381.2 ms. Afterwards, on the warm server, the same serial prompts
+took about 80 ms. With four slots, each slot started without the cached prompt.
+That attempt is not used as the README result, and its report is not included.
+
+## Order extraction under load (November 1)
 
 [Download both full reports](order-extraction.zip?raw=true) ·
 [Six complete prompts and expected answers](order-extraction-questions.json) ·
@@ -50,7 +100,7 @@ records concurrency one still accepted and concurrency four newly accepted.
 
 ![Recorded Giraffe comparison showing concurrency four newly accepted](../assets/readme/order-extraction-comparison.png)
 
-The README uses this tight crop of the tested-load comparison, taken at 32.0
+This tight crop of the tested-load comparison was taken at 32.0
 seconds in the original comparison recording, after the cursor moved below the
 table. It shows both load levels and their before/after outcomes at native resolution. The four-request row changes
 from `Failed · 51 valid` to `Passed · 100 valid`; the complete timing evidence is
@@ -94,7 +144,7 @@ complete runs failed. The later loaded phase repeated these prompts and is not
 an independent replication; it is excluded from the headline counts.
 
 These records are retained as a synthetic test example. They are not a
-production-workload comparison and are not used as the README's hero.
+production-workload comparison. The README cites the counts above.
 
 ### Inspect one answer
 

@@ -7,12 +7,15 @@ describe the current configuration contract (`config_version: 2`).
 
 | Guide | What you will find |
 | --- | --- |
-| [Running and baselines](running.md) | CLI commands, browser UI, credentials, results and before/after comparisons |
+| [Running and baselines](running.md) | CLI commands, browser UI, credentials, results, before/after comparisons and the GitHub Action |
+| [Checks](checks.md) | Every check, its CLI ID, server observations, defaults and result states |
 | [States and lifecycles](states.md) | Every status, run state, stop reason and exit code, with where each appears |
 | [Workloads and measurements](workloads.md) | Load patterns, check settings, acceptance criteria and evidence limits |
 | [Multi-turn conversation settings](workloads.md#sampled-conversation-traffic) | Fixed/dynamic pauses, sampled token lengths and turn counts, and a downloadable YAML example |
 | [Offline and container use](offline.md) | Dependency wheels, bundled encoding, Hugging Face caches and Docker commands |
 | [Resource limits](resources.md) | Disk and RAM limits, response retention and cleanup |
+| [Gateway access policy](gateway-access.md), [quotas and priorities](gateway-policy.md), [usage attribution](gateway-attribution.md) | Opt-in LiteLLM gateway checks |
+| [Sample reports](samples/README.md) | Recorded runs behind the README examples, with full reports to download |
 
 Engine configurations live in [`examples/`](../examples/). Edit their endpoint,
 model and limits for your deployment, then use `giraffe validate` and
