@@ -5,9 +5,10 @@ import time
 
 import pytest
 
-from giraffe import runner, traffic
+from giraffe import traffic
 from giraffe.models import Limits, RequestRecord, RequestSpec, TrafficConfig
 from tests.virtual_clock import run_virtual
+from tests.clock_helpers import seam_time
 
 
 def profile(**overrides):
@@ -98,7 +99,7 @@ def test_seeded_poisson_and_fixture_mix_are_reproducible_and_uneven():
 
 def test_arrivals_start_while_earlier_request_is_still_running(monkeypatch):
     async def scenario():
-        monkeypatch.setattr("tests.test_traffic.time", runner.time)
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
         harness = Harness(delay=.11)
         result = await harness.run(profile(rates=[25], duration_seconds=.12))
         assert len(harness.starts) == 3
@@ -115,7 +116,7 @@ def test_arrivals_start_while_earlier_request_is_still_running(monkeypatch):
 @pytest.mark.parametrize("build_seconds,late,unissued", [(.01, 0, 0), (.2, 5, 0), (.6, 8, 2)])
 def test_explicit_stage_rechecks_spec_build_delay_before_dispatch(monkeypatch, build_seconds, late, unissued):
     async def scenario():
-        monkeypatch.setattr("tests.test_traffic.time", runner.time)
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
         harness = Harness()
         evidence = []
 
@@ -154,7 +155,7 @@ def test_explicit_stage_rechecks_spec_build_delay_before_dispatch(monkeypatch, b
 
 def test_nearly_coincident_arrivals_within_tolerance_are_not_missed_ticks(monkeypatch):
     async def scenario():
-        monkeypatch.setattr("tests.test_traffic.time", runner.time)
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
         # A valid uneven cluster can be closer than the event loop's clock/timer
         # resolution. Dispatch lateness, not the next random gap, governs admission.
         schedule = [(0, "short"), (.000001, "short"), (.000002, "short"), (.04, "short")]
@@ -178,7 +179,7 @@ def test_nearly_coincident_arrivals_within_tolerance_are_not_missed_ticks(monkey
 
 def test_seeded_poisson_profile_does_not_drop_healthy_nearby_arrivals(monkeypatch):
     async def scenario():
-        monkeypatch.setattr("tests.test_traffic.time", runner.time)
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
         harness = Harness(slots=8, delay=.005)
         result = await harness.run(profile(
             rates=[20], duration_seconds=1, arrival="poisson", seed=43, max_in_flight=8,
@@ -202,7 +203,7 @@ async def test_local_ceiling_drops_arrivals_without_waiting_or_exceeding_bound()
 
 def test_budget_exhaustion_counts_exact_remainder_and_drains_admitted_requests(monkeypatch):
     async def scenario():
-        monkeypatch.setattr("tests.test_traffic.time", runner.time)
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
         harness = Harness(budget=2, delay=.07)
         drops = []
         result = await harness.run(profile(rates=[20], duration_seconds=.2),
@@ -218,7 +219,7 @@ def test_budget_exhaustion_counts_exact_remainder_and_drains_admitted_requests(m
 
 def test_stop_cancels_active_tasks_and_preserves_exact_plan(monkeypatch):
     async def scenario():
-        monkeypatch.setattr(__name__ + ".time", traffic.time)
+        monkeypatch.setattr(__name__ + ".time", seam_time())
         harness = Harness(delay=1)
         harness.on_start = lambda: setattr(harness, "stop", "Stopped by user.")
         start = time.monotonic()
@@ -491,7 +492,7 @@ async def test_deferred_scores_refinalize_original_stage_evidence_without_extend
 
 def test_one_missing_deferred_score_blocks_acceptance_despite_case_coverage(monkeypatch):
     async def scenario():
-        monkeypatch.setattr("tests.test_traffic.time", runner.time)
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
         alpha = pack_spec("alpha")
         harness = Harness()
         captured = []
@@ -527,7 +528,7 @@ def test_incomplete_judgements_fail_only_when_remaining_votes_cannot_meet_correc
     wrong, minimum, slow, status, monkeypatch,
 ):
     async def scenario():
-        monkeypatch.setattr("tests.test_traffic.time", runner.time)
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
         alpha = pack_spec("alpha", "judge")
         harness = Harness()
         captured = []

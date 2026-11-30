@@ -147,6 +147,7 @@ assert.match(renderLoadEditor(config),/At least 1 generated token/);
 ''', config=configured)
 
 
+@pytest.mark.realtime(reason='Launches a real Playwright Chromium browser to measure layout')
 @pytest.mark.parametrize('width', [375, 1440])
 def test_final_profile_grids_and_result_tables_fit_viewport(width):
     from pathlib import Path

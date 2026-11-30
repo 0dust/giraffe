@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from giraffe.cli import main
+from tests.clock_helpers import patch_clock
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
@@ -330,7 +331,7 @@ async def test_progress_throttles_text_and_preserves_json_events(json_progress, 
     from giraffe.models import RunConfig, RunReport
 
     now = [10.0]
-    monkeypatch.setattr("giraffe.terminal_summary.time.monotonic", lambda: now[0])
+    patch_clock(monkeypatch, monotonic=lambda: now[0])
     events = []
 
     async def run(config, *, progress, stop_event):

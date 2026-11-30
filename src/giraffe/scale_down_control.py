@@ -8,8 +8,8 @@ import os
 from pathlib import Path
 import stat
 import tempfile
-import time
 
+from giraffe import clock
 from . import states
 from .models import ScaleDownMarker
 from .storage import MAX_RUN_METADATA_BYTES
@@ -183,13 +183,13 @@ def submit_marker(directory: Path, *, event_id: str, replica_id: str | None = No
         submission_identity, existing, _ = incoming
         if existing != marker:
             raise ValueError("A different marker is pending; inspect its acknowledgment before retrying") from None
-    deadline = time.monotonic() + wait_seconds
+    deadline = clock.monotonic() + wait_seconds
     while True:
         status = _read(directory / STATUS_FILE, MAX_STATUS_BYTES)
         if status.get("nonce") != marker["nonce"]:
             raise ValueError("The active scenario changed before acknowledgment")
         if result := _existing_ack(status, marker, submission_identity):
             return result
-        if time.monotonic() >= deadline:
+        if clock.monotonic() >= deadline:
             return {"outcome": "submitted_without_acknowledgment", "acknowledgment": None}
-        time.sleep(min(POLL_SECONDS, max(0, deadline - time.monotonic())))
+        clock.thread_sleep(min(POLL_SECONDS, max(0, deadline - clock.monotonic())))

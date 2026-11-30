@@ -36,7 +36,6 @@ from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Literal
-from time import perf_counter, time_ns
 from urllib.parse import urlsplit
 
 import httpx
@@ -50,6 +49,7 @@ from starlette.datastructures import Headers
 from anyio import CancelScope
 from pydantic import Field, ValidationError, WrapValidator
 
+from giraffe import clock
 from . import states
 from giraffe import __version__
 
@@ -91,6 +91,8 @@ from giraffe import storage as _storage
 
 
 logger = logging.getLogger(__name__)
+# Event-loop runner for the web's loop threads; tests may inject a factory (e.g. a virtual loop).
+_RUN_LOOP_FACTORY = asyncio.Runner
 
 
 def write_existing_metadata(directory: Path, values: dict) -> None:
@@ -125,9 +127,9 @@ def _measurement_gc():
     def collected(phase, info):
         nonlocal began
         if phase == "start":
-            began = perf_counter()
+            began = clock.perf_counter()
         elif began is not None:
-            elapsed = (perf_counter() - began) * 1000
+            elapsed = (clock.perf_counter() - began) * 1000
             pauses["gc_pause_count"] += 1
             pauses["gc_pause_total_ms"] += elapsed
             pauses["gc_pause_max_ms"] = max(pauses["gc_pause_max_ms"], elapsed)
@@ -264,11 +266,11 @@ class _ReportProcess:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     size = (root / identifier / "report.json").stat().st_size
-                    deadline = time.monotonic() + 30 + size / (10 * 1024**2)
+                    deadline = clock.monotonic() + 30 + size / (10 * 1024**2)
                     def read_exact(size):
                         chunks = []
                         while size:
-                            if not selector.select(max(0, deadline - time.monotonic())):
+                            if not selector.select(max(0, deadline - clock.monotonic())):
                                 raise HTTPException(504, "Report too large to open in the UI within "
                                                     "its time limit; use giraffe report.")
                             chunk = os.read(process.stdout.fileno(), min(size, 64 * 1024))
@@ -320,7 +322,7 @@ def _report_process_main(protocol):
                                      headers={"X-Giraffe-Token": apps[root].state.giraffe_token}) as client:
             response = await client.get(path, params=params)
             return response.status_code, response.content
-    with asyncio.Runner() as runner:
+    with _RUN_LOOP_FACTORY() as runner:
         for line in sys.stdin.buffer:
             request = json.loads(line)
             if request == {"identity": True}:
@@ -391,7 +393,7 @@ class _RunLoop:
             thread.join(timeout=2.0)
 
     def _run(self):
-        with asyncio.Runner() as runner:
+        with _RUN_LOOP_FACTORY() as runner:
             while True:
                 try:
                     worker = self.jobs.get(timeout=.1)
@@ -1076,7 +1078,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     slot_invariant_log = (OrderedDict(), threading.Lock())
     # Microsecond epoch remains exact in JavaScript numbers. Allocate cursors
     # across journal generations so replacement/reopened files invalidate clients.
-    journal_cursor = time_ns() // 1000
+    journal_cursor = clock.time_ns() // 1000
 
     def journal_live_state(directory: Path, after: int | None = None) -> dict:
         """Tail CLI warnings and bounded request measurements without retaining bodies."""
@@ -1783,7 +1785,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # neither shorten report construction nor restart the waiting window.
         if "partial_report_deadline" not in job:
             count = max(job.get("live_request_count", 0), job.get("progress", {}).get("completed", 0))
-            job["partial_report_deadline"] = time.monotonic() + _PARTIAL_REPORT_SECONDS + min(90, count / 1000)
+            job["partial_report_deadline"] = clock.monotonic() + _PARTIAL_REPORT_SECONDS + min(90, count / 1000)
         job["state"] = job["meta"]["state"] = states.RUN_STOPPING
         # Preserve run counters without replaying a stale request/condition event.
         job["progress"] = {key: value for key, value in job["progress"].items()
@@ -1792,7 +1794,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                message="Saving partial report…", state=states.RUN_STOPPING)
         publish(job, job["progress"], None)
         job["meta"]["progress"] = _progress_snapshot(job)
-        return max(0, job["partial_report_deadline"] - time.monotonic())
+        return max(0, job["partial_report_deadline"] - clock.monotonic())
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -1817,7 +1819,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 except Exception:
                     logger.exception("Run worker failed during server shutdown for %s", job["id"])
                 finally:
-                    remaining = (max(0, job["partial_report_deadline"] - time.monotonic())
+                    remaining = (max(0, job["partial_report_deadline"] - clock.monotonic())
                                  if "partial_report_deadline" in job else _SHUTDOWN_SECONDS)
                     done, _ = await asyncio.wait({task}, timeout=remaining)
                     if not done:
@@ -2170,7 +2172,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             performance_cache.popitem(last=False)
         selections = cached["selections"]
         selection = (target, window)
-        now = time.monotonic()
+        now = clock.monotonic()
         prior = selections.get(selection)
         # Debounce live requests independently of incoming request event volume.
         if prior is not None and (live is None or now - prior[0] < .5):

@@ -12,7 +12,7 @@ from collections.abc import Callable
 import httpx
 from pydantic import Field, SecretStr, field_validator, model_validator
 
-from . import states
+from . import outbound, states
 from .caps import (
     MAX_PREFLIGHT_BODY_BYTES, MAX_PREFLIGHT_HEADER_CHARS,
 )
@@ -129,9 +129,9 @@ async def discover_models(body: ModelDiscovery, *, allow_manual: bool = False,
     url = models_url(target.url)
     try:
         verify = ssl.create_default_context(cafile=body.ca_bundle) if body.ca_bundle else True
-        client = httpx.AsyncClient(
+        client = outbound.attach(httpx.AsyncClient(
             timeout=6, follow_redirects=False, verify=verify, proxy=body.proxy, trust_env=True,
-        )
+        ))
     except OSError:
         raise PreflightError("Could not load the TLS trust file. Check ca_bundle "
                             "on the machine running Giraffe.") from None

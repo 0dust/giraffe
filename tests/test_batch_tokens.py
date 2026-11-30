@@ -1,13 +1,13 @@
 """Batched SSE delivery rates use reported counts at observed read boundaries."""
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from giraffe.models import Limits, RequestRecord
 from giraffe.runner import _missing_timing
 from tests.test_client import setup_client, spec
+from tests.clock_helpers import patch_clock
 
 
 DONE = b"data: [DONE]\n\n"
@@ -35,7 +35,7 @@ async def execute(monkeypatch, reads, *, options=None):
     client, _, calls = setup_client(monkeypatch, reads)
     # Preparation, request start, one timestamp per read, cleanup.
     times = iter([0, 0, *range(1, len(reads) + 1), len(reads) + 10])
-    monkeypatch.setattr("giraffe.client.time", SimpleNamespace(perf_counter=lambda: next(times)))
+    patch_clock(monkeypatch, perf_counter=lambda: next(times))
     async with client:
         result = await client.execute(spec(options=options or {}))
     assert result.valid
@@ -201,7 +201,7 @@ async def test_distinct_reads_with_same_timestamp_keep_distinct_boundaries(monke
     reads = [chunk("a", 2), chunk("b", 5), chunk("c", 10), chunk(finish="stop"), DONE]
     client, _, _ = setup_client(monkeypatch, reads)
     times = iter([0, 0, 1, 1, 2, 3, 4, 5])
-    monkeypatch.setattr("giraffe.client.time", SimpleNamespace(perf_counter=lambda: next(times)))
+    patch_clock(monkeypatch, perf_counter=lambda: next(times))
     async with client:
         result = await client.execute(spec())
     assert result.valid and result.answer_reads == 3
