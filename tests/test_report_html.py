@@ -1174,3 +1174,77 @@ def test_no_output_is_written_through_a_symbolic_link(tmp_path, capsys, kind):
         assert destination.is_symlink() and os.readlink(destination) == kept["link"]
         assert (kept["target"].read_bytes() if kept["target"].exists() else None) == kept["target_bytes"]
         destination.unlink()
+
+
+async def test_no_ui_request_waits_in_a_worker_thread_for_a_folder_lock(tmp_path):
+    """I2: another process holds a run's .report.lock. Downloads of its current page (45 at once) need no
+    lock and are served; keep needs none; the comparison (and the cleanup queued behind it) wait for the
+    lock on the event loop, so another run's details stay fast; both finish once the lock is released."""
+    from tests.test_web import browser, saved_comparison_fixture
+
+    saved_comparison_fixture(tmp_path, "before")
+    saved_comparison_fixture(tmp_path, "after")
+    directory = tmp_path / "after"
+    assert write_report_html(directory).status == WRITTEN
+    page = (directory / "report.html").read_bytes()
+    async with browser(tmp_path) as client:
+        baseline = (await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})).json()
+        holder = await asyncio.to_thread(_hold_folder_lock, directory)
+        try:
+            downloads = [asyncio.create_task(client.get("/api/runs/after/report.html")) for _ in range(45)]
+            comparing = asyncio.create_task(client.post("/api/runs/after/compare", json={"baseline_id": baseline["id"]}))
+            await asyncio.sleep(0.05)
+            started = time.perf_counter()
+            detail = await asyncio.wait_for(client.get("/api/runs/before"), 2)
+            elapsed = time.perf_counter() - started
+            assert detail.status_code == 200 and elapsed < 0.2, elapsed
+            kept = await asyncio.wait_for(client.post("/api/runs/after/keep", json={"keep": True}), 2)
+            assert kept.status_code == 200
+            cleaning = asyncio.create_task(client.post("/api/storage/cleanup",
+                                                       json={"ids": ["after"], "older_than_days": 0}))
+            responses = await asyncio.wait_for(asyncio.gather(*downloads), 10)  # the lock is still held
+            assert all(response.status_code == 200 and response.content == page for response in responses)
+            await asyncio.sleep(0.3)
+            assert not comparing.done() and not cleaning.done()  # these wait for the lock (and start_lock)
+            started = time.perf_counter()
+            detail = await asyncio.wait_for(client.get("/api/runs/before"), 2)
+            assert detail.status_code == 200 and time.perf_counter() - started < 0.2
+        finally:
+            holder.stdin.close()
+            await asyncio.to_thread(holder.wait, 10)
+        compared = await asyncio.wait_for(comparing, 30)
+        assert compared.status_code == 200, compared.text
+        assert (await asyncio.wait_for(cleaning, 30)).status_code == 200
+    assert json.loads((directory / "report.json").read_text())["baseline"]["saved_baseline_id"] == baseline["id"]
+    assert is_current(directory) and (directory / "report.html").read_bytes() != page  # the comparison's page
+
+
+async def test_ui_recovery_never_waits_in_a_worker_thread_for_a_folder_lock(tmp_path, monkeypatch):
+    """I2, recovery: a crashed run whose lock another process holds is skipped without waiting (the server
+    starts and answers), and recovered on a later pass once the lock is released."""
+    from giraffe import web
+    from tests.test_web import browser, saved_comparison_fixture
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 0.05)
+    saved_comparison_fixture(tmp_path, "other")
+    directory = _crashed_ui_run(tmp_path, "crashed")
+    holder = _hold_folder_lock(directory)
+    try:
+        async with asyncio.timeout(5):  # startup recovery does not wait for the lock
+            async with browser(tmp_path) as client:
+                started = time.perf_counter()
+                assert (await client.get("/api/runs/other")).status_code == 200
+                assert time.perf_counter() - started < 0.2
+                await asyncio.sleep(0.2)
+                assert not (directory / "report.json").exists()
+                holder.stdin.close()
+                await asyncio.to_thread(holder.wait, 10)
+                for _ in range(200):
+                    if is_current(directory):
+                        break
+                    await asyncio.sleep(0.02)
+                assert (directory / "report.json").is_file() and is_current(directory)
+    finally:
+        if holder.poll() is None:
+            holder.stdin.close()
+            holder.wait(10)

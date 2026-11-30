@@ -13,7 +13,10 @@ At most CONCURRENT_RENDERS renders run at once in a process. A copy of the
 folder's page (a download) checks again, after that wait, whether the saved
 page has become current, and serves it instead of rendering again. The UI
 server admits its renders on its event loop first (web.py), so a render that
-waits there holds no worker thread; the CLI waits here.
+waits there holds no worker thread; the CLI waits here. Likewise the UI waits
+for the folder's lock on its event loop between rendering and replacing
+(`prepare_report_html`, `RenderedPage.publish`). Reading a current page takes
+no lock at all (`open_current_page`): pages are only ever replaced by rename.
 
 A saved page is current when it carries this exporter's marker and the hash and
 folder of the report.json it was rendered from (see `is_current`).
@@ -405,16 +408,13 @@ def _render_in_child(report_path: Path, temporary: Path, children: ChildRenders 
 
 
 def copy_current_page(directory: Path, output: Path) -> HTMLResult | None:
-    """Copy the folder's saved page to `output` when it is current for report.json, under the folder's lock."""
-    if not is_current(directory):
+    """Copy the folder's saved page to `output` when it is current for report.json; takes no lock (see
+    `open_current_page`): the bytes copied are those of the page that was checked."""
+    handle = open_current_page(directory)
+    if handle is None:
         return None  # Also keeps a folder without a current page (perhaps not a run at all) unchanged.
-    try:
-        with run_folder_lock(directory):
-            if not is_current(directory):
-                return None
-            shutil.copyfile(directory / "report.html", output)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
+    with handle, open(output, "wb") as stream:
+        shutil.copyfileobj(handle, stream)
     return HTMLResult(WRITTEN, path=output)
 
 
@@ -438,11 +438,33 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
     `render` renders a page (default: in this process; `isolate`: in a child
     process). Never raises for an export problem: the JSON report remains the
     record of the run.
+
+    The two steps are also separate (`prepare_report_html`, then `RenderedPage.publish`), so the UI server
+    can wait for the folder's lock on its event loop between them instead of in a worker thread.
     """
+    prepared = prepare_report_html(directory, max_run_storage=max_run_storage, output=output, source=source,
+                                   chosen=chosen, isolate=isolate, render=render, reuse_current=reuse_current,
+                                   keep_slot=True)
+    if isinstance(prepared, HTMLResult):
+        return prepared
+    try:
+        return prepared.publish()
+    finally:
+        prepared.discard()
+
+
+def prepare_report_html(directory: Path, *, max_run_storage: int = 0, output: Path | None = None,
+                        source: Path | None = None, chosen: bool = False, isolate: bool = False,
+                        render: Callable[[Path, Path], dict] | None = None, reuse_current: bool = False,
+                        keep_slot: bool = False) -> HTMLResult | RenderedPage:
+    """`write_report_html` up to the replacement: the final result when nothing is left to publish (a copy,
+    a refusal, a failure), else the page rendered into its temporary file. Takes no folder lock.
+
+    `keep_slot`: the returned page keeps this process's render slot until `discard`, so a copy waiting for
+    the slot finds the page once it is published (the UI server's admission does this on its event loop)."""
     directory = Path(directory)
     source = Path(source) if source is not None else directory / "report.json"
     output = Path(output) if output is not None else directory / "report.html"
-    # The folder's own page; only it is replaced under the folder's lock and counts toward its storage.
     # Judged by the path itself (its folder resolved, never the file): a link there is not the folder's page.
     in_folder = output.parent.resolve() / output.name == directory.resolve() / "report.html"
     copies_folder_page = reuse_current and not in_folder and source == directory / "report.json"
@@ -451,7 +473,9 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
         return copied
     if refused := _refused(output, source, None, chosen=chosen, directory=directory):
         return refused  # Known before rendering; the run is compared again once the page is rendered.
-    with _render_slots:
+    _render_slots.acquire()
+    held, page = True, None
+    try:
         # Another writer may have saved the current page while this one waited.
         if copies_folder_page and (copied := copy_current_page(directory, output)):
             return copied
@@ -463,12 +487,97 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
             return _failed(directory, error)
         temporary = Path(handle.name)
         handle.close()
+        page = RenderedPage(directory, source, output, temporary, in_folder=in_folder,
+                            max_run_storage=max_run_storage if in_folder else 0, chosen=chosen)
+        if (result := page.render_with(render)) is not None:
+            page.discard()
+            return result
+        if keep_slot:
+            page.slot, held = _render_slots, False  # released by discard()
+        return page
+    except BaseException:
+        if page is not None:
+            page.discard()
+        raise
+    finally:
+        if held:
+            _render_slots.release()
+
+
+@dataclass
+class RenderedPage:
+    """A page rendered into its temporary file, not yet published."""
+    directory: Path
+    source: Path
+    output: Path
+    temporary: Path
+    in_folder: bool
+    max_run_storage: int
+    chosen: bool
+    rendered: dict | None = None
+    slot: threading.BoundedSemaphore | None = None  # the render slot this page keeps until discard()
+
+    def render_with(self, render: Callable[[Path, Path], dict]) -> HTMLResult | None:
+        """Render into the temporary file; the final result when there is nothing to publish."""
+        directory, source = self.directory, self.source
         try:
-            return _render_and_replace(directory, source, output, temporary, render, in_folder=in_folder,
-                                       max_run_storage=max_run_storage if in_folder else 0, chosen=chosen)
-        finally:
-            with contextlib.suppress(OSError):
-                temporary.unlink(missing_ok=True)
+            rendered = render(source, self.temporary)
+        except HTMLInterrupted as interruption:
+            return HTMLResult(INTERRUPTED, warning=html_warning(INTERRUPTED, directory=directory, detail=interruption.reason),
+                              detail=_interruption(interruption.reason))
+        except Exception as error:
+            if not source.is_file():
+                return HTMLResult(DISCARDED, detail=CHANGED)
+            logger.debug("report.html could not be generated for %s", directory, exc_info=True)
+            return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
+                              detail=" ".join(str(error).split()) or type(error).__name__, error=error)
+        if rendered.get("sha256") is None:
+            return HTMLResult(DISCARDED, detail=CHANGED)
+        self.rendered = rendered
+        return None
+
+    def publish(self) -> HTMLResult:
+        """Replace the destination with the page when its report.json is unchanged and the destination may be
+        replaced. A page in the folder is replaced under the folder's lock, so no report.json writer can come
+        between the check and the replacement (a caller that already holds it takes no second lock); a copy
+        elsewhere needs no lock."""
+        directory, source, output, temporary = self.directory, self.source, self.output, self.temporary
+        rendered = self.rendered
+        peak = rendered.get("peak_rss_bytes")
+        try:
+            with run_folder_lock(directory) if self.in_folder else contextlib.nullcontext():
+                if _source_hash(source) != rendered["sha256"]:
+                    return HTMLResult(DISCARDED, peak_rss_bytes=peak, detail=CHANGED)
+                # The file there now decides, not the one seen before rendering.
+                if refused := _refused(output, source, rendered["run_id"], chosen=self.chosen, directory=directory,
+                                       peak=peak):
+                    return refused
+                if self.max_run_storage and source.stat().st_size + rendered["size"] > self.max_run_storage:
+                    remove_giraffe_page(output)  # A page that does not fit is not kept, even an older one.
+                    warning = html_warning(SKIPPED, directory=directory, detail=(rendered["size"], self.max_run_storage))
+                    return HTMLResult(SKIPPED, warning=warning, peak_rss_bytes=peak, detail=warning)
+                try:
+                    temporary.replace(output)
+                    fsync_directory(output.parent)
+                except OSError as error:
+                    if self.in_folder and isinstance(error, (FileNotFoundError, NotADirectoryError)):
+                        raise  # The run folder is gone.
+                    logger.debug("report.html could not be saved for %s", directory, exc_info=True)
+                    _remove_stale(directory, output)
+                    return _failed(directory, error, peak)
+        except (FileNotFoundError, NotADirectoryError):
+            return HTMLResult(DISCARDED, peak_rss_bytes=peak, detail=CHANGED)  # The folder or its report is gone.
+        except OSError as error:
+            return _failed(directory, error, peak)
+        return HTMLResult(WRITTEN, path=output, peak_rss_bytes=peak)
+
+    def discard(self) -> None:
+        """Remove the temporary file (nothing is left once the page was published); release a kept slot."""
+        with contextlib.suppress(OSError):
+            self.temporary.unlink(missing_ok=True)
+        slot, self.slot = self.slot, None
+        if slot is not None:
+            slot.release()
 
 
 def _refused(output: Path, source: Path, run_id: str | None, *, chosen: bool, directory: Path,
@@ -477,52 +586,6 @@ def _refused(output: Path, source: Path, run_id: str | None, *, chosen: bool, di
         return None
     return HTMLResult(REFUSED, warning=html_warning(REFUSED, directory=directory, detail=reason),
                       peak_rss_bytes=peak, detail=reason)
-
-
-def _render_and_replace(directory: Path, source: Path, output: Path, temporary: Path,
-                        render: Callable[[Path, Path], dict], *, in_folder: bool, max_run_storage: int,
-                        chosen: bool) -> HTMLResult:
-    try:
-        rendered = render(source, temporary)
-    except HTMLInterrupted as interruption:
-        return HTMLResult(INTERRUPTED, warning=html_warning(INTERRUPTED, directory=directory, detail=interruption.reason),
-                          detail=_interruption(interruption.reason))
-    except Exception as error:
-        if not source.is_file():
-            return HTMLResult(DISCARDED, detail=CHANGED)
-        logger.debug("report.html could not be generated for %s", directory, exc_info=True)
-        return HTMLResult(FAILED, warning=html_warning(FAILED, directory=directory, detail=error),
-                          detail=" ".join(str(error).split()) or type(error).__name__, error=error)
-    peak = rendered.get("peak_rss_bytes")
-    if rendered.get("sha256") is None:
-        return HTMLResult(DISCARDED, detail=CHANGED)
-    try:
-        # A page in the folder is replaced under its lock, so no report.json writer can
-        # come between the check and the replacement; a copy elsewhere needs no lock.
-        with run_folder_lock(directory) if in_folder else contextlib.nullcontext():
-            if _source_hash(source) != rendered["sha256"]:
-                return HTMLResult(DISCARDED, peak_rss_bytes=peak, detail=CHANGED)
-            # The file there now decides, not the one seen before rendering.
-            if refused := _refused(output, source, rendered["run_id"], chosen=chosen, directory=directory, peak=peak):
-                return refused
-            if max_run_storage and source.stat().st_size + rendered["size"] > max_run_storage:
-                remove_giraffe_page(output)  # A page that does not fit is not kept, even an older one.
-                warning = html_warning(SKIPPED, directory=directory, detail=(rendered["size"], max_run_storage))
-                return HTMLResult(SKIPPED, warning=warning, peak_rss_bytes=peak, detail=warning)
-            try:
-                temporary.replace(output)
-                fsync_directory(output.parent)
-            except OSError as error:
-                if in_folder and isinstance(error, (FileNotFoundError, NotADirectoryError)):
-                    raise  # The run folder is gone.
-                logger.debug("report.html could not be saved for %s", directory, exc_info=True)
-                _remove_stale(directory, output)
-                return _failed(directory, error, peak)
-    except (FileNotFoundError, NotADirectoryError):
-        return HTMLResult(DISCARDED, peak_rss_bytes=peak, detail=CHANGED)  # The folder or its report is gone.
-    except OSError as error:
-        return _failed(directory, error, peak)
-    return HTMLResult(WRITTEN, path=output, peak_rss_bytes=peak)
 
 
 def _failed(directory: Path, error: OSError, peak: int | None = None) -> HTMLResult:
@@ -543,21 +606,40 @@ def is_current(directory: Path, page: Path | None = None) -> bool:
     now. A page of the earlier Python renderer records neither and is never current (it is still a Giraffe
     page for `html_write_refusal`, so it can be regenerated over).
     """
+    handle = open_current_page(directory, page)
+    if handle is None:
+        return False
+    handle.close()
+    return True
+
+
+def open_current_page(directory: Path, page: Path | None = None):
+    """The folder's page opened once, when it is current for report.json now; ``None`` otherwise.
+
+    The caller reads or streams this same handle. No lock is needed: a page is only ever replaced by rename,
+    so the open file is the one whose recorded source (from this handle) matched report.json's hash
+    (computed in chunks). A symbolic link is never current, whatever it points to.
+    """
     from giraffe.report_export import page_source
 
     directory = Path(directory)
-    page = page or directory / "report.html"
-    handle = _open_regular(page)  # a symbolic link is never current, whatever it points to
+    handle = _open_regular(page or directory / "report.html")
     if handle is None:
-        return False
+        return None
     try:
-        with handle:
-            head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
+        head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
+        source = page_source(head)
+        if source is not None and source == {"report_sha256": _source_hash(directory / "report.json"),
+                                             "run_dir": _display_dir(directory)}:
+            handle.seek(0)
+            return handle
     except OSError:
-        return False
-    source = page_source(head)
-    return source is not None and source == {"report_sha256": _source_hash(directory / "report.json"),
-                                             "run_dir": _display_dir(directory)}
+        pass
+    except BaseException:
+        handle.close()
+        raise
+    handle.close()
+    return None
 
 
 def companion_html(json_path: Path) -> Path | None:
