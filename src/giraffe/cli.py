@@ -165,7 +165,7 @@ def _write_report_html(directory: Path, *, max_run_storage: int, output: Path | 
 
 def _export_failure(result, destination: Path) -> str | None:
     """Why an explicit `giraffe report --html` did not write its page (exit 4), naming the file; None when it
-    wrote it, or when the page was skipped or interrupted (a warning, not a failure)."""
+    wrote it, was skipped (a warning) or was interrupted (the caller exits as cancelled)."""
     from giraffe.report_html import DISCARDED, FAILED, REFUSED
 
     if result.status == REFUSED:
@@ -691,7 +691,8 @@ def _main(argv: list[str] | None = None) -> int:
             report = _report_for_render(args.run_dir)
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
             html_path = None
-            from giraffe.report_html import companion_html, default_html_path, output_collision, record_html_warning
+            from giraffe.report_html import (INTERRUPTED, companion_html, default_html_path, output_collision,
+                                              record_html_warning)
             source = args.run_dir / "report.json" if args.run_dir.is_dir() else args.run_dir
             destination = args.output or default_html_path(args.run_dir)
             if collision := output_collision({"--junit": args.junit, "--summary-md": args.summary_md,
@@ -709,6 +710,9 @@ def _main(argv: list[str] | None = None) -> int:
                 html_path = result.path
                 if args.html and (not_written := _export_failure(result, destination)):
                     raise ValueError(not_written)
+                if args.html and result.status == INTERRUPTED:  # Ctrl-C stops the export the user asked for
+                    _say(f"giraffe: HTML report not written to {destination} (interrupted).")
+                    return states.EXIT_CODE_CANCELLED
                 if result.warning:
                     _warn(result.warning)
                     if recovered_page:

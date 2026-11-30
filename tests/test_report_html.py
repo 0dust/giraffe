@@ -1018,3 +1018,24 @@ async def test_queued_page_downloads_hold_no_server_worker_and_reuse_the_page_be
     page = (tmp_path / "after" / "report.html").read_bytes()
     assert all(response.status_code == 200 and response.content == page for response in responses)
     assert len(responses) == 44 and renders == ["after"]  # one render: every queued download copied its page
+
+
+@pytest.mark.parametrize("chosen", [False, True])
+def test_ctrl_c_during_an_explicit_export_exits_130_and_leaves_no_file(tmp_path, monkeypatch, capsys, chosen):
+    """An export the user asked for and then interrupted is cancelled (130), unlike the page after a run."""
+    from giraffe.cli import main
+
+    directory = saved_run(tmp_path)
+
+    def interrupted(source, temporary):
+        os.kill(os.getpid(), signal.SIGINT)
+        raise AssertionError("SIGINT did not stop the render")
+
+    monkeypatch.setattr(report_html, "render_file", interrupted)
+    destination = tmp_path / "chosen.html" if chosen else directory / "report.html"
+    extra = ["--output", str(destination)] if chosen else []
+    assert main(["report", str(directory), "--html", *extra]) == 130
+    out, err = capsys.readouterr()
+    assert err.strip().splitlines() == [f"giraffe: HTML report not written to {destination} (interrupted)."]
+    assert "HTML:" not in out and not destination.exists()
+    assert not list(directory.glob("*.tmp")) and not list(tmp_path.glob("*.tmp"))
