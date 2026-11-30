@@ -286,11 +286,12 @@ HTML_MARKER_BYTES = 64 * 1024
 
 def default_html_path(source: Path) -> Path:
     """Where ``giraffe report SOURCE --html`` writes without --output: ``report.html`` for a run directory or its
-    ``report.json``; the full file name plus ``.html`` beside any other report file (``a.json`` -> ``a.json.html``),
-    so no two inputs share a default and none defaults to itself."""
+    ``report.json``; the full file name plus ``.report.html`` beside any other report file (``a.json`` ->
+    ``a.json.report.html``), so no two inputs share a default, none defaults to itself and ``report.html`` stays
+    reserved for the run directory."""
     if source.is_dir():
         return source / "report.html"
-    return source.parent / ("report.html" if source.name == "report.json" else f"{source.name}.html")
+    return source.parent / ("report.html" if source.name == "report.json" else f"{source.name}.report.html")
 
 
 def html_run_id(path: Path) -> str | None:
@@ -300,6 +301,8 @@ def html_run_id(path: Path) -> str | None:
             head = handle.read(HTML_MARKER_BYTES).decode("utf-8", "replace")
     except OSError:
         return None
+    if not re.match(r"\ufeff?\s*<!doctype html", head, re.IGNORECASE):
+        return None  # JSON or any other file quoting Giraffe's markers is never Giraffe HTML
     match = re.search(r'<meta name="' + HTML_RUN_ID_META + r'" content="([^"]*)">', head)
     # HTML from the renderer before the marker existed is recognised by its title.
     match = match or re.search(r"<title>Giraffe — ([^<]*)</title>", head)
@@ -313,14 +316,30 @@ def html_write_refusal(destination: Path, source: Path, run_id: str, *, default:
            (destination.exists() and item.exists() and os.path.samefile(destination, item)) for item in inputs):
         return f"{destination} is the report being read; pass a different --output."
     own_json = source / "report.json" if source.is_dir() else source
-    if own_json.name == "report.json" and destination.resolve() == (own_json.parent / "report.html").resolve():
-        return None  # the run's own companion: regenerating it may replace whatever is there
+    canonical = own_json.name == "report.json" and destination.resolve() == (own_json.parent / "report.html").resolve()
     if destination.exists():
         found = html_run_id(destination) if destination.is_file() else None
         if found is None:
             return f"{destination} exists and is not a Giraffe HTML report; pass a different --output."
-        if default and found != run_id:
+        # The run's own companion may replace Giraffe HTML of any run; other defaults only their own run's.
+        if default and not canonical and found != run_id:
             return f"{destination} is the HTML report of run {found}; pass a different --output."
+    return None
+
+
+def output_collision(outputs: dict[str, Path], inputs: list[Path]) -> str | None:
+    """Why these output paths cannot all be written: one is an input report, or two are the same file."""
+    def same(a: Path, b: Path) -> bool:
+        return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
+
+    items = [(label, path) for label, path in outputs.items() if path is not None]
+    for label, path in items:
+        if any(same(path, item) for item in inputs if item is not None):
+            return f"{label} {path} is the report being read; pass a different {'--output' if label == 'HTML' else 'path'}."
+    for index, (label, path) in enumerate(items):
+        for other, other_path in items[index + 1:]:
+            if same(path, other_path):
+                return f"{label} and {other} are the same file ({path}); pass different paths."
     return None
 
 

@@ -68,8 +68,9 @@ never create a cached lifecycle state. Temporary lookup files and response files
 are closed and removed after errors or cancellation.
 
 Use `giraffe report RUN_DIR --html [--output PATH]` for a standalone HTML file (without `--output`:
-`report.html` for a run directory or its `report.json`, `<file name>.html` beside any other report file, e.g. `a.json.html`; Giraffe refuses to
-write over the input, a non-Giraffe file, or, by default, another run's HTML), or
+`report.html` for a run directory or its `report.json`, `<file name>.report.html` beside any other report file, e.g. `a.json.report.html`; Giraffe refuses
+to write over the input, a non-Giraffe file, or, at a default other than the run's own `report.html`,
+another run's HTML; `--junit`, `--summary-md` and the HTML must differ from the input and each other), or
 `giraffe run ... --html` to write one at completion. Generated HTML links to
 `report.json` for full retained evidence; keep them together when sharing files.
 

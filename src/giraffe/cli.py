@@ -347,7 +347,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
-    report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <file name>.html beside any other report file; never the input or a non-Giraffe file)")
+    report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <file name>.report.html beside any other report file; never the input or a non-Giraffe file)")
     export = commands.add_parser("export", help="Print a sanitized reproduction snapshot as JSON")
     export.add_argument("report", type=Path)
     inspect = commands.add_parser("inspect", help="Print recorded deployment, per-user outcomes, telemetry and comparison JSON")
@@ -1077,6 +1077,12 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError("--output requires --html")
             report = _report_for_render(args.run_dir)
             html_path = None
+            from giraffe.summary_model import default_html_path, output_collision
+            source = args.run_dir / "report.json" if args.run_dir.is_dir() else args.run_dir
+            if collision := output_collision({"--junit": args.junit, "--summary-md": args.summary_md,
+                                              "HTML": (args.output or default_html_path(args.run_dir)) if args.html else None},
+                                             [source]):
+                raise ValueError(collision)
             if args.html:
                 from giraffe.reporting import _atomic_write, _render
                 from giraffe.summary_model import default_html_path, html_write_refusal
@@ -1155,6 +1161,14 @@ def _main(argv: list[str] | None = None) -> int:
                              "without --runs-dir, --output must be inside the default runs directory")
         if directory.exists() and any(directory.iterdir()):
             raise ValueError(f"Output directory is not empty: {directory}; choose a new directory")
+        from giraffe.summary_model import output_collision
+        baseline_file = (args.baseline / "report.json" if args.baseline.is_dir() else args.baseline) \
+            if getattr(args, "baseline", None) else None
+        if collision := output_collision({"report JSON": directory / "report.json",
+                                          "HTML": directory / "report.html" if getattr(args, "html", False) else None,
+                                          "--junit": getattr(args, "junit", None),
+                                          "--summary-md": getattr(args, "summary_md", None)}, [baseline_file]):
+            raise ValueError(collision)
         from giraffe.storage import check_start
 
         check_start(directory.parent, _storage_limits(args))
