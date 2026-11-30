@@ -57,16 +57,43 @@ def public_progress(event: dict) -> dict:
     return event
 
 
+def incomplete_counts(counts: dict | None) -> dict | None:
+    """An interrupted run's live counts stay the best known numbers but are never complete (copy, never mutate)."""
+    return {**counts, "complete": False} if counts is not None and counts.get("complete") is True else counts
+
+
+def counts_for_state(state: str | None, counts: dict | None) -> dict | None:
+    """The only rule tying counts to a run state: an interrupted run's counts are never complete."""
+    return incomplete_counts(counts) if state == states.RUN_INTERRUPTED else counts
+
+
+def with_state_counts(record: dict, state: str | None) -> dict:
+    """Copy of a job/metadata record whose every stored count copy matches ``state``.
+
+    Callers pass the state the record is about to be stored or published with,
+    never a state the record held before a transition.
+    """
+    record = dict(record)
+    if record.get("request_counts") is not None:
+        record["request_counts"] = counts_for_state(state, record["request_counts"])
+    if isinstance(record.get("progress"), dict) and record["progress"].get("request_counts") is not None:
+        record["progress"] = {**record["progress"],
+                              "request_counts": counts_for_state(state, record["progress"]["request_counts"])}
+    return record
+
+
 def remember_request_counts(job: dict, counts: dict | None) -> None:
     """Keep the latest known snapshot independently of replaceable progress."""
     if counts is not None and counts["available"] is True:
-        job["request_counts"] = counts
+        job["request_counts"] = counts_for_state(job.get("state"), counts)
 
 
 def progress_snapshot(job: dict) -> dict:
     progress = dict(job.get("progress", {}))
     if job.get("request_counts") is not None:
         progress["request_counts"] = job["request_counts"]
+    if progress.get("request_counts") is not None:
+        progress["request_counts"] = counts_for_state(job.get("state"), progress["request_counts"])
     return progress
 
 
@@ -245,10 +272,26 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     else:
         stop_kind = meta.get("stop_kind", journal.get("stop_kind"))
         abort_reason = meta.get("abort_reason", journal.get("abort_reason"))
-    progress = progress_snapshot(meta)
-    progress.update(progress_snapshot(journal))
+    progress = progress_snapshot({**meta, "state": state})
+    progress.update(progress_snapshot({**journal, "state": state}))
     if live:
         progress = progress_snapshot(live)
+    if persisted is not None:
+        # A report saved just before an interrupted export holds complete counts;
+        # every copy in this response belongs to the state it is published with.
+        persisted = with_state_counts(persisted, state)
+        if isinstance(persisted.get("observations"), dict):
+            persisted["observations"] = with_state_counts(persisted["observations"], state)
+    # One derivation for every surface: the finalized report's validated counts
+    # when present, else the summary, else the metadata/journal/live snapshot.
+    sources = ((persisted or {}).get("observations", {}).get("request_counts"),
+               (persisted or {}).get("request_counts"),
+               (summary or {}).get("request_counts"),
+               progress.get("request_counts"))
+    counts = next((value for value in sources if value is not None and value["available"] is True),
+                  next((value for value in sources if value is not None), None))
+    if counts is not None:
+        progress = {**progress, "request_counts": counts_for_state(state, counts)}
     detail = {"id": identifier, "state": state,
             **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                if journal_after is not None else {}),

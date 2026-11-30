@@ -563,6 +563,27 @@ def test_recovery_without_snapshot_does_not_invent_traffic_counts(tmp_path):
     assert all("request_counts" not in row.get("progress", {}) for row in journal)
 
 
+@pytest.mark.parametrize("invalid", [{"available": False, "complete": False, "saved_observations": 0},
+                                     {"available": True, "complete": True, "sent": -1}, {"available": True}])
+def test_later_invalid_request_counts_line_keeps_the_last_valid_snapshot(tmp_path, invalid):
+    from giraffe.runner import _Run
+    from giraffe.models import RunConfig, Target
+
+    run = _Run(RunConfig(targets=[Target(name="local", model="m", url="http://local/v1")], checks=["access"]), None, None)
+    writer = EvidenceWriter(tmp_path)
+    writer.request_counts_start({"local": 1})
+    run.note_sent("local", "preflight")
+    assert run.reserve_offer("local")
+    run.note_sent("local")
+    writer.request_counts_snapshot(run.request_counts())
+    writer.close()
+    expected = recover_evidence(tmp_path, {}).observations["request_counts"]
+    assert expected["available"] is True and expected["complete"] is False and expected["sent"] == 2
+    with (tmp_path / "evidence.jsonl").open("a") as stream:
+        stream.write(json.dumps({"type": "request_counts", **invalid}) + "\n")
+    assert recover_evidence(tmp_path, {}).observations["request_counts"] == expected
+
+
 def test_request_count_snapshots_coalesce_outside_the_bounded_queue(tmp_path, monkeypatch):
     release = threading.Event()
     original = EvidenceWriter._write
