@@ -92,6 +92,8 @@ Giraffe refuses to write over the input, a non-Giraffe file, or, at a default ot
 own `report.html`, another run's HTML; `--junit`, `--summary-md` and the HTML must differ from the
 input and each other). The page shows everything without report.json; only its
 report.json link and the full record of requests that are not embedded refer to it.
+A page exported from any other report file is built from that file alone (nothing beside
+it is read); its JSON link and its **Run again** command (`giraffe run --from FILE`) use that file.
 
 ### Recovering an interrupted run
 

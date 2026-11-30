@@ -167,25 +167,28 @@ def _scale_down_control(directory: Path, state: str, persisted: dict | None, sum
     return None
 
 
-def run_detail(directory: Path, identifier: str, *, metadata: Callable[[], dict], listing: bool,
+def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[], dict], listing: bool,
                snapshot: dict | None, journal_after: int | None,
                read_api_report: Callable[[Path], dict], read_listing_report: Callable[[Path], dict | None],
                read_summary: Callable[[Path], dict], journal_live_state: Callable[[Path, int | None], dict],
                journal_stop_fields: Callable[[Path], dict], recoverable: Callable[..., bool],
                stable: bool = False, report_path: Path | None = None) -> dict:
-    """`GET /api/runs/{id}`. `stable` omits state that can change after report.json is final."""
+    """`GET /api/runs/{id}`. `stable` omits state that can change after report.json is final.
+
+    Without a `directory` the run is the report file `report_path` alone: no run folder file is read.
+    """
     # Check journal existence before report/summary reads so concurrent
     # recovery (which writes report.json then removes evidence.jsonl) cannot
     # produce a snapshot with neither report nor journal.
-    journal_present = (directory / "evidence.jsonl").is_file()
+    journal_present = directory is not None and (directory / "evidence.jsonl").is_file()
     meta = metadata()
     if stable:
         meta = {key: value for key, value in meta.items() if key not in VOLATILE_METADATA}
     meta_state = meta.get("state")
     report_path = report_path or directory / "report.json"
-    summary_path = directory / "summary.json"
+    summary_path = directory / "summary.json" if directory is not None else None
     summary = None
-    summary_present = summary_path.is_file()
+    summary_present = summary_path is not None and summary_path.is_file()
     if summary_present and not summary_path.is_symlink():
         try:
             summary = deepcopy(read_summary(summary_path))
@@ -210,7 +213,7 @@ def run_detail(directory: Path, identifier: str, *, metadata: Callable[[], dict]
     live = snapshot if snapshot.get("id") == identifier else {}
     state = live.get("state", meta.get("state", states.RUN_COMPLETED))
     control = live.get("scale_down_control", meta.get("scale_down_control"))
-    if control is None and not live and not listing:
+    if control is None and not live and not listing and directory is not None:
         control = _scale_down_control(directory, state, persisted, summary, meta)
     condition_rows = list(live["conditions"].values()) if live.get("conditions") else meta.get("conditions", [])
     if not listing:
@@ -275,7 +278,8 @@ def run_detail(directory: Path, identifier: str, *, metadata: Callable[[], dict]
             "baseline_id": ((persisted or {}).get("baseline") or {}).get("saved_baseline_id", meta.get("baseline_id")),
             "report": persisted, "summary": summary,
             "resources": meta.get("resources", {}), "auto_cleanup": meta.get("auto_cleanup"),
-            **({} if stable else {"bytes": run_size(directory), "kept": (directory / ".keep").is_file()}),
+            **({} if stable or directory is None else
+               {"bytes": run_size(directory), "kept": (directory / ".keep").is_file()}),
             "started_at": (persisted or summary or {}).get("started_at", meta.get("started_at")),
             "finished_at": (persisted or summary or {}).get("finished_at", meta.get("finished_at"))}
     if stable:
@@ -284,14 +288,20 @@ def run_detail(directory: Path, identifier: str, *, metadata: Callable[[], dict]
     return detail
 
 
-def saved_run_detail(directory: Path, report: RunReport, *, stable: bool = False,
+def saved_run_detail(directory: Path | None, report: RunReport, *, stable: bool = False,
                      report_path: Path | None = None) -> dict:
     """`GET /api/runs/{id}` for a saved run that no server owns, from its files.
 
     `report` is the parsed report.json of `directory`. With `stable`, the value
     leaves out what can change after report.json is final (see VOLATILE_METADATA).
-    `report_path` names the report file when it is not the folder's report.json.
+    Without a `directory`, `report_path` is a report file on its own: the detail
+    comes from that file alone, nothing beside it is read, and what it lacks is absent.
     """
+    if directory is None:
+        return run_detail(None, report.run_id, metadata=dict, listing=False, snapshot=None, journal_after=None,
+                          read_api_report=lambda path: api_report(report), read_listing_report=_unused,
+                          read_summary=_unused, journal_live_state=_unused, journal_stop_fields=_unused,
+                          recoverable=lambda *args, **kwargs: False, stable=stable, report_path=Path(report_path))
     directory = Path(directory)
     meta = public_metadata(read_metadata(directory))
 
@@ -308,6 +318,10 @@ def saved_run_detail(directory: Path, report: RunReport, *, stable: bool = False
                       read_listing_report=unavailable, read_summary=lambda path: public_summary(_read_object(path)),
                       journal_live_state=lambda *args: {}, journal_stop_fields=unavailable,
                       recoverable=recoverable, stable=stable, report_path=report_path)
+
+
+def _unused(*args, **kwargs):
+    raise AssertionError("a report file on its own has no run folder to read")
 
 
 def saved_performance(report: RunReport, target: str | None = None, window: str | None = None) -> dict:

@@ -41,11 +41,13 @@ export async function readPayload(text) {
 export function mountReport(payload,{document:doc=document,window:win=window}={}) {
   const detail=payload.detail,next=payload.next_run,catalog=payload.catalog||{},meta=payload.meta||{};
   const runDir=next?.run_dir_shell||'<run-dir>';
+  // The report file this page was exported from: the run folder's report.json, or a named report file.
+  const reportFile=meta.report_file||'report.json',sourceShell=next?.source_shell||runDir;
   const body=doc.body;
-  body.innerHTML=`<a class="skip-link" href="#main">Skip to content</a><header class="export-topbar"><span class="brand">${brand}<span class="brand-word">giraffe</span></span><span class="export-generated">Exported report · ${escape(date(meta.generated_at))}</span></header><main id="main" tabindex="-1"></main><p class="hint export-json-note">Keep report.json next to this file.</p><dialog id="test-dialog" aria-labelledby="test-title"></dialog><dialog id="request-dialog" aria-labelledby="request-title"></dialog><dialog id="command-dialog" class="export-command-dialog" aria-labelledby="command-title"></dialog><div id="run-announcement" class="sr-only" aria-live="polite" aria-atomic="true"></div><div id="command-announcement" class="sr-only" aria-live="polite" aria-atomic="true"></div><div id="performance-chart-tooltip" class="performance-chart-tooltip" role="tooltip" hidden></div><div id="spot-tip" class="spot-tip" aria-hidden="true" hidden></div>`;
+  body.innerHTML=`<a class="skip-link" href="#main">Skip to content</a><header class="export-topbar"><span class="brand">${brand}<span class="brand-word">giraffe</span></span><span class="export-generated">Exported report · ${escape(date(meta.generated_at))}</span></header><main id="main" tabindex="-1"></main><p class="hint export-json-note">Keep ${escape(reportFile)} next to this file.</p><dialog id="test-dialog" aria-labelledby="test-title"></dialog><dialog id="request-dialog" aria-labelledby="request-title"></dialog><dialog id="command-dialog" class="export-command-dialog" aria-labelledby="command-title"></dialog><div id="run-announcement" class="sr-only" aria-live="polite" aria-atomic="true"></div><div id="command-announcement" class="sr-only" aria-live="polite" aria-atomic="true"></div><div id="performance-chart-tooltip" class="performance-chart-tooltip" role="tooltip" hidden></div><div id="spot-tip" class="spot-tip" aria-hidden="true" hidden></div>`;
   const records=payload.requests||{},performance=payload.performance||{values:[],keys:{},series:{}};
   const settle=value=>Promise.resolve(value);
-  const missing=id=>Promise.reject(new Error(`Full record is in report.json next to this file (request ${id}).`));
+  const missing=id=>Promise.reject(new Error(`Full record is in ${reportFile} next to this file (request ${id}).`));
   const data={
     loadPerformance:(target,window)=>{
       // Without a target the server selects the default one, as the default selection records.
@@ -61,7 +63,7 @@ export function mountReport(payload,{document:doc=document,window:win=window}={}
     loadFindingEvidence:ids=>ids.map(id=>data.loadRequest(id))};
   const jsonData=value=>`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(value,null,2))}`;
   const actions={
-    saveBaseline:()=>openCommand({title:'Save this run as a baseline',sentence:'Saves this run as a baseline file. Saving again under another name is fine.',command:`giraffe baseline save ${runDir} <baseline-name>.json`,note:'Replace <baseline-name> with a name for the baseline file.'}),
+    saveBaseline:()=>openCommand({title:'Save this run as a baseline',sentence:'Saves this run as a baseline file. Saving again under another name is fine.',command:`giraffe baseline save ${sourceShell} <baseline-name>.json`,note:'Replace <baseline-name> with a name for the baseline file.'}),
     runAgain:(options={})=>options.baseline
       ?openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next,{extra:' --baseline <baseline-file>'}),note:'Replace <baseline-file> with the saved baseline file.'})
       :openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next),portable:nextRunCommand(next,{portable:true})}),
@@ -70,7 +72,7 @@ export function mountReport(payload,{document:doc=document,window:win=window}={}
     keepRun:()=>openCommand({title:'Keep or release this run',sentence:'Kept runs are skipped by automatic cleanup.',command:`giraffe runs keep ${runDir}`,
       also:{label:'To release it',command:`giraffe runs keep ${runDir} --off`}}),
     chooseNextChecks:()=>openChooser(),
-    download:kind=>kind==='json'?{href:'report.json',label:'report.json'}:kind==='config'?{href:jsonData(detail.report?.manifest?.config||{})}:kind==='reproduction'?{href:jsonData(payload.reproduction||{})}:null};
+    download:kind=>kind==='json'?{href:encodeURIComponent(reportFile),label:reportFile}:kind==='config'?{href:jsonData(detail.report?.manifest?.config||{})}:kind==='reproduction'?{href:jsonData(payload.reproduction||{})}:null};
   const source={detail,bootstrap:{checks:catalog.checks||[]},baselines:catalog.baselines||[],runs:[],
     routeVersion:0,reportRouteActive:true,plannedRequests:()=>null,keepPending:()=>false};
   const env={document:doc,window:win,location:win.location,history:win.history,ResizeObserver:win.ResizeObserver,setTimeout:(...args)=>win.setTimeout(...args),now:()=>Date.now(),
@@ -97,7 +99,8 @@ export function mountReport(payload,{document:doc=document,window:win=window}={}
     if(route?.requestId)view.openRequest(route.requestId);
   }
   let trigger=null,copiedTimer=null,commandState=null;
-  const formHelp=`This run folder: reuses the saved settings in ${next?.run_dir_name||'the run folder'}. Portable: the full configuration inline, for use on another machine. Secrets stay as environment variable names.`;
+  const sourceLabel=next?.source_kind==='file'?'This report file':'This run folder';
+  const formHelp=`${sourceLabel}: reuses the saved settings in ${next?.run_dir_name||'the run folder'}. Portable: the full configuration inline, for use on another machine. Secrets stay as environment variable names.`;
   function commandBlock(text) {return text==null?'<p class="hint" data-command-empty>Select at least one check.</p>':`<pre class="command-block"><code>${escape(text)}</code></pre>`;}
   function dialogShell({eyebrow,title,body,copyDisabled=false}) {
     return `<div class="dialog-head"><div><div class="eyebrow">${escape(eyebrow)}</div><h2 id="command-title">${escape(title)}</h2></div><button type="button" class="button ghost" data-command-action="close" aria-label="Close ${escape(title.toLowerCase())}">✕</button></div><div class="dialog-body">${body}</div><div class="dialog-footer"><span class="hint" data-copy-fallback hidden>Press ⌘C / Ctrl+C to copy</span><button type="button" class="button" data-command-action="close">Close</button><button type="button" class="button primary" data-command-action="copy" ${copyDisabled?'disabled':''}>Copy command</button></div>`;
@@ -113,7 +116,7 @@ export function mountReport(payload,{document:doc=document,window:win=window}={}
   // The command region stays above the footer; the form tabs choose this run folder or a portable command.
   function commandRegion({forms,note='',also=null}) {
     const tab=(form,label)=>{const selected=(form==='portable')===commandState.portable;return `<button type="button" role="tab" id="command-form-${form}" aria-selected="${selected}" tabindex="${selected?0:-1}" aria-controls="command-output" class="${selected?'selected':''}" data-command-form="${form}">${label}</button>`;};
-    const tabs=forms?`<div class="export-command-form"><div class="result-tabs command-form-tabs" role="tablist" aria-label="Command form">${tab('folder','This run folder')}${tab('portable','Portable')}</div>${infoHelp('command_form','Command form',formHelp)}</div>`:'';
+    const tabs=forms?`<div class="export-command-form"><div class="result-tabs command-form-tabs" role="tablist" aria-label="Command form">${tab('folder',sourceLabel)}${tab('portable','Portable')}</div>${infoHelp('command_form','Command form',formHelp)}</div>`:'';
     const panel=forms?` role="tabpanel" aria-labelledby="command-form-${commandState.portable?'portable':'folder'}"`:'';
     return `<div class="export-command-region">${tabs}<div id="command-output"${panel} data-command-output></div>${also?`<p class="hint">${escape(also.label)}</p><pre class="command-block" data-command-also><code>${escape(also.command)}</code></pre>`:''}${note?`<p class="hint">${escape(note)}</p>`:''}</div>`;
   }
