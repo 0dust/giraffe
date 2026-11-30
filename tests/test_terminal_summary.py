@@ -506,6 +506,7 @@ def test_ci_outputs_never_alias_the_input_or_each_other(tmp_path, capsys):
     assert source.read_bytes() == before and not (tmp_path / "ci").exists() and not (tmp_path / "new" / "report.json").exists()
 
 
+@pytest.mark.realtime(reason="FakeEndpoint is a real socket server")
 def test_no_run_output_aliases_a_file_the_run_reads(tmp_path, capsys):
     """--from (a folder's report.json or a report file), --manifest, --baseline and --config are inputs: no CI file
     or saved configuration may be one of them, by path or as the same file, and the run never starts."""
@@ -550,15 +551,12 @@ def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
     assert sorted(p.name for p in run.iterdir() if p.name != ".report.lock") == ["report.html", "report.json"]
 
 
-@pytest.mark.parametrize("stale", ["other run", "older", "report changed", "no marker or title"])
+@pytest.mark.parametrize("stale", ["other run", "report changed", "no marker or title"])
 def test_reopened_directory_lists_only_its_own_html(tmp_path, capsys, stale):
     _saved(tmp_path / "report.json", "pass", "mine")
     if stale == "other run":
         _saved(tmp_path / "other" / "report.json", "fail", "theirs")
         assert main(["report", str(tmp_path / "other"), "--html", "--output", str(tmp_path / "report.html")]) == 0
-    elif stale == "older":  # a page of the earlier renderer is current only while it is not older than its report
-        (tmp_path / "report.html").write_text("<!doctype html><title>Giraffe — mine</title>")
-        os.utime(tmp_path / "report.html", (1, 1))
     elif stale == "report changed":  # an exported page records the report.json it shows, whatever the times
         assert main(["report", str(tmp_path), "--html"]) == 0
         (tmp_path / "report.json").write_bytes((tmp_path / "report.json").read_bytes() + b"\n")

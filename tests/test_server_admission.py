@@ -47,10 +47,8 @@ def test_unknown_operation():
 
 
 async def test_recovery_stays_pending_while_active_then_recovers_when_idle(tmp_path):
-    # Recovery runs in a worker thread of the server's loop, as in the server: its write is a folder
-    # operation the server owns (see web._FolderOperations).
-    from anyio import to_thread
-
+    # Recovery runs on the server's loop, as in the server: its blocking work in worker threads, its write a
+    # folder operation the server owns (see web._FolderOperations).
     directory = tmp_path / "interrupted"
     write_metadata(directory, {"id": directory.name, "state": states.RUN_INTERRUPTED, "config": config()})
     writer = EvidenceWriter(directory, manifest={"config": config()})
@@ -68,14 +66,14 @@ async def test_recovery_stays_pending_while_active_then_recovers_when_idle(tmp_p
     active = lifespan["active"]
     active["id"] = "active"
     try:
-        assert await to_thread.run_sync(recover) is True
+        assert await recover() is True
         assert not (directory / "report.json").exists()
         assert journal.read_bytes() == evidence
         assert marker.read_bytes() == metadata
     finally:
         active.clear()
 
-    assert await to_thread.run_sync(recover) is False
+    assert await recover() is False
     recovered = RunReport.model_validate_json((directory / "report.json").read_text())
     assert recovered.run_id == directory.name
     assert recovered.observations["interrupted"] is True

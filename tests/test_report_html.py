@@ -122,6 +122,7 @@ async def test_one_freshness_test_for_the_summary_listing_the_download_and_its_r
 
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 def test_report_json_replaced_during_the_render_discards_the_page_silently(tmp_path):
     """Competing writers (finding 3): the slower, older render never replaces the newer page."""
     directory = saved_run(tmp_path)
@@ -247,6 +248,7 @@ def test_commands_and_paths_hide_the_home_folder_and_still_run_in_bash(tmp_path,
     assert payload["next_run"]["from"] == f"giraffe run --from {shown}"
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 def test_the_ui_server_never_renders_report_html_in_its_own_process(tmp_path, monkeypatch):
     """Finding 1: post-run, comparison and download pages are rendered by a child process."""
     from tests.test_web import config, report as web_report, saved_comparison_fixture
@@ -356,6 +358,7 @@ def test_a_folder_deleted_before_the_render_starts_is_not_recreated(tmp_path):
     assert not directory.exists() and list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 def test_a_copy_waiting_for_a_render_serves_the_page_that_render_saved(tmp_path):
     """A download behind another writer of the same run does not render it a second time."""
     directory = saved_run(tmp_path)
@@ -386,6 +389,7 @@ def test_a_copy_waiting_for_a_render_serves_the_page_that_render_saved(tmp_path)
     assert (tmp_path / "download.html").read_bytes() == (directory / "report.html").read_bytes()
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 async def test_a_long_render_holds_up_no_other_run_cleanup_or_comparison(tmp_path, monkeypatch):
     """While one run's page renders, another run's saved page, cleanup and a comparison go ahead."""
     from tests.test_web import browser, saved_comparison_fixture
@@ -493,6 +497,7 @@ def _exited(pid: int, seconds: float) -> bool:
     return False
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 @pytest.mark.skipif(shutil.which("pgrep") is None, reason="needs pgrep to find the child render")
 def test_the_child_render_has_its_own_session_and_exits_when_its_parent_dies(tmp_path):
     """A terminal Ctrl-C reaches only the server; a server that dies takes its renders with it."""
@@ -521,6 +526,7 @@ def test_the_child_render_has_its_own_session_and_exits_when_its_parent_dies(tmp
                 os.kill(child, signal.SIGKILL)
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 async def test_shutdown_waits_briefly_for_page_renders_then_stops_them(tmp_path, monkeypatch):
     """The server waits a short grace period for a page, then stops its render and records why."""
     import giraffe.web as web
@@ -653,6 +659,7 @@ def _waits_for_the_other_process(directory: Path, write, *, while_waiting=lambda
     worker.join()
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 @pytest.mark.parametrize("writer", ["final report.json", "comparison", "page"])
 def test_every_report_writer_waits_for_the_folder_lock_of_another_process(tmp_path, writer):
     directory = saved_run(tmp_path)
@@ -665,6 +672,7 @@ def test_every_report_writer_waits_for_the_folder_lock_of_another_process(tmp_pa
         assert is_current(directory)
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 def test_recovery_waits_for_the_folder_lock_of_another_process(tmp_path, monkeypatch, capsys):
     from giraffe.cli import main
 
@@ -760,6 +768,7 @@ raise SystemExit(main(["ui", "--no-browser", "--runs-dir", sys.argv[1], "--port"
 """
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 def test_ui_shutdown_is_bounded_with_a_download_render_in_flight(tmp_path):
     """P3-2: Ctrl-C stops `giraffe ui` within the HTTP shutdown bound while a download is rendering;
     the render's child process does not outlive the server."""
@@ -895,10 +904,13 @@ def test_the_writer_never_replaces_or_removes_a_file_that_is_not_giraffe_html(tm
         assert result.status == report_html.REFUSED and result.warning == _not_written(page)
         assert page.read_bytes() == NOT_GIRAFFE and not list(directory.glob("*.tmp"))
     # Giraffe HTML of another run is replaced by the folder's own page; over the limit it is removed.
-    page.write_text("<!doctype html><title>Giraffe — another run</title>")
+    other = saved_run(tmp_path / "elsewhere", "another-run")
+    write_report_html(other)
+    page.write_bytes((other / "report.html").read_bytes())
     assert write_report_html(directory, max_run_storage=1).status == SKIPPED and not page.exists()
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 async def test_ui_recovery_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(tmp_path):
     from giraffe.evidence import EvidenceWriter
     from tests.test_evidence import record
@@ -966,6 +978,7 @@ def test_a_cli_run_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(
     assert (directory / "report.html").read_bytes() == NOT_GIRAFFE and (directory / "report.json").is_file()
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 async def test_queued_page_downloads_hold_no_server_worker_and_reuse_the_page_being_rendered(tmp_path, monkeypatch):
     """F4: render admission is awaited on the event loop, so downloads queued behind a render take no worker
     thread and other requests stay responsive; after admission each finds the page that render saved."""
@@ -1102,6 +1115,7 @@ def test_every_destination_check_judges_the_path_not_what_it_points_to(tmp_path,
         _assert_kept(kind, page, kept)
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 async def test_ui_recovery_judges_report_html_by_what_it_is(tmp_path):
     """UI recovery column of the destination matrix: one crashed run per destination kind, recovered at start."""
     from tests.test_web import browser
@@ -1162,6 +1176,7 @@ def test_no_output_is_written_through_a_symbolic_link(tmp_path, capsys, kind):
         destination.unlink()
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 async def test_no_ui_request_waits_in_a_worker_thread_for_a_folder_lock(tmp_path):
     """I2: another process holds a run's .report.lock. Downloads of its current page (45 at once) need no
     lock and are served; keep needs none; the comparison (and the cleanup queued behind it) wait for the
@@ -1205,6 +1220,7 @@ async def test_no_ui_request_waits_in_a_worker_thread_for_a_folder_lock(tmp_path
     assert is_current(directory) and (directory / "report.html").read_bytes() != page  # the comparison's page
 
 
+@pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
 async def test_ui_recovery_never_waits_in_a_worker_thread_for_a_folder_lock(tmp_path, monkeypatch):
     """I2, recovery: a crashed run whose lock another process holds is skipped without waiting (the server
     starts and answers), and recovered on a later pass once the lock is released."""

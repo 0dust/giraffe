@@ -275,6 +275,7 @@ def _report_json_in(directory: Path):
 
 # ======================================== the four review findings ========================================
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_cancelled_comparison_keeps_the_lock_until_its_write_returned(tmp_path, monkeypatch):
     """4738051469: a comparison cancelled inside its report.json write keeps the folder's lock until the write
     returned; a second writer waits for it, and its newer report.json is not overwritten."""
@@ -299,6 +300,7 @@ async def test_cancelled_comparison_keeps_the_lock_until_its_write_returned(tmp_
         assert not temporaries(directory)
 
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_cancelled_comparison_leaves_no_prepared_page(tmp_path, monkeypatch):
     """4738051473: a comparison cancelled after its page was rendered, before the render returned, leaves no
     temporary page: the operation that prepared it publishes it."""
@@ -319,6 +321,7 @@ async def test_cancelled_comparison_leaves_no_prepared_page(tmp_path, monkeypatc
         assert is_current(directory)
 
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_shutdown_is_bounded_while_a_prepared_page_waits_for_the_lock(tmp_path, monkeypatch, quick_shutdown,
                                                                          instant_runs):
     """4738051486: a run's page is rendered, then another process holds the folder's lock through shutdown.
@@ -343,6 +346,7 @@ async def test_shutdown_is_bounded_while_a_prepared_page_waits_for_the_lock(tmp_
     assert not (directory / "report.html").exists() and not temporaries(directory)
 
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_a_lock_file_that_cannot_open_keeps_the_fallback_summary(tmp_path, monkeypatch, instant_runs):
     """4738051497: ENOSPC opening .report.lock after a UI run's checks finished saves the fallback summary with
     the completed check and shows the disk-full reason, as a failed report.json write does."""
@@ -368,6 +372,7 @@ async def test_a_lock_file_that_cannot_open_keeps_the_fallback_summary(tmp_path,
 
 
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_shutdown_waits_for_a_worker_writing_under_the_lock(tmp_path, monkeypatch, quick_shutdown):
     """Rule 4: shutdown awaits an operation whose worker writes report.json; the lock stays taken until that
     worker returned, and the comparison is saved."""

@@ -102,6 +102,7 @@ assert.equal(scenarios.querySelectorAll('tbody tr').length,report.scenario_measu
 '''
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_export_of_a_passing_run_mounts_the_ui_view(runs):
     mount(runs / "pass" / "report.html", COMMON + r'''
 assert.equal($('#main h1').textContent,'Selected acceptance checks passed');
@@ -115,6 +116,7 @@ for(const option of $$('#performance-window option')){
 ''')
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_export_of_a_failing_load_run(runs):
     mount(runs / "load" / "report.html", COMMON + r'''
 await fire('click',$('#tab-results'));
@@ -123,6 +125,7 @@ assert($$('.finding-check.fail').length>=1);
 ''')
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_export_of_a_multi_target_run_names_targets(runs):
     mount(runs / "multi" / "report.html", COMMON + r'''
 assert(report.manifest.config.targets.length===2);
@@ -134,6 +137,7 @@ assert.equal($('#command-dialog .mono').textContent,'2 targets');
 ''')
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_export_of_a_baseline_comparison(runs):
     mount(runs / "baseline" / "report.html", COMMON + r'''
 await fire('click',$('#tab-results'));
@@ -143,6 +147,7 @@ assert($('#baseline-content').textContent.length>50);
 ''')
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_export_actions_are_copyable_cli_commands(runs):
     from giraffe.report_export import display_path
 
@@ -208,6 +213,7 @@ assert.equal(command(dialog),`giraffe run --from ${DIR} --checks json`);
 """.replace("${DIR}", display_path(directory)))
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_a_named_report_file_is_the_only_authority_for_its_export(runs, tmp_path):
     """F3: the selected file alone decides the page, its rerun command, its form label and its JSON link,
     whether it is on its own or beside another run's files; `--from FILE` reruns it."""
@@ -262,6 +268,7 @@ assert.match(dialog.querySelector('#field-command_form-help').textContent,/This 
     assert load_report(tmp_path / "again").manifest["config"]["checks"] == raw["manifest"]["config"]["checks"]
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_chooser_disables_checks_the_saved_run_cannot_add(runs):
     """U6: a check whose settings the saved configuration lacks is listed, disabled and explained."""
     mount(runs / "pass" / "report.html", r"""
@@ -344,6 +351,7 @@ def test_print_hides_only_controls_of_the_exported_page():
     assert css.count("@media print") == 1
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_a_link_naming_another_run_keeps_only_its_tab_and_section(runs):
     """A8: the export shows one run; a hash with another run id still opens the tab and section."""
     script = """
@@ -358,6 +366,7 @@ assert.equal(page.$('#tab-performance').getAttribute('aria-selected'),'true');
     assert result.returncode == 0, result.stderr[-3000:]
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_export_clipboard_failure_selects_the_command(runs):
     script = r'''
 import assert from 'node:assert/strict';
@@ -441,6 +450,7 @@ def injected_run(source: Path, target: Path) -> Path:
     return target
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_untrusted_text_stays_inert_in_the_export_and_its_payload(runs, tmp_path):
     directory = injected_run(runs / "pass", tmp_path / "evil")
     html = (directory / "report.html").read_text()
@@ -473,6 +483,7 @@ def test_html_report_respects_the_per_run_storage_limit(runs, tmp_path):
     assert "report.json is complete" in result.warning
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_cli_report_recovers_an_interrupted_run_and_writes_its_html(tmp_path, monkeypatch):
     from tests.test_ci_cli import interrupted_cli_run
 
@@ -484,6 +495,7 @@ assert.match(text(),/Requests: 2 sent · 1 counted toward the limit · 1 exempt 
 ''')
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 async def test_ui_started_run_writes_report_html_and_download_serves_it(tmp_path, monkeypatch):
     from tests.test_web import browser, finished, start, successful_runner
 
@@ -506,6 +518,7 @@ async def test_ui_started_run_writes_report_html_and_download_serves_it(tmp_path
         assert fresh.status_code == 200 and b'id="giraffe-report"' in fresh.content and fresh.content != download.content
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_cli_storage_limit_skips_html_with_one_warning(tmp_path, capsys):
     with FakeEndpoint() as endpoint:
         output = tmp_path / "limited"
@@ -592,6 +605,7 @@ def _report_rows(out: str) -> dict[str, str]:
     return dict(line.strip().split(None, 1) for line in section if line.startswith("  ") and line.strip())
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_the_report_section_names_report_html_whenever_it_was_written(tmp_path, monkeypatch, capsys):
     """A9: the HTML row is the page written (or the run's current page); otherwise the command that writes it."""
     from tests.test_ci_cli import interrupted_cli_run

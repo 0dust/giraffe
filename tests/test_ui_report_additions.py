@@ -1,8 +1,11 @@
 """Content carried over from the old HTML report into the shared run view (UI and export)."""
 
+import pytest
+
 from tests.test_ux_results import run_render_checks
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_coverage_limits_line_lists_each_warning_in_its_popover():
     run_render_checks(r'''
 const warnings=['Other traffic on the target is unknown.','Backend/replica identity is unverified.'];
@@ -20,6 +23,7 @@ assert.equal(document.querySelector('.coverage-limits'),null);
 ''', dom=True)
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_answered_by_is_the_first_row_under_each_target_in_the_deployment_card():
     run_render_checks(r'''
 const coverage=[{target:'alpha',observed_models:['m-1','m-2'],observed_backend_ids:['b-7'],other_replicas:'unverified'},
@@ -45,6 +49,7 @@ assert.equal(document.querySelector('.deployment-answered-by').textContent,'Answ
 ''', dom=True)
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_target_stopped_reasons_appear_in_guidance_details():
     run_render_checks(r'''
 const saved=report([check('access','fail')],{overall:'fail',abort_reason:'Run limit reached',
@@ -59,6 +64,7 @@ assert(!document.querySelector('#main').textContent.includes('Target stopped'));
 ''', dom=True)
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_by_scenario_table_uses_the_percentile_table_layout_and_one_column_per_value():
     run_render_checks(r'''
 const rows=[{target:'alpha',scenario:'initial',label:'First request',requests:1,valid:1,errors:0,timeouts:0,cancelled:0,latency_p50_ms:112.4,latency_p95_ms:112.4,first_output_p50_ms:70.6,generation_pace_p50:null,generation_pace_samples:0,end_to_end_p50:null,scored_correct:1,scored:1},
@@ -98,6 +104,7 @@ def test_by_scenario_table_css_keeps_numbers_unwrapped_and_headers_in_view():
         assert rule in css
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_comparison_scope_names_each_part_once_and_targets_only_on_multi_target_runs():
     run_render_checks(r'''
 const row=(target,label)=>({target,comparisons:[{metric:'latency_ms',check:'correctness',scenario:'correctness',scenario_label:label,baseline:100,current:130,status:'fail',worsening:30}]});

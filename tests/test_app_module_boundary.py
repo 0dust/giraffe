@@ -45,6 +45,7 @@ def _node(script: str) -> subprocess.CompletedProcess:
     return subprocess.run([node, "--input-type=module", "-"], input=script, capture_output=True, text=True, timeout=60)
 
 
+@pytest.mark.realtime(reason="runs the UI modules in a Node subprocess")
 def test_a_name_app_js_does_not_import_is_a_reference_error_under_the_test_loader():
     source = (STATIC / "app.js").read_text()
     assert "keepButton" in _view_names(source)
@@ -70,6 +71,7 @@ assert.equal(outcomes[1],'ReferenceError: keepButton is not defined');
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.realtime(reason="runs the UI modules in a Node subprocess")
 def test_test_code_cannot_replace_run_view_functions_that_app_js_does_not_hold():
     script = r"""
 import assert from 'node:assert/strict';
