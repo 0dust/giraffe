@@ -121,7 +121,6 @@ def config(**kwargs):
                   checks=["serving"], samples=2, concurrency=2, max_requests=100,
                   max_duration_seconds=5, request_timeout_seconds=2,
                   context_limit=512, sustained_seconds=.015,
-                  traffic={"rates": [20, 40], "duration_seconds": .2},
                   limits=Limits(min_samples=2))
     return RunConfig(**(values | kwargs))
 
@@ -540,7 +539,7 @@ async def test_load_minimum_valid_gate_preserves_duration_window(client):
 async def test_versioned_recovery_prompt_has_stable_builtin_fingerprint(client):
     report = await runner.run_suite(config())
     assert report.manifest["fixture_pack"]["builtin_sha256"] == (
-        "d23bf06ae324964c23c19b2ffed1327d752cb7f45f47ee93d38c14d9de74e515")
+        "42fd0ea0c99a673a5e6b38e09045c08ccd281268214eabdb328c9a5ecce30989")
 
 
 @pytest.mark.parametrize("selected", [False, True])
@@ -1076,7 +1075,7 @@ async def test_answer_failure_summary_identifies_fixture_and_warmup_failure(
 
     monkeypatch.setattr(client, "execute", refused_copy)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        latency_ms=100, fairness_max_ratio=10, min_samples=2,
+        latency_ms=100, min_samples=2,
     )))
     result = check(report, check_id)
     assert result.status == "fail"
@@ -1450,7 +1449,7 @@ async def test_generator_saturation_makes_timing_violation_inconclusive(monkeypa
 
     monkeypatch.setattr(runner._Run, "monitor", saturated)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        first_output_ms=1, latency_ms=1, stream_gap_ms=1, fairness_max_ratio=1.01, min_samples=2)))
+        first_output_ms=1, latency_ms=1, stream_gap_ms=1, min_samples=2)))
     result = check(report, check_id)
     assert result.status == report.overall == "inconclusive"
     if check_id == "capacity":
@@ -1568,7 +1567,7 @@ async def test_generator_saturation_does_not_hide_known_answer_failure(client, m
 
     monkeypatch.setattr(runner._Run, "monitor", saturated)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        latency_ms=1, fairness_max_ratio=1.01, min_samples=2)))
+        latency_ms=1, min_samples=2)))
     assert check(report, check_id).status == report.overall == "fail"
 
 
@@ -1747,7 +1746,7 @@ async def test_pack_correctness_ignores_scheduled_multi_user_answers(client, mon
         "arrivals": {"requests_per_second": 5}}))
     arrivals = [row for row in report.requests if "multi_user" in row.check_ids]
     assert len(arrivals) == 2
-    assert all(row.score is False and row.traffic_stage is None for row in arrivals)
+    assert all(row.score is False and row.traffic_rate_rps is None for row in arrivals)
     correctness = check(report, "correctness")
     assert correctness.status == "pass"
     assert correctness.metrics["attempted"] == correctness.metrics["correct"] == 4

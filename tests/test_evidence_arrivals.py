@@ -14,7 +14,7 @@ from tests.test_concurrent_load import configuration
 
 
 ARRIVAL_FIELDS = {
-    "traffic_stage", "traffic_rate_rps", "traffic_class", "scheduled_offset_ms",
+    "traffic_rate_rps", "traffic_class", "scheduled_offset_ms",
     "scheduled_ms", "dispatch_lag_ms", "arrival_first_output_ms", "arrival_elapsed_ms",
     "load_point", "error", "termination_reason", "termination_limit_seconds",
 }
@@ -98,7 +98,6 @@ async def test_arrival_window_journals_finalized_records_once(tmp_path, cause, s
     assert len(records) == len(run.records) == len(snapshots) == 1
     record = records[0]
     assert record.status == ("completed" if cause == "completed" else "cancelled")
-    assert record.traffic_stage == 0
     assert record.traffic_rate_rps == 1
     assert record.traffic_class == "short_short"
     assert record.scheduled_offset_ms == 0
@@ -155,7 +154,7 @@ async def test_arrival_journal_is_finalized_when_request_postprocessing_fails(tm
     assert records == []  # The scheduler records an execution error, not a completed offer.
     assert len(run.records) == 1
     record = run.records[0]
-    assert record.traffic_stage == 0 and record.traffic_rate_rps == 1
+    assert record.traffic_rate_rps == 1
     assert record.traffic_class == "short_short"
     assert record.arrival_elapsed_ms == pytest.approx(record.dispatch_lag_ms + record.elapsed_ms)
     recovered = recover_evidence(tmp_path, {})

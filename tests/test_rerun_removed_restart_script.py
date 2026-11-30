@@ -50,7 +50,6 @@ def test_api_removes_saved_restart_fields(path, script, note, tmp_path, local_to
     body = response.json()
     assert_removed(body["config"])
     assert body["migration_notes"] == [note]
-    assert body["migration_limit_notes"] == []
 
 
 def test_config_without_removed_fields_has_no_restart_note():

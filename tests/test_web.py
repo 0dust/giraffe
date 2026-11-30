@@ -37,8 +37,10 @@ async def test_config_conflicts_include_fields_and_safe_values(tmp_path, endpoin
 
 @pytest.mark.parametrize("endpoint", ["preview", "validate"])
 async def test_config_time_policy_before_start(tmp_path, endpoint):
-    values = config(checks=["capacity"], max_duration_seconds=9,
-                    traffic={"rates": [1, 2], "duration_seconds": 5})
+    values = config(checks=["load"], max_duration_seconds=9,
+                    load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                               "patterns": {"concurrent": {"enabled": False}, "rates": [1, 2]},
+                               "schedule": {"duration_seconds": 5}})
     async with browser(tmp_path) as client:
         response = await client.post(f"/api/config/{endpoint}", json=values)
         assert response.status_code == 200, response.text
@@ -53,8 +55,10 @@ async def test_config_time_policy_before_start(tmp_path, endpoint):
 
 
 async def test_time_coverage_warnings_remain_editable_exportable_and_allow_dataset_changes(tmp_path, fake_runner):
-    values = config(checks=["capacity"], max_duration_seconds=120,
-                    traffic={"rates": [1, 2, 3], "duration_seconds": 60})
+    values = config(checks=["load"], max_duration_seconds=120,
+                    load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                               "patterns": {"concurrent": {"enabled": False}, "rates": [1, 2, 3]},
+                               "schedule": {"duration_seconds": 60}})
     async with browser(tmp_path) as client:
         for edit in (False, True):
             if edit:
@@ -178,8 +182,10 @@ async def test_nonfinite_validation_values_remain_serializable(tmp_path):
 
 
 async def test_short_time_budget_starts_partial_fixed_window_work(tmp_path, fake_runner):
-    values = config(checks=["capacity"], max_duration_seconds=1,
-                    traffic={"rates": [1], "duration_seconds": 2})
+    values = config(checks=["load"], max_duration_seconds=1,
+                    load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                               "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
+                               "schedule": {"duration_seconds": 2}})
     async with browser(tmp_path) as client:
         response = await client.post("/api/runs", json={"config": values})
         assert response.status_code == 202, response.text
@@ -218,13 +224,13 @@ async def successful_runner(configuration, *, progress, stop_event):
     return report(configuration)
 
 
-@pytest.mark.parametrize("checks", [[], ["capacity"], ["correctness"]])
+@pytest.mark.parametrize("checks", [[], ["load"], ["correctness"]])
 async def test_pack_preview_matches_cli_and_preserves_blank_model_draft(tmp_path, monkeypatch, capsys, checks):
     import io
     from giraffe.cli import main
     from tests.test_cli import operator_pack
 
-    values = config(checks=["capacity"], request_source="request_pack", request_pack=operator_pack())
+    values = config(checks=["load"], request_source="request_pack", request_pack=operator_pack())
     values["targets"][0]["model"] = ""
     values["checks"] = checks
     monkeypatch.setattr("giraffe.web.run_suite", lambda *a, **k: pytest.fail("Preview sent traffic"))
@@ -446,8 +452,6 @@ async def test_bootstrap_exposes_authoritative_configuration_fields(tmp_path):
             assert set(check["limit_fields"]) == CHECK_LIMIT_FIELDS.get(check["id"], set())
             assert set(check["option_fields"]) <= result["option_schema"]["properties"].keys()
             assert set(check["limit_fields"]) <= result["limits_schema"]["properties"].keys()
-        assert result["traffic_schema"]["properties"]["arrival"]["enum"] == ["steady", "poisson"]
-        assert result["config"]["traffic"]["rates"] == [1, 2, 4]
         assert result["config"]["checks"] == list(DEFAULT_CHECKS)
 
 
@@ -481,7 +485,7 @@ async def test_request_plan_is_additive_on_every_setup_endpoint(tmp_path, monkey
 
 
 async def test_launcher_defaults_preserve_explicit_checks(tmp_path):
-    values = config(checks=["access", "generation", "capacity"])
+    values = config(checks=["access", "generation", "load"])
     async with browser(tmp_path, defaults=values) as client:
         result = (await client.get("/api/bootstrap")).json()
         assert result["config"]["checks"] == values["checks"]
@@ -549,7 +553,7 @@ async def test_copy_cli_checks_selected_fixture_and_baseline_availability(tmp_pa
     async with browser(tmp_path) as client:
         values = config(checks=["correctness"], custom_fixtures="/missing-fixtures.json")
         assert (await client.post("/api/config/cli", json={"config": values})).status_code == 422
-        values["checks"] = ["capacity"]
+        values["checks"] = ["access"]
         assert (await client.post("/api/config/cli", json={"config": values})).status_code == 200
         for endpoint in ("/api/config/cli", "/api/runs"):
             assert (await client.post(endpoint, json={"config": values,
@@ -644,7 +648,7 @@ async def test_workload_and_deployment_drafts_survive_sync_and_remain_opt_in(tmp
     async with browser(tmp_path) as client:
         values = (await client.get("/api/bootstrap")).json()["config"]
         values.update(checks=["prefix"], prefix={"repeats": 7},
-                      arrivals={"requests_per_second": 3}, consistency={"repetitions": 8})
+                      consistency={"repetitions": 8})
         values["targets"][0].update(
             deployment={"runtime": {"version": "custom-runtime"}, "discovery": "vllm"},
             metrics_profile="vllm-v1", metrics_api_key_env="METRICS_TOKEN")
@@ -654,7 +658,6 @@ async def test_workload_and_deployment_drafts_survive_sync_and_remain_opt_in(tmp
         assert saved["checks"] == ["prefix"]
         assert saved["targets"][0]["model"] == ""
         assert saved["prefix"]["repeats"] == 7
-        assert saved["arrivals"]["requests_per_second"] == 3
         assert saved["targets"][0]["deployment"]["runtime"] == {"version": "custom-runtime"}
         assert saved["targets"][0]["metrics_api_key_env"] == "METRICS_TOKEN"
         assert (await client.post("/api/config/draft", json=saved)).json()["config"] == saved
@@ -896,7 +899,7 @@ async def test_invalid_configuration_and_custom_fixtures_preflight(tmp_path, fak
 
 async def test_disabled_correctness_does_not_load_custom_fixture_file(tmp_path, fake_runner):
     async with browser(tmp_path) as client:
-        identifier = await start(client, config(checks=["capacity"], custom_fixtures="/missing"))
+        identifier = await start(client, config(checks=["access"], custom_fixtures="/missing"))
         detail = await finished(client, identifier)
         assert detail["state"] == "completed"
         assert detail["config"]["custom_fixtures"] == "/missing"
@@ -1248,28 +1251,25 @@ async def test_bootstrap_round_trip_keeps_serial_correctness_intent(tmp_path, mo
 
 
 @pytest.mark.parametrize('entry', ['draft', 'launcher'])
-@pytest.mark.parametrize('explicit', [False, True])
-async def test_legacy_ui_config_keeps_concurrency_intent(tmp_path, monkeypatch, entry, explicit):
+async def test_ui_config_without_parallelism_keeps_correctness_serial(tmp_path, monkeypatch, entry):
     from giraffe.cli import migrated_configuration
     from tests.test_check_intent_overlap import StreamEndpoint
 
     StreamEndpoint(monkeypatch, serial=True)
     values = {'targets': [{'name': 'local', 'url': 'http://stream.test/v1', 'model': 'fake-model'}],
               'checks': ['correctness']}
-    if explicit:
-        values['concurrency'] = 4
     defaults = migrated_configuration(values).model_dump(mode='json') if entry == 'launcher' else None
     async with browser(tmp_path, defaults=defaults) as client:
         response = (await client.get('/api/bootstrap') if entry == 'launcher' else
                     await client.post('/api/config/draft', json=values))
         assert response.status_code == 200, response.text
         normalized = response.json()['config']
-        assert RunConfig.model_validate(normalized).parallelism_requested('correctness') == explicit
+        assert not RunConfig.model_validate(normalized).parallelism_requested('correctness')
         response = await client.post('/api/runs', json={'config': normalized})
         assert response.status_code == 202, response.text
         detail = await finished(client, response.json()['id'])
         result = next(check for check in detail['report']['checks'] if check['id'] == 'correctness')
-        assert result['status'] == ('inconclusive' if explicit else 'pass')
+        assert result['status'] == 'pass'
         assert result['metrics']['evidenced_overlap'] < 2
 
 

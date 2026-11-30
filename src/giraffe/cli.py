@@ -478,9 +478,10 @@ def configuration(args: argparse.Namespace) -> RunConfig:
             values[field] = None
     if args.checks is not None:
         values["checks"] = [part.strip() for part in args.checks.split(",") if part.strip()]
-    elif "checks" in values:
+    elif isinstance(values.get("checks"), list):
         # Explicit CLI opt-ins can extend a saved selection. An explicit --checks
         # list remains authoritative, including when it deselects optional tests.
+        # Malformed selections are left for model validation to report.
         values["checks"] = list(values["checks"])
         for flag, check in (("structured_json", "json"), ("metrics", "gpu"), ("tool_calling", "tools")):
             if getattr(args, flag, None) and check not in values["checks"]:

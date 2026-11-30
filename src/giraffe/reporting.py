@@ -133,12 +133,22 @@ def _comparison_config(value: dict) -> dict:
     return config
 
 
+def _config_field(error: dict) -> str | None:
+    """Top-level field of a config error, including model-level errors that name fields."""
+    fields = (error.get("ctx") or {}).get("fields") or [".".join(map(str, error["loc"]))]
+    return str(fields[0]).split(".")[0] if fields and fields[0] else None
+
+
 def _comparison_manifest(manifest: dict) -> dict:
     config = _comparison_config(manifest.get("config", {}))
     value = {**manifest, "config": config}
     try:
         resolved = RunConfig.model_validate({**config, "max_requests": None, "max_duration_seconds": None})
-    except ValidationError:
+    except ValidationError as error:
+        # An unsupported version or malformed selection makes the recorded workload unknown.
+        if any(_config_field(item) in {"config_version", "checks"}
+               for item in error.errors(include_input=False, include_url=False)):
+            raise
         return value  # Preserve unknown/missing evidence rather than invent executed work.
     for field, checks in WORKLOAD_CHECKS.items():
         if checks.intersection(resolved.checks):
@@ -329,7 +339,7 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         except ValidationError as error:
             # Older saved reports may contain inputs that current migrations reject.
             # Their unknown workload must not discard a completed current run.
-            if any(item["loc"] and item["loc"][0] == "config_version"
+            if any(_config_field(item) == "config_version"
                    for item in error.errors(include_input=False, include_url=False)):
                 setting_reason(f"{label} recorded configuration has an unsupported config_version; comparison requires "
                                "config_version 2. "

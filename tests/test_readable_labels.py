@@ -13,30 +13,15 @@ from tests.test_ux_results import run_render_checks
 
 
 @pytest.mark.parametrize("scenario,workload,request_parameters,expected", [
-    ("bucket_c32_short_short", {}, {"input_chars": 128, "output_tokens": 24},
-     {"concurrency": 32, "input_chars": 128, "input_tokens_approx": 32, "output_tokens": 24, "same_prompt": True}),
     ("consistency_c4_medium_p2", {}, {"repetitions_per_prompt": 8},
      {"concurrency": 4, "same_prompt": False, "repetitions_per_prompt": 8}),
-    ("fairness_short", {}, {}, {"same_prompt": True}),
-    ("stress_long_input_summary_c8", {"requested_input_tokens": 10000}, {"output_tokens": 50},
-     {"concurrency": 8, "same_prompt": True, "input_tokens_approx": 10000, "output_tokens": 50}),
     ("tools_weather_result_stream_turn1", {}, {}, {"same_prompt": False}),
     ("correctness_c4", {}, {}, {"concurrency": 4, "same_prompt": False}),
-    ("arrival", {}, {}, {"same_prompt": True}),
 ])
 def test_condition_explains_purpose_and_actual_request_parameters(scenario, workload, request_parameters, expected):
     condition = condition_for(scenario, workload, request_parameters=request_parameters)
     assert condition["purpose"].endswith(".")
     assert {key: condition["parameters"][key] for key in expected} == expected
-
-
-def test_capacity_rate_and_mixed_partner_metadata():
-    assert condition_for("traffic_stage_1", {"rate_rps": 2})["label"] == "2 requests/s"
-    for phase in ("before_output", "active_stream"):
-        short = condition_for(f"mixed_short_long_input_{phase}")
-        assert short == condition_for(f"mixed_heavy_long_input_{phase}")
-        assert short["parameters"] == {"concurrency": 2, "same_prompt": False}
-        assert "short" in short["purpose"].lower()
 
 
 def builder_scenarios():
@@ -88,15 +73,15 @@ def builder_scenarios():
 def test_javascript_fallback_labels_match_python():
     pairs = [(scenario, condition_for(scenario)["label"]) for scenario in builder_scenarios()]
     run_render_checks("for(const [id,label] of " + json.dumps(pairs) + ")assert.equal(phaseName(id),label,id);"
-        "assert.equal(phaseName('traffic_stage_1',{rate_rps:2}),'2 requests/s');")
+        )
 
 
 def test_shared_label_in_spots_dialog_live_activity_and_saved_evidence():
     run_render_checks(r"""
-const condition={id:'bucket_c32_short_short',label:'Short input / short output · 32 at once',purpose:'Checks short answers under concurrent load.',parameters:{concurrency:32,input_chars:128,input_tokens_approx:32,output_tokens:24,same_prompt:true}};
+const condition={id:'correctness_c32',label:'Answer correctness · 32 at once',purpose:'Checks short answers under concurrent load.',parameters:{concurrency:32,input_chars:128,input_tokens_approx:32,output_tokens:24,same_prompt:true}};
 const records=Array.from({length:32},(_,i)=>({id:'r'+i,slot:i,target:'local',scenario:condition.id,fixture_id:'cryptic.fixture',condition_id:condition.id,status:'completed',valid:true,score:true,elapsed_ms:812}));
 const summary={target:'local',condition,planned:32,started:32,completed:32};
-const saved=report([check('concurrency','pass',{evidence_ids:records.map(r=>r.id)})],{requests:records,observations:{targets:{local:{conditions:[summary]}}}});
+const saved=report([check('correctness','pass',{evidence_ids:records.map(r=>r.id)})],{requests:records,observations:{targets:{local:{conditions:[summary]}}}});
 detail(saved);
 const label=condition.label+'. Request 5 of 32 · Passed · 812 ms';
 assert(renderMosaic(records).includes('aria-label="'+label+'"'));

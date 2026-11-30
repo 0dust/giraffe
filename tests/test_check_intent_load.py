@@ -3,7 +3,6 @@
 import asyncio
 import time
 import uuid
-from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
@@ -124,55 +123,6 @@ async def test_steady_stage_below_service_rate_still_passes(monkeypatch):
     assert result.status == 'pass'
     assert result.metrics['highest_accepted'][0]['value'] == 10
     assert [p['dispatched'] for p in result.metrics['points']] == [3,5]
-
-
-def _evidence(stalls, slow_index):
-    schedule = tuple((offset, "short") for offset in (0, .01, .02, .5, .6))
-    records = []
-    for index, (offset, _) in enumerate(schedule):
-        if index == 0:
-            continue
-        elapsed = 2000 if index == slow_index else 50
-        records.append((index, RequestRecord(
-            id=str(index), target="t", fixture_id="short", scenario="traffic_stage_0", check_ids=["capacity"],
-            started_at="now", status="completed", valid=True, score=True, elapsed_ms=elapsed,
-            arrival_elapsed_ms=elapsed, first_output_ms=1, arrival_first_output_ms=1, last_output_ms=2,
-            answer_chunks=2, output_tokens=2, max_stream_gap_ms=1)))
-    return traffic.StageEvidence(
-        stage_index=0, rate_rps=5, duration_seconds=1, observation_seconds=1, schedule=schedule,
-        outcomes=("dropped_late",) + ("started",) * 4, records=tuple(records),
-        lifetimes=tuple((offset, offset + .05) for offset, _ in schedule[1:]), reasons=(), peak=1,
-        execution_errors=0, overflow=False, interrupted=False, drain_expired=False, case_scorers=None,
-        stalls=stalls)
-
-
-def test_one_late_drop_only_excuses_violations_overlapping_the_stall():
-    limits = Limits(latency_ms=1000, min_samples=2)
-    stall = ((0.0, .6),)
-    assert traffic.finalize_stage(_evidence(((0.0, .03),), slow_index=4), limits)["status"] == "fail"
-    excused = traffic.finalize_stage(_evidence(stall, slow_index=1), limits)
-    assert excused["status"] == "inconclusive" and not excused["accepted"]
-    assert "excessive scheduler lateness" in " ".join(excused["reasons"])
-
-
-def test_stall_after_first_output_does_not_excuse_first_output_violation():
-    evidence = _evidence(((.5, .6),), slow_index=1)
-    evidence.records[0][1].arrival_first_output_ms = 100
-    result = traffic.finalize_stage(evidence, Limits(first_output_ms=50, min_samples=2))
-    assert result["status"] == "fail"
-
-
-def test_rising_latency_with_normal_inflight_work_is_not_queue_growth():
-    schedule = tuple((i / 10, "short") for i in range(10))
-    records = tuple((i, _evidence((), 0).records[0][1].model_copy(update={
-        "id": str(i), "elapsed_ms": latency, "arrival_elapsed_ms": latency,
-    })) for i, latency in enumerate([200, 200, 240, 240, 280, 280, 320, 320, 360, 360]))
-    evidence = replace(_evidence((), 0), rate_rps=10, schedule=schedule,
-        outcomes=("started",) * 10, records=records,
-        lifetimes=((.8, 1.2), (.9, 1.3)))
-    result = traffic.finalize_stage(evidence, Limits(latency_ms=1000, min_samples=2))
-    assert result["windows"][-1]["pending_at_end"] == 2
-    assert result["accepted"] and not result["queue_growth"]
 
 
 # arrivals

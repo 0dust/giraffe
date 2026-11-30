@@ -5,7 +5,7 @@ import time
 import pytest
 
 from giraffe import load_test, traffic
-from giraffe.models import Limits, RequestRecord, RequestSpec, TrafficConfig
+from giraffe.models import RequestRecord, RequestSpec, TrafficConfig
 from giraffe.runner import _Run
 from tests.test_concurrent_load import configuration
 
@@ -74,12 +74,12 @@ async def test_arrival_cancelled_record_keeps_stage_metadata_without_double_coun
 
     task = asyncio.create_task(traffic.run_stage(
         traffic=TrafficConfig(rates=[20], duration_seconds=.2, max_in_flight=1),
-        rate_rps=20, stage_index=3, fixtures={"short": [spec]},
+        rate_rps=20, stage_index=3, spec_factory=lambda index: spec, scenario="arrival",
         schedule_override=[(0, "short"), (.15, "short")], execute=execute,
         reserve_offer=lambda: run.reserve_offer(target.name),
         try_acquire=run.try_acquire_slot, release=run.release_slot,
         stop_reason=lambda: run.stop_reason(target.name), deadline=run.deadline,
-        limits=Limits(), run_start=run.start, check_id="load", return_evidence=True))
+        run_start=run.start, check_id="load"))
     await asyncio.wait_for(client.started.wait(), .5)
     if cause == "deadline":
         run.deadline = time.monotonic() + .02
@@ -90,7 +90,6 @@ async def test_arrival_cancelled_record_keeps_stage_metadata_without_double_coun
     index, record = evidence.records[0]
     assert index == 0 and record is run.records[0]
     assert record.status == "cancelled"
-    assert record.traffic_stage == 3
     assert record.traffic_rate_rps == 20
     assert record.traffic_class == "short"
     assert record.scheduled_offset_ms == 0
@@ -99,14 +98,11 @@ async def test_arrival_cancelled_record_keeps_stage_metadata_without_double_coun
     assert record.arrival_first_output_ms == pytest.approx(record.dispatch_lag_ms + 1)
     assert record.arrival_elapsed_ms == pytest.approx(record.dispatch_lag_ms + record.elapsed_ms)
     assert evidence.outcomes == ("cancelled", "not_offered")
-    result = traffic.finalize_stage(evidence, Limits())
-    assert result["started"] == result["cancelled"] == 1
-    assert result["windows"][0]["cancelled"] == 1
 
 
 @pytest.mark.parametrize("returns_record", [False, True])
 async def test_arrival_other_cancellation_callbacks_still_count_once(returns_record):
-    spec = RequestSpec(fixture_id="cancelled", scenario="arrival", check_ids=["capacity"], messages=[])
+    spec = RequestSpec(fixture_id="cancelled", scenario="arrival", check_ids=["load"], messages=[])
 
     async def execute(value, finalize_record):
         if not returns_record:
@@ -116,11 +112,13 @@ async def test_arrival_other_cancellation_callbacks_still_count_once(returns_rec
         finalize_record(record)
         return record
 
-    result = await traffic.run_stage(
+    evidence = await traffic.run_stage(
         traffic=TrafficConfig(rates=[10], duration_seconds=.01, max_in_flight=1), rate_rps=10,
-        stage_index=0, fixtures={"short": [spec]}, schedule_override=[(0, "short")],
-        execute=execute, reserve_offer=lambda: True, try_acquire=lambda: True,
-        release=lambda: None, stop_reason=lambda: None, deadline=time.monotonic() + 1,
-        limits=Limits())
-    assert result["started"] == result["cancelled"] == 1
-    assert result["windows"][0]["started"] == result["windows"][0]["cancelled"] == 1
+        stage_index=0, spec_factory=lambda index: spec, check_id="load", scenario="arrival",
+        schedule_override=[(0, "short")], execute=execute, reserve_offer=lambda: True,
+        try_acquire=lambda: True, release=lambda: None, stop_reason=lambda: None,
+        deadline=time.monotonic() + 1)
+    # The single offer starts once and is cancelled once, whether or not a record returns.
+    assert len(evidence.outcomes) == 1 and evidence.outcomes[0] in {"started", "cancelled"}
+    assert len(evidence.records) == int(returns_record)
+    assert evidence.outcomes.count("cancelled") + sum(r.status == "cancelled" for _, r in evidence.records) == 1

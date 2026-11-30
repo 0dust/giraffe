@@ -33,7 +33,7 @@ function reset(){
 api=(path,options)=>new Promise((resolve,reject)=>{
   const body=JSON.parse(options.body);
   requests.push({path,body,
-    succeed:()=>resolve({config:clone(body),migration_notes:[body.targets[0].model+'-note'],migration_warnings:[],migration_limit_notes:[]}),
+    succeed:()=>resolve({config:clone(body),migration_notes:[body.targets[0].model+'-note']}),
     fail:()=>reject(new Error(body.targets[0].model+'-error'))});
 });
 function click(action){return listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action}}:null}});}

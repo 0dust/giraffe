@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from giraffe.capabilities import capabilities
-from giraffe.models import CHECK_LIMIT_FIELDS, CHECK_NAMES, CHECK_OPTION_FIELDS, LoadTest, RunConfig
+from giraffe.models import CHECK_LIMIT_FIELDS, CHECK_NAMES, CHECK_OPTION_FIELDS, LoadTestSettings, RunConfig
 
 
 MODULE = (Path(__file__).parents[1] / "src/giraffe/static/form-config.mjs").as_uri()
@@ -38,7 +38,7 @@ const setup = {{...form,
   configureLoadTest:(config,values,defaults,options={{}})=>form.configureLoadTest(config,values,defaults,{{...options,limits}}),
 }};
 const source = {json.dumps(config.model_dump(mode='json'))};
-const defaults = {json.dumps(LoadTest().model_dump(mode='json'))};
+const defaults = {json.dumps(LoadTestSettings().model_dump(mode='json'))};
 const checks = {json.dumps(checks)};
 function loadValues(config=source) {{
  const values=new FormData(),settings=form.loadTestSettings(config,defaults);

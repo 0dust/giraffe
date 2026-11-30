@@ -1,5 +1,6 @@
 """Stored default summaries survive upgrades; alternate selections use evidence."""
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from pydantic import ValidationError
 
 from giraffe import __version__
 from giraffe.capabilities import capabilities
-from giraffe.models import (CURRENT_SCHEMA, REPORT_MIGRATIONS, RunConfig, RunReport,
+from giraffe.models import (CURRENT_SCHEMA, RunConfig, RunReport,
                             is_supported_schema)
 from giraffe.performance import build_performance, refresh_performance
 from giraffe.reporting import _portable_json_chunks, _report_json_chunks, compare_baseline
@@ -20,82 +21,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def without_series(performance):
     return {**performance, "targets": [{key: value for key, value in target.items() if key != "request_series"}
                                        for target in performance.get("targets", [])]}
-
-
-def test_main_schema_three_fixture_preserves_checks_outcome_and_conditions():
-    # Captured using main's unmodified serializer and loader before this patch.
-    saved = RunReport.model_validate_json((FIXTURES / "main_schema3_report.json").read_text())
-    expected = json.loads((FIXTURES / "main_schema3_expected.json").read_text())
-    assert saved.schema_version == "5"
-    assert saved.overall == expected["overall"]
-    assert [check.model_dump(mode="json") for check in saved.checks] == expected["checks"]
-    assert saved.conditions == expected["conditions"]
-    # Main gained seven speculative-decoding rows and the ordinary HTTP 429
-    # rate-limited row (with updated error_rate denominator copy) after this
-    # fixture was frozen. Project those additive rows out. The only changed
-    # historical measurements are character-derived pace estimates: these
-    # requests lack cumulative counts at the first/last read, so they now lack
-    # rate evidence. All other measurements, sections, verdicts and conditions
-    # stay unchanged.
-    from giraffe.performance import SPEC_DECODE_ROWS
-    spec_keys = {key for key, _, _ in SPEC_DECODE_ROWS}
-    actual = without_series(saved.performance)
-    for target, frozen_target in zip(actual["targets"], expected["performance"]["targets"], strict=True):
-        for window, summary in target["summaries"].items():
-            frozen = frozen_target["summaries"][window]
-            added = set(summary["metrics"]) - set(frozen["metrics"])
-            assert added == spec_keys | {"rate_limited"}
-            assert all(summary["metrics"][key]["value"] is None for key in spec_keys)
-            assert summary["metrics"]["rate_limited"]["value"] == 0
-            original_server_rows = len(frozen["sections"]["server"])
-            assert summary["sections"]["server"][original_server_rows:] == [
-                summary["metrics"][key] for key, _, _ in SPEC_DECODE_ROWS]
-            summary["sections"]["server"] = summary["sections"]["server"][:original_server_rows]
-            rate_limited_row = summary["metrics"]["rate_limited"]
-            outcome_ids = [row["id"] for row in summary["sections"]["outcomes"]]
-            assert outcome_ids.index("rate_limited") == outcome_ids.index("cancelled") + 1
-            assert summary["sections"]["outcomes"][outcome_ids.index("rate_limited")] == rate_limited_row
-            summary["sections"]["outcomes"] = [
-                row for row in summary["sections"]["outcomes"] if row["id"] != "rate_limited"]
-            summary["metrics"] = {key: value for key, value in summary["metrics"].items() if key not in added}
-            error_rate_source = (
-                "Failures and timeouts divided by requests, excluding cancellations, "
-                "reasoning-budget exhaustion, and ordinary HTTP 429s")
-            frozen["metrics"]["error_rate"]["source"] = error_rate_source
-            for row in frozen["sections"]["outcomes"]:
-                if row["id"] == "error_rate":
-                    row["source"] = error_rate_source
-            sources = {
-                "generation_pace": "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads",
-                "tpot_estimate": "1000 / generation_tokens_per_second",
-                "tpot": "1000 / generation_tokens_per_second",
-            }
-            for key, source in sources.items():
-                row = frozen["metrics"][key]
-                assert row["counts"] == {"sample": 5, "eligible": 5, "missing": 0}
-                row.update(value=None, p95=None, sample_count=0, state="insufficient_evidence",
-                    counts={"sample": 0, "eligible": 5, "missing": 5}, source=source)
-                if key in frozen["distributions"]:
-                    frozen["distributions"][key].update(value=None, sample_count=0, state="insufficient_evidence",
-                        counts={"sample": 0, "eligible": 5, "missing": 5}, source=source)
-    def strip_volatile(value):
-        if isinstance(value, dict):
-            # Availability states now follow the cause; measured states and all
-            # numeric evidence remain part of this frozen comparison.
-            omitted = {"reason", "action", "action_commands", "cause", "detail", "availability"}
-            if value.get("kind") in {"full", "stage"} and "cohort_id" in value:
-                omitted.update({"check_ids", "cohort_check", "target"})
-                if value["kind"] == "full":
-                    omitted.update({"dispatch_count", "completion_count"})
-            if "value" in value and value["value"] is None:
-                omitted.add("state")
-            return {key: strip_volatile(item) for key, item in value.items()
-                    if key not in omitted}
-        if isinstance(value, list):
-            return [strip_volatile(item) for item in value]
-        return value
-    assert strip_volatile(actual) == strip_volatile(expected["performance"])
-    assert saved.observations["derived_recomputed"] is True
 
 
 @pytest.mark.parametrize("chunks", [_report_json_chunks, _portable_json_chunks])
@@ -122,16 +47,42 @@ def test_saved_default_derived_values_are_used_without_recomputation(chunks, mon
     assert build_performance(saved, target="local")["targets"][0]["summaries"][target["default_window"]]["metrics"]["response_latency"]["value"] != 987654
 
 
-@pytest.mark.parametrize("version", [2, 3, 4, 5, "2", "3", "4", "5"])
-def test_supported_saved_schema_forms_migrate_to_current_string(version):
+@pytest.mark.parametrize("version", [6, "6"])
+def test_supported_saved_schema_forms_load_as_current_string(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
     assert is_supported_schema(version)
-    assert RunReport.model_validate(raw).schema_version == "5"
-    assert set(REPORT_MIGRATIONS) == {"2", "3", "4"}
+    assert RunReport.model_validate(raw).schema_version == "6"
 
 
-@pytest.mark.parametrize("version", [True, None, "unknown", "6", 6])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, "5"])
+def test_older_saved_schemas_ask_for_a_rerun(version):
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    raw["schema_version"] = version
+    assert not is_supported_schema(version)
+    with pytest.raises(ValidationError, match=rf"saved by an older Giraffe \(report schema {version}\); rerun it"):
+        RunReport.model_validate(raw)
+
+
+def test_older_saved_schema_is_rejected_by_cli_and_listed_unsupported_by_web(tmp_path):
+    from fastapi.testclient import TestClient
+    from giraffe.cli import load_report
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    raw["schema_version"] = "5"
+    directory = tmp_path / "old-run"
+    directory.mkdir()
+    (directory / "report.json").write_text(json.dumps(raw))
+    message = "This run was saved by an older Giraffe (report schema 5); rerun it."
+    with pytest.raises(Exception, match=re.escape(message)):
+        load_report(directory / "report.json")
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        rows = client.get("/api/runs").json()["runs"]
+    row = next(row for row in rows if row["id"] == "old-run")
+    assert message in json.dumps(row)
+
+
+@pytest.mark.parametrize("version", [True, None, "unknown", "7", 7])
 def test_unsupported_saved_schemas_are_rejected(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
@@ -197,7 +148,7 @@ def test_streamed_export_preserves_stored_default_summary(tmp_path):
     assert "derived_recomputed" not in exported["observations"]
 
 
-@pytest.mark.parametrize("source_schema", [5, None])
+@pytest.mark.parametrize("source_schema", [6, None])
 def test_baseline_save_canonicalizes_integer_and_unversioned_sources(tmp_path, source_schema):
     from giraffe.reporting import save_baseline_report
     raw = json.loads("".join(_report_json_chunks(make_report(count=5))))
@@ -209,7 +160,7 @@ def test_baseline_save_canonicalizes_integer_and_unversioned_sources(tmp_path, s
     source.write_text(json.dumps(raw))
     destination = tmp_path / "baseline.json"
     save_baseline_report(source, destination)
-    assert json.loads(destination.read_text())["schema_version"] == "5"
+    assert json.loads(destination.read_text())["schema_version"] == "6"
     assert destination.stat().st_ino != source.stat().st_ino
 
 
@@ -230,44 +181,6 @@ def test_scenario_coverage_is_per_selected_check(matched, regression, expected):
     assert any(row["metric"] == "request_shapes" and row["status"] == "inconclusive" for row in rows)
     if expected == "inconclusive":
         assert "correctness" in check.summary
-
-
-@pytest.mark.parametrize("schema", ["2", "3"])
-def test_phase_a_performance_cache_is_migrated_for_model_cli_and_export(tmp_path, schema):
-    from giraffe.cli import load_report
-    from giraffe.report_stream import expanded_report_chunks
-    raw = json.loads((FIXTURES / "phase_a_schema3_report.json").read_text())
-    raw["schema_version"] = schema
-    path = tmp_path / "report.json"
-    path.write_text(json.dumps(raw))
-    for loaded in (RunReport.model_validate(raw), load_report(path)):
-        assert loaded.schema_version == "5"
-        assert loaded.performance["performance_schema"] == 1
-        assert loaded.observations["derived_recomputed"] is True
-        assert loaded.conditions == raw["conditions"]
-        assert loaded.performance["targets"][0]["request_series"]
-    exported = json.loads("".join(expanded_report_chunks(path)))
-    assert exported["performance"]["performance_schema"] == 1
-    assert exported["observations"]["derived_recomputed"] is True
-    assert exported["performance"]["targets"][0]["summaries"]
-
-
-@pytest.mark.asyncio
-async def test_phase_a_performance_cache_loads_through_saved_run_api(tmp_path):
-    import httpx
-    from giraffe.web import create_app
-    directory = tmp_path / "phase-a-schema3"
-    directory.mkdir()
-    (directory / "report.json").write_bytes((FIXTURES / "phase_a_schema3_report.json").read_bytes())
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url="http://localhost") as client:
-        response = await client.get("/api/runs/phase-a-schema3")
-        assert response.status_code == 200
-        saved = response.json()["report"]
-        assert saved["performance"]["performance_schema"] == 1
-        assert saved["observations"]["derived_recomputed"] is True
-        download = await client.get("/api/runs/phase-a-schema3/report.json")
-        assert download.status_code == 200
-        assert download.json()["performance"]["performance_schema"] == 1
 
 
 @pytest.mark.parametrize("identifier", ["gpu", "restart", "cold_start", "telemetry", "custom_telemetry"])
@@ -312,20 +225,17 @@ def test_unknown_required_check_with_requests_retains_comparison_path():
     assert baseline_check(compare_baseline(current, previous)).status == "pass"
 
 
-@pytest.mark.parametrize("kind", ["load", "capacity"])
-def test_optional_acceptance_points_do_not_create_a_baseline_regression(kind):
+def test_optional_acceptance_points_do_not_create_a_baseline_regression():
     from tests.test_load_test_baseline import arrival_report
-    from tests.test_traffic_reporting import traffic_report
-    previous = arrival_report() if kind == "load" else traffic_report("baseline")
+    previous = arrival_report()
     current = previous.model_copy(deep=True)
     for report in (current, previous):
         report.checks[0].required = False
-    field = "points" if kind == "load" else "traffic_stages"
-    current.checks[0].metrics[field][-1]["status"] = "fail"
+    current.checks[0].metrics["points"][-1]["status"] = "fail"
     result = compare_baseline(current, previous)
     assert baseline_check(result).status == "inconclusive"
     assert baseline_check(result).summary == "Nothing comparable between the runs."
-    assert ("load_test" if kind == "load" else "traffic_capacity") not in result.baseline["targets"][0]
+    assert "load_test" not in result.baseline["targets"][0]
     assert "collect at least" not in baseline_check(result).summary
 
 
@@ -390,20 +300,3 @@ def test_empty_comparison_summary_separates_excluded_metrics_with_a_period():
     assert result.baseline["targets"][0]["comparisons"]
 
 
-def test_schema_four_rebuilds_stored_performance_from_requests():
-    raw = json.loads("".join(_report_json_chunks(make_report(count=5))))
-    raw["schema_version"] = "4"
-    target = raw["performance"]["targets"][0]
-    row = target["summaries"][target["default_window"]]["metrics"]["response_latency"]
-    row.update(value=987654, reason="No eligible observations in this scope.")
-    saved = RunReport.model_validate(raw)
-    assert saved.schema_version == "5"
-    assert saved.conditions == raw["conditions"]
-    assert saved.observations["derived_recomputed"] is True
-    target = saved.performance["targets"][0]
-    assert target["summaries"][target["default_window"]]["metrics"]["response_latency"]["value"] != 987654
-    for summary in target["summaries"].values():
-        for row in summary["metrics"].values():
-            if row["value"] is None:
-                assert row["cause"] and row["cause"] != "unknown"
-                assert "No eligible observations" not in row["reason"]

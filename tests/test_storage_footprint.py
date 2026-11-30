@@ -72,7 +72,7 @@ def test_footprint_round_trip_preserves_models_api_and_failure_evidence(tmp_path
     assert not (directory / "report.html").exists()
 
 
-def test_cli_html_is_explicit_and_legacy_html_is_regenerated(tmp_path, capsys):
+def test_cli_html_is_explicit_and_stale_html_is_not_served(tmp_path, capsys):
     directory = tmp_path / "run"
     write_report(synthetic_report(10, 100, "failures"), directory)
     assert not (directory / "report.html").exists()
@@ -82,8 +82,6 @@ def test_cli_html_is_explicit_and_legacy_html_is_regenerated(tmp_path, capsys):
     output = tmp_path / "export.html"
     assert main(["report", str(directory), "--html", "--output", str(output)]) == 0
     assert "<strong>Answer correctness</strong>" in output.read_text()
-    assert main(["report", str(directory), "--html"]) == 0
-    assert output.read_bytes() == (directory / "report.html").read_bytes()
 
 
 @pytest.mark.parametrize("fallback", [False, True])
