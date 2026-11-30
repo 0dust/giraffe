@@ -504,3 +504,133 @@ def test_live_history_missing_evidence_is_unknown(field, value, mutated, code, s
     assert target["reasons"] == [text]
     assert target["reason_details"] == [{"code": code, "text": text, **({"side": side} if side else {})}]
     assert target["comparability"] == states.BASELINE_REASON_CODES[code]
+
+
+# Confirmed difference on one item beats missing evidence on another, whichever item comes first.
+def _phase_workload(phase, update):
+    def mutate(run):
+        ids = set(_recovery_user(run)[f"{phase}_request_ids"])
+        for record in run.requests:
+            if record.id in ids:
+                update(record.workload)
+    return mutate
+
+
+def _drop_phase_ids(phase):
+    def mutate(run):
+        del _recovery_user(run)[f"{phase}_request_ids"]
+    return mutate
+
+
+def _changed_hash(work):
+    work.update(matched_work_sha256="f" * 64)
+
+
+@pytest.mark.parametrize("current_mutations,baseline_mutations,code,side", [
+    ((), (), None, None),
+    ((_phase_workload("lighter", _changed_hash),), (), "user_delivery_differs", None),
+    ((_drop_phase_ids("control"),), (), "user_delivery_incomplete", "current"),
+    ((), (_drop_phase_ids("lighter"),), "user_delivery_incomplete", "baseline"),
+    ((_drop_phase_ids("control"), _phase_workload("lighter", _changed_hash)), (), "user_delivery_differs", None),
+    ((_phase_workload("control", _changed_hash), _drop_phase_ids("lighter")), (), "user_delivery_differs", None),
+    ((_phase_workload("lighter", _changed_hash),), (_drop_phase_ids("control"),), "user_delivery_differs", None),
+], ids=["match", "changed_only", "missing_current", "missing_baseline", "missing_first_changed_later",
+        "changed_first_missing_later", "missing_baseline_changed_current"])
+def test_recovery_confirmed_difference_beats_missing_phase(current_mutations, baseline_mutations, code, side):
+    current, previous = _recovery_report(), _recovery_report()
+    for mutations, run in ((current_mutations, current), (baseline_mutations, previous)):
+        for mutate in mutations:
+            mutate(run)
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    if code is None:
+        assert target["reasons"] == [] and target["comparability"] == "comparable"
+        return
+    assert target["reasons"] == [_RECOVERY]
+    assert target["reason_details"] == [{"code": code, "text": _RECOVERY, **({"side": side} if side else {})}]
+    assert target["comparability"] == states.BASELINE_REASON_CODES[code]
+
+
+@pytest.mark.parametrize("changes,code,side", [
+    ((), None, None),
+    ((("current", 0, "different-live-history"),), "user_delivery_differs", None),
+    ((("current", 1, None),), "user_delivery_incomplete", "current"),
+    ((("baseline", 0, None),), "user_delivery_incomplete", "baseline"),
+    ((("current", 0, "different-live-history"), ("current", 1, None)), "user_delivery_differs", None),
+    ((("current", 0, None), ("current", 1, "different-live-history")), "user_delivery_differs", None),
+    ((("baseline", 0, None), ("current", 1, "different-live-history")), "user_delivery_differs", None),
+], ids=["match", "changed_only", "missing_current", "missing_baseline", "changed_first_missing_later",
+        "missing_first_changed_later", "missing_baseline_changed_current"])
+def test_live_history_confirmed_difference_beats_missing_turn(changes, code, side):
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    for run, turn, value in changes:
+        for request in (current if run == "current" else previous).requests:
+            if request.workload["user_id"] == "user-05" and request.workload["turn_id"] == turn:
+                request.request_hash = value
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    if code is None:
+        assert target["reasons"] == [] and target["comparability"] == "comparable"
+        return
+    text = "Multi-user user-05 at 5 users: Observed work or live generated histories differ or lack evidence."
+    assert target["reasons"] == [text]
+    assert target["reason_details"] == [{"code": code, "text": text, **({"side": side} if side else {})}]
+    assert target["comparability"] == states.BASELINE_REASON_CODES[code]
+
+
+def test_live_history_unpositioned_turns_never_confirm_a_difference():
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    for run in (current, previous):
+        for request in run.requests:
+            if request.workload["user_id"] == "user-05" and request.workload["turn_id"] == 0:
+                request.workload["turn_id"] = None
+                if run is current:
+                    request.request_hash = "different-live-history"
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    text = "Multi-user user-05 at 5 users: Observed work or live generated histories differ or lack evidence."
+    assert target["reasons"] == [text]
+    assert target["reason_details"] == [{"code": "user_delivery_incomplete", "text": text}]
+    assert target["comparability"] == states.BASELINE_UNKNOWN
+
+
+@pytest.mark.parametrize("changes,code,side", [
+    ((), None, None),
+    ((("current", -1, "halve"),), "user_fairness_differs", None),
+    ((("current", 0, "drop"),), "user_fairness_unknown", "current"),
+    ((("baseline", -1, "drop"),), "user_fairness_unknown", "baseline"),
+    ((("current", 0, "drop"), ("current", -1, "halve")), "user_fairness_differs", None),
+    ((("current", 0, "halve"), ("current", -1, "drop")), "user_fairness_differs", None),
+    ((("baseline", 0, "drop"), ("current", -1, "halve")), "user_fairness_differs", None),
+], ids=["match", "changed_only", "missing_current", "missing_baseline", "missing_first_changed_later",
+        "changed_first_missing_later", "missing_baseline_changed_current"])
+def test_fairness_confirmed_difference_beats_missing_exposure(changes, code, side):
+    from giraffe.multi_user_metrics import summarize
+    from tests.test_multi_user_reporting import user_report
+
+    previous = user_report()
+    settings = previous.manifest["config"]["multi_user"]
+    settings["pass_criteria"]["max_throughput_ratio"] = 1.1
+    for request in previous.requests:
+        request.stream = True
+        request.answer_chunks = request.answer_reads = 3
+        request.last_output_ms = 90
+    source = previous.observations["targets"]["local"]["multi_user"]
+    source["settings"] = settings
+    previous.checks[0].metrics["multi_user"] = summarize(source, previous.requests)
+    current = previous.model_copy(deep=True)
+    for run, index, change in changes:
+        users = (current if run == "current" else previous).checks[0].metrics["multi_user"]["windows"][0]["fairness"]["users"]
+        sample = users[index]
+        sample["active_exposure_ms"] = None if change == "drop" else sample["active_exposure_ms"] / 2
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    if code is None:
+        assert target["reasons"] == [] and target["comparability"] == "comparable"
+        return
+    text = "Multi-user fairness at 5 users: Observed fairness work or overlap differs or lacks evidence."
+    assert target["reasons"] == [text]
+    detail, = target["reason_details"]
+    assert detail["code"] == code
+    assert detail.get("side") == side
+    assert target["comparability"] == states.BASELINE_REASON_CODES[code]

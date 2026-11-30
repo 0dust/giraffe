@@ -928,18 +928,48 @@ def _uncached_input_work_changed(current, old, threshold):
     return _measured_token_work_changed(current, old, threshold, _uncached_input_tokens)
 
 
+def _live_position(record):
+    """A live turn's logical position, or None when it is not recorded validly."""
+    sequence, turn = (record.workload.get(key) for key in ("conversation_sequence", "turn_id"))
+    if type(sequence) is not int or sequence < 1 or type(turn) is not int or turn < 0:
+        return None
+    return sequence, turn
+
+
 def _live_history_recorded(records):
     """Whether every live turn retains the position, request hash and input tokens used to match it."""
     positions = set()
     for record in records:
         if record.intentional or record.workload.get("mode") != "live":
             continue
-        sequence, turn = (record.workload.get(key) for key in ("conversation_sequence", "turn_id"))
-        if (type(sequence) is not int or sequence < 1 or type(turn) is not int or turn < 0
-                or not record.request_hash or record.input_tokens is None or (sequence, turn) in positions):
+        position = _live_position(record)
+        if position is None or not record.request_hash or record.input_tokens is None or position in positions:
             return False
-        positions.add((sequence, turn))
+        positions.add(position)
     return True
+
+
+def _live_history_difference_confirmed(current, old, threshold):
+    """Whether a logical turn recorded on both runs has a different request hash or input size."""
+    histories = []
+    for records in (current, old):
+        history, repeated = {}, set()
+        for record in records:
+            if record.intentional or record.workload.get("mode") != "live":
+                continue
+            position = _live_position(record)
+            if position is None:
+                continue
+            if position in history:
+                repeated.add(position)
+            history[position] = record
+        histories.append({position: record for position, record in history.items() if position not in repeated
+                          and record.request_hash and record.input_tokens is not None})
+    latest, previous = histories
+    return any(latest[position].request_hash != previous[position].request_hash
+               or abs(latest[position].input_tokens - previous[position].input_tokens)*100
+               > previous[position].input_tokens*threshold
+               for position in latest.keys() & previous.keys())
 
 
 def _live_input_work_changed(current, old, threshold, *, compare_output=False):
@@ -1811,11 +1841,17 @@ def _matched_recovery_identity_complete(cohort):
 
 
 def _recovery_work_difference(current, old, current_records, old_records, threshold):
-    """None when recovery work matches; else (known, side) for the first phase that does not.
+    """None when recovery work matches; else (known, side).
 
-    ``known`` is true only when both runs retain the phase's records and matched
-    identities, so the difference is observed rather than missing evidence.
+    ``known`` is true when any phase shows a difference recorded on both runs.
+    Otherwise a phase lacking records or matched identities leaves the result
+    unknown, and ``side`` names the run(s) missing that evidence.
     """
+    recorded = [True, True]
+
+    def missing(*known):
+        recorded[:] = [was and bool(now) for was, now in zip(recorded, known)]
+
     for phase in _RECOVERY_WORK_PHASES:
         field = f"{phase}_request_ids"
         cohorts, retained = [], []
@@ -1824,17 +1860,22 @@ def _recovery_work_difference(current, old, current_records, old_records, thresh
             retained.append(bool(ids) and all(rid in records for rid in ids))
             cohorts.append([records[rid] for rid in ids if rid in records])
         if not all(retained):
-            return False, _missing_side(*retained)
+            missing(*retained)
+            continue
         identified = [_matched_recovery_identity_complete(cohort) for cohort in cohorts]
         if not all(identified):
-            return False, _missing_side(*identified)
+            missing(*identified)
+            continue
         if _user_token_work_changed(*cohorts, threshold) or _matched_recovery_work_changed(*cohorts, threshold):
             identities = [Counter((record.workload["matched_work_sequence"], record.workload["matched_work_sha256"])
                                   for record in cohort) for cohort in cohorts]
             if identities[0] != identities[1]:
                 return True, None  # Both runs attest different matched work.
-            return _user_work_evidence(*cohorts, threshold)
-    return None
+            known, side = _user_work_evidence(*cohorts, threshold)
+            if known:
+                return True, None
+            missing(side == "baseline", side == "current")  # No side: neither run has the evidence.
+    return None if all(recorded) else (False, _missing_side(*recorded))
 
 
 def _token_work_measures(records, *, compare_visible=True):
@@ -1890,6 +1931,10 @@ def _compare_user_fairness(current, previous, current_records, old_records, *, d
     if not all(known) or len(compared) < 2:
         code, side = "user_fairness_unknown", _missing_side(*known)
     evidence = []
+    # A user whose work differs on both runs outweighs another user's missing
+    # evidence, so missing evidence only marks the verdict unknown once every
+    # compared user has been checked.
+    recorded = [True, True]
     if comparable:
         latest_users, old_users = ({user["user_id"]: user for user in window["users"]}
                                    for window in (current, previous))
@@ -1898,11 +1943,12 @@ def _compare_user_fairness(current, previous, current_records, old_records, *, d
         for user_id in sorted(compared):
             latest_sample, old_sample = latest_samples.get(user_id, {}), old_samples.get(user_id, {})
             latest_exposure, old_exposure = (sample.get("active_exposure_ms") for sample in (latest_sample, old_sample))
-            if (not latest_exposure or not old_exposure
-                    or abs(latest_exposure - old_exposure)*100 > min(latest_exposure, old_exposure)*tolerance):
+            if not latest_exposure or not old_exposure:
                 comparable = False
-                if not latest_exposure or not old_exposure:
-                    code, side = "user_fairness_unknown", _missing_side(bool(latest_exposure), bool(old_exposure))
+                recorded = [recorded[0] and bool(latest_exposure), recorded[1] and bool(old_exposure)]
+                continue
+            if abs(latest_exposure - old_exposure)*100 > min(latest_exposure, old_exposure)*tolerance:
+                comparable, recorded = False, [True, True]
                 break
             cohorts, delivery_cohorts, coverage = [], [], []
             for window, user, records, sample in (
@@ -1922,16 +1968,21 @@ def _compare_user_fairness(current, previous, current_records, old_records, *, d
                 delivery_cohorts.append(delivery)
             if not all(coverage):
                 comparable = False
-                code, side = "user_fairness_unknown", _missing_side(*coverage)
-                break
+                recorded = [was and now for was, now in zip(recorded, coverage)]
+                continue
             if (latest_users[user_id]["profile"] != old_users[user_id]["profile"]
                     or any(_load_work_comparison(*cohorts)) or _live_input_work_changed(*cohorts, tolerance)
                     or _user_token_work_changed(*cohorts, tolerance)):
                 comparable = False
-                known, side = _user_work_evidence(*cohorts, tolerance)
-                code = "user_fairness_differs" if known else "user_fairness_unknown"
-                break
+                known, work_side = _user_work_evidence(*cohorts, tolerance)
+                if known:
+                    recorded = [True, True]
+                    break
+                recorded = [recorded[0] and work_side == "baseline", recorded[1] and work_side == "current"]
+                continue
             evidence.extend(record.id for record in delivery_cohorts[0])
+        if not all(recorded):
+            code, side = "user_fairness_unknown", _missing_side(*recorded)
 
     scenario, population = current["scenario"], current["population"]
     role = {"role": current["role"]} if recovery else {}
@@ -2082,7 +2133,9 @@ def _compare_user_delivery(report, baseline, target, reasons, threshold, slot_ch
                 side = _missing_side(bool(comparable_work[0]), bool(comparable_work[1]))
             elif live_work_reason:
                 recorded = [_live_history_recorded(cohort) for cohort in comparable_work]
-                known, side = ((False, _missing_side(*recorded)) if not all(recorded)
+                # A turn that differs on both runs outweighs another turn's missing evidence.
+                known, side = ((True, None) if _live_history_difference_confirmed(*comparable_work, threshold)
+                               else (False, _missing_side(*recorded)) if not all(recorded)
                                else _user_work_evidence(*comparable_work, threshold))
                 code = "user_delivery_differs" if known else "user_delivery_incomplete"
             elif delivery_scenario_reason:

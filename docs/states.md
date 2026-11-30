@@ -53,6 +53,15 @@ Codes ending in `_differs` require evidence recorded on both sides; when one
 run lacks or has invalid evidence the matching `_unknown`, `_missing` or
 `_incomplete` code is used, with `side` naming the run that lacks it
 (judged from the saved manifests, before defaults are filled in).
+When several items (turns, users, requests, recovery phases) are compared, a
+difference confirmed on both runs for any item wins over missing evidence on
+another: the code is `_differs`. Only with no confirmed difference does missing
+evidence give the `_unknown` or `_incomplete` code.
+Limitation: some delivery, fairness and load-point comparisons inherited from the
+comparison logic do not yet separate missing per-request evidence (request hash,
+recorded stream flags, output tokens) from changed work; there the verdict is
+`not_comparable`, matching the existing "differs" reason text. Tracked in
+[issue #244](https://github.com/0dust/giraffe/issues/244).
 The report uses the worst target verdict:
 `not_comparable` > `unknown` > `comparable` (empty targets are `comparable`).
 In gateway-access-only comparisons, `reasons` and `comparability` cover only
