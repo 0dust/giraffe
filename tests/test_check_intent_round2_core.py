@@ -1,6 +1,7 @@
 """Round-two evidence regressions; transport tests use no local sockets."""
 
 import asyncio
+import contextlib
 import json
 import random
 import time
@@ -366,10 +367,20 @@ async def test_v2_socket_free_server_release_precedes_client_cleanup(monkeypatch
     from giraffe.client import LLMClient
     from tests.test_check_intent_core import _HTTPX_CLIENT
     slot = asyncio.Semaphore(1 if serial else 4)
+    # Concurrent streams finish only 4 ms after all 4 have emitted output (bounded wait so a
+    # client that caps concurrency below 4 fails the peak assertion instead of hanging).
+    opened, all_open = 0, asyncio.Event()
     class Stream(httpx.AsyncByteStream):
         async def __aiter__(self):
+            nonlocal opened
             yield ev("answer")
-            await asyncio.sleep(0 if serial else .004)
+            if not serial:
+                opened += 1
+                if opened == 4:
+                    all_open.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(all_open.wait(), 1)
+                await asyncio.sleep(.004)
             yield ev(finish="stop")
             slot.release()
             yield DONE
