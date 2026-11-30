@@ -85,6 +85,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock,
                              derived_run_metadata, update_metadata_if, run_lock, journal_intact, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
+                             ReportFacts, ReportUnreadableError,
                              _read as read_saved_metadata)
 from giraffe import storage as _storage
 
@@ -1621,7 +1622,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if meta.get("state") in states.RUN_OWNED_STATES and alive:
             return True
         # Cached per file revision: an unchanged (possibly huge) report is parsed once (C2).
-        saved = report_facts(directory / "report.json")
+        try:
+            saved = report_facts(directory / "report.json")
+        except ReportUnreadableError as error:
+            # Never replaced or downgraded on a failed read; the next sweep retries.
+            logger.warning("Could not read the report of %s (%s)", directory.name, type(error.__cause__).__name__)
+            return True
+        if saved is not None and not isinstance(saved, ReportFacts):
+            return False  # A complete report from another schema is never rewritten.
         now = _now()
 
         def derived(current, report=saved):
@@ -1685,6 +1693,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 # `giraffe report` published meanwhile, its report and journal stay.
                 published_here = publish_recovered_report(directory, recovered, max_run_storage=max_run_storage,
                                                           writer=write_report)
+            except ReportUnreadableError:
+                return True  # Nothing was written; not a failed attempt. The next sweep retries.
             except OSError as error:
                 if not getattr(error, "json_complete", False):
                     raise
@@ -1719,8 +1729,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return not outcome.get("terminal", False)
         if not published_here:
             # Another publisher won: adopt its report.json, exactly as for a saved report.
-            on_disk = report_facts(directory / "report.json")
-            commit_metadata(directory, meta, lambda current: derived(current, on_disk))
+            try:
+                on_disk = report_facts(directory / "report.json")
+            except ReportUnreadableError:
+                return True
+            if isinstance(on_disk, ReportFacts):
+                commit_metadata(directory, meta, lambda current: derived(current, on_disk))
             return False
         try:
             (directory / "summary.json").unlink(missing_ok=True)  # The rebuilt report supersedes it (F14).
@@ -2043,7 +2057,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # An intact journal outranks summary.json: recovery rebuilds the report (F14).
         if state == states.RUN_INTERRUPTED and journal_present and report_available is None:
             # A listing summary does not validate the full report accepted by recovery.
-            report_available = report_facts(directory / "report.json") is not None
+            # A report from another schema is complete, not recoverable; one that cannot
+            # be read now is never offered for replacement.
+            try:
+                report_available = report_facts(directory / "report.json") is not None
+            except ReportUnreadableError:
+                report_available = True
         return states.run_recoverable(state, journal_present, bool(report_available))
 
     @_gone_as_404
@@ -2067,11 +2086,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             # Show what the files imply before the sweep commits it; GET never writes.
             # The validated report fields are cached per file revision (C2): an unchanged
             # report is never streamed or parsed again for derivation, in any process.
-            facts = report_facts(report_path)
             try:
+                facts = report_facts(report_path)
                 # Liveness is gated by derivation itself, so every surface agrees (I1).
                 changes, remove = derived_metadata(directory, meta, report=facts) if (
-                    facts is not None or not report_path.is_file()) else ({}, ())
+                    isinstance(facts, ReportFacts) or not report_path.is_file()) else ({}, ())
             except OSError:
                 changes, remove = {}, ()
             if changes or remove:
@@ -2083,7 +2102,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         report_valid = False
         if summary_present and report_path.is_file() and not report_path.is_symlink():
             # A valid report.json outranks a stale summary.json, as in derivation (F14).
-            report_valid = report_facts(report_path) is not None
+            with contextlib.suppress(ReportUnreadableError):
+                report_valid = isinstance(report_facts(report_path), ReportFacts)
         if summary_present and not summary_path.is_symlink() and not report_valid:
             try:
                 summary = deepcopy(saved_summary(str(summary_path), *_file_revision(summary_path)))
@@ -2103,7 +2123,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     if persisted is not None and not listing:
                         # Detail semantics without the body: a schema-invalid report is
                         # unreadable exactly as a full parse finds it (cached per revision).
-                        persisted = deepcopy(persisted) if report_facts(report_path) is not None else None
+                        try:
+                            persisted = deepcopy(persisted) if report_facts(report_path) is not None else None
+                        except ReportUnreadableError:
+                            persisted = None
                     if persisted is None:
                         raise HTTPException(404, "Saved report is unreadable")
                     if "schema_version" in persisted and (schema := report_schema_error(persisted["schema_version"])):

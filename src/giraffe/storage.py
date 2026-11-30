@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
+from collections import Counter
 import contextlib
 import contextvars
 import errno
@@ -20,6 +20,8 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
+
+from pydantic import ValidationError
 
 try:
     import fcntl
@@ -262,27 +264,68 @@ def journal_intact(directory: Path | str) -> bool:
     try:
         info = os.stat(path, follow_symlinks=False)
     except OSError:
+        _journal_probes.discard(str(path))
         return False
     if not stat.S_ISREG(info.st_mode):
         return False
-    # Memoized per file identity: a journal with no usable line is scanned to EOF once,
+    # Memoized per file revision: a journal with no usable line is scanned to EOF once,
     # not on every listing, detail and sweep; any append changes size/mtime and re-probes.
-    key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-    with _journal_probe_lock:
-        if key in _journal_probe_cache:
-            _journal_probe_cache.move_to_end(key)
-            return _journal_probe_cache[key]
-    result = _probe_journal(path)
-    with _journal_probe_lock:
-        _journal_probe_cache[key] = result
-        while len(_journal_probe_cache) > _JOURNAL_PROBE_CACHE_SIZE:
-            _journal_probe_cache.popitem(last=False)
+    revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    result = _journal_probes.get(str(path), revision)
+    if result is _MISSING:
+        result = _probe_journal(path)
+        _journal_probes.put(str(path), revision, result)
     return result
 
 
-_journal_probe_cache: "OrderedDict[tuple, bool]" = OrderedDict()
-_journal_probe_lock = threading.Lock()
-_JOURNAL_PROBE_CACHE_SIZE = 1024
+_MISSING = object()
+
+
+class _RevisionCache:
+    """One entry per file path, replaced when that file's revision changes.
+
+    Bounded by the files still on disk, not by a constant smaller than the run history
+    (an LRU smaller than the history evicts every entry before a sweep reaches it): an
+    entry goes when its file is found missing, and entries whose file vanished are
+    pruned each time the cache doubles past its last pruned size.
+    """
+
+    def __init__(self):
+        self._entries: dict[str, tuple[tuple, Any]] = {}
+        self._lock = threading.Lock()
+        self._prune_at = 256
+
+    def get(self, path: str, revision: tuple):
+        with self._lock:
+            entry = self._entries.get(path)
+        return entry[1] if entry is not None and entry[0] == revision else _MISSING
+
+    def put(self, path: str, revision: tuple, value) -> None:
+        with self._lock:
+            self._entries[path] = (revision, value)
+            if len(self._entries) <= self._prune_at:
+                return
+            paths = list(self._entries)
+        gone = [item for item in paths if not os.path.lexists(item)]
+        with self._lock:
+            for item in gone:
+                self._entries.pop(item, None)
+            self._prune_at = max(256, 2 * len(self._entries))
+
+    def discard(self, path: str) -> None:
+        with self._lock:
+            self._entries.pop(path, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._prune_at = 256
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+_journal_probes = _RevisionCache()
 
 
 def _probe_journal(path: Path) -> bool:
@@ -406,10 +449,17 @@ def _valid_report(path: Path) -> "models.RunReport | None":
         return None
 
 
-REPORT_FACTS_ENTRIES = 512
-_report_facts_entries: "OrderedDict[tuple, ReportFacts | None]" = OrderedDict()
+_report_facts_cache = _RevisionCache()
 _report_facts_inflight: dict[tuple, threading.Event] = {}
 _report_facts_guard = threading.Lock()
+
+
+class ReportUnreadableError(OSError):
+    """report.json exists but could not be read now (EIO, EACCES, EMFILE, ...).
+
+    Transient: never cached, never a reason to replace the report or downgrade the
+    run's state. Callers leave everything as it is and retry on the next sweep or request.
+    """
 
 
 class ReportFacts:
@@ -439,51 +489,88 @@ class ReportFacts:
         return observations
 
 
+class ForeignReport:
+    """A complete report.json saved under another schema (``models.report_schema_error``).
+
+    Never migrated, rewritten, recovered over or derived from: like the web's HTTP 410,
+    it is complete and not recoverable, and the run's metadata is left as it is.
+    """
+
+    __slots__ = ("message",)
+
+    def __init__(self, message: str):
+        self.message = message
+
+
 def _report_facts_clear() -> None:
-    with _report_facts_guard:
-        _report_facts_entries.clear()
+    _report_facts_cache.clear()
 
 
-def report_facts(path: Path | str) -> ReportFacts | None:
-    """Validated facts of ``path`` (a report.json), or None when it is missing or invalid.
+def _parse_report_facts(descriptor: int) -> "ReportFacts | ForeignReport | None":
+    try:
+        with os.fdopen(os.dup(descriptor), encoding="utf-8") as stream:
+            text = stream.read()
+    except UnicodeDecodeError:
+        return None
+    except OSError as error:
+        raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
+    try:
+        return ReportFacts(models.RunReport.model_validate_json(text))
+    except ValidationError as error:
+        schema = next((item["msg"] for item in error.errors(include_url=False) if item["type"] == "report_schema"), None)
+        return ForeignReport(schema) if schema is not None else None
+    except ValueError:
+        return None
 
-    Keyed by file revision (dev, ino, size, mtime_ns) taken from the open descriptor,
-    so the parsed bytes and the key always belong to one file; a bounded, thread-safe
-    LRU, and concurrent callers of one revision share a single parse. A vanished file
-    or directory is simply None.
+
+def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
+    """What ``path`` (a report.json) holds, for deciding whether a report is published.
+
+    - ``ReportFacts``: a valid report (published, complete).
+    - ``ForeignReport``: a report from another schema (published, complete, never
+      replaced or derived from).
+    - None: no report, or a corrupt/partial/invalid one (recovery may replace it).
+    - raises ``ReportUnreadableError``: it exists but could not be read now; nothing
+      is cached, so the next call retries.
+
+    So ``is not None`` means "a complete report is published". Cached per path and
+    file revision (dev, ino, size, mtime_ns) taken from the open descriptor, one entry
+    per path; concurrent callers of one revision share a single parse.
     """
     path = Path(path)
     try:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
-        return None  # missing, a symlink (ELOOP) or not a directory
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR):
+            _report_facts_cache.discard(str(path))
+            return None
+        if error.errno == errno.ELOOP:
+            return None  # a symlink is never a published report
+        raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
     try:
-        info = os.fstat(descriptor)
+        try:
+            info = os.fstat(descriptor)
+        except OSError as error:
+            raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
         if not stat.S_ISREG(info.st_mode):
             return None
-        key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        key = (str(path), revision)
         while True:
+            facts = _report_facts_cache.get(str(path), revision)
+            if facts is not _MISSING:
+                return facts
             with _report_facts_guard:
-                if key in _report_facts_entries:
-                    _report_facts_entries.move_to_end(key)
-                    return _report_facts_entries[key]
                 pending = _report_facts_inflight.get(key)
                 if pending is None:
                     pending = _report_facts_inflight[key] = threading.Event()
                     break
             pending.wait()
-        facts = None
         try:
-            with os.fdopen(os.dup(descriptor), encoding="utf-8") as stream:
-                facts = ReportFacts(models.RunReport.model_validate_json(stream.read()))
-        except (OSError, ValueError):
-            facts = None
+            facts = _parse_report_facts(descriptor)
+            _report_facts_cache.put(str(path), revision, facts)
         finally:
             with _report_facts_guard:
-                _report_facts_entries[key] = facts
-                _report_facts_entries.move_to_end(key)
-                while len(_report_facts_entries) > REPORT_FACTS_ENTRIES:
-                    _report_facts_entries.popitem(last=False)
                 _report_facts_inflight.pop(key, None)
             pending.set()
         return facts
@@ -499,11 +586,12 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
     """The single publisher of a report rebuilt from evidence.jsonl (web sweep, ``giraffe report``).
 
     Under the run's cross-process lock it re-checks, immediately before writing, that no
-    valid report.json is published; if one is (another process recovered the same run
+    complete report.json (valid, or from another schema) is published; if one is (another process recovered the same run
     after this caller read the journal), it backs off without touching report.json or
     the journal and returns False. Otherwise it writes report.json (removing the journal
     unless ``preserve_evidence``) and returns True. Never recreates a deleted directory.
-    ``writer`` defaults to ``reporting.write_report``.
+    ``writer`` defaults to ``reporting.write_report``. Raises ``ReportUnreadableError``
+    (touching nothing) when report.json exists but cannot be read now.
     """
     if writer is None:
         from .reporting import write_report as writer
@@ -530,7 +618,12 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             or directory.is_symlink() or not directory.is_dir()):
         return meta, {}, ()
     if report is None:
-        report = report_facts(directory / "report.json")
+        try:
+            report = report_facts(directory / "report.json")
+        except ReportUnreadableError:
+            return meta, {}, ()  # no change until it can be read
+    if isinstance(report, ForeignReport):
+        return meta, {}, ()  # a complete report from another schema is never derived from
     summary_path = directory / "summary.json"
     summary = (_read(summary_path) or None) if summary_path.is_file() else None
     journal = journal_intact(directory)
@@ -570,7 +663,13 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
     if is_baseline_path(directory) or directory.is_symlink() or not directory.is_dir():
         return None
     if report is None:
-        report = report_facts(directory / "report.json")
+        try:
+            report = report_facts(directory / "report.json")
+        except ReportUnreadableError as error:
+            logger.warning("Not reconciling %s: %s", directory.name, error)
+            return None
+    if isinstance(report, ForeignReport):
+        return None  # complete under another schema: its metadata and summary.json stay
     if report is not None:
         try:
             (directory / "summary.json").unlink(missing_ok=True)

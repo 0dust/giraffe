@@ -408,7 +408,16 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
         from giraffe.storage import is_baseline_path, journal_intact
 
         if not path.is_dir() or is_baseline_path(path) or not journal_intact(path):
-            if path.is_dir():
+            if path.is_dir() and not is_baseline_path(path):
+                # A publisher renames report.json in before removing the journal, so a
+                # journal gone after the first read may mean the report is now there.
+                try:
+                    report = load_report(path)
+                except FileNotFoundError:
+                    pass
+                else:
+                    _defer(deferred, _reconcile, path, report)
+                    return report
                 try:
                     _reconcile(path)  # e.g. a summary.json run left running (R-e)
                 except OSError:
