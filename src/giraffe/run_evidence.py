@@ -84,6 +84,20 @@ def stop_ends_phase(stop, phase):
     return bool(stop and phase in STOP_PHASES[stop[0]])
 
 
+def judging_stop_cause(report, target, stop):
+    """What ended judging for ``target``: the run's latched stop when it ends judging,
+    otherwise a memory guardrail recorded as interrupting this target's checks.
+
+    The latched stop still owns run status; this only explains unjudged replies.
+    """
+    if stop_ends_phase(stop, "judging"):
+        return stop
+    interrupted = (report.observations.get("resources") or {}).get("memory_interrupted_checks") or []
+    if any(isinstance(item, dict) and (target is None or item.get("target") == target) for item in interrupted):
+        return "memory", _STOP_MESSAGES["memory"]
+    return None
+
+
 def cancelled_by_stop(record):
     # The runner's recorded flag is canonical, including imported probe records
     # whose termination reason was not retained. Traffic shares this vocabulary.
@@ -116,9 +130,10 @@ def request_phase_end_ms(report, target):
 class RunEvidence:
     stop: tuple | None
     scoring: tuple
+    judging_stop: tuple | None = None
 
     @classmethod
     def from_report(cls, report, target, good):
         from .scoring_facts import scoring_facts
-        return cls(run_stop_cause(report, target), tuple(
-            scoring_facts(record) for record in good))
+        stop = run_stop_cause(report, target)
+        return cls(stop, tuple(scoring_facts(record) for record in good), judging_stop_cause(report, target, stop))

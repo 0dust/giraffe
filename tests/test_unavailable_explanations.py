@@ -1107,6 +1107,24 @@ def test_judging_stop_attribution_respects_phase(stop, limits, expected, mixed):
         assert 'judging was pending or cancelled' in row['reason']
 
 
+@pytest.mark.parametrize('kind,abort,limits', [
+    ('duration', states.STOP_MAX_DURATION, ['max_duration_seconds']),  # deadline latched first, memory hit judging
+    ('memory', None, []),  # memory-only control
+])
+def test_memory_interrupted_judging_explains_unjudged_replies(kind, abort, limits):
+    r = scoring_record(judgement=None, score_message='AI judgment pending.')
+    value = report([r], config={'targets': [{'name': 't'}], 'checks': ['correctness']},
+                   abort_reason=abort, limits_reached=limits,
+                   observations={'stop_cause': {'kind': kind, 'text': 'x', 'scope': None},
+                                 'resources': {'memory_limit_reached': True, 'memory_limit_stopped_run': True,
+                                               'memory_interrupted_checks': [{'target': 't', 'id': 'correctness'}]}})
+    from giraffe.stop_cause import stop_kind_of
+    assert stop_kind_of(value) == kind  # the first latched cause still owns run status
+    row = summary(value)['metrics']['correctness']
+    assert 'memory limit' in row['reason'] and 'pending or cancelled' not in row['reason']
+    assert row['action'] == 'Raise the memory limit or reduce concurrency, then rerun.'
+
+
 def test_target_abort_does_not_affect_other_target_windows():
     value = report([record('a', target='A', status='cancelled', valid=False,
                            termination_reason='endpoint_unresponsive'), record('b', target='B')],
