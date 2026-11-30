@@ -17,7 +17,6 @@ def test_first_run_goals_sizes_and_confirmed_live_plan():
         pytest.skip("Node is needed to exercise browser setup behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     script = rf"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -133,7 +132,6 @@ def test_setup_presets_render_one_control_per_value_and_keep_real_form_state(cap
         pytest.skip("Node is needed to exercise browser setup behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     config = RunConfig(targets=[{"name": "local", "url": "http://localhost/v1", "model": "test"}],
                        checks=["access", "correctness"], prefix={"repeats": 7},
                        request_pack={"version": 1, "cases": [{"fixture_id": "saved",
@@ -306,7 +304,6 @@ def test_field_help_preserves_labels_and_escapes_details():
         pytest.skip("Node is needed to execute browser configuration behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     script = f"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -613,31 +610,30 @@ def test_form_inheritance_and_capacity_comparison_rendering():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser configuration behavior")
-    static = Path(__file__).parents[1] / "src/giraffe/static"
-    script = rf"""
+    script = r"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const {{loadApp}}=await import(process.env.GIRAFFE_TEST_APP_VM);
-const elements={{}};
-for(const [name,value] of Object.entries({{
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const elements={};
+for(const [name,value] of Object.entries({
   context_limit:4096,concurrency:8,max_requests:160,max_duration_seconds:300,
   request_timeout_seconds:30,max_output_tokens:128,limit_latency_ms:2000,
   test_correctness_samples:9,test_correctness_concurrency:4,
   test_capacity_limit_latency_ms:1000,test_capacity_limit_first_output_ms:500,
-}})) elements[name]={{value:String(value),dataset:{{inherited:'true'}}}};
+})) elements[name]={value:String(value),dataset:{inherited:'true'}};
 elements.test_correctness_samples.dataset.inherited='false';
 elements.test_capacity_limit_first_output_ms.dataset.inherited='false';
-const form={{elements}};
-const context={{structuredClone,elements,assert,
-  document:{{querySelector:()=>form,addEventListener:()=>{{}}}},
-  window:{{addEventListener:()=>{{}}}}}};
+const form={elements};
+const context={structuredClone,elements,assert,
+  document:{querySelector:()=>form,addEventListener:()=>{}},
+  window:{addEventListener:()=>{}}};
 (await loadApp(context)).run(`
-state.config={{samples:6,default_concurrency:3,concurrency:4,limits:{{latency_ms:1000,first_output_ms:null}}}};
-state.bootstrap={{checks:[
-  {{id:'correctness',option_fields:['samples','concurrency'],limit_fields:[],defaults:{{}}}},
-  {{id:'capacity',option_fields:[],limit_fields:['latency_ms','first_output_ms'],defaults:{{}}}}
-]}};
+state.config={samples:6,default_concurrency:3,concurrency:4,limits:{latency_ms:1000,first_output_ms:null}};
+state.bootstrap={checks:[
+  {id:'correctness',option_fields:['samples','concurrency'],limit_fields:[],defaults:{}},
+  {id:'capacity',option_fields:[],limit_fields:['latency_ms','first_output_ms'],defaults:{}}
+]};
 refreshInheritedFields('correctness',true);
 refreshInheritedFields('capacity',true);
 assert.equal(elements.test_correctness_samples.value,'9');
@@ -648,31 +644,31 @@ refreshInheritedFields('correctness');
 assert.equal(elements.test_correctness_samples.value,6);
 assert.equal(elements.test_correctness_samples.dataset.inherited,'true');
 // A capacity-only comparison has stage evidence, not an empty metric table.
-const target={{target:'local',status:'pass',comparisons:[],
+const target={target:'local',status:'pass',comparisons:[],
   summary:'No material regression detected in 0 comparable metrics.',
-  traffic_capacity:{{status:'pass',reason:'Both rates remained acceptable.',
-    stages:[{{rate_rps:10,status:'pass'}},{{rate_rps:20,status:'pass'}}]}}}};
-const report={{checks:[],baseline:{{run_id:'before',status:'pass',targets:[target]}}}};
+  traffic_capacity:{status:'pass',reason:'Both rates remained acceptable.',
+    stages:[{rate_rps:10,status:'pass'},{rate_rps:20,status:'pass'}]}};
+const report={checks:[],baseline:{run_id:'before',status:'pass',targets:[target]}};
 runViewState.comparisonFilter='all';
 let markup=renderComparison(report);
 assert.match(markup,/Tested arrival capacity/);
 assert(markup.includes('10 req/s'));assert(markup.includes('20 req/s'));
 assert.match(markup,/Both rates remained acceptable/);
 assert.doesNotMatch(markup,/0 recorded metric comparisons|0 comparable metrics|No metric rows|id="comparison-outcome"|comparison-values/);
-target.comparisons.push({{check:'correctness',metric:'error_rate',status:'pass'}});
+target.comparisons.push({check:'correctness',metric:'error_rate',status:'pass'});
 markup=renderComparison(report);
 assert.match(markup,/comparison-filters/);
 assert.match(markup,/1 measurements · 0 with warnings/);
 assert.match(markup,/data-comparison-group="correctness"/);
-target.configuration_diff={{confounded:true,changed_fields:['runtime.version']}};
-target.telemetry={{coverage:'partial'}};
+target.configuration_diff={confounded:true,changed_fields:['runtime.version']};
+target.telemetry={coverage:'partial'};
 markup=renderComparison(report);
 assert.match(markup,/runtime.version/);assert.match(markup,/Confounded experiment/);
 assert.match(markup,/partial/);
 assert.match(markup,/Deployment and comparison details/);
 assert.match(markup,/Tested arrival capacity/);
-state.detail={{id:'run-one'}};
-const configMarkup=renderConfig({{manifest:{{config:{{}}}},observations:{{targets:{{local:{{deployment:{{runtime:'vllm'}},serving_telemetry:{{coverage:'partial'}}}}}}}}}});
+state.detail={id:'run-one'};
+const configMarkup=renderConfig({manifest:{config:{}},observations:{targets:{local:{deployment:{runtime:'vllm'},serving_telemetry:{coverage:'partial'}}}}});
 assert.match(configMarkup,/Deployment and serving observations/);
 assert.match(configMarkup,/reproduction.json/);assert.match(configMarkup,/config.json/);
 `);
@@ -686,7 +682,6 @@ def test_compact_test_editors_preserve_drafts_and_reveal_invalid_fields():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser configuration behavior")
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     script = rf"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -829,7 +824,6 @@ def test_form_json_views_validate_one_snapshot_and_preserve_unapplied_drafts():
         pytest.skip("Node is needed to execute browser configuration behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     script = rf"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1433,7 +1427,6 @@ def test_cancellation_ui_renders_independent_verdicts(server_status, answer_stat
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser rendering")
-    app = Path(__file__).parents[1] / "src/giraffe/static/app.js"
     outcomes = {
         "server_stopped": {"title": "Cancellation — verify server stopped", "status": server_status,
                            "summary": "Native evidence only", "verified": 3, "attempted": 3},

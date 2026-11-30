@@ -162,6 +162,10 @@ async def test_saved_launch_evidence_controls_deployment_summary(tmp_path, mode)
     launch_comparison = diff["launch_comparison"]
     assert launch_comparison["status"] == ("unverified" if redacted else "not_requested")
     warnings = launch_comparison["warnings"]
+    if redacted:
+        assert any("redacted" in warning for warning in warnings)
+    else:
+        assert not warnings
 
 
 @pytest.mark.parametrize(("intended", "confounded"), [(FIELDS[-1], True), (FIELDS, False)])

@@ -28,7 +28,7 @@ from giraffe.reporting import write_comparison_report, write_report
 from giraffe.storage import apply_cleanup
 from giraffe.web import create_app
 from tests.test_report_export import page_payload
-from tests.test_ci_cli import interrupted_cli_run  # noqa: F401 (fixture)
+from tests.test_ci_cli import interrupted_cli_run
 from tests.test_report_write_failures import tiny_report
 
 
@@ -677,10 +677,10 @@ def test_every_report_writer_waits_for_the_folder_lock_of_another_process(tmp_pa
         assert is_current(directory)
 
 
-def test_recovery_waits_for_the_folder_lock_of_another_process(interrupted_cli_run, capsys):
+def test_recovery_waits_for_the_folder_lock_of_another_process(tmp_path, monkeypatch, capsys):
     from giraffe.cli import main
 
-    directory = interrupted_cli_run
+    directory = interrupted_cli_run.__wrapped__(tmp_path, monkeypatch)
 
     def not_saved_yet():
         assert not (directory / "report.json").exists()
