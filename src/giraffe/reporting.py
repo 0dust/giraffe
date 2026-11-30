@@ -37,7 +37,7 @@ from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _to
 from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
                      GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
-                     migrate_concurrent_load, migrate_run_limits, is_supported_schema, CURRENT_SCHEMA)
+                     is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
 from .storage import DEFAULT_LIMITS, format_size, fsync_directory, update_metadata, write_metadata
 from .workloads import WORKLOAD_CHECKS
@@ -116,8 +116,7 @@ def _uses_shared_request_options(config: dict, check: str) -> bool:
 
 def _comparison_config(value: dict) -> dict:
     """Normalize saved config I/O without changing the recorded workload identity."""
-    config, _ = migrate_run_limits(deepcopy(value))
-    config, _, _ = migrate_concurrent_load(config)
+    config = deepcopy(value)
     checks = config.get("checks")
     options = config.get("request_options")
     if (isinstance(checks, list) and "gateway_access" in checks

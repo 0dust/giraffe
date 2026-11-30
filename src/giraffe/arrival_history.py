@@ -40,10 +40,7 @@ def workload_keys(config):
 
 
 def measurements(report, target_name):
-    try:
-        config = RunConfig.model_validate(report.manifest.get("config", {}))
-    except ValueError:
-        return []
+    config = RunConfig.model_validate(report.manifest.get("config", {}))
     if "load" not in config.checks or config.restart_target:
         return []
     keys = workload_keys(config)

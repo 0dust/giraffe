@@ -201,7 +201,8 @@ def is_giraffe_run(directory: Path, meta: dict | None = None, report: dict | Non
     report = _fields(directory / "report.json") if report is None else report
     return (all(isinstance(report.get(key), str) and report[key]
                 for key in ("run_id", "started_at", "suite_version", "finished_at"))
-            and models.is_supported_schema(report.get("schema_version"))
+            # Reports from older schemas are still Giraffe runs; they can be cleaned up.
+            and not str(models.report_schema_error(report.get("schema_version"))).startswith("Unsupported")
             and isinstance(report.get("overall"), str)
             and report["overall"] in states.CHECK_STATUSES
             and isinstance(report.get("manifest"), dict))

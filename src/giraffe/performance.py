@@ -18,7 +18,6 @@ import re
 
 from . import states
 from .availability import action_commands, window_check_ids
-from .models import LOAD_CHECK_ALIASES
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
 
 PERFORMANCE_SCHEMA = 1
@@ -115,7 +114,7 @@ def completion_buckets(records, start_ms, end_ms):
             "partial_bucket_disclosure": "Final bucket uses its actual duration; counts are not requests/s."}
 
 
-_PERFORMANCE_CHECKS = {"load", "sessions", "multi_user", *LOAD_CHECK_ALIASES}
+_PERFORMANCE_CHECKS = {"load", "sessions", "multi_user"}
 
 _FORMER_CHECK_NAMES = {
     "access": ("Endpoint access",), "serving": ("Invalid responses",),
@@ -1118,7 +1117,7 @@ def _saved_commands(row) -> tuple[str, ...]:
     if "action_commands" in row:
         return tuple(row["action_commands"] or ())
     from .models import CHECK_NAMES
-    known = {*CHECK_NAMES, *LOAD_CHECK_ALIASES}
+    known = {*CHECK_NAMES}
     action = row.get("action")
     issued = [found for found in _CHECKS_COMMAND.findall(action or "")
               if set(found.removeprefix("--checks ").split(",")) <= known]
