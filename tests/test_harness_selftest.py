@@ -161,7 +161,7 @@ def test_stale_xml_is_a_crash_not_a_pass(tmp_path):
     python = fake_python(tmp_path, "exit 0\n")  # writes no xml
     code, rows = flake_rate.run_once(str(tmp_path), python, ["tests/test_a.py::test_x"], str(xml), os.getppid())
     assert code == 0
-    assert rows == [(f"{flake_rate.CRASH} tests/test_a.py::test_x", True)]
+    assert rows == [(f"{flake_rate.CRASH} tests/test_a.py::test_x", flake_rate.FAILED)]
 
 
 @pytest.mark.realtime(reason="drives the harness against a fake pytest subprocess it really waits for")
@@ -170,7 +170,7 @@ def test_crash_exit_is_a_failure_of_every_requested_id(tmp_path, code):
     python = fake_python(tmp_path, f"exit {code}\n")
     got, rows = flake_rate.run_once(str(tmp_path), python, ["a", "b"], str(tmp_path / "w.xml"), os.getppid())
     assert got == code
-    assert rows == [(f"{flake_rate.CRASH} a", True), (f"{flake_rate.CRASH} b", True)]
+    assert rows == [(f"{flake_rate.CRASH} a", flake_rate.FAILED), (f"{flake_rate.CRASH} b", flake_rate.FAILED)]
 
 
 @pytest.mark.realtime(reason="drives the harness against a fake pytest subprocess it really waits for")
@@ -220,6 +220,67 @@ def test_sigkill_of_harness_leaves_no_loop_spawning(tmp_path):
             os.killpg(harness.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+@pytest.mark.realtime(reason="interrupts a real harness process tree and waits for its children to exit")
+def test_ctrl_c_of_harness_reaps_the_pytest_process_group(tmp_path):
+    spawned, beats = tmp_path / "spawned", tmp_path / "beats"
+    # The fake pytest records its pid, then writes a heartbeat until it is killed.
+    python = fake_python(tmp_path, f'echo $$ >> "{spawned}"\nwhile :; do echo . >> "{beats}"; sleep 0.05; done\n')
+    harness = subprocess.Popen([sys.executable, str(ROOT / "scripts/flake_rate.py"), "--python", python,
+                                "--repo", str(tmp_path), "--iterations", "5", "--workers", "1", "--burners", "1",
+                                "--out", str(tmp_path / "o.json"), "x"], start_new_session=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 30
+        while not beats.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert beats.exists(), "harness never started a run"
+        os.killpg(harness.pid, signal.SIGINT)  # Ctrl+C reaches the terminal's foreground group
+        harness.wait(30)
+        (pid,) = [int(p) for p in spawned.read_text().split()]
+        assert not alive(pid), "the pytest child outlived Ctrl+C"
+        size = beats.stat().st_size
+        time.sleep(0.3)
+        assert beats.stat().st_size == size, "the pytest group kept writing after Ctrl+C"
+        out = subprocess.run(["pgrep", "-f", str(tmp_path)], capture_output=True, text=True).stdout.split()
+        assert out == [], f"processes left behind: {out}"
+    finally:
+        for pid in [harness.pid, *([int(p) for p in spawned.read_text().split()] if spawned.exists() else [])]:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+ALWAYS_SKIPPED = "import pytest\n\n\n@pytest.mark.skip(reason='always')\ndef test_s():\n    pass\n"
+
+
+@pytest.mark.realtime(reason="runs the harness against a real pytest subprocess")
+def test_flake_rate_counts_skips_apart_and_reports_the_shortfall(tmp_path, capsys):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_skip.py").write_text(ALWAYS_SKIPPED)
+    out = tmp_path / "o.json"
+    assert flake_rate.main(["--python", sys.executable, "--repo", str(tmp_path), "--iterations", "2",
+                            "--workers", "1", "--burners", "0", "--out", str(out), "tests/test_skip.py"]) == 1
+    report = json.loads(out.read_text())
+    assert report["rows"] == [{"test": "tests/test_skip.py::test_s", "runs": 2, "fails": 0, "skips": 2,
+                               "executions": 0}]
+    assert report["shortfalls"] == {"tests/test_skip.py::test_s": {"expected": 2, "actual": 0}}
+    assert "SHORTFALL tests/test_skip.py::test_s: expected 2, got 0" in capsys.readouterr().err
+
+
+@pytest.mark.realtime(reason="runs the harness against a real pytest subprocess")
+def test_sweep_counts_skips_apart_and_reports_missing_runs(tmp_path, capsys):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_skip.py").write_text(ALWAYS_SKIPPED)
+    out = tmp_path / "o.json"
+    assert schedule_sweep.main(["--python", sys.executable, "--repo", str(tmp_path), "--schedule-seeds", "2",
+                                "--jitter-seeds", "1", "--lanes", "1", "--out", str(out),
+                                "tests/test_skip.py"]) == 1
+    node = json.loads(out.read_text())["nodes"]["tests/test_skip.py::test_s"]
+    assert (node["runs"], node["skips"], node["kind"], node["failures"]) == (0, 2, "skipped", 0)
+    assert "MISSING tests/test_skip.py::test_s: 0/2 executed, 2 skipped" in capsys.readouterr().err
 
 
 # --- schedule_sweep -------------------------------------------------------------------------------

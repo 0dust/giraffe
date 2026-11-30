@@ -9,9 +9,11 @@ The JSON summary maps every node id to its executions, failing ``[schedule, jitt
 seed pairs, and a classification:
 ``pass`` (never failed), ``every-seed`` (failed at every pair with the same
 failure message), ``every-seed-varied`` (failed everywhere, messages differ) or
-``seed-dependent``. A lane that crashes (exit outside 0/1, or no junitxml) is a
+``seed-dependent``; ``skipped`` (never executed). A skipped case is not an
+execution: it is counted under ``skips`` and the node is reported as missing
+runs for that pair. A lane that crashes (exit outside 0/1, or no junitxml) is a
 failure of every requested id at that pair. Exit status is non-zero when any
-node failed or any lane crashed.
+node failed, any lane crashed, or any node has fewer executions than pairs.
 
 Example::
 
@@ -33,15 +35,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flake_rate import CRASH, node_id  # noqa: E402
+from flake_rate import CRASH, FAILED, SKIPPED, node_id, outcome  # noqa: E402
 
 SCHEDULE_ENV = "GIRAFFE_SCHEDULE_SEED"
 JITTER_ENV = "GIRAFFE_SIM_JITTER_SEED"
 
 
 def lane(repo: str, python: str, files: list[str], schedule: int, jitter: int, outdir: str,
-         timeout: float) -> list[tuple[str, str | None]]:
-    """[(nodeid, failure message or None)] for one seed pair."""
+         timeout: float) -> list[tuple[str, str, str | None]]:
+    """[(nodeid, outcome, failure message or None)] for one seed pair."""
     xml = os.path.join(outdir, f"s{schedule}-j{jitter}.xml")
     if os.path.exists(xml):
         os.unlink(xml)
@@ -56,31 +58,38 @@ def lane(repo: str, python: str, files: list[str], schedule: int, jitter: int, o
         os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
         code = -signal.SIGKILL
-    rows: list[tuple[str, str | None]] = []
+    rows: list[tuple[str, str, str | None]] = []
     if code in (0, 1):
         try:
             for case in ET.parse(xml).getroot().iter("testcase"):
                 bad = [c for c in case if c.tag in {"failure", "error"}]
                 message = (bad[0].get("message") or bad[0].tag).splitlines()[0][:200] if bad else None
-                rows.append((node_id(case, repo), message))
+                rows.append((node_id(case, repo), outcome(case), message))
         except (OSError, ET.ParseError):
             rows = []
     if not rows:
-        rows = [(f"{CRASH} {f}", f"lane exited {code} without a junitxml") for f in files]
+        rows = [(f"{CRASH} {f}", FAILED, f"lane exited {code} without a junitxml") for f in files]
     return rows
 
 
-def summarise(results: dict[str, list[tuple[int, int, str | None]]]) -> dict[str, dict]:
+def summarise(results: dict[str, list[tuple[int, int, str | None]]],
+              skips: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, dict]:
+    """``results``: executed (non-skipped) runs per node; ``skips``: skipped seed pairs per node."""
+    skips = skips or {}
     summary = {}
-    for node, runs in sorted(results.items()):
+    for node in sorted(set(results) | set(skips)):
+        runs = results.get(node, [])
         failing = [(s, j, m) for s, j, m in runs if m is not None]
-        if not failing:
+        if not runs:
+            kind = "skipped"
+        elif not failing:
             kind = "pass"
         elif len(failing) == len(runs):
             kind = "every-seed" if len({m for _, _, m in failing}) == 1 else "every-seed-varied"
         else:
             kind = "seed-dependent"
-        summary[node] = {"runs": len(runs), "failures": len(failing), "kind": kind,
+        summary[node] = {"runs": len(runs), "skips": len(skips.get(node, [])), "kind": kind,
+                         "failures": len(failing),
                          "failing_seeds": [[s, j] for s, j, _ in failing],
                          "messages": sorted({m for _, _, m in failing})}
     return summary
@@ -101,22 +110,26 @@ def main(argv: list[str] | None = None) -> int:
     python = args.python or os.path.join(repo, ".venv/bin/python")
     pairs = list(itertools.product(range(1, args.schedule_seeds + 1), range(1, args.jitter_seeds + 1)))
     results: dict[str, list[tuple[int, int, str | None]]] = {}
+    skips: dict[str, list[tuple[int, int]]] = {}
     with tempfile.TemporaryDirectory(prefix="sweep-") as outdir, ThreadPoolExecutor(args.lanes) as pool:
         futures = {pool.submit(lane, repo, python, args.files, s, j, outdir, args.lane_timeout): (s, j)
                    for s, j in pairs}
         for future, (s, j) in futures.items():
-            for node, message in future.result():
-                results.setdefault(node, []).append((s, j, message))
-    summary = summarise(results)
+            for node, result, message in future.result():
+                if result == SKIPPED:
+                    skips.setdefault(node, []).append((s, j))
+                else:
+                    results.setdefault(node, []).append((s, j, message))
+    summary = summarise(results, skips)
     with open(args.out, "w") as out:
         json.dump({"files": args.files, "pairs": [list(p) for p in pairs], "nodes": summary}, out, indent=1)
-    bad = {n: v for n, v in summary.items() if v["kind"] != "pass"}
+    bad = {n: v for n, v in summary.items() if v["kind"] not in ("pass", "skipped")}
     short = {n: v for n, v in summary.items() if v["runs"] != len(pairs)}
     print(f"{len(summary)} nodes x {len(pairs)} seed pairs, {len(bad)} failing, {len(short)} with missing runs")
     for node, v in sorted(bad.items()):
         print(f"{v['kind']:18s} {v['failures']}/{v['runs']}  {node}  seeds={v['failing_seeds'][:6]}")
     for node, v in sorted(short.items()):
-        print(f"MISSING {node}: {v['runs']}/{len(pairs)}", file=sys.stderr)
+        print(f"MISSING {node}: {v['runs']}/{len(pairs)} executed, {v['skips']} skipped", file=sys.stderr)
     return 1 if bad or short else 0
 
 
