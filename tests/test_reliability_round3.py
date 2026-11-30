@@ -4,7 +4,6 @@ import asyncio
 import json
 from pathlib import Path
 import time
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -20,6 +19,7 @@ from tests.test_scoring_reliability import fixture
 from tests.test_workload_reliability import MemoryEndpoint
 from tests.test_workloads import config as workload_config
 from tests.measurement_clock import MeasurementClock
+from tests.clock_helpers import patch_clock
 
 
 @pytest.mark.parametrize('status,valid,maximum,expected', [
@@ -70,7 +70,7 @@ async def test_recovery_absolute_only_pass_discloses_slowdown(monkeypatch, ratio
             return result
 
     # Keep asyncio's clock real while the paired sustained slots advance runner time.
-    monkeypatch.setattr(runner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    patch_clock(monkeypatch, monotonic=lambda: clock[0])
     monkeypatch.setattr(runner, 'LLMClient', Client)
     outcome = check(await runner.run_suite(config(checks=['recovery'],
         limits=Limits(min_samples=2, latency_ms=1000, recovery_max_ratio=ratio_limit))), 'recovery')

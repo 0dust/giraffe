@@ -19,6 +19,7 @@ from giraffe.models import CHECK_LIMIT_FIELDS, CHECK_OPTION_FIELDS, LoadSize, Lo
 from giraffe.planning import request_plan
 from giraffe.runner import _Run, run_suite
 from giraffe.web import _configuration_errors, create_app
+from tests.clock_helpers import seam_time
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -357,7 +358,6 @@ async def test_interference_alternates_and_triggers_after_chunks():
 
 @pytest.mark.parametrize("slowdown,limit,status", [(2, 1.5, "fail"), (1.1, 1.5, "pass"), (1.1, None, "inconclusive")])
 def test_interference_slowdown_scoring(slowdown, limit, status, monkeypatch):
-    from giraffe import runner
     from tests.virtual_clock import run_virtual
 
     # Slowdown now compares matched completion times in independent windows.
@@ -371,7 +371,7 @@ def test_interference_slowdown_scoring(slowdown, limit, status, monkeypatch):
     async def scenario():
         # Keep synthetic client timestamps and scheduling on the same clock.
         # Real wall-clock jitter must not change this scoring-only assertion.
-        monkeypatch.setattr("tests.test_concurrent_load.time", runner.time)
+        monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
         run, check, _, _ = await perform(c)
         p = point(check)
         rows = [r for r in run.records if r.load_point.get('point_id') == p['id']]
@@ -387,25 +387,32 @@ def test_interference_slowdown_scoring(slowdown, limit, status, monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-async def test_budget_cut_short_failures_precede_evidence_and_later_reservation():
-    c = configuration(max_requests=8, checks=['load','consistency'], consistency={'repetitions':2,'levels':[1],'shapes':['short'],'prompts_per_shape':2})
-    run, check, _, _ = await perform(c)
-    p = point(check)
-    assert p['request_allowance'] == 4 and p['reserved_later_requests'] == 4
-    assert run.remaining('local') == 4 and p['cut_short'] and check.status == 'inconclusive'
-    for kind in ('error', 'wrong', 'timing'):
+def test_budget_cut_short_failures_precede_evidence_and_later_reservation(monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    async def scenario():
+        # Synthetic client timestamps and the load scheduler share one virtual clock.
+        monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
+        c = configuration(max_requests=8, checks=['load','consistency'], consistency={'repetitions':2,'levels':[1],'shapes':['short'],'prompts_per_shape':2})
+        run, check, _, _ = await perform(c)
+        p = point(check)
+        assert p['request_allowance'] == 4 and p['reserved_later_requests'] == 4
+        assert run.remaining('local') == 4 and p['cut_short'] and check.status == 'inconclusive'
+        for kind in ('error', 'wrong', 'timing'):
+            g = copy.deepcopy(p['groups'][0])
+            if kind == 'error':
+                g['error_percent'] = 100
+            elif kind == 'wrong':
+                g.update(scored=1, correct=0, correct_percent=0)
+            else:
+                g['timing_violations'] = ['response']
+            assert score_group(c.load_test, p, g, [])['status'] == 'fail'
+        # Enough samples never erase a truncated sending window under issue 45.
         g = copy.deepcopy(p['groups'][0])
-        if kind == 'error':
-            g['error_percent'] = 100
-        elif kind == 'wrong':
-            g.update(scored=1, correct=0, correct_percent=0)
-        else:
-            g['timing_violations'] = ['response']
-        assert score_group(c.load_test, p, g, [])['status'] == 'fail'
-    # Enough samples never erase a truncated sending window under issue 45.
-    g = copy.deepcopy(p['groups'][0])
-    g['valid'] = 100
-    assert score_group(c.load_test, p, g, [])['status'] == 'inconclusive'
+        g['valid'] = 100
+        assert score_group(c.load_test, p, g, [])['status'] == 'inconclusive'
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('reported', [False, True])

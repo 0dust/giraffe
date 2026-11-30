@@ -14,10 +14,10 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import time
 
 import httpx
 
+from giraffe import clock
 from . import states
 
 PREPARATION_TIMEOUT_SECONDS = 10.0
@@ -215,7 +215,7 @@ async def ensure_tokenizers(config, *, include_server_metadata=True):
         name, source = target.tokenizer or "auto", "configured" if target.tokenizer else "automatic"
         automatic = name == "auto"
         if automatic:
-            started = time.monotonic()
+            started = clock.monotonic()
             try:
                 if discovery_remaining <= 0:
                     raise TimeoutError
@@ -225,7 +225,7 @@ async def ensure_tokenizers(config, *, include_server_metadata=True):
             except (TimeoutError, TokenizerUnavailable, ImportError):
                 name, source = BUILTIN, "builtin_fallback"
             finally:
-                discovery_remaining -= time.monotonic() - started
+                discovery_remaining -= clock.monotonic() - started
         if name == BUILTIN and source == "configured":
             source = "builtin"
         try:
@@ -300,7 +300,7 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
         _progress(run, target, scenario, "unavailable", reason=result["reason"])
         return result
     process = None
-    started = time.monotonic()
+    started = clock.monotonic()
     budgets = getattr(run, "_tokenizer_preparation_seconds", {})
     run._tokenizer_preparation_seconds = budgets
     remaining = TARGET_PREPARATION_TIMEOUT_SECONDS - budgets.get(target.name, 0)
@@ -391,8 +391,8 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             if process.returncode is None:
                 process.kill()
             await process.wait()
-        budgets[target.name] = budgets.get(target.name, 0) + time.monotonic() - started
-    result["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        budgets[target.name] = budgets.get(target.name, 0) + clock.monotonic() - started
+    result["elapsed_seconds"] = round(clock.monotonic() - started, 3)
     if builtin and result["status"] == "calibrated":
         result["reason"] = BUILTIN_NOTICE + (" " + result["reason"] if result["reason"] else "")
         result["encoding"] = BUILTIN_ENCODING

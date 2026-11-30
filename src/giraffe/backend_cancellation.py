@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from urllib.parse import urlsplit
 
+from giraffe import clock
 from giraffe.models import RequestRecord
 from giraffe.sglang_traces import TraceTail
 
@@ -153,7 +153,7 @@ async def exercise(run, target, client, fixtures) -> None:
             except (OSError, ValueError):
                 evidence["summary"] = "Ollama runner evidence became invalid."
                 break
-        started = time.time_ns()
+        started = clock.time_ns()
         record = await run.request(target, client, spec)
         if record is None:
             break
@@ -173,9 +173,9 @@ async def exercise(run, target, client, fixtures) -> None:
         if record.status == "cancelled" and record.client_cancelled_at_ns and record.server_request_id:
             probe["client_cancelled_at_ns"] = record.client_cancelled_at_ns
             probe["reason"] = "No sufficient matching runtime evidence arrived within the observation window."
-            deadline = min(run.deadline, time.monotonic() + options["trace_wait_seconds"])
+            deadline = min(run.deadline, clock.monotonic() + options["trace_wait_seconds"])
             native_rows = []
-            while time.monotonic() < deadline and not run.stop.is_set():
+            while clock.monotonic() < deadline and not run.stop.is_set():
                 try:
                     rows = tail.read()
                 except (OSError, ValueError):
@@ -208,7 +208,7 @@ async def exercise(run, target, client, fixtures) -> None:
                             "summary": "Runner capacity was released; native abort reason is unavailable."}
                     evidence["completed"] += 1
                     break
-                await asyncio.sleep(min(.1, max(0, deadline - time.monotonic())))
+                await asyncio.sleep(min(.1, max(0, deadline - clock.monotonic())))
         if runtime != "ollama":
             followup = await run.request(target, client, followup_spec)
         probe["followup_id"] = followup.id if followup else None

@@ -7,6 +7,7 @@ import json
 import inspect
 import os
 from pathlib import Path
+import signal
 import sys
 import threading
 import time
@@ -18,6 +19,11 @@ import pytest_asyncio
 from anyio._backends._asyncio import WorkerThread
 
 from giraffe import states
+try:
+    from tests import realtime_guard as _realtime_guard
+    from tests.realtime_guard import pytest_collection_modifyitems, realtime_guard  # noqa: F401  (hook + autouse guard)
+except ImportError:  # a copy of this conftest outside the repository (test_resource_guard probes)
+    _realtime_guard = None
 
 # An undeclared run-state write fails the test instead of logging a warning.
 states.STRICT_TRANSITIONS = True
@@ -151,6 +157,13 @@ _watchdog_output = None
 
 def pytest_configure(config):
     global _watchdog_output
+    if _realtime_guard is not None:
+        _realtime_guard.install()
+    # A shell starts background jobs with SIGINT ignored, and children inherit
+    # SIG_IGN through exec. Restore Python's normal handler so Ctrl-C tests see
+    # an interactive process however the suite was launched.
+    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     capture = config.pluginmanager.getplugin("capturemanager")
     with capture.global_and_fixture_disabled() if capture else nullcontext():
         _watchdog_output = os.fdopen(os.dup(sys.stderr.fileno()), "w")
@@ -248,3 +261,20 @@ def giraffe_web_client_auth(monkeypatch, web_auto_auth):
     monkeypatch.setattr(httpx.AsyncClient, "__init__", authenticated_init(httpx.AsyncClient.__init__))
 
     monkeypatch.setattr(TestClient, "__init__", authenticated_test_client)
+
+
+@pytest.fixture(autouse=True)
+def outbound_hook_leak_guard():
+    """A SimEndpoint (or any test) must not leave the outbound network hook behind."""
+    from giraffe import outbound
+    yield
+    leaked = outbound.network_backend
+    registry = {}
+    if "tests.sim_endpoint" in sys.modules:
+        registry = dict(sys.modules["tests.sim_endpoint"].NETWORK.endpoints)
+    outbound.network_backend = None
+    if "tests.sim_endpoint" in sys.modules:
+        sys.modules["tests.sim_endpoint"].NETWORK.endpoints.clear()
+    assert leaked is None and not registry, (
+        f"test leaked giraffe.outbound.network_backend={leaked!r} and/or SimEndpoint "
+        f"registrations {sorted(registry)}; enter SimEndpoint as a context manager")

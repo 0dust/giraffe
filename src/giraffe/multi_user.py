@@ -5,12 +5,12 @@ import asyncio
 import hashlib
 import json
 import random
-import time
 import uuid
 from collections import Counter
 from copy import deepcopy
 from fractions import Fraction
 
+from giraffe import clock
 from giraffe import concurrent_load
 from giraffe import states
 from giraffe.concurrent_load import OutputProgress, calibrate
@@ -105,13 +105,13 @@ def _window(level, phase, seconds, population):
 
 
 def _relative(run, now=None):
-    return ((time.monotonic() if now is None else now) - run.start) * 1000
+    return ((clock.monotonic() if now is None else now) - run.start) * 1000
 
 
 async def run_window(run, target, client, settings, load_settings, calibration, window, *,
                      sources_by_profile=None, prepared_inputs=None, sequences=None):
     """Close admission at the common cutoff; admitted work keeps its own timeout."""
-    start = time.monotonic()
+    start = clock.monotonic()
     intended_end = start + window["planned_duration_seconds"]
     cutoff = min(intended_end, run.deadline)
     window.update(start_ms=_relative(run, start), planned_end_ms=_relative(run, intended_end),
@@ -136,7 +136,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
         return [uid for uid, progress in active.items() if progress.first and not progress.finished]
 
     def expire_trigger_admissions():
-        if not trigger_waiters or closed or time.monotonic() >= cutoff:
+        if not trigger_waiters or closed or clock.monotonic() >= cutoff:
             return
         peers = trigger_peers() if window["role"] == "probe" else cancellation_peers()
         if not peers:
@@ -144,12 +144,12 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
                 user["pending_ready_ms"] = None
 
     async def wait_for_trigger(eligible_peers):
-        while not closed and time.monotonic() < cutoff:
+        while not closed and clock.monotonic() < cutoff:
             changed.clear()
             if eligible_peers():
                 return True
             try:
-                await asyncio.wait_for(changed.wait(), max(.0001, cutoff - time.monotonic()))
+                await asyncio.wait_for(changed.wait(), max(.0001, cutoff - clock.monotonic()))
             except TimeoutError:
                 break
         return False
@@ -161,7 +161,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
         closed = True
         admission_closed.set()
         changed.set()
-        end = min(time.monotonic(), cutoff)
+        end = min(clock.monotonic(), cutoff)
         window.update(end_ms=_relative(run, end), duration_seconds=max(0, end - start),
                       cut_short=end < intended_end, reason=reason)
         for user in window["users"]:
@@ -169,17 +169,17 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
                 user["pending_observed_ms"] = window["end_ms"]
 
     async def pause(seconds):
-        if closed or time.monotonic() >= cutoff:
+        if closed or clock.monotonic() >= cutoff:
             return False
         if seconds == 0:
             await asyncio.sleep(0)
         else:
             try:
-                async with asyncio.timeout(max(0, min(seconds, cutoff - time.monotonic()))):
+                async with asyncio.timeout(max(0, min(seconds, cutoff - clock.monotonic()))):
                     await admission_closed.wait()
             except TimeoutError:
                 pass
-        return not closed and time.monotonic() < cutoff
+        return not closed and clock.monotonic() < cutoff
 
     async def user_loop(user):
         user.update(activated_ms=_relative(run), stop_reason=None)
@@ -188,7 +188,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
 
         async def send(spec, finalize=None, *, nonce=None):
             nonlocal sequence
-            if closed or time.monotonic() >= cutoff:
+            if closed or clock.monotonic() >= cutoff:
                 return None
             sequence += 1
             spec.check_ids = ["multi_user"]
@@ -218,7 +218,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
 
             def check_admission():
                 nonlocal peers, trigger_expired
-                if closed or time.monotonic() >= cutoff:
+                if closed or clock.monotonic() >= cutoff:
                     return False
                 if eligible_peers:
                     peers = eligible_peers()
@@ -247,10 +247,10 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
                     user["stop_reason"] = "request could not be prepared"
                     user["pending_ready_ms"] = None
 
-            while not closed and time.monotonic() < cutoff:
+            while not closed and clock.monotonic() < cutoff:
                 if eligible_peers and not await wait_for_trigger(eligible_peers):
                     return None
-                if closed or time.monotonic() >= cutoff:
+                if closed or clock.monotonic() >= cutoff:
                     return None
                 # Scenario coordination precedes eligibility for shared admission.
                 ready = _relative(run)
@@ -263,7 +263,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
                 trigger_expired = False
                 try:
                     async with run.slot(False, cutoff, target.name) as admitted:
-                        if not admitted or closed or time.monotonic() >= cutoff:
+                        if not admitted or closed or clock.monotonic() >= cutoff:
                             return None
                         if not run.allowed(target.name):
                             close(run.stop_reason(target.name) or "target request allowance exhausted")
@@ -281,7 +281,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
                 finally:
                     trigger_waiters.pop(user["user_id"], None)
 
-        while not closed and time.monotonic() < cutoff:
+        while not closed and clock.monotonic() < cutoff:
             if not run.allowed(target.name):
                 close(run.stop_reason(target.name) or "target request allowance exhausted")
                 break
@@ -305,7 +305,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
                 except asyncio.CancelledError:
                     user["conversations"][-1]["stop_reason"] = "conversation interrupted"
                     raise
-                if item["completed_turns"] < item["planned_turns"] and not closed and time.monotonic() < cutoff:
+                if item["completed_turns"] < item["planned_turns"] and not closed and clock.monotonic() < cutoff:
                     item["stopped_before_cutoff"] = True
                 if not item["turns"]:
                     user["stop_reason"] = item["stop_reason"]
@@ -320,7 +320,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
                                   frozen_sources=(sources_by_profile or {}).get(user["profile"]),
                                   nonce=nonce)
                 record = await send(spec, nonce=nonce)
-                if record is None and time.monotonic() >= cutoff:
+                if record is None and clock.monotonic() >= cutoff:
                     break
                 pause_sequence = sequence
             preceding_pause = random.Random(f"{settings.seed}:pause:{user['user_id']}:{pause_sequence}").choices(
@@ -351,10 +351,10 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
             if reason or not run.allowed(target.name):
                 close(reason or run.stop_reason(target.name) or "target request allowance exhausted")
                 break
-            if time.monotonic() >= cutoff:
+            if clock.monotonic() >= cutoff:
                 close(states.STOP_MAX_DURATION if cutoff < intended_end else None)
                 break
-            done, pending = await asyncio.wait(pending, timeout=min(.025, cutoff-time.monotonic()),
+            done, pending = await asyncio.wait(pending, timeout=min(.025, cutoff-clock.monotonic()),
                                                return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
