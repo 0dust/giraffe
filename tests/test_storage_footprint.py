@@ -76,7 +76,8 @@ def test_cli_html_is_explicit_and_legacy_html_is_regenerated(tmp_path, capsys):
     directory = tmp_path / "run"
     write_report(synthetic_report(10, 100, "failures"), directory)
     assert not (directory / "report.html").exists()
-    (directory / "report.html").write_text("stale")
+    # An older Giraffe page (the write guard refuses to replace any other file at report.html).
+    (directory / "report.html").write_text("<!doctype html><title>Giraffe — stale</title>")
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
         assert "stale" not in client.get("/api/runs/run/report.html").text
     output = tmp_path / "export.html"
