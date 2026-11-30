@@ -976,3 +976,45 @@ def test_a_cli_run_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(
     assert output["warnings"].count(warning) == 1
     assert warning in json.loads((directory / ".web.json").read_text())["error"]
     assert (directory / "report.html").read_bytes() == NOT_GIRAFFE and (directory / "report.json").is_file()
+
+
+async def test_queued_page_downloads_hold_no_server_worker_and_reuse_the_page_being_rendered(tmp_path, monkeypatch):
+    """F4: render admission is awaited on the event loop, so downloads queued behind a render take no worker
+    thread and other requests stay responsive; after admission each finds the page that render saved."""
+    from tests.test_web import browser, saved_comparison_fixture
+
+    saved_comparison_fixture(tmp_path, "before")
+    saved_comparison_fixture(tmp_path, "after")
+    entered, release = threading.Event(), threading.Event()
+    renders = []
+
+    def paused(source, temporary, *group):
+        renders.append(source.parent.name)
+        entered.set()
+        assert release.wait(10)
+        return report_html.render_file(source, temporary)
+
+    monkeypatch.setattr(report_html, "_render_in_child", paused)
+    async with browser(tmp_path) as client:
+        baseline = (await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})).json()
+        comparing = asyncio.create_task(client.post("/api/runs/after/compare", json={"baseline_id": baseline["id"]}))
+        assert await asyncio.to_thread(entered.wait, 10)  # the comparison's page is rendering
+        downloads = [asyncio.create_task(client.get("/api/runs/after/report.html")) for _ in range(45)]
+        try:
+            await asyncio.sleep(0.5)  # every download has reached the render queue
+            assert not any(task.done() for task in downloads)
+            started = time.perf_counter()
+            detail = await asyncio.wait_for(client.get("/api/runs/before"), 2)
+            elapsed = time.perf_counter() - started
+            assert detail.status_code == 200 and elapsed < 0.2, elapsed
+            abandoned = downloads.pop()  # a client that disconnects while queued gives its place back
+            abandoned.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await abandoned
+        finally:
+            release.set()
+        assert (await comparing).status_code == 200
+        responses = await asyncio.wait_for(asyncio.gather(*downloads), 60)
+    page = (tmp_path / "after" / "report.html").read_bytes()
+    assert all(response.status_code == 200 and response.content == page for response in responses)
+    assert len(responses) == 44 and renders == ["after"]  # one render: every queued download copied its page

@@ -11,7 +11,9 @@ while rendering, so report.json writers wait only for the short replacement.
 
 At most CONCURRENT_RENDERS renders run at once in a process. A copy of the
 folder's page (a download) checks again, after that wait, whether the saved
-page has become current, and serves it instead of rendering again.
+page has become current, and serves it instead of rendering again. The UI
+server admits its renders on its event loop first (web.py), so a render that
+waits there holds no worker thread; the CLI waits here.
 
 A saved page is current when it carries this exporter's marker and the hash and
 folder of the report.json it was rendered from (see `is_current`).
@@ -361,7 +363,7 @@ def _render_in_child(report_path: Path, temporary: Path, children: ChildRenders 
     return value
 
 
-def _copy_current_page(directory: Path, output: Path) -> HTMLResult | None:
+def copy_current_page(directory: Path, output: Path) -> HTMLResult | None:
     """Copy the folder's saved page to `output` when it is current for report.json, under the folder's lock."""
     if not is_current(directory):
         return None  # Also keeps a folder without a current page (perhaps not a run at all) unchanged.
@@ -403,13 +405,13 @@ def write_report_html(directory: Path, *, max_run_storage: int = 0, output: Path
     in_folder = output.resolve() == (directory / "report.html").resolve()
     copies_folder_page = reuse_current and not in_folder and source == directory / "report.json"
     render = render or (_render_in_child if isolate else render_file)
-    if copies_folder_page and (copied := _copy_current_page(directory, output)):
+    if copies_folder_page and (copied := copy_current_page(directory, output)):
         return copied
     if refused := _refused(output, source, None, chosen=chosen, directory=directory):
         return refused  # Known before rendering; the run is compared again once the page is rendered.
     with _render_slots:
         # Another writer may have saved the current page while this one waited.
-        if copies_folder_page and (copied := _copy_current_page(directory, output)):
+        if copies_folder_page and (copied := copy_current_page(directory, output)):
             return copied
         try:
             handle = tempfile.NamedTemporaryFile(prefix=output.name + ".", suffix=".tmp", dir=output.parent, delete=False)

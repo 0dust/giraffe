@@ -878,10 +878,29 @@ class _PageNotGenerated(Exception):
 class _ReportDownload(Response):
     """report.json streamed, or report.html: the saved page when current, else a child-process render."""
 
-    def __init__(self, path, extension, identifier, json_lock, render, record_resources):
+    def __init__(self, path, extension, identifier, json_lock, render, record_resources, render_admission):
         super().__init__()
         self.path, self.extension, self.identifier = path, extension, identifier
         self.json_lock, self.render, self.record_resources = json_lock, render, record_resources
+        self.render_admission = render_admission
+
+    def copy_current(self, output) -> bool:
+        """The fast path: a copy of the folder's page when it is current, with no render and no admission."""
+        return report_html.copy_current_page(self.path.parent, output) is not None
+
+    async def produce(self, output):
+        """Write the response file; returns a cancellation deferred until a worker thread finished, if any.
+
+        A page that is not current waits for render admission on the event loop, never in a worker
+        thread, so queued downloads leave the server's threads to other requests. After admission the
+        writer looks again for a current page (another render may have saved it) before rendering."""
+        if self.extension == "html":
+            copied, cancelled = await _finish_shielded(asyncio.create_task(run_in_threadpool(self.copy_current, output)))
+            if copied or cancelled is not None:
+                return cancelled
+            async with self.render_admission:
+                return (await _finish_shielded(asyncio.create_task(run_in_threadpool(self.generate, output))))[1]
+        return (await _finish_shielded(asyncio.create_task(run_in_threadpool(self.generate, output))))[1]
 
     def generate(self, output):
         if self.extension == "html":
@@ -909,14 +928,13 @@ class _ReportDownload(Response):
     async def __call__(self, scope, receive, send):
         with tempfile.TemporaryDirectory(prefix="giraffe-response-") as temporary:
             output = Path(temporary) / ("report." + self.extension)
-            # JSON downloads stream in this process, one at a time. HTML renders are
-            # bounded by report_html itself and never wait behind a JSON download.
+            # JSON downloads stream in this process, one at a time. HTML renders wait for
+            # the server's render admission (see produce), never behind a JSON download.
             async with self.json_lock if self.extension == "json" else nullcontext():
                 sampler = PhaseSampler("download_" + self.extension)
                 try:
                     with sampler:
-                        _, cancelled = await _finish_shielded(asyncio.create_task(
-                            run_in_threadpool(self.generate, output)))
+                        cancelled = await self.produce(output)
                 except _PageNotGenerated as error:
                     reason = str(error).rstrip(".")
                     raise HTTPException(500, f"The HTML report could not be generated: {reason}.") from error
@@ -994,6 +1012,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     json_download_lock = asyncio.Lock()
     # report.html is rendered only in these child processes, never in the server (L1).
     page_renders = report_html.ChildRenders()
+    # Every page this server writes is admitted here, on the event loop, before it takes a worker
+    # thread: queued renders wait without one, and at most CONCURRENT_RENDERS render at once.
+    render_admission = asyncio.Semaphore(report_html.CONCURRENT_RENDERS)
+
+    async def admitted(write, *args, **kwargs):
+        """Run a page writer in a worker thread once render admission is held."""
+        async with render_admission:
+            return await run_in_threadpool(write, *args, **kwargs)
     # Starts that have been admitted to the queue for start_lock (waiting or
     # holding it). Reserved before awaiting the lock so a later probe cannot
     # overtake an earlier start while cleanup or comparison holds the lock.
@@ -1498,7 +1524,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def write_recovered_pages():
         """report.html for runs recovery just saved, tracked like every post-run page."""
         while recovered_pages:
-            task = asyncio.create_task(run_in_threadpool(finish_run_html, recovered_pages.pop(0)))
+            task = asyncio.create_task(admitted(finish_run_html, recovered_pages.pop(0)))
             html_tasks.add(task)
             task.add_done_callback(finished_after_run)
 
@@ -1548,8 +1574,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal page_renders
+        nonlocal page_renders, render_admission
         page_renders = report_html.ChildRenders()  # The previous lifespan's renders were stopped.
+        render_admission = asyncio.Semaphore(report_html.CONCURRENT_RENDERS)  # for this lifespan's loop
         await run_in_threadpool(remove_abandoned_pages, root)
         pending = await run_in_threadpool(recover_interrupted)
         write_recovered_pages()
@@ -2189,7 +2216,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         """report.html, then automatic cleanup, so the page counts toward storage."""
         directory = job["directory"]
         if (directory / "report.json").is_file() and not (directory / "summary.json").exists():
-            if await run_in_threadpool(finish_run_html, directory):
+            if await admitted(finish_run_html, directory):
                 reconcile_feed(job["id"], {"error": metadata(directory).get("error")})
         if not policy:
             return
@@ -2647,8 +2674,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 await run_in_threadpool(write_comparison_report, report, directory, max_run_storage=max_run_storage)
             except OSError:
                 raise HTTPException(507, "Comparison could not be saved. Check storage limits and write permissions.") from None
-        result = await run_in_threadpool(report_html.write_report_html, directory,
-                                         max_run_storage=max_run_storage, render=page_renders.render)
+        result = await admitted(report_html.write_report_html, directory,
+                                max_run_storage=max_run_storage, render=page_renders.render)
         await run_in_threadpool(report_html.record_html_warning, directory, result.warning)
         return {"id": identifier, "baseline_id": body.baseline_id,
                 "status": report.baseline["status"], "warning": result.warning}
@@ -2750,7 +2777,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if path.is_symlink() or not path.is_file():
             raise HTTPException(404, "Report is not available yet")
         return _ReportDownload(path, extension, identifier, json_download_lock, page_renders.render,
-                               record_download_resources)
+                               record_download_resources, render_admission)
 
     @app.get("/api/runs/{identifier}/reproduction.json")
     def export_reproduction(identifier: str):
