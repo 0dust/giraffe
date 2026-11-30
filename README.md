@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Know your self-hosted LLM is right and on time under real load.</h3>
+<h3 align="center">Check whether your self-hosted LLM performs as expected.</h3>
 
 <p align="center">
   Throughput benchmarks don't read the answers. Eval suites don't apply production load.<br>
@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img alt="A live Giraffe run in the browser UI: failing requests marked Correct but over the time limit, then the launch, the test conditions running and the load test failing" src="https://raw.githubusercontent.com/0dust/giraffe/main/docs/assets/readme/hero-load-test.gif" width="100%">
+  <img alt="A live Giraffe run in the browser UI: failing requests marked Correct but over the time limit, then the launch, the test conditions running and the load test failing" src="https://raw.githubusercontent.com/0dust/giraffe/a76f3ae3a526cb8e2c601ec6f93229e644c0acc2/docs/assets/readme/hero-load-test.gif" width="100%">
 </p>
 
 <p align="center"><sub>
@@ -83,8 +83,8 @@ JSON within 6 seconds. We ran the same six prompts and limits twice, changing on
 With one slot, every request Giraffe flagged had a correct answer. It was late:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/0dust/giraffe/main/docs/assets/readme/late-requests-dark.png">
-  <img alt="Giraffe's failing-request list: order-extraction requests marked Correct, taking 6.3 and 8.1 seconds, with the timing limit exceeded" src="https://raw.githubusercontent.com/0dust/giraffe/main/docs/assets/readme/late-requests-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/0dust/giraffe/a76f3ae3a526cb8e2c601ec6f93229e644c0acc2/docs/assets/readme/late-requests-dark.png">
+  <img alt="Giraffe's failing-request list: order-extraction requests marked Correct, taking 6.3 and 8.1 seconds, with the timing limit exceeded" src="https://raw.githubusercontent.com/0dust/giraffe/a76f3ae3a526cb8e2c601ec6f93229e644c0acc2/docs/assets/readme/late-requests-light.png" width="100%">
 </picture>
 
 | At four requests in flight | One Ollama slot | Four Ollama slots |
@@ -98,8 +98,8 @@ Compared with the one-slot run as its baseline, the four-slot run passed the
 four-request stage and showed no regression anywhere else:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/0dust/giraffe/main/docs/assets/readme/compare-timing-dark.png">
-  <img alt="Giraffe's baseline comparison at four requests in flight: median full response time 7,820.9 ms in the baseline and 3,814.9 ms now, a 51.2% drop, with a warning that the baseline server ran one request at a time" src="https://raw.githubusercontent.com/0dust/giraffe/main/docs/assets/readme/compare-timing-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/0dust/giraffe/a76f3ae3a526cb8e2c601ec6f93229e644c0acc2/docs/assets/readme/compare-timing-dark.png">
+  <img alt="Giraffe's baseline comparison at four requests in flight: median full response time 7,820.9 ms in the baseline and 3,814.9 ms now, a 51.2% drop, with a warning that the baseline server ran one request at a time" src="https://raw.githubusercontent.com/0dust/giraffe/a76f3ae3a526cb8e2c601ec6f93229e644c0acc2/docs/assets/readme/compare-timing-light.png" width="100%">
 </picture>
 
 <sub>Qwen2.5 32B Instruct (Q4_K_M), Ollama 0.40.17, Apple M5 Pro with 64 GB, 60-second
