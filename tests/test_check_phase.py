@@ -6,6 +6,7 @@ import threading
 import pytest
 
 from giraffe import resources, runner, states
+from tests.clock_helpers import patch_clock
 from tests.test_runner import client as client, config
 
 
@@ -108,7 +109,7 @@ def test_watchdog_retires_when_last_ordinary_inference_finishes(
     run = runner._Run(cfg, events.append, None)
     run.judging_pending = judging_pending
     now = run.start + .5
-    monkeypatch.setattr(runner.time, "monotonic", lambda: now)
+    patch_clock(monkeypatch, monotonic=lambda: now)
     run.endpoint_health["service"].update(first_attempt_seconds=0, consecutive_failures=1)
     run.finish_checks("service", ["serving"])
     assert not run._retired_endpoint_watchdogs

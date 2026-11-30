@@ -2,10 +2,13 @@
 
 import json
 
+import pytest
+
 from giraffe import states
 from tests.test_ux_results import run_render_checks
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_current_check_names_show_without_rewriting_saved_titles():
     run_render_checks(r'''
 const html=detail(report([check('access','pass',{title:'Network and access'})]));
@@ -14,6 +17,7 @@ assert(!html.includes('Network and access'));
 ''')
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_a_selected_check_that_was_skipped_shows_its_recorded_reason():
     run_render_checks(r'''
 const value=report([check('correctness','blocked',{summary:'Model unavailable.'}),check('load','skipped',{required:false,summary:'Request budget exhausted.'}),
@@ -28,6 +32,7 @@ assert(renderCheck(value.checks[2],value).includes('This check was not selected.
 ''')
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_findings_show_at_most_three_requests_per_check():
     run_render_checks(r'''
 const requests=Array.from({length:5},(_,index)=>({id:'bad-'+index,target:'local',scenario:'correctness',status:'completed',score:false,
@@ -39,6 +44,7 @@ assert(html.includes('&lt;received&gt;'));assert(!html.includes('<received>'));
 ''')
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_request_evidence_shows_the_tool_result_conversation():
     run_render_checks(r'''
 const record={id:'tool-1',target:'local',scenario:'tools',status:'completed',valid:true,
@@ -55,6 +61,7 @@ detail(value);
 ''', dom=True)
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_run_configuration_names_the_suite_version():
     run_render_checks(r'''
 const value=report([check('access','pass')],{suite_version:'0.1.0a1'});
@@ -63,6 +70,7 @@ assert.match(renderConfig(value),/<span class="hint">Suite 0\.1\.0a1<\/span>/);
 ''')
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_reference_date_is_human_readable():
     run_render_checks(r'''
 const value=report([check('access','pass')],{baseline:{run_id:'unique-reference-id',status:'fail',source_started_at:'2026-10-04T15:30:00.123456+05:30',
@@ -73,6 +81,7 @@ assert(!text.includes('2026-10-04T')&&!text.includes('123456'));  // ISO stays o
 ''')
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_partial_capacity_and_load_evidence_without_stage_details_has_no_nan():
     run_render_checks(r'''
 const capacity={status:'pass',baseline_highest_acceptable_rate_rps:1,current_highest_acceptable_rate_rps:4,delta_rps:3,change_percent:null,stages:[]};
@@ -82,6 +91,7 @@ assert(!/NaN|undefined/.test(html),html);
 ''')
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_a_shared_window_precondition_is_said_once_per_table():
     run_render_checks(r'''
 const availability={state:'insufficient_evidence',reason:'No valid completions in this window.',action:'Rerun with more requests.'};
@@ -94,6 +104,7 @@ assert.equal(html.split('No valid completions in this window.').length-1,1,html)
 ''')
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_every_metric_state_has_its_own_label():
     """The run view labels each measurement state Python defines, and shows that label."""
     run_render_checks("const states=" + json.dumps(list(states.METRIC_STATES)) + ";" + r'''

@@ -6,10 +6,10 @@ import asyncio
 import logging
 import json
 import re
-import time
 from contextlib import AsyncExitStack
 from typing import Callable
 
+from giraffe import clock
 from .caps import MAX_JUDGE_REASON_CHARS
 from giraffe.client import LLMClient
 from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER, final_answer
@@ -100,7 +100,7 @@ async def judge_records(
     Error votes also include work left unfinished by a stop or phase deadline.
     No judge response is appended to the measured target request list.
     """
-    start = time.monotonic()
+    start = clock.monotonic()
     settings = config.judging
     by_id = {spec.fixture_id: spec for spec in specs if spec.scorer == "judge"}
     eligible = []
@@ -235,7 +235,7 @@ async def judge_records(
             summary["inconclusive_requests"] += int(record.score is None)
         summary["judge_calls_errors"] = sum(vote.status == "error" for record in eligible
                                             for vote in record.judgement.votes)
-        summary["duration_seconds"] = time.monotonic() - start
+        summary["duration_seconds"] = clock.monotonic() - start
         summary["stop_reason"] = aborted
         if logged_failures > 1:
             logger.warning("%s additional judge failures; repeated tracebacks suppressed", logged_failures - 1)

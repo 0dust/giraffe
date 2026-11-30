@@ -5,11 +5,11 @@ import asyncio
 from collections import defaultdict
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
-import time
 import uuid
 
 import httpx
 
+from giraffe import clock
 from . import states
 from .caps import MAX_GATEWAY_USAGE_TOKENS
 from .gateway_json import parse_gateway_json
@@ -152,7 +152,7 @@ def _assess(records, matched, planned, *, complete, unstable=False):
 
 
 def _reader_interrupted(stop, deadline):
-    return stop.is_set() or time.monotonic() >= deadline
+    return stop.is_set() or clock.monotonic() >= deadline
 
 
 @asynccontextmanager
@@ -185,7 +185,7 @@ async def _spend_page(client, url, marker, start_date, end_date, page, page_size
 async def _reader_preflight(run, target, headers, bound, verify):
     """Check the evidence endpoint without admitting an inference request."""
     gateway = target.gateway
-    now = time.monotonic()
+    now = clock.monotonic()
     stop_reason = run.stop_reason(target.name)
     if stop_reason and stop_reason != states.STOP_REQUEST_BUDGET:
         return None
@@ -414,7 +414,7 @@ async def _execute(run, target, client, *, deferred=False):
         if budget_limited:
             observation.update(reason_code="budget_limited", reason=budget_reason)
         return
-    collection_started = time.monotonic()
+    collection_started = clock.monotonic()
     settle_deadline = collection_started + settings.settle_seconds
     deadline = min(run.deadline, settle_deadline)
     collection_window = max(0, deadline - collection_started)
@@ -426,13 +426,13 @@ async def _execute(run, target, client, *, deferred=False):
     expected = {record.id: record for record in records}
     try:
         with identity_scope(True):
-            remaining = max(.001, min(run.config.metrics_timeout_seconds, deadline - time.monotonic()))
+            remaining = max(.001, min(run.config.metrics_timeout_seconds, deadline - clock.monotonic()))
             async with _reader(run.config, headers, remaining, verify=verify, stop=run.stop, deadline=deadline) as reader:
                 for fraction in POLL_FRACTIONS:
                     if reader is None:
                         break
                     next_read = collection_started + collection_window * fraction
-                    if (delay := next_read - time.monotonic()) > 0:
+                    if (delay := next_read - clock.monotonic()) > 0:
                         try:
                             await asyncio.wait_for(run.stop.wait(), timeout=delay)
                         except TimeoutError:
@@ -472,7 +472,7 @@ async def _execute(run, target, client, *, deferred=False):
                         assessment.update(reason="Gateway evidence collection was interrupted.")
                 elif (assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED
                       and (attempts < len(POLL_FRACTIONS) or deadline < settle_deadline
-                           or (time.monotonic() >= deadline and not assessment.get("collection_complete")))):
+                           or (clock.monotonic() >= deadline and not assessment.get("collection_complete")))):
                     assessment.update(reason="The final spend-log read could not qualify within the run budget.")
     except asyncio.CancelledError:
         cancelled = True
@@ -490,7 +490,7 @@ async def _execute(run, target, client, *, deferred=False):
         # Secret-derived fingerprints are transient and never included in reports.
         for record in records:
             record._gateway_key_hash = None
-        if time.monotonic() >= run.deadline:
+        if clock.monotonic() >= run.deadline:
             # The reader's own timeout can finish before the run monitor wakes.
             run.stop_reason(target.name)
         if (assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED and len(records) == planned

@@ -200,6 +200,7 @@ async def test_downloads_are_single_flight_sampled_and_json_avoids_full_loader(t
     assert all("download_" + extension in meta["resources"]["sampled_peak_rss_bytes"] for extension in extensions)
 
 
+@pytest.mark.realtime(reason="a child-process render holds the render slot while worker threads wait")
 async def test_a_cancelled_download_holds_the_render_slot_until_its_render_ends(tmp_path, monkeypatch):
     """Renders are bounded process-wide, so the second run's page waits for the first run's render.
 
@@ -271,6 +272,7 @@ async def test_cancelled_run_skips_cleanup_and_always_persists_final_state(tmp_p
     assert "auto_cleanup" not in meta
 
 
+@pytest.mark.realtime(reason="a child-process render holds the render slot while worker threads wait")
 async def test_cleanup_follows_report_html_after_the_slot_is_free_and_shutdown_waits_for_it(tmp_path, monkeypatch, local_tokenizer):
     import giraffe.web as web
 

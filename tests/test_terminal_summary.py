@@ -394,34 +394,38 @@ def test_html_export_refuses_unsafe_destinations(tmp_path, capsys):
     assert "other-run" in (run / "report.html").read_text()
 
 
-LEGACY_HTML = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Giraffe — {}</title><main></main>"
+# HTML without the run-id marker (e.g. from a renderer before the marker existed) is not
+# recognised as Giraffe HTML, so it is never overwritten.
+UNMARKED_HTML = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Giraffe — {}</title><main></main>"
 
 
-@pytest.mark.parametrize("existing", ["legacy no marker", "other run"])
-def test_run_directory_regenerates_its_companion_over_legacy_or_other_run_html(tmp_path, existing):
+def _other_run_html(tmp_path, destination):
+    _saved(tmp_path / "other" / "report.json", "fail", "theirs")
+    assert main(["report", str(tmp_path / "other"), "--html", "--output", str(destination)]) == 0
+
+
+def test_run_directory_regenerates_its_companion_over_other_run_html(tmp_path):
     _saved(tmp_path / "report.json", "pass", "mine")
-    (tmp_path / "report.html").write_text(LEGACY_HTML.format("mine" if existing == "legacy no marker" else "theirs"))
+    _other_run_html(tmp_path, tmp_path / "report.html")
     assert main(["report", str(tmp_path), "--html"]) == 0
     assert '<meta name="giraffe-run-id" content="mine">' in (tmp_path / "report.html").read_text()
 
 
-def test_legacy_same_run_html_is_not_listed_on_reopen(tmp_path, capsys):
-    """A page of the earlier Python renderer is never current (Phase 3 decision): the summary shows the
-    command that writes the page, and that command replaces the legacy page."""
+def test_unmarked_html_at_the_companion_path_is_refused(tmp_path, capsys):
     _saved(tmp_path / "report.json", "pass", "mine")
-    (tmp_path / "report.html").write_text(LEGACY_HTML.format("mine"))
-    assert main(["report", str(tmp_path)]) == 0
-    assert f"  HTML   giraffe report {tmp_path} --html" in capsys.readouterr().out.splitlines()
-    assert main(["report", str(tmp_path), "--html"]) == 0
-    assert '<meta name="giraffe-export"' in (tmp_path / "report.html").read_text()
+    (tmp_path / "report.html").write_text(UNMARKED_HTML.format("mine"))
+    assert main(["report", str(tmp_path), "--html"]) == 4
+    assert "exists and is not a Giraffe HTML report" in capsys.readouterr().err
+    assert (tmp_path / "report.html").read_text() == UNMARKED_HTML.format("mine")
 
 
-def test_default_destination_with_legacy_html_of_another_run_is_refused(tmp_path, capsys):
+def test_default_destination_with_html_of_another_run_is_refused(tmp_path, capsys):
     _saved(tmp_path / "a.snapshot", "pass", "mine")
-    (tmp_path / "a.snapshot.report.html").write_text(LEGACY_HTML.format("theirs"))
+    _other_run_html(tmp_path, tmp_path / "a.snapshot.report.html")
+    before = (tmp_path / "a.snapshot.report.html").read_bytes()
     assert main(["report", str(tmp_path / "a.snapshot"), "--html"]) == 4
     assert "run theirs" in capsys.readouterr().err
-    assert (tmp_path / "a.snapshot.report.html").read_text() == LEGACY_HTML.format("theirs")
+    assert (tmp_path / "a.snapshot.report.html").read_bytes() == before
 
 
 @pytest.mark.parametrize("args", [[], ["report.json"], ["--output", "report.html"]])
@@ -450,14 +454,9 @@ def test_json_quoting_a_giraffe_title_is_not_giraffe_html(tmp_path, capsys):
     assert (canonical / "report.html").read_bytes() == before
 
 
-@pytest.mark.parametrize("existing", ["legacy", "current"])
-def test_canonical_companion_regenerates_over_giraffe_html_of_any_run(tmp_path, existing):
+def test_canonical_companion_regenerates_over_giraffe_html_of_any_run(tmp_path):
     _saved(tmp_path / "report.json", "pass", "mine")
-    if existing == "legacy":
-        (tmp_path / "report.html").write_text(LEGACY_HTML.format("theirs"))
-    else:
-        _saved(tmp_path / "other" / "report.json", "fail", "theirs")
-        assert main(["report", str(tmp_path / "other"), "--html", "--output", str(tmp_path / "report.html")]) == 0
+    _other_run_html(tmp_path, tmp_path / "report.html")
     assert main(["report", str(tmp_path), "--html"]) == 0
     assert '<meta name="giraffe-run-id" content="mine">' in (tmp_path / "report.html").read_text()
 
@@ -507,6 +506,7 @@ def test_ci_outputs_never_alias_the_input_or_each_other(tmp_path, capsys):
     assert source.read_bytes() == before and not (tmp_path / "ci").exists() and not (tmp_path / "new" / "report.json").exists()
 
 
+@pytest.mark.realtime(reason="FakeEndpoint is a real socket server")
 def test_no_run_output_aliases_a_file_the_run_reads(tmp_path, capsys):
     """--from (a folder's report.json or a report file), --manifest, --baseline and --config are inputs: no CI file
     or saved configuration may be one of them, by path or as the same file, and the run never starts."""
@@ -551,15 +551,12 @@ def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
     assert sorted(p.name for p in run.iterdir() if p.name != ".report.lock") == ["report.html", "report.json"]
 
 
-@pytest.mark.parametrize("stale", ["other run", "older", "report changed", "no marker or title"])
+@pytest.mark.parametrize("stale", ["other run", "report changed", "no marker or title"])
 def test_reopened_directory_lists_only_its_own_html(tmp_path, capsys, stale):
     _saved(tmp_path / "report.json", "pass", "mine")
     if stale == "other run":
         _saved(tmp_path / "other" / "report.json", "fail", "theirs")
         assert main(["report", str(tmp_path / "other"), "--html", "--output", str(tmp_path / "report.html")]) == 0
-    elif stale == "older":  # a page of the earlier renderer is current only while it is not older than its report
-        (tmp_path / "report.html").write_text("<!doctype html><title>Giraffe — mine</title>")
-        os.utime(tmp_path / "report.html", (1, 1))
     elif stale == "report changed":  # an exported page records the report.json it shows, whatever the times
         assert main(["report", str(tmp_path), "--html"]) == 0
         (tmp_path / "report.json").write_bytes((tmp_path / "report.json").read_bytes() + b"\n")

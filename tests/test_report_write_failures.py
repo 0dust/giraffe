@@ -20,14 +20,20 @@ def tiny_report():
             valid=True, score=True, output="Complete evidence", elapsed_ms=10)])
 
 
-STALE_PAGE = "<!doctype html><title>Giraffe — an older report</title>"  # a Giraffe page of another report.json
+def stale_page(root: Path) -> bytes:
+    """A Giraffe page of another report.json."""
+    other = root / "older"
+    write_report(tiny_report(), other)
+    assert write_report_html(other).path is not None
+    return (other / "report.html").read_bytes()
 
 
 @pytest.mark.parametrize("code,reason", [(errno.ENOSPC, "disk full"), (errno.EACCES, "permission denied")])
 def test_html_write_failure_preserves_complete_json_and_reports_phase(tmp_path, monkeypatch, code, reason):
     report = tiny_report()
     before = report.model_dump_json()
-    (tmp_path / "report.html").write_text(STALE_PAGE)
+    page = stale_page(tmp_path / "elsewhere")
+    (tmp_path / "report.html").write_bytes(page)
     replace = Path.replace
 
     def fail_html_replace(self, target):
@@ -37,7 +43,7 @@ def test_html_write_failure_preserves_complete_json_and_reports_phase(tmp_path, 
 
     write_report(report, tmp_path)
     assert not (tmp_path / "report.html").exists()  # A stale page never outlives a new report.json.
-    (tmp_path / "report.html").write_text(STALE_PAGE)
+    (tmp_path / "report.html").write_bytes(page)
     monkeypatch.setattr(Path, "replace", fail_html_replace)
     result = write_report_html(tmp_path)
     expected = f"HTML report could not be saved: {reason}; report.json is complete"

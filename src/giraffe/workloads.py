@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import random
-import time
 import uuid
 from collections import Counter
 
+from giraffe import clock
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import corpus_width, refill, sample_count
 from giraffe.overlap import NEEDS_STREAM, evidenced_overlap, scheduling_delay_windows
@@ -296,7 +296,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
             "input_tokens": None, "output_tokens": settings.max_tokens}
         budget = sampled["output_tokens"]
         delay = sampled["think_time_seconds"]
-        due = time.monotonic() + delay
+        due = clock.monotonic() + delay
         if not run.allowed(target.name):
             item["stop_reason"] = run.reason or "target request budget reached"
             run.unfinished[target.name].add(check)
@@ -307,7 +307,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
                 break
         else:
             await asyncio.sleep(
-                max(0, min(due - time.monotonic(), run.deadline - time.monotonic()))
+                max(0, min(due - clock.monotonic(), run.deadline - clock.monotonic()))
             )
         if not run.allowed(target.name):
             item["stop_reason"] = run.reason or "request budget reached during turn pause"

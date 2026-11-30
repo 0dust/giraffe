@@ -13,6 +13,7 @@ from giraffe.client import LLMClient
 from giraffe.conditions import condition_for
 from giraffe.models import RunConfig, required_concurrency
 from tests.test_runner import FakeClient, pack_config
+from tests.clock_helpers import patch_clock
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -245,9 +246,7 @@ async def test_preparation_deadline_is_saved_when_target_finishes_before_stop_mo
     from tests.test_load_test_phase_a import config as load_config
 
     clock = SimpleNamespace(now=0.)
-    local_time = SimpleNamespace(monotonic=lambda: clock.now)
-    monkeypatch.setattr(local_tokenizer, "time", local_time)
-    monkeypatch.setattr(runner, "time", local_time)
+    patch_clock(monkeypatch, monotonic=lambda: clock.now)
 
     async def ready(*args, **kwargs):
         return {"ready": True}
@@ -316,7 +315,7 @@ async def test_completed_run_is_not_aborted_by_client_cleanup_crossing_deadline(
     from giraffe import telemetry
 
     clock = SimpleNamespace(now=0.)
-    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    patch_clock(monkeypatch, monotonic=lambda: clock.now)
 
     async def close(self, *_):
         clock.now = 2.

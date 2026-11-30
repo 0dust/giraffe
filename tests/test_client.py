@@ -5,6 +5,7 @@ import pytest
 
 from giraffe.client import LLMClient
 from giraffe.models import RequestSpec, RunConfig, Target
+from tests.clock_helpers import patch_clock
 
 
 def spec(**changes):
@@ -531,7 +532,6 @@ async def test_reasoning_without_breakdown_preserves_zero_completion_usage(monke
 
 
 async def test_generation_timing_ends_at_answer_not_finish_or_usage(monkeypatch):
-    from types import SimpleNamespace
 
     client, _, _ = setup_client(monkeypatch, [
         event("33", usage={"completion_tokens": 2}), event("692F", usage={"completion_tokens": 4}),
@@ -540,7 +540,7 @@ async def test_generation_timing_ends_at_answer_not_finish_or_usage(monkeypatch)
         b'data: [DONE]\n\n',
     ])
     timestamps = iter([0, 0, 39, 39.25, 44, 44.5, 45])
-    monkeypatch.setattr("giraffe.client.time", SimpleNamespace(perf_counter=lambda: next(timestamps)))
+    patch_clock(monkeypatch, perf_counter=lambda: next(timestamps))
     async with client:
         result = await client.execute(spec())
     assert result.valid and result.output == "33692F"
@@ -552,7 +552,6 @@ async def test_generation_timing_ends_at_answer_not_finish_or_usage(monkeypatch)
 
 
 async def test_first_output_timestamp_precedes_json_processing(monkeypatch):
-    from types import SimpleNamespace
     from giraffe import client as module
 
     clock = [0.0]
@@ -564,7 +563,7 @@ async def test_first_output_timestamp_precedes_json_processing(monkeypatch):
         clock[0] += .2
         return original(payload)
 
-    monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    patch_clock(monkeypatch, perf_counter=lambda: clock[0])
     monkeypatch.setattr(module, "_object", slow_parse)
     async with client:
         result = await client.execute(spec())
@@ -573,7 +572,6 @@ async def test_first_output_timestamp_precedes_json_processing(monkeypatch):
 
 
 async def test_payload_hash_preparation_is_outside_inference_timer(monkeypatch):
-    from types import SimpleNamespace
     from giraffe import client as module
 
     clock = [0.0]
@@ -584,7 +582,7 @@ async def test_payload_hash_preparation_is_outside_inference_timer(monkeypatch):
         clock[0] += .25
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    patch_clock(monkeypatch, perf_counter=lambda: clock[0])
     monkeypatch.setattr(module.hashlib, "sha256", slow_hash)
     async with client:
         result = await client.execute(spec())
@@ -1148,19 +1146,28 @@ async def test_response_trace_limit_is_not_truncation_without_an_omitted_event(m
     assert not result.response_events_truncated
 
 
-async def test_response_activity_requires_body_including_comments_and_partial_sse_bytes(monkeypatch):
+def test_response_activity_requires_body_including_comments_and_partial_sse_bytes(monkeypatch):
     import asyncio
+
     from giraffe.client import no_response_failure
+    from tests.virtual_clock import run_virtual
 
     client, transport, _ = setup_client(monkeypatch, [
         b": heartbeat\n\n", .005, b"data: {", .005, b'"incomplete"', .1], timeout=.03)
     activity = []
     client.on_response = lambda: activity.append(asyncio.get_running_loop().time())
-    async with client:
-        record = await client.execute(spec())
+
+    async def scenario():
+        async with client:
+            return await client.execute(spec())
+
+    # Virtual time: the 30 ms read timeout can't fire before the 10 ms of chunks under load.
+    record = run_virtual(monkeypatch, scenario())
     assert record.status == "timeout" and record.http_status == 200
     assert record.output == "" and record.chunks == 0
     assert len(activity) == 3  # Only raw body reads, before SSE parsing.
+    # Each body read (comment, then partial bytes) counts as activity when it arrives.
+    assert [b - a for a, b in zip(activity, activity[1:])] == pytest.approx([.005, .005])
     assert record.response_body_bytes > 0
     assert not record.workload
     assert not no_response_failure(record)

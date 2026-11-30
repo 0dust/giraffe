@@ -275,6 +275,7 @@ def _report_json_in(directory: Path):
 
 # ======================================== the four review findings ========================================
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_cancelled_comparison_keeps_the_lock_until_its_write_returned(tmp_path, monkeypatch):
     """4738051469: a comparison cancelled inside its report.json write keeps the folder's lock until the write
     returned; a second writer waits for it, and its newer report.json is not overwritten."""
@@ -299,6 +300,7 @@ async def test_cancelled_comparison_keeps_the_lock_until_its_write_returned(tmp_
         assert not temporaries(directory)
 
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_cancelled_comparison_leaves_no_prepared_page(tmp_path, monkeypatch):
     """4738051473: a comparison cancelled after its page was rendered, before the render returned, leaves no
     temporary page: the operation that prepared it publishes it."""
@@ -319,6 +321,7 @@ async def test_cancelled_comparison_leaves_no_prepared_page(tmp_path, monkeypatc
         assert is_current(directory)
 
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_shutdown_is_bounded_while_a_prepared_page_waits_for_the_lock(tmp_path, monkeypatch, quick_shutdown,
                                                                          instant_runs):
     """4738051486: a run's page is rendered, then another process holds the folder's lock through shutdown.
@@ -343,6 +346,7 @@ async def test_shutdown_is_bounded_while_a_prepared_page_waits_for_the_lock(tmp_
     assert not (directory / "report.html").exists() and not temporaries(directory)
 
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_a_lock_file_that_cannot_open_keeps_the_fallback_summary(tmp_path, monkeypatch, instant_runs):
     """4738051497: ENOSPC opening .report.lock after a UI run's checks finished saves the fallback summary with
     the completed check and shows the disk-full reason, as a failed report.json write does."""
@@ -368,6 +372,7 @@ async def test_a_lock_file_that_cannot_open_keeps_the_fallback_summary(tmp_path,
 
 
 
+@pytest.mark.realtime(reason="another process holds the run folder's lock; worker threads write under it")
 async def test_shutdown_waits_for_a_worker_writing_under_the_lock(tmp_path, monkeypatch, quick_shutdown):
     """Rule 4: shutdown awaits an operation whose worker writes report.json; the lock stays taken until that
     worker returned, and the comparison is saved."""
@@ -387,3 +392,51 @@ async def test_shutdown_waits_for_a_worker_writing_under_the_lock(tmp_path, monk
             await asyncio.wait_for(request, 30)
     assert json.loads((directory / "report.json").read_text())["baseline"]["saved_baseline_id"] == baseline
     assert not temporaries(directory)
+
+
+def interrupted_journal(root: Path) -> Path:
+    """A run folder whose writer stopped before report.json: its evidence journal is what recovery saves."""
+    from giraffe.evidence import EvidenceWriter
+    from giraffe.models import RunConfig
+    from giraffe.runner import _Run, record_sink
+    from giraffe.storage import write_metadata
+    from tests.test_web import config, report
+
+    directory = root / "crashed"
+    directory.mkdir()
+    configuration = RunConfig.model_validate(config(checks=["serving"], retention="all"))
+    meta = {"id": directory.name, "state": "running", "owner_host": "old-host",
+            "heartbeat_at": "2000-01-01T00:00:00Z", "started_at": "2026-10-01T00:00:00Z",
+            "config": configuration.model_dump(mode="json")}
+    write_metadata(directory, meta)
+    writer = EvidenceWriter(directory, manifest={"config": meta["config"]}, started_at=meta["started_at"])
+    token = record_sink.set(writer.record_finished)
+    try:
+        runner = _Run(configuration, None, None)
+        runner.record_finished(report(configuration).requests[0].model_copy(update={"id": "request-0"}))
+        del runner
+    finally:
+        record_sink.reset(token)
+        writer.close()
+    assert not (directory / "report.json").exists()
+    return directory
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+async def test_startup_recovery_completes_with_one_worker_thread(tmp_path):
+    """Recovery's work returns to the event loop before its folder-operation write: with one AnyIO worker,
+    startup still completes and report.json is written (no worker waits on another worker)."""
+    import anyio.to_thread
+
+    directory = interrupted_journal(tmp_path)
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+    server = Server(tmp_path)
+    starting = asyncio.ensure_future(server.__aenter__())
+    done, _ = await asyncio.wait({starting}, timeout=30)
+    assert done, "startup recovery deadlocked with one worker thread"
+    starting.result()
+    try:
+        assert json.loads((directory / "report.json").read_text())["requests"][0]["id"] == "request-0"
+        assert metadata(directory)["state"] == "interrupted"
+    finally:
+        await server.stop(within=60)

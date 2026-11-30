@@ -1152,6 +1152,42 @@ async def test_compare_completed_run_without_inference_preserves_evidence_and_ba
         assert next(item for item in listed if item['id'] == 'after')['baseline_id'] == alternate['id']
 
 
+@pytest.mark.parametrize('baseline_digest', ['match', 'missing', 'invalid', 'different'])
+async def test_saved_run_compare_reports_unknown_fixture_identity_for_missing_digest(tmp_path, baseline_digest):
+    saved_comparison_fixture(tmp_path, 'before')
+    saved_comparison_fixture(tmp_path, 'after')
+    for name in ('before', 'after'):
+        run_path = tmp_path / name / 'report.json'
+        run = json.loads(run_path.read_text())
+        run['manifest']['fixture_pack'] = {'version': '1', 'custom': None, 'workload_fixture_sha256': 'a' * 64}
+        run_path.write_text(json.dumps(run))
+    path = tmp_path / 'before/report.json'
+    saved = json.loads(path.read_text())
+    pack = saved['manifest']['fixture_pack']
+    if baseline_digest == 'missing':
+        del pack['workload_fixture_sha256']
+    elif baseline_digest == 'invalid':
+        pack['workload_fixture_sha256'] = 'not-a-digest'
+    elif baseline_digest == 'different':
+        pack['workload_fixture_sha256'] = 'f' * 64
+    path.write_text(json.dumps(saved))
+    async with browser(tmp_path) as client:
+        baseline = (await client.post('/api/baselines', json={'run_id': 'before', 'name': 'Before'})).json()
+        response = await client.post('/api/runs/after/compare', json={'baseline_id': baseline['id']})
+        assert response.status_code == 200, response.text
+        exported = (await client.get('/api/runs/after/report.json')).json()['baseline']
+    target, = exported['targets']
+    details = [detail for detail in target['reason_details'] if detail['code'].startswith('fixture_pack')]
+    if baseline_digest == 'match':
+        assert details == [] and 'Fixture pack identity differs.' not in target['reasons']
+        return
+    assert 'Fixture pack identity differs.' in target['reasons']
+    expected = ({'code': 'fixture_pack_differs', 'text': 'Fixture pack identity differs.'} if baseline_digest == 'different'
+                else {'code': 'fixture_pack_unknown', 'text': 'Fixture pack identity differs.', 'side': 'baseline'})
+    assert details == [expected]
+    assert exported['comparability'] == ('not_comparable' if baseline_digest == 'different' else target['comparability'])
+
+
 async def test_post_run_comparison_rejects_unavailable_runs_references_and_write_failures(tmp_path, monkeypatch):
     saved_comparison_fixture(tmp_path, 'before')
     saved_comparison_fixture(tmp_path, 'after')

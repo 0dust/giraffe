@@ -34,7 +34,6 @@ from functools import lru_cache, partial
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from typing import Annotated, Literal
-from time import perf_counter, time_ns
 from urllib.parse import urlsplit
 
 import httpx
@@ -46,9 +45,10 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, Redirec
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
-from anyio import CancelScope, from_thread
+from anyio import CancelScope
 from pydantic import Field, ValidationError, WrapValidator
 
+from giraffe import clock
 from . import states
 from giraffe import __version__
 
@@ -88,6 +88,8 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
 
 
 logger = logging.getLogger(__name__)
+# Event-loop runner for the web's loop threads; tests may inject a factory (e.g. a virtual loop).
+_RUN_LOOP_FACTORY = asyncio.Runner
 _EVENT_WAIT_SECONDS = 10.0
 _SCALE_DOWN_ACK_SECONDS = 5.0
 _RECOVERY_SECONDS = 5.0
@@ -114,9 +116,9 @@ def _measurement_gc():
     def collected(phase, info):
         nonlocal began
         if phase == "start":
-            began = perf_counter()
+            began = clock.perf_counter()
         elif began is not None:
-            elapsed = (perf_counter() - began) * 1000
+            elapsed = (clock.perf_counter() - began) * 1000
             pauses["gc_pause_count"] += 1
             pauses["gc_pause_total_ms"] += elapsed
             pauses["gc_pause_max_ms"] = max(pauses["gc_pause_max_ms"], elapsed)
@@ -253,11 +255,11 @@ class _ReportProcess:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     size = (root / identifier / "report.json").stat().st_size
-                    deadline = time.monotonic() + 30 + size / (10 * 1024**2)
+                    deadline = clock.monotonic() + 30 + size / (10 * 1024**2)
                     def read_exact(size):
                         chunks = []
                         while size:
-                            if not selector.select(max(0, deadline - time.monotonic())):
+                            if not selector.select(max(0, deadline - clock.monotonic())):
                                 raise HTTPException(504, "Report too large to open in the UI within "
                                                     "its time limit; use giraffe report.")
                             chunk = os.read(process.stdout.fileno(), min(size, 64 * 1024))
@@ -309,7 +311,7 @@ def _report_process_main(protocol):
                                      headers={"X-Giraffe-Token": apps[root].state.giraffe_token}) as client:
             response = await client.get(path, params=params)
             return response.status_code, response.content
-    with asyncio.Runner() as runner:
+    with _RUN_LOOP_FACTORY() as runner:
         for line in sys.stdin.buffer:
             request = json.loads(line)
             if request == {"identity": True}:
@@ -380,7 +382,7 @@ class _RunLoop:
             thread.join(timeout=2.0)
 
     def _run(self):
-        with asyncio.Runner() as runner:
+        with _RUN_LOOP_FACTORY() as runner:
             while True:
                 try:
                     worker = self.jobs.get(timeout=.1)
@@ -1166,7 +1168,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     slot_invariant_log = (OrderedDict(), threading.Lock())
     # Microsecond epoch remains exact in JavaScript numbers. Allocate cursors
     # across journal generations so replacement/reopened files invalidate clients.
-    journal_cursor = time_ns() // 1000
+    journal_cursor = clock.time_ns() // 1000
 
     def journal_live_state(directory: Path, after: int | None = None) -> dict:
         """Tail CLI warnings and bounded request measurements without retaining bodies."""
@@ -1568,84 +1570,112 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except OSError:
                 pass  # Resource-only failures never cache a possibly stale lifecycle state.
 
-    def recover_interrupted(active_id=None) -> bool:
-        if (active_id is not None or states.admission_conflict("recovery", server_activities()) is not None
+    # Recovery's blocking work runs in worker threads and returns to the event loop; the report write is
+    # then one folder operation scheduled from the loop. No worker ever waits on another worker.
+    _RECOVERY_PAUSED, _RECOVERY_WRITE = object(), object()
+
+    def recovery_directories() -> list[Path] | None:
+        """The run folders recovery looks at; None when recovery must wait for another pass."""
+        if (states.admission_conflict("recovery", server_activities()) is not None
                 or disk_active_id() is not None):
+            return None
+        try:
+            return list(root.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+
+    def recovery_step(directory: Path):
+        """One folder's recovery up to its report write: whether it stays pending (its metadata saved),
+        _RECOVERY_PAUSED, or (_RECOVERY_WRITE, recovered report, metadata) for the loop to write."""
+        if recovery_pause.is_set():
+            return _RECOVERY_PAUSED
+        if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
+            return False
+        meta = metadata(directory)
+        interrupted = meta.get("state") == states.RUN_INTERRUPTED and (directory / "evidence.jsonl").is_file()
+        if meta.get("state") not in states.RUN_OWNED_STATES and not interrupted or not is_giraffe_run(directory, meta):
+            return False
+        if not interrupted and run_alive(directory, meta):
+            return True
+        if meta.get("recovery_retry_at", 0) > time.time():
+            return True
+        try:
+            saved = _report(directory / "report.json")
+        except HTTPException:
+            if (directory / "summary.json").is_file():
+                return False  # A final verdict summary owns this run's outcome.
+            meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(),
+                        error="The writer stopped before a complete report was saved.")
+            try:
+                recovered = recover_evidence(directory, meta, pause=recovery_pause)
+            except Exception as error:
+                return recovery_failed(directory, meta, error)
+            if recovery_pause.is_set():
+                return _RECOVERY_PAUSED
+            if recovered is not None:
+                return _RECOVERY_WRITE, recovered, meta
+        else:
+            state = states.RUN_INTERRUPTED if saved.observations.get("interrupted") else states.RUN_COMPLETED
+            meta.update(state=state, finished_at=saved.finished_at, run_id=saved.run_id,
+                        **finished_fields(cause_of(saved), saved.abort_reason))
+            meta.pop("error", None)
+        return save_recovered(directory, meta)
+
+    def recovery_failed(directory: Path, meta: dict, error: Exception) -> bool:
+        attempts = meta.get("recovery_attempts", 0) + 1
+        terminal = attempts >= 5
+        error_id = uuid.uuid4().hex[:8]
+        with run_logging(directory):
+            if attempts == 1:
+                logger.error("Could not recover evidence [error %s]", error_id, exc_info=error)
+            else:
+                logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
+                               attempts, type(error).__name__, error_id)
+        reason = ("disk full" if getattr(error, "errno", None) == 28 else type(error).__name__)
+        meta.update(error_id=error_id, recovery_attempts=attempts,
+            recovery_retry_at=time.time() + _RECOVERY_SECONDS * 2 ** (attempts - 1),
+            error=f"Recovery failed: {reason} (attempt {attempts}/5). [error {error_id}]")
+        if terminal:
+            meta["state"] = states.RUN_ERROR
+        return save_recovered(directory, meta) or not terminal
+
+    def save_recovered(directory: Path, meta: dict) -> bool:
+        """Saves a folder's recovered metadata; whether it stays pending (the save failed)."""
+        try:
+            save_metadata(directory, meta)
+        except OSError:
+            unsaved_metadata[directory.name] = meta
+            return True
+        return False
+
+    async def recover_interrupted() -> bool:
+        directories = await run_in_threadpool(recovery_directories)
+        if directories is None:
             return True
         pending = False
-        try:
-            directories = list(root.iterdir())
-        except (FileNotFoundError, NotADirectoryError):
-            return False
         for directory in directories:
-            if recovery_pause.is_set():
+            step = await run_in_threadpool(recovery_step, directory)
+            if step is _RECOVERY_PAUSED:
                 return True
-            if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
-                continue
-            meta = metadata(directory)
-            interrupted = meta.get("state") == states.RUN_INTERRUPTED and (directory / "evidence.jsonl").is_file()
-            if (meta.get("state") not in states.RUN_OWNED_STATES and not interrupted
-                    or not is_giraffe_run(directory, meta) or directory.name == active_id):
-                continue
-            if not interrupted and run_alive(directory, meta):
-                pending = True
-                continue
-            if meta.get("recovery_retry_at", 0) > time.time():
-                pending = True
-                continue
-            recovered_html = False
-            try:
-                saved = _report(directory / "report.json")
-            except HTTPException:
-                if (directory / "summary.json").is_file():
-                    continue  # A final verdict summary owns this run's outcome.
-                meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(),
-                            error="The writer stopped before a complete report was saved.")
+            if isinstance(step, tuple):
+                _, recovered, meta = step
+                # A folder operation that never waits: a folder another writer holds is recovered
+                # on the next pass (retry_recovery), with nothing saved and no attempt counted.
+                write = partial(write_report, recovered, directory, max_run_storage=max_run_storage)
                 try:
-                    recovered = recover_evidence(directory, meta, pause=recovery_pause)
-                    if recovery_pause.is_set():
-                        return True
-                    if recovered is not None:
-                        # A folder operation that never waits: a folder another writer holds is recovered
-                        # on the next pass (retry_recovery), with nothing saved and no attempt counted.
-                        write = partial(write_report, recovered, directory, max_run_storage=max_run_storage)
-                        from_thread.run(partial(folder_operations.write, directory, write, wait=False))
-                        meta.update(run_id=recovered.run_id, error=recovered.abort_reason,
-                                    **finished_fields(cause_of(recovered), recovered.abort_reason))
-                        recovered_html = True
+                    await folder_operations.write(directory, write, wait=False)
                 except FolderBusy:
                     pending = True
                     continue
                 except Exception as error:
-                    attempts = meta.get("recovery_attempts", 0) + 1
-                    terminal = attempts >= 5
-                    pending = pending or not terminal
-                    error_id = uuid.uuid4().hex[:8]
-                    with run_logging(directory):
-                        if attempts == 1:
-                            logger.exception("Could not recover evidence [error %s]", error_id)
-                        else:
-                            logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
-                                           attempts, type(error).__name__, error_id)
-                    reason = ("disk full" if getattr(error, "errno", None) == 28 else type(error).__name__)
-                    meta.update(error_id=error_id, recovery_attempts=attempts,
-                        recovery_retry_at=time.time() + _RECOVERY_SECONDS * 2 ** (attempts - 1),
-                        error=f"Recovery failed: {reason} (attempt {attempts}/5). [error {error_id}]")
-                    if terminal:
-                        meta["state"] = states.RUN_ERROR
-            else:
-                state = states.RUN_INTERRUPTED if saved.observations.get("interrupted") else states.RUN_COMPLETED
-                meta.update(state=state, finished_at=saved.finished_at, run_id=saved.run_id,
-                            **finished_fields(cause_of(saved), saved.abort_reason))
-                meta.pop("error", None)
-            try:
-                save_metadata(directory, meta)
-            except OSError:
-                pending = True
-                unsaved_metadata[directory.name] = meta
-            else:
-                if recovered_html:
+                    pending = await run_in_threadpool(recovery_failed, directory, meta, error) or pending
+                    continue
+                meta.update(run_id=recovered.run_id, error=recovered.abort_reason,
+                            **finished_fields(cause_of(recovered), recovered.abort_reason))
+                step = await run_in_threadpool(save_recovered, directory, meta)
+                if not step:
                     recovered_pages.append(directory)
+            pending = step or pending
         return pending
 
     async def retry_recovery(pending):
@@ -1654,7 +1684,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             # Cleanup also holds start_lock and must not overlap recovery.
             if states.admission_conflict("recovery", server_activities()) is None and not start_lock.locked():
                 recovery_pause.clear()
-                pending = await run_in_threadpool(recover_interrupted)
+                pending = await recover_interrupted()
                 write_recovered_pages()
 
     def write_recovered_pages():
@@ -1689,7 +1719,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # neither shorten report construction nor restart the waiting window.
         if "partial_report_deadline" not in job:
             count = max(job.get("live_request_count", 0), job.get("progress", {}).get("completed", 0))
-            job["partial_report_deadline"] = time.monotonic() + _PARTIAL_REPORT_SECONDS + min(90, count / 1000)
+            job["partial_report_deadline"] = clock.monotonic() + _PARTIAL_REPORT_SECONDS + min(90, count / 1000)
         job["state"] = job["meta"]["state"] = states.RUN_STOPPING
         # Preserve run counters without replaying a stale request/condition event.
         job["progress"] = {key: value for key, value in job["progress"].items()
@@ -1698,7 +1728,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                message="Saving partial report…", state=states.RUN_STOPPING)
         publish(job, job["progress"], None)
         job["meta"]["progress"] = run_wire.progress_snapshot(job)
-        return max(0, job["partial_report_deadline"] - time.monotonic())
+        return max(0, job["partial_report_deadline"] - clock.monotonic())
 
     html_tasks: set[asyncio.Task] = set()
     recovered_pages: list[Path] = []
@@ -1715,7 +1745,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         render_admission = asyncio.Semaphore(report_html.CONCURRENT_RENDERS)  # for this lifespan's loop
         folder_operations = _FolderOperations()  # The previous lifespan's operations were drained.
         await run_in_threadpool(remove_abandoned_pages, root)
-        pending = await run_in_threadpool(recover_interrupted)
+        pending = await recover_interrupted()
         write_recovered_pages()
         recovery = asyncio.create_task(retry_recovery(pending))
         try:
@@ -1739,7 +1769,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 except Exception:
                     logger.exception("Run worker failed during server shutdown for %s", job["id"])
                 finally:
-                    remaining = (max(0, job["partial_report_deadline"] - time.monotonic())
+                    remaining = (max(0, job["partial_report_deadline"] - clock.monotonic())
                                  if "partial_report_deadline" in job else _SHUTDOWN_SECONDS)
                     done, _ = await asyncio.wait({task}, timeout=remaining)
                     if not done:
@@ -1954,7 +1984,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             performance_cache.popitem(last=False)
         selections = cached["selections"]
         selection = (target, window)
-        now = time.monotonic()
+        now = clock.monotonic()
         prior = selections.get(selection)
         # Debounce live requests independently of incoming request event volume.
         if prior is not None and (live is None or now - prior[0] < .5):

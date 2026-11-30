@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import os
 import stat
-import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from giraffe import clock
 from giraffe.caps import MAX_SERVER_ID_CHARS
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -19,7 +19,7 @@ MAX_LINE_BYTES = 16 * 1024
 def terminal_spans(body: bytes) -> list[dict]:
     # The complete export body has arrived. This bounds termination independently
     # of SGLang's cached monotonic-to-wall-clock conversion and exporter delay.
-    received_monotonic_ns, received_at_ns = time.monotonic_ns(), time.time_ns()
+    received_monotonic_ns, received_at_ns = clock.monotonic_ns(), clock.time_ns()
     # Keep protobuf optional: ordinary Giraffe runs do not need tracing packages.
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
