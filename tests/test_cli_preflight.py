@@ -236,7 +236,7 @@ def test_friendly_configuration_messages(override, expected, location, output_fo
 def test_cli_strips_assertion_prefix_but_keeps_field_location(output_format, monkeypatch, capsys):
     from pydantic import ValidationError
 
-    def invalid(args):
+    def invalid(args, **loaded):
         raise ValidationError.from_exception_data("RunConfig", [{
             "type": "assertion_error", "loc": ("targets", 0, "url"), "input": "PRIVATE_INPUT",
             "ctx": {"error": AssertionError("target url rejected")},

@@ -122,30 +122,134 @@ _process_locks: dict[Path, threading.Lock] = {}
 _process_locks_guard = threading.Lock()
 
 
+class FolderBusy(BlockingIOError):
+    """Another holder has the run folder's lock and the caller asked not to wait for it."""
+
+
+class _Hold:
+    """One acquisition of a folder lock; `active` ends when it is released (a copied context may outlive it)."""
+
+    def __init__(self):
+        self.active = True
+
+
+# The folder locks the current context holds. A UI request waits for a lock on its event loop
+# (run_folder_lock_async) and then runs the writer in a worker thread, which inherits this context:
+# the writer's own run_folder_lock sees the lock is already held and takes no second one, so no worker
+# thread ever waits for a folder lock in the UI server.
+_held_folder_locks: contextvars.ContextVar[dict] = contextvars.ContextVar("held_folder_locks", default={})
+
+
+def _lock_key(directory: Path | str) -> str:
+    return os.path.realpath(directory)
+
+
+def _held(key: str) -> bool:
+    hold = _held_folder_locks.get().get(key)
+    return hold is not None and hold.active
+
+
+def _open_lock_file(directory: Path | str) -> int:
+    path = Path(directory) / RUN_LOCK_FILE
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path, flags, 0o644)
+
+
+def _try_lock(descriptor: int, directory: Path | str, *, blocking: bool) -> bool:
+    """Take the lock on an open lock file; False when `blocking` is off and another holder has it."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            return False
+        return True
+    with _process_locks_guard:
+        lock = _process_locks.setdefault(Path(_lock_key(directory)), threading.Lock())
+    return lock.acquire(blocking=blocking)
+
+
+def _unlock(descriptor: int, directory: Path | str) -> None:
+    if fcntl is None:
+        _process_locks[Path(_lock_key(directory))].release()
+    os.close(descriptor)  # Closing the descriptor releases the flock.
+
+
 @contextlib.contextmanager
-def run_folder_lock(directory: Path | str):
+def _holding(key: str):
+    hold = _Hold()
+    token = _held_folder_locks.set({**_held_folder_locks.get(), key: hold})
+    try:
+        yield
+    finally:
+        hold.active = False
+        _held_folder_locks.reset(token)
+
+
+@contextlib.contextmanager
+def run_folder_lock(directory: Path | str, *, blocking: bool = True):
     """Hold a run folder's report lock, shared by every Giraffe process and thread.
 
     Every writer of report.json and report.html replaces its file while holding
     it, so a page is published only for the report.json it was rendered from.
     The lock is an `flock` on RUN_LOCK_FILE inside the folder; the folder itself
     is never created, so a deleted run raises FileNotFoundError. Hold it only
-    briefly: never while rendering.
+    briefly: never while rendering. Reading a page never takes it (pages are only
+    ever replaced by rename). Re-entrant within a context that already holds it
+    (see `run_folder_lock_async`); `blocking=False` raises FolderBusy instead of
+    waiting for another holder.
     """
-    path = Path(directory) / RUN_LOCK_FILE
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, 0o644)
+    key = _lock_key(directory)
+    if _held(key):
+        yield
+        return
+    descriptor = _open_lock_file(directory)
     try:
-        if fcntl is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
-            return
-        with _process_locks_guard:
-            lock = _process_locks.setdefault(path.resolve(), threading.Lock())
-        with lock:
+        locked = _try_lock(descriptor, directory, blocking=blocking)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    if not locked:
+        os.close(descriptor)
+        raise FolderBusy(f"{directory} is locked by another writer")
+    try:
+        with _holding(key):
             yield
     finally:
-        os.close(descriptor)  # Closing the descriptor releases the flock.
+        _unlock(descriptor, directory)
+
+
+@contextlib.asynccontextmanager
+async def run_folder_lock_async(directory: Path | str, *, missing_ok: bool = False):
+    """`run_folder_lock` for the UI server's event loop: non-blocking attempts with an async backoff, so
+    waiting for another holder takes no worker thread. Work started in a worker thread while it is held
+    (run_in_threadpool copies this context) runs under it and takes no second lock. `missing_ok`: a
+    folder that does not exist yields without a lock (the writer then reports the missing folder itself)."""
+    import asyncio
+
+    key = _lock_key(directory)
+    if _held(key):
+        yield
+        return
+    try:
+        descriptor = _open_lock_file(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        if not missing_ok:
+            raise
+        yield
+        return
+    delay = 0.002
+    try:
+        while not _try_lock(descriptor, directory, blocking=False):
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.05)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    try:
+        with _holding(key):
+            yield
+    finally:
+        _unlock(descriptor, directory)
 
 
 def remove_abandoned_page_temporaries(directory: Path | str, *, now: float | None = None) -> None:

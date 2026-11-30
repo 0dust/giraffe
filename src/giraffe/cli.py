@@ -46,7 +46,7 @@ if _required_modules_available():
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, load_configuration, load_report,
-                                    migrated_configuration, parser)
+                                    migrated_configuration, parser, report_file)
 else:
     raise SystemExit(states.EXIT_CODE_USAGE)
 
@@ -110,19 +110,13 @@ def _report_for_render(path: Path) -> RunReport:
         return recovered
 
 
-def _run_inputs(args: argparse.Namespace) -> dict[str, Path | None]:
-    """Every file a run reads its configuration or comparison from, by what it is."""
-    from giraffe.cli_parser import saved_run_source
+def _run_records(path: Path) -> dict[str, Path]:
+    """A run folder's other records (its status and journal), which reading it may recover from or into."""
+    from giraffe.cli_parser import RUN_RECORDS
 
-    def report_file(path: Path | None) -> Path | None:
-        return path / "report.json" if path is not None and path.is_dir() else path
-
-    config = getattr(args, "config", None)
-    from_run = getattr(args, "from_run", None)
-    return {"the --config file": None if config == Path("-") else config,
-            "the --manifest report": report_file(getattr(args, "manifest", None)),
-            "the --from report": saved_run_source(from_run) if from_run is not None else None,
-            "the --baseline report": report_file(getattr(args, "baseline", None))}
+    if not path.is_dir():
+        return {}
+    return {f"a record of the run being read ({name})": path / name for name in RUN_RECORDS if name != "report.json"}
 
 
 def _saved_run_storage_limit(report) -> int:
@@ -697,7 +691,7 @@ def _main(argv: list[str] | None = None) -> int:
             destination = args.output or default_html_path(args.run_dir)
             if collision := output_collision({"--junit": args.junit, "--summary-md": args.summary_md,
                                               "HTML": destination if args.html else None},
-                                             {"the report being read": source}):
+                                             {"the report being read": source, **_run_records(args.run_dir)}):
                 raise ValueError(collision)
             # A run recovered just now gets its page once, like every finished run; a page that is not
             # written (its report.html not safe to replace, say) leaves the run a warning, as after a run.
@@ -768,12 +762,19 @@ def _main(argv: list[str] | None = None) -> int:
             from giraffe.dataset_import import try_example_config
 
             validation_input = load_configuration(args.config)
+            opened = {"the --config file": args.config}
             config = try_example_config(migrated_configuration(validation_input, ConfigDraft),
                                         args.fixture_id, args.target_name)
             baseline = None
         else:
-            config = configuration(args)
-            baseline = load_report(args.baseline) if args.baseline else None
+            # Every file the run reads, exactly as its loader opened it: the output check below never
+            # resolves an input again, so a file that appears after the read (recovery) cannot redirect it.
+            opened: dict[str, Path] = {}
+            config = configuration(args, opened=opened)
+            baseline = None
+            if args.baseline:
+                opened["the --baseline report"] = baseline_file = report_file(args.baseline)
+                baseline = load_report(baseline_file)
         runs_root = getattr(args, "runs_dir", None) or Path("runs")
         directory = args.output or runs_root / datetime.now(timezone.utc).strftime(
             "%Y%m%dT%H%M%S.%fZ"
@@ -790,7 +791,7 @@ def _main(argv: list[str] | None = None) -> int:
                                           "HTML": None if getattr(args, "no_html", False) else directory / "report.html",
                                           "--junit": getattr(args, "junit", None),
                                           "--summary-md": getattr(args, "summary_md", None),
-                                          "--save-config": getattr(args, "save_config", None)}, _run_inputs(args)):
+                                          "--save-config": getattr(args, "save_config", None)}, opened):
             raise ValueError(collision)
         if getattr(args, "save_config", None):
             args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n")
