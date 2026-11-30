@@ -406,11 +406,12 @@ def test_malformed_policy_evidence_is_unknown(body):
 
 
 @pytest.mark.parametrize("excluded", ["not_dispatched", "budget_exhausted"])
-async def test_excluded_local_outcomes_do_not_count_as_gateway_failures_or_pass(monkeypatch, excluded):
+def test_excluded_local_outcomes_do_not_count_as_gateway_failures_or_pass(monkeypatch, excluded):
     from giraffe.gateway_policy import summarize
     from giraffe.request_outcome import preparation_failure_reason
+    from tests.virtual_clock import run_virtual
 
-    _, state, _ = await exercise(monkeypatch)
+    _, state, _ = run_virtual(monkeypatch, exercise(monkeypatch))
     record = next(record for record in state.records if record.identity == "peer" and record.valid)
     if excluded == "not_dispatched":
         extra = record.model_copy(update=dict(
@@ -432,10 +433,11 @@ async def test_excluded_local_outcomes_do_not_count_as_gateway_failures_or_pass(
 
 
 @pytest.mark.parametrize("behavior", ["overadmit", "early"])
-async def test_local_preparation_failure_does_not_hide_proven_gateway_violation(monkeypatch, behavior):
+def test_local_preparation_failure_does_not_hide_proven_gateway_violation(monkeypatch, behavior):
     from giraffe.gateway_policy import summarize
+    from tests.virtual_clock import run_virtual
 
-    _, state, _ = await exercise(monkeypatch, behavior=behavior)
+    _, state, _ = run_virtual(monkeypatch, exercise(monkeypatch, behavior=behavior))
     original = next(record for record in state.records if record.identity == "limited")
     extra = original.model_copy(update=dict(
         id="not-sent", status="failed", valid=False, not_dispatched=True, dispatch_ms=None))

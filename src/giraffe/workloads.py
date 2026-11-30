@@ -113,12 +113,6 @@ def label_prompt(chars, prefix=""):
 
 
 
-async def arrivals(run, target, client, fixtures=None):
-    """Compatibility import; legacy configs are migrated to the unified check."""
-    from giraffe.load_test import execute
-    return await execute(run, target, client)
-
-
 def prefix_admitted(input_chars, max_tokens, context_limit):
     # Filler can use ~3.6 chars/token; reserve extra for the hex nonce and template.
     return (input_chars + 2) // 3 + 20 + max_tokens + 32 <= context_limit
@@ -593,7 +587,7 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
                              "gateway_policy"} and not run.allowed(target.name):
                 run.unfinished[target.name].update(selected)
                 continue
-            if field in {"arrivals", "consistency"}:
+            if field == "consistency":
                 await callback(run, target, client, fixtures)
             else:
                 await callback(run, target, client)
@@ -625,8 +619,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             from giraffe.multi_user import result as user_result
             result_value = user_result(run, target)
             result.append(result_value)
-            continue
-        if check in {"concurrency", "token_stress"}:
             continue
         if check not in selected:
             continue
@@ -740,17 +732,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 ),
                 "interpretation": "First observed use is not proof of an empty cache; timing alone does not establish reuse.",
             }
-        if check == "arrivals":
-            metrics["schedule"] = run.observations[target.name].get("arrivals", {})
-            if (metrics["schedule"].get("unissued") or metrics["schedule"].get("delayed")
-                    or metrics["schedule"].get("incomplete")):
-                status, summary = (
-                    "inconclusive",
-                    "Scheduled traffic was delayed, unissued or cancelled before completion; "
-                    "configured arrival rate is not established.",
-                )
-            elif not configured_metrics(config.limits, check):
-                status, summary = "inconclusive", "Arrivals observed; no acceptance limit configured."
         if check == "sessions":
             metrics["sessions"] = run.observations[target.name].get("sessions")
             from .session_metrics import performance

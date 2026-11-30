@@ -2,7 +2,6 @@
 
 Order is combinations, mixed, stress, then controlled interference. Within each
 workload: increasing concurrency, constant rates, Poisson rates, bursts-only.
-Imported legacy schedules follow the primary schedule without sharing overlays.
 """
 
 from __future__ import annotations
@@ -75,16 +74,6 @@ class _LongOutputProgress(OutputProgress):
 
 def interference_shapes(settings):
     return ["short_short", "short_long" if settings.workloads.interference.mode == "short_during_long" else "long_short"]
-
-
-def settings_sets(settings):
-    return [
-        ("primary", settings),
-        *[
-            (f"legacy_{i}_{v.source}", v.settings)
-            for i, v in enumerate(getattr(settings, "migrated_tests", []))
-        ],
-    ]
 
 
 def running_shapes(settings):
@@ -205,8 +194,7 @@ def saved_shape_warnings(config):
         budgets = [case.max_tokens or cap for case in config.request_pack.cases]
     if not estimates and config.custom_fixtures:
         try:
-            sources = load_custom_fixtures(config.custom_fixtures,
-                legacy_max_output_tokens=config.legacy_custom_fixture_max_output_tokens)
+            sources = load_custom_fixtures(config.custom_fixtures)
         except (OSError, ValueError):
             # Planning may inspect a portable configuration before its local
             # source is available. Execution retains source-file validation.
@@ -216,21 +204,21 @@ def saved_shape_warnings(config):
     if not estimates:
         return []
     warnings = []
-    for _, settings in settings_sets(config.load_test):
-        for size in dict.fromkeys(shape.split("_")[0] for shape in running_shapes(settings)):
-            if any(_in_input_class(settings, size, tokens) for tokens in estimates):
+    settings = config.load_test
+    for size in dict.fromkeys(shape.split("_")[0] for shape in running_shapes(settings)):
+        if any(_in_input_class(settings, size, tokens) for tokens in estimates):
+            continue
+        shapes = [" → ".join(part.title() for part in s.split("_")) for s in running_shapes(settings) if s.startswith(size + "_")]
+        phrase = "long enough" if size == "long" else "in the length class"
+        warnings.append(f"No saved question is {phrase} for {size.title()} input; {', '.join(shapes)} results will be inconclusive")
+    if settings.workloads.stress.enabled:
+        for shape in settings.workloads.stress.cases:
+            if not shape.endswith("_long"):
                 continue
-            shapes = [" → ".join(part.title() for part in s.split("_")) for s in running_shapes(settings) if s.startswith(size + "_")]
-            phrase = "long enough" if size == "long" else "in the length class"
-            warnings.append(f"No saved question is {phrase} for {size.title()} input; {', '.join(shapes)} results will be inconclusive")
-        if settings.workloads.stress.enabled:
-            for shape in settings.workloads.stress.cases:
-                if not shape.endswith("_long"):
-                    continue
-                eligible = [i for i, tokens in enumerate(estimates)
-                            if _in_input_class(settings, shape.split("_")[0], tokens)] or list(range(len(estimates)))
-                for budget in sorted({budgets[i] for i in eligible if budgets[i] < stress_output_floor(settings)}):
-                    warnings.append(f"{load_shape_label(shape)}: {stress_budget_reason(settings, budget)}. Results will be inconclusive; saved budgets are preserved.")
+            eligible = [i for i, tokens in enumerate(estimates)
+                        if _in_input_class(settings, shape.split("_")[0], tokens)] or list(range(len(estimates)))
+            for budget in sorted({budgets[i] for i in eligible if budgets[i] < stress_output_floor(settings)}):
+                warnings.append(f"{load_shape_label(shape)}: {stress_budget_reason(settings, budget)}. Results will be inconclusive; saved budgets are preserved.")
     return list(dict.fromkeys(warnings))
 
 
@@ -299,60 +287,57 @@ def traffic_points(settings):
 
 def test_points(settings):
     points = []
-    for source, own in settings_sets(settings):
-        w = own.workloads
-        workloads = (
-            [("combinations", s, s) for s in w.combinations.selected]
-            if w.combinations.enabled
-            else []
-        )
-        if w.mixed.enabled:
-            workloads.append(("mixed", "mixed", None))
-        if w.stress.enabled:
-            workloads += [("stress", s, s) for s in w.stress.cases]
-        for kind, workload, shape in workloads:
-            for traffic in traffic_points(own):
-                suffix = (
-                    f"c{traffic['level']}"
-                    if traffic["level"]
-                    else f"r{traffic['rate']:g}"
-                    if traffic["rate"]
-                    else "only"
-                )
-                pattern = traffic["pattern"] + (
-                    "_bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""
-                )
-                points.append(
-                    {
-                        "id": f"load_{source}_{kind}_{workload}_{pattern}_{suffix}",
-                        "source": source,
-                        "type": kind,
-                        "workload": workload,
-                        "shape": shape,
-                        **traffic,
-                        "configured_window_seconds": own.schedule.duration_seconds,
-                        "windows": 1,
-                    }
-                )
-        if w.interference.enabled:
-            points += [
+    w = settings.workloads
+    workloads = (
+        [("combinations", s, s) for s in w.combinations.selected]
+        if w.combinations.enabled
+        else []
+    )
+    if w.mixed.enabled:
+        workloads.append(("mixed", "mixed", None))
+    if w.stress.enabled:
+        workloads += [("stress", s, s) for s in w.stress.cases]
+    for kind, workload, shape in workloads:
+        for traffic in traffic_points(settings):
+            suffix = (
+                f"c{traffic['level']}"
+                if traffic["level"]
+                else f"r{traffic['rate']:g}"
+                if traffic["rate"]
+                else "only"
+            )
+            pattern = traffic["pattern"] + (
+                "_bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""
+            )
+            points.append(
                 {
-                    "id": f"load_{source}_interference_c{n}",
-                    "source": source,
-                    "type": "interference",
-                    "workload": "interference",
-                    "shape": None,
-                    "pattern": "interference",
-                    "interference_mode": w.interference.mode,
-                    "level": n,
-                    "rate": None,
-                    "bursts": None,
-                    "windows": 2,
-                    "configured_window_seconds": own.schedule.duration_seconds,
+                    "id": f"load_primary_{kind}_{workload}_{pattern}_{suffix}",
+                    "type": kind,
+                    "workload": workload,
+                    "shape": shape,
+                    **traffic,
+                    "configured_window_seconds": settings.schedule.duration_seconds,
+                    "windows": 1,
                 }
-                for n in own.patterns.concurrent.levels
-                if n >= 2
-            ]
+            )
+    if w.interference.enabled:
+        points += [
+            {
+                "id": f"load_primary_interference_c{n}",
+                "type": "interference",
+                "workload": "interference",
+                "shape": None,
+                "pattern": "interference",
+                "interference_mode": w.interference.mode,
+                "level": n,
+                "rate": None,
+                "bursts": None,
+                "windows": 2,
+                "configured_window_seconds": settings.schedule.duration_seconds,
+            }
+            for n in settings.patterns.concurrent.levels
+            if n >= 2
+        ]
     return points
 
 
@@ -369,19 +354,17 @@ def scheduled_count(settings, point):
 
 def load_time_plan(settings, *, predicted_extensions=None):
     predicted_extensions = predicted_extensions or {}
-    own = dict(settings_sets(settings))
     points = test_points(settings)
-    expected = sum(scheduled_count(own[p["source"]], p) or 0 for p in points)
+    expected = sum(scheduled_count(settings, p) or 0 for p in points)
     unknown = any(p["pattern"] in {"concurrent", "interference"} for p in points)
     approximate = any(p["pattern"] == "poisson" for p in points)
     def known(point):
-        config = own[point["source"]]
-        bursts = burst_count(config) * config.patterns.bursts.size if point["bursts"] else 0
-        constant = math.ceil(point["rate"] * config.schedule.duration_seconds) if point["pattern"] == "constant" else 0
+        bursts = burst_count(settings) * settings.patterns.bursts.size if point["bursts"] else 0
+        constant = math.ceil(point["rate"] * settings.schedule.duration_seconds) if point["pattern"] == "constant" else 0
         return bursts + constant
     windows = sum(p["windows"] for p in points)
-    sending = sum(p["windows"] * own[p["source"]].schedule.duration_seconds for p in points)
-    allowances = sum(p["windows"] * own[p["source"]].request_timeout_seconds for p in points)
+    sending = sum(p["windows"] * settings.schedule.duration_seconds for p in points)
+    allowances = sum(p["windows"] * settings.request_timeout_seconds for p in points)
     extensions = sum(predicted_extensions.get(p["id"], 0) for p in points)
     rows = {}
     for kind in LOAD_TITLES:
@@ -392,41 +375,38 @@ def load_time_plan(settings, *, predicted_extensions=None):
                 "test_points": len(selected),
                 "windows": sum(p["windows"] for p in selected),
                 "configured_load_seconds": sum(
-                    p["windows"] * own[p["source"]].schedule.duration_seconds for p in selected
+                    p["windows"] * settings.schedule.duration_seconds for p in selected
                 ),
                 "sending_extension_seconds": sum(
                     predicted_extensions.get(p["id"], 0) for p in selected
                 ),
                 "finish_allowance_seconds": sum(
-                    p["windows"] * own[p["source"]].request_timeout_seconds for p in selected
+                    p["windows"] * settings.request_timeout_seconds for p in selected
                 ),
                 "expected_requests": sum(
-                    scheduled_count(own[p["source"]], p) or 0 for p in selected
+                    scheduled_count(settings, p) or 0 for p in selected
                 ),
                 "known_scheduled_requests": sum(known(p) for p in selected),
                 "unknown_requests": any(
-                    scheduled_count(own[p["source"]], p) is None for p in selected
+                    scheduled_count(settings, p) is None for p in selected
                 ),
                 "approximate": any(p["pattern"] == "poisson" for p in selected),
             }
     execution_summary = []
-    for source, value in own.items():
-        source_points = [p for p in points if p["source"] == source]
-        workloads = value.workloads
-        per_workload = len(traffic_points(value))
-        suffix = "" if source == "primary" else f" Imported {source} schedule."
-        if workloads.combinations.enabled:
-            execution_summary.append(f"{len(workloads.combinations.selected)} individual size combinations × {per_workload} traffic points." + suffix)
-        if workloads.mixed.enabled:
-            execution_summary.append(f"One random mix of {len(workloads.mixed.selected)} request types × {per_workload} traffic points." + suffix)
-        if workloads.stress.enabled:
-            execution_summary.append(f"{len(workloads.stress.cases)} token-stress cases × {per_workload} traffic points." + suffix)
-            if any(shape.endswith("_long") for shape in workloads.stress.cases):
-                execution_summary.append(f"Required long-output stress coverage: {stress_output_floor(value)} tokens ({workloads.stress.min_output_percent:g}% of Long output cap {value.profile.long.output_tokens})." + suffix)
-        comparison = [p for p in source_points if p["type"] == "interference"]
-        if comparison:
-            control = sum(p["windows"] * (value.schedule.duration_seconds + value.request_timeout_seconds) for p in comparison)
-            execution_summary.append(f"{len(comparison)} short-answer checks at concurrency {', '.join(str(p['level']) for p in comparison)}: short answers alone, then with a long request. {int(control // 60)}m {round(control % 60)}s including the per-request timeout upper bound." + suffix)
+    workloads = settings.workloads
+    per_workload = len(traffic_points(settings))
+    if workloads.combinations.enabled:
+        execution_summary.append(f"{len(workloads.combinations.selected)} individual size combinations × {per_workload} traffic points.")
+    if workloads.mixed.enabled:
+        execution_summary.append(f"One random mix of {len(workloads.mixed.selected)} request types × {per_workload} traffic points.")
+    if workloads.stress.enabled:
+        execution_summary.append(f"{len(workloads.stress.cases)} token-stress cases × {per_workload} traffic points.")
+        if any(shape.endswith("_long") for shape in workloads.stress.cases):
+            execution_summary.append(f"Required long-output stress coverage: {stress_output_floor(settings)} tokens ({workloads.stress.min_output_percent:g}% of Long output cap {settings.profile.long.output_tokens}).")
+    comparison = [p for p in points if p["type"] == "interference"]
+    if comparison:
+        control = sum(p["windows"] * (settings.schedule.duration_seconds + settings.request_timeout_seconds) for p in comparison)
+        execution_summary.append(f"{len(comparison)} short-answer checks at concurrency {', '.join(str(p['level']) for p in comparison)}: short answers alone, then with a long request. {int(control // 60)}m {round(control % 60)}s including the per-request timeout upper bound.")
     return {
         "scheduled_tests": sum(p["type"] != "interference" for p in points),
         "comparison_checks": sum(p["type"] == "interference" for p in points),
@@ -436,7 +416,7 @@ def load_time_plan(settings, *, predicted_extensions=None):
         "upper_allowance_label": (
             "Upper allowance before any window extension"
             if any(p["pattern"] == "concurrent" and p["type"] not in {"mixed", "interference"}
-                   and own[p["source"]].pass_criteria.min_valid_responses > p["level"]
+                   and settings.pass_criteria.min_valid_responses > p["level"]
                    and not predicted_extensions.get(p["id"], 0) for p in points)
             else "Upper allowance including request deadlines"
         ),
@@ -452,17 +432,15 @@ def load_time_plan(settings, *, predicted_extensions=None):
         + (f"{'≈ ' if approximate else ''}{expected:,.0f}" if expected or not unknown else ""),
         "execution_order": [point_label(p) for p in points],
         "execution_summary": execution_summary,
-        "execution_order_notes": list(dict.fromkeys(
-            "Level 1: not applicable to the short-answer comparison (needs at least 2 concurrent requests)"
-            for value in own.values()
-            if value.workloads.interference.enabled and 1 in value.patterns.concurrent.levels
-        )),
+        "execution_order_notes": (
+            ["Level 1: not applicable to the short-answer comparison (needs at least 2 concurrent requests)"]
+            if settings.workloads.interference.enabled and 1 in settings.patterns.concurrent.levels else []
+        ),
         "minimum_initial_requests_per_target": minimum_reservation(settings),
         "points": points,
         "workloads": rows,
         "burst_previews": [
             {
-                "source": name,
                 "times_seconds": burst_times(v),
                 "requests": len(burst_times(v)) * v.patterns.bursts.size,
                 "text": f"{len(burst_times(v))} bursts per test: at {', '.join(f'{t:g}' for t in burst_times(v)[:6])}{', …' if len(burst_times(v)) > 6 else ''} seconds. "
@@ -470,7 +448,7 @@ def load_time_plan(settings, *, predicted_extensions=None):
                 + ("additional requests per arrival-pattern test" if v.patterns.constant.enabled or v.patterns.poisson.enabled else "scheduled requests in this burst-only test")
                 + f". No burst starts at or after {v.schedule.duration_seconds:g}s.",
             }
-            for name, v in own.items()
+            for v in (settings,)
             if v.patterns.bursts.enabled
         ],
         "note": "Configured upper allowance before setup and other checks; completion-driven counts are unknown. Run limits may stop work early.",
@@ -517,14 +495,13 @@ def admission_limit(config, settings):
 
 
 def required_slots(config):
-    settings = dict(settings_sets(config.load_test))
     return max(
         [
             1,
             *[
                 point["level"]
                 if point["level"] is not None
-                else admission_limit(config, settings[point["source"]])
+                else admission_limit(config, config.load_test)
                 for point in test_points(config.load_test)
             ],
         ]
@@ -542,85 +519,79 @@ def minimum_reservation(settings):
 
 
 def validate_config(config):
-    for source, own in settings_sets(config.load_test):
-        prefix = (
-            "load_test."
-            if source == "primary"
-            else f"load_test.migrated_tests.{int(source.split('_')[1])}.settings."
+    own, prefix = config.load_test, "load_test."
+    levels = own.patterns.concurrent.levels
+    if own.workloads.interference.enabled and not any(n >= 2 for n in levels):
+        load_validation_error(
+            [prefix + "patterns.concurrent.levels", "concurrency"],
+            "The long-input / short-answer test needs an eligible concurrency level of at least 2 under the run ceiling.",
         )
-        levels = own.patterns.concurrent.levels
-        if own.workloads.interference.enabled and not any(n >= 2 for n in levels):
-            load_validation_error(
-                [prefix + "patterns.concurrent.levels", "concurrency"],
-                "The long-input / short-answer test needs an eligible concurrency level of at least 2 under the run ceiling.",
-            )
-        fields = [prefix + "patterns.concurrent.levels", "concurrency"]
-        if (
-            (own.patterns.concurrent.enabled or own.workloads.interference.enabled)
-            and config.concurrency is not None
-            and max(levels) * (len(config.targets) if config.overlap_models else 1)
-            > config.concurrency
-        ):
-            load_validation_error(
-                fields,
-                f"Concurrency levels exceed the run ceiling: {max(levels)}" + (f" × {len(config.targets)} endpoints" if config.overlap_models else "") + f" > {config.concurrency}. Update Run limits or lower the levels.",
-                values={prefix + "patterns.concurrent.levels": levels, "concurrency": config.concurrency},
-            )
-        standard = any(
-            getattr(own.workloads, k).enabled for k in ("combinations", "mixed", "stress")
+    fields = [prefix + "patterns.concurrent.levels", "concurrency"]
+    if (
+        (own.patterns.concurrent.enabled or own.workloads.interference.enabled)
+        and config.concurrency is not None
+        and max(levels) * (len(config.targets) if config.overlap_models else 1)
+        > config.concurrency
+    ):
+        load_validation_error(
+            fields,
+            f"Concurrency levels exceed the run ceiling: {max(levels)}" + (f" × {len(config.targets)} endpoints" if config.overlap_models else "") + f" > {config.concurrency}. Update Run limits or lower the levels.",
+            values={prefix + "patterns.concurrent.levels": levels, "concurrency": config.concurrency},
         )
-        if standard and own.patterns.bursts.enabled:
-            if config.concurrency is not None and own.patterns.bursts.size > config.concurrency and not getattr(own, "legacy_source", None):
-                load_validation_error(
-                    [prefix + "patterns.bursts.size", "concurrency"],
-                    "One burst exceeds the concurrency ceiling and cannot be dispatched in full.",
-                    values={prefix + "patterns.bursts.size": own.patterns.bursts.size, "concurrency": config.concurrency},
-                )
-        for point in traffic_points(own) if standard else []:
-            count = scheduled_count(own, point) or 0
-            if count > MAX_PLANNED_ARRIVALS:
-                probe = own.model_copy(deep=True)
-                low, high = 0, own.schedule.duration_seconds
-                while low < high:
-                    middle = (low + high + 1) // 2
-                    probe.schedule.duration_seconds = middle
-                    if all((scheduled_count(probe, other) or 0) <= MAX_PLANNED_ARRIVALS for other in traffic_points(probe)):
-                        low = middle
-                    else:
-                        high = middle - 1
-                rate_field = prefix + ("patterns.rates" if point["rate"] else "patterns.bursts.gap_seconds")
-                duration_field = prefix + "schedule.duration_seconds"
-                minutes, seconds = divmod(low, 60)
-                rate_text = f"{point['rate']:g} requests/second × {own.schedule.duration_seconds:,} seconds" if point["rate"] else ""
-                if point["bursts"]:
-                    rate_text += (" + " if rate_text else "") + f"{burst_count(own) * own.patterns.bursts.size:,} burst offers"
-                rate_text += " = " if rate_text else ""
-                minimum_window = max(1, math.floor(own.patterns.bursts.first_seconds) + 1) if point["bursts"] else 1
-                feasible = low >= minimum_window
-                boundary = (f"At this rate, the longest stage is {low} seconds ({minutes} minutes {seconds} seconds). "
-                    if feasible else f"Even the minimum valid sending window ({minimum_window} seconds) exceeds this bound; reduce the sending rate or burst size/frequency. ")
-                message = (rate_text + f"{count:,.0f} planned arrivals. This traffic plan allows at most {MAX_PLANNED_ARRIVALS:,} per endpoint. "
-                    + boundary + "This bounds scheduled traffic only; run budgets are separate.")
-                actions = ([{"label": f"Use {low} seconds", "field": duration_field, "value": low}] if feasible else [])
-                if point["rate"]:
-                    actions.append({"label": "Edit Rates (requests/second)", "field": prefix + "patterns.rates"})
-                if point["bursts"]:
-                    actions.append({"label": "Edit Time between burst starts (seconds)", "field": prefix + "patterns.bursts.gap_seconds"})
-                load_validation_error(
-                    [rate_field, duration_field], message,
-                    values={rate_field: own.patterns.rates if point["rate"] else own.patterns.bursts.gap_seconds, duration_field: own.schedule.duration_seconds,
-                            "planned_arrivals": count, "maximum_planned_arrivals": MAX_PLANNED_ARRIVALS,
-                            "longest_stage_seconds": low},
-                    actions=actions,
-                )
-        if own.workloads.interference.enabled and not config.stream:
+    standard = any(
+        getattr(own.workloads, k).enabled for k in ("combinations", "mixed", "stress")
+    )
+    if standard and own.patterns.bursts.enabled:
+        if config.concurrency is not None and own.patterns.bursts.size > config.concurrency:
             load_validation_error(
-                [prefix + "workloads.interference.enabled", "stream"],
-                "Long input during an active short stream needs streaming responses.",
-                values={prefix + "workloads.interference.enabled": True, "stream": config.stream},
+                [prefix + "patterns.bursts.size", "concurrency"],
+                "One burst exceeds the concurrency ceiling and cannot be dispatched in full.",
+                values={prefix + "patterns.bursts.size": own.patterns.bursts.size, "concurrency": config.concurrency},
             )
-    settings = dict(settings_sets(config.load_test))
-    required = sum(initial_requests(p) for p in test_points(config.load_test) if not getattr(settings[p["source"]], "legacy_source", None)) * len(config.targets)
+    for point in traffic_points(own) if standard else []:
+        count = scheduled_count(own, point) or 0
+        if count > MAX_PLANNED_ARRIVALS:
+            probe = own.model_copy(deep=True)
+            low, high = 0, own.schedule.duration_seconds
+            while low < high:
+                middle = (low + high + 1) // 2
+                probe.schedule.duration_seconds = middle
+                if all((scheduled_count(probe, other) or 0) <= MAX_PLANNED_ARRIVALS for other in traffic_points(probe)):
+                    low = middle
+                else:
+                    high = middle - 1
+            rate_field = prefix + ("patterns.rates" if point["rate"] else "patterns.bursts.gap_seconds")
+            duration_field = prefix + "schedule.duration_seconds"
+            minutes, seconds = divmod(low, 60)
+            rate_text = f"{point['rate']:g} requests/second × {own.schedule.duration_seconds:,} seconds" if point["rate"] else ""
+            if point["bursts"]:
+                rate_text += (" + " if rate_text else "") + f"{burst_count(own) * own.patterns.bursts.size:,} burst offers"
+            rate_text += " = " if rate_text else ""
+            minimum_window = max(1, math.floor(own.patterns.bursts.first_seconds) + 1) if point["bursts"] else 1
+            feasible = low >= minimum_window
+            boundary = (f"At this rate, the longest stage is {low} seconds ({minutes} minutes {seconds} seconds). "
+                if feasible else f"Even the minimum valid sending window ({minimum_window} seconds) exceeds this bound; reduce the sending rate or burst size/frequency. ")
+            message = (rate_text + f"{count:,.0f} planned arrivals. This traffic plan allows at most {MAX_PLANNED_ARRIVALS:,} per endpoint. "
+                + boundary + "This bounds scheduled traffic only; run budgets are separate.")
+            actions = ([{"label": f"Use {low} seconds", "field": duration_field, "value": low}] if feasible else [])
+            if point["rate"]:
+                actions.append({"label": "Edit Rates (requests/second)", "field": prefix + "patterns.rates"})
+            if point["bursts"]:
+                actions.append({"label": "Edit Time between burst starts (seconds)", "field": prefix + "patterns.bursts.gap_seconds"})
+            load_validation_error(
+                [rate_field, duration_field], message,
+                values={rate_field: own.patterns.rates if point["rate"] else own.patterns.bursts.gap_seconds, duration_field: own.schedule.duration_seconds,
+                        "planned_arrivals": count, "maximum_planned_arrivals": MAX_PLANNED_ARRIVALS,
+                        "longest_stage_seconds": low},
+                actions=actions,
+            )
+    if own.workloads.interference.enabled and not config.stream:
+        load_validation_error(
+            [prefix + "workloads.interference.enabled", "stream"],
+            "Long input during an active short stream needs streaming responses.",
+            values={prefix + "workloads.interference.enabled": True, "stream": config.stream},
+        )
+    required = sum(initial_requests(p) for p in test_points(config.load_test)) * len(config.targets)
     if config.max_requests is not None and required > config.max_requests:
         load_validation_error(
             ["max_requests", "load_test.patterns.concurrent.levels"],
@@ -673,7 +644,7 @@ def build_spec(
     details = {
         **{
             k: point[k]
-            for k in ("id", "type", "workload", "pattern", "level", "rate", "bursts", "source")
+            for k in ("id", "type", "workload", "pattern", "level", "rate", "bursts")
         },
         "point_id": point["id"],
         "shape": shape,
@@ -1061,20 +1032,17 @@ async def arrival_window(run, target, client, settings, point, calibration):
         traffic=traffic,
         rate_rps=point["rate"] or 1,
         stage_index=0,
-        fixtures={},
         execute=send,
         reserve_offer=lambda: (point.get("request_allowance") is None or run.budget_counts[target.name] - point["budget_start"] < point["request_allowance"]) and run.reserve_offer(target.name),
         try_acquire=run.try_acquire_slot,
         release=run.release_slot,
         stop_reason=stop,
         deadline=run.deadline,
-        limits=settings.pass_criteria.timing_limits(),
         schedule_override=[(o["offset_seconds"], o["shape"]) for o in offers],
         spec_factory=offer_spec,
         check_id="load",
         scenario=point["id"],
         run_start=run.start,
-        return_evidence=True,
         on_drop=lambda: run.drop_offer(target.name, point["id"]),
         schedule_observations=run.observations[target.name].setdefault("schedule_transitions", []),
         schedule_stage_id=point["id"],
@@ -1331,7 +1299,7 @@ def measurements(run, target, settings, point, records, shape):
     denominator = outcomes["evaluated"]
     group = {
         k: point[k]
-        for k in ("id", "type", "workload", "pattern", "level", "rate", "bursts", "source")
+        for k in ("id", "type", "workload", "pattern", "level", "rate", "bursts")
     }
     average, peak = inflight(rows, point.get("sending_start_ms"), point.get("sending_end_ms"))
     group.update(
@@ -1800,12 +1768,10 @@ def publish_point(run, target, point):
 
 async def execute(run, target, client):
     settings = run.config.load_test
-    own = dict(settings_sets(settings))
     points = test_points(settings)
     observation = {
         "points": points,
         "plan": load_time_plan(settings),
-        "migration_notes": list(run.config._migration_notes),
         "calibrations": [],
         "workload_source": "request_pack"
         if getattr(run, "pack_specs", [])
@@ -1822,11 +1788,8 @@ async def execute(run, target, client):
     if run.config.custom_fixtures:
         from giraffe.fixtures import load_custom_fixtures
 
-        run.load_custom_specs = load_custom_fixtures(
-            run.config.custom_fixtures,
-            legacy_max_output_tokens=run.config.legacy_custom_fixture_max_output_tokens,
-        )
-    calibration = {}
+        run.load_custom_specs = load_custom_fixtures(run.config.custom_fixtures)
+    cache = {}
     for point in points:
         for phase in ("baseline", "probe") if point["type"] == "interference" else (None,):
             scenario = point["id"] + ("." + phase if phase else "")
@@ -1834,7 +1797,7 @@ async def execute(run, target, client):
     cancellation = None
     reserved_checks = later_reservation(run.config)
     for index, point in enumerate(points):
-        cfg = own[point["source"]]
+        cfg = settings
         records = []
         point.update(
             cut_short=False,
@@ -1855,12 +1818,9 @@ async def execute(run, target, client):
             for s in shapes
         ):
             point["blocked"] = f"Request targets exceed known context window {context} ({source})."
-        elif point["source"] in calibration and any(v["status"] == "fail" for v in calibration[point["source"]].values()):
-            point["calibration_failure"] = next(v["reason"] for v in calibration[point["source"]].values() if v["status"] == "fail")
+        elif any(v["status"] == "fail" for v in cache.values()):
+            point["calibration_failure"] = next(v["reason"] for v in cache.values() if v["status"] == "fail")
         elif run.allowed(target.name) and cancellation is None:
-            if point["source"] not in calibration:
-                calibration[point["source"]] = {}
-            cache = calibration[point["source"]]
             if not (getattr(run, "pack_specs", []) or getattr(run, "load_custom_specs", [])):
                 for shape in shapes:
                     a, b = shape.split("_")
@@ -1872,9 +1832,7 @@ async def execute(run, target, client):
                             cancellation = exc
                             point.update(cut_short=True, window_reason=run.stop_reason(target.name) or "execution cancelled")
                             break
-                        observation["calibrations"].append(
-                            {"source": point["source"], **cache[key]}
-                        )
+                        observation["calibrations"].append(cache[key])
                 if any(v["status"] == "fail" for v in cache.values()):
                     point["calibration_failure"] = next(
                         v["reason"] for v in cache.values() if v["status"] == "fail"
@@ -1943,10 +1901,9 @@ def _minimum_request_budget(run):
     fixed = [row for row in plan["rows"] if not row["id"].startswith("load_")]
     if any(row["requests_per_target"] is None for row in fixed):
         return None, "unknown_request_count"
-    settings = dict(settings_sets(run.config.load_test))
     required = sum(row["requests_per_target"] for row in fixed)
     for point in selected:
-        offers, overflow = planned_arrivals(settings[point["source"]], point)
+        offers, overflow = planned_arrivals(run.config.load_test, point)
         if overflow:
             return None, "schedule_overflow"
         required += len(offers)
@@ -2047,8 +2004,7 @@ def _result_summary(run, target, points, status, settings, *, include_remedy=Tru
     elif code == "time_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
         from .runner import _deadline_guidance
         remedy = _deadline_guidance(run.config)
-    measure_only = any(own.pass_criteria.max_first_answer_ms is None and own.pass_criteria.max_completion_ms is None
-                       for own in settings.values())
+    measure_only = settings.pass_criteria.max_first_answer_ms is None and settings.pass_criteria.max_completion_ms is None
     unscored = any(group.get("unscored", 0) for p in points for group in p.get("groups", []))
     if status == "inconclusive" and run.reason != states.STOP_CANCELLED_BY_USER and (measure_only or unscored):
         additions = []
@@ -2067,10 +2023,9 @@ def result(run, target):
     if observation is None:
         observation = {
             "points": test_points(run.config.load_test),
-            "migration_notes": list(run.config._migration_notes),
             "plan": load_time_plan(run.config.load_test),
         }
-    settings = dict(settings_sets(run.config.load_test))
+    settings = run.config.load_test
     for point in observation["points"]:
         # Recompute after deferred AI judgments, retaining inference measurements.
         rows = [
@@ -2087,14 +2042,13 @@ def result(run, target):
                 delivered_window_seconds=point.get("delivered_window_seconds", 0),
                 observation_seconds=point.get("observation_seconds", 0),
             )
-        assess_point(run, target, settings[point["source"]], point, rows)
+        assess_point(run, target, settings, point, rows)
         publish_point(run, target, point)
     accepted = {}
     for point in observation["points"]:
         if point["status"] != "pass" or point["pattern"] == "interference":
             continue
         key = (
-            point["source"],
             point["type"],
             point["workload"],
             point["pattern"],
@@ -2105,7 +2059,6 @@ def result(run, target):
             row = accepted.setdefault(
                 key,
                 {
-                    "source": point["source"],
                     "workload": point["workload"],
                     "type": point["type"],
                     "pattern": point["pattern"],

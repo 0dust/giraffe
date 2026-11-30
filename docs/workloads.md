@@ -5,10 +5,8 @@
 The public catalog has 16 checks. **Load test** combines the former concurrency,
 capacity and arrival checks. Workloads share configured run-wide request, duration
 and concurrency ceilings; Load test has its own token profile and request timeout.
-The [expanded example](../examples/workloads.yaml) includes legacy load settings
-that are migrated on import. Review its migration notes and effective settings
-before running it, or use the current schema below. Match settings to your server
-and acceptance limits.
+Review the [expanded example](../examples/workloads.yaml) and its effective settings
+before running it. Match settings to your server and acceptance limits.
 
 Built-in known-answer fixtures (correctness, JSON, context, short and traffic)
 request temperature zero only when neither `request_options` nor the case options supply a temperature.
@@ -244,8 +242,7 @@ received no output; readiness requests, evidence probes and intentional timeout
 tests are excluded. Nothing changes automatically. To allow more time, stop and
 rerun with a higher `request_timeout_seconds` (`--request-timeout`) for an inherited
 run timeout, `test_options.<check>.request_timeout_seconds` for a per-check override,
-or `load_test.request_timeout_seconds` for Load test (the warning names the nested
-settings path for migrated load tests). Equal deadlines can share a warning, which
+or `load_test.request_timeout_seconds` for Load test. Equal deadlines can share a warning, which
 names all settings involved. An explicit custom-fixture timeout is changed in the
 named fixture file's `request_timeout_seconds` field; the run timeout does not override it.
 
@@ -274,14 +271,10 @@ p95 is effectively the maximum. JSON stores request `load_point` metadata and th
 Load test check's `metrics.points`, with per-shape result groups. Highest accepted
 concurrency/rate means the highest passing setting tested, not an absolute capacity limit.
 
-Legacy `concurrent_load`, `concurrent_workloads`, `buckets`, capacity and arrival
-settings are migration input. Independent legacy schedules remain separate sequential
-tests in `load_test.migrated_tests`; rates and durations are not blended. Old p95 limits
-are not converted into per-response limits. Review migration notes for retained,
-dropped or changed settings. The CLI prints notes and the web returns `migration_notes`;
-saved manifests can retain them as `config_migration_notes`. Normalized exports use
-the current schema. Old reports still render, but comparisons across incompatible
-formats are inconclusive.
+The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed` and
+`token_stress` check ids and the `concurrent_load`, `concurrent_workloads`, `buckets`,
+`traffic` and `arrivals` blocks are no longer accepted; validation names the
+`load_test` replacement.
 
 ## Your own questions
 
@@ -584,11 +577,8 @@ limits remain inconclusive; observed task/protocol failures remain failures.
 Fixed-only session plans count character-admitted turns exactly. Live plans remain
 bounded because actual final-answer lengths determine later history admission.
 
-Current arrival settings belong under `load_test.patterns`. The former
-`arrivals.max_pending` and `arrivals.max_client_wait_ms` controls are legacy migration
-inputs, not controls for the current Load test scheduler. Inspect migration notes
-when importing them. The current report exposes dispatch delay and incomplete
-delivery separately from endpoint response errors.
+Arrival settings belong under `load_test.patterns`. The report exposes dispatch
+delay and incomplete delivery separately from endpoint response errors.
 
 Shared-prefix repeats run back to back, followed by a separate independent-control
 block so single-slot caches can retain the shared prefix. The default shared
@@ -607,10 +597,6 @@ is inconclusive ("cache reuse unverified"). Reports show k of n repeat misses;
 only a majority of the planned repeats missing reuse fails ("no prefix reuse
 observed"). At least `min_samples` reuses are required to pass. Timing improvement
 alone cannot pass.
-
-Former bucket/scenario configurations migrate into Load test. Use its token profile,
-per-response criteria and occupancy/streamed-overlap evidence described above;
-old character-span and per-request bucket-overlap rules do not describe current runs.
 
 ### Sampled conversation traffic
 
@@ -686,8 +672,7 @@ load groups at each level, matching the request plan.
 Consistency defaults to five repetitions. Sessions default to five conversations
 per mode, with at most two active at once before applying a run ceiling. Prefix
 repeats default to six (first use plus five measured reuses). Load test uses timed
-sending windows and a per-group `min_valid_responses` requirement; legacy
-per-cell sample counts and mixed-pair counts do not control current Load tests.
+sending windows and a per-group `min_valid_responses` requirement.
 Planning warns when a count-based workload is below `limits.min_samples`.
 Budgets, missing shape evidence and inadequate overlap can still prevent a verdict.
 

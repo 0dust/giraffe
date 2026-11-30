@@ -543,9 +543,8 @@ def test_comparison_api_accepts_legacy_token_only_output_work_without_fabricatin
     assert report.model_dump(mode="json") == before
 
 
-@pytest.mark.parametrize("empty_traffic", [False, True])
 @pytest.mark.parametrize("empty_output_side", ["baseline", "current"])
-def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(empty_traffic, empty_output_side):
+def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(empty_output_side):
     from giraffe.reporting import _render
     from giraffe.web import _api_report
 
@@ -559,10 +558,6 @@ def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(
         {"target": "other", "comparisons": []},
         {"target": "local", "comparisons": [{"metric": "latency_ms", "check": "load",
             "scenario": "warm", "status": "pass", "output_work": work}],
-         "traffic_capacity": {} if empty_traffic else {
-             "status": "fail", "baseline_highest_acceptable_rate_rps": 4,
-             "current_highest_acceptable_rate_rps": 2, "delta_rps": -2, "reason": "Accepted rate fell.",
-         },
          "load_test": {"status": "fail", "points": [
              {"baseline": point, "current": point, "status": "pass", "reason": "Still accepted."},
              {"baseline": {**point, "level": 4}, "current": {**point, "level": 4, "status": "fail"},
@@ -575,12 +570,7 @@ def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(
     assert load["evidence_id"] == "comparison-load-1-1"
     html = _render(report)
     assert 'href="#comparison-load-1-1"' in html and html.count('id="comparison-load-1-1"') == 1
-    if not empty_traffic:
-        traffic = next(row for row in summary["rows"] if row["reason"] == "Accepted rate fell.")
-        assert traffic["evidence_id"] == "comparison-traffic-1"
-        assert html.count('id="comparison-traffic-1"') == 1
-    else:
-        assert all(not row["metric"].endswith("(requests/s)") for row in summary["rows"])
+    assert all(not row["metric"].endswith("(requests/s)") for row in summary["rows"])
     assert report.model_dump(mode="json") == before
 
 
@@ -638,9 +628,9 @@ def dead_endpoint_report():
 
     report = make_report(count=8)
     report.overall = "fail"
-    report.checks = [CheckResult(id="capacity", target="local", title="Capacity", status="fail",
-        summary="Some incoming rates exceeded known-answer, error or timing limits.",
-        metrics={"traffic_stages": [], "highest_acceptable_rate_rps": None})]
+    report.checks = [CheckResult(id="load", target="local", title="Load test", status="fail",
+        summary="Some load points exceeded known-answer, error or timing limits.",
+        metrics={"points": []})]
     for record in report.requests:
         record.status, record.valid, record.http_status = "failed", False, None
         record.error, record.score = "request failed (ConnectError)", None
@@ -737,7 +727,7 @@ def test_connection_headline_requires_only_connection_failures(change, tmp_path)
         report.requests = []
     _, path = write_report(report, tmp_path, html=True)
     assert "Could not connect to" not in path.read_text()
-    assert "highest tested acceptable arrival rate" in path.read_text()
+    assert "Some load points exceeded known-answer, error or timing limits." in path.read_text()
 
 
 @pytest.mark.parametrize("policy", ["all", "failures", "none"])
@@ -1340,33 +1330,6 @@ def test_intentional_client_deadline_does_not_create_baseline_error_regression(s
                    for row in result.baseline["targets"][0]["comparisons"])
 
 
-def test_unselected_traffic_configuration_does_not_invalidate_other_checks():
-    current, previous = make_report(), make_report("baseline")
-    for report in (current, previous):
-        report.manifest["config"]["checks"] = ["correctness"]
-        report.manifest["effective_traffic"] = report.manifest["config"]["traffic"].copy()
-    current.manifest["config"]["traffic"]["rates"] = [1, 20]
-    current.manifest["effective_traffic"]["rates"] = [1, 20]
-    assert baseline_check(compare_baseline(current, previous)).status == "pass"
-
-
-def test_pack_html_separates_rates_and_qualifies_quiet_failure():
-    from giraffe.models import CheckResult
-    from giraffe.reporting import _traffic_table
-
-    check = CheckResult(id="capacity", target="local", title="Capacity", status="fail",
-                        summary="Quiet failed", metrics={
-        "request_pack": {"control_status": "fail", "all_cases_scored": False},
-        "traffic_stages": [{"rate_rps": 10, "status": "pass", "goodput_rps": 3,
-                            "valid_throughput_rps": 8}],
-    })
-    content = _traffic_table(check)
-    assert "Valid throughput" in content and "8 requests/s" in content
-    assert "Scored-subset correct goodput" in content and "3 requests/s" in content
-    assert "Loaded result: pass; quiet failed" in content
-    assert 'class="badge pass"' not in content
-
-
 @pytest.mark.parametrize("policy,score,retained", [
     ("all", True, True), ("failures", False, True),
     ("failures", True, False), ("none", False, False),
@@ -1750,28 +1713,6 @@ def test_html_findings_include_three_bounded_expected_received_rows():
     assert '<received>' not in findings
 
 
-def test_html_traffic_only_baseline_includes_capacity_delta_and_summary():
-    from giraffe.reporting import _render, comparison_summary
-    from tests.test_traffic_reporting import traffic_report
-
-    report = compare_baseline(traffic_report(high_failure="latency"), traffic_report("baseline"))
-    assert report.baseline["targets"][0]["comparisons"] == []
-    html = _render(report)
-    summary = html.split('class="comparison-summary"', 1)[1].split('<div id="html-results"', 1)[0]
-    assert 'Regression detected' in summary
-    assert 'Highest acceptable tested arrival rate (requests/s)' in summary
-    assert 'req/s' in summary and '-75.0%' not in summary  # Only recorded absolute capacity change is summarized.
-    assert comparison_summary(report)["rows"][0]["change"].endswith(' req/s')
-    assert '0 measurements' not in summary
-    assert comparison_summary(report)["rows"][0]["evidence_id"] == "comparison-traffic-0"
-    assert 'href="#comparison-traffic-0"' in summary
-    assert html.count('id="comparison-traffic-0"') == 1
-    table = html[html.index('<table class="baseline-table">'):]
-    assert 'Highest acceptable tested arrival rate (requests/s)' in table
-    assert '-75.0%' in table
-    assert '>Worse</strong>' in table
-
-
 @pytest.mark.parametrize('has_points', [True, False])
 def test_html_load_baseline_table_names_qualification_and_missing_comparisons(has_points):
     from giraffe.reporting import _render, comparison_summary
@@ -1981,16 +1922,15 @@ def test_html_integrates_findings_acceptance_warnings_and_observed_outputs():
     assert report.model_dump_json() == original
 
 
-def test_html_preserves_partial_capacity_and_load_evidence_without_stage_details():
+def test_html_preserves_partial_load_evidence_without_point_details():
     from giraffe.reporting import _render
 
     report = make_report(count=1)
     report.baseline = {"run_id": "before", "targets": [{
-        "target": "local", "traffic_capacity": {"status": "inconclusive", "delta_rps": 3},
+        "target": "local",
         "load_test": {"status": "inconclusive", "reason": "No matched load points"},
     }]}
     html = _render(report)
-    assert 'Change: +3 requests/s.' in html
     assert 'No matched load points' in html
     assert 'Tested load and arrival details' in html
     assert 'nan' not in html.lower()

@@ -61,7 +61,7 @@ def test_check_evidence_prioritizes_invalid_and_evaluation_errors_without_missin
 const request=(id,extra={})=>({id,target:'local',scenario:id,status:'completed',elapsed_ms:1,...extra});
 const requests=[request('good',{valid:true}),request('legacy'),request('invalid',{valid:false}),request('evaluation',{valid:true,evaluation_error:'grading unavailable'}),request('legacy-evaluation',{status:'evaluation_error'}),request('failed',{status:'failed'}),request('incorrect',{score:false})];
 const value=report([check('correctness','fail',{evidence_ids:requests.map(r=>r.id)})],{overall:'fail',requests});
-detail(value);state.selectedCheck='local:correctness';const html=renderChecks(value),list=html.slice(html.indexOf('class="evidence-table"'));
+detail(value);runViewState.selectedCheck='local:correctness';const html=renderChecks(value),list=html.slice(html.indexOf('class="evidence-table"'));
 const position=id=>list.indexOf('data-request="'+id+'"');
 for(const id of ['incorrect','invalid','evaluation','legacy-evaluation','failed']){
   assert(position(id)>=0);assert(position(id)<position('good'));assert(position(id)<position('legacy'));

@@ -190,7 +190,7 @@ async def test_runner_preparation_failure_marks_non_dispatch():
             raise ValueError("request cannot be prepared")
 
     value = await run.request(target, Client(), RequestSpec(
-        fixture_id="answer", scenario="traffic_stage_0", check_ids=["serving"],
+        fixture_id="answer", scenario="warm", check_ids=["serving"],
         messages=[{"role": "user", "content": "answer"}]),
         prepared_admission=True, admission_deadline=run.deadline)
     assert value.outcome == "not_dispatched"
@@ -210,43 +210,52 @@ async def test_runner_preparation_failure_marks_non_dispatch():
     ("short_timeout", False, "intentional_stop"),
     ("short_deadline", False, "intentional_stop"),
 ])
-async def test_override_timeout_is_intentional_only_when_applied_deadline_expires(override, early_timeout, expected):
+def test_override_timeout_is_intentional_only_when_applied_deadline_expires(monkeypatch, override, early_timeout, expected):
     import asyncio
-    import time
 
-    target = Target(name="service", url="http://service", model="test")
-    events = []
-    run = runner._Run(RunConfig(targets=[target], checks=["serving"], request_timeout_seconds=1),
-                      events.append, None)
+    from giraffe import clock
+    from tests.virtual_clock import run_virtual
 
-    class Client:
-        async def execute(self, spec, **kwargs):
-            if not early_timeout:
-                await asyncio.sleep(10)
-            return record(status="timeout", valid=False, error="request timeout (ReadTimeout)")
+    async def scenario():
+        target = Target(name="service", url="http://service", model="test")
+        events = []
+        run = runner._Run(RunConfig(targets=[target], checks=["serving"], request_timeout_seconds=1),
+                          events.append, None)
 
-    seconds = .01 if override.startswith("short") else 2
-    arguments = ({"timeout_override": seconds} if override.endswith("timeout")
-                 else {"deadline_override": time.monotonic() + seconds})
-    value = await run.request(target, Client(), RequestSpec(
-        fixture_id="answer", scenario="initial", check_ids=["serving"],
-        messages=[{"role": "user", "content": "answer"}]), **arguments)
-    assert value.outcome == expected
-    assert value.termination_reason == ("intentional_deadline" if expected == "intentional_stop" else "request_timeout")
-    assert runner._stats([value])["error_rate"] == (None if expected == "intentional_stop" else 1)
+        class Client:
+            async def execute(self, spec, **kwargs):
+                if not early_timeout:
+                    await asyncio.sleep(10)
+                return record(status="timeout", valid=False, error="request timeout (ReadTimeout)")
+
+        seconds = .01 if override.startswith("short") else 2
+        arguments = ({"timeout_override": seconds} if override.endswith("timeout")
+                     else {"deadline_override": clock.monotonic() + seconds})
+        value = await run.request(target, Client(), RequestSpec(
+            fixture_id="answer", scenario="initial", check_ids=["serving"],
+            messages=[{"role": "user", "content": "answer"}]), **arguments)
+        assert value.outcome == expected
+        assert value.termination_reason == ("intentional_deadline" if expected == "intentional_stop" else "request_timeout")
+        assert runner._stats([value])["error_rate"] == (None if expected == "intentional_stop" else 1)
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("limit", ["chunks", "deadline"])
-async def test_client_designed_stops_declare_intentional_outcome(monkeypatch, limit):
+def test_client_designed_stops_declare_intentional_outcome(monkeypatch, limit):
     from tests.test_client import event, setup_client, spec
+    from tests.virtual_clock import run_virtual
 
-    client, response, _ = setup_client(monkeypatch, [event("answer"), .2])
-    options = {"cancel_after_chunks": 1} if limit == "chunks" else {"cancel_after_ms": 10}
-    async with client:
-        value = await client.execute(spec(**options))
-    assert value.status == "cancelled" and response.closed
-    assert value.intentional and not value.not_dispatched
-    assert value.outcome == "intentional_stop"
+    async def scenario():
+        client, response, _ = setup_client(monkeypatch, [event("answer"), .2])
+        options = {"cancel_after_chunks": 1} if limit == "chunks" else {"cancel_after_ms": 10}
+        async with client:
+            value = await client.execute(spec(**options))
+        assert value.status == "cancelled" and response.closed
+        assert value.intentional and not value.not_dispatched
+        assert value.outcome == "intentional_stop"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("scenario", ["initial", "warm"])
@@ -291,24 +300,28 @@ def test_real_server_failure_wins_over_preparation_inconclusive():
 
 @pytest.mark.parametrize("scenario", ["client_deadline", "deadline_probe", "client_cancel"])
 @pytest.mark.parametrize("probe_seconds", [.01, .02])
-async def test_designed_deadline_probe_at_or_above_request_timeout_stays_intentional(scenario, probe_seconds):
+def test_designed_deadline_probe_at_or_above_request_timeout_stays_intentional(monkeypatch, scenario, probe_seconds):
     import asyncio
+    from tests.virtual_clock import run_virtual
 
-    target = Target(name="service", url="http://service", model="test")
-    run = runner._Run(RunConfig(targets=[target], checks=["cancellation"], request_timeout_seconds=.01),
-                      None, None)
+    async def probe():
+        target = Target(name="service", url="http://service", model="test")
+        run = runner._Run(RunConfig(targets=[target], checks=["cancellation"], request_timeout_seconds=.01),
+                          None, None)
 
-    class Client:
-        async def execute(self, spec, **kwargs):
-            await asyncio.sleep(1)
+        class Client:
+            async def execute(self, spec, **kwargs):
+                await asyncio.sleep(1)
 
-    value = await run.request(target, Client(), RequestSpec(
-        fixture_id="deadline", scenario=scenario, check_ids=["cancellation"], messages=[]),
-        timeout_override=probe_seconds)
-    assert value.status == "timeout"
-    assert value.outcome == "intentional_stop"
-    assert run.errors == 0
-    assert runner._stats([value])["error_rate"] is None
+        value = await run.request(target, Client(), RequestSpec(
+            fixture_id="deadline", scenario=scenario, check_ids=["cancellation"], messages=[]),
+            timeout_override=probe_seconds)
+        assert value.status == "timeout"
+        assert value.outcome == "intentional_stop"
+        assert run.errors == 0
+        assert runner._stats([value])["error_rate"] is None
+
+    run_virtual(monkeypatch, probe())
 
 
 @pytest.mark.parametrize("values,count", [
@@ -437,45 +450,49 @@ def test_preparation_guard_preserves_nonpassing_check_status_and_prose(monkeypat
     ("slot_intentional", "intentional_stop", False, 0),
     ("transport", "failed", True, 1),
 ])
-async def test_only_local_preparation_failure_is_not_dispatched(monkeypatch, exit_point, expected, sent, runner_errors):
+def test_only_local_preparation_failure_is_not_dispatched(monkeypatch, exit_point, expected, sent, runner_errors):
     import asyncio
+    from tests.virtual_clock import run_virtual
 
-    target = Target(name="service", url="http://service", model="test")
-    config = RunConfig(targets=[target], checks=["serving"], stop_after_errors=10)
-    original = httpx.AsyncClient
+    async def scenario():
+        target = Target(name="service", url="http://service", model="test")
+        config = RunConfig(targets=[target], checks=["serving"], stop_after_errors=10)
+        original = httpx.AsyncClient
 
-    def refuse(request):
-        raise httpx.ConnectError("refused")
+        def refuse(request):
+            raise httpx.ConnectError("refused")
 
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(refuse), **kw))
-    request_spec = RequestSpec(fixture_id="answer", scenario="initial", check_ids=["serving"],
-                               messages=[{"role": "user", "content": "answer"}],
-                               request_timeout_seconds=.05 if exit_point.endswith("timeout") else None,
-                               cancel_after_ms=50 if exit_point == "slot_intentional" else None)
-    options = {}
-    async with LLMClient(target, config) as client:
-        if exit_point == "prepare":
-            monkeypatch.setattr(client._client, "build_request", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad")))
-        elif exit_point.startswith("slot"):
-            slots = client._client._slots
-            while not slots.locked():
-                await slots.acquire()
-        elif exit_point.startswith("cooldown"):
-            options["_wait_to_send"] = lambda: asyncio.sleep(10)
-        task = asyncio.create_task(client.execute(request_spec, **options))
-        if exit_point.endswith("cancel"):
-            await asyncio.sleep(.02)
-            task.cancel()
-        value = await task
-    assert (value.not_dispatched, value.sent, value.outcome) == (exit_point == "prepare", sent, expected)
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(refuse), **kw))
+        request_spec = RequestSpec(fixture_id="answer", scenario="initial", check_ids=["serving"],
+                                   messages=[{"role": "user", "content": "answer"}],
+                                   request_timeout_seconds=.05 if exit_point.endswith("timeout") else None,
+                                   cancel_after_ms=50 if exit_point == "slot_intentional" else None)
+        options = {}
+        async with LLMClient(target, config) as client:
+            if exit_point == "prepare":
+                monkeypatch.setattr(client._client, "build_request", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad")))
+            elif exit_point.startswith("slot"):
+                slots = client._client._slots
+                while not slots.locked():
+                    await slots.acquire()
+            elif exit_point.startswith("cooldown"):
+                options["_wait_to_send"] = lambda: asyncio.sleep(10)
+            task = asyncio.create_task(client.execute(request_spec, **options))
+            if exit_point.endswith("cancel"):
+                await asyncio.sleep(.02)
+                task.cancel()
+            value = await task
+        assert (value.not_dispatched, value.sent, value.outcome) == (exit_point == "prepare", sent, expected)
 
-    class Client:
-        async def execute(self, spec, **kwargs):
-            return value.model_copy()
+        class Client:
+            async def execute(self, spec, **kwargs):
+                return value.model_copy()
 
-    run = runner._Run(RunConfig(targets=[target], checks=["serving"], stop_after_errors=10), None, None)
-    await run.request(target, Client(), request_spec.model_copy(update={"cancel_after_ms": None}))
-    assert run.errors == runner_errors
+        run = runner._Run(RunConfig(targets=[target], checks=["serving"], stop_after_errors=10), None, None)
+        await run.request(target, Client(), request_spec.model_copy(update={"cancel_after_ms": None}))
+        assert run.errors == runner_errors
+
+    run_virtual(monkeypatch, scenario())
 
 
 OUTCOME_ROWS = {

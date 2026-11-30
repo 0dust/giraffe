@@ -117,8 +117,7 @@ def test_named_tool_selection_has_a_tool_call_label():
 
 def test_per_scenario_rows_keep_partner_turn_and_prompt_distinctions():
     run_render_checks(r"""
-const scenarios=[['mixed_short_long_input_before_output','short request'],['mixed_heavy_long_input_before_output','heavy partner'],
- ['session_live_turn1','turn 2'],['session_live_turn2','turn 3'],
+const scenarios=[['session_live_turn1','turn 2'],['session_live_turn2','turn 3'],
  ['consistency_c4_short_p2','prompt 3'],['consistency_c4_short_p3','prompt 4'],
  ['tools_lookup_stream_turn0','turn 1'],['tools_lookup_stream_turn1','turn 2']];
 const html=renderComparison(report([],{baseline:{targets:[{target:'local',comparisons:
@@ -127,9 +126,9 @@ assert.equal((html.match(/data-comparison-group=/g)||[]).length,scenarios.length
 for(const [scenario,part] of scenarios)assert(html.includes(phaseName(scenario)+' · '+part),scenario);
 assert(renderPhases([{event:'scenario_started',scenario:'session_live_turn1',target:'local'}]).includes('Live sessions · turn 2'));
 const reportValue=report([check('serving','pass',{evidence_ids:['one','two']})],{requests:scenarios.slice(0,2).map(([scenario],i)=>({id:i?'two':'one',scenario,target:'local',status:'completed'}))});
-detail(reportValue);state.selectedCheck='local:serving';renderDetail();
-assert(nodes['#main'].innerHTML.includes('interference · before output · short request'));
-assert(nodes['#main'].innerHTML.includes('interference · before output · heavy partner'));
+detail(reportValue);runViewState.selectedCheck='local:serving';renderDetail();
+assert(nodes['#main'].innerHTML.includes('Live sessions · turn 2'));
+assert(nodes['#main'].innerHTML.includes('Live sessions · turn 3'));
 """)
 
 
@@ -157,7 +156,7 @@ async def test_retained_unselected_workloads_keep_plain_requests_without_sockets
 
     monkeypatch.setattr(runner, "LLMClient", FakeClient)
     result = await runner.run_suite(config(SimpleNamespace(url="http://localhost:11434/v1"),
-        checks=["serving"], arrivals={}, prefix={}, buckets={}, sessions={}, consistency={}, tool_calling=True))
+        checks=["serving"], load_test={}, prefix={}, sessions={}, consistency={}, tool_calling=True))
     assert {check.id for check in result.checks if check.status != "skipped"} == {"serving"}
     assert not any(record.workload for record in result.requests)
 

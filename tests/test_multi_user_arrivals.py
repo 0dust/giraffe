@@ -387,7 +387,7 @@ def test_arrival_schedule_reports_steady_activation_stages_and_burst_offers(monk
         assert second["end_ms"] - second["start_ms"] == pytest.approx(100)
         assert [first["intended_rate_rps"], second["intended_rate_rps"]] == [20, 40]
         assert drain["kind"] == "drain"
-        assert all(row.traffic_stage is None and row.traffic_rate_rps is None for row in state.records)
+        assert all(row.traffic_rate_rps is None for row in state.records)
         check = result(state, target)
         window, = check.metrics["multi_user"]["windows"]
         assert window["scheduled_offers"] == 9

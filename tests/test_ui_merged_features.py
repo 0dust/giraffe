@@ -104,7 +104,7 @@ def test_series_limited_gpu_failure_remains_in_findings_check_and_performance():
     run_render_checks('const value=' + json.dumps(value) + r''';
 detail(value);
 assert.match($('#failing-requests').textContent,/GPU 7: XID changed during observation \(value 79.0\)/);
-state.selectedCheck='test:gpu';renderDetail();
+runViewState.selectedCheck='test:gpu';renderDetail();
 const gpuDetails=$('.check-detail');
 assert.match(gpuDetails.textContent,/DCGM_FI_DEV_XID_ERRORS/);
 assert.match(gpuDetails.textContent,/79/);

@@ -382,26 +382,11 @@ def test_empty_and_larger_than_thousand_runs_keep_missing_distinct_from_zero():
 def test_baseline_rows_reuse_comparable_results_and_preserve_no_baseline_states():
     from giraffe.reporting import compare_baseline
     from tests.test_reporting import make_report
-    from tests.test_traffic_reporting import traffic_report
     compared=compare_baseline(make_report(latency=200),make_report("baseline"))
     rows=summary(compared)["metrics"]
     assert rows["baseline_timing"]["state"] == "measured"
     assert rows["baseline_quality"]["state"] == "measured"
     assert rows["baseline_capacity"]["value"] is None
-    traffic=compare_baseline(traffic_report(),traffic_report("baseline"))
-    rows=summary(traffic)["metrics"]
-    assert rows["highest_acceptable_rate"]["value"] == 4
-    assert rows["goodput"]["value"] is None  # Distinct qualified stages are not pooled into one rate.
-    assert rows["goodput"]["sample_count"] == 2
-    assert rows["baseline_capacity"]["state"] == "measured"
-    # A subset still binds only its own existing stage qualification. The full
-    # request window now spans the sweep, rather than defaulting to rate 1.
-    low=traffic.model_copy(update={"requests":[r for r in traffic.requests if r.traffic_stage == 0]})
-    target=build_performance(low)["targets"][0]
-    rows=target["summaries"][target["default_window"]]["metrics"]
-    assert rows["highest_acceptable_rate"]["value"] == 1
-    assert rows["goodput"]["value"] == 1
-    assert rows["baseline_capacity"]["state"] == "measured"
 
 
 @pytest.mark.parametrize("stored_without_point_id", [False, True])
@@ -559,25 +544,6 @@ def test_goodput_requires_scoring_and_latency_limits_without_losing_measured_zer
         assert metric["scored_subset"]
     # Raw workload accounting remains a count of demonstrated successes.
     assert group["correct_work_meeting_limits"] == correct
-
-
-@pytest.mark.parametrize("scored,latency_limit,expected", [(True, None, None), (False, 150, None), (True, 150, 0)])
-def test_historical_capacity_goodput_requires_scored_answers_and_saved_latency_limit(scored, latency_limit, expected):
-    from tests.test_traffic_reporting import traffic_report
-
-    value = traffic_report(high_failure="correctness")
-    value.requests = [r for r in value.requests if r.traffic_stage == 1]
-    if not scored:
-        for item in value.requests:
-            item.score = None
-    for config in (value.manifest["config"], value.manifest["effective_checks"]["capacity"]):
-        config["limits"].update(first_output_ms=None, latency_ms=latency_limit)
-    data = build_performance(value)['targets'][0]
-    metric = data['summaries'][data['default_window']]['metrics']['goodput']
-    assert metric['value'] == expected
-    assert metric['state'] == ('measured' if expected is not None else
-                               'not_collected' if not scored or latency_limit is None else 'insufficient_evidence')
-    assert value.checks[0].metrics['traffic_stages'][1]['goodput_rps'] == 0
 
 
 @pytest.mark.parametrize("probe_only", [False, True])

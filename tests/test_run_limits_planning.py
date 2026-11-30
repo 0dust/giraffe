@@ -16,14 +16,12 @@ def config(**updates):
     })
 
 
-@pytest.mark.parametrize("checks", [["correctness"], ["capacity"], ["arrivals"], ["recovery"], ["concurrency"]])
+@pytest.mark.parametrize("checks", [["correctness"], ["recovery"]])
 def test_unbounded_plan_has_no_quota_or_time_budget_warning(checks):
     configured = config(checks=checks, max_requests=None, max_duration_seconds=None, concurrency=None)
     result = request_plan(configured)
     assert result["request_limit"] is None
-    # The 300-second request default allows more arrivals to remain in flight;
-    # capacity still caps its own in-flight population at 512.
-    assert result["required_concurrency"]["peak"] == (512 if checks == ["capacity"] else 300 if checks == ["arrivals"] else 4)
+    assert result["required_concurrency"]["peak"] == 4
     assert result["target_quotas"] == {"local": None}
     assert result["errors"] == result["time_warnings"] == []
     assert not any("quota" in warning or "Raise the total request limit" in warning
@@ -83,14 +81,8 @@ def test_burst_warning_shows_inflight_and_queue_arithmetic():
     assert "concurrency ceiling" in error["msg"]
 
 
-def test_burst_that_fits_inflight_and_pending_needs_no_drop_warning():
-    result = request_plan(config(checks=["arrivals"], arrivals={
-        "mode": "burst", "requests": 10, "burst_size": 10, "max_in_flight": 4, "max_pending": 6}))
-    assert not any("arrivals.burst_size" in warning["fields"] for warning in result["concurrency_warnings"])
-
-
 def test_unbounded_pack_judging_summary_uses_planned_calls_without_quota_clamp():
-    configured = config(checks=["capacity", "correctness", "access"], request_source="request_pack",
+    configured = config(checks=["load", "correctness", "access"], request_source="request_pack",
                         max_requests=None, max_duration_seconds=None,
                         targets=[{"name": name, "url": "http://localhost", "model": "test"}
                                  for name in ("first", "second")],
@@ -98,7 +90,9 @@ def test_unbounded_pack_judging_summary_uses_planned_calls_without_quota_clamp()
                             "fixture_id": "one", "messages": [{"role": "user", "content": "Question"}],
                             "scorer": "judge", "expected": "Answer"}]},
                         judging={"judges": [{"name": "judge", "url": "http://localhost", "model": "test"}]},
-                        traffic={"rates": [2], "duration_seconds": 2})
+                        load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                                   "patterns": {"concurrent": {"enabled": False}, "rates": [2]},
+                                   "schedule": {"duration_seconds": 2}})
     preview = pack_preview(configured)
     summary = pack_summary(configured)
     assert preview["per_target_request_quota"] == summary["per_target_request_quota"] == {"first": None, "second": None}

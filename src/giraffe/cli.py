@@ -11,7 +11,6 @@ import json
 import logging
 import signal
 import secrets
-import shlex
 import ipaddress
 import importlib.util
 import sys
@@ -43,8 +42,7 @@ if _required_modules_available():
     from giraffe.stop_cause import cause_of, finished_fields, stopping_fields
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
-    from giraffe.models import (CHECK_NAMES, ConfigDraft, RunConfig, RunReport, is_legacy_config,
-                               known_request_counts, migrate_concurrent_load, migrate_load_test, migrate_run_limits, migration_limit_notes, merge_migration_warnings)
+    from giraffe.models import CHECK_NAMES, ConfigDraft, RunConfig, RunReport, known_request_counts
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size, parse_size
     from giraffe.resources import PhaseSampler, SAMPLING
 else:
@@ -368,8 +366,11 @@ def load_report(path: Path) -> RunReport:
     try:
         return RunReport.model_validate_json(source.read_text())
     except ValidationError as error:
-        if any(item["type"] == "json_invalid" for item in error.errors(include_input=False, include_url=False)):
+        items = error.errors(include_input=False, include_url=False)
+        if any(item["type"] == "json_invalid" for item in items):
             raise ValueError(f"Invalid JSON in report file: {source.resolve()}") from None
+        if schema := next((item["msg"] for item in items if item["type"] == "report_schema"), None):
+            raise ValueError(f"{source.resolve()}: {schema}") from None
         raise
 
 
@@ -416,34 +417,15 @@ def load_configuration(path: Path) -> dict:
     return values
 
 
-def _migrated_values(values):
-    values, limit_notes = migrate_run_limits(values)
-    values, load_notes, warnings = migrate_concurrent_load(values)
-    values, combined_notes, combined_warnings = migrate_load_test(values)
-    return values, limit_notes + load_notes + combined_notes, merge_migration_warnings(warnings, combined_warnings)
-
-
-def _configuration_notes(config, notes, warnings, *, startup=False, verbose=False, path=None):
+def _configuration_notes(config, notes):
     config._migration_notes = list(dict.fromkeys([*notes, *config._migration_notes]))
-    config._migration_warnings = merge_migration_warnings(warnings, config._migration_warnings)
-    for warning in config._migration_warnings:
-        _warn(warning["msg"])
-    visible = migration_limit_notes(config._migration_notes)
-    details = [note for note in config._migration_notes if note not in visible]
-    for note in (visible if startup and not verbose else config._migration_notes):
+    for note in config._migration_notes:
         _say(f"Migration: {note}")
-    if startup and not verbose and details:
-        settings = "setting was" if len(details) == 1 else "settings were"
-        summary = f"Migration: {len(details)} other {settings} converted from an earlier Giraffe version."
-        if path is not None:
-            summary += f" Run giraffe preview --config {shlex.quote(str(path))} to list them."
-        _say(summary)
     return config
 
 
-def migrated_configuration(values, model=RunConfig, **note_options):
-    values, notes, warnings = _migrated_values(values)
-    return _configuration_notes(model.model_validate(values), notes, warnings, **note_options)
+def migrated_configuration(values, model=RunConfig):
+    return _configuration_notes(model.model_validate(values), [])
 
 
 def configuration(args: argparse.Namespace) -> RunConfig:
@@ -461,11 +443,6 @@ def configuration(args: argparse.Namespace) -> RunConfig:
         values = dict(load_report(args.manifest).manifest["config"])
     else:
         values["config_version"] = 2
-    if args.concurrency is not None and is_legacy_config(values):
-        # Rebuild inherited legacy parallelism from the overridden limit while
-        # preserving settings the saved input explicitly assigned to checks.
-        values["concurrency"] = args.concurrency
-    values, notes, warnings = _migrated_values(values)
     if values.get("restart_target"):
         if args.command != "cold-start":
             raise ValueError("Restart requires the explicit cold-start --restart TARGET command")
@@ -501,9 +478,10 @@ def configuration(args: argparse.Namespace) -> RunConfig:
             values[field] = None
     if args.checks is not None:
         values["checks"] = [part.strip() for part in args.checks.split(",") if part.strip()]
-    elif "checks" in values:
+    elif isinstance(values.get("checks"), list):
         # Explicit CLI opt-ins can extend a saved selection. An explicit --checks
         # list remains authoritative, including when it deselects optional tests.
+        # Malformed selections are left for model validation to report.
         values["checks"] = list(values["checks"])
         for flag, check in (("structured_json", "json"), ("metrics", "gpu"), ("tool_calling", "tools")):
             if getattr(args, flag, None) and check not in values["checks"]:
@@ -534,8 +512,7 @@ def configuration(args: argparse.Namespace) -> RunConfig:
         if getattr(args, key, None) is not None:
             values["targets"][0][key] = getattr(args, key)
     args._configuration_input = values
-    return _configuration_notes(RunConfig.model_validate(values), notes, warnings,
-                                startup=args.command == "run", verbose=getattr(args, "verbose", False), path=args.config)
+    return _configuration_notes(RunConfig.model_validate(values), notes)
 
 
 def _discover_model(args: argparse.Namespace, values: dict | None = None, target: dict | None = None) -> str:
@@ -922,7 +899,7 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError(plan["errors"][0]["msg"])
             warnings = plan["warnings"]
             if json_output:
-                emit("success", 0, config=config.model_dump(mode="json"), migration_notes=config._migration_notes, migration_limit_notes=migration_limit_notes(config._migration_notes), migration_warnings=config._migration_warnings, warnings=warnings)
+                emit("success", 0, config=config.model_dump(mode="json"), migration_notes=config._migration_notes, warnings=warnings)
             else:
                 print("Configuration is valid. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -952,7 +929,7 @@ def _main(argv: list[str] | None = None) -> int:
             plan["warnings"].extend(item["msg"] for item in guard["warnings"])
             if args.output_format == "json":
                 print(json.dumps({"config": config.model_dump(mode="json"),
-                                  "migration_notes": config._migration_notes, "migration_limit_notes": migration_limit_notes(config._migration_notes), "migration_warnings": config._migration_warnings, "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
+                                  "migration_notes": config._migration_notes, "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
             else:
                 print("Configuration preview. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -1030,12 +1007,11 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command in {"ui", "web"}:
             if not 1 <= args.port <= 65535:
                 raise ValueError("Port must be between 1 and 65535")
-            defaults, migration_notes, migration_warnings = None, [], []
+            defaults, migration_notes = None, []
             if args.config:
-                resolved = migrated_configuration(load_configuration(args.config), startup=True, path=args.config)
+                resolved = migrated_configuration(load_configuration(args.config))
                 defaults = resolved.model_dump(mode="json")
                 migration_notes = resolved._migration_notes
-                migration_warnings = resolved._migration_warnings
                 defaults["restart_target"] = None
             import uvicorn
             from giraffe.web import create_app
@@ -1050,7 +1026,7 @@ def _main(argv: list[str] | None = None) -> int:
                         raise ValueError(f"port {args.port} is in use; choose another with --port") from None
                     raise
                 token = secrets.token_urlsafe(32)
-                app = create_app(runs_dir=args.runs_dir, defaults=defaults, migration_notes=migration_notes, migration_warnings=migration_warnings,
+                app = create_app(runs_dir=args.runs_dir, defaults=defaults, migration_notes=migration_notes,
                                  token=token, host=args.host, port=args.port, allow_restart_command=args.allow_restart_command,
                                  auto_cleanup=_auto_cleanup_policy(args), **_storage_limits(args))
                 try:

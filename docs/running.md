@@ -38,7 +38,7 @@ useful answer. The default p95 first-output limit is 10,000 ms; override it with
 Results appear in the terminal and in `runs/<timestamp>/report.json` and
 `report.html`. The command exits when done.
 
-An unavailable performance value states why and what to change; older saved reports rebuild performance from recorded requests when their schema is migrated.
+An unavailable performance value states why and what to change.
 
 Standard built-in answer fixtures, including `short.copy`, use `max_output_tokens` as their
 output allowance. For a reasoning model that exhausts its budget before answering,
@@ -117,8 +117,7 @@ giraffe run --config giraffe.yaml --html
 ```
 
 Validate and preview send no test traffic. Preview shows effective settings,
-request estimates and limit warnings. Current examples use the current schema;
-older configurations can also show migration notes.
+request estimates and limit warnings.
 
 Use `--simultaneous-limit` to set the suite's simultaneous-request ceiling and
 `--default-concurrency` for default check parallelism. Check-specific settings

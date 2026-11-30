@@ -24,7 +24,6 @@ from giraffe.models import (
     CHECK_NAMES,
     RequestRecord,
     RunConfig,
-    migrate_load_test,
     required_concurrency,
 )
 from giraffe.planning import request_plan
@@ -627,26 +626,6 @@ def test_invalid_completion_counts_as_origin_failure():
     assert p["response_by_origin"]["burst"]["failed"] == 1
 
 
-def test_legacy_concurrent_outcome_denominator_excludes_budget():
-    from giraffe.concurrent_load import measurements as concurrent_measurements
-    from giraffe.models import ConcurrentLoad
-
-    c = config()
-    settings = ConcurrentLoad()
-    rows = [record(), record().model_copy(update={"id": "invalid", "valid": False, "score": None}),
-        record().model_copy(update={
-            "id": "budget", "valid": False, "score": None, "finish_reason": "length",
-            "reasoning": "still thinking", "output": "",
-            "error": "reasoning exhausted the output budget before an answer",
-        })]
-    p, _ = group_fixture(c, rows)
-    p["shape"] = "short_short"
-    run = SimpleNamespace(config=c, records=rows, max_lag_ms=0)
-    concurrent_measurements(run, c.targets[0], settings, p, rows)
-    assert p["error_denominator"] == 2 and p["error_percent"] == 50
-    assert p["reasoning_budget_exhausted"] == 1 and p["failed"] == 1
-
-
 def test_per_response_not_p95_and_arrival_clock():
     c = config()
     c.load_test.pass_criteria.max_completion_ms = 100
@@ -748,34 +727,6 @@ def test_stress_long_long_and_ceil_coverage():
     r.output_tokens = 410
     g = measurements(run, c.targets[0], c.load_test, p, [r], "long_long")
     assert score_group(c.load_test, p, g, [r])["status"] == "pass"
-
-
-def test_legacy_migration_no_blending_notes_and_roundtrip():
-    v = {
-        "targets": [TARGET],
-        "config_version": 2,
-        "checks": ["concurrency", "capacity", "arrivals"],
-        "concurrent_load": {
-            "mixed": {"enabled": False},
-            "schedule": {"levels": [1], "duration_seconds": 2},
-            "pass_criteria": {"first_output_p95_ms": 100},
-        },
-        "traffic": {"arrival": "poisson", "rates": [10], "duration_seconds": 60},
-        "arrivals": {"mode": "burst", "requests": 8, "burst_size": 2, "interval_seconds": 3},
-    }
-    converted, notes, warnings = migrate_load_test(v)
-    assert converted["checks"] == ["load"]
-    c = RunConfig.model_validate(v)
-    assert c._migration_notes
-    assert c.load_test.schedule.duration_seconds == 2
-    assert c.load_test.pass_criteria.max_first_answer_ms == 2000
-    assert [x.source for x in c.load_test.migrated_tests] == ["capacity", "arrivals"]
-    patterns = {p["source"]: p["pattern"] for p in load_points(c.load_test)}
-    assert patterns["legacy_0_capacity"] == "poisson"
-    assert patterns["legacy_1_arrivals"] == "bursts"
-    assert "p95 limits were not converted" in " ".join(notes)
-    assert "not blended" in " ".join(notes)
-    assert RunConfig.model_validate(c.model_dump()).load_test == c.load_test
 
 
 async def test_html_report_data_and_measure_only_has_no_accepted_capacity():
@@ -999,17 +950,7 @@ def test_all_shapes_mixed_and_stress_expand_as_separate_workloads():
     assert sum(p["type"] == "mixed" for p in points) == 3
 
 
-def test_legacy_steady_arrivals_notes_and_known_context_do_not_size_from_client():
-    v = {
-        "targets": [TARGET],
-        "checks": ["arrivals"],
-        "arrivals": {"requests": 10, "requests_per_second": 2, "max_pending": 20},
-    }
-    c = RunConfig.model_validate(v)
-    assert c.load_test.schedule.duration_seconds == 5
-    assert c.load_test.patterns.constant.enabled
-    assert not c.load_test.patterns.bursts.enabled
-    assert "no pending queue" in " ".join(c._migration_notes)
+def test_known_context_does_not_size_profile_from_client():
     v = values()
     v["context_limit"] = 128
     assert RunConfig.model_validate(v).load_test.profile.long.input_tokens == 2048
@@ -1020,54 +961,6 @@ def test_legacy_steady_arrivals_notes_and_known_context_do_not_size_from_client(
     assert "load_test.profile.short.input_tokens" in warning["fields"]
     assert "configured context window is 100 tokens" in warning["msg"]
     assert not warning.get("blocking")
-
-
-def test_old_report_renderers_remain_readable():
-    from giraffe.models import CheckResult
-    from giraffe.reporting import _render
-    from tests.test_web import report
-
-    c = config()
-    saved = report(c)
-    saved.checks = [
-        CheckResult(
-            id="concurrency",
-            title="Concurrent load",
-            target="local",
-            status="inconclusive",
-            summary="Legacy concurrent report",
-            metrics={
-                "load_types": {"combinations": {"title": "Old combinations", "points": []}},
-                "configured_load_seconds": 15,
-            },
-        ),
-        CheckResult(
-            id="capacity",
-            title="Capacity",
-            target="local",
-            status="inconclusive",
-            summary="Legacy capacity report",
-            metrics={"traffic_stages": []},
-        ),
-        CheckResult(
-            id="arrivals",
-            title="Arrivals",
-            target="local",
-            status="inconclusive",
-            summary="Legacy arrivals report",
-            metrics={"planned": 8, "issued": 4},
-        ),
-    ]
-    html = _render(saved)
-    assert all(
-        text in html
-        for text in (
-            "Old combinations",
-            "Legacy capacity report",
-            "Legacy arrivals report",
-            "How these are measured",
-        )
-    )
 
 
 def test_accepted_timeout_can_exceed_response_limit_even_when_errors_allowed():

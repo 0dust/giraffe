@@ -61,11 +61,11 @@ for(const [index,status] of ['pass','fail','inconclusive','blocked'].entries()){
  const id='terminal-'+index;
  location.hash='#runs/'+id;
  detail(report([check('correctness',status)],{overall:status}),{id,state:index===3?'cancelled':'completed'});
- assert.equal(reportView.tab,'results');assert(!$('#report-results').hidden);
+ assert.equal(runViewState.reportView.tab,'results');assert(!$('#report-results').hidden);
  assert($('#report-performance').hidden);
  const linked=id+'-performance';location.hash='#runs/'+linked+'/performance';
  detail(report([check('correctness',status)],{overall:status}),{id:linked});
- assert.equal(reportView.tab,'performance');assert(!$('#report-performance').hidden);
+ assert.equal(runViewState.reportView.tab,'performance');assert(!$('#report-performance').hidden);
 }
 """, dom=True)
 
@@ -115,15 +115,15 @@ def test_explicit_tab_hashes_and_encoded_ids_open_the_requested_run():
     run_browser_script(r"""
 const page=browser(defaults,'#runs/saved%20run/results');await page.run('init()');
 assert(page.paths.includes('/api/runs/saved%20run'));
-assert.equal(page.run('state.detail.id'),'saved run');assert.equal(page.run('reportView.tab'),'results');
+assert.equal(page.run('state.detail.id'),'saved run');assert.equal(page.run('runViewState.reportView.tab'),'results');
 const calls=page.paths.filter(path=>path==='/api/runs/saved%20run').length,version=page.run('state.routeVersion');
 page.location.hash='#runs/saved%20run/performance';await page.windowListeners.hashchange();
-assert.equal(page.run('reportView.tab'),'performance');assert.equal(page.run('state.routeVersion'),version);
+assert.equal(page.run('runViewState.reportView.tab'),'performance');assert.equal(page.run('state.routeVersion'),version);
 assert.equal(page.paths.filter(path=>path==='/api/runs/saved%20run').length,calls);
 page.location.hash='#runs/saved%20run/results';await page.windowListeners.hashchange();
-assert.equal(page.run('reportView.tab'),'results');
+assert.equal(page.run('runViewState.reportView.tab'),'results');
 page.location.hash='#runs/other';await page.windowListeners.hashchange();
-assert.equal(page.run('reportView.tab'),'results');assert(page.paths.includes('/api/runs/other'));
+assert.equal(page.run('runViewState.reportView.tab'),'results');assert(page.paths.includes('/api/runs/other'));
 """)
 
 
@@ -193,7 +193,7 @@ function data(selected){
   return value;
 }
 state.detail={id:'saved-run',state:'running',config:{targets:[]},live_requests:[]};renderDetail();
-reportView.performance=data('cancellation');renderDetail();
+runViewState.reportView.performance=data('cancellation');renderDetail();
 assert.equal($('#performance-window').value,'cancellation');
 state.detail={id:'saved-run',state:'completed',report:report([check('multi_user','pass')],{performance:data(windows[0].id)})};renderDetail();
 chooseReportTab('performance',{anchor:false});
@@ -215,10 +215,10 @@ def test_live_refresh_preserves_target_selection_while_measurements_load():
     run_render_checks(PERFORMANCE + r"""
 (async()=>{
 state.detail={id:'saved-run',state:'running',config:{targets:[]},live_requests:[]};renderDetail();
-reportView.performance=performanceFixture();reportView.tab='performance';renderDetail();
+runViewState.reportView.performance=performanceFixture();runViewState.reportView.tab='performance';renderDetail();
 let finish;api=()=>new Promise(resolve=>finish=resolve);
 const select=$('#performance-target');select.value='other';listeners.change({target:select});
-assert(reportView.pending);
+assert(runViewState.reportView.pending);
 renderDetail();
 assert.equal($('#performance-target').value,'other','a live poll must preserve the requested target');
 assert($('#performance-window').hasAttribute('disabled'),'old measurements cannot be selected while loading');
@@ -239,7 +239,7 @@ chooseReportTab('performance');
 assert.match($('#report-performance').textContent,/No performance measurements available/);
 assert.equal($$('.performance-kpi').length,0);
 const data=performanceFixture();data.coverage={partial:true,retained_requests:250,started_requests:1000,reason:'Only the latest 250 of 1,000 started requests are retained'};
-reportView.performance=data;renderDetail();
+runViewState.reportView.performance=data;renderDetail();
 assert.match($('#report-performance').textContent,/Only the latest 250 of 1,000 started requests are retained/);
 assert.equal($('#tab-performance').getAttribute('aria-selected'),'true');
 """, dom=True)
@@ -267,7 +267,7 @@ assert.match(evidence.innerHTML,/&lt;expected answer(?:&gt;|>)/);assert.doesNotM
 assert.match(evidence.textContent,/Back to test details/);
 closeRequestEvidence();assert(!evidence.open);assert(tests.open);assert.equal(document.activeElement,requestLink);
 await openRequest('request-0');assert.equal(calls.length,1,'reopening retained evidence uses the small cache');closeRequestEvidence();
-for(let index=1;index<5;index++){await openRequest('request-'+index);closeRequestEvidence();assert(requestEvidenceCache.size<=3);}
+for(let index=1;index<5;index++){await openRequest('request-'+index);closeRequestEvidence();assert(runViewState.requestEvidenceCache.size<=3);}
 await openRequest('request-0');assert.equal(calls.length,6,'older evidence is evicted rather than retained for every request');
 assert.equal(JSON.stringify(source),before,'inspection must leave the compact report unchanged');
 })()
@@ -283,7 +283,7 @@ api=path=>path.endsWith('/requests/slow-request')?new Promise(resolve=>finishReq
 let pending=openRequest('slow-request');assert($('#request-dialog').open);
 closeRequestEvidence();finishRequest({id:'slow-request',output:'LATE CLOSED RESPONSE'});await pending;
 assert(!$('#request-dialog').open);assert.doesNotMatch($('#request-dialog').textContent,/LATE CLOSED RESPONSE/);
-assert.equal(requestEvidenceCache.size,0);
+assert.equal(runViewState.requestEvidenceCache.size,0);
 pending=openRequest('slow-request');assert($('#request-dialog').open);
 // Supply the navigation shell that the small renderer fixture does not include.
 for(const id of ['nav-runs','nav-new','breadcrumb']){const node=document.createElement('div');node.setAttribute('id',id);document.body.insertBefore(node,null);}
@@ -293,7 +293,7 @@ const requestApi=api;api=path=>path==='/api/runs/other-run'?Promise.resolve({id:
 location.hash='#runs/other-run/performance';await route();assert.equal(state.detail.id,'other-run');assert(!$('#request-dialog').open);
 finishRequest({id:'slow-request',output:'LATE WRONG RUN RESPONSE'});await pending;
 assert(!$('#request-dialog').open);assert.doesNotMatch($('#request-dialog').textContent,/LATE WRONG RUN RESPONSE/);
-assert.doesNotMatch($('#main').textContent,/LATE WRONG RUN RESPONSE/);assert.equal(requestEvidenceCache.size,0);
+assert.doesNotMatch($('#main').textContent,/LATE WRONG RUN RESPONSE/);assert.equal(runViewState.requestEvidenceCache.size,0);
 })()
 """, dom=True)
 
@@ -307,7 +307,7 @@ await page.run(`
  const config=state.config;
  api=async path=>path==='/api/runs/live'?{id:'live',state:'running',config,events:[],progress:{}}:{runs:[]};
  location.hash='#runs/live/results';state.reportRouteActive=false;await route();
- assert.equal(scheduled,pollDetail);assert.equal(reportView.tab,'results');
+ assert.equal(scheduled,pollDetail);assert.equal(runViewState.reportView.tab,'results');
  for(const elsewhere of ['#runs','#new']){
    location.hash=elsewhere;await route();
    assert.equal(scheduled,elsewhere==='#new'?pollNew:pollRuns);
@@ -315,7 +315,7 @@ await page.run(`
    const before=state.routeVersion;
    location.hash='#runs/live/results';await route();
    assert(state.routeVersion>before);assert.equal(scheduled,pollDetail);
-   assert.equal(state.pageLabel,'Run detail');assert.equal(reportView.tab,'results');
+   assert.equal(state.pageLabel,'Run detail');assert.equal(runViewState.reportView.tab,'results');
  }
 })()
 `);
@@ -333,7 +333,7 @@ def test_terminal_report_rejects_a_pending_live_performance_response():
  state.detail={id:'finishing',state:'completed',report:report([check('access','pass')],{performance:final})};renderDetail();
  resolve(performanceFixture());await pending;
  assert.equal(selectedPerformance().summary.metrics.throughput.value,88);
- assert.equal(reportView.pending,false);assert.equal(reportView.tab,'performance');
+ assert.equal(runViewState.reportView.pending,false);assert.equal(runViewState.reportView.tab,'performance');
 })()
 """, dom=True)
 
@@ -348,7 +348,7 @@ def test_inspect_comparison_opens_preserved_disclosure_on_results_tab():
  assert(action);assert.equal(action.textContent,'Open full comparison');
  await listeners.click({target:action,preventDefault(){}});await route();
  assert.equal($('#report-baseline-reference'),reference);
- assert.equal(reportView.tab,'results');assert.equal(reference.open,true);
+ assert.equal(runViewState.reportView.tab,'results');assert.equal(reference.open,true);
  assert.equal(document.activeElement,$('summary',reference));
 })()
 """, dom=True)
@@ -363,8 +363,8 @@ def test_condition_dialog_closing_after_terminal_switch_reveals_its_focus_target
  const cell=$('.condition-spot');openConditionDialog(cell.dataset.conditionKey);await Promise.resolve();await Promise.resolve();
  aggregate.aggregate_status='passed';aggregate.running=0;aggregate.completed=2;
  state.detail={id:'finishing-dialog',state:'completed',report:report([check('correctness','pass')],{conditions:[aggregate]})};renderDetail();
- assert.equal(reportView.tab,'results');assert($('#test-dialog').open);assert(!$('#report-results').hidden);
- closeConditionDialog();assert.equal(reportView.tab,'results');assert(!$('#report-results').hidden);
+ assert.equal(runViewState.reportView.tab,'results');assert($('#test-dialog').open);assert(!$('#report-results').hidden);
+ closeConditionDialog();assert.equal(runViewState.reportView.tab,'results');assert(!$('#report-results').hidden);
  assert.equal(document.activeElement,$('.condition-spot'));assert.equal(document.activeElement.dataset.conditionKey,cell.dataset.conditionKey);
  assert($('.condition-reference').open,'restored condition focus must be visible');
 })()
@@ -379,7 +379,7 @@ def test_missing_terminal_report_settles_an_open_live_condition_dialog():
  api=async()=>({aggregate,rows:[],totals:{running:1},page:1,pages:1,total:0});
  openConditionDialog($('.condition-spot').dataset.conditionKey);await Promise.resolve();await Promise.resolve();
  state.detail={...state.detail,state:'error',error:'Disk unavailable',report:null,summary:{overall:'inconclusive',request_counts:{sent:2,budget_counted:2},checks:[]}};renderDetail();
- assert(!$('#test-dialog').open);assert.equal(conditionDialog,null);assert.equal(reportView.tab,'results');
+ assert(!$('#test-dialog').open);assert.equal(runViewState.conditionDialog,null);assert.equal(runViewState.reportView.tab,'results');
  assert.equal(document.activeElement,$('#tab-results'));assert.match($('#main').textContent,/Disk unavailable|Only a summary was saved/);
  assert(!$('.condition-spot').classList.contains('running'));
 })()
@@ -444,7 +444,7 @@ const jump=$('#results-section-jump');jump.value='timing';
 listeners.change({target:jump});await route();
 assert.equal(location.hash,'#runs/saved-run/results/timing');
 assert.equal($('#report-baseline-reference').open,true);
-assert.equal(reportView.tab,'results');
+assert.equal(runViewState.reportView.tab,'results');
 assert.equal($('#results-section-jump').value,'timing');
 $('#report-baseline-reference').open=false;
 jump.value='configuration';listeners.change({target:jump});await route();
@@ -454,12 +454,12 @@ assert.equal($('.run-diagnostics').open,false);jump.value='resources';listeners.
 assert.equal($('.run-diagnostics').open,true);assert.equal($('#report-baseline-reference').open,false);
 jump.value='load-acceptance';listeners.change({target:jump});await route();
 assert.equal(location.hash,'#runs/saved-run/results/load-acceptance');
-assert.equal(reportView.tab,'results');assert.equal($('#report-baseline-reference').open,true);
+assert.equal(runViewState.reportView.tab,'results');assert.equal($('#report-baseline-reference').open,true);
 assert.equal($('#results-section-jump').value,'load-acceptance');
 $('#report-baseline-reference').open=false;
 const link=$('#report-sections').querySelector('[data-report-section="load-acceptance"]');
 listeners.click({target:link,preventDefault(){}});await route();
-assert.equal(reportView.tab,'results');assert.equal($('#report-baseline-reference').open,true);
+assert.equal(runViewState.reportView.tab,'results');assert.equal($('#report-baseline-reference').open,true);
 })()
 """, dom=True)
 
@@ -467,13 +467,13 @@ assert.equal(reportView.tab,'results');assert.equal($('#report-baseline-referenc
 def test_hyphenated_result_deep_links_survive_actual_hashchange_without_reloading():
     run_browser_script(r"""
 const page=browser(defaults,'#runs/saved%20run/results/load-acceptance');await page.run('init()');
-assert.equal(page.run('state.detail.id'),'saved run');assert.equal(page.run('reportView.tab'),'results');
+assert.equal(page.run('state.detail.id'),'saved run');assert.equal(page.run('runViewState.reportView.tab'),'results');
 const count=()=>page.paths.filter(path=>path==='/api/runs/saved%20run').length;
 const calls=count(),version=page.run('state.routeVersion');
 for(const hash of ['#runs/saved%20run/performance/timing','#runs/saved%20run/results/load-acceptance']){
   page.location.hash=hash;await page.windowListeners.hashchange();
 }
-assert.equal(page.run('reportView.tab'),'results');
+assert.equal(page.run('runViewState.reportView.tab'),'results');
 assert.equal(page.run('reportRoute().section'),'load-acceptance');
 assert.equal(page.run('state.routeVersion'),version);assert.equal(count(),calls);
 """)
@@ -517,7 +517,7 @@ assert.equal(controls()[1].value,'generation');assert.equal(document.activeEleme
 control=controls()[0];control.value='without_warnings';listeners.change({target:control});
 assert.equal(rows().length,1);assert.match(rows()[0].textContent,/No material regression/);
 chooseReportTab(TAB==='results'?'performance':'results');
-const other=$('#report-'+reportView.tab),otherControls=other.querySelectorAll('.comparison-filters select');
+const other=$('#report-'+runViewState.reportView.tab),otherControls=other.querySelectorAll('.comparison-filters select');
 assert.equal(other.querySelectorAll('[data-metric]').length,1);
 assert.equal(otherControls[0].value,'without_warnings');assert.equal(otherControls[1].value,'generation');
 assert.match(other.textContent,/Baseline: Passed/);assert.match(other.textContent,/Current: Failed/);
@@ -536,7 +536,7 @@ for(const section of ['timing','load-acceptance']){
   $('#report-baseline-reference').open=false;
   const link=$('#report-sections').querySelector('[data-report-section="'+section+'"]');
   await listeners.click({target:link,preventDefault(){}});await route();
-  assert.equal(reportView.tab,'results');assert.equal($('#report-performance').hidden,true);
+  assert.equal(runViewState.reportView.tab,'results');assert.equal($('#report-performance').hidden,true);
   assert.equal($('#report-baseline-reference').open,true);
   assert.equal($('#results-'+section).closest('[role="tabpanel"]').id,'report-results');
 }

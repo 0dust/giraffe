@@ -246,13 +246,15 @@ def test_target_quotas_warn_for_the_smaller_share():
 def test_initial_warm_and_dataset_controls_are_reused_once():
     from giraffe.request_pack import pack_preview
 
-    configuration = config(checks=["access", "serving", "first_output", "correctness", "capacity"],
+    configuration = config(checks=["access", "serving", "first_output", "correctness", "load"],
                            request_source="request_pack", request_pack={"version": 1, "cases": [
                                {"fixture_id": "one", "messages": [{"role": "user", "content": "A?"}],
                                 "scorer": "exact", "expected": "A"},
                                {"fixture_id": "two", "messages": [{"role": "user", "content": "B?"}],
                                 "scorer": "judge", "expected": "B"},
-                           ]}, traffic={"rates": [1], "duration_seconds": 3},
+                           ]}, load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                                          "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
+                                          "schedule": {"duration_seconds": 3}},
                            judging={"judges": [{"name": "judge", "url": "http://localhost", "model": "j"}]})
     result = plan(configuration)
     assert result["planned_per_target"] == 1 + 6 + 2 + 3
@@ -383,14 +385,17 @@ async def test_dataset_draft_plan_builds_each_schedule_once_without_full_preview
     from giraffe.planning import request_plan
 
     configuration = ConfigDraft.model_validate(config().model_dump() | {
-        "checks": ["access", "correctness", "capacity"], "request_source": "request_pack",
+        "checks": ["access", "correctness", "load"], "request_source": "request_pack",
         "request_pack": {"version": 1, "cases": [
             {"fixture_id": "judged", "messages": [{"role": "user", "content": "A?"}],
              "scorer": "judge", "expected": "A", "weight": 3},
             {"fixture_id": "exact", "messages": [{"role": "user", "content": "B?"}],
              "scorer": "exact", "expected": "B", "weight": 1},
         ]},
-        "traffic": {"rates": [1.5, 3], "duration_seconds": 2, "arrival": arrival},
+        "load_test": {"workloads": {"combinations": {"selected": ["short_short"]}},
+                      "patterns": {"concurrent": {"enabled": False}, "constant": {"enabled": arrival == "steady"},
+                                   "poisson": {"enabled": arrival == "poisson"}, "rates": [1.5, 3]},
+                      "schedule": {"duration_seconds": 2}},
         "targets": [{"name": name, "url": "http://localhost/v1", "model": ""} for name in ("a", "b")],
         "judging": {"judges": [{"name": "judge"}]}, "max_requests": 3,
     })
@@ -456,7 +461,8 @@ async def test_plan_fixed_rows_match_real_inprocess_run_per_scenario(monkeypatch
 
 
 def test_adaptive_traffic_budget_warning_includes_reserved_baselines_and_load():
-    configured = config(checks=['access', 'concurrency', 'recovery'], max_requests=28,
+    configured = config(checks=['access', 'load', 'recovery'], max_requests=28,
+                        load_test={'patterns': {'constant': {'enabled': False}}},
                         concurrency=4, samples=4)
     preview = plan(configured)
     assert preview['known_per_target'] == 9
@@ -468,11 +474,7 @@ def test_adaptive_traffic_budget_warning_includes_reserved_baselines_and_load():
 
 @pytest.mark.parametrize("quota", [300, 400, 1000])
 def test_local_recovery_warmup_is_reserved_once_in_adaptive_estimate(quota):
-    from pathlib import Path
-    import json
-    snapshots = json.loads((Path(__file__).resolve().parent / "fixtures/run-limits-phase3-defaults.json").read_text())
-    values = dict(snapshots["cases"]["examples/local.yaml"]["source"])
-    values.pop("concurrent_load")
+    values = {"concurrency": 2, "context_limit": 4096, "limits": {"first_output_ms": 5000, "latency_ms": 15000, "max_error_rate": 0, "min_correctness": 1, "min_samples": 5, "recovery_max_ratio": 2, "regression_percent": 20, "stream_gap_ms": 3000}, "max_duration_seconds": 300, "max_output_tokens": 128, "max_requests": 400, "request_options": {"temperature": 0}, "request_timeout_seconds": 30, "retention": "failures", "samples": 6, "structured_json": True, "sustained_seconds": 5, "targets": [{"model": "qwen2.5:7b-instruct", "name": "local", "url": "http://127.0.0.1:11434/v1"}]}
     values.update(config_version=2, default_concurrency=2,
                   checks=["access", "serving", "first_output", "generation", "load", "context",
                           "correctness", "cancellation", "recovery", "json"],

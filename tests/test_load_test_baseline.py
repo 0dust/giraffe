@@ -26,7 +26,6 @@ def test_correctness_baseline_ignores_unselected_load_without_cohorts(request_so
     values = {
         "targets": current.manifest["config"]["targets"], "checks": ["correctness"],
         "request_source": request_source, "limits": {"regression_percent": 1_000_000},
-        "test_options": {"capacity": {"limits": {"latency_ms": None}}},
     }
     if request_source == "request_pack":
         values["request_pack"] = {"version": 1, "cases": [{
@@ -168,7 +167,7 @@ def test_browser_load_acceptance_preserves_loss_or_missing_evidence_under_filter
 const value=VALUE,missing=MISSING;
 state.detail={report:value};
 for(const filter of ['all','with_warnings','without_warnings']){
-  state.comparisonFilter=filter;state.comparisonCheck='correctness';
+  runViewState.comparisonFilter=filter;runViewState.comparisonCheck='correctness';
   const html=renderComparison(value);
   assert.match(html,/id="results-load-acceptance"/);
   assert.match(html,/Tested load acceptance/);

@@ -166,7 +166,7 @@ for(const text of ['Highest accepted request rate (tested): 10','Long input → 
 assert.match(renderLoadTestResults({points:[rate],highest_accepted:[]}),/Highest accepted request rate \(tested\): Unconfirmed/);
 const conditions=[{target:'local',condition:{id:'load_primary_combinations_long_short_poisson_bursts_r10',check:'load'}},{target:'local',condition:{id:'load_primary_combinations_long_short_constant_r10',check:'load'}}];
 html=renderTests([],{conditions,live:true});
-const views=[...conditionViews.values()];assert.equal(views.length,2);
+const views=[...runViewState.conditionViews.values()];assert.equal(views.length,2);
 assert(views.every(view=>view.name==='Long input / short output'));
 assert.equal(views[0].description,'Poisson arrivals · 10 requests/s · with bursts');
 assert.equal(views[1].description,'Constant arrivals · 10 requests/s');
@@ -241,13 +241,6 @@ form.elements.load_patterns_bursts_enabled.checked=true;
 form.elements.load_patterns_bursts_gap_seconds.value='0.000000001';
 assert(!localSettingErrors().some(issue=>issue.fields.includes('load_test.patterns.bursts.gap_seconds')));
 """)
-
-
-def test_historical_condition_labels_remain_readable_without_active_legacy_traffic():
-    from giraffe.conditions import condition_for
-    config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'])
-    assert condition_for('arrival',{'requests_per_second':2},config)['label']=='Arrivals · 2 per second'
-    assert condition_for('traffic_stage_0',{'rate_rps':3},config)['label']=='3 requests/s'
 
 
 @pytest.mark.parametrize('poisson,label,headline',[(False,'20','20 requests planned'),(True,'≈ 20','≈ 20 requests')])

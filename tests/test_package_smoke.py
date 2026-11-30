@@ -34,9 +34,9 @@ async def test_smoke_accepts_transformed_assets_and_follows_versioned_dependenci
         event_hooks={"request": [record_request]},
     ) as client:
         await smoke.check_ui_assets(client, static)
-    for name in ("boot.js", "styles.css", "app.js", "form-config.mjs"):
+    for name in ("boot.js", "styles.css", "app.js", "form-config.mjs", "run-view.mjs"):
         assert any(f"/static/{name}?v=" in url for url in requested)
-    assert not any(url.endswith("/static/form-config.mjs") for url in requested)
+    assert not any(url.endswith(("/static/form-config.mjs", "/static/run-view.mjs")) for url in requested)
 
 
 async def test_smoke_opens_large_report_with_decoy_package_on_pythonpath(tmp_path, smoke):

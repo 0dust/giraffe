@@ -396,7 +396,7 @@ async def test_live_delta_uses_counted_slots_and_excludes_exempt_requests(tmp_pa
         assert delta["records"][-1]["sent"] is False
         assert delta["records"][-1]["status"] == "failed"
         assert any(check.get("id") == "access" and check["status"] == "pass" for check in delta["checks"])
-        assert any(check.get("condition", {}).get("id") == "bucket_c32_short_short"
+        assert any(check.get("condition", {}).get("id") == "correctness_c32"
                    for check in delta["checks"])
         await client.post(path + "/cancel", json={})
         await finished(client, identifier)

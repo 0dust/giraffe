@@ -63,7 +63,6 @@ assert.match(renderRunBlueprint(config,plan),/Unique sample shortfall/);
 @pytest.mark.parametrize('field,value', [
     ('load_test.schedule.duration_seconds', 26),
     ('load_test.request_timeout_seconds', 8),
-    ('load_test.migrated_tests.0.settings.request_timeout_seconds', 8),
 ])
 def test_load_warning_value_action_applies_offered_setting(field, value):
     config = RunConfig.model_validate(values())
@@ -98,7 +97,7 @@ def test_extension_reason_renders_in_condition_dialog_and_point():
 (async()=>{
  const reason='Sending continued 0.2 s past the 1 s window so 5 requests could start.';
  aggregate={...aggregate,reason,reasons:[reason],status:'passed',aggregate_status:'passed',running:0,completed:5,started:5};
- draw();openConditionDialog([...conditionViews.keys()][0]);await settle();
+ draw();openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();
  assert($('#test-dialog').textContent.includes(reason));
  const html=renderLoadTestResults({points:[{id:'load',type:'combinations',pattern:'concurrent',level:1,status:'pass',reason,groups:[]}]});
  assert(html.includes(reason));

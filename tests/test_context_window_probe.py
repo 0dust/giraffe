@@ -467,24 +467,18 @@ async def test_vllm_snapshot_path_relative_models_and_timeout_keep_version(monke
     assert ("serving.context_limit" in result["fields"]) == (not slow)
 
 
-def test_exceeded_warnings_only_cover_scheduled_shapes_once_per_source():
-    from giraffe.models import LoadTestSettings, MigratedLoadTest
-
+def test_exceeded_warnings_only_cover_scheduled_shapes_once():
     config = configuration(load_test={
         "workloads": {"combinations": {"selected": ["short_short"]},
                       "mixed": {"enabled": True, "selected": ["short_short", "long_short"]},
                       "interference": {"enabled": True}},
         "patterns": {"concurrent": {"levels": [1, 2]}}})
-    config.load_test.migrated_tests.append(MigratedLoadTest(
-        source="capacity", settings=LoadTestSettings.model_validate(config.load_test.model_dump(exclude={"migrated_tests"}))))
     windows = {"local": {"value": 1, "source": "test"}}
     plan = request_plan(config, context_windows=windows)
     warnings = [w for w in plan["load_warnings"] if w.get("kind") == "context_window_exceeded"]
-    assert len(warnings) == 4
-    assert len({tuple(w["fields"]) for w in warnings}) == 4
+    assert len(warnings) == 2
+    assert len({tuple(w["fields"]) for w in warnings}) == 2
     assert all(w["msg"].endswith("Giraffe will block those Load test points instead of sending them.") for w in warnings)
-    assert any(w["fields"][0].startswith("load_test.migrated_tests.0.settings.") for w in warnings)
-    config.load_test.migrated_tests.clear()
     config.load_test.workloads.mixed.enabled = False
     config.load_test.patterns.concurrent.levels = [1]
     # The draft's interference shapes have no scheduled point at concurrency one.

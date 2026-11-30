@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 
-from giraffe import concurrent_load, runner
+from giraffe import runner
 from giraffe.client import LLMClient
 from giraffe.conditions import condition_for
 from giraffe.models import RunConfig, required_concurrency
@@ -185,14 +185,6 @@ async def test_concurrent_load_unlimited_allowance_ends_at_own_window():
     assert not result["cut_short"]
     assert math.isinf(run.deadline)
     assert run.remaining("local") is None
-
-
-def test_load_budget_remedies_are_silent_when_limits_unset():
-    metrics = {"load_types": {"combinations": {"points": [
-        {"reason_code": "budget_limited", "status": "inconclusive"},
-        {"reason_code": "time_limited", "status": "inconclusive"},
-    ]}}}
-    assert concurrent_load.remedies(metrics, config()) == ""
 
 
 def test_overlap_clients_can_fill_pool_without_httpx_wait_and_keep_one_for_small_pools():
