@@ -402,7 +402,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
     try:
         report = load_report(path)
-    except FileNotFoundError:
+    except FileNotFoundError as error:
         # An intact journal outranks summary.json: it is rebuilt into a report (F14).
         from giraffe.storage import is_baseline_path, journal_intact
 
@@ -430,12 +430,27 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
             alive = run_alive(path, meta)
         if alive:
             raise ValueError("Run may still be running; wait until its writer stops before recovering evidence") from None
-        recovered = recover_evidence(path, meta)
+        from giraffe.storage import publish_recovered_report
+
+        try:
+            recovered = recover_evidence(path, meta)
+        except FileNotFoundError:
+            recovered = None  # another publisher removed the journal after publishing
         if recovered is None:
-            raise
+            try:
+                report = load_report(path)  # e.g. the web sweep recovered it meanwhile
+            except FileNotFoundError:
+                raise error from None
+            _defer(deferred, _reconcile, path, report)
+            return report
+        # The single recovery publisher (C1): under the run's lock it backs off when a
+        # valid report.json was published (by the web sweep) after the journal read.
+        if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
+            report = load_report(path)
+            _defer(deferred, _reconcile, path, report)
+            return report
         # Reconciliation removes the superseded summary.json and derives the state and
         # stop fields from the rebuilt report in one compare-and-set write.
-        write_report(recovered, path, preserve_evidence=True)
         _defer(deferred, _reconcile, path, recovered, alive=False)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)

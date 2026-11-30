@@ -286,7 +286,11 @@ async def test_recovery_retries_interrupted_or_initially_fresh_owner(tmp_path, m
     from giraffe.storage import update_metadata, write_metadata
     from tests.test_web import config
 
-    monkeypatch.setattr("giraffe.web._RECOVERY_SECONDS", .02)
+    if initial_state == "running":
+        # Only a fresh owner needs the idle sweep to retry after its heartbeat goes
+        # stale; an interrupted row is recovered by the startup sweep alone, so that
+        # case never waits on the sweep timer (virtual, as on main).
+        monkeypatch.setattr("giraffe.web._RECOVERY_SECONDS", .02)
     directory = tmp_path / "waiting-recovery"
     directory.mkdir()
     configuration = RunConfig.model_validate(config(retention="all"))

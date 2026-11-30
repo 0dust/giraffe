@@ -406,6 +406,116 @@ def _valid_report(path: Path) -> "models.RunReport | None":
         return None
 
 
+REPORT_FACTS_ENTRIES = 512
+_report_facts_entries: "OrderedDict[tuple, ReportFacts | None]" = OrderedDict()
+_report_facts_inflight: dict[tuple, threading.Event] = {}
+_report_facts_guard = threading.Lock()
+
+
+class ReportFacts:
+    """The small validated fields derivation and recovery need from a valid report.json.
+
+    Duck-types the ``RunReport`` attributes ``derive_run_metadata`` reads (``run_id``,
+    ``finished_at``, ``abort_reason``, ``observations``), so a 25 MiB report is
+    parsed once per file revision instead of on every sweep, listing and detail.
+    """
+
+    __slots__ = ("run_id", "finished_at", "abort_reason", "_interrupted", "_stop_cause")
+
+    def __init__(self, report: "models.RunReport"):
+        self.run_id = report.run_id
+        self.finished_at = report.finished_at
+        self.abort_reason = report.abort_reason
+        self._interrupted = bool(report.observations.get("interrupted"))
+        cause = report.observations.get("stop_cause")
+        self._stop_cause = json.dumps(cause) if cause is not None else None
+
+    @property
+    def observations(self) -> dict:
+        # A fresh dict per access: callers may not mutate the shared cached entry.
+        observations = {"interrupted": self._interrupted}
+        if self._stop_cause is not None:
+            observations["stop_cause"] = json.loads(self._stop_cause)
+        return observations
+
+
+def _report_facts_clear() -> None:
+    with _report_facts_guard:
+        _report_facts_entries.clear()
+
+
+def report_facts(path: Path | str) -> ReportFacts | None:
+    """Validated facts of ``path`` (a report.json), or None when it is missing or invalid.
+
+    Keyed by file revision (dev, ino, size, mtime_ns) taken from the open descriptor,
+    so the parsed bytes and the key always belong to one file; a bounded, thread-safe
+    LRU, and concurrent callers of one revision share a single parse. A vanished file
+    or directory is simply None.
+    """
+    path = Path(path)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None  # missing, a symlink (ELOOP) or not a directory
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        while True:
+            with _report_facts_guard:
+                if key in _report_facts_entries:
+                    _report_facts_entries.move_to_end(key)
+                    return _report_facts_entries[key]
+                pending = _report_facts_inflight.get(key)
+                if pending is None:
+                    pending = _report_facts_inflight[key] = threading.Event()
+                    break
+            pending.wait()
+        facts = None
+        try:
+            with os.fdopen(os.dup(descriptor), encoding="utf-8") as stream:
+                facts = ReportFacts(models.RunReport.model_validate_json(stream.read()))
+        except (OSError, ValueError):
+            facts = None
+        finally:
+            with _report_facts_guard:
+                _report_facts_entries[key] = facts
+                _report_facts_entries.move_to_end(key)
+                while len(_report_facts_entries) > REPORT_FACTS_ENTRIES:
+                    _report_facts_entries.popitem(last=False)
+                _report_facts_inflight.pop(key, None)
+            pending.set()
+        return facts
+    finally:
+        os.close(descriptor)
+
+
+report_facts.cache_clear = _report_facts_clear
+
+
+def publish_recovered_report(directory: Path | str, report: "models.RunReport", *,
+                             preserve_evidence: bool = False, writer=None, **options) -> bool:
+    """The single publisher of a report rebuilt from evidence.jsonl (web sweep, ``giraffe report``).
+
+    Under the run's cross-process lock it re-checks, immediately before writing, that no
+    valid report.json is published; if one is (another process recovered the same run
+    after this caller read the journal), it backs off without touching report.json or
+    the journal and returns False. Otherwise it writes report.json (removing the journal
+    unless ``preserve_evidence``) and returns True. Never recreates a deleted directory.
+    ``writer`` defaults to ``reporting.write_report``.
+    """
+    if writer is None:
+        from .reporting import write_report as writer
+
+    directory = Path(directory)
+    with run_lock(directory):
+        if report_facts(directory / "report.json") is not None:
+            return False
+        writer(report, directory, preserve_evidence=preserve_evidence, create_directory=False, **options)
+        return True
+
+
 def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
                          report: "models.RunReport | None" = None, alive: bool | None = None,
                          now: str | None = None) -> tuple[dict, dict, tuple[str, ...]]:
@@ -420,7 +530,7 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             or directory.is_symlink() or not directory.is_dir()):
         return meta, {}, ()
     if report is None:
-        report = _valid_report(directory / "report.json")
+        report = report_facts(directory / "report.json")
     summary_path = directory / "summary.json"
     summary = (_read(summary_path) or None) if summary_path.is_file() else None
     journal = journal_intact(directory)
@@ -460,7 +570,7 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
     if is_baseline_path(directory) or directory.is_symlink() or not directory.is_dir():
         return None
     if report is None:
-        report = _valid_report(directory / "report.json")
+        report = report_facts(directory / "report.json")
     if report is not None:
         try:
             (directory / "summary.json").unlink(missing_ok=True)
