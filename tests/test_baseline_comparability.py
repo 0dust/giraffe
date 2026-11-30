@@ -38,7 +38,7 @@ def test_worst_target_verdict(verdicts, expected):
 
 
 @pytest.mark.parametrize("change,code,verdict,text,side", [
-    ("schema", "schema_differs", "not_comparable", "Report schema versions differ.", None),
+    ("schema", "schema_differs", "not_comparable", "Report schema versions differ.", "current"),
     ("abort", "run_aborted", "not_comparable",
      "Current run was aborted; incomplete traffic cannot establish a regression.", "current"),
     ("setting", "setting_differs", "not_comparable", "Run setting overlap_models differs.", None),
@@ -314,3 +314,193 @@ def test_zero_baseline_user_delivery_is_unknown():
     assert target["reasons"] == [text]
     assert target["reason_details"] == [{"code": "user_delivery_zero_baseline", "text": text, "side": "baseline"}]
     assert target["comparability"] == "unknown"
+
+
+# Missing-evidence matrix: a "differs" code requires evidence recorded on both
+# sides; missing or invalid evidence on one side is unknown and names that side.
+# The expected prose is unchanged from the first comparability release.
+def _fixture_digest(value):
+    def mutate(run):
+        if value is None:
+            del run.manifest["fixture_pack"]["workload_fixture_sha256"]
+        else:
+            run.manifest["fixture_pack"]["workload_fixture_sha256"] = value
+    return mutate
+
+
+def _drop_manifest(key):
+    def mutate(run):
+        run.manifest.pop(key)
+    return mutate
+
+
+def _set_manifest(key, value):
+    def mutate(run):
+        run.manifest[key] = value
+    return mutate
+
+
+def _empty_effective_checks(run):
+    run.manifest["config"]["config_version"] = 2
+    run.manifest["effective_checks"] = {}
+
+
+def _changed_effective_checks(run):
+    _empty_effective_checks(run)
+    run.manifest["effective_checks"] = {"serving": {"samples": 99}}
+
+
+def _drop_effective_checks(run):
+    run.manifest["config"]["config_version"] = 2
+    run.manifest.pop("effective_checks", None)
+
+
+_FIXTURE = "Fixture pack identity differs."
+_FIXTURE_MISSING = "Fixture pack identity is missing or unknown."
+_EFFECTIVE = "Recorded effective_checks differs or is missing."
+_MATRIX = [
+    # (id, setup both, mutate current, mutate baseline, text, code, side)
+    ("fixture_match", None, None, None, None, None, None),
+    ("fixture_differs", None, _fixture_digest("b" * 64), None, _FIXTURE, "fixture_pack_differs", None),
+    ("fixture_missing_current", None, _fixture_digest(None), None, _FIXTURE, "fixture_pack_unknown", "current"),
+    ("fixture_missing_baseline", None, None, _fixture_digest(None), _FIXTURE, "fixture_pack_unknown", "baseline"),
+    ("fixture_invalid_current", None, _fixture_digest("not-a-digest"), None, _FIXTURE, "fixture_pack_unknown", "current"),
+    ("fixture_invalid_baseline", None, None, _fixture_digest("B" * 64), _FIXTURE, "fixture_pack_unknown", "baseline"),
+    ("fixture_invalid_both", None, _fixture_digest("x"), _fixture_digest("y"), _FIXTURE, "fixture_pack_unknown", None),
+    ("fixture_field_differs_without_digest", None,
+     lambda run: (_fixture_digest(None)(run), run.manifest["fixture_pack"].update(version="9.9")), None,
+     _FIXTURE, "fixture_pack_differs", None),
+    ("fixture_field_one_sided", None, lambda run: run.manifest["fixture_pack"].update(builtin_sha256="c" * 64), None,
+     _FIXTURE, "fixture_pack_unknown", "baseline"),
+    ("fixture_pack_missing_current", None, _drop_manifest("fixture_pack"), None,
+     _FIXTURE_MISSING, "fixture_pack_unknown", "current"),
+    ("fixture_pack_missing_baseline", None, None, _drop_manifest("fixture_pack"),
+     _FIXTURE_MISSING, "fixture_pack_unknown", "baseline"),
+    ("effective_checks_match", _empty_effective_checks, None, None, None, None, None),
+    ("effective_checks_differs", _empty_effective_checks, _changed_effective_checks, None,
+     "Recorded effective_checks differs.", "setting_differs", None),
+    ("effective_checks_missing_current", _empty_effective_checks, _drop_effective_checks, None,
+     _EFFECTIVE, "setting_unknown", "current"),
+    ("effective_checks_missing_baseline", _empty_effective_checks, None, _drop_effective_checks,
+     _EFFECTIVE, "setting_unknown", "baseline"),
+    ("run_location_differs", None, _set_manifest("run_location", "remote"), None,
+     "run_location differs.", "setting_differs", None),
+    ("run_location_missing_current", None, _drop_manifest("run_location"), None,
+     "Recorded run_location is missing; comparability is unknown.", "setting_missing", "current"),
+    ("run_location_missing_baseline", None, None, _drop_manifest("run_location"),
+     "Recorded run_location is missing; comparability is unknown.", "setting_missing", "baseline"),
+    ("load_shape_missing_baseline", None, None, _drop_manifest("load_shape"),
+     "Recorded load_shape is missing; comparability is unknown.", "setting_missing", "baseline"),
+]
+
+
+@pytest.mark.parametrize("setup,mutate_current,mutate_baseline,text,code,side",
+                         [case[1:] for case in _MATRIX], ids=[case[0] for case in _MATRIX])
+def test_settings_missing_evidence_matrix(setup, mutate_current, mutate_baseline, text, code, side):
+    current = make_report()
+    if setup:
+        setup(current)
+    previous = current.model_copy(deep=True)
+    for mutate, run in ((mutate_current, current), (mutate_baseline, previous)):
+        if mutate:
+            mutate(run)
+    result = compare_baseline(current, previous)
+    target = result.baseline["targets"][0]
+    if text is None:
+        assert target["reasons"] == target["reason_details"] == []
+        assert target["comparability"] == "comparable"
+        return
+    assert target["reasons"] == [text]
+    detail, = target["reason_details"]
+    assert (detail["code"], detail.get("side")) == (code, side)
+    assert result.baseline["comparability"] == target["comparability"] == states.BASELINE_REASON_CODES[code]
+
+
+def _recovery_report():
+    from giraffe.models import RunReport
+    from giraffe.multi_user_metrics import summarize
+    from tests.test_multi_user_reporting import user_report
+    from tests.test_multi_user_recovery import recovery_observation
+
+    source, records = recovery_observation(lighter_rate=4, sustained_rate=8)
+    result = user_report()
+    target = result.manifest["config"]["targets"][0]["name"]
+    result.manifest["config"]["multi_user"] = source["settings"]
+    result.manifest["config"]["limits"]["min_samples"] = 4
+    for request in records:
+        request.target = target
+        request.workload["population"] = 3
+    summary = summarize(source, records)
+    result.requests = records
+    result.checks[0].status = result.overall = summary["status"]
+    result.checks[0].metrics["multi_user"] = summary
+    result.observations = {"targets": {target: {"multi_user": {**source, "summary": summary}}}}
+    return RunReport.model_validate_json(result.model_dump_json())
+
+
+def _recovery_user(run):
+    return run.checks[0].metrics["multi_user"]["windows"][-1]["recovery"]["users"][0]
+
+
+def _drop_control_ids(run):
+    del _recovery_user(run)["control_request_ids"]
+
+
+def _lighter_workload(update):
+    def mutate(run):
+        ids = set(_recovery_user(run)["lighter_request_ids"])
+        for record in run.requests:
+            if record.id in ids:
+                update(record.workload)
+    return mutate
+
+
+_RECOVERY = "Multi-user user-01 at 3 users: Matched work differs or lacks evidence across recovery runs."
+
+
+@pytest.mark.parametrize("mutate_current,mutate_baseline,code,side", [
+    (None, None, None, None),
+    (_lighter_workload(lambda work: work.update(matched_work_sha256="f" * 64)), None, "user_delivery_differs", None),
+    (_drop_control_ids, None, "user_delivery_incomplete", "current"),
+    (None, _drop_control_ids, "user_delivery_incomplete", "baseline"),
+    (_lighter_workload(lambda work: work.pop("matched_work_sha256")), None, "user_delivery_incomplete", "current"),
+    (None, _lighter_workload(lambda work: work.pop("matched_work_sha256")), "user_delivery_incomplete", "baseline"),
+], ids=["match", "hash_differs", "control_ids_missing_current", "control_ids_missing_baseline",
+        "hash_missing_current", "hash_missing_baseline"])
+def test_recovery_missing_phase_evidence_is_unknown(mutate_current, mutate_baseline, code, side):
+    current, previous = _recovery_report(), _recovery_report()
+    for mutate, run in ((mutate_current, current), (mutate_baseline, previous)):
+        if mutate:
+            mutate(run)
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    if code is None:
+        assert target["reasons"] == [] and target["comparability"] == "comparable"
+        return
+    assert target["reasons"] == [_RECOVERY]
+    assert target["reason_details"] == [{"code": code, "text": _RECOVERY, **({"side": side} if side else {})}]
+    assert target["comparability"] == states.BASELINE_REASON_CODES[code]
+
+
+@pytest.mark.parametrize("field,value,mutated,code,side", [
+    (None, None, None, None, None),
+    ("request_hash", "different-live-history", "current", "user_delivery_differs", None),
+    ("request_hash", None, "current", "user_delivery_incomplete", "current"),
+    ("request_hash", None, "baseline", "user_delivery_incomplete", "baseline"),
+    ("input_tokens", None, "current", "user_delivery_incomplete", "current"),
+], ids=["match", "hash_differs", "hash_missing_current", "hash_missing_baseline", "tokens_missing_current"])
+def test_live_history_missing_evidence_is_unknown(field, value, mutated, code, side):
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    if field:
+        for request in (current if mutated == "current" else previous).requests:
+            if request.workload["user_id"] == "user-05" and request.workload["turn_id"] == 1:
+                setattr(request, field, value)
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    if code is None:
+        assert target["reasons"] == [] and target["comparability"] == "comparable"
+        return
+    text = "Multi-user user-05 at 5 users: Observed work or live generated histories differ or lack evidence."
+    assert target["reasons"] == [text]
+    assert target["reason_details"] == [{"code": code, "text": text, **({"side": side} if side else {})}]
+    assert target["comparability"] == states.BASELINE_REASON_CODES[code]

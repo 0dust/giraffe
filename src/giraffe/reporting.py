@@ -303,6 +303,18 @@ def _missing_side(current_known, baseline_known):
     return None
 
 
+_LOAD_POINT_METADATA_INCOMPLETE = "Dispatched request metadata is incomplete."
+
+
+def _load_point_comparability(load_tests):
+    """Point-level work changes have no reason prose; they still bound the target verdict."""
+    verdicts = [states.BASELINE_UNKNOWN if row.get("reason") == _LOAD_POINT_METADATA_INCOMPLETE
+                else states.BASELINE_NOT_COMPARABLE
+                for row in (load_tests or {}).get("points", [])
+                if row.get("acceptance_change") == states.LOAD_ACCEPTANCE_WORK_CHANGED]
+    return states.worst_baseline_comparability(verdicts)
+
+
 def _comparison_reason_details(reasons, details, ordered_details=()):
     occurrences = defaultdict(list)
     for detail in ordered_details:
@@ -326,7 +338,8 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
     def setting_reason(text, code, key=None, current=None, previous=None, *, side=None):
         _comparison_reason(reasons, details, text, code, key, current, previous, side=side)
     if not is_supported_schema(report.schema_version) or not is_supported_schema(baseline.schema_version):
-        setting_reason("Report schema versions differ.", "schema_differs")
+        setting_reason("Report schema versions differ.", "schema_differs", side=_missing_side(
+            is_supported_schema(report.schema_version), is_supported_schema(baseline.schema_version)))
     if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
         setting_reason("Client timing measurement methods differ; rerun the baseline.", "timing_method_differs")
     current_limits, baseline_limits = _limits_reached(report), _limits_reached(baseline)
@@ -523,7 +536,7 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         if key == "effective_checks" and ((key in report.manifest) != (key in baseline.manifest)):
             missing = baseline.manifest if key in report.manifest else report.manifest
             if "config_version" in missing.get("config", {}):
-                setting_reason(f"Recorded {key} differs or is missing.", "setting_unknown", key, side=_missing_side(key in current_manifest, key in old_manifest))
+                setting_reason(f"Recorded {key} differs or is missing.", "setting_unknown", key, side=_missing_side(key in report.manifest, key in baseline.manifest))
                 continue
         if key == "effective_traffic" and not traffic_selected:
             continue
@@ -531,7 +544,8 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
             current, old = effective_value(current_manifest, key), effective_value(old_manifest, key)
             if current != old:
                 if current is None or old is None:
-                    setting_reason(f"Recorded {key} is missing; comparability is unknown.", "setting_unknown", key, side=_missing_side(current is not None, old is not None))
+                    setting_reason(f"Recorded {key} is missing; comparability is unknown.", "setting_unknown", key, side=_missing_side(
+                        current is not None and key in report.manifest, old is not None and key in baseline.manifest))
                 else:
                     setting_reason(f"Recorded {key} differs.", "setting_differs", key, current, old)
     # Fixture-set identity is independent of the installed package version.
@@ -552,12 +566,13 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                 pack if excluded else {**pack, shared_key: pack.get(fingerprint_key)}
                 for pack, excluded in zip((current_pack, old_pack), excluded_checks))
             shared_digests = [pack.get(shared_key) for pack in (current_pack, old_pack)]
-            has_identity = all(_is_workload_digest(digest) for digest in shared_digests)
+            identity_sides = [_is_workload_digest(digest) for digest in shared_digests]
+            has_identity = all(identity_sides)
             current_pack, old_pack = ({**pack, fingerprint_key: pack.get(shared_key)}
                                       for pack in (current_pack, old_pack))
         else:
-            has_identity = all(_is_workload_digest(pack.get(fingerprint_key))
-                               for pack in (current_pack, old_pack))
+            identity_sides = [_is_workload_digest(pack.get(fingerprint_key)) for pack in (current_pack, old_pack)]
+            has_identity = all(identity_sides)
             full_match = has_identity and current_pack[fingerprint_key] == old_pack[fingerprint_key]
             if has_identity and not full_match and all(
                 _is_workload_digest(pack.get(shared_key))
@@ -573,9 +588,19 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
             # covers those requests; without restart readiness, built-ins were
             # never sent. Do not infer absence from retention-filtered records.
             inactive.add("builtin_sha256")
-        if (not has_identity or {key: value for key, value in current_pack.items() if key not in inactive}
-                != {key: value for key, value in old_pack.items() if key not in inactive}):
+        fields = [{key for key in pack if key not in inactive and key != fingerprint_key}
+                  for pack in (current_pack, old_pack)]
+        confirmed = (has_identity and current_pack[fingerprint_key] != old_pack[fingerprint_key]) or any(
+            current_pack[key] != old_pack[key] for key in fields[0] & fields[1])
+        one_sided = fields[0] ^ fields[1]
+        if confirmed:
             setting_reason("Fixture pack identity differs.", "fixture_pack_differs")
+        elif not has_identity or one_sided:
+            # A missing or invalid digest, or a field recorded by only one run,
+            # leaves identity unknown rather than establishing a change.
+            side = _missing_side(*identity_sides) if not has_identity else _missing_side(
+                not one_sided - fields[0], not one_sided - fields[1])
+            setting_reason("Fixture pack identity differs.", "fixture_pack_unknown", side=side)
     for label, config, pack in (("Current", current_config, current_pack),
                                 ("Baseline", old_config, old_pack)):
         if config.get("custom_fixtures") and "correctness" in config.get("checks", []):
@@ -903,6 +928,20 @@ def _uncached_input_work_changed(current, old, threshold):
     return _measured_token_work_changed(current, old, threshold, _uncached_input_tokens)
 
 
+def _live_history_recorded(records):
+    """Whether every live turn retains the position, request hash and input tokens used to match it."""
+    positions = set()
+    for record in records:
+        if record.intentional or record.workload.get("mode") != "live":
+            continue
+        sequence, turn = (record.workload.get(key) for key in ("conversation_sequence", "turn_id"))
+        if (type(sequence) is not int or sequence < 1 or type(turn) is not int or turn < 0
+                or not record.request_hash or record.input_tokens is None or (sequence, turn) in positions):
+            return False
+        positions.add((sequence, turn))
+    return True
+
+
 def _live_input_work_changed(current, old, threshold, *, compare_output=False):
     """Match generated history at each repeated conversation's logical turn."""
     def output_work(record):
@@ -1210,7 +1249,7 @@ def _compare_load_tests(
             current_work, old_work = records_for(report, point), records_for(baseline, previous)
             work_reason, mix_changed = None, False
             if current_work is None or old_work is None:
-                work_reason = "Dispatched request metadata is incomplete."
+                work_reason = _LOAD_POINT_METADATA_INCOMPLETE
             elif current_work and old_work:
                 work_reason, mix_changed = _load_work_comparison(current_work, old_work)
             current_shapes = {g["shape"] for g in point.get("groups", [])}
@@ -1766,18 +1805,36 @@ def _matched_recovery_work_changed(current, old, threshold, *, compare_visible=T
         for identity, records in latest_work.items())
 
 
-def _recovery_work_changed(current, old, current_records, old_records, threshold):
+def _matched_recovery_identity_complete(cohort):
+    return all(record.workload.get("matched_work_sequence") is not None and record.workload.get("matched_work_sha256")
+               and record.status == "completed" and record.valid for record in cohort)
+
+
+def _recovery_work_difference(current, old, current_records, old_records, threshold):
+    """None when recovery work matches; else (known, side) for the first phase that does not.
+
+    ``known`` is true only when both runs retain the phase's records and matched
+    identities, so the difference is observed rather than missing evidence.
+    """
     for phase in _RECOVERY_WORK_PHASES:
         field = f"{phase}_request_ids"
-        cohorts = []
+        cohorts, retained = [], []
         for evidence, records in ((current, current_records), (old, old_records)):
             ids = evidence.get(field, [])
-            if not ids or any(rid not in records for rid in ids):
-                return True
-            cohorts.append([records[rid] for rid in ids])
+            retained.append(bool(ids) and all(rid in records for rid in ids))
+            cohorts.append([records[rid] for rid in ids if rid in records])
+        if not all(retained):
+            return False, _missing_side(*retained)
+        identified = [_matched_recovery_identity_complete(cohort) for cohort in cohorts]
+        if not all(identified):
+            return False, _missing_side(*identified)
         if _user_token_work_changed(*cohorts, threshold) or _matched_recovery_work_changed(*cohorts, threshold):
-            return True
-    return False
+            identities = [Counter((record.workload["matched_work_sequence"], record.workload["matched_work_sha256"])
+                                  for record in cohort) for cohort in cohorts]
+            if identities[0] != identities[1]:
+                return True, None  # Both runs attest different matched work.
+            return _user_work_evidence(*cohorts, threshold)
+    return None
 
 
 def _token_work_measures(records, *, compare_visible=True):
@@ -2024,7 +2081,9 @@ def _compare_user_delivery(report, baseline, target, reasons, threshold, slot_ch
                         else "user_delivery_incomplete")
                 side = _missing_side(bool(comparable_work[0]), bool(comparable_work[1]))
             elif live_work_reason:
-                known, side = _user_work_evidence(*comparable_work, threshold)
+                recorded = [_live_history_recorded(cohort) for cohort in comparable_work]
+                known, side = ((False, _missing_side(*recorded)) if not all(recorded)
+                               else _user_work_evidence(*comparable_work, threshold))
                 code = "user_delivery_differs" if known else "user_delivery_incomplete"
             elif delivery_scenario_reason:
                 code, side = "user_delivery_incomplete", scenario_side
@@ -2079,9 +2138,12 @@ def _compare_user_delivery(report, baseline, target, reasons, threshold, slot_ch
         if (scenario == "recovery" and role == "lighter" and not scenario_reason
                 and b_scenario.get("status") in {"pass", "measured"}
                 and c_scenario.get("status") in {"pass", "fail", "measured"}
-                and _recovery_work_changed(c_scenario, b_scenario, current_records, old_records, threshold)):
+                and (recovery_difference := _recovery_work_difference(
+                    c_scenario, b_scenario, current_records, old_records, threshold)) is not None):
             recovery_reason = f"Multi-user {user_id} at {population} users: Matched work differs or lacks evidence across recovery runs."
-            _comparison_reason(incomplete, details, recovery_reason, "user_delivery_differs")
+            known, side = recovery_difference
+            _comparison_reason(incomplete, details, recovery_reason,
+                               "user_delivery_differs" if known else "user_delivery_incomplete", side=side)
         if (not noisy_probe and c_scenario.get("status") == "fail" and b_scenario.get("status") == "pass"
                 and not scenario_reason and not any(_load_work_comparison(current_work, old_work))):
             acceptance = {**row, "metric": "scenario_acceptance", "status": "fail",
@@ -2416,7 +2478,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             # limits only matter to Access when they leave a case without evidence.
             if not all(is_supported_schema(run.schema_version) for run in (report, baseline)):
                 _comparison_reason(access_reasons, target_details, "Report schema versions differ.",
-                                          "schema_differs")
+                                          "schema_differs", side=_missing_side(*[
+                                              is_supported_schema(run.schema_version) for run in (report, baseline)]))
             elif any(type(version) is not int or version != 2
                      for version in (config.get("config_version", 2), old_config.get("config_version", 2))):
                 _comparison_reason(access_reasons, target_details, "Recorded configuration has an unsupported config_version.",
@@ -2858,7 +2921,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                  "telemetry": {"current": report.observations.get("targets", {}).get(name, {}).get("serving_telemetry"),
                                "baseline": baseline.observations.get("targets", {}).get(name, {}).get("serving_telemetry")},
                  "comparisons": rows}
-        entry["comparability"] = states.baseline_comparability([detail["code"] for detail in entry["reason_details"]])
+        entry["comparability"] = states.worst_baseline_comparability([
+            states.baseline_comparability([detail["code"] for detail in entry["reason_details"]]),
+            _load_point_comparability(load_tests)])
         if traffic is not None:
             entry["traffic_capacity"] = traffic
         if load_tests is not None:

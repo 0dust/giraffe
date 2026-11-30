@@ -45,7 +45,15 @@ of regression `status` or absolute acceptance.
 
 A target is `not_comparable` if any `reason_details[].code` maps to that verdict;
 otherwise it is `unknown` if any code maps to unknown, and `comparable` with no
-reasons. The report uses the worst target verdict:
+reasons. A target with a Load acceptance point whose `acceptance_change` is
+`work_changed` is also `not_comparable` (or `unknown` when that point's reason is
+missing dispatched request metadata), even though such points add no
+`reasons` entry; read `load_test.points[]` for the affected levels.
+Codes ending in `_differs` require evidence recorded on both sides; when one
+run lacks or has invalid evidence the matching `_unknown`, `_missing` or
+`_incomplete` code is used, with `side` naming the run that lacks it
+(judged from the saved manifests, before defaults are filled in).
+The report uses the worst target verdict:
 `not_comparable` > `unknown` > `comparable` (empty targets are `comparable`).
 In gateway-access-only comparisons, `reasons` and `comparability` cover only
 access reasons, including target identity; unrelated shared-workload reasons do
@@ -67,7 +75,7 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `config_invalid` | `unknown` | Recorded configuration is invalid. |
 | `request_pack_unknown` | `unknown` | Request pack identity is missing. |
 | `multi_user_policy_unknown` | `unknown` | Multi-user summary or window policy is missing. |
-| `fixture_pack_unknown` | `unknown` | Fixture pack identity is missing or unknown. |
+| `fixture_pack_unknown` | `unknown` | Fixture pack identity is missing, invalid, or recorded by only one run. |
 | `custom_fixtures_unhashed` | `unknown` | Custom fixture content has no recorded hash. |
 | `gateway_access_missing` | `unknown` | Baseline gateway access check is missing. |
 | `gateway_access_settings_unknown` | `unknown` | Gateway access settings are missing or invalid. |
