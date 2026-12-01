@@ -307,6 +307,7 @@ async def run_stage(
         record.arrival_first_output_ms = (lag_ms + record.first_output_ms
                                            if record.first_output_ms is not None else None)
         record.arrival_elapsed_ms = lag_ms + record.elapsed_ms
+        # Preserve transport cancellation provenance, including designed stops.
         if record.status == "cancelled" and record.load_point is not None:
             if record.termination_reason not in AUTHORITATIVE_TERMINATION_REASONS:
                 record.error = (

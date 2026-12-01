@@ -61,6 +61,8 @@ BASELINE_REASON_CODES: Final = {
     "target_differs": BASELINE_NOT_COMPARABLE,
     "schema_differs": BASELINE_NOT_COMPARABLE,
     "timing_method_differs": BASELINE_NOT_COMPARABLE,
+    "outcome_counting_differs": BASELINE_NOT_COMPARABLE,
+    "outcome_counting_outdated": BASELINE_NOT_COMPARABLE,
     "run_aborted": BASELINE_NOT_COMPARABLE,
     "evaluation_failed": BASELINE_NOT_COMPARABLE,
     "config_unsupported": BASELINE_NOT_COMPARABLE,
@@ -124,6 +126,19 @@ REQUEST_BUDGET_EXEMPTIONS: Final = (
 SETUP_PROBE_READINESS: Final = "readiness"
 SETUP_PROBE_PERFORMANCE_EVIDENCE: Final = "performance_evidence_probe"
 SETUP_PROBE_SCENARIOS: Final = (SETUP_PROBE_READINESS, SETUP_PROBE_PERFORMANCE_EVIDENCE)
+
+# Derived request outcome, in first-match precedence order (request_outcome.py).
+REQUEST_OUTCOMES: Final = (
+    "not_dispatched", "intentional_stop", "cancelled", "timeout",
+    "budget_exhausted", "failed", "invalid", "ok",
+)
+REQUEST_OUTCOME_ERRORS: Final = frozenset({"invalid", "failed", "timeout"})
+# Manifests without the key were counted with version 1. Comparisons need both
+# sides on this version: older counts cannot be reclassified after retention.
+OUTCOME_COUNTING_VERSION: Final = 2
+REQUEST_OUTCOME_EXCLUDED: Final = frozenset({
+    "intentional_stop", "cancelled", "budget_exhausted", "not_dispatched",
+})
 
 # Per-check phase: internal runner state, not a public contract; not in describe().
 CHECK_PHASE_INFERENCE: Final = "inference"
@@ -474,6 +489,9 @@ def describe() -> dict:
         "request_statuses": list(REQUEST_STATUSES), "run_states": list(RUN_STATES),
         "request_budget_exemptions": list(REQUEST_BUDGET_EXEMPTIONS),
         "setup_probe_scenarios": list(SETUP_PROBE_SCENARIOS),
+        "request_outcomes": list(REQUEST_OUTCOMES),
+        "request_outcome_errors": sorted(REQUEST_OUTCOME_ERRORS),
+        "request_outcome_excluded": sorted(REQUEST_OUTCOME_EXCLUDED),
         "judged_checks": sorted(JUDGED_CHECKS),
         "baseline_comparability": list(BASELINE_COMPARABILITY),
         "baseline_reason_codes": dict(BASELINE_REASON_CODES),

@@ -91,6 +91,19 @@ def test_buckets_boundary_final_partial_and_failed_completions():
     assert result["buckets"][-1]["duration_s"] == .5
 
 
+def test_performance_success_cohorts_follow_declared_outcomes():
+    records = [record("ok"), record("designed-stop", intentional=True),
+               record("local-failure", not_dispatched=True)]
+    buckets = completion_buckets(records, 0, 1000)
+    assert sum(bucket["count"] for bucket in buckets["buckets"]) == 3
+    assert sum(bucket["valid_completions"] for bucket in buckets["buckets"]) == 1
+    value = report(records)
+    result = summary(value)
+    assert result["metrics"]["request_throughput"]["value"] == 1
+    assert result["distributions"]["response_latency"]["sample_count"] == 1
+    assert value.performance["targets"][0]["cohorts"][0]["valid_completions"] == 1
+
+
 def test_tokens_do_not_double_count_reasoning_cache_or_missing_usage():
     a = record("a", input_tokens=100, output_tokens=20, completion_tokens=30, reasoning_tokens=10, cached_prompt_tokens=50)
     b = record("b",start=100,end=2000,input_tokens=None,output_tokens=None,completion_tokens=None)
@@ -153,6 +166,21 @@ def test_outcomes_classify_only_ordinary_429s_separately(scenarios, rate_limited
     assert metrics["error_rate"]["value"] == pytest.approx((2 - rate_limited) / eligible)
     assert metrics["error_rate"]["counts"] == {"sample": eligible, "eligible": eligible, "missing": 0}
     assert metrics["rate_limited"] in result["sections"]["outcomes"]
+def test_error_rate_sample_metadata_counts_only_evaluated_outcomes():
+    values = [record(str(index)) for index in range(6)]
+    values[1].valid = False
+    values[2].intentional = True
+    values[3].not_dispatched = True
+    values[3].status = "failed"
+    values[4].status = "cancelled"
+    values[5].valid = False
+    values[5].finish_reason = "length"
+    values[5].reasoning = "private reasoning"
+    values[5].error = "reasoning exhausted the output budget before an answer"
+
+    metric = summary(report(values))["metrics"]["error_rate"]
+    assert metric["value"] == .5
+    assert metric["sample_count"] == metric["eligible_count"] == 2
 
 
 def test_no_intended_history_invented_from_ceiling_and_zero_window():
@@ -550,3 +578,21 @@ def test_window_summary_exposes_shared_precondition_without_dropping_row_copy():
         row = window['metrics'][key]
         assert {field: row[field] for field in ('cause', 'reason', 'action')} == note
     assert summary(report([record(stream=True, timing_schema=1)]))['availability'] is None
+
+
+OUTCOME_COUNT_ROWS = ("completed", "failed", "timed_out", "cancelled", "reasoning_budget_exhausted",
+                      "intentional_stop", "not_dispatched", "rate_limited")
+
+
+@pytest.mark.parametrize("stopped,row", [
+    ({"status": "cancelled", "valid": False, "intentional": True}, "intentional_stop"),
+    ({"status": "failed", "valid": False, "not_dispatched": True}, "not_dispatched"),
+])
+def test_outcome_rows_account_for_deliberate_stops_and_preparation_failures(stopped, row):
+    data = summary(report([record("ok"), record("stop", 100, 600).model_copy(update=stopped)]))
+    metrics, section = data["metrics"], data["sections"]["outcomes"]
+    assert metrics["attempted"]["value"] == 2 and metrics["completed"]["value"] == 1
+    assert metrics[row]["value"] == 1 and metrics["cancelled"]["value"] == 0
+    assert {"intentional_stop", "not_dispatched"} <= {item["id"] for item in section}
+    assert sum(metrics[key]["value"] for key in OUTCOME_COUNT_ROWS) == metrics["attempted"]["value"]
+    assert metrics["error_rate"]["value"] == 0
