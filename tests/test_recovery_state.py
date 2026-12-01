@@ -321,3 +321,89 @@ def test_runs_list_text_names_recovery(tmp_path, capsys):
 def test_write_metadata_rows_without_journal_have_no_recovery(tmp_path, capsys):
     write_metadata(tmp_path / "saved", {"id": "saved", "state": states.RUN_INTERRUPTED, "recovery_attempts": 3})
     assert runs_list(tmp_path, capsys)["recovery"] == NONE
+
+
+# 4751070553: cleanup protection and journal release use the same report-validity
+# decision as recovery: a corrupt report.json does not own an intact journal.
+def test_corrupt_report_keeps_journal_protected_and_releasable(tmp_path, capsys):
+    directory = interrupted(tmp_path, state=states.RUN_COMPLETED, finished_at="2000-01-01T00:00:01Z")
+    (directory / "report.json").write_text('{"run_id": "trunc')
+    row = runs_list(tmp_path, capsys)
+    assert row["recovery"]["state"] == "given_up"
+    assert row["protected"] is True and row["protected_reason"] == "unrecovered request evidence"
+    assert storage.apply_cleanup(tmp_path, ["saved"], keep_latest=0)["deleted"] == []
+    assert (directory / "evidence.jsonl").is_file()
+    set_kept(directory, False)
+    assert meta_of(directory)["released_evidence"] == storage.evidence_version(directory)
+    row = runs_list(tmp_path, capsys)
+    assert row["recovery"] == NONE and row["protected"] is False
+
+
+# 4751070565: a release saved after the sweep selected the run wins: nothing is published,
+# no attempt is counted and the journal stays.
+async def test_release_after_sweep_selection_is_honored(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path)
+    evidence = (directory / "evidence.jsonl").read_bytes()
+    original = web.recover_evidence
+
+    def released_midway(path, *args, **kwargs):
+        recovered = original(path, *args, **kwargs)
+        set_kept(path, False)  # POST /keep {"keep": false} lands after eligibility was checked
+        return recovered
+
+    monkeypatch.setattr(web, "recover_evidence", released_midway)
+    async with served(tmp_path) as (_, client):
+        detail = await surfaces(client)
+    assert detail["recovery"] == NONE
+    assert not (directory / "report.json").exists()
+    assert (directory / "evidence.jsonl").read_bytes() == evidence
+    assert "recovery_attempts" not in meta_of(directory)
+    assert runs_list(tmp_path, capsys)["recovery"] == NONE
+
+
+# 4751070572: failed rebuilds over a corrupt report count toward the same limit as over a
+# missing report, and end in given_up.
+async def test_failed_rebuilds_over_corrupt_report_give_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path)
+    (directory / "report.json").write_text("{")
+    writes = []
+
+    def disk_full(*args, **kwargs):
+        writes.append(1)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(web, "write_report", disk_full)
+    for attempt in range(1, 8):
+        async with served(tmp_path) as (_, client):
+            detail = await surfaces(client)
+        last = min(attempt, 5)
+        assert detail["recovery"]["attempts"] == last, detail["recovery"]
+        assert detail["recovery"]["state"] == ("retrying" if last < 5 else "given_up")
+        if last < 5:
+            update_metadata(directory, {"recovery_retry_at": 1.0})  # skip the backoff, never wait
+    assert len(writes) == 5
+
+
+# 4751070579: a completed feed whose saved report later turns corrupt reports the same
+# state and recovery on the event stream as run detail.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_events_follow_detail_when_completed_report_turns_corrupt(tmp_path, monkeypatch):
+    from tests.test_web import finished, start, successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    source = interrupted(tmp_path / "source")
+    async with served(tmp_path / "runs") as (_, client):
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        cursor = (await client.get(f"/api/runs/{identifier}/events")).json()["seq"]
+        directory = tmp_path / "runs" / identifier
+        (directory / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+        (directory / "report.json").write_text('{"run_id": "trunc')
+        detail = (await client.get(f"/api/runs/{identifier}")).json()
+        assert detail["recovery"]["state"] == "given_up"
+        for _ in range(2):  # the second poll sees unchanged files and keeps the same answer
+            events = (await client.get(f"/api/runs/{identifier}/events", params={"after": cursor})).json()
+            assert (events["state"], events["recovery"]) == (detail["state"], detail["recovery"])

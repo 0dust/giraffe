@@ -291,10 +291,10 @@ Run detail, history, events, `/api/storage` and `giraffe runs list` include a `r
 | `max_attempts` | The automatic attempt limit, 5. |
 | `retry_at` | ISO-8601 UTC time of the next automatic attempt for `retrying`, else null. An invalid or out-of-range stored time reads as null, and the server retries on its next pass. |
 
-A `report.json` that cannot be read right now (for example an I/O error) is never replaced: recovery reads `none` until it can be read again.
+Recovery, cleanup protection and release share one rule for whether `report.json` owns the evidence: a valid report or one from another schema does; a missing, corrupt or truncated one does not, so failed rebuilds over a corrupt report count toward the same attempt limit. A `report.json` that cannot be read right now (for example an I/O error) is never replaced: recovery reads `none` until it can be read again.
 Successful recovery clears `recovery_attempts` and `recovery_retry_at`, and the failed attempt's `error`, `error_id` and `error_kind` (by `error_kind` `recovery_failed`); other errors stay.
 
-A release (`giraffe runs keep RUN_DIR --off`, or `POST /api/runs/{id}/keep` with `{"keep": false}`) applies to that exact journal: the server never recovers it automatically and every surface reads `none`, including while the server holds a status it could not save. Retry attempts belong to the run, not to a journal version: appending to or replacing a released journal protects it from cleanup again and restores the earlier outcome. A run that had given up reads `given_up` with its attempts again; a run that was still retrying reads `pending` or `retrying` and the server recovers it.
+A release (`giraffe runs keep RUN_DIR --off`, or `POST /api/runs/{id}/keep` with `{"keep": false}`) applies to that exact journal, also when `report.json` is corrupt: the server never recovers it automatically (a rebuild already in progress re-checks the release right before saving and writes nothing) and every surface reads `none`, including while the server holds a status it could not save. Retry attempts belong to the run, not to a journal version: appending to or replacing a released journal protects it from cleanup again and restores the earlier outcome. A run that had given up reads `given_up` with its attempts again; a run that was still retrying reads `pending` or `retrying` and the server recovers it.
 
 ## Stop reasons
 

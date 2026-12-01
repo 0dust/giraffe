@@ -646,7 +646,8 @@ report_facts.cache_clear = _report_facts_clear
 
 
 def publish_recovered_report(directory: Path | str, report: "models.RunReport", *,
-                             preserve_evidence: bool = False, writer=None, **options) -> bool:
+                             preserve_evidence: bool = False, writer=None,
+                             journal_version: list[int] | None = None, **options) -> bool:
     """The single publisher of a report rebuilt from evidence.jsonl (web sweep, ``giraffe report``).
 
     Under the run's cross-process lock it re-checks, immediately before writing, that no
@@ -656,6 +657,11 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
     unless ``preserve_evidence``) and returns True. Never recreates a deleted directory.
     ``writer`` defaults to ``reporting.write_report``. Raises ``ReportUnreadableError``
     (touching nothing) when report.json exists but cannot be read now.
+
+    ``journal_version`` (the automatic sweep) is the journal version the report was
+    rebuilt from: under the same locks it also backs off, writing nothing, when the
+    journal changed since, that version was released (``set_kept(False)``), or the run
+    is no longer eligible for automatic recovery (``run_recovery``).
     """
     if writer is None:
         from .reporting import write_report as writer
@@ -665,8 +671,13 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
     # Lock order: the folder's report lock before the run's metadata lock (write_report
     # takes both again, re-entrantly).
     with run_folder_lock(directory), run_lock(directory):
-        if report_facts(directory / "report.json") is not None:
+        if report_facts(directory / "report.json") is not None:  # raises when unreadable now
             return False
+        if journal_version is not None:
+            meta = _read(directory / ".web.json")
+            if (evidence_version(directory) != journal_version or journal_released(directory, meta)
+                    or run_recovery(directory, meta, report=None)["state"] not in states.RECOVERY_ACTIVE_STATES):
+                return False
         writer(report, directory, preserve_evidence=preserve_evidence, create_directory=False, **options)
         return True
 
@@ -1270,7 +1281,8 @@ def pid_alive(pid: int, *, uncertain: bool) -> bool:
     return True
 
 
-def _evidence_version(directory: Path) -> list[int] | None:
+def evidence_version(directory: Path) -> list[int] | None:
+    """The current evidence.jsonl version (device, inode, mtime, size); None without a regular journal."""
     try:
         info = (directory / "evidence.jsonl").lstat()
     except OSError:
@@ -1305,7 +1317,24 @@ def journal_released(directory: Path, meta: dict) -> bool:
 
     Appending or replacing the journal changes its version, which protects it again."""
     released = meta.get("released_evidence")
-    return released is not None and released == _evidence_version(directory)
+    return released is not None and released == evidence_version(directory)
+
+
+def report_owns_evidence(directory: Path | str, report: Any = _MISSING) -> bool:
+    """Whether report.json owns the run's evidence, so evidence.jsonl is no longer needed.
+
+    The one report-validity decision for recovery, cleanup protection and journal
+    release: a valid report or one from another schema owns it; one that cannot be read
+    right now is treated as owning it (never replaced); a missing, corrupt or truncated
+    report.json does not. ``report`` is the caller's ``report_facts`` result when it
+    already holds one.
+    """
+    if report is _MISSING:
+        try:
+            report = report_facts(Path(directory) / "report.json")
+        except ReportUnreadableError:
+            return True
+    return report is not None
 
 
 NO_RECOVERY: dict = {"state": states.RECOVERY_NONE, "attempts": 0,
@@ -1331,14 +1360,7 @@ def run_recovery(directory: Path | str, meta: dict, *, report: Any = _MISSING,
         journal = journal_intact(directory)
     except OSError:
         journal = True  # unreadable now: the sweep retries it, so it is never shown as settled
-    complete = False
-    if journal:
-        if report is _MISSING:
-            try:
-                report = report_facts(directory / "report.json")
-            except ReportUnreadableError:
-                report = True
-        complete = report is not None
+    complete = journal and report_owns_evidence(directory, report)
     attempts = recovery_attempts(meta)
     state = meta.get("state")
     if state in states.RUN_IN_PROGRESS_STATES and not run_alive(directory, meta, active_id=active_id):
@@ -1386,8 +1408,8 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
         reason = "saved baseline source could not be read"
     elif meta.get("state") in states.RUN_OWNED_STATES and run_alive(directory, meta, active_id=active_id):
         reason = "run is " + meta["state"]
-    elif ((directory / "evidence.jsonl").exists() and not (directory / "report.json").is_file()
-          and not journal_released(directory, meta)):
+    elif ((directory / "evidence.jsonl").exists() and not journal_released(directory, meta)
+          and not report_owns_evidence(directory)):
         reason = "unrecovered request evidence"
     if not directory.is_dir():
         return None
@@ -1602,8 +1624,8 @@ def set_kept(directory: Path | str, kept: bool) -> None:
     if kept:
         marker.touch()
     else:
-        version = _evidence_version(directory)
-        if version is not None and not (directory / "report.json").is_file() and is_giraffe_run(directory):
+        version = evidence_version(directory)
+        if version is not None and not report_owns_evidence(directory) and is_giraffe_run(directory):
             # Release only this journal version; later evidence is protected again.
             update_metadata(directory, {"released_evidence": version})
         marker.unlink(missing_ok=True)

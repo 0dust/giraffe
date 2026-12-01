@@ -87,6 +87,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, journal_intact, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
+                             report_owns_evidence, evidence_version,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
                              recovery_retry_at, run_recovery,
                              _read as read_saved_metadata)
@@ -1744,6 +1745,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         work = dict(effective)
         if meta.get("state") in states.RUN_OWNED_STATES:
             work.update(error=states.ERROR_WRITER_STOPPED, error_kind=states.ERROR_KIND_WRITER_STOPPED)
+        version = evidence_version(directory)  # the journal version this rebuild reads (act-time recheck)
         try:
             recovered = recover_evidence(directory, work, pause=recovery_pause)
         except Exception as error:
@@ -1772,7 +1774,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if not directory.is_dir():
             return False  # Cleaned up meanwhile; write_report would recreate it (R-f).
         # The report write is one folder operation scheduled from the event loop (finish_recovery).
-        return _RECOVERY_WRITE, recovered, (meta, now)
+        return _RECOVERY_WRITE, recovered, (meta, now, version)
 
     def recovering(directory: Path, current: dict) -> bool:
         # Every state recovery starts from (F14's error/report_unsaved included), so a
@@ -1780,7 +1782,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         return ((current.get("state") in (*states.RUN_OWNED_STATES, states.RUN_INTERRUPTED)
                  or (current.get("state") == states.RUN_ERROR
                      and current.get("error_kind") == states.ERROR_KIND_REPORT_UNSAVED))
-                and not (directory / "report.json").is_file())
+                and not report_owns_evidence(directory))
 
     def recovery_attempt_failed(directory: Path, meta: dict, now: str, error: Exception) -> bool:
         """Count one failed recovery attempt (backoff, then error after RECOVERY_MAX_ATTEMPTS); True while pending."""
@@ -1813,7 +1815,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def finish_recovery(directory: Path, recovered: RunReport, context: tuple, outcome) -> tuple[bool, bool]:
         """After the folder operation that published (or failed to publish) a recovered report:
         ``(pending, published_here)``. ``outcome`` is publish_recovered_report's result or its exception."""
-        meta, now = context
+        meta, now, _ = context
 
         def derived(current, report):
             return derived_metadata(directory, current, report=report, alive=False, now=now)
@@ -1898,12 +1900,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return True
             if isinstance(step, tuple):
                 _, recovered, context = step
+                # Also re-checks, under the same locks, that this journal version is unchanged,
+                # unreleased and still eligible (a release saved after selection wins).
                 # A folder operation that never waits: a folder another writer holds is recovered
                 # on the next pass, with nothing saved and no attempt counted. Re-checks report.json
                 # under the folder's and the run's locks (C1): when `giraffe report` published
                 # meanwhile, its report and journal stay.
                 write = partial(publish_recovered_report, directory, recovered, max_run_storage=max_run_storage,
-                                writer=write_report)
+                                writer=write_report, journal_version=context[2])
                 try:
                     outcome = await folder_operations.write(directory, write, wait=False)
                 except FolderBusy:
@@ -3041,6 +3045,18 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return _json_response(run_detail(identifier, snapshot=snapshot))
         return await run_in_threadpool(read)
 
+    def run_files_revision(identifier: str) -> tuple:
+        """The identity of the run files recovery and derivation decide from (no parse)."""
+        directory = root / identifier
+
+        def revision(name):
+            try:
+                return _file_revision(directory / name)
+            except OSError:
+                return None
+
+        return tuple(revision(name) for name in ("report.json", ".web.json", "evidence.jsonl"))
+
     @app.get("/api/runs/{identifier}/events")
     async def run_events(identifier: str, after: int = Query(0, ge=0)):
         _directory(root, identifier)
@@ -3075,16 +3091,28 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         "live_request_count": detail["live_request_count"]}
             recovery = dict(NO_RECOVERY)
             # Rows the files can still advance show the same derived state as detail/list (I1).
-            if feed.get("terminal") and feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR):
+            # Interrupted/error rows re-derive every poll; every other terminal row whenever its
+            # saved files change (a completed run's report.json can later turn corrupt).
+            files = await run_in_threadpool(run_files_revision, identifier) if feed.get("terminal") else None
+            if feed.get("terminal") and (feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR)
+                                         or files != feed.get("files_revision")):
+                feed["files_revision"] = files
+                feed.pop("files_recovery", None)
                 revision = metadata_revision(identifier)  # taken before the read
                 # Listing mode: derivation needs the small cached report fields, never a
                 # full parse of an unchanged (possibly huge) report per poll (C2).
                 detail = await run_in_threadpool(partial(run_detail, identifier, listing=True))
                 recovery = detail["recovery"]  # the snapshot the feed's state is reconciled to below
-                reconcile_feed(identifier, {key: detail.get(key) for key in (
-                    "state", "abort_reason", "stop_kind", "error", "error_id")},
-                    request_counts=detail["progress"].get("request_counts"), revision=revision)
+                feed["files_recovery"] = recovery  # reused while these files are unchanged
+                # Any other terminal row adopts the files' state only when it differs (so an
+                # unchanged finished feed gains no extra delta).
+                if feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR) or detail["state"] != feed["state"]:
+                    reconcile_feed(identifier, {key: detail.get(key) for key in (
+                        "state", "abort_reason", "stop_kind", "error", "error_id")},
+                        request_counts=detail["progress"].get("request_counts"), revision=revision)
                 feed = feeds.get(identifier, feed)
+            elif feed.get("terminal"):
+                recovery = dict(feed.get("files_recovery", NO_RECOVERY))
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1
             reset = after < oldest - 1 or after > seq
