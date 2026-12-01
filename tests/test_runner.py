@@ -1606,10 +1606,14 @@ async def test_metrics_skips_when_stop_already_requested(monkeypatch):
     assert "stopped" in state.observations["service"]["metrics"][0]["reason"]
 
 
-async def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch):
+def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch):
     import httpx
 
+    from tests.virtual_clock import run_virtual
+
     actual_client = httpx.AsyncClient
+    # Staleness is judged on wall time (time.time(), outside the clock seam), so the
+    # samples stay 30 s old under the virtual run, which spends no real seconds.
     timestamp = int((time.time() - 30) * 1000)
     metrics = "\n".join(f"{name} 1 {timestamp}" for name in [
         "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_TEMP",
@@ -1619,9 +1623,14 @@ async def test_gpu_freshness_override_survives_shared_telemetry_collection(monke
         **kwargs, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=metrics))))
     target = Target(name="service", model="local", url="http://localhost:1234",
                     metrics_url="http://localhost:1234/metrics")
-    baseline = await runner.run_suite(config(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0))
-    strict = await runner.run_suite(config(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0,
-        test_options={"gpu": {"metrics_max_age_seconds": 5}}))
+
+    async def both():
+        baseline = await runner.run_suite(config(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0))
+        strict = await runner.run_suite(config(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0,
+            test_options={"gpu": {"metrics_max_age_seconds": 5}}))
+        return baseline, strict
+
+    baseline, strict = run_virtual(monkeypatch, both(), exporter=True)
     assert not baseline.requests and not strict.requests
     assert check(baseline, "gpu").status == "inconclusive"
     assert check(baseline, "gpu").metrics["warnings"][0]["historical_xid"] == 1
@@ -2372,9 +2381,11 @@ async def test_endpoint_health_is_per_target_and_starts_at_first_attempt():
         "patterns": {"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [100]},
         "schedule": {"duration_seconds": 1, "finish_seconds": 1}}}),
 ])
-async def test_run_deadline_bounds_each_target_traffic_phase(
+def test_run_deadline_bounds_each_target_traffic_phase(
     client, monkeypatch, phase, settings, scoring_delay, preparation_delay,
 ):
+    from tests.virtual_clock import run_virtual
+
     original = client.execute
     entered, cancelled, observed = [], [], {}
     original_init, original_emit = runner._Run.__init__, runner._Run.emit
@@ -2385,7 +2396,8 @@ async def test_run_deadline_bounds_each_target_traffic_phase(
         # Phase cancellation needs a live phase, independently of preparation speed.
         # Global deadline expiry before traffic is covered separately below.
         self.deadline = float("inf")
-        time.sleep(preparation_delay)
+        # Synchronous preparation work: the loop is blocked while virtual time passes.
+        asyncio.get_running_loop().now += preparation_delay
 
     def arm_phase_deadline(self, event, target="", scenario="", **extra):
         if event == "request_started" and scenario.startswith(phase) and "armed_at" not in observed:
@@ -2410,19 +2422,23 @@ async def test_run_deadline_bounds_each_target_traffic_phase(
 
     def delayed_scoring(state, target):
         assert not any(state.active.values())
-        time.sleep(scoring_delay)
+        asyncio.get_running_loop().now += scoring_delay  # Synchronous scoring work.
         return original_checks(state, target)
 
     monkeypatch.setattr(runner, "_checks", delayed_scoring)
     monkeypatch.setattr(client, "execute", slow_phase)
-    report = await asyncio.wait_for(runner.run_suite(config(max_duration_seconds=.045, **settings)), 2)
+    report = run_virtual(monkeypatch, asyncio.wait_for(
+        runner.run_suite(config(max_duration_seconds=.045, **settings)), 2))
     assert entered, [r.scenario for r in report.requests]
     assert sorted(cancelled) == sorted(entered)
     state = observed["run"]
     assert state.deadline - observed["armed_at"] == pytest.approx(.045)
     # Keep the phase's original bound, excluding preparation and later scoring.
     inference_finished_at = state.start + report.observations["inference_duration_seconds"]
-    assert inference_finished_at - observed["armed_at"] < .25
+    # Virtual time: inference ends exactly at the phase deadline; the load phase
+    # notices it on its next 50 ms poll.
+    expected = .05 if phase == "load_primary_" else .045
+    assert inference_finished_at - observed["armed_at"] == pytest.approx(expected)
     assert not any(state.active.values()) and client.active == 0
     assert all(task.done() for task in state.target_tasks.values())
     assert client.closed == ["service"]

@@ -101,6 +101,35 @@ async def test_real_stream_partial_answer_is_counted(monkeypatch):
 
 
 @pytest.mark.parametrize("partial", [False, True])
+def test_slow_endpoint_emits_warning_before_run_finished(monkeypatch, partial):
+    """Virtual twin of the socket test below: the same endpoint scenario, exact counts."""
+    from giraffe.client import LLMClient
+    from giraffe.models import Target
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    monkeypatch.setattr(runner, "LLMClient", LLMClient)
+    events = []
+
+    async def scenario():
+        with SimEndpoint(first_token_delay=.005 if partial else .5, chunk_delay=.5 if partial else .002) as endpoint:
+            return await runner.run_suite(config(targets=[Target(name="service", model="fake-model", url=endpoint.url)],
+                request_timeout_seconds=.2, samples=3), progress=events.append)
+
+    report = run_virtual(monkeypatch, scenario())
+    warning = [event["timeout_warning"] for event in events if event["event"] == "timeout_warning"][-1]
+    # Every request of the run times out; the 5 ms first token
+    # always arrives inside the 0.2 s timeout, the 0.5 s one never does.
+    assert {key: warning[key] for key in ("timed_out", "finished", "answer_started", "no_output")} == {
+        "timed_out": 4, "finished": 4, "answer_started": 4 if partial else 0, "no_output": 0 if partial else 4}
+    assert format_timeout_warning(warning) in report.warnings
+    assert next(i for i, event in enumerate(events) if event["event"] == "timeout_warning") < next(
+        i for i, event in enumerate(events) if event["event"] == "run_finished")
+
+
+@pytest.mark.realtime(reason="real-socket twin of test_slow_endpoint_emits_warning_before_run_finished: "
+                             "proves the warning wiring over a real ThreadingHTTPServer")
+@pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.asyncio
 async def test_socket_slow_endpoint_emits_warning_before_run_finished(monkeypatch, partial):
     from giraffe.client import LLMClient
@@ -112,9 +141,11 @@ async def test_socket_slow_endpoint_emits_warning_before_run_finished(monkeypatc
         events = []
         report = await runner.run_suite(config(targets=[Target(name="service", model="fake-model", url=endpoint.url)],
             request_timeout_seconds=.2, samples=3), progress=events.append)
+    # Pace-invariant only: a 0.5 s gap can never fit a 0.2 s timeout, whatever the
+    # load, but whether the 5 ms first token is read in time depends on scheduling.
+    # The answered/no-output split is asserted exactly by the virtual twin above.
     warning = [event["timeout_warning"] for event in events if event["event"] == "timeout_warning"][-1]
-    assert warning["timed_out"] >= 3
-    assert warning["answer_started"] >= 3 if partial else warning["no_output"] >= 3
+    assert warning["timed_out"] == warning["finished"] >= 3
     assert format_timeout_warning(warning) in report.warnings
     assert next(i for i, event in enumerate(events) if event["event"] == "timeout_warning") < next(
         i for i, event in enumerate(events) if event["event"] == "run_finished")
