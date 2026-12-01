@@ -71,6 +71,7 @@ class WindowFacts:
     finished: list
     cohort: list | None = None
     dispatched: list | None = None
+    offered: list | None = None
 
     def __post_init__(self):
         from . import states
@@ -88,6 +89,15 @@ class WindowFacts:
         self.in_flight = [r for r in self.dispatched if r.completed_ms is None]
         self.config = self.report.manifest.get("config", {})
         target = self.window.get("target") or (self.cohort[0].target if self.cohort else None)
+        from .performance import _cohort, target_windows
+        target_records = [r for r in self.report.requests if r.target == target and r.identity is None]
+        target_observation = self.report.observations.get("targets", {}).get(target, {})
+        if self.offered is None:
+            self.offered = target_windows(target, target_records, target_observation)
+        self.cohort_id = self.window.get("cohort_id") or (_cohort(self.cohort[0]) if self.cohort else None)
+        self.window_records = {}
+        for r in target_records:
+            self.window_records.setdefault(_cohort(r), []).append(r)
         self.evidence = RunEvidence.from_report(self.report, target, self.good)
         self.run_stop, self.scoring = self.evidence.stop, self.evidence.scoring
         self.judging_stop = self.evidence.judging_stop
@@ -211,6 +221,27 @@ class WindowFacts:
     def n_failed(self):
         return self.n - self.n_good
 
+    def choose(self, matches, wording=None, fallback=None):
+        """Point to Measurement-menu windows only when this target offers one other than this window.
+
+        ``matches(window, records)`` tests an offered window and its cohort's records. Without ``wording`` the
+        single match is named by its menu name; the explanation never names or implies a window it cannot open.
+        """
+        from .performance import window_name
+        found = [w for w in self.offered if w.get("id") != self.window.get("id")
+                 and matches(w, self.window_records.get(w.get("cohort_id"), []))]
+        if not found:
+            return fallback
+        return f"Choose {wording or window_name(found[0])} in the Measurement menu."
+
+    def window_patterns(self, window, records):
+        observation = self.report.observations.get("targets", {}).get(window.get("target"), {})
+        stages = observation.get("schedule_transitions", [])
+        found = {stages[i].get("pattern") or ("concurrent" if stages[i].get("intended_concurrency") is not None else "constant")
+                 for i in window.get("schedule_indices", []) if i < len(stages) and stages[i].get("kind") != "drain"}
+        return found if window.get("kind") == "stage" and found else found | {
+            p for r in records if (p := (r.load_point or {}).get("pattern") or r.workload.get("pattern"))}
+
     def owns(self, check):
         return check in self.owned_checks
 
@@ -254,12 +285,15 @@ def truncated(what, f):
     return None
 
 
-def missing_by_outcome(records, field, label, n):
+def missing_by_outcome(f, field, label):
     """Name request errors only when every record lacking the field ended without completing."""
+    records, n = f.population, f.n
     missing = [r for r in records if getattr(r, field) is None]
     if missing and all(r.status != "completed" for r in missing):
+        other = f.choose(lambda w, rs: w["completion_count"] and any(
+            getattr(r, field) is not None for r in rs), "a window with completed requests")
         return Explanation("data_missing", f"{len(missing)}/{n} requests failed, timed out or were cancelled before the client recorded {label}.",
-                           "Fix the request errors first (see Outcomes), or pick a window with completed requests.")
+                           "Fix the request errors first (see Outcomes)." + (f" Or {other[0].lower()}{other[1:]}" if other else ""))
     return Explanation("data_missing", f"{label[0].upper() + label[1:]} was not recorded for {len(missing)}/{n} requests in this window.",
                        "Open the request timing evidence for this window.")
 
@@ -319,17 +353,21 @@ def window_gap(rule, f):
     duration = f"{f.duration:g} s " if f.duration else ""
     lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     if f.late:
-        # Name only windows recorded as holding these completions; the full run holds them all.
-        from .performance import completion_stages
-        target = f.window.get("target") or f.cohort[0].target
-        places = Counter(completion_stages(f.late, f.cohort, [r for r in f.report.requests if r.target == target and r.identity is None],
-                                           f.report.observations.get("targets", {}).get(target, {})))
-        words = {None: "after it ended" if set(places) == {None} else "outside the recorded stages", "Drain": "during Drain"}
-        parts = [f"{n} {words.get(label, f'in Stage {label}')}" for label, n in places.items()]
+        # Name only windows the Measurement menu offers, measured by the summary's completion rule.
+        from .performance import window_name
+        own = [w for w in f.offered if w.get("cohort_id") == f.cohort_id and w.get("id") != f.window.get("id")]
+        stages = [w for w in own if w["kind"] == "stage"]
+
+        def holds(w, r):
+            return w["start_ms"] <= r.completed_ms <= w["end_ms"] and (w.get("end_inclusive") or r.completed_ms < w["end_ms"])
+        places = Counter(next((window_name(w) for w in stages if holds(w, r)), None) for r in f.late)
+        words = {None: "later in the run", "Drain": "during Drain"}
+        parts = [f"{n} {words.get(label, f'in {label}')}" for label, n in places.items()]
         outcome = (f"{len(f.late)} finished {parts[0].split(' ', 1)[1]}." if len(parts) == 1 else
                    f"{len(f.late)} finished after it ended ({', '.join(parts)}).")
-        choice = next(iter(places)) if len(places) == 1 else None
-        action = f"Choose {'Drain' if choice == 'Drain' else f'Stage {choice}' if choice else 'the full run'} in the Measurement menu."
+        holder = next((w for w in stages if all(holds(w, r) for r in f.late)), None)
+        holder = holder or next((w for w in own if w["kind"] == "full"), None)
+        action = f.choose(lambda w, rs: w is holder) or "Open the request timing evidence for this workload."
         if stage and f.ran("load"):
             action += f" Or {lengthen}"
     else:
@@ -627,20 +665,24 @@ ARRIVAL_FIELDS = {"client_wait": ("client_wait_ms", "client wait time"), "dispat
 
 
 def arrival(key, row, f):
+    def arrival_window(w, rs):
+        return "load" in w.get("check_ids", []) and bool(f.window_patterns(w, rs) & {"constant", "poisson", "bursts", "steady_with_bursts"})
     if f.held_concurrency:
         return fixed_concurrency()
     if f.scheduled and key != "client_wait" and not f.arrival_rate_records:
         return Explanation("not_applicable", "These requests followed a turn or user schedule, not an arrival rate, so arrival-relative delays are not computed.",
-                           "Choose a Load test arrival-pattern window in the Measurement menu." if f.ran("load") else
+                           f.choose(arrival_window, "a Load test arrival-pattern window", ARRIVAL_ACTION) if f.ran("load") else
                            f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}.")
     if f.scheduled or f.arrival_rate_records:
         if not f.n:
             return no_replies(f)
         field, label = ARRIVAL_FIELDS[key]
-        return missing_by_outcome(f.population, field, label, f.n)
+        return missing_by_outcome(f, field, label)
     if f.load_window and f.arrival_pattern:
         return Explanation("data_missing", "This Load test window enabled scheduled arrivals but recorded no scheduled arrival timestamps.",
-                           "Choose a window that sent scheduled requests in the Measurement menu.")
+                           f.choose(lambda w, rs: w["dispatch_count"] and any(r.scheduled_ms is not None for r in rs),
+                                    "a window that sent scheduled requests",
+                                    "Open the Load test results and check whether the arrival-rate stages started."))
     if f.ran("load"):
         return Explanation("not_applicable", "This window has no scheduled arrival time, so arrival-relative delays do not exist.",
                            "Choose a Load test arrival-pattern window in the Measurement menu.")
@@ -736,7 +778,7 @@ RULES = {
     "tpot": pace, "tpot_estimate": pace, "tpot_direct": pace, "generation_pace": pace,
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
     "completion_tail": completion_tail,
-    "client_preparation": lambda k, r, f: (missing_by_outcome(f.population, "client_preparation_ms", "preparation time", f.n) if f.n
+    "client_preparation": lambda k, r, f: (missing_by_outcome(f, "client_preparation_ms", "preparation time") if f.n
                                            else no_replies(f)),
     "configured_ceiling": lambda k, r, f: Explanation("not_configured", "No Simultaneous limit is set; Giraffe applied no cap on in-flight requests.", "Set Simultaneous limit (config key concurrency) to cap parallel requests."),
     "max_event_loop_delay": event_loop,

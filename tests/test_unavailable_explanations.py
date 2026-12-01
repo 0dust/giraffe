@@ -163,6 +163,58 @@ def _coverage_reports():
     yield build_performance(default, window="full:correctness_c1")
 
 
+def _offered_names(windows, cohort=None):
+    from giraffe.performance import window_name
+    return {window_name(w) for w in windows if cohort is None or w.get('cohort_id') == cohort}
+
+
+def _assert_named_windows_offered(metrics, distributions, facts):
+    """Every window an explanation names is offered for its target; a recommended window holds the metric."""
+    from giraffe.performance import _stage_label, build_performance as build
+    target = facts.window.get('target') or (facts.cohort[0].target if facts.cohort else None)
+    stages = facts.report.observations.get('targets', {}).get(target, {}).get('schedule_transitions', [])
+    candidates = {'Drain', 'Full request window'} | {f"Stage {_stage_label(s)}" for s in stages if s.get('kind') != 'drain'}
+    offered = _offered_names(facts.offered)
+    for key, row in {**metrics, **distributions}.items():
+        if row.get('value') is not None:
+            continue
+        text = f"{row.get('reason') or ''} {row.get('action') or ''}"
+        for name in candidates:
+            if re.search(rf'\b{re.escape(name)}(?![\w/])', text):
+                assert name in offered, (name, offered, key, row)
+        chosen = re.match(r'Choose (.+?) in the Measurement menu', row.get('action') or '')
+        if chosen and 'none completed inside' in (row.get('reason') or ''):
+            name = chosen.group(1)
+            assert name in _offered_names(facts.offered, facts.cohort_id), (name, key, row)
+            window = next(w for w in facts.offered if w.get('cohort_id') == facts.cohort_id
+                          and name in _offered_names([w]))
+            other = build(facts.report, target=target, window=window['id'])['targets'][0]['summaries'][window['id']]['metrics'][key]
+            # The late replies are measured there: it holds every one by the summary's completion rule,
+            # and the metric has a value or samples, or a cause other than this window gap.
+            assert window['kind'] == 'full' or all(
+                window['start_ms'] <= r.completed_ms <= window['end_ms'] and (window.get('end_inclusive') or r.completed_ms < window['end_ms'])
+                for r in facts.late), (window['id'], key)
+            assert other['value'] is not None or other['sample_count'] or 'none completed inside' not in (other['reason'] or ''), (window['id'], key, other)
+
+
+@pytest.fixture(autouse=True)
+def named_windows_are_offered(monkeypatch):
+    """Applies the offered-window invariant to every explanation any test in this file builds."""
+    import giraffe.availability as availability
+    original, active = availability.explain_window, []
+
+    def checked(metrics, distributions, facts):
+        result = original(metrics, distributions, facts)
+        if not active:
+            active.append(True)
+            try:
+                _assert_named_windows_offered(metrics, distributions, facts)
+            finally:
+                active.pop()
+        return result
+    monkeypatch.setattr(availability, 'explain_window', checked)
+
+
 def test_no_generic_text_anywhere():
     for fixture in _coverage_reports():
         performance = fixture if isinstance(fixture, dict) else fixture.performance
@@ -635,11 +687,14 @@ def test_stage_dispatch_identity_survives_completion_in_drain():
 @pytest.mark.parametrize('landing,reason,choice', [
     ('drain', '2 finished during Drain.', 'Choose Drain in'),
     ('next_stage', '2 finished in Stage 4 requests/s.', 'Choose Stage 4 requests/s in'),
-    ('split', '2 finished after it ended (1 in Stage 4 requests/s, 1 during Drain).', 'Choose the full run in'),
+    ('split', '2 finished after it ended (1 in Stage 4 requests/s, 1 during Drain).', 'Choose Full request window in'),
+    # Multi-user arrivals: a second user raises the rate, but the 2 requests/s stage dispatches nothing,
+    # so the menu hides it and the explanation must not name it.
+    ('hidden_stage', '2 finished later in the run.', 'Choose Full request window in'),
 ])
 def test_stage_gap_names_the_recorded_window_holding_its_late_completions(landing, reason, choice):
     # 1 s Load stage at 2 requests/s; both its replies complete after it ends.
-    ends = {'drain': (1200, 1400), 'next_stage': (1200, 1400), 'split': (1200, 2200)}[landing]
+    ends = {'drain': (1200, 1400), 'next_stage': (1200, 1400), 'split': (1200, 2200), 'hidden_stage': (1200, 1400)}[landing]
     timing = dict(check_ids=['load'], scenario='load_c1', stream=True, timing_schema=1, first_output_ms=10,
                   client_preparation_ms=1, client_wait_ms=2, dispatch_lag_ms=3,
                   load_point={'point_id': 'load_c1', 'source': 'primary', 'pattern': 'constant'},
@@ -648,6 +703,10 @@ def test_stage_gap_names_the_recorded_window_holding_its_late_completions(landin
     if landing == 'drain':
         transitions = [dict(stage_id='send', kind='arrival_rate', start_ms=0, end_ms=1000, check_id='load', intended_rate_rps=2),
                        dict(stage_id='drain', kind='drain', start_ms=1000, end_ms=2000, check_id='load')]
+    elif landing == 'hidden_stage':
+        transitions = [dict(stage_id='send', kind='arrival_rate', start_ms=0, end_ms=1000, check_id='load', intended_rate_rps=1),
+                       # The second user's stage is recorded under this workload's point id.
+                       dict(stage_id='load_c1', kind='arrival_rate', start_ms=1000, end_ms=2000, check_id='load', intended_rate_rps=2)]
     else:
         # A 4 requests/s stage follows; Drain holds a different request's completion.
         records.append(record('2', start=1500, end=2500, scheduled_ms=1500, **timing))
@@ -662,7 +721,7 @@ def test_stage_gap_names_the_recorded_window_holding_its_late_completions(landin
     stage = next(w for w in windows if w['id'].startswith('stage:0:'))
     named = {'drain': lambda w: w.get('includes_drain') and w['kind'] == 'stage',
              'next_stage': lambda w: w['kind'] == 'stage' and w['label'] == '4 requests/s',
-             'split': lambda w: w['kind'] == 'full'}[landing]
+             'split': lambda w: w['kind'] == 'full', 'hidden_stage': lambda w: w['kind'] == 'full'}[landing]
     target_window = next(w for w in windows if named(w))
     keys = ('client_preparation', 'client_wait', 'dispatch_delay')
     rows = summary(value, window=stage['id'])['metrics']
@@ -675,6 +734,7 @@ def test_stage_gap_names_the_recorded_window_holding_its_late_completions(landin
         if landing != 'drain':
             assert 'drain)' not in text and 'Drain window' not in text, (key, row)
             assert ('Drain' in text) == (landing == 'split'), (key, row)
+            assert 'Stage 2 requests/s' not in text, (key, row)
         for forbidden in ('failed or invalid', '0 of 0', 'Fix the failing requests'):
             assert forbidden not in text, (key, row)
     # The named window really holds those completions.
