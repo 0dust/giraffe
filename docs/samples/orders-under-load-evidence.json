@@ -67,33 +67,76 @@
   },
   {
    "role": "ui-recording-one-slot",
-   "run_id": "30919d0f5b2f4c8083759300b686b375",
+   "run_id": "6dffd6b553434c09a9f18e1a8324e8ef",
    "overall": "fail",
    "recorded_on": "2026-12-01",
    "giraffe_version": "0.1.0a3.dev0",
    "config": "config-ui-recording.json",
+   "load_stages": "60 s each at 1, 2, 3, 4, 6 and 8 requests in flight",
    "load_points": [
     {
      "requests_in_flight": 1,
+     "condition": "passed",
      "requests": 32,
      "correct": 32,
      "over_6000_ms": 0,
-     "completion_median_ms": 1800.8,
-     "completion_p95_ms": 2161.1,
-     "completion_max_ms": 2177.9
+     "completion_median_ms": 1836.8,
+     "completion_p95_ms": 2195.5,
+     "completion_max_ms": 2211.3
+    },
+    {
+     "requests_in_flight": 2,
+     "condition": "inconclusive",
+     "requests": 33,
+     "correct": 33,
+     "over_6000_ms": 0,
+     "completion_median_ms": 3835.0,
+     "completion_p95_ms": 4175.1,
+     "completion_max_ms": 4368.9
+    },
+    {
+     "requests_in_flight": 3,
+     "condition": "failed",
+     "requests": 33,
+     "correct": 33,
+     "over_6000_ms": 9,
+     "completion_median_ms": 5774.9,
+     "completion_p95_ms": 6277.0,
+     "completion_max_ms": 6613.2
     },
     {
      "requests_in_flight": 4,
-     "requests": 35,
-     "correct": 35,
+     "condition": "failed",
+     "requests": 34,
+     "correct": 34,
+     "over_6000_ms": 32,
+     "completion_median_ms": 7698.7,
+     "completion_p95_ms": 8376.1,
+     "completion_max_ms": 8461.6
+    },
+    {
+     "requests_in_flight": 6,
+     "condition": "failed",
+     "requests": 36,
+     "correct": 36,
      "over_6000_ms": 33,
-     "completion_median_ms": 7501.0,
-     "completion_p95_ms": 8004.0,
-     "completion_max_ms": 8087.6
+     "completion_median_ms": 11671.0,
+     "completion_p95_ms": 12093.9,
+     "completion_max_ms": 12406.6
+    },
+    {
+     "requests_in_flight": 8,
+     "condition": "failed",
+     "requests": 38,
+     "correct": 38,
+     "over_6000_ms": 35,
+     "completion_median_ms": 15481.6,
+     "completion_p95_ms": 15971.4,
+     "completion_max_ms": 16053.1
     }
    ]
   }
  ],
  "baseline_comparison": "four-slots vs one-slot: No material regression; 4-request stage newly accepted; full response time median 7,820.9 -> 3,814.9 ms (-51.2%) at 4 in flight.",
- "ui_recording": "The README GIF is a separate one-slot run (ui-recording-one-slot), recorded on 2026-12-01 with Giraffe 0.1.0a3.dev0 from main. It starts on the browser UI's home page, loads config-ui-recording.json (the same prompts, load stages and limits in the current setup format), connects, reviews and launches, after the same cache warm-up. Playback is compressed and a step caption sits above each frame; the UI frames are unedited apart from a cursor overlay."
+ "ui_recording": "The README GIF is a separate one-slot run (ui-recording-one-slot), recorded on 2026-12-01 with Giraffe 0.1.0a3.dev0 from main. It starts on the browser UI's home page and loads config-ui-recording.json: the same six prompts and 6-second limit, with response validity, first answer and load stages at 1, 2, 3, 4, 6 and 8 requests in flight, after the same cache warm-up. The 2-request stage is inconclusive because the one-slot server never overlapped streams. Playback is compressed and a step caption sits above each frame; the UI frames are unedited apart from a cursor overlay."
 }

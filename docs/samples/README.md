@@ -41,11 +41,14 @@ timing populations differ; that difference is the change being tested. These
 runs do not establish a maximum capacity or a general effect of this setting.
 
 The README animation is a third run, recorded on December 1 from the browser
-UI's home page with the one-slot setting: it loads
-[the setup](orders-under-load.zip?raw=true) with the same prompts, stages and
-limits, connects, reviews and launches, after the same warm-up. At four requests
-in flight it recorded 35 of 35 correct answers and 33 over 6 seconds. Playback
-is compressed and each frame has a step caption above it; the UI frames are not
+UI's home page with the one-slot setting. It loads
+[the setup](orders-under-load.zip?raw=true): the same six prompts and 6-second
+limit, with response validity, first answer and 60-second load stages at 1, 2,
+3, 4, 6 and 8 requests in flight, after the same warm-up. All 206 load answers
+were correct. The 1-request stage passed; the 3, 4, 6 and 8-request stages
+failed with 9, 32, 33 and 35 responses over 6 seconds. The 2-request stage is
+inconclusive because the one-slot server never overlapped streams. Playback is
+compressed and each frame has a step caption above it; the UI frames are not
 edited apart from a cursor overlay. Every report is in the download.
 
 ### Cold caches after a restart
