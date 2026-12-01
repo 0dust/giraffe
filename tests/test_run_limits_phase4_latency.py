@@ -64,16 +64,19 @@ def test_cold_start_excludes_entire_run():
 
 
 def test_write_report_persists_summary_without_replacing_web_metadata(tmp_path):
-    (tmp_path / ".web.json").write_text(json.dumps({"state": "running", "resources": {"rss": 123}}))
+    (tmp_path / ".web.json").write_text(json.dumps({"id": tmp_path.name, "state": "running", "resources": {"rss": 123}}))
     current = report()
     write_report(current, tmp_path)
     metadata = json.loads((tmp_path / ".web.json").read_text())
     assert metadata["state"] == "running"
     assert metadata["resources"] == {"rss": 123}
     assert metadata["latency_summary"] == latency_summary(current)
-    # A CLI run has no existing web metadata.
+    # A CLI run has no existing web metadata; history readers still need its summary.
     write_report(current, tmp_path / "cli")
     assert json.loads((tmp_path / "cli/.web.json").read_text())["latency_summary"] == latency_summary(current)
+    # A saved baseline never gains .web.json.
+    write_report(current, tmp_path / ".baselines" / "b")
+    assert not (tmp_path / ".baselines/b/.web.json").exists()
 
 
 def test_summary_write_failure_keeps_complete_report_and_saves_warning(tmp_path, monkeypatch):

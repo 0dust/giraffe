@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from giraffe import web
+from giraffe import states, web
 from giraffe.evidence import EvidenceWriter
 from giraffe.models import RunConfig
 from giraffe.storage import write_metadata
@@ -118,23 +118,30 @@ async def test_late_progress_from_finished_run_does_not_mutate_next_run(tmp_path
     callbacks[0]({"event": "progress", "completed": 9999})
 
 
-async def test_error_run_and_final_verdict_summary_are_not_recovered(tmp_path):
-    for name, state in (("failed", "error"), ("summarized", "interrupted")):
+async def test_failed_run_stays_error_but_summary_with_intact_journal_is_recovered(tmp_path):
+    # F14 (#223): an intact journal outranks summary.json, so startup recovery rebuilds
+    # the report; a run that failed for another reason keeps its error and journal.
+    for name, state, kind in (("failed", "error", states.ERROR_KIND_RUN_FAILED),
+                              ("summarized", "error", states.ERROR_KIND_REPORT_UNSAVED)):
         directory = tmp_path / name
         directory.mkdir()
-        write_metadata(directory, {"id": name, "state": state, "error": "original failure", "config": config()})
+        write_metadata(directory, {"id": name, "state": state, "error": "original failure", "error_kind": kind,
+                                   "config": config()})
         writer = EvidenceWriter(directory, manifest={"config": config()})
         writer.record_finished(report(RunConfig.model_validate(config())).requests[0])
         writer.close()
         if name == "summarized":
             (directory / "summary.json").write_text(json.dumps({"state": "error", "overall": "fail", "error": "final verdict"}))
     async with browser(tmp_path) as client:
-        assert (await client.get("/api/runs/failed")).json()["error"] == "original failure"
-        assert (await client.get("/api/runs/summarized")).json()["summary"]["overall"] == "fail"
-    for name in ("failed", "summarized"):
-        assert (tmp_path / name / "evidence.jsonl").exists()
-        assert not (tmp_path / name / "report.json").exists()
-    assert json.loads((tmp_path / "summarized" / "summary.json").read_text())["overall"] == "fail"
+        failed = (await client.get("/api/runs/failed")).json()
+        assert failed["state"] == "error" and failed["error"] == "original failure"
+        detail = (await client.get("/api/runs/summarized")).json()
+        assert detail["state"] == "interrupted" and not detail["recoverable"] and detail["error"] is None
+        assert detail["report"] is not None and detail["summary"] is None
+    assert (tmp_path / "failed" / "evidence.jsonl").exists() and not (tmp_path / "failed" / "report.json").exists()
+    assert not (tmp_path / "summarized" / "evidence.jsonl").exists()
+    assert (tmp_path / "summarized" / "report.json").exists()
+    assert not (tmp_path / "summarized" / "summary.json").exists()
 
 
 async def test_listing_does_not_populate_full_report_cache(tmp_path, monkeypatch):

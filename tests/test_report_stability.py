@@ -372,10 +372,19 @@ def test_one_run_failing_to_read_does_not_break_listings_or_run_start(tmp_path, 
             raise RecursionError("unreadable")
         return real_open(self, *args, **kwargs)
 
+    from giraffe import web
+    real_open_run_file = web.open_run_file  # the one opener of run-folder files
+
+    def failing_open_run_file(path, *args, **kwargs):
+        if Path(path).parent.name == "bad-run" and Path(path).name == "report.json":
+            raise RecursionError("unreadable")
+        return real_open_run_file(path, *args, **kwargs)
+
     monkeypatch.setattr(storage, "_run", failing_run)
     storage.check_start(tmp_path, {"max_total_storage": 10 ** 12})
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
         monkeypatch.setattr(Path, "open", failing_open)
+        monkeypatch.setattr(web, "open_run_file", failing_open_run_file)
         runs = client.get("/api/runs")
         disk = client.get("/api/storage")
     assert runs.status_code == 200 and disk.status_code == 200

@@ -771,10 +771,10 @@ async def test_cancel_still_stops_traffic_when_status_write_fails(tmp_path, monk
         stopped.set()
         return report(configuration, cancelled=True)
 
-    def fail_stopping_write(path, value):
+    def fail_stopping_write(path, value, **options):
         if value.get("state") == "stopping":
             raise OSError("disk full")
-        return _write(path, value)
+        return _write(path, value, **options)
 
     monkeypatch.setattr("giraffe.web.run_suite", waiting)
     async with browser(tmp_path) as client:
