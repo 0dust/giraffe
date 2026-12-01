@@ -310,6 +310,8 @@ def truncated(what, f, count):
                        TRUNCATED_ACTION)
 
 
+LENGTHEN_STAGE_ACTION = ("Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, "
+                         "or lower the output cap (--max-output-tokens).")
 TRUNCATED_ACTION = "Lower Output cap (--max-output-tokens) to keep complete read timing."
 BUFFER_ACTION = "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering."
 ERRORS_ACTION = "Fix the request errors first (see Outcomes)."
@@ -334,7 +336,7 @@ RECORD_CAUSES = {
     "no_reasoning": ("returned no reasoning content", None, "not_applicable"),
     "truncated": ("had truncated read timing", TRUNCATED_ACTION, "data_missing"),
     "single_read": ("arrived in a single read", BUFFER_ACTION, "endpoint_unsupported"),
-    "tool_call": ("were tool-only replies with no answer text", None, "not_applicable"),
+    "tool_call": ("were tool-only replies with no answer text", "Check the recorded finish reason and whether the endpoint returned a final answer.", "not_applicable"),
     "no_answer": ("returned no answer text", "Check the recorded finish reason and whether the endpoint returned a final answer.", "data_missing"),
     "short_answer": ("had 1 token or fewer", "Raise Output cap (--max-output-tokens) or use prompts that produce longer answers.", "too_few_samples"),
     "no_usage": ("had no token counts", "Check that the endpoint returns usage.completion_tokens.", "data_missing"),
@@ -395,17 +397,26 @@ def lacking(key, records):
     return Counter(record_cause(key, r) for r in records if record_value(key, r) is None)
 
 
-def by_cause(causes, total, what, prefix=""):
-    """One explanation naming every cause that occurs, with its count; actions for the causes that need one."""
+def by_cause(causes, total, what, prefix="", f=None):
+    """One explanation naming every cause that occurs, with its count; one action per cause the reason shows."""
     rank = list(RECORD_CAUSES)
     ordered = sorted(causes.items(), key=lambda item: (-item[1], rank.index(item[0])))
     # At most the two largest causes are spelled out, so the text always fits whole.
-    parts = [f"{n}/{total} {RECORD_CAUSES[code][0]}" for code, n in ordered[:2]]
+    shown = ordered[:2]
+    parts = [f"{n}/{total} {RECORD_CAUSES[code][0]}" for code, n in shown]
     if len(ordered) > 2:
         parts.append(f"{sum(n for _, n in ordered[2:])}/{total} other causes (see the request timing evidence)")
     reason = prefix + "; ".join(parts) + (f", so {what} is unknown." if what else ".")
-    actions = list(dict.fromkeys(RECORD_CAUSES[code][1] for code, _ in ordered if RECORD_CAUSES[code][1]))
-    action = " ".join(actions) if len(ordered) <= 2 and len(" ".join(actions)) <= LIMITS["action"] else (actions[0] if actions else None)
+
+    def cause_action(code):
+        if code == "not_streamed" and f is not None:
+            return nonstreamed(f).action
+        return RECORD_CAUSES[code][1]
+    # The shown causes' own actions, in the reason's order; a cause with no action adds nothing.
+    actions = list(dict.fromkeys(a for code, _ in shown if (a := cause_action(code))))
+    action = " ".join(actions) or None
+    if action and len(action) > LIMITS["action"]:
+        action = actions[0]
     # Not applicable only when it is so for every lacking request; otherwise the largest applicable cause decides.
     applicable = [code for code, _ in ordered if RECORD_CAUSES[code][2] != "not_applicable"]
     return Explanation(RECORD_CAUSES[applicable[0]][2] if applicable else "not_applicable", reason, action)
@@ -434,7 +445,7 @@ def missing_by_outcome(f, key, label):
     if set(causes) == {"no_arrival"}:
         return no_arrival(f, f.population)
     if len(causes) > 1:
-        return by_cause(causes, f.n, label)
+        return by_cause(causes, f.n, label, f=f)
     return Explanation("data_missing", f"{label[0].upper() + label[1:]} was not recorded for {missing}/{f.n} requests in this window.",
                        "Open the request timing evidence for this window.")
 
@@ -506,7 +517,7 @@ def window_gap(rule, f):
     prefix = f"This {duration}{'stage' if stage else 'window'} dispatched {f.d} request(s), but none completed inside it; "
 
     def counted(records):
-        return ", ".join(f"{n} {label}" for label, n in Counter(map(status_text, records)).items())
+        return "; ".join(f"{n}: {label}" for label, n in Counter(map(status_text, records)).items())
     facts = [f"{len(f.late)} ended later in the run ({counted(f.late)})." if f.late else "",
              f"{len(f.in_flight)} had no completion time ({counted(f.in_flight)})." if f.in_flight else ""]
     # with_stop prefixes the recorded stop; keep room so nothing is ever cut.
@@ -519,16 +530,19 @@ def window_gap(rule, f):
         reason = prefix.removesuffix("; ") + "."
     holder = f.choose(lambda w, rs: w["kind"] == "stage" and bool(f.late)
                       and all(f.holds(w, r) for r in f.late), key=rule.key, about=f.late) if rule.key else None
-    if holder:
-        action = holder
-    elif any(request_outcome(r) != "ok" for r in (*f.late, *f.in_flight)):
+    load_stage = stage and f.ran("load")
+    recommended = holder or (f.choose(lambda w, rs: w["kind"] == "full", key=rule.key, about=f.late) if rule.key else None)
+    if holder is None and any(request_outcome(r) != "ok" for r in (*f.late, *f.in_flight)):
         action = "Open the request results (see Outcomes)."
+    elif recommended:
+        action = recommended
+        lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+        if load_stage and len(action) + len(lengthen) + 4 <= LIMITS["action"]:
+            action += f" Or {lengthen}"
+    elif load_stage:
+        action = LENGTHEN_STAGE_ACTION
     else:
-        action = (f.choose(lambda w, rs: w["kind"] == "full", key=rule.key, about=f.late) if rule.key else None
-                  ) or "Open the request timing evidence for this run."
-    lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
-    if stage and f.ran("load") and len(action) + len(lengthen) + 4 <= LIMITS["action"]:
-        action += f" Or {lengthen}"
+        action = "Open the request timing evidence for this run."
     return Explanation("too_few_samples", reason, action)
 
 
@@ -622,7 +636,7 @@ def pace(key, row, f):
     m = f.n_good
     name = "generation pace" if key == "generation_pace" else "TPOT"
     if len(causes) > 1:
-        return by_cause(causes, m, name)
+        return by_cause(causes, m, name, f=f)
     code, count = f.dominant(causes)
     if code == "truncated":
         return truncated("the first answer-token boundary" if key == "tpot_direct" else f"{name} on these replies", f, count)
@@ -857,7 +871,7 @@ def read_gap(key, row, f):
         return nonstreamed(f)
     causes = lacking(key, f.good)
     if len(causes) > 1:
-        return by_cause(causes, f.n_good, "the answer-read interval")
+        return by_cause(causes, f.n_good, "the answer-read interval", f=f)
     if set(causes) == {"truncated"}:
         return truncated("the answer-read interval", f, causes["truncated"])
     return Explanation("too_few_samples", "Answers did not arrive in at least two separate network reads, so there is no first-to-last interval.",
@@ -879,7 +893,7 @@ def baseline(key, row, f):
 def completion_tail(key, row, f):
     causes = lacking(key, f.good)
     if len(causes) > 1:
-        return by_cause(causes, f.n_good, "the last-answer timestamp")
+        return by_cause(causes, f.n_good, "the last-answer timestamp", f=f)
     if set(causes) == {"truncated"}:
         return truncated("the last-answer timestamp", f, causes["truncated"])
     if set(causes) & {"tool_call", "no_answer"}:

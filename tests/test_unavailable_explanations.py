@@ -690,20 +690,20 @@ def test_stage_dispatch_identity_survives_completion_in_drain():
     row = rows['goodput']
     assert row['cause'] == 'too_few_samples'
     assert 'dispatched 1 request' in row['reason']
-    assert '1 ended later in the run (1 completed).' in row['reason']
+    assert '1 ended later in the run (1: completed).' in row['reason']
     assert 'load_test.schedule.duration_seconds' in row['action']
     assert len(row['reason']) <= 200 and len(row['action']) <= 170
 
 
 @pytest.mark.parametrize('landing,reason,choice', [
-    ('drain', '2 ended later in the run (2 completed).', 'Choose Drain (1.00–2.00 s, 2 requests) in'),
-    ('next_stage', '2 ended later in the run (2 completed).',
+    ('drain', '2 ended later in the run (2: completed).', 'Choose Drain (1.00–2.00 s, 2 requests) in'),
+    ('next_stage', '2 ended later in the run (2: completed).',
      'Choose Stage 4 requests/s (1.00–2.00 s, 1 requests) in'),
-    ('split', '2 ended later in the run (2 completed).',
+    ('split', '2 ended later in the run (2: completed).',
      'Choose full run (0.00–2.50 s, 3 requests) in'),
     # Multi-user arrivals: a second user raises the rate, but the 2 requests/s stage dispatches nothing,
     # so the menu hides it and the explanation must not name it.
-    ('hidden_stage', '2 ended later in the run (2 completed).', 'Choose full run (0.00–1.40 s, 2 requests) in'),
+    ('hidden_stage', '2 ended later in the run (2: completed).', 'Choose full run (0.00–1.40 s, 2 requests) in'),
 ])
 def test_stage_gap_names_the_recorded_window_holding_its_late_completions(landing, reason, choice):
     # 1 s Load stage at 2 requests/s; both its replies complete after it ends.
@@ -777,8 +777,8 @@ def test_non_stage_window_with_dispatches_but_no_completions_names_where_they_we
     for key, row in metrics.items():
         text = f"{row['reason']} {row['action']}"
         assert 'This 1 s window dispatched 1 request(s)' in row['reason'], (key, row)
-        assert ('1 ended later in the run (1 completed).' if completion == 'late'
-                else '1 had no completion time (1 marked completed).') in row['reason'], (key, row)
+        assert ('1 ended later in the run (1: completed).' if completion == 'late'
+                else '1 had no completion time (1: marked completed).') in row['reason'], (key, row)
         assert row['action'].startswith('Choose Drain (1.00–2.00 s, 1 requests) in') == (completion == 'late'), (key, row)
         assert 'failed or invalid' not in text and 'Fix the failing requests' not in text, (key, row)
 
@@ -1541,7 +1541,7 @@ def test_late_held_replies_do_not_point_to_a_window_without_arrival_measures():
     for key in ('arrival_first_output', 'arrival_completion'):
         text = f"{rows[key]['reason']} {rows[key]['action']}"
         # Drain holds the held reply but has no arrival measures, so it is never recommended.
-        assert '1 ended later in the run (1 completed).' in rows[key]['reason'], (key, rows[key])
+        assert '1 ended later in the run (1: completed).' in rows[key]['reason'], (key, rows[key])
         assert 'Choose Drain' not in text and 'finished' not in text, (key, rows[key])
     # The reply that can fill response latency still points to the Drain that holds it.
     assert rows['response_latency']['action'].startswith('Choose Drain (0.90–1.90 s, 1 requests) in'), rows['response_latency']
@@ -1553,7 +1553,7 @@ def test_timed_out_late_replies_are_named_as_timeouts_not_as_finished():
     rows = summary(value, window=stage['id'])['metrics']
     for key in ('response_latency', 'client_preparation', 'client_wait', 'arrival_first_output'):
         text = f"{rows[key]['reason']} {rows[key]['action']}"
-        assert '2 ended later in the run (2 Timed out).' in rows[key]['reason'], (key, rows[key])
+        assert '2 ended later in the run (2: Timed out).' in rows[key]['reason'], (key, rows[key])
         # Timed-out requests still carry client timing; only a window whose own summary has it is recommended.
         if key == 'response_latency':
             assert rows[key]['action'].startswith('Open the request results (see Outcomes).'), (key, rows[key])

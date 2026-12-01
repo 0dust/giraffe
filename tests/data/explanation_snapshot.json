@@ -571,7 +571,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Drain (1.00–1.61 s, 2 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -611,8 +611,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -1695,7 +1695,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Drain (1.00–1.61 s, 2 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -1734,8 +1734,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -2845,7 +2845,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–3.46 s, 6 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -2881,8 +2881,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -5874,7 +5874,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Drain (1.00–1.61 s, 2 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -5911,8 +5911,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -7010,7 +7010,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Drain (1.00–2.00 s, 2 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -7025,8 +7025,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -8441,7 +8441,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–1.40 s, 2 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -8456,8 +8456,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -9307,7 +9307,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Stage 4 requests/s (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -9322,8 +9322,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -11292,7 +11292,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–2.50 s, 3 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -11307,8 +11307,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -14269,7 +14269,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.2 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Stage 2 requests/s (0.20–0.90 s, 1 requests) in the Measurement menu."
     ],
     [
@@ -14303,7 +14303,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.2 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -19373,7 +19373,7 @@
      "insufficient_evidence",
      "data_missing",
      "11/15 returned no answer text; 2/15 were not streamed; 2/15 other causes (see the request timing evidence), so the answer-read interval is unknown.",
-     "Check the recorded finish reason and whether the endpoint returned a final answer."
+     "Check the recorded finish reason and whether the endpoint returned a final answer. Choose a streamed workload in the Measurement menu."
     ],
     [
      "answer_read_gap",
@@ -19385,7 +19385,7 @@
      "insufficient_evidence",
      "data_missing",
      "3/15 had no token counts; 2/15 were not streamed; 10/15 other causes (see the request timing evidence), so TPOT is unknown.",
-     "Check that the endpoint returns usage.completion_tokens."
+     "Check that the endpoint returns usage.completion_tokens. Choose a streamed workload in the Measurement menu."
     ],
     [
      "tpot",
@@ -19398,7 +19398,7 @@
      "insufficient_evidence",
      "data_missing",
      "3/15 had no token counts; 2/15 were not streamed; 10/15 other causes (see the request timing evidence), so generation pace is unknown.",
-     "Check that the endpoint returns usage.completion_tokens."
+     "Check that the endpoint returns usage.completion_tokens. Choose a streamed workload in the Measurement menu."
     ],
     [
      "generation_pace"
@@ -20923,7 +20923,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Stage 4 requests/s (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -20938,8 +20938,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -21787,7 +21787,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Stage 4 requests/s (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -21802,8 +21802,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -23759,7 +23759,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Stage 4 requests/s (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -23774,8 +23774,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -24623,7 +24623,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Stage 4 requests/s (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -24638,8 +24638,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -27001,7 +27001,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -27013,8 +27013,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -29615,7 +29615,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -29627,8 +29627,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -31030,7 +31030,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -31042,8 +31042,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -38241,7 +38241,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -38254,8 +38254,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -39525,7 +39525,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (1.00–2.00 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -39539,8 +39539,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -40908,7 +40908,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 10 request(s), but none completed inside it; 10 ended later in the run (10 completed).",
+     "This 1 s stage dispatched 10 request(s), but none completed inside it; 10 ended later in the run (10: completed).",
      "Choose full run (0.00–5.40 s, 40 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -40923,8 +40923,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 1 s stage dispatched 10 request(s), but none completed inside it; 10 ended later in the run (10 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 1 s stage dispatched 10 request(s), but none completed inside it; 10 ended later in the run (10: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_length",
@@ -47514,7 +47514,7 @@
      "insufficient_evidence",
      "data_missing",
      "3/10 were not streamed; 3/10 had truncated read timing; 4/10 other causes (see the request timing evidence), so TPOT is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "tpot",
@@ -47527,7 +47527,7 @@
      "insufficient_evidence",
      "data_missing",
      "3/10 were not streamed; 3/10 had truncated read timing; 4/10 other causes (see the request timing evidence), so generation pace is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "generation_pace"
@@ -47538,7 +47538,7 @@
      "insufficient_evidence",
      "data_missing",
      "3/10 were not streamed; 3/10 had truncated read timing; 4/10 other causes (see the request timing evidence), so the answer-read interval is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "answer_read_gap",
@@ -47914,7 +47914,7 @@
      "insufficient_evidence",
      "data_missing",
      "6/10 had truncated read timing; 4/10 were not streamed, so TPOT is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Lower Output cap (--max-output-tokens) to keep complete read timing. Choose a streamed workload in the Measurement menu."
     ],
     [
      "tpot",
@@ -47927,7 +47927,7 @@
      "insufficient_evidence",
      "data_missing",
      "6/10 had truncated read timing; 4/10 were not streamed, so generation pace is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Lower Output cap (--max-output-tokens) to keep complete read timing. Choose a streamed workload in the Measurement menu."
     ],
     [
      "generation_pace"
@@ -47938,7 +47938,7 @@
      "insufficient_evidence",
      "data_missing",
      "6/10 had truncated read timing; 4/10 were not streamed, so the answer-read interval is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Lower Output cap (--max-output-tokens) to keep complete read timing. Choose a streamed workload in the Measurement menu."
     ],
     [
      "answer_read_gap",
@@ -48315,7 +48315,7 @@
      "insufficient_evidence",
      "data_missing",
      "5/10 were not streamed; 5/10 had truncated read timing, so TPOT is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "tpot",
@@ -48328,7 +48328,7 @@
      "insufficient_evidence",
      "data_missing",
      "5/10 were not streamed; 5/10 had truncated read timing, so generation pace is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "generation_pace"
@@ -48339,7 +48339,7 @@
      "insufficient_evidence",
      "data_missing",
      "5/10 were not streamed; 5/10 had truncated read timing, so the answer-read interval is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "answer_read_gap",
@@ -48716,7 +48716,7 @@
      "insufficient_evidence",
      "data_missing",
      "6/10 were not streamed; 4/10 had truncated read timing, so TPOT is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "tpot",
@@ -48729,7 +48729,7 @@
      "insufficient_evidence",
      "data_missing",
      "6/10 were not streamed; 4/10 had truncated read timing, so generation pace is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "generation_pace"
@@ -48740,7 +48740,7 @@
      "insufficient_evidence",
      "data_missing",
      "6/10 were not streamed; 4/10 had truncated read timing, so the answer-read interval is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Choose a streamed workload in the Measurement menu. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "answer_read_gap",
@@ -49117,7 +49117,7 @@
      "insufficient_evidence",
      "data_missing",
      "7/10 had truncated read timing; 1/10 arrived in a single read; 2/10 other causes (see the request timing evidence), so TPOT is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Lower Output cap (--max-output-tokens) to keep complete read timing. Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering."
     ],
     [
      "tpot",
@@ -49130,7 +49130,7 @@
      "insufficient_evidence",
      "data_missing",
      "7/10 had truncated read timing; 1/10 arrived in a single read; 2/10 other causes (see the request timing evidence), so generation pace is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Lower Output cap (--max-output-tokens) to keep complete read timing. Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering."
     ],
     [
      "generation_pace"
@@ -49141,7 +49141,7 @@
      "insufficient_evidence",
      "data_missing",
      "7/10 had truncated read timing; 2/10 returned no answer text; 1/10 other causes (see the request timing evidence), so the answer-read interval is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Lower Output cap (--max-output-tokens) to keep complete read timing. Check the recorded finish reason and whether the endpoint returned a final answer."
     ],
     [
      "answer_read_gap",
@@ -50097,7 +50097,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2555 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.2555 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (0.26–0.51 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -50129,7 +50129,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2555 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.2555 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose full run (0.00–2.39 s, 23 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -50142,8 +50142,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2555 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.2555 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -54022,8 +54022,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 Request timeout (0.3 s)).",
-     "Open the request results (see Outcomes). Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: Request timeout (0.3 s)).",
+     "Open the request results (see Outcomes)."
     ],
     [
      "answer_length",
@@ -56631,7 +56631,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5 completed).",
+     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5: completed).",
      "Choose full run (0.00–0.31 s, 8 requests) in the Measurement menu."
     ],
     [
@@ -56665,7 +56665,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5 completed).",
+     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -57985,7 +57985,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (0.29–0.56 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -58016,8 +58016,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -59536,7 +59536,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–0.79 s, 6 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -59571,8 +59571,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -61049,7 +61049,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (0.29–0.56 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -61080,7 +61080,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose full run (0.00–1.64 s, 10 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -61093,8 +61093,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -63897,7 +63897,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–1.19 s, 6 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -63932,8 +63932,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -65432,7 +65432,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–1.71 s, 19 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -65467,8 +65467,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -68167,7 +68167,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (0.29–0.56 s, 1 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -68198,7 +68198,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose full run (0.00–2.56 s, 23 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -68211,8 +68211,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.287 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -74002,7 +74002,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.01 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.01 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Choose Drain (0.20–0.34 s, 1 requests) in the Measurement menu."
     ],
     [
@@ -74032,7 +74032,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.01 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1 completed).",
+     "This 0.01 s stage dispatched 1 request(s), but none completed inside it; 1 ended later in the run (1: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -74969,7 +74969,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–0.30 s, 6 requests) in the Measurement menu."
     ],
     [
@@ -74999,7 +74999,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -76283,7 +76283,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 4 request(s), but none completed inside it; 4 ended later in the run (4 completed).",
+     "This 0.1 s stage dispatched 4 request(s), but none completed inside it; 4 ended later in the run (4: completed).",
      "Choose full run (0.00–0.25 s, 5 requests) in the Measurement menu."
     ],
     [
@@ -76313,7 +76313,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 4 request(s), but none completed inside it; 4 ended later in the run (4 completed).",
+     "This 0.1 s stage dispatched 4 request(s), but none completed inside it; 4 ended later in the run (4: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -77597,7 +77597,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5 completed).",
+     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5: completed).",
      "Choose full run (0.00–0.30 s, 9 requests) in the Measurement menu."
     ],
     [
@@ -77627,7 +77627,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5 completed).",
+     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -78911,7 +78911,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Drain (0.20–0.50 s, 6 requests) in the Measurement menu."
     ],
     [
@@ -78941,7 +78941,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -79180,7 +79180,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 4 request(s), but none completed inside it; 4 ended later in the run (4 completed).",
+     "This 0.1 s stage dispatched 4 request(s), but none completed inside it; 4 ended later in the run (4: completed).",
      "Choose Drain (0.20–0.50 s, 6 requests) in the Measurement menu."
     ],
     [
@@ -79210,7 +79210,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 4 request(s), but none completed inside it; 4 ended later in the run (4 completed).",
+     "This 0.1 s stage dispatched 4 request(s), but none completed inside it; 4 ended later in the run (4: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -81170,7 +81170,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose Drain (0.10–0.25 s, 3 requests) in the Measurement menu."
     ],
     [
@@ -81200,7 +81200,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -83814,7 +83814,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–0.30 s, 6 requests) in the Measurement menu."
     ],
     [
@@ -83846,7 +83846,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -86555,7 +86555,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 Request timeout (0.12 s)).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: Request timeout (0.12 s)).",
      "Choose Stage 40 requests/s (0.10–0.20 s, 4 requests) in the Measurement menu."
     ],
     [
@@ -86569,7 +86569,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 Request timeout (0.12 s)).",
+     "This 0.1 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: Request timeout (0.12 s)).",
      "Open the request results (see Outcomes)."
     ],
     [
@@ -87875,7 +87875,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
      "Choose full run (0.00–0.76 s, 6 requests) in the Measurement menu. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     ],
     [
@@ -87911,8 +87911,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 completed).",
-     "Open the request timing evidence for this run. Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: completed).",
+     "Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
     ],
     [
      "answer_read_gap",
@@ -89258,8 +89258,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 Request timeout (0.3 s)).",
-     "Open the request results (see Outcomes). Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: Request timeout (0.3 s)).",
+     "Open the request results (see Outcomes)."
     ],
     [
      "answer_length",
@@ -90839,8 +90839,8 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2 Request timeout (0.3 s)).",
-     "Open the request results (see Outcomes). Or lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+     "This 0.2 s stage dispatched 2 request(s), but none completed inside it; 2 ended later in the run (2: Request timeout (0.3 s)).",
+     "Open the request results (see Outcomes)."
     ],
     [
      "answer_length",
@@ -94527,7 +94527,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5 completed).",
+     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5: completed).",
      "Choose full run (0.00–0.31 s, 8 requests) in the Measurement menu."
     ],
     [
@@ -94561,7 +94561,7 @@
     [
      "insufficient_evidence",
      "too_few_samples",
-     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5 completed).",
+     "This 0.1 s stage dispatched 5 request(s), but none completed inside it; 5 ended later in the run (5: completed).",
      "Open the request timing evidence for this run."
     ],
     [
@@ -95683,7 +95683,7 @@
      "insufficient_evidence",
      "data_missing",
      "9/10 were tool-only replies with no answer text; 1/10 had truncated read timing, so TPOT is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Check the recorded finish reason and whether the endpoint returned a final answer. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "tpot",
@@ -95696,7 +95696,7 @@
      "insufficient_evidence",
      "data_missing",
      "9/10 were tool-only replies with no answer text; 1/10 had truncated read timing, so generation pace is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Check the recorded finish reason and whether the endpoint returned a final answer. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "generation_pace"
@@ -95707,7 +95707,7 @@
      "insufficient_evidence",
      "data_missing",
      "9/10 were tool-only replies with no answer text; 1/10 had truncated read timing, so the answer-read interval is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Check the recorded finish reason and whether the endpoint returned a final answer. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "answer_read_gap",
@@ -95720,7 +95720,7 @@
      "insufficient_evidence",
      "data_missing",
      "9/10 were tool-only replies with no answer text; 1/10 had truncated read timing, so the last-answer timestamp is unknown.",
-     "Lower Output cap (--max-output-tokens) to keep complete read timing."
+     "Check the recorded finish reason and whether the endpoint returned a final answer. Lower Output cap (--max-output-tokens) to keep complete read timing."
     ],
     [
      "completion_tail"
