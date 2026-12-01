@@ -27,6 +27,8 @@ def saved_report(*, partial=False, unavailable=False):
     derived = {**derive_server_metrics({}), **{key: dict(value=None if unavailable else value, unit=unit,
                         source="vLLM speculative decoding counter deltas", state="insufficient_evidence" if unavailable else "measured",
                         reason="Optional counters were not exposed; enabled state is unknown." if unavailable else None,
+                        cause="data_missing" if unavailable else None, detail=None,
+                        action="Check that the exporter exposes coherent speculative-decoding counters." if unavailable else None,
                         sample_count=1, eligible_count=2 if partial else 1, details=dict(details))
                for key, (value, unit) in SPEC_VALUES.items()}}
     derived["spec_decode_accepted_tokens"]["details"].update(
@@ -38,7 +40,7 @@ def saved_report(*, partial=False, unavailable=False):
 
 def test_export_preserves_named_server_rows_and_counter_scope(tmp_path):
     value = saved_report(partial=True)
-    path, html_path = write_report(value, tmp_path, html=True)
+    path = write_report(value, tmp_path)
     hydrated = load_report(path)
     rows = {row["id"]: row for row in summary(hydrated)["sections"]["server"]}
     for key, (expected, _) in SPEC_VALUES.items():
@@ -52,13 +54,6 @@ def test_export_preserves_named_server_rows_and_counter_scope(tmp_path):
         assert "10 s" in row["display_note"]
     exported = json.loads("".join(expanded_report_chunks(path)))
     assert exported["performance"] == hydrated.performance
-    html = html_path.read_text()
-    assert "Speculative decoding acceptance rate" in html
-    assert "84.2" in html and "<small>%</small>" in html
-    assert "Partial coverage" in html and "1 / 2" in html
-    assert "2–12 s" in html and "selected request window" in html
-    assert "Accepted speculative tokens by position" in html
-    assert "zero-based" in html and "all drafts" in html
 
 
 def test_unavailable_optional_counters_are_not_reported_as_disabled():
@@ -84,7 +79,7 @@ def test_raw_scrapes_feed_saved_report_and_refresh_older_derived_cache(tmp_path)
                  "derived": {key: row for key, row in derive_server_metrics({}).items()
                              if not key.startswith("spec_decode_")}}
     value = report([record()], observations={"targets": {"t": {"serving_telemetry": telemetry}}})
-    path, _ = write_report(value, tmp_path)
+    path = write_report(value, tmp_path)
     rows = summary(load_report(path))["metrics"]
     assert rows["spec_decode_drafts"]["value"] == 1996
     assert rows["spec_decode_acceptance_ratio"]["value"] == pytest.approx(5042 / 5988)

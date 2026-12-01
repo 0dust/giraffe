@@ -5,7 +5,7 @@ from tests.test_ui_navigation import run_browser_script
 
 def test_scale_down_results_separate_limitations_and_format_evidence_times():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 const id='0123456789abcdef0123456789abcdef';
 const check={target:'local',metrics:{results:{
@@ -38,7 +38,7 @@ for(const text of ['runner receipt unknown','accepted unknown','armed unknown','
 
 def test_scale_down_control_uses_short_state_copy_and_existing_info_help():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 const detail={id:'live',state:'running',scale_down_control:{target:'local',nonce:'fresh'}};
 const help='Only real answer streams arm this scenario. Remove the replica externally. A marker is not backend confirmation; final results require lifecycle evidence and sufficient overlap.';
@@ -64,7 +64,7 @@ assert(renderScaleDownControl({...detail,stoppable:false}).includes('This run is
 
 def test_scale_down_plan_summary_uses_singular_long_stream():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 state.bootstrap.config_schema={$defs:{ScaleDownConfig:{properties:{}}}};
 for(const count of [1,2]){
@@ -78,7 +78,7 @@ for(const count of [1,2]){
 
 def test_live_deltas_keep_detail_identity_cursor_windows_and_condition_updates():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   schedulePoll=()=>{};renderDetail=()=>{};connectionError=()=>{};
@@ -107,7 +107,7 @@ await page.run(`
 
 def test_completion_fetches_final_detail_and_performance_once_then_stops():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   const paths=[],scheduled=[];schedulePoll=(...args)=>scheduled.push(args);
@@ -136,7 +136,7 @@ await page.run(`
 
 def test_reset_refetches_full_detail_and_uses_new_sequence_for_next_delta():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   schedulePoll=()=>{};renderDetail=()=>{};connectionError=()=>{};
@@ -153,7 +153,7 @@ await page.run(`
 
 def test_storage_and_live_timers_stop_when_hidden_and_resume_without_full_refetch():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   const paths=[];api=async path=>{paths.push(path);return path==='/api/runs'?{runs:[]}:{runs_bytes:10};};
@@ -172,7 +172,7 @@ await page.run(`
 
 def test_performance_is_fetched_on_tab_open_and_never_from_live_rendering():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   const paths=[];api=async path=>{paths.push(path);return {targets:[]};};
@@ -192,7 +192,7 @@ await page.run(`
 
 def test_visible_runs_discovers_new_runs_then_watches_events_without_reloading_list():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   schedulePoll=()=>{};renderRuns=()=>{};location.hash='#runs';
@@ -212,10 +212,10 @@ await page.run(`
 
 def test_stale_active_delta_cannot_regress_completion_while_final_detail_is_loading():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
-  schedulePoll=()=>{};renderDetail=()=>{};connectionError=()=>{};refreshRuns=async()=>{};loadPerformance=async()=>{};
+  schedulePoll=()=>{};renderDetail=()=>{};connectionError=()=>{};refreshRuns=async()=>{};runViewData.loadPerformance=()=>new Promise(()=>{});
   state.detail={id:'live',state:'running',seq:1};
   const replies=[];let finishDetail;
   api=path=>new Promise(resolve=>{if(path.includes('/events?'))replies.push(resolve);else finishDetail=resolve;});
@@ -232,7 +232,7 @@ await page.run(`
 
 def test_delta_resets_idle_and_normal_updates_have_bounded_poll_cadence():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   renderDetail=()=>{};connectionError=()=>{};
@@ -252,7 +252,7 @@ await page.run(`
 
 def test_check_result_deltas_are_separate_from_condition_rows_and_update_in_place():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (()=>{
   const detail={live_conditions:[{target:'a',condition:{id:'warm'},status:'running'}],
@@ -271,7 +271,7 @@ await page.run(`
 
 def test_hidden_abort_does_not_show_reconnecting_or_replace_resumed_poll():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   state.detail={id:'live',state:'running',seq:1};state.reportRouteActive=true;location.hash='#runs/live';
@@ -292,7 +292,7 @@ await page.run(`
 
 def test_new_page_idle_discovery_is_slow_visible_only_and_notices_external_runs():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   const originalSchedule=schedulePoll,scheduled=[],paths=[];schedulePoll=(...args)=>scheduled.push(args);
@@ -311,7 +311,7 @@ await page.run(`
 
 def test_native_fetch_abort_survives_api_wrapper_and_visibility_resume():
     run_browser_script(r"""
-const page=browser();await page.run('init()');page.nodes.nativeController=AbortController;
+const page=await browser();await page.run('init()');page.nodes.nativeController=AbortController;
 await page.run(`
 (async()=>{
   AbortController=nodes.nativeController;
@@ -338,7 +338,7 @@ await page.run(`
 
 def test_poll_scheduler_enforces_minimum_interval_including_resume():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (()=>{
   document.visibilityState='visible';const delays=[];setTimeout=(callback,delay)=>{delays.push(delay);};
@@ -352,7 +352,7 @@ await page.run(`
 
 def test_scale_down_controls_appear_and_advance_from_live_deltas_without_reload():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   schedulePoll=()=>{};connectionError=()=>{};
@@ -379,7 +379,7 @@ await page.run(`
 
 def test_scale_down_delta_for_a_previous_run_cannot_arm_the_current_run():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   schedulePoll=()=>{};connectionError=()=>{};renderDetail=()=>{};
@@ -391,5 +391,21 @@ await page.run(`
   await pending;assert.equal(state.detail,current);assert.equal(current.scale_down_control,undefined);
   assert.equal(current.seq,0);assert.equal(renderScaleDownControl(current),'');
 })()
+`);
+""")
+
+
+def test_named_slotless_completions_do_not_enter_live_budget_mosaic():
+    run_browser_script(r"""
+const page=await browser();await page.run('init()');
+await page.run(`
+const run={id:'slots',live_requests:[{slot:0,id:'sent',sent:true,status:'running'}]};
+mergeRunEvents(run,{seq:1,records:[{id:'preparation-failure',sent:false,status:'failed'},
+ {id:'probe',request_budget_exempt:true,status:'completed'},
+ {slot:0,id:'sent',sent:true,status:'completed'},
+ {slot:1,id:'offer',sent:false,status:'failed'}]});
+assert.deepEqual(run.live_requests.map(record=>record.slot),[0,1]);
+assert.deepEqual(run.live_requests.map(record=>record.id),['sent','offer']);
+assert.equal(run.live_requests[1].sent,false);
 `);
 """)

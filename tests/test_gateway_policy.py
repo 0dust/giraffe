@@ -339,12 +339,12 @@ async def test_unsupported_gateway_dispatches_nothing(monkeypatch):
 
 @pytest.mark.usefixtures("local_tokenizer")
 def test_policy_reports_exports_ui_and_baseline(tmp_path, capsys, monkeypatch):
-    from giraffe.cli import _print_result
     from giraffe.reporting import write_report, reproduction_export, compare_baseline
     from tests.test_ux_catalogue import browser_logic
     check, report, _ = asyncio.run(exercise(monkeypatch, "priority_rpm", full=True))
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    assert "Gateway policy · observed" in html_path.read_text()
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, directory=tmp_path)
     saved_policy = next(item for item in json.loads(json_path.read_text())["checks"]
                         if item["id"] == "gateway_policy")
     assert saved_policy["metrics"]["gateway_policy"]["users"][0]["rejected"] == 3
@@ -353,7 +353,6 @@ def test_policy_reports_exports_ui_and_baseline(tmp_path, capsys, monkeypatch):
     assert exported["gateway_policy"]["proxy"]["settings"]["capability"] == "priority_rpm"
     assert exported["gateway_policy"]["proxy"]["settings"]["window_state"] == "isolated_fresh_single_counter"
     assert "limited-secret" not in json.dumps(exported)
-    _print_result(report, json_path, html_path, tmp_path, {})
     assert "limited: 2 admitted, 3 rejected" in capsys.readouterr().out
     matched = compare_baseline(report, report.model_copy(deep=True))
     assert matched.baseline["status"] == "pass", matched.baseline
@@ -403,3 +402,48 @@ def test_parser_never_persists_raw_rate_limit_identity():
 def test_malformed_policy_evidence_is_unknown(body):
     from giraffe.gateway_response import response_evidence
     assert response_evidence(429, body).policy_rejection == "unknown"
+
+
+@pytest.mark.parametrize("excluded", ["not_dispatched", "budget_exhausted"])
+def test_excluded_local_outcomes_do_not_count_as_gateway_failures_or_pass(monkeypatch, excluded):
+    from giraffe.gateway_policy import summarize
+    from giraffe.request_outcome import preparation_failure_reason
+    from tests.virtual_clock import run_virtual
+
+    _, state, _ = run_virtual(monkeypatch, exercise(monkeypatch))
+    record = next(record for record in state.records if record.identity == "peer" and record.valid)
+    if excluded == "not_dispatched":
+        extra = record.model_copy(update=dict(
+            id="excluded", status="failed", valid=False, not_dispatched=True, dispatch_ms=None))
+    else:
+        extra = record.model_copy(update=dict(
+            id="excluded", status="failed", valid=False, finish_reason="length",
+            output="", reasoning="thinking", error="response contained no useful answer output"))
+    records = [*state.records, extra]
+    summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"], records)
+    peer = next(user for user in summary["users"] if user["identity"] == "peer")
+    assert peer["other_failures"] == 0
+    original = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"], state.records)
+    sent = next(user for user in original["users"] if user["identity"] == "peer")["dispatched"]
+    assert peer["dispatched"] == sent + (excluded != "not_dispatched")
+    assert summary["status"] == "inconclusive"
+    if excluded == "not_dispatched":
+        assert preparation_failure_reason(records) in summary["reasons"]
+
+
+@pytest.mark.parametrize("behavior", ["overadmit", "early"])
+def test_local_preparation_failure_does_not_hide_proven_gateway_violation(monkeypatch, behavior):
+    from giraffe.gateway_policy import summarize
+    from tests.virtual_clock import run_virtual
+
+    _, state, _ = run_virtual(monkeypatch, exercise(monkeypatch, behavior=behavior))
+    original = next(record for record in state.records if record.identity == "limited")
+    extra = original.model_copy(update=dict(
+        id="not-sent", status="failed", valid=False, not_dispatched=True, dispatch_ms=None))
+    summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"],
+                        [*state.records, extra])
+    assert summary["status"] == "fail"
+    assert summary["qualification"] == "observed_failure"
+    original_summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"],
+                                 state.records)
+    assert summary["reasons"] == original_summary["reasons"]

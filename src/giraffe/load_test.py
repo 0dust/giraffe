@@ -2,7 +2,6 @@
 
 Order is combinations, mixed, stress, then controlled interference. Within each
 workload: increasing concurrency, constant rates, Poisson rates, bursts-only.
-Imported legacy schedules follow the primary schedule without sharing overlays.
 """
 
 from __future__ import annotations
@@ -12,7 +11,8 @@ from collections import Counter
 from decimal import Decimal
 import math
 import random
-import time
+from giraffe import clock
+from giraffe import states
 from giraffe.stats import median, percentile
 
 from giraffe.concurrent_load import (
@@ -26,7 +26,10 @@ from giraffe.concurrent_load import (
     later_reservation,
     window_cause,
 )
-from giraffe.fixtures import deterministic_options, reasoning_budget
+from giraffe.fixtures import deterministic_options
+from giraffe.request_outcome import (
+    count_outcomes, dispatched_count, preparation_failure_reason, request_outcome,
+)
 from giraffe.models import (
     CheckResult,
     MAX_PLANNED_ARRIVALS,
@@ -56,14 +59,21 @@ LOAD_TITLES = {
 SCHEDULER_LAG_MS = 100  # Same delivery-evidence policy as traffic.py, not an acceptance criterion.
 
 
-def settings_sets(settings):
-    return [
-        ("primary", settings),
-        *[
-            (f"legacy_{i}_{v.source}", v.settings)
-            for i, v in enumerate(getattr(settings, "migrated_tests", []))
-        ],
-    ]
+class _LongOutputProgress(OutputProgress):
+    requires_confirmed_answer = True
+    finished = False
+
+    def on_answer_reset(self):
+        self.first, self.chunks = False, 0
+        self.changed.set()
+
+    def on_stream_finished(self):
+        self.finished = True
+        self.changed.set()
+
+
+def interference_shapes(settings):
+    return ["short_short", "short_long" if settings.workloads.interference.mode == "short_during_long" else "long_short"]
 
 
 def running_shapes(settings):
@@ -74,7 +84,7 @@ def running_shapes(settings):
                 *(w.combinations.selected if w.combinations.enabled else []),
                 *(w.mixed.selected if w.mixed.enabled else []),
                 *(w.stress.cases if w.stress.enabled else []),
-                *(["short_short", "long_short"] if w.interference.enabled else []),
+                *(interference_shapes(settings) if w.interference.enabled else []),
             ]
         )
     )
@@ -114,7 +124,7 @@ def _class_label(settings, size, *, floors=None):
 
 def input_qualification(settings, size, records, *, floors=None):
     # Selection estimates intentionally never enter this measurement evidence.
-    valid = [r for r in records if r.valid and r.status == "completed" and not reasoning_budget(r)]
+    valid = [r for r in records if request_outcome(r) == "ok"]
     known = [r.input_tokens for r in valid if r.input_tokens is not None]
     count = sum(_in_input_class(settings, size, n, floors=floors) for n in known)
     outside = len(known) - count
@@ -135,6 +145,7 @@ def input_qualification(settings, size, records, *, floors=None):
 
 
 def _source_tokens(source, records=()):
+    # Source sizing preserves saved-question selection; it does not count outcomes.
     measured = [r.input_tokens for r in records
                 if r.fixture_id == source.fixture_id and r.valid and r.input_tokens is not None]
     if measured:
@@ -147,6 +158,16 @@ def _source_tokens(source, records=()):
 def _shape_sources(settings, size, sources, records=()):
     matching = [source for source in sources if _in_input_class(settings, size, _source_tokens(source, records))]
     return matching or sources
+
+
+def _saved_shape_sources(run, settings, point, shape, sources):
+    if point["type"] == "interference" and settings.workloads.interference.mode == "short_during_long":
+        short = shape.endswith("_short")
+        cap = settings.profile.short.output_tokens
+        sources = [source for source in sources if (
+            (source.max_tokens if source.max_tokens is not None else run.config.max_output_tokens) <= cap
+        ) == short]
+    return _shape_sources(settings, shape.split("_")[0], sources, run.records)
 
 
 def stress_output_floor(settings):
@@ -173,8 +194,7 @@ def saved_shape_warnings(config):
         budgets = [case.max_tokens or cap for case in config.request_pack.cases]
     if not estimates and config.custom_fixtures:
         try:
-            sources = load_custom_fixtures(config.custom_fixtures,
-                legacy_max_output_tokens=config.legacy_custom_fixture_max_output_tokens)
+            sources = load_custom_fixtures(config.custom_fixtures)
         except (OSError, ValueError):
             # Planning may inspect a portable configuration before its local
             # source is available. Execution retains source-file validation.
@@ -184,21 +204,21 @@ def saved_shape_warnings(config):
     if not estimates:
         return []
     warnings = []
-    for _, settings in settings_sets(config.load_test):
-        for size in dict.fromkeys(shape.split("_")[0] for shape in running_shapes(settings)):
-            if any(_in_input_class(settings, size, tokens) for tokens in estimates):
+    settings = config.load_test
+    for size in dict.fromkeys(shape.split("_")[0] for shape in running_shapes(settings)):
+        if any(_in_input_class(settings, size, tokens) for tokens in estimates):
+            continue
+        shapes = [" → ".join(part.title() for part in s.split("_")) for s in running_shapes(settings) if s.startswith(size + "_")]
+        phrase = "long enough" if size == "long" else "in the length class"
+        warnings.append(f"No saved question is {phrase} for {size.title()} input; {', '.join(shapes)} results will be inconclusive")
+    if settings.workloads.stress.enabled:
+        for shape in settings.workloads.stress.cases:
+            if not shape.endswith("_long"):
                 continue
-            shapes = [" → ".join(part.title() for part in s.split("_")) for s in running_shapes(settings) if s.startswith(size + "_")]
-            phrase = "long enough" if size == "long" else "in the length class"
-            warnings.append(f"No saved question is {phrase} for {size.title()} input; {', '.join(shapes)} results will be inconclusive")
-        if settings.workloads.stress.enabled:
-            for shape in settings.workloads.stress.cases:
-                if not shape.endswith("_long"):
-                    continue
-                eligible = [i for i, tokens in enumerate(estimates)
-                            if _in_input_class(settings, shape.split("_")[0], tokens)] or list(range(len(estimates)))
-                for budget in sorted({budgets[i] for i in eligible if budgets[i] < stress_output_floor(settings)}):
-                    warnings.append(f"{load_shape_label(shape)}: {stress_budget_reason(settings, budget)}. Results will be inconclusive; saved budgets are preserved.")
+            eligible = [i for i, tokens in enumerate(estimates)
+                        if _in_input_class(settings, shape.split("_")[0], tokens)] or list(range(len(estimates)))
+            for budget in sorted({budgets[i] for i in eligible if budgets[i] < stress_output_floor(settings)}):
+                warnings.append(f"{load_shape_label(shape)}: {stress_budget_reason(settings, budget)}. Results will be inconclusive; saved budgets are preserved.")
     return list(dict.fromkeys(warnings))
 
 
@@ -215,7 +235,7 @@ def point_shapes(settings, point):
     return (
         list(settings.workloads.mixed.selected)
         if point["type"] == "mixed"
-        else ["short_short", "long_short"]
+        else interference_shapes(settings)
         if point["type"] == "interference"
         else [point["shape"]]
     )
@@ -267,59 +287,57 @@ def traffic_points(settings):
 
 def test_points(settings):
     points = []
-    for source, own in settings_sets(settings):
-        w = own.workloads
-        workloads = (
-            [("combinations", s, s) for s in w.combinations.selected]
-            if w.combinations.enabled
-            else []
-        )
-        if w.mixed.enabled:
-            workloads.append(("mixed", "mixed", None))
-        if w.stress.enabled:
-            workloads += [("stress", s, s) for s in w.stress.cases]
-        for kind, workload, shape in workloads:
-            for traffic in traffic_points(own):
-                suffix = (
-                    f"c{traffic['level']}"
-                    if traffic["level"]
-                    else f"r{traffic['rate']:g}"
-                    if traffic["rate"]
-                    else "only"
-                )
-                pattern = traffic["pattern"] + (
-                    "_bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""
-                )
-                points.append(
-                    {
-                        "id": f"load_{source}_{kind}_{workload}_{pattern}_{suffix}",
-                        "source": source,
-                        "type": kind,
-                        "workload": workload,
-                        "shape": shape,
-                        **traffic,
-                        "configured_window_seconds": own.schedule.duration_seconds,
-                        "windows": 1,
-                    }
-                )
-        if w.interference.enabled:
-            points += [
+    w = settings.workloads
+    workloads = (
+        [("combinations", s, s) for s in w.combinations.selected]
+        if w.combinations.enabled
+        else []
+    )
+    if w.mixed.enabled:
+        workloads.append(("mixed", "mixed", None))
+    if w.stress.enabled:
+        workloads += [("stress", s, s) for s in w.stress.cases]
+    for kind, workload, shape in workloads:
+        for traffic in traffic_points(settings):
+            suffix = (
+                f"c{traffic['level']}"
+                if traffic["level"]
+                else f"r{traffic['rate']:g}"
+                if traffic["rate"]
+                else "only"
+            )
+            pattern = traffic["pattern"] + (
+                "_bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""
+            )
+            points.append(
                 {
-                    "id": f"load_{source}_interference_c{n}",
-                    "source": source,
-                    "type": "interference",
-                    "workload": "interference",
-                    "shape": None,
-                    "pattern": "interference",
-                    "level": n,
-                    "rate": None,
-                    "bursts": None,
-                    "windows": 2,
-                    "configured_window_seconds": own.schedule.duration_seconds,
+                    "id": f"load_primary_{kind}_{workload}_{pattern}_{suffix}",
+                    "type": kind,
+                    "workload": workload,
+                    "shape": shape,
+                    **traffic,
+                    "configured_window_seconds": settings.schedule.duration_seconds,
+                    "windows": 1,
                 }
-                for n in own.patterns.concurrent.levels
-                if n >= 2
-            ]
+            )
+    if w.interference.enabled:
+        points += [
+            {
+                "id": f"load_primary_interference_c{n}",
+                "type": "interference",
+                "workload": "interference",
+                "shape": None,
+                "pattern": "interference",
+                "interference_mode": w.interference.mode,
+                "level": n,
+                "rate": None,
+                "bursts": None,
+                "windows": 2,
+                "configured_window_seconds": settings.schedule.duration_seconds,
+            }
+            for n in settings.patterns.concurrent.levels
+            if n >= 2
+        ]
     return points
 
 
@@ -334,20 +352,20 @@ def scheduled_count(settings, point):
     return n
 
 
-def load_time_plan(settings):
-    own = dict(settings_sets(settings))
+def load_time_plan(settings, *, predicted_extensions=None):
+    predicted_extensions = predicted_extensions or {}
     points = test_points(settings)
-    expected = sum(scheduled_count(own[p["source"]], p) or 0 for p in points)
+    expected = sum(scheduled_count(settings, p) or 0 for p in points)
     unknown = any(p["pattern"] in {"concurrent", "interference"} for p in points)
     approximate = any(p["pattern"] == "poisson" for p in points)
     def known(point):
-        config = own[point["source"]]
-        bursts = burst_count(config) * config.patterns.bursts.size if point["bursts"] else 0
-        constant = math.ceil(point["rate"] * config.schedule.duration_seconds) if point["pattern"] == "constant" else 0
+        bursts = burst_count(settings) * settings.patterns.bursts.size if point["bursts"] else 0
+        constant = math.ceil(point["rate"] * settings.schedule.duration_seconds) if point["pattern"] == "constant" else 0
         return bursts + constant
     windows = sum(p["windows"] for p in points)
-    sending = sum(p["windows"] * own[p["source"]].schedule.duration_seconds for p in points)
-    allowances = sum(p["windows"] * own[p["source"]].request_timeout_seconds for p in points)
+    sending = sum(p["windows"] * settings.schedule.duration_seconds for p in points)
+    allowances = sum(p["windows"] * settings.request_timeout_seconds for p in points)
+    extensions = sum(predicted_extensions.get(p["id"], 0) for p in points)
     rows = {}
     for kind in LOAD_TITLES:
         selected = [p for p in points if p["type"] == kind]
@@ -357,45 +375,53 @@ def load_time_plan(settings):
                 "test_points": len(selected),
                 "windows": sum(p["windows"] for p in selected),
                 "configured_load_seconds": sum(
-                    p["windows"] * own[p["source"]].schedule.duration_seconds for p in selected
+                    p["windows"] * settings.schedule.duration_seconds for p in selected
+                ),
+                "sending_extension_seconds": sum(
+                    predicted_extensions.get(p["id"], 0) for p in selected
                 ),
                 "finish_allowance_seconds": sum(
-                    p["windows"] * own[p["source"]].request_timeout_seconds for p in selected
+                    p["windows"] * settings.request_timeout_seconds for p in selected
                 ),
                 "expected_requests": sum(
-                    scheduled_count(own[p["source"]], p) or 0 for p in selected
+                    scheduled_count(settings, p) or 0 for p in selected
                 ),
                 "known_scheduled_requests": sum(known(p) for p in selected),
                 "unknown_requests": any(
-                    scheduled_count(own[p["source"]], p) is None for p in selected
+                    scheduled_count(settings, p) is None for p in selected
                 ),
                 "approximate": any(p["pattern"] == "poisson" for p in selected),
             }
     execution_summary = []
-    for source, value in own.items():
-        source_points = [p for p in points if p["source"] == source]
-        workloads = value.workloads
-        per_workload = len(traffic_points(value))
-        suffix = "" if source == "primary" else f" Imported {source} schedule."
-        if workloads.combinations.enabled:
-            execution_summary.append(f"{len(workloads.combinations.selected)} individual size combinations × {per_workload} traffic points." + suffix)
-        if workloads.mixed.enabled:
-            execution_summary.append(f"One random mix of {len(workloads.mixed.selected)} request types × {per_workload} traffic points." + suffix)
-        if workloads.stress.enabled:
-            execution_summary.append(f"{len(workloads.stress.cases)} token-stress cases × {per_workload} traffic points." + suffix)
-            if any(shape.endswith("_long") for shape in workloads.stress.cases):
-                execution_summary.append(f"Required long-output stress coverage: {stress_output_floor(value)} tokens ({workloads.stress.min_output_percent:g}% of Long output cap {value.profile.long.output_tokens})." + suffix)
-        comparison = [p for p in source_points if p["type"] == "interference"]
-        if comparison:
-            control = sum(p["windows"] * (value.schedule.duration_seconds + value.request_timeout_seconds) for p in comparison)
-            execution_summary.append(f"{len(comparison)} short-answer checks at concurrency {', '.join(str(p['level']) for p in comparison)}: short answers alone, then with a long request. {int(control // 60)}m {round(control % 60)}s including the per-request timeout upper bound." + suffix)
+    workloads = settings.workloads
+    per_workload = len(traffic_points(settings))
+    if workloads.combinations.enabled:
+        execution_summary.append(f"{len(workloads.combinations.selected)} individual size combinations × {per_workload} traffic points.")
+    if workloads.mixed.enabled:
+        execution_summary.append(f"One random mix of {len(workloads.mixed.selected)} request types × {per_workload} traffic points.")
+    if workloads.stress.enabled:
+        execution_summary.append(f"{len(workloads.stress.cases)} token-stress cases × {per_workload} traffic points.")
+        if any(shape.endswith("_long") for shape in workloads.stress.cases):
+            execution_summary.append(f"Required long-output stress coverage: {stress_output_floor(settings)} tokens ({workloads.stress.min_output_percent:g}% of Long output cap {settings.profile.long.output_tokens}).")
+    comparison = [p for p in points if p["type"] == "interference"]
+    if comparison:
+        control = sum(p["windows"] * (settings.schedule.duration_seconds + settings.request_timeout_seconds) for p in comparison)
+        execution_summary.append(f"{len(comparison)} short-answer checks at concurrency {', '.join(str(p['level']) for p in comparison)}: short answers alone, then with a long request. {int(control // 60)}m {round(control % 60)}s including the per-request timeout upper bound.")
     return {
         "scheduled_tests": sum(p["type"] != "interference" for p in points),
         "comparison_checks": sum(p["type"] == "interference" for p in points),
         "windows": windows,
         "configured_load_seconds": sending,
         "finish_allowance_seconds": allowances,
-        "time_with_allowances_seconds": sending + allowances,
+        "upper_allowance_label": (
+            "Upper allowance before any window extension"
+            if any(p["pattern"] == "concurrent" and p["type"] not in {"mixed", "interference"}
+                   and settings.pass_criteria.min_valid_responses > p["level"]
+                   and not predicted_extensions.get(p["id"], 0) for p in points)
+            else "Upper allowance including request deadlines"
+        ),
+        "sending_extension_seconds": extensions,
+        "time_with_allowances_seconds": sending + extensions + allowances,
         "expected_scheduled_requests": expected,
         "known_scheduled_requests": sum(known(p) for p in points),
         "unknown_requests": unknown,
@@ -406,17 +432,15 @@ def load_time_plan(settings):
         + (f"{'≈ ' if approximate else ''}{expected:,.0f}" if expected or not unknown else ""),
         "execution_order": [point_label(p) for p in points],
         "execution_summary": execution_summary,
-        "execution_order_notes": list(dict.fromkeys(
-            "Level 1: not applicable to the short-answer comparison (needs at least 2 concurrent requests)"
-            for value in own.values()
-            if value.workloads.interference.enabled and 1 in value.patterns.concurrent.levels
-        )),
+        "execution_order_notes": (
+            ["Level 1: not applicable to the short-answer comparison (needs at least 2 concurrent requests)"]
+            if settings.workloads.interference.enabled and 1 in settings.patterns.concurrent.levels else []
+        ),
         "minimum_initial_requests_per_target": minimum_reservation(settings),
         "points": points,
         "workloads": rows,
         "burst_previews": [
             {
-                "source": name,
                 "times_seconds": burst_times(v),
                 "requests": len(burst_times(v)) * v.patterns.bursts.size,
                 "text": f"{len(burst_times(v))} bursts per test: at {', '.join(f'{t:g}' for t in burst_times(v)[:6])}{', …' if len(burst_times(v)) > 6 else ''} seconds. "
@@ -424,7 +448,7 @@ def load_time_plan(settings):
                 + ("additional requests per arrival-pattern test" if v.patterns.constant.enabled or v.patterns.poisson.enabled else "scheduled requests in this burst-only test")
                 + f". No burst starts at or after {v.schedule.duration_seconds:g}s.",
             }
-            for name, v in own.items()
+            for v in (settings,)
             if v.patterns.bursts.enabled
         ],
         "note": "Configured upper allowance before setup and other checks; completion-driven counts are unknown. Run limits may stop work early.",
@@ -433,6 +457,8 @@ def load_time_plan(settings):
 
 def point_label(point):
     shape = load_shape_label(point["shape"]) if point["shape"] else LOAD_TITLES[point["type"]]
+    if point.get("interference_mode") == "short_during_long":
+        shape = "Short request during an active long answer"
     traffic = (
         "Maintain concurrent requests"
         if point["pattern"] == "concurrent"
@@ -469,124 +495,103 @@ def admission_limit(config, settings):
 
 
 def required_slots(config):
-    settings = dict(settings_sets(config.load_test))
     return max(
         [
             1,
             *[
                 point["level"]
                 if point["level"] is not None
-                else admission_limit(config, settings[point["source"]])
+                else admission_limit(config, config.load_test)
                 for point in test_points(config.load_test)
             ],
         ]
     )
 
 
+def initial_requests(point):
+    if point["type"] == "interference":
+        return point["level"] + 1 if point.get("interference_mode") == "short_during_long" else point["level"] * 2 - 1
+    return point["level"] or 0
+
+
 def minimum_reservation(settings):
-    return sum(
-        (p["level"] * 2 - 1 if p["type"] == "interference" else p["level"] or 0)
-        for p in test_points(settings)
-    )
+    return sum(initial_requests(point) for point in test_points(settings))
 
 
 def validate_config(config):
-    for source, own in settings_sets(config.load_test):
-        prefix = (
-            "load_test."
-            if source == "primary"
-            else f"load_test.migrated_tests.{int(source.split('_')[1])}.settings."
+    own, prefix = config.load_test, "load_test."
+    levels = own.patterns.concurrent.levels
+    if own.workloads.interference.enabled and not any(n >= 2 for n in levels):
+        load_validation_error(
+            [prefix + "patterns.concurrent.levels", "concurrency"],
+            "The long-input / short-answer test needs an eligible concurrency level of at least 2 under the run ceiling.",
         )
-        levels = own.patterns.concurrent.levels
-        if own.workloads.interference.enabled and not any(n >= 2 for n in levels):
-            load_validation_error(
-                [prefix + "patterns.concurrent.levels", "concurrency"],
-                "The long-input / short-answer test needs an eligible concurrency level of at least 2 under the run ceiling.",
-            )
-        fields = [prefix + "patterns.concurrent.levels", "concurrency"]
-        if (
-            (own.patterns.concurrent.enabled or own.workloads.interference.enabled)
-            and config.concurrency is not None
-            and max(levels) * (len(config.targets) if config.overlap_models else 1)
-            > config.concurrency
-        ):
-            load_validation_error(
-                fields,
-                f"Concurrency levels exceed the run ceiling: {max(levels)}" + (f" × {len(config.targets)} endpoints" if config.overlap_models else "") + f" > {config.concurrency}. Update Run limits or lower the levels.",
-                values={prefix + "patterns.concurrent.levels": levels, "concurrency": config.concurrency},
-            )
-        standard = any(
-            getattr(own.workloads, k).enabled for k in ("combinations", "mixed", "stress")
+    fields = [prefix + "patterns.concurrent.levels", "concurrency"]
+    if (
+        (own.patterns.concurrent.enabled or own.workloads.interference.enabled)
+        and config.concurrency is not None
+        and max(levels) * (len(config.targets) if config.overlap_models else 1)
+        > config.concurrency
+    ):
+        load_validation_error(
+            fields,
+            f"Concurrency levels exceed the run ceiling: {max(levels)}" + (f" × {len(config.targets)} endpoints" if config.overlap_models else "") + f" > {config.concurrency}. Update Run limits or lower the levels.",
+            values={prefix + "patterns.concurrent.levels": levels, "concurrency": config.concurrency},
         )
-        if standard and own.patterns.bursts.enabled:
-            if config.concurrency is not None and own.patterns.bursts.size > config.concurrency and not getattr(own, "legacy_source", None):
-                load_validation_error(
-                    [prefix + "patterns.bursts.size", "concurrency"],
-                    "One burst exceeds the concurrency ceiling and cannot be dispatched in full.",
-                    values={prefix + "patterns.bursts.size": own.patterns.bursts.size, "concurrency": config.concurrency},
-                )
-        for point in traffic_points(own) if standard else []:
-            count = scheduled_count(own, point) or 0
-            if count > MAX_PLANNED_ARRIVALS:
-                probe = own.model_copy(deep=True)
-                low, high = 0, own.schedule.duration_seconds
-                while low < high:
-                    middle = (low + high + 1) // 2
-                    probe.schedule.duration_seconds = middle
-                    if all((scheduled_count(probe, other) or 0) <= MAX_PLANNED_ARRIVALS for other in traffic_points(probe)):
-                        low = middle
-                    else:
-                        high = middle - 1
-                rate_field = prefix + ("patterns.rates" if point["rate"] else "patterns.bursts.gap_seconds")
-                duration_field = prefix + "schedule.duration_seconds"
-                minutes, seconds = divmod(low, 60)
-                rate_text = f"{point['rate']:g} requests/second × {own.schedule.duration_seconds:,} seconds" if point["rate"] else ""
-                if point["bursts"]:
-                    rate_text += (" + " if rate_text else "") + f"{burst_count(own) * own.patterns.bursts.size:,} burst offers"
-                rate_text += " = " if rate_text else ""
-                minimum_window = max(1, math.floor(own.patterns.bursts.first_seconds) + 1) if point["bursts"] else 1
-                feasible = low >= minimum_window
-                boundary = (f"At this rate, the longest stage is {low} seconds ({minutes} minutes {seconds} seconds). "
-                    if feasible else f"Even the minimum valid sending window ({minimum_window} seconds) exceeds this bound; reduce the sending rate or burst size/frequency. ")
-                message = (rate_text + f"{count:,.0f} planned arrivals. This traffic plan allows at most {MAX_PLANNED_ARRIVALS:,} per endpoint. "
-                    + boundary + "This bounds scheduled traffic only; run budgets are separate.")
-                actions = ([{"label": f"Use {low} seconds", "field": duration_field, "value": low}] if feasible else [])
-                if point["rate"]:
-                    actions.append({"label": "Edit Rates (requests/second)", "field": prefix + "patterns.rates"})
-                if point["bursts"]:
-                    actions.append({"label": "Edit Time between burst starts (seconds)", "field": prefix + "patterns.bursts.gap_seconds"})
-                load_validation_error(
-                    [rate_field, duration_field], message,
-                    values={rate_field: own.patterns.rates if point["rate"] else own.patterns.bursts.gap_seconds, duration_field: own.schedule.duration_seconds,
-                            "planned_arrivals": count, "maximum_planned_arrivals": MAX_PLANNED_ARRIVALS,
-                            "longest_stage_seconds": low},
-                    actions=actions,
-                )
-        if own.workloads.interference.enabled and not config.stream:
+    standard = any(
+        getattr(own.workloads, k).enabled for k in ("combinations", "mixed", "stress")
+    )
+    if standard and own.patterns.bursts.enabled:
+        if config.concurrency is not None and own.patterns.bursts.size > config.concurrency:
             load_validation_error(
-                [prefix + "workloads.interference.enabled", "stream"],
-                "Long input during an active short stream needs streaming responses.",
-                values={prefix + "workloads.interference.enabled": True, "stream": config.stream},
+                [prefix + "patterns.bursts.size", "concurrency"],
+                "One burst exceeds the concurrency ceiling and cannot be dispatched in full.",
+                values={prefix + "patterns.bursts.size": own.patterns.bursts.size, "concurrency": config.concurrency},
             )
-        for target in config.targets:
-            context, _ = context_window(target)
-            for shape in running_shapes(own):
-                a, b = shape.split("_")
-                if (
-                    context is not None
-                    and not getattr(own, "legacy_source", None)
-                    and getattr(own.profile, a).input_tokens + getattr(own.profile, b).output_tokens
-                    > context
-                ):
-                    load_validation_error(
-                        [
-                            prefix + f"profile.{a}.input_tokens",
-                            prefix + f"profile.{b}.output_tokens",
-                        ],
-                        f"{load_shape_label(shape)} exceeds the known endpoint context window ({context} tokens).",
-                    )
-    settings = dict(settings_sets(config.load_test))
-    required = sum((p["level"] * 2 - 1 if p["type"] == "interference" else p["level"] or 0) for p in test_points(config.load_test) if not getattr(settings[p["source"]], "legacy_source", None)) * len(config.targets)
+    for point in traffic_points(own) if standard else []:
+        count = scheduled_count(own, point) or 0
+        if count > MAX_PLANNED_ARRIVALS:
+            probe = own.model_copy(deep=True)
+            low, high = 0, own.schedule.duration_seconds
+            while low < high:
+                middle = (low + high + 1) // 2
+                probe.schedule.duration_seconds = middle
+                if all((scheduled_count(probe, other) or 0) <= MAX_PLANNED_ARRIVALS for other in traffic_points(probe)):
+                    low = middle
+                else:
+                    high = middle - 1
+            rate_field = prefix + ("patterns.rates" if point["rate"] else "patterns.bursts.gap_seconds")
+            duration_field = prefix + "schedule.duration_seconds"
+            minutes, seconds = divmod(low, 60)
+            rate_text = f"{point['rate']:g} requests/second × {own.schedule.duration_seconds:,} seconds" if point["rate"] else ""
+            if point["bursts"]:
+                rate_text += (" + " if rate_text else "") + f"{burst_count(own) * own.patterns.bursts.size:,} burst offers"
+            rate_text += " = " if rate_text else ""
+            minimum_window = max(1, math.floor(own.patterns.bursts.first_seconds) + 1) if point["bursts"] else 1
+            feasible = low >= minimum_window
+            boundary = (f"At this rate, the longest stage is {low} seconds ({minutes} minutes {seconds} seconds). "
+                if feasible else f"Even the minimum valid sending window ({minimum_window} seconds) exceeds this bound; reduce the sending rate or burst size/frequency. ")
+            message = (rate_text + f"{count:,.0f} planned arrivals. This traffic plan allows at most {MAX_PLANNED_ARRIVALS:,} per endpoint. "
+                + boundary + "This bounds scheduled traffic only; run budgets are separate.")
+            actions = ([{"label": f"Use {low} seconds", "field": duration_field, "value": low}] if feasible else [])
+            if point["rate"]:
+                actions.append({"label": "Edit Rates (requests/second)", "field": prefix + "patterns.rates"})
+            if point["bursts"]:
+                actions.append({"label": "Edit Time between burst starts (seconds)", "field": prefix + "patterns.bursts.gap_seconds"})
+            load_validation_error(
+                [rate_field, duration_field], message,
+                values={rate_field: own.patterns.rates if point["rate"] else own.patterns.bursts.gap_seconds, duration_field: own.schedule.duration_seconds,
+                        "planned_arrivals": count, "maximum_planned_arrivals": MAX_PLANNED_ARRIVALS,
+                        "longest_stage_seconds": low},
+                actions=actions,
+            )
+    if own.workloads.interference.enabled and not config.stream:
+        load_validation_error(
+            [prefix + "workloads.interference.enabled", "stream"],
+            "Long input during an active short stream needs streaming responses.",
+            values={prefix + "workloads.interference.enabled": True, "stream": config.stream},
+        )
+    required = sum(initial_requests(p) for p in test_points(config.load_test)) * len(config.targets)
     if config.max_requests is not None and required > config.max_requests:
         load_validation_error(
             ["max_requests", "load_test.patterns.concurrent.levels"],
@@ -639,13 +644,15 @@ def build_spec(
     details = {
         **{
             k: point[k]
-            for k in ("id", "type", "workload", "pattern", "level", "rate", "bursts", "source")
+            for k in ("id", "type", "workload", "pattern", "level", "rate", "bursts")
         },
         "point_id": point["id"],
         "shape": shape,
         "role": role,
         "phase": phase,
     }
+    if point.get("interference_mode"):
+        details["interference_mode"] = point["interference_mode"]
     scenario = point["id"] + ("." + phase if phase else "")
     # Never swap a saved question for a synthetic label prompt. Shape targets
     # remain requested targets; the report exposes actual lengths and shortfall.
@@ -653,9 +660,17 @@ def build_spec(
                getattr(run, "pack_specs", []) or getattr(run, "load_custom_specs", []))
     if sources:
         if frozen_sources is None:
-            sources = _shape_sources(settings, size, sources, run.records)
-        index = point.get("_source_index", 0)
-        point["_source_index"] = index + 1
+            sources = _saved_shape_sources(run, settings, point, shape, sources)
+            if not sources:
+                return None
+        if (frozen_sources is None and point["type"] == "interference"
+                and settings.workloads.interference.mode == "short_during_long"):
+            indices = point.setdefault("_source_indices", {})
+            index = indices.get(shape, 0)
+            indices[shape] = index + 1
+        else:
+            index = point.get("_source_index", 0)
+            point["_source_index"] = index + 1
         if getattr(run, "pack_specs", []):
             cases = {case.fixture_id: case for case in run.config.request_pack.cases}
             rng = random.Random(settings.patterns.poisson.seed + index)
@@ -696,9 +711,18 @@ def build_spec(
 
 
 async def concurrent_window(run, target, client, settings, point, calibration, *, phase=None):
-    """Refill each slot independently; a minimum sample count never ends a window."""
-    begin = time.monotonic()
+    """Refill each slot independently; a minimum sample count never ends a window.
+
+    Plain concurrent points extend sending until the required number of requests
+    have started, subject to the existing run and point limits.
+    """
+    begin = clock.monotonic()
     end = begin + settings.schedule.duration_seconds
+    sending_cutoff = end
+    minimum = settings.pass_criteria.min_valid_responses
+    extendable = phase is None and point["type"] != "mixed"
+    dispatched = 0
+    extended = False
     records, active = [], {}
     changed = asyncio.Event()
     rng = random.Random(settings.patterns.poisson.seed)
@@ -706,6 +730,8 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
     failure = None
     cutoff = None
     triggered = 0
+    reverse = bool(phase and settings.workloads.interference.mode == "short_during_long")
+    workers = 1 if reverse and phase == "baseline" else point["level"] - 1 if phase else point["level"]
     scenario = point["id"] + ("." + phase if phase else "")
     run.start_condition(target.name, scenario, planned=None, planned_kind="duration")
     intent = ScheduleObservation(
@@ -713,56 +739,95 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         start=begin, origin=run.start, stage_id=scenario, check_id="load",
         kind="concurrency", label=point_label(point) + (f" · {phase}" if phase else ""),
         pattern=point["pattern"],
-        concurrency=point["level"] - (1 if phase == "control" else 0),
+        concurrency=workers + (phase == "probe") if reverse else point["level"] - (phase == "control"),
     )
 
     def ended():
-        nonlocal reason, cutoff
+        nonlocal reason, cutoff, sending_cutoff, extended
         if failure is not None:
             return True
-        if time.monotonic() >= end:
-            return True
+        now = clock.monotonic()
+        if now >= sending_cutoff:
+            if extendable and not extended and dispatched < minimum and now >= end:
+                extension_cap = end + math.ceil((minimum - dispatched) / workers) * settings.request_timeout_seconds
+                sending_cutoff = min(run.deadline, extension_cap)
+                extended = sending_cutoff > end
+            else:
+                if extended and dispatched < minimum:
+                    reason = ("extension limit reached" if sending_cutoff < run.deadline
+                              else run.condition_reason(target.name))
+                    cutoff = sending_cutoff
+                return True
         if not run.allowed(target.name):
             reason = run.condition_reason(target.name)
         elif point.get("request_allowance") is not None and run.budget_counts[target.name] - point["budget_start"] >= point["request_allowance"]:
             reason = "point request allowance used"
         else:
             return False
-        cutoff = time.monotonic() if cutoff is None else cutoff
+        cutoff = clock.monotonic() if cutoff is None else cutoff
         return True
 
-    async def send(shape, role, progress=None):
-        if ended():
-            return None
-        async with run.slot(False, min(end, run.deadline)) as admitted:
-            if not admitted or ended():
-                return None
-            if role == "probe" and (
-                len(active) != point["level"] - 1
-                or not all(
-                    p.first
-                    if settings.workloads.interference.trigger == "streaming_started"
-                    else p.chunks >= 5
-                    for p in active.values()
-                )
-            ):
-                return None
-            spec = build_spec(run, settings, point, shape, calibration, role=role, phase=phase)
-            try:
-                record = await run.request(target, client, spec, event=progress, slot_reserved=True)
-            except asyncio.CancelledError as exc:
-                record = getattr(exc, "giraffe_record", None)
+    def trigger_ready():
+        return len(active) == point["level"] - 1 and all(
+            not getattr(p, "finished", False) and (
+                p.first if settings.workloads.interference.trigger == "streaming_started" else p.chunks >= 5
+            ) for p in active.values()
+        )
+
+    def request_started():
+        nonlocal dispatched, sending_cutoff
+        dispatched += 1
+        if extended and dispatched >= minimum:
+            sending_cutoff = min(clock.monotonic(), run.deadline)
+            changed.set()
+
+    async def send(shape, role, progress=None, index=None):
+        while not ended():
+            async with run.slot(False, min(sending_cutoff, run.deadline), target.name) as admitted:
+                if not admitted:
+                    continue  # A slot wait may have used the original cutoff.
+                if ended():
+                    return None
+                probe_request = role == "probe" or reverse and phase == "probe" and role == "short_stream"
+                if probe_request and not trigger_ready():
+                    return None
+                spec = build_spec(run, settings, point, shape, calibration, role=role, phase=phase)
+                if spec is None:
+                    return None
+                admission_deadline = min(sending_cutoff, run.deadline)
+                def eligible():
+                    return not ended() and (not probe_request or trigger_ready())
+
+                guarded = dict(admission_deadline=admission_deadline, prepared_admission=True,
+                               admission_check=eligible, on_start=request_started)
+                if reverse:
+                    def phase_started():
+                        request_started()
+                        if index is not None and phase == "probe":
+                            active[index] = progress
+                            changed.set()
+
+                    guarded.update(on_start=phase_started)
+                try:
+                    record = await run.request(target, client, spec, event=progress, slot_reserved=True, **guarded)
+                except asyncio.CancelledError as exc:
+                    record = getattr(exc, "giraffe_record", None)
+                    if record is not None:
+                        records.append(record)
+                    raise
                 if record is not None:
                     records.append(record)
-                raise
-            if record is not None:
-                records.append(record)
-            return record
+                elif clock.monotonic() >= admission_deadline and not ended() and sending_cutoff > admission_deadline:
+                    continue  # The minimum-sample extension opened a new sending interval.
+                return record
+        return None
 
     async def worker(index):
         while not ended():
-            progress = OutputProgress(changed) if phase else None
-            if phase:
+            progress = (_LongOutputProgress(changed) if reverse else OutputProgress(changed)) if phase else None
+            if reverse:
+                shape = "short_long" if phase == "probe" else "short_short"
+            elif phase:
                 active[index] = progress
                 shape = "short_short"
             elif point["type"] == "mixed":
@@ -771,7 +836,8 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
             else:
                 shape = point["shape"]
             try:
-                record = await send(shape, "short_stream" if phase else "request", progress)
+                role = "long_stream" if reverse and phase == "probe" else "short_stream" if phase else "request"
+                record = await send(shape, role, progress, index)
             finally:
                 active.pop(index, None)
                 changed.set()
@@ -781,29 +847,27 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
 
     async def probe():
         nonlocal triggered
+        if reverse:
+            sources = getattr(run, "pack_specs", []) or getattr(run, "load_custom_specs", [])
+            if sources and not _saved_shape_sources(run, settings, point, "short_short", sources):
+                return
         while not ended():
             changed.clear()
-            streams = list(active.values())
-            if len(streams) == point["level"] - 1 and all(
-                p.first
-                if settings.workloads.interference.trigger == "streaming_started"
-                else p.chunks >= 5
-                for p in streams
-            ):
-                sent = await send("long_short", "probe")
+            if trigger_ready():
+                sent = await send("short_short" if reverse else "long_short", "short_stream" if reverse else "probe")
                 triggered += sent is not None
                 await asyncio.sleep(0)
-                continue  # At most one long request alongside the N-1 shorts.
+                continue  # One probe slot alongside the N-1 background streams.
             try:
                 await asyncio.wait_for(
-                    changed.wait(), max(0.0001, min(end, run.deadline) - time.monotonic())
+                    changed.wait(), max(0.0001, min(sending_cutoff, run.deadline) - clock.monotonic())
                 )
             except TimeoutError:
                 return
 
     tasks = [
         asyncio.create_task(worker(i))
-        for i in range(point["level"] - 1 if phase else point["level"])
+        for i in range(workers)
     ]
     if phase == "probe":
         tasks.append(asyncio.create_task(probe()))
@@ -822,30 +886,30 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
     sending_end = None
     try:
         # Do not await workers directly: requests may outlive the sending window.
-        while time.monotonic() < end and not ended():
+        while not ended():
             changed.clear()
             try:
                 await asyncio.wait_for(
-                    changed.wait(), min(0.02, max(0.0001, end - time.monotonic()))
+                    changed.wait(), min(0.02, max(0.0001, sending_cutoff - clock.monotonic()))
                 )
             except TimeoutError:
                 pass
         if failure is not None:
             raise failure
-        sending_end = min(end, cutoff if cutoff is not None else time.monotonic())
+        sending_end = min(sending_cutoff, cutoff if cutoff is not None else clock.monotonic())
         intent.begin_drain(sending_end)
         finish_end = run.deadline
-        while any(not t.done() for t in tasks) and time.monotonic() < finish_end:
+        while any(not t.done() for t in tasks) and clock.monotonic() < finish_end:
             if failure is not None:
                 raise failure
             stop = run.stop_reason(target.name)
-            if stop and stop != "maximum request budget reached":
+            if stop and stop != states.STOP_REQUEST_BUDGET:
                 reason = stop
                 break
-            await asyncio.wait(tasks, timeout=min(0.02, max(0, finish_end - time.monotonic())),
+            await asyncio.wait(tasks, timeout=min(0.02, max(0, finish_end - clock.monotonic())),
                                return_when=asyncio.FIRST_EXCEPTION)
     except asyncio.CancelledError as exc:
-        sending_end = min(end, time.monotonic())
+        sending_end = min(sending_cutoff, clock.monotonic())
         reason = run.stop_reason(target.name) or "execution cancelled"
         cancelled = exc
     except Exception as exc:
@@ -853,7 +917,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
             failure = exc
     finally:
         if sending_end is None:
-            sending_end = min(end, time.monotonic())
+            sending_end = min(sending_cutoff, clock.monotonic())
         intent.begin_drain(sending_end)
         for task in tasks:
             if not task.done():
@@ -870,7 +934,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         for outcome in cleanup.result():
             if failure is None and isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
                 failure = outcome
-        intent.finish(time.monotonic())
+        intent.finish(clock.monotonic())
     if failure is not None:
         reason = "internal load worker error"
         point.update(not_run=False, execution_error=(
@@ -879,9 +943,10 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         # failure; include those records even though send() did not return.
         records = [record for record in run.records if record.target == target.name
                    and record.scenario == scenario]
-    now = time.monotonic()
+    now = clock.monotonic()
+    # Transport cancellation provenance includes designed stops as well as run stops.
     if any(r.status == "cancelled" for r in records) and reason in {
-        None, "time limit reached", "maximum run duration reached"
+        None, "time limit reached", states.STOP_MAX_DURATION
     }:
         reason = "overall run deadline reached"
     for record in records:
@@ -889,6 +954,17 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
             if record.termination_reason not in AUTHORITATIVE_TERMINATION_REASONS:
                 record.error = reason or "overall run deadline reached"
             record.load_point["cancellation_reason"] = record.error
+    if extended and sending_end > end:
+        point["window_extension"] = {
+            "configured_seconds": settings.schedule.duration_seconds,
+            "sending_seconds": sending_end - begin,
+            "reason": "min_valid_responses",
+        }
+        note = (f"Sending continued {sending_end - end:.1f} s past the "
+                f"{settings.schedule.duration_seconds:g} s window so {minimum} requests could start.")
+        if dispatched < minimum and reason:
+            note += f" It stopped early: {reason}."
+        point["window_extension_note"] = note
     window = {
         "phase": phase,
         "sending_start_ms": (begin - run.start) * 1000,
@@ -896,7 +972,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         "delivered_window_seconds": max(0, sending_end - begin),
         "observation_seconds": now - begin,
         "drain_seconds": max(0, now - sending_end),
-        "cut_short": sending_end + 1e-6 < end,
+        "cut_short": sending_end + 1e-6 < end or (extended and dispatched < minimum),
         "window_reason": reason,
         "triggered": triggered,
         "request_ids": [r.id for r in records],
@@ -926,7 +1002,7 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
 async def arrival_window(run, target, client, settings, point, calibration):
     offers, overflow = planned_arrivals(settings, point)
     point["offers"] = offers
-    begin = time.monotonic()
+    begin = clock.monotonic()
     traffic = TrafficConfig(
         duration_seconds=settings.schedule.duration_seconds,
         rates=[point["rate"] or 1],
@@ -949,27 +1025,24 @@ async def arrival_window(run, target, client, settings, point, calibration):
 
     def stop():
         why = run.stop_reason(target.name)
-        return None if why == "maximum request budget reached" else why
+        return None if why == states.STOP_REQUEST_BUDGET else why
 
     run.start_condition(target.name, point["id"], planned=len(offers))
     evidence = await run_stage(
         traffic=traffic,
         rate_rps=point["rate"] or 1,
         stage_index=0,
-        fixtures={},
         execute=send,
         reserve_offer=lambda: (point.get("request_allowance") is None or run.budget_counts[target.name] - point["budget_start"] < point["request_allowance"]) and run.reserve_offer(target.name),
         try_acquire=run.try_acquire_slot,
         release=run.release_slot,
         stop_reason=stop,
         deadline=run.deadline,
-        limits=settings.pass_criteria.timing_limits(),
         schedule_override=[(o["offset_seconds"], o["shape"]) for o in offers],
         spec_factory=offer_spec,
         check_id="load",
         scenario=point["id"],
         run_start=run.start,
-        return_evidence=True,
         on_drop=lambda: run.drop_offer(target.name, point["id"]),
         schedule_observations=run.observations[target.name].setdefault("schedule_transitions", []),
         schedule_stage_id=point["id"],
@@ -998,39 +1071,88 @@ async def arrival_window(run, target, client, settings, point, calibration):
     return [r for _, r in evidence.records]
 
 
-def interference_measurements(records, windows, delay_windows=()):
+def _short_work_comparison(baseline, probes, short_output_cap):
+    """A changed question mix or generation length cannot establish interference."""
+    if any(row.output_tokens is None or row.output_tokens > short_output_cap
+           for rows in (baseline, probes) for row in rows):
+        return "Matched short work is not comparable: short answers need reported output at or below the Short output cap."
+    cohorts = []
+    for rows in (baseline, probes):
+        grouped = {}
+        for row in rows:
+            identity = (row.fixture_id, row.requested_max_tokens, row.requested_input_tokens,
+                        row.stream, row.workload.get("case_id"))
+            grouped.setdefault(identity, []).append(row)
+        cohorts.append(grouped)
+    if not baseline or not probes or set(cohorts[0]) != set(cohorts[1]):
+        return "Matched short work is not comparable: questions or requested budgets differ."
+    for identity in cohorts[0]:
+        groups = [cohort[identity] for cohort in cohorts]
+        if abs(len(groups[0]) / len(baseline) - len(groups[1]) / len(probes)) > .1:
+            return "Matched short work is not comparable: question shares differ by more than 10%."
+        fields = ["input_tokens", "output_tokens"]
+        if any(row.completion_tokens is not None for group in groups for row in group):
+            fields.append("completion_tokens")
+        if any(row.cached_prompt_tokens is not None for group in groups for row in group):
+            fields.append("cached_prompt_tokens")
+        for field in fields:
+            values = [[getattr(row, field) for row in group] for group in groups]
+            if any(value is None for cohort in values for value in cohort):
+                return "Matched short work is not comparable: actual token lengths are missing."
+            for quantile in (.5, .95):
+                a, b = (percentile(cohort, quantile) for cohort in values)
+                if max(a, b) > min(a, b) * 1.1:
+                    return "Matched short work is not comparable: actual token lengths differ by more than 10%."
+    return None
+
+
+def interference_measurements(records, windows, delay_windows=(), *, mode="long_input_during_short", short_output_cap=0):
     """Match only short streams overlapping the actual long-request prefill.
 
     Baseline uses the same relative interval in its independent full window.
     This reuses #48's answer-window matching, rather than diluting with all shorts.
     """
     delays = _delays(delay_windows)
+    reverse = mode == "short_during_long"
     baseline = next((w for w in windows if w["phase"] == "baseline"), {})
     probe_window = next((w for w in windows if w["phase"] == "probe"), {})
-    probes = [r for r in records if r.load_point.get("role") == "probe"]
+    probes = [r for r in records if r.load_point.get("role") == ("long_stream" if reverse else "probe")]
     shorts = [
         r
         for r in records
         if r.load_point.get("role") == "short_stream"
-        and r.valid
-        and r.status == "completed"
-        and r.answer_chunks >= 2
+        and request_outcome(r) == "ok"
+        and (reverse or r.answer_chunks >= 2)
     ]
     matched = {"baseline": [], "probe": []}
     intervals = []
     for probe in probes:
-        if probe.timing_start_ms is None or probe.first_output_ms is None:
-            continue
-        a, b = probe.timing_start_ms, probe.timing_start_ms + probe.first_output_ms
+        if reverse:
+            window = answer_window(probe)
+            if (not window or probe.stream is not True or probe.answer_chunks < 2
+                    or request_outcome(probe) != "ok"
+                    or probe.output_tokens is None or probe.output_tokens <= short_output_cap):
+                continue
+            a, b = window
+        else:
+            if probe.timing_start_ms is None or probe.first_output_ms is None:
+                continue
+            a, b = probe.timing_start_ms, probe.timing_start_ms + probe.first_output_ms
         offset = baseline.get("sending_start_ms", 0) - probe_window.get("sending_start_ms", 0)
         intervals.append({"probe_ms": [a, b], "baseline_ms": [a + offset, b + offset]})
         for phase, shift in (("probe", 0), ("baseline", offset)):
             for r in shorts:
                 window = answer_window(r)
+                if reverse:
+                    # Dispatch during an active long answer is the exposure. A
+                    # serialized server may produce no short output until later.
+                    exposed = (r.dispatch_ms is not None and a + shift - 1e-6 <= r.dispatch_ms < b + shift
+                               and not any(start <= r.dispatch_ms < end for start, end in delays.windows))
+                else:
+                    exposed = window and _overlap(window, (a + shift, b + shift), delays)
                 if (
                     r.load_point.get("phase") == phase
-                    and window
-                    and _overlap(window, (a + shift, b + shift), delays)
+                    and exposed
                 ):
                     if r not in matched[phase]:
                         matched[phase].append(r)
@@ -1040,15 +1162,17 @@ def interference_measurements(records, windows, delay_windows=()):
             "matched_count": len(rows),
             "request_ids": [r.id for r in rows],
             "completion_median_ms": median([r.elapsed_ms for r in rows]) if rows else None,
+            "first_answer_median_ms": median([r.first_output_ms for r in rows if r.first_output_ms is not None]),
             "longest_stream_pause_ms": max(
                 (r.max_stream_gap_ms for r in rows if r.max_stream_gap_ms is not None), default=None
             ),
         }
     a, b = result["baseline"]["completion_median_ms"], result["probe"]["completion_median_ms"]
     pauses = [result[k]["longest_stream_pause_ms"] for k in ("baseline", "probe")]
-    valid_shorts = [r for r in records if r.load_point.get("role") == "short_stream" and r.valid and r.status == "completed"]
+    valid_shorts = [r for r in records if r.load_point.get("role") == "short_stream" and request_outcome(r) == "ok"]
     buffered = sum(r.answer_chunks < 2 for r in valid_shorts)
     result.update(
+        mode=mode,
         buffered_stream=bool(valid_shorts) and buffered > len(valid_shorts) / 2,
         buffered_short_streams=buffered,
         valid_short_streams=len(valid_shorts),
@@ -1059,6 +1183,23 @@ def interference_measurements(records, windows, delay_windows=()):
         triggered=probe_window.get("triggered", 0),
         comparison_metric="short-answer completion time",
     )
+    first = result["baseline"]["first_answer_median_ms"]
+    later = result["probe"]["first_answer_median_ms"]
+    result["first_answer_slowdown"] = later / first if first and later is not None else None
+    if reverse:
+        result["comparison_metric"] = "short-answer completion and first-answer time after dispatch during a long answer"
+        work_reason = _short_work_comparison(matched["baseline"], matched["probe"], short_output_cap)
+        result["work_comparison"] = {"qualified": work_reason is None, "reason": work_reason,
+                                     "tolerance_percent": 10}
+        result["long_output_coverage"] = {
+            "required_more_than_tokens": short_output_cap,
+            "actual_output_tokens": _distribution([r.output_tokens for r in probes if r.output_tokens is not None]),
+            "unknown_output_count": sum(r.output_tokens is None for r in probes),
+            "background_request_count": len(probes),
+            "qualified_request_ids": [r.id for r in probes if r.stream is True and request_outcome(r) == "ok"
+                                      and r.answer_chunks >= 2 and answer_window(r) is not None
+                                      and r.output_tokens is not None and r.output_tokens > short_output_cap],
+        }
     return result
 
 
@@ -1069,15 +1210,17 @@ def measurements(run, target, settings, point, records, shape):
     criteria = settings.pass_criteria
     limits = criteria.timing_limits()
     rows = [r for r in records if r.load_point.get("shape") == shape]
-    valid = [r for r in rows if r.valid and r.status == "completed" and not reasoning_budget(r)]
+    outcomes = count_outcomes(rows)
+    valid = [r for r in rows if request_outcome(r) == "ok"]
+    # Completed throughput retains every completed transport, including excluded budgets.
     completed = [r for r in rows if r.status == "completed"]
     failed = [
         r
         for r in rows
-        if not reasoning_budget(r)
-        and (r.status == "failed" or r.status == "completed" and not r.valid)
+        if request_outcome(r) in {"failed", "invalid"}
     ]
-    timed_out = [r for r in rows if r.status == "timeout"]
+    timed_out = [r for r in rows if request_outcome(r) == "timeout"]
+    # Any cancellation makes load evidence inconclusive, including intentional stops.
     cancelled = [r for r in rows if r.status == "cancelled"]
     scored = [r for r in valid if r.score is not None]
     offers = [o for o in point.get("offers", []) if o["shape"] == shape]
@@ -1085,7 +1228,7 @@ def measurements(run, target, settings, point, records, shape):
     late = sum(o.get("outcome") == "dropped_late" for o in offers)
     not_offered = sum(o.get("outcome") in {"not_offered", "dispatching"} for o in offers)
     arrival = point["pattern"] not in {"concurrent", "interference"}
-    unfinished = [r for r in rows if r.status in {"timeout", "failed"}]
+    unfinished = [r for r in rows if request_outcome(r) in {"timeout", "failed"}]
     quality = run_quality(run, [*valid, *unfinished], target.name, configured_metrics(limits))
     qualified = qualified_violations(valid, limits, quality, arrival=arrival)
     raw = (
@@ -1153,10 +1296,10 @@ def measurements(run, target, settings, point, records, shape):
         "output_method": "endpoint-reported completion tokens; unknown when absent",
         "generation_speed_method": "client-observed estimate after first answer read; tokens apportioned by answer characters",
     }
-    denominator = len(rows) - len(cancelled)
+    denominator = outcomes["evaluated"]
     group = {
         k: point[k]
-        for k in ("id", "type", "workload", "pattern", "level", "rate", "bursts", "source")
+        for k in ("id", "type", "workload", "pattern", "level", "rate", "bursts")
     }
     average, peak = inflight(rows, point.get("sending_start_ms"), point.get("sending_end_ms"))
     group.update(
@@ -1176,22 +1319,28 @@ def measurements(run, target, settings, point, records, shape):
         shape=shape,
         requested=scheduled_count(settings, point) if point["type"] != "mixed" else None,
         scheduled=len(offers) if arrival else len(rows),
-        dispatched=len(rows),
-        not_sent=local + late + not_offered,
+        dispatched=dispatched_count(rows),
+        # Local preparation failures were recorded but never sent, so
+        # scheduled == dispatched + not_sent still holds.
+        not_sent=local + late + not_offered + outcomes["not_dispatched"],
         local_drops=local,
         late_arrivals=late,
         not_offered=not_offered,
         completed=len(completed),
         valid=len(valid),
-        reasoning_budget_exhausted=sum(reasoning_budget(r) for r in rows),
+        reasoning_budget_exhausted=outcomes["budget_exhausted"],
+        intentional_stop=outcomes["intentional_stop"],
+        not_dispatched=outcomes["not_dispatched"],
+        outcome_counts=outcomes,
         failed=len(failed),
         timed_out=len(timed_out),
         cancelled=len(cancelled),
         error_denominator=denominator,
-        error_denominator_description="Dispatched responses excluding cancellations; local drops are not sent and are excluded.",
-        error_percent=(len(failed) + len(timed_out)) / denominator * 100 if denominator else 0,
+        error_denominator_description="OK responses plus invalid completions, failures and timeouts; intentional stops, cancellations, exhausted reasoning budgets, preparation failures and unsent offers are excluded.",
+        error_percent=outcomes["error_rate"] * 100 if outcomes["error_rate"] is not None else None,
         scored=len(scored),
         correct=sum(r.score is True for r in scored),
+        refused=sum(r.score is False and r.refused for r in scored),
         unscored=len(valid) - len(scored),
         correct_percent=sum(r.score is True for r in scored) / len(scored) * 100
         if scored
@@ -1235,7 +1384,7 @@ def measurements(run, target, settings, point, records, shape):
         request_ids=[r.id for r in rows],
     )
     if getattr(run, "pack_specs", []):
-        eligible = _shape_sources(settings, a, run.pack_specs, run.records)
+        eligible = _saved_shape_sources(run, settings, point, shape, run.pack_specs)
         group["case_coverage"] = {
             spec.workload["case_id"]: sum(
                 r.workload.get("case_id") == spec.workload["case_id"] and r.score is not None
@@ -1281,8 +1430,12 @@ def measurements(run, target, settings, point, records, shape):
 
 def score_group(settings, point, group, records):
     c = settings.pass_criteria
+    rows = [r for r in records if r.load_point.get("shape") == group["shape"]]
+    local_failure = preparation_failure_reason(rows)
 
     def result(status, code, reason):
+        if local_failure and status == "pass":
+            status, code, reason = "inconclusive", "not_dispatched", local_failure
         group.update(status=status, reason_code=code, reason=reason)
         return group
 
@@ -1294,7 +1447,6 @@ def score_group(settings, point, group, records):
         return result("fail", "calibration_failed", point["calibration_failure"])
     if group["error_percent"] is not None and group["error_percent"] > c.max_error_percent:
         return result("fail", "error_rate", "Endpoint errors/timeouts exceed Errors allowed (%).")
-    rows = [r for r in records if r.load_point.get("shape") == group["shape"]]
     if any(
         r.completion_tokens is not None
         and r.requested_max_tokens
@@ -1324,7 +1476,7 @@ def score_group(settings, point, group, records):
             window_cause(point.get("window_reason")),
             "Test truncated: " + (point.get("window_reason") or "run limit"),
         )
-    if point.get("schedule_overflow") or group["not_sent"]:
+    if point.get("schedule_overflow") or group["not_sent"] > group.get("not_dispatched", 0):
         return result(
             "inconclusive",
             "incomplete_delivery",
@@ -1429,11 +1581,11 @@ def assess_point(run, target, settings, point, records):
     point["observed_mix"] = {
         s: {
             "requested_percent": v,
-            "dispatched": sum(r.load_point["shape"] == s for r in records),
-            "observed_percent": sum(r.load_point["shape"] == s for r in records)
-            / len(records)
+            "dispatched": dispatched_count(r for r in records if r.load_point["shape"] == s),
+            "observed_percent": dispatched_count(r for r in records if r.load_point["shape"] == s)
+            / dispatched_count(records)
             * 100
-            if records
+            if dispatched_count(records)
             else None,
         }
         for s, v in weights.items()
@@ -1451,16 +1603,22 @@ def assess_point(run, target, settings, point, records):
         "timed_out",
         "cancelled",
         "reasoning_budget_exhausted",
+        "intentional_stop",
+        "not_dispatched",
         "local_drops",
         "late_arrivals",
         "not_sent",
     ):
         point[field] = sum(g[field] for g in point["groups"])
+    point["outcome_counts"] = count_outcomes(records)
     status = aggregate([g["status"] for g in point["groups"]])
     reason = next((g["reason"] for g in point["groups"] if g["status"] == status), "No evidence.")
     if point["type"] == "interference":
+        reverse = settings.workloads.interference.mode == "short_during_long"
         evidence = interference_measurements(
-            records, point.get("measurement_windows", []), scheduling_delay_windows(run)
+            records, point.get("measurement_windows", []), scheduling_delay_windows(run),
+            mode=settings.workloads.interference.mode,
+            short_output_cap=settings.profile.short.output_tokens,
         )
         point["interference"] = evidence
         matched_ids = set(evidence["baseline"]["request_ids"] + evidence["probe"]["request_ids"])
@@ -1468,7 +1626,7 @@ def assess_point(run, target, settings, point, records):
             run,
             [r for r in records if r.id in matched_ids],
             target.name,
-            ("latency_ms", "max_stream_gap_ms"),
+            ("first_output_ms", "latency_ms", "max_stream_gap_ms") if reverse else ("latency_ms", "max_stream_gap_ms"),
         )
         n = settings.pass_criteria.min_valid_responses
         exercised = evidence["triggered"] and all(
@@ -1476,43 +1634,56 @@ def assess_point(run, target, settings, point, records):
         )
         window_load = []
         for window in point.get("measurement_windows", []):
+            serial_control = reverse and window["phase"] == "baseline"
+            role = "long_stream" if reverse and window["phase"] == "probe" else "short_stream"
             shorts = [
                 r
                 for r in records
                 if r.load_point.get("phase") == window["phase"]
-                and r.load_point.get("role") == "short_stream"
+                and r.load_point.get("role") == role
+                and (not serial_control or request_outcome(r) == "ok"
+                     and r.dispatch_ms is not None and r.completed_ms is not None)
             ]
-            average, _ = inflight(shorts, window["sending_start_ms"], window["sending_end_ms"])
+            average, client_peak = inflight(shorts, window["sending_start_ms"], window["sending_end_ms"])
             observed = peak_evidenced_concurrency(shorts, scheduling_delay_windows(run))
             window_load.append(
                 {
                     "phase": window["phase"],
                     "mean_inflight": average,
+                    "client_peak_inflight": client_peak,
                     "evidenced_concurrency": observed,
+                    "required_concurrency": 1 if reverse and window["phase"] == "baseline" else point["level"] - 1,
                 }
             )
-        evidence["short_stream_load"] = window_load
+        evidence["background_load" if reverse else "short_stream_load"] = window_load
         evidence["input_qualification"] = {
             phase: input_qualification(settings, "short", [
                 r for r in records if r.load_point.get("phase") == phase
                 and r.load_point.get("role") == "short_stream"
             ], floors=point.get("input_class_floors", {}).get("short_answer")) for phase in ("baseline", "probe")
         }
-        evidence["input_qualification"]["long_probe"] = input_qualification(settings, "long", [
-            r for r in records if r.load_point.get("role") == "probe"
-        ], floors=point.get("input_class_floors", {}).get("short_answer"))
+        heavy = "long_stream" if reverse else "probe"
+        heavy_key = "long_stream" if reverse else "long_probe"
+        evidence["input_qualification"][heavy_key] = input_qualification(settings, "short" if reverse else "long", [
+            r for r in records if r.load_point.get("role") == heavy
+        ], floors=point.get("input_class_floors", {}).get("long_output" if reverse else "short_answer"))
         exercised = (
             exercised
             and len(window_load) == 2
             and all(
-                v["mean_inflight"] >= 0.9 * (point["level"] - 1)
-                and v["evidenced_concurrency"] >= point["level"] - 1
+                v["mean_inflight"] >= 0.9 * v["required_concurrency"]
+                and (v["client_peak_inflight"] == 1 if reverse and v["phase"] == "baseline"
+                     else v["evidenced_concurrency"] >= v["required_concurrency"])
                 for v in window_load
             )
         )
         if status not in {"fail", "blocked"}:
-            if not evidence["input_qualification"]["long_probe"]["qualified"]:
-                status, reason = "inconclusive", "long-input probe not exercised: " + evidence["input_qualification"]["long_probe"]["reason"]
+            if not evidence["input_qualification"][heavy_key]["qualified"]:
+                status, reason = "inconclusive", ("Long-answer input not exercised: " if reverse else "long-input probe not exercised: ") + evidence["input_qualification"][heavy_key]["reason"]
+            elif reverse and (len(evidence["long_output_coverage"]["qualified_request_ids"]) < n
+                              or len(evidence["long_output_coverage"]["qualified_request_ids"])
+                              != evidence["long_output_coverage"]["background_request_count"]):
+                status, reason = "inconclusive", "Long answers need streamed output and reported output longer than the Short output cap."
             elif not all(evidence["input_qualification"][phase]["qualified"] for phase in ("baseline", "probe")):
                 status, reason = "inconclusive", "Short input not exercised in both short-stream comparison windows."
             elif not exercised or evidence["slowdown"] is None:
@@ -1520,6 +1691,8 @@ def assess_point(run, target, settings, point, records):
                     "inconclusive",
                     "Trigger or matched overlap was not exercised sufficiently in both full comparison windows.",
                 )
+            elif reverse and not evidence["work_comparison"]["qualified"]:
+                status, reason = "inconclusive", evidence["work_comparison"]["reason"]
             elif evidence["slowdown"] > settings.workloads.interference.max_slowdown:
                 if evidence["timing_quality"]["affected_request_ids"]:
                     status, reason = (
@@ -1531,7 +1704,14 @@ def assess_point(run, target, settings, point, records):
                         "fail",
                         "Short-answer completion slowdown exceeded the workload limit.",
                     )
-    code = next((g["reason_code"] for g in point["groups"] if g["status"] == status), "comparison")
+    local_failure = preparation_failure_reason(records)
+    preparation_blocks_pass = bool(local_failure and status == "pass")
+    if preparation_blocks_pass:
+        status, reason = "inconclusive", local_failure
+    code = ("not_dispatched" if preparation_blocks_pass else
+            next((g["reason_code"] for g in point["groups"] if g["status"] == status), "comparison"))
+    if point.get("window_extension_note") and not preparation_blocks_pass:
+        reason += " " + point["window_extension_note"]
     point.update(status=status, reason=reason, reason_code=code)
     bursts = {o["burst_index"]: [] for o in point.get("offers", []) if o.get("origin") == "burst"}
     for r in records:
@@ -1563,7 +1743,7 @@ def assess_point(run, target, settings, point, records):
             "completion_p50_ms": percentile(
                 [r.arrival_elapsed_ms for r in rows if r.arrival_elapsed_ms is not None], 0.5
             ),
-            "failed": sum(r.status in {"failed", "timeout"} for r in rows),
+            "failed": count_outcomes(rows)["errors"],
         }
         for origin in ("arrival", "burst")
         if (rows := [r for r in records if r.load_point.get("origin") == origin])
@@ -1577,21 +1757,21 @@ def publish_point(run, target, point):
     # Live cards use aggregate delivery evidence; the complete offered schedule
     # remains in the report rather than being repeated in every progress event.
     payload = {key: value for key, value in point.items() if key != "offers"}
+    reason = (point["reason"] if point.get("window_extension") else point.get("window_reason"))
+    reason = reason or ("dropped: all request slots busy" if point.get("local_drops") else None) or point["reason"]
     for phase in ("baseline", "probe") if point["type"] == "interference" else (None,):
         scenario = point["id"] + ("." + phase if phase else "")
         run.finish_condition(
-            target.name, scenario, reason=point.get("window_reason") or ("dropped: all request slots busy" if point.get("local_drops") else None) or point["reason"], load_point_result=payload
+            target.name, scenario, reason=reason, load_point_result=payload
         )
 
 
 async def execute(run, target, client):
     settings = run.config.load_test
-    own = dict(settings_sets(settings))
     points = test_points(settings)
     observation = {
         "points": points,
         "plan": load_time_plan(settings),
-        "migration_notes": list(run.config._migration_notes),
         "calibrations": [],
         "workload_source": "request_pack"
         if getattr(run, "pack_specs", [])
@@ -1608,11 +1788,8 @@ async def execute(run, target, client):
     if run.config.custom_fixtures:
         from giraffe.fixtures import load_custom_fixtures
 
-        run.load_custom_specs = load_custom_fixtures(
-            run.config.custom_fixtures,
-            legacy_max_output_tokens=run.config.legacy_custom_fixture_max_output_tokens,
-        )
-    calibration = {}
+        run.load_custom_specs = load_custom_fixtures(run.config.custom_fixtures)
+    cache = {}
     for point in points:
         for phase in ("baseline", "probe") if point["type"] == "interference" else (None,):
             scenario = point["id"] + ("." + phase if phase else "")
@@ -1620,7 +1797,7 @@ async def execute(run, target, client):
     cancellation = None
     reserved_checks = later_reservation(run.config)
     for index, point in enumerate(points):
-        cfg = own[point["source"]]
+        cfg = settings
         records = []
         point.update(
             cut_short=False,
@@ -1641,12 +1818,9 @@ async def execute(run, target, client):
             for s in shapes
         ):
             point["blocked"] = f"Request targets exceed known context window {context} ({source})."
-        elif point["source"] in calibration and any(v["status"] == "fail" for v in calibration[point["source"]].values()):
-            point["calibration_failure"] = next(v["reason"] for v in calibration[point["source"]].values() if v["status"] == "fail")
+        elif any(v["status"] == "fail" for v in cache.values()):
+            point["calibration_failure"] = next(v["reason"] for v in cache.values() if v["status"] == "fail")
         elif run.allowed(target.name) and cancellation is None:
-            if point["source"] not in calibration:
-                calibration[point["source"]] = {}
-            cache = calibration[point["source"]]
             if not (getattr(run, "pack_specs", []) or getattr(run, "load_custom_specs", [])):
                 for shape in shapes:
                     a, b = shape.split("_")
@@ -1658,9 +1832,7 @@ async def execute(run, target, client):
                             cancellation = exc
                             point.update(cut_short=True, window_reason=run.stop_reason(target.name) or "execution cancelled")
                             break
-                        observation["calibrations"].append(
-                            {"source": point["source"], **cache[key]}
-                        )
+                        observation["calibrations"].append(cache[key])
                 if any(v["status"] == "fail" for v in cache.values()):
                     point["calibration_failure"] = next(
                         v["reason"] for v in cache.values() if v["status"] == "fail"
@@ -1678,7 +1850,7 @@ async def execute(run, target, client):
                 }
             if cancellation is None and not point.get("calibration_failure") and not point.get("input_not_calibrated"):
                 remaining = run.remaining(target.name)
-                reserved = reserved_checks + sum((p["level"] * 2 - 1 if p["type"] == "interference" else p["level"] or 0) for p in points[index + 1:])
+                reserved = reserved_checks + sum(initial_requests(p) for p in points[index + 1:])
                 point.update(request_allowance=max(0, remaining - reserved) if remaining is not None else None, reserved_later_requests=reserved, budget_start=run.budget_counts[target.name])
                 try:
                     if point["type"] == "interference":
@@ -1729,10 +1901,9 @@ def _minimum_request_budget(run):
     fixed = [row for row in plan["rows"] if not row["id"].startswith("load_")]
     if any(row["requests_per_target"] is None for row in fixed):
         return None, "unknown_request_count"
-    settings = dict(settings_sets(run.config.load_test))
     required = sum(row["requests_per_target"] for row in fixed)
     for point in selected:
-        offers, overflow = planned_arrivals(settings[point["source"]], point)
+        offers, overflow = planned_arrivals(run.config.load_test, point)
         if overflow:
             return None, "schedule_overflow"
         required += len(offers)
@@ -1748,7 +1919,7 @@ def _result_reason(points, status):
 
 
 def _result_remediation(run, points, status):
-    if status == "pass" or run.reason == "cancelled by user":
+    if status == "pass" or run.reason == states.STOP_CANCELLED_BY_USER:
         return None
     code = _result_reason(points, status)
     if code == "budget_limited":
@@ -1798,7 +1969,7 @@ def _result_summary(run, target, points, status, settings, *, include_remedy=Tru
         "correctness": ("answer correctness below the requirement", "Correct the answers or scoring configuration recorded in the affected conditions."),
         "timing": ("response timing limit exceeded", "Reduce the offered load or adjust load_test.pass_criteria to the required service target."),
     }
-    if (run.reason == "cancelled by user" and status == "inconclusive"
+    if (run.reason == states.STOP_CANCELLED_BY_USER and status == "inconclusive"
             and code in {"run_stopped", "cancelled", "unfinished", "budget_limited", "time_limited"}):
         cause, remedy = "stopped by you", None
     else:
@@ -1806,7 +1977,19 @@ def _result_summary(run, target, points, status, settings, *, include_remedy=Tru
             "run stopped before sufficient evidence was collected",
             "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
         ))
-    if code == "budget_limited" and run.reason != "cancelled by user":
+    if code == "correctness":
+        groups = [group for point in deciding for group in point.get("groups", [])
+                  if group.get("reason_code") == "correctness"]
+        refused = sum(group.get("refused", 0) for group in groups)
+        if refused:
+            wrong = sum(group["scored"] - group["correct"] for group in groups)
+            cause += f" (model refusals accounted for {refused} of {wrong} wrong answers)"
+            remedy = (
+                "Rerun with response retention enabled to inspect the model's refusal messages."
+                if run.config.retention == "none"
+                else "Review the recorded responses in the affected conditions for the model's refusal messages."
+            )
+    if code == "budget_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
         minimum, unknown = _minimum_request_budget(run)
         if unknown == "schedule_overflow":
             remedy = ("Reduce load_test.patterns.rates or load_test.schedule.duration_seconds "
@@ -1815,16 +1998,15 @@ def _result_summary(run, target, points, status, settings, *, include_remedy=Tru
             remedy = f"Raise --max-requests (max_requests) to at least {minimum} or select fewer rates."
         else:
             explanation = ("Duration-based workloads send as many requests as the server can answer"
-                           if unknown == "duration_based" else "The selected workloads have no fixed request count")
+                           if unknown == "duration_based" else "The selected workloads have no known planned request count")
             remedy = (explanation + ", so bound this run with --max-duration (max_duration_seconds) and "
                       "--no-max-requests (max_requests: null), or select fewer rates.")
-    elif code == "time_limited" and run.reason != "cancelled by user":
+    elif code == "time_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
         from .runner import _deadline_guidance
         remedy = _deadline_guidance(run.config)
-    measure_only = any(own.pass_criteria.max_first_answer_ms is None and own.pass_criteria.max_completion_ms is None
-                       for own in settings.values())
+    measure_only = settings.pass_criteria.max_first_answer_ms is None and settings.pass_criteria.max_completion_ms is None
     unscored = any(group.get("unscored", 0) for p in points for group in p.get("groups", []))
-    if status == "inconclusive" and run.reason != "cancelled by user" and (measure_only or unscored):
+    if status == "inconclusive" and run.reason != states.STOP_CANCELLED_BY_USER and (measure_only or unscored):
         additions = []
         if measure_only:
             additions.append("set load_test.pass_criteria.max_first_answer_ms or load_test.pass_criteria.max_completion_ms in --config")
@@ -1841,10 +2023,9 @@ def result(run, target):
     if observation is None:
         observation = {
             "points": test_points(run.config.load_test),
-            "migration_notes": list(run.config._migration_notes),
             "plan": load_time_plan(run.config.load_test),
         }
-    settings = dict(settings_sets(run.config.load_test))
+    settings = run.config.load_test
     for point in observation["points"]:
         # Recompute after deferred AI judgments, retaining inference measurements.
         rows = [
@@ -1861,14 +2042,13 @@ def result(run, target):
                 delivered_window_seconds=point.get("delivered_window_seconds", 0),
                 observation_seconds=point.get("observation_seconds", 0),
             )
-        assess_point(run, target, settings[point["source"]], point, rows)
+        assess_point(run, target, settings, point, rows)
         publish_point(run, target, point)
     accepted = {}
     for point in observation["points"]:
         if point["status"] != "pass" or point["pattern"] == "interference":
             continue
         key = (
-            point["source"],
             point["type"],
             point["workload"],
             point["pattern"],
@@ -1879,7 +2059,6 @@ def result(run, target):
             row = accepted.setdefault(
                 key,
                 {
-                    "source": point["source"],
                     "workload": point["workload"],
                     "type": point["type"],
                     "pattern": point["pattern"],
@@ -1895,6 +2074,9 @@ def result(run, target):
     observation["highest_accepted"] = list(accepted.values())
     status = aggregate([p["status"] for p in observation["points"]])
     summary = _result_summary(run, target, observation["points"], status, settings)
+    for point in observation["points"]:
+        if point.get("window_extension_note"):
+            summary += " " + point["window_extension_note"]
     deciding = [p for p in observation["points"] if p["status"] == status]
     observation["reason_code"] = Counter(p.get("reason_code") for p in deciding).most_common(1)[0][0] if deciding else None
     return CheckResult(

@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from giraffe.latency import load_observations
-from giraffe.load_test import admission_limit, settings_sets
+from giraffe.load_test import admission_limit
 from giraffe.load_test import test_points as points
 from giraffe.models import RunConfig, RunReport
 from giraffe.planning import request_plan
@@ -34,10 +34,10 @@ def config():
     )
 
 
-def save(root, cfg=None, *, age=0, folder="previous", sent=4, source="primary"):
+def save(root, cfg=None, *, age=0, folder="previous", sent=4):
     cfg = cfg or config()
     timestamp = (datetime.now(timezone.utc) - timedelta(days=age)).isoformat()
-    point = next(point for point in points(cfg.load_test) if point["source"] == source)
+    point = points(cfg.load_test)[0]
     point["groups"] = [
         {
             "shape": "short_short",
@@ -161,9 +161,8 @@ def test_proxy_route_change_does_not_reuse_persisted_history(tmp_path, saved_pro
     (None, [1, 100], [1, 50, 100], (100, 100), "warning"),
     (4, [1], [1, 100], (4, 4), "warning"),
 ])
-@pytest.mark.parametrize("source", ["primary", "legacy_0_arrivals"])
 def test_rate_list_reuses_history_only_with_same_admission_limit(
-    tmp_path, concurrency, before_rates, after_rates, limits, status, source,
+    tmp_path, concurrency, before_rates, after_rates, limits, status,
 ):
     values = config().model_dump(mode="json")
     values["concurrency"] = concurrency
@@ -172,21 +171,17 @@ def test_rate_list_reuses_history_only_with_same_admission_limit(
     settings["patterns"]["poisson"]["enabled"] = True
     settings["patterns"]["rates"] = before_rates
     settings["request_timeout_seconds"] = 1
-    if source != "primary":
-        settings.pop("migrated_tests")
-        values["load_test"] = config().load_test.model_dump(mode="json")
-        values["load_test"]["migrated_tests"] = [{"source": "arrivals", "settings": settings}]
     previous = RunConfig.model_validate(values)
-    save(tmp_path, previous, source=source)
-    point_id = next(point["id"] for point in points(previous.load_test) if point["source"] == source)
+    save(tmp_path, previous)
+    point_id = points(previous.load_test)[0]["id"]
     old_row = next(row for row in plan(tmp_path, previous)["arrival_history"]
                    if row["point_id"] == point_id)
     assert old_row["status"] == "warning"
 
     settings["patterns"]["rates"] = after_rates
     current = RunConfig.model_validate(values)
-    assert (admission_limit(previous, dict(settings_sets(previous.load_test))[source]),
-            admission_limit(current, dict(settings_sets(current.load_test))[source])) == limits
+    assert (admission_limit(previous, previous.load_test),
+            admission_limit(current, current.load_test)) == limits
     row = next(row for row in plan(tmp_path, current)["arrival_history"] if row["point_id"] == point_id)
     assert row["status"] == status
     if status == "warning":
@@ -245,7 +240,7 @@ def test_cli_preview_exposes_same_advisory(tmp_path, capsys):
 def test_arrival_evidence_links_source_run_and_escapes_text():
     from tests.test_ux_setup import run_browser_logic
     run_browser_logic(r"""
-const html=renderArrivalHistory({arrival_history:[{message:'<private>',run_id:'saved/run'}]});
+const html=renderArrivalHistory({arrival_history:[{status:'observed',message:'<private>',run_id:'saved/run'}]});
 assert.ok(html.includes('&lt;private&gt;'));
 assert.ok(html.includes('#runs/saved%2Frun'));
 assert.ok(!html.includes('<private>'));

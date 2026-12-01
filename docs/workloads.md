@@ -5,10 +5,8 @@
 The public catalog has 16 checks. **Load test** combines the former concurrency,
 capacity and arrival checks. Workloads share configured run-wide request, duration
 and concurrency ceilings; Load test has its own token profile and request timeout.
-The [expanded example](../examples/workloads.yaml) includes legacy load settings
-that are migrated on import. Review its migration notes and effective settings
-before running it, or use the current schema below. Match settings to your server
-and acceptance limits.
+Review the [expanded example](../examples/workloads.yaml) and its effective settings
+before running it. Match settings to your server and acceptance limits.
 
 Built-in known-answer fixtures (correctness, JSON, context, short and traffic)
 request temperature zero only when neither `request_options` nor the case options supply a temperature.
@@ -78,6 +76,45 @@ does not increase that budget. AI evaluator calls use separate limits.
 Use `--simultaneous-limit` and `--default-concurrency` to set the two CLI controls
 independently.
 
+### Which requests count
+
+`max_requests` limits inference requests charged across all targets. Reports expose
+`observations.request_counts` with totals and the same counts under `targets`:
+
+- `sent`: inference requests sent to the endpoint (including attempts that failed
+  to connect), after local preparation succeeds; includes charged and exempt traffic.
+- `budget_counted`: requests charged toward the limit, net of refunds; scheduled
+  offers can use budget without being sent to the endpoint.
+- `budget_counted_unsent`: charged offers not sent to the endpoint, including
+  pending reservations and dropped offers without a refund; the report adds
+  “counted but not sent” when this count is nonzero.
+- `budget_exempt`: sent inference requests outside the limit, grouped in
+  `budget_exempt_by_reason` as `preflight` (the connection preflight) or
+  `restart_readiness` (the readiness probe after a cold-start restart).
+- `saved_observations`: measurement records present in the written report.json
+  `requests` list, excluding the `readiness` and `performance_evidence_probe` setup
+  probes. `evidence_dropped_count` covers journal drops; a record dropped from
+  evidence.jsonl still counts here if retained in report.json.
+- `complete`: true for a normally finalized run; false for a recovered run whose
+  counts may be incomplete.
+- `available`: true when request counters are available; false for a recovered
+  journal without a request-count snapshot.
+
+GET-only model discovery and health polls are not inference requests. Judge
+(AI evaluation) traffic and the web UI’s separate **Test connection** action are
+not part of a run’s counts, even when they use the same endpoint. The optional
+performance-evidence probe is charged, but is not a saved observation.
+
+Available counts reconcile as `sent = budget_counted - budget_counted_unsent +
+budget_exempt`. Recovery uses one consistent snapshot, including in-flight requests,
+and labels the counts “recovered; may be incomplete”. If no snapshot was journaled,
+the report says “counts unavailable for this recovered run” and shows only the saved
+observation count.
+
+The planner's `known_total` is the number of known planned requests: charged
+requests it can count in advance across all targets. It excludes exempt probes,
+the optional performance-evidence reserve and adaptive traffic.
+
 ## Load test
 
 Select `checks: [load]` and configure `load_test`. Workload selection and traffic
@@ -120,13 +157,53 @@ The four `load_test.workloads` options are:
 - `mixed`: seeded request-frequency choices from at least two selected shapes,
   with equal shares or positive custom shares totaling 100%. Reports retain the
   requested and observed mix.
-- `interference`: replenished short streams compared across a full baseline window
-  and a full long-input probe window (2D per eligible concurrency level). Probes
-  wait for streaming to start or for five chunks, according to `trigger`.
+- `interference`: short-answer performance compared across a full short-only baseline
+  window and a full interference window (2D per eligible concurrency level).
+  The default `mode: long_input_during_short` introduces long inputs after short
+  answers start streaming. `mode: short_during_long` sends short requests after
+  long answers start streaming. `trigger` selects `streaming_started` or
+  `after_five_chunks` for the active answers in either mode.
 - `stress`: selected `long_short`, `short_long` or `long_long` cases. Long-output
   coverage requires `ceil(profile.long.output_tokens × min_output_percent / 100)`
   tokens in every valid response: 80% of the default 512-token cap is 410.
   Coverage alone never passes; early endings leave coverage inconclusive.
+
+To measure how an active long answer affects a new short request, use this
+interference-only configuration alongside your endpoint settings:
+
+```yaml
+checks: [load]
+stream: true
+concurrency: 2
+load_test:
+  workloads:
+    combinations:
+      enabled: false
+    interference:
+      enabled: true
+      mode: short_during_long
+      trigger: streaming_started
+      max_slowdown: 1.5
+  patterns:
+    concurrent:
+      levels: [2]
+    constant:
+      enabled: false
+```
+
+This mode uses short inputs requesting long outputs, then sends short-input,
+short-output probes while those answers are still active. The report compares
+the short requests' first-answer and completion times with the same short work
+running alone. If the server queues a short request until the long answer ends,
+that wait remains part of its measured delay. Only dispatch must occur during
+the long stream; the two answers do not need to stream simultaneously. Long-answer
+coverage requires endpoint-reported output tokens above `profile.short.output_tokens`;
+the Long output setting remains a cap. Missing streaming progress, early completion
+or insufficient measured long-output coverage can leave the comparison inconclusive.
+
+For saved questions, budgets at or below `profile.short.output_tokens` select
+short baseline/probe work; larger budgets select the long background. If either
+role has no eligible saved question, the comparison remains inconclusive.
 
 The shared `profile` defaults to input token targets 128/512/2048 and output caps
 64/256/512 for Short/Medium/Long. New profiles require strictly increasing sizes.
@@ -158,6 +235,17 @@ and any run deadline. Drained requests remain in the evidence. A truncated sendi
 window or incomplete delivery is inconclusive unless observed endpoint failures
 already establish failure. Stopping or reaching a run limit preserves partial results.
 
+During a run, Giraffe warns when at least three ordinary requests and at least 20%
+of finished ordinary requests for one target and timeout setting hit their request
+timeout. It counts requests that started answering, produced reasoning only, or
+received no output; readiness requests, evidence probes and intentional timeout
+tests are excluded. Nothing changes automatically. To allow more time, stop and
+rerun with a higher `request_timeout_seconds` (`--request-timeout`) for an inherited
+run timeout, `test_options.<check>.request_timeout_seconds` for a per-check override,
+or `load_test.request_timeout_seconds` for Load test. Equal deadlines can share a warning, which
+names all settings involved. An explicit custom-fixture timeout is changed in the
+named fixture file's `request_timeout_seconds` field; the run timeout does not override it.
+
 `pass_criteria` applies first-answer, completion, optional stream-pause and generation
 speed limits to individual responses, not p95. Defaults are 2,000 ms first answer,
 30,000 ms completion, 0% errors, 100% correct scored answers and five valid responses
@@ -183,22 +271,71 @@ p95 is effectively the maximum. JSON stores request `load_point` metadata and th
 Load test check's `metrics.points`, with per-shape result groups. Highest accepted
 concurrency/rate means the highest passing setting tested, not an absolute capacity limit.
 
-Legacy `concurrent_load`, `concurrent_workloads`, `buckets`, capacity and arrival
-settings are migration input. Independent legacy schedules remain separate sequential
-tests in `load_test.migrated_tests`; rates and durations are not blended. Old p95 limits
-are not converted into per-response limits. Review migration notes for retained,
-dropped or changed settings. The CLI prints notes and the web returns `migration_notes`;
-saved manifests can retain them as `config_migration_notes`. Normalized exports use
-the current schema. Old reports still render, but comparisons across incompatible
-formats are inconclusive.
+The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed` and
+`token_stress` check ids and the `concurrent_load`, `concurrent_workloads`, `buckets`,
+`traffic` and `arrivals` blocks are no longer accepted; validation names the
+`load_test` replacement.
 
 ## Your own questions
 
 [`examples/request-pack.json`](../examples/request-pack.json) is a complete run
 configuration with embedded cases, expected answers and deterministic scorers.
 Edit its target URL and model, then run it with
-`giraffe run --config examples/request-pack.json --html`. Its `request_pack`
+`giraffe run --config examples/request-pack.json`. Its `request_pack`
 object can also be extracted as a standalone dataset for `--request-pack`.
+
+### Replay saved prompts against vLLM
+
+Edit the endpoint and model in `examples/vllm.yaml` first, then save your prompts
+as `prompts.json`:
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "summarize-update",
+      "messages": [
+        {"role": "user", "content": "Summarize this update in one sentence: The search index rebuild finished overnight, and median query latency fell from 120 ms to 80 ms."}
+      ],
+      "scorer": "none",
+      "max_tokens": 64,
+      "options": {"temperature": 0}
+    },
+    {
+      "fixture_id": "explain-cache",
+      "messages": [
+        {"role": "user", "content": "Explain when a small web service should invalidate its cached product prices."}
+      ],
+      "scorer": "none",
+      "options": {"temperature": 0}
+    }
+  ]
+}
+```
+
+Per-case `max_tokens` overrides `--max-output-tokens`, so the first prompt allows
+64 output tokens and the second uses 256. `--output` must name a new or empty
+directory because Giraffe never overwrites a run;
+`--retention all` keeps successful replies that other retention settings may drop.
+
+```sh
+giraffe run --config examples/vllm.yaml --request-pack prompts.json --checks correctness --max-output-tokens 256 --retention all --output runs/replay
+```
+
+With `scorer: none`, correctness is `inconclusive` and exit code 2 is expected;
+replies and token counts are still saved. Filter on `pack_control` to export one
+reply per saved prompt with `id` matching its `fixture_id` in `prompts.json`,
+since the loaded pass repeats prompts:
+
+```sh
+jq -c '.requests[] | select(.scenario == "pack_control") | {id: .workload.case_id, reply: .output, completion_tokens, finish_reason, status, valid, error}' runs/replay/report.json
+```
+
+Use a reply only when `status` is `completed` and `valid` is `true`; otherwise
+`error` explains the failure (for example `HTTP 503` or a stream that ended early),
+and `reply`, `completion_tokens` and `finish_reason` may be empty or partial.
+A `finish_reason` of `"length"` means the reply hit its token limit.
 
 Judge scoring requires an explicit evaluator endpoint in `judging.judges` and a
 `judge` case with an expected answer and rubric. Evaluator calls have separate
@@ -221,7 +358,11 @@ stream-gap sanity default. The first-output sanity bound applies only to the
 First-output and generation checks use ordinary serial requests; loaded timing
 belongs to the corresponding load check. Serving excludes sustained recovery traffic.
 Other stress traffic exempts timeouts and intentional cancellations, but non-timeout
-HTTP and protocol failures still enter serving checks and `stop_after_errors`.
+HTTP and protocol failures still enter serving checks and `stop_after_errors`. HTTP 429 responses
+are tracked separately. Giraffe pauses ordinary dispatch to that target for `Retry-After` (one second
+if missing or invalid). It skips scheduled offers during the pause and does not replay rejected requests.
+Consecutive 429s on ordinary requests stop the run with a rate-limit reason when they reach
+`stop_after_errors`.
 Recognized context-length rejections are excluded from serving errors; the context
 check applies the size-evidence rule described above. ConnectTimeout and ConnectError
 are transport failures for access; a response timeout remains a
@@ -242,7 +383,7 @@ its next request as soon as its previous one completes, within the shared ceilin
 This parallelism comes from `test_options.recovery.concurrency` or
 `default_concurrency`, bounded by the run's Simultaneous limit. Here, `concurrency`
 in the completion formula means that effective worker count.
-Sustained traffic reserves planned fixed requests of later checks plus post-load
+Sustained traffic reserves known planned requests of later checks plus post-load
 probes. A half-remaining-quota cap applies only when later checks are selected.
 The phase completes when its duration elapses with observed configured concurrency,
 or its allowance is consumed after at least `max(min_samples, concurrency * 2)`
@@ -267,6 +408,7 @@ to catch a large slowdown that remains inside an absolute limit. An
 absolute-only pass states both measured probe/baseline ratios and that no ratio
 limit was configured. With no timing limit or ratio, recovery concludes from
 correctness and error rate, and reports timing as an observation.
+Request error denominators follow [Request outcomes](states.md#request-outcomes), with the documented module additions.
 
 Cancellation uses `test_options.cancellation.cancel_after_chunks` (default 5) to
 interrupt an active generation stream after that many nonempty content or reasoning
@@ -392,9 +534,28 @@ generation pace, while their saved timing and total usage remain readable.
 | `forced_tool_diagnostic` | Optional forced-selection probe when tool calling is selected | Diagnostic results appear separately. Forced success cannot establish automatic selection; forced failures do not independently fail automatic capability. |
 
 Conversation fixtures, modes, generation options, schedules and seeds contribute
-to the workload fixture hash in the manifest, together with a hash of the loaded
-workload generator source. Source changes conservatively prevent like-for-like
-baseline comparison even when settings stay the same. Live histories may change input
+to the workload fixture hash in the manifest, together with explicit versions in
+`src/giraffe/workload_versions.py`. The keys are `prefix`, `consistency`, `tools`,
+`fixed_sessions`, `session_plan`, `multi_user`, `gateway_access`, `gateway_policy`,
+`scale_down`, `load_test`, `logprob` and `tool_conversations`. Bump the relevant
+version when server-visible requests or schedules change; source formatting does
+not affect identity. Each request builder has its own key. `prefix` covers Prefix
+requests; `consistency` covers ordinary Answer consistency, while its logprob path
+uses only `logprob`. `tools` covers single-response tool requests, including forced
+diagnostics; conversation-only tool checks use only `tool_conversations`.
+`multi_user` covers population assignment, execution windows and ordered arrival
+(and burst/recovery) offers, plus generated per-user requests. Every selected
+Multi-user run includes it, including conversations that share the population
+and window planner and also use the session builders. `load_test` guards both
+final requests and dispatch arrival schedules across independent settings sources.
+Core built-in fixtures have their own `builtin_sha256`; no shared `generator` key
+is needed. Full and shared identities use the same consumer rule.
+`fixed_sessions` covers name-recall prompts in Sessions and Multi-user conversations
+with `profile: correctness`, including both fixed and live history modes.
+`session_plan` covers performance Sessions, sampled correctness Sessions, and all
+Multi-user conversations, including configurations without sampling. Standalone
+correctness Sessions without sampling bypass the planner and omit its key.
+Live histories may change input
 work across runs: comparison checks observed input lengths and request hashes and
 marks affected timing/rates inconclusive rather than claiming identical inputs.
 Optional `consistency.logprobs` collects and compares content token probabilities
@@ -416,11 +577,8 @@ limits remain inconclusive; observed task/protocol failures remain failures.
 Fixed-only session plans count character-admitted turns exactly. Live plans remain
 bounded because actual final-answer lengths determine later history admission.
 
-Current arrival settings belong under `load_test.patterns`. The former
-`arrivals.max_pending` and `arrivals.max_client_wait_ms` controls are legacy migration
-inputs, not controls for the current Load test scheduler. Inspect migration notes
-when importing them. The current report exposes dispatch delay and incomplete
-delivery separately from endpoint response errors.
+Arrival settings belong under `load_test.patterns`. The report exposes dispatch
+delay and incomplete delivery separately from endpoint response errors.
 
 Shared-prefix repeats run back to back, followed by a separate independent-control
 block so single-slot caches can retain the shared prefix. The default shared
@@ -440,10 +598,6 @@ only a majority of the planned repeats missing reuse fails ("no prefix reuse
 observed"). At least `min_samples` reuses are required to pass. Timing improvement
 alone cannot pass.
 
-Former bucket/scenario configurations migrate into Load test. Use its token profile,
-per-response criteria and occupancy/streamed-overlap evidence described above;
-old character-span and per-request bucket-overlap rules do not describe current runs.
-
 ### Sampled conversation traffic
 
 Choose **Fixed** or **Dynamic** under **Pause between turns** to use one delay or
@@ -462,7 +616,7 @@ download folder, run:
 
 ```sh
 giraffe validate --config session-distributions.yaml
-giraffe run --config session-distributions.yaml --output runs/sessions --html
+giraffe run --config session-distributions.yaml --output runs/sessions
 ```
 
 The example lives in the repository; pip does not copy it into your working
@@ -518,8 +672,7 @@ load groups at each level, matching the request plan.
 Consistency defaults to five repetitions. Sessions default to five conversations
 per mode, with at most two active at once before applying a run ceiling. Prefix
 repeats default to six (first use plus five measured reuses). Load test uses timed
-sending windows and a per-group `min_valid_responses` requirement; legacy
-per-cell sample counts and mixed-pair counts do not control current Load tests.
+sending windows and a per-group `min_valid_responses` requirement.
 Planning warns when a count-based workload is below `limits.min_samples`.
 Budgets, missing shape evidence and inadequate overlap can still prevent a verdict.
 
@@ -677,7 +830,12 @@ Arbitrary environment dumps and unknown top-level configuration fields are exclu
 
 Discovery is optional and read-only: `discovery: ollama` reads `/api/version` and
 `/api/show`, with optional `/api/tags` and `/api/ps` for matching model digests and
-active context length; `discovery: vllm` reads `/version`. Served model identifiers also come
+active context length; `discovery: vllm` reads `/version`, and optionally `/v1/models`
+for the served model's `max_model_len` (context window). Before a run (CLI
+`giraffe run` preflight, UI Connect), Giraffe reads the context window from
+`/v1/models` (vLLM, SGLang) or the configured discovery route and uses it to plan
+the Load test; LMDeploy and TensorRT-LLM do not report one, so set it in
+`deployment.serving.context_limit`. Served model identifiers also come
 from inference responses. A separately configured `collector_url` can return an
 allowlisted JSON export with `scope` and `collected_at`. A collector never inherits
 inference credentials. Use an accessible read-only export, not a privileged agent
@@ -718,17 +876,55 @@ max_requests: 32
 The declaration belongs in the target configuration, not the imported metadata
 file. Existing string declarations remain valid. A list must contain 1–256
 nonempty strings, each at most 8,192 characters. Paths match complete deployment
-diff field names exactly; they do not expand wildcards, prefixes or nested keys.
+diff field names exactly; they do not expand wildcards, prefixes or arbitrary nested keys.
 Other observed additions, removals or changes still mark the experiment as
 confounded. For example, changed `extension.arm`, `extension.note` or
 `extension.status` fields remain confounders unless explicitly declared.
 
-Declarations apply to whole recorded fields: `serving.launch_arguments` includes
-all recorded launch arguments, so additional flag changes within that field are
-not distinguished. Inspect the complete diff before grouping fields. The report
-retains all differences, unknown fields and continuity qualifications; grouping
-is the user's declaration of intent, not verification that only one setting
-changed. Differences are context, not causality, and a non-confounded comparison
+For an individual launch setting, use one of these explicit selectors instead of
+declaring the whole command:
+
+| Intended setting selector | Equivalent metadata field |
+| --- | --- |
+| `serving.launch_arguments.--speculative-config` | `extension.requested_speculative_config` |
+| `serving.launch_arguments.--max-num-seqs` | `serving.max_num_seqs` |
+| `serving.launch_arguments.--max-num-batched-tokens` | `serving.max_num_batched_tokens` |
+
+For example, `intended_change: serving.launch_arguments.--speculative-config`
+declares the speculative-decoding switch. A simultaneous change from
+`--max-num-seqs 16` to `--max-num-seqs 32`, or another added/removed option, is
+shown separately and confounds that comparison. A list can combine individual
+selectors with other exact field paths. Equivalent metadata is covered only when
+the baseline and current values match the corresponding launch setting and their
+evidence context has not changed.
+
+Individual comparison supports bounded `vllm serve MODEL ...` argument lists or
+quoted command strings, with `--flag value` and `--flag=value` forms. The supported
+speculative JSON representation contains only `method` (`eagle`, `eagle3`,
+`ngram`, `mtp` or `draft_model`) and a positive integer `num_speculative_tokens`.
+The equivalent extension metadata can use `k` instead of `num_speculative_tokens`.
+Other speculative representations, including values containing model paths or
+unknown keys, remain redacted and unverified. No commands are executed.
+See [vLLM's speculative-decoding configuration](https://docs.vllm.ai/en/stable/features/speculative_decoding/)
+for the runtime's full configuration; Giraffe's comparison covers the bounded
+subset above, not runtime defaults or resolved server state.
+
+Duplicate or competing flags, unknown options, redacted/unsupported values, configuration-file
+merging and changed relative argument order make the individual comparison
+unverified. In particular, `launch_command` imports redact the positional model
+operand, so its equivalence remains unverified even when the supported option
+values match. A redacted value does not establish a separate setting change;
+observable option additions/removals and supported additional changes are still
+shown. The JSON
+`launch_comparison` records the status, setting changes, evidence source and
+warnings; the app, HTML and CLI display them beside the comparison.
+
+Existing whole-field declarations keep their meaning: `serving.launch_arguments`
+accepts all recorded arguments. Reports explicitly warn that additional changes
+within that field are not checked separately, including when viewing older
+reports. Grouping declares intent; it does not verify that only one setting
+changed. All field differences, unknowns and continuity qualifications remain
+available. Differences are context, not causality, and a non-confounded comparison
 does not establish a performance effect.
 
 ## Serving statistics
@@ -743,9 +939,10 @@ endpoints, even on the same origin. Collection failure does not prevent endpoint
 tests or change their correctness/performance outcomes.
 
 With the default `metrics_profile: unknown`, Giraffe detects a profile only when
-published exact metric names identify one supported contract unambiguously.
+published exact metric names or the MTPLX JSON envelope identify one supported
+contract unambiguously.
 An explicit `targets[].metrics_profile` overrides detection. Profiles map exact
-metric names and units:
+metric names, JSON fields and units:
 
 - `vllm-v1`: vLLM 0.30.0 V1 metric names for KV-cache fraction, running/waiting
   requests, preemption count, prefix hits/queries, server TTFT sum/count and optional
@@ -754,6 +951,22 @@ metric names and units:
   qualify the recorded runtime/version before interpreting it as supported.
 - `sglang`, `llamacpp`, `lmdeploy` and `tgi`: runtime-specific Prometheus metric
   contracts; available families depend on the runtime and exporter.
+- `mtplx`: [MTPLX 2.12.3 JSON `/metrics`](https://mtplx.ai/docs/api/#health-and-metrics).
+  **Server observations** shows the final scrape's latest completed request TTFT
+  and duration (seconds), decode/prefill rates (tokens/s), and prompt, completion
+  and cached token counts. These are individual request values, never cumulative
+  counters, run throughput or run-window averages. Repeated polls and `recent`
+  records are not accumulated. The latest request may predate the run and is not
+  linked to the selected requests. Missing fields remain unavailable; missing
+  or null completion timestamps leave source freshness unknown. Supplied timestamps
+  must be valid nonnegative finite numbers that can be represented in milliseconds;
+  invalid timestamps leave completed-request measurements unavailable. Valid timestamps
+  use `metrics_max_age_seconds`. A valid idle envelope (`latest: null`) keeps polling.
+  Safe boolean outcome flags are retained; failed, cancelled or malformed-outcome
+  receipts leave completed-request measurements unavailable rather than presenting
+  partial-stream rates as completed-request decode rates.
+  Live scheduler counts, KV occupancy, GPU memory and cumulative/histogram metrics
+  remain unsupported. Request text, previews and request/session IDs are not saved.
 - `ollama` and `tensorrt-llm`: no serving Prometheus counter mapping is assumed.
   Native APIs can supply deployment information, but do not establish scheduler
   or KV-cache counter coverage at `/metrics`.
@@ -1051,7 +1264,7 @@ between observations. This is one endpoint’s inventory, not proof about every 
 The opt-in **Multi-user** check keeps a stable simulated user across repeated independent requests or fresh conversations. Start with [multi-user.yaml](../examples/multi-user.yaml):
 
 ```sh
-giraffe run --config examples/multi-user.yaml --output runs/multi-user --html
+giraffe run --config examples/multi-user.yaml --output runs/multi-user
 ```
 
 Set the endpoint and model first. All simulated users share its optional `api_key_env`; these are workload identities, not separate credentials. Select repeated work, noisy neighbors, cancellation, arrivals or recovery with `multi_user.scenarios`.
@@ -1097,7 +1310,7 @@ Each user alternates the selected modes across fresh conversations. Fixed histor
 
 A failed, cancelled or truncated turn stops its conversation without a substitute answer. Truncated conversation output counts as partial output and a request error; it cannot qualify as valid delivered work. The user can then start a fresh conversation, subject to the shared budgets and stop rules. If no turn can be dispatched (for example, its first prompt exceeds the history admission ceiling), that user stops instead of repeatedly attempting the same impossible history. Every conversation has a distinct ID and request/turn links under the same user. Conversation summaries and links survive response retention. Copied live assistant replies are omitted from saved request inputs unless `retention: all`; bodies kept by `retention: failures` remain attached to their original requests. Existing Sessions counts and concurrency semantics remain unchanged.
 
-Reproduction and baseline identity include fairness criteria, comparability tolerance, conversation settings and generator sources. Changed work or window policies cannot pass a baseline comparison. Live history can vary between runs; actual shape and hash evidence remain authoritative.
+Reproduction and baseline identity include fairness criteria, comparability tolerance, conversation settings and selected workload versions. Changed work or window policies cannot pass a baseline comparison. Live history can vary between runs; actual shape and hash evidence remain authoritative.
 
 ### Matched noisy neighbors
 

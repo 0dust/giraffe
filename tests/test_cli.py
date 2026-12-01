@@ -1,3 +1,4 @@
+import asyncio
 import json
 import io
 from pathlib import Path
@@ -108,16 +109,84 @@ def test_run_duration_must_be_finite(capsys):
     assert "finite" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("arguments,output_format", [
+    (["ui", "--no-browser"], "text"),
+    (["web", "--no-browser"], "text"),
+    (["run", "--url", "http://localhost/v1", "--model", "tiny"], "text"),
+    (["run", "--output-format", "json"], "json"),
+    (["cold-start", "--restart", "local"], "text"),
+    (["cold-start", "--restart", "local", "--json"], "json"),
+    (["try-example", "--config", "unused.yaml", "--case", "one", "--target", "local"], "text"),
+    (["try-example", "--config", "unused.yaml", "--case", "one", "--target", "local",
+      "--output-format=json"], "json"),
+])
+def test_native_windows_rejects_workload_commands_before_side_effects(
+    arguments, output_format, tmp_path, monkeypatch, capsys,
+):
+    from types import SimpleNamespace
+    import giraffe.cli as cli
+
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(**{**vars(cli.sys), "platform": "win32"}))
+    monkeypatch.chdir(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unsupported command reached configuration or socket setup")
+
+    monkeypatch.setattr(cli, "configuration", forbidden)
+    monkeypatch.setattr(cli, "load_configuration", forbidden)
+    monkeypatch.setattr(cli, "socket", SimpleNamespace(**{**vars(cli.socket), "socket": forbidden}))
+    assert main(arguments) == 4
+    captured = capsys.readouterr()
+    message = "Native Windows is not supported; use WSL2 or Docker."
+    if output_format == "json":
+        assert json.loads(captured.out) == {
+            "kind": arguments[0], "outcome": "error", "exit_code": 4,
+            "errors": [{"loc": [], "message": message, "type": "unsupported_platform"}],
+        }
+        assert not captured.err
+    else:
+        assert captured.err == f"giraffe: {message}\n"
+        assert not captured.out
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("arguments", [["--help"], ["--version"], ["ui", "--help"], ["run", "--help"]])
+def test_native_windows_keeps_help_and_version_available(arguments, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import giraffe.cli as cli
+
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(**{**vars(cli.sys), "platform": "win32"}))
+    with pytest.raises(SystemExit) as error:
+        main(arguments)
+    assert error.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out and not captured.err
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_supported_platforms_reach_run_configuration(platform, monkeypatch):
+    from types import SimpleNamespace
+    import giraffe.cli as cli
+
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(**{**vars(cli.sys), "platform": platform}))
+
+    def prepared(*args, **kwargs):
+        raise RuntimeError("normal run preparation")
+
+    monkeypatch.setattr(cli, "configuration", prepared)
+    with pytest.raises(RuntimeError, match="normal run preparation"):
+        main(["run", "--url", "http://localhost/v1", "--model", "tiny"])
+
+
 def test_ui_rejects_invalid_port_before_starting_server(capsys):
     assert main(["ui", "--port", "0"]) == 4
     assert "Port must be" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("command", ["ui", "web"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
-    tmp_path, monkeypatch, capsys, legacy, command, interrupted,
+    tmp_path, monkeypatch, capsys, command, interrupted,
 ):
     import uvicorn
     import giraffe.web
@@ -125,7 +194,7 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
     config = tmp_path / "ui.yaml"
     config.write_text(json.dumps({"targets": [{"name": "local", "url": "http://localhost",
                                              "model": "tiny", "restart_command": ["false"]}],
-                                  "restart_target": "local", **({"checks": ["buckets"], "buckets": {"samples_per_bucket": 7}} if legacy else {"config_version": 2})}))
+                                  "restart_target": "local", "config_version": 2}))
     captured = {}
 
     def create_app(**kwargs):
@@ -172,14 +241,16 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
     assert not output.err
     assert captured["defaults"]["restart_target"] is None
     assert captured["defaults"]["targets"][0]["restart_command"] == ["false"]
-    if legacy:
-        assert any("samples_per_bucket=7" in note for note in captured["migration_notes"])
-    else:
-        assert captured["migration_notes"] == []
+    assert captured["migration_notes"] == []
 
 
-def test_describe_has_full_authoritative_schema_without_traffic(monkeypatch, capsys):
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_describe_has_full_authoritative_schema_without_traffic(platform, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import giraffe.cli as cli
     from giraffe.capabilities import capabilities
+
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(**{**vars(cli.sys), "platform": platform}))
 
     def forbidden(*args, **kwargs):
         pytest.fail("Discovery must not run inference")
@@ -198,6 +269,15 @@ def test_describe_has_full_authoritative_schema_without_traffic(monkeypatch, cap
     assert len(result["checks"]) == 20
     assert any(check["id"] == "scale_down" for check in result["checks"])
     assert "runtime availability" in result["validation_note"]
+
+
+def test_describe_includes_state_exit_codes(capsys):
+    from giraffe import states
+
+    assert main(["describe"]) == 0
+    assert json.loads(capsys.readouterr().out)["states"]["exit_codes"] == {
+        **states.EXIT_CODES, "cancelled": states.EXIT_CODE_CANCELLED,
+        "usage_error": states.EXIT_CODE_USAGE, "default": states.EXIT_CODE_DEFAULT}
 
 
 def test_validate_stdin_normalizes_config_without_side_effects(monkeypatch, capsys, tmp_path):
@@ -272,9 +352,8 @@ def test_run_json_outcome_has_saved_report_paths_and_preserves_exit_code(
     assert result["kind"] == command and result["outcome"] == outcome and result["exit_code"] == exit_code
     assert result["run_id"] == "machine-run"
     assert json.loads(Path(result["report_paths"]["json"]).read_text())["run_id"] == "machine-run"
-    assert result["report_paths"]["html"] is None
-    assert not (tmp_path / "report.html").exists()
-    assert "Giraffe:" in captured.err
+    assert Path(result["report_paths"]["html"]).name == "report.html"
+    assert "Giraffe · tiny at http://localhost" in captured.err
     assert captured_config[0].restart_target == ("local" if command == "cold-start" else None)
 
 
@@ -288,6 +367,131 @@ def test_baseline_save_json_preserves_explicit_replace_boundary(tmp_path, capsys
     assert result["kind"] == "baseline.save" and result["destination"] == str(destination.resolve())
     assert main(arguments) == 4
     assert json.loads(capsys.readouterr().out)["outcome"] == "error"
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatch, caplog, strict):
+    from giraffe import states
+
+    metadata = tmp_path / ".web.json"
+    latency_summary = {"source": "previous run"}
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
+
+    async def prepared(config):
+        # Inject stale metadata after the CLI's nonempty-directory guard.
+        metadata.write_text(json.dumps({"state": "completed", "latency_summary": latency_summary}))
+
+    async def run(config, **kwargs):
+        saved = json.loads(metadata.read_text())
+        assert saved["state"] == "running"
+        assert saved["latency_summary"] == latency_summary
+        return RunReport(run_id="new-run", started_at="now", finished_at="now", overall="pass",
+                         manifest={"config": config.model_dump(mode="json")})
+
+    monkeypatch.setattr("giraffe.local_tokenizer.ensure_tokenizers", prepared)
+    monkeypatch.setattr("giraffe.cli._run", run)
+    assert main(["run", "--url", "http://localhost", "--model", "tiny", "--checks", "correctness",
+                 "--skip-preflight", "--output", str(tmp_path)]) == 0
+    saved = json.loads(metadata.read_text())
+    assert saved["state"] == "completed"
+    assert saved["run_id"] == "new-run"
+    assert "Undeclared run state transition" not in caplog.text
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, asyncio.CancelledError])
+def test_interrupt_while_printing_preserves_completed_run(tmp_path, monkeypatch, capsys, caplog, strict, interrupt):
+    from giraffe import states
+
+    metadata = tmp_path / ".web.json"
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
+
+    async def run(config, **kwargs):
+        return RunReport(run_id="finished-run", started_at="now", finished_at="now", overall="pass",
+                         manifest={"config": config.model_dump(mode="json")})
+
+    def print_result(*args, **kwargs):
+        assert json.loads(metadata.read_text())["state"] == "completed"
+        raise interrupt
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    monkeypatch.setattr("giraffe.cli._print_result", print_result)
+    assert main(["run", "--url", "http://localhost", "--model", "tiny", "--checks", "correctness",
+                 "--skip-preflight", "--output", str(tmp_path)]) == 130
+    saved = json.loads(metadata.read_text())
+    assert saved["state"] == "completed"
+    assert saved["run_id"] == "finished-run"
+    assert capsys.readouterr().err.endswith("Stopped.\n")
+    assert "Undeclared run state transition" not in caplog.text
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, asyncio.CancelledError])
+def test_interrupt_after_completed_metadata_rename_preserves_report(tmp_path, monkeypatch, caplog, interrupt):
+    from giraffe import storage
+
+    metadata = tmp_path / ".web.json"
+    saved_report = []
+    completed_metadata = []
+    fsync_directory = storage.fsync_directory
+
+    async def run(config, **kwargs):
+        return RunReport(run_id="finished-run", started_at="now", finished_at="now", overall="pass",
+                         manifest={"config": config.model_dump(mode="json")})
+
+    def interrupt_after_replace(directory):
+        contents = metadata.read_bytes()
+        if json.loads(contents)["state"] == "completed" and not completed_metadata:
+            completed_metadata.append(contents)
+            saved_report.append((tmp_path / "report.json").read_bytes())
+            raise interrupt
+        fsync_directory(directory)
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    monkeypatch.setattr(storage, "fsync_directory", interrupt_after_replace)
+    assert main(["run", "--url", "http://localhost", "--model", "tiny", "--checks", "correctness",
+                 "--skip-preflight", "--output", str(tmp_path)]) == 130
+    assert metadata.read_bytes() == completed_metadata[0]
+    assert json.loads(metadata.read_text())["state"] == "completed"
+    assert (tmp_path / "report.json").read_bytes() == saved_report[0]
+    report = json.loads(saved_report[0])
+    assert report["overall"] == "pass" and report["abort_reason"] is None
+    assert "Undeclared run state transition" not in caplog.text
+
+
+def test_interrupt_before_first_metadata_rename_replaces_previous_completion(tmp_path, monkeypatch, caplog):
+    from datetime import datetime, timezone
+    from giraffe import storage
+
+    metadata = tmp_path / ".web.json"
+    started_at = datetime.now(timezone.utc)
+
+    class FrozenDatetime:
+        @staticmethod
+        def now(tz):
+            return started_at
+
+    async def prepared(config):
+        metadata.write_text(json.dumps({"state": "completed", "started_at": started_at.isoformat(),
+                                        "invocation_id": "previous-invocation"}))
+
+    write_metadata = storage._write_metadata
+
+    def interrupt_before_replace(directory, values, **options):
+        if values["state"] == "running":
+            raise KeyboardInterrupt
+        write_metadata(directory, values)
+
+    monkeypatch.setattr("giraffe.cli.datetime", FrozenDatetime)
+    monkeypatch.setattr("giraffe.local_tokenizer.ensure_tokenizers", prepared)
+    monkeypatch.setattr(storage, "_write_metadata", interrupt_before_replace)
+    monkeypatch.setattr("giraffe.cli._run", lambda *a, **k: pytest.fail("Run started after interruption"))
+    assert main(["run", "--url", "http://localhost", "--model", "tiny", "--checks", "correctness",
+                 "--skip-preflight", "--output", str(tmp_path)]) == 130
+    saved = json.loads(metadata.read_text())
+    assert saved["state"] == "interrupted"
+    assert saved["started_at"] == started_at.isoformat()
+    assert saved["invocation_id"] != "previous-invocation"
+    assert "Undeclared run state transition" not in caplog.text
 
 
 def test_run_banner_distinguishes_default_and_effective_load_timeout(tmp_path, capsys, monkeypatch):
@@ -304,9 +508,8 @@ def test_run_banner_distinguishes_default_and_effective_load_timeout(tmp_path, c
                  "--checks", "load", "--request-timeout", "1", "--skip-preflight",
                  "--output", str(tmp_path)]) == 0
     stderr = capsys.readouterr().err
-    assert "Request timeout: 1s" in stderr
-    assert "Per-check request timeouts: load/primary=300s" in stderr
-    assert "Saved requests may override these" in stderr
+    assert "Requests   1s timeout · 128 output tokens max (checks override some values)" in stderr
+    assert "Timeouts   load 300s (saved requests may override these)" in stderr
 
 
 def operator_pack():
@@ -458,3 +661,57 @@ def test_cli_zero_disables_endpoint_watchdog_and_help_explains_it():
     run = parsed._subparsers._group_actions[0].choices["run"]
     run.show_advanced = True
     assert "0 disables" in run.format_help()
+
+
+def test_cli_accepts_mtplx_json_metrics_profile():
+    config = configuration(parser().parse_args([
+        "run", "--url", "http://localhost:8000/v1", "--model", "tiny",
+        "--metrics-profile", "mtplx",
+    ]))
+    assert config.targets[0].metrics_profile == "mtplx"
+
+
+def test_cli_and_saved_config_accept_api_version_without_network(tmp_path, monkeypatch, capsys):
+    url = "http://server/openai/deployments/example?api-version=2024-02-01"
+    config = configuration(parser().parse_args(["run", "--url", url, "--model", "tiny"]))
+    assert config.targets[0].url == url
+    path = tmp_path / "config.json"
+    path.write_text(config.model_dump_json())
+    monkeypatch.setattr("giraffe.preflight.check_target", lambda *a: pytest.fail("Validation probed"))
+    assert main(["validate", "--config", str(path)]) == 0
+    assert not capsys.readouterr().err
+
+
+@pytest.mark.parametrize("suffix", [
+    "?api-key=PRIVATE_SECRET", "?api-version=PRIVATE_SECRET",
+    "?api-version=2024-02-01&token=PRIVATE_SECRET", "#PRIVATE_SECRET",
+])
+def test_cli_rejects_credential_query_urls_without_echoing_values(suffix, capsys):
+    assert main(["run", "--url", "http://server/v1" + suffix, "--model", "tiny"]) == 4
+    captured = capsys.readouterr()
+    assert "PRIVATE_SECRET" not in captured.out + captured.err
+
+
+def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, capsys):
+    from giraffe.cli import migrated_configuration
+    from giraffe.models import RunConfig
+    values = {
+        "targets": [{"name": "one", "url": "http://local", "model": "m"}],
+        "checks": ["load"],
+        "load_test": {"workloads": {"combinations": {"selected": ["short_long"]}},
+                      "patterns": {"concurrent": {"levels": [1]}},
+                      "schedule": {"duration_seconds": 20}},
+    }
+    assert RunConfig.model_validate(values)._migration_notes == []
+    config = migrated_configuration(values)
+    assert config._migration_notes == []
+    assert config.max_requests is config.max_duration_seconds is config.concurrency is None
+    path = tmp_path / "current-load.json"
+    path.write_text(json.dumps(values))
+    capsys.readouterr()
+    assert main(["preview", "--config", str(path), "--output-format", "text"]) == 0
+    captured = capsys.readouterr()
+    assert "Migration:" not in captured.err + captured.out
+    assert "Earlier Giraffe versions" not in captured.err + captured.out
+
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter, OrderedDict
 from copy import deepcopy
 import contextvars
 from datetime import datetime, timezone
@@ -16,9 +17,11 @@ import time
 
 from pydantic import ValidationError
 
+from . import states
 from .caps import MAX_SANITIZE_ITEMS
-from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport
+from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
 from .storage import fsync_directory
+from .timeout_warning import format_timeout_warning
 
 logger = logging.getLogger(__name__)
 FSYNC_RECORDS = 50
@@ -69,6 +72,9 @@ class EvidenceWriter:
         self.fsync_records = max(1, fsync_records)
         self.fsync_seconds = max(0.001, fsync_seconds)
         self._queue = queue.Queue(maxsize=max(1, queue_size))
+        self._snapshots_lock = threading.Lock()
+        self._latest_snapshots = {}
+        self._dirty_snapshots = set()
         self._error = None
         self._closed = False
         self._stop = threading.Event()
@@ -99,18 +105,54 @@ class EvidenceWriter:
         except queue.Full:
             self.dropped_count += 1
 
+    def record_stop_cause(self, cause: dict | None) -> None:
+        self._record_snapshot("stop_cause", dict(cause) if cause is not None else None,
+                              count_drop=True)
+
+    def _record_snapshot(self, kind: str, value, *, count_drop: bool = False) -> None:
+        with self._snapshots_lock:
+            if self._closed or self._error is not None:
+                if count_drop:
+                    self.dropped_count += 1
+                return
+            self._latest_snapshots[kind] = value
+            self._dirty_snapshots.add(kind)
+
+    def request_counts_start(self, preflight: dict[str, int]) -> None:
+        self._enqueue(("request_counts_start", {"preflight": dict(preflight)}))
+
+    def request_counts_snapshot(self, counts: dict) -> None:
+        """Coalesce immutable counter snapshots outside the bounded evidence queue."""
+        self._record_snapshot("request_counts", counts)
+
+    def _snapshot_lines(self, *, force: bool = False, closing: bool = False) -> tuple[list[str], dict]:
+        with self._snapshots_lock:
+            snapshots = {kind: self._latest_snapshots[kind]
+                         for kind in ("request_counts", "stop_cause")
+                         if kind in self._latest_snapshots and (kind in self._dirty_snapshots
+                             or (force if kind == "request_counts" else closing))}
+        lines = [_json_line({"type": kind, **(value if kind == "request_counts" else {kind: value})})
+                 for kind, value in snapshots.items()]
+        return lines, snapshots
+
+    def _snapshots_written(self, snapshots: dict) -> None:
+        with self._snapshots_lock:
+            for kind, value in snapshots.items():
+                if self._latest_snapshots[kind] is value:
+                    self._dirty_snapshots.discard(kind)
+
     def progress(self, event: dict) -> None:
         if (event.get("event", "").startswith(("check_", "condition_"))
                                  or event.get("check") or event.get("condition_summary")
-                                 or event.get("event") == "scale_down_updated"):
+                                 or event.get("event") in {"scale_down_updated", "timeout_warning"}):
             if self._closed or self._error is not None:
                 self.dropped_count += 1
                 return
             # Request bodies have their own record line; do not traverse or duplicate
             # them when persisting a condition transition alongside a completion.
-            value = {key: child for key, child in event.items() if key != "request"}
+            value = {key: child for key, child in event.items() if key not in {"request", "request_counts", "budget_used", "sent", "budget_exempt", "attempted", "dropped_offers"}}
             for key in ("condition", "condition_summary", "scale_down",
-                        "scale_down_snapshots", "scale_down_control"):
+                        "scale_down_snapshots", "scale_down_control", "timeout_warning"):
                 if key in value:
                     value[key] = deepcopy(value[key])
             self._enqueue(("progress", value))
@@ -137,29 +179,38 @@ class EvidenceWriter:
                 fsync_directory(self.directory)
                 pending = 0
                 last_dropped = 0
-                last_sync = time.monotonic()
+                last_sync = time.monotonic()  # clock: real-time (evidence writer thread fsync cadence)
                 while True:
                     timeout = min(QUEUE_WAIT_SECONDS, max(0, self.fsync_seconds - (
-                        time.monotonic() - last_sync))) if pending else QUEUE_WAIT_SECONDS
+                        time.monotonic() - last_sync))) if pending else QUEUE_WAIT_SECONDS  # clock: real-time (evidence writer thread fsync cadence)
                     try:
                         item = self._queue.get(timeout=timeout)
                     except queue.Empty:
                         item = None
+                    batch = [] if item is None else [item]
+                    while batch and len(batch) < min(self.fsync_records, FSYNC_RECORDS):
+                        try:
+                            batch.append(self._queue.get_nowait())
+                        except queue.Empty:
+                            break
+                    lines = []
                     if self.dropped_count != last_dropped:
                         last_dropped = self.dropped_count
-                        stream.write(_json_line({"type": "dropped", "count": last_dropped}))
+                        lines.append(_json_line({"type": "dropped", "count": last_dropped}))
                         pending += 1
-                    if item is None and self._stop.is_set() and self._queue.empty():
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                        break
-                    if item is not None:
-                        kind, value = item
+                    closing = not batch and self._stop.is_set() and self._queue.empty()
+                    has_records = any(kind == "record" for kind, _ in batch)
+                    for kind, value in batch:
                         non_finite = _has_non_finite(value) if kind != "record" else False
+                        slot = value._request_slot if kind == "record" else None
+                        exempt = value._budget_exempt if kind == "record" else False
+                        budget_slot = value._budget_request_slot if kind == "record" else None
+                        exemption = value._budget_exemption if kind == "record" else None
+                        sent = value.sent if kind == "record" else None
                         if kind == "record":
                             non_finite = _has_non_finite(value.model_dump(mode="python"))
                             value = self._retained(value).requests[0].model_dump(mode="json")
-                        elif self.manifest.get("config", {}).get("retention", "failures") == "none":
+                        elif kind == "progress" and self.manifest.get("config", {}).get("retention", "failures") == "none":
                             # Apply the same summary scrubbing as final reports.
                             from .reporting import _without_answer_excerpts
                             value = deepcopy(value)
@@ -174,16 +225,34 @@ class EvidenceWriter:
                             for key in ("summary", "reason"):
                                 if isinstance(value.get(key), str):
                                     value[key] = _without_answer_excerpts(value[key])
-                        stream.write(_json_line({"type": kind, kind: value}, non_finite=non_finite))
+                        lines.append(_json_line({"type": kind, **(value if kind == "request_counts_start" else {kind: value}), **({"request_slot": slot} if slot is not None else {}),
+                                                **({"budget_exempt": exempt, "budget_exemption": exemption, **({"sent": sent} if type(sent) is bool else {}), "budget_request_slot": budget_slot} if kind == "record" else {})}, non_finite=non_finite))
                         pending += 1
-                    if pending and (pending >= self.fsync_records
-                                    or time.monotonic() - last_sync >= self.fsync_seconds):
+                    with self._snapshots_lock:
+                        snapshots_pending = bool(self._dirty_snapshots)
+                    sync = (pending or snapshots_pending) and (pending >= self.fsync_records
+                            or time.monotonic() - last_sync >= self.fsync_seconds)  # clock: real-time (evidence writer thread fsync cadence)
+                    snapshots = {}
+                    if has_records or sync or closing:
+                        snapshot_lines, snapshots = self._snapshot_lines(
+                            force=has_records or sync or closing, closing=closing)
+                        lines.extend(snapshot_lines)
+                    if lines:
+                        stream.write("".join(lines))
+                        self._snapshots_written(snapshots)
+                    if sync or closing:
                         stream.flush()
                         os.fsync(stream.fileno())
                         pending = 0
-                        last_sync = time.monotonic()
+                        last_sync = time.monotonic()  # clock: real-time (evidence writer thread fsync cadence)
+                    if closing:
+                        break
         except Exception as error:
             self._error = error
+            with self._snapshots_lock:
+                if "stop_cause" in self._dirty_snapshots:
+                    self.dropped_count += 1
+                self._dirty_snapshots.clear()
             while True:
                 try:
                     self._queue.get_nowait()
@@ -196,6 +265,22 @@ class EvidenceWriter:
     def stopped(self) -> bool:
         return not self._thread.is_alive()
 
+    def append_final_stop_cause(self, cause: dict | None) -> None:
+        """Journal a cancellation received while closing, after the writer stops."""
+        try:
+            with self._snapshots_lock:
+                if not self.stopped:
+                    raise TimeoutError("Evidence writer is still running")
+                self._latest_snapshots["stop_cause"] = dict(cause) if cause is not None else None
+                descriptor = os.open(self.directory / "evidence.jsonl", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+                with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                    stream.write(_json_line({"type": "stop_cause", "stop_cause": self._latest_snapshots["stop_cause"]}))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+        except (OSError, TimeoutError):
+            self.dropped_count += 1
+            raise
+
     def close(self) -> None:
         if not self._closed:
             self._closed = True
@@ -207,37 +292,124 @@ class EvidenceWriter:
             raise self._error
 
 
+def _valid_header(value: dict) -> bool:
+    """A header recovery can build a report from (the fields recover_evidence reads)."""
+    manifest = value.get("manifest", {})
+    if not isinstance(manifest, dict):
+        return False
+    config = manifest.get("config", {})
+    if not isinstance(config, dict):
+        return False
+    targets, checks = config.get("targets", []), config.get("checks", [])
+    if not (isinstance(targets, list) and isinstance(checks, list)
+            and all(isinstance(target, dict) and isinstance(target.get("name"), str) for target in targets)
+            and all(isinstance(check, str) for check in checks)):
+        return False
+    return all(isinstance(value.get(key, ""), str) for key in ("run_id", "started_at"))
+
+
+def journal_line_usable(line: str) -> bool:
+    """Whether one complete journal line is a header or record recover_evidence keeps.
+
+    The single source of truth shared with ``storage.journal_intact``: a journal is
+    intact exactly when some complete line is usable, so the probe and recovery agree.
+    """
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(value, dict):
+        return False
+    if value.get("type") == "header":
+        return _valid_header(value)
+    if value.get("type") == "record":
+        try:
+            RequestRecord.model_validate(value["record"])
+        except (KeyError, ValueError, TypeError, ValidationError):
+            return False
+        return True
+    return False
+
+
+def open_journal(path: Path | str):
+    """Open evidence.jsonl exactly as recovery decodes it (text, UTF-8, errors replaced);
+    see storage.open_run_file: never blocks or follows a symlink, and only a regular file."""
+    from .storage import open_run_file
+
+    return open(open_run_file(path), encoding="utf-8", errors="replace")
+
+
 def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunReport | None:
-    """Recover complete lines; an interrupted final append is safely ignored."""
+    """Recover complete lines; an interrupted final append is safely ignored.
+
+    None only after a successful read found no usable evidence (or no journal, or a link or
+    non-regular file there). An I/O error opening or reading it (EIO, EACCES, EMFILE, ...)
+    propagates as OSError: transient, so recovery retries it instead of giving the run up.
+    """
+    from .storage import NotRegularFileError
+
     directory = Path(directory)
     path = directory / "evidence.jsonl"
-    if path.is_symlink():
-        return None
     try:
-        stream = path.open(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+        stream = open_journal(path)
+    except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
         return None
     header, records, checks, conditions = {}, {}, {}, {}
+    stop_cause = None
     scale_down = {}
+    timeout_warnings = {}
     dropped = meta.get("evidence_dropped_count", 0)
+    preflight, snapshot = {}, None
     with stream:
         for line in stream:
             if pause is not None and pause.is_set():
                 return None
+            if not line.endswith("\n"):
+                break
             try:
                 value = json.loads(line)
                 if value.get("type") == "header":
+                    if not _valid_header(value):
+                        raise ValueError("Invalid journal header")
                     header = value
+                elif value.get("type") == "request_counts_start":
+                    preflight = value["preflight"]
+                elif value.get("type") == "request_counts":
+                    counts = known_request_counts({key: child for key, child in value.items() if key != "type"})
+                    if counts is None:
+                        raise ValueError("Invalid request counts")
+                    snapshot = counts
                 elif value.get("type") == "dropped":
                     dropped = max(dropped, int(value["count"]))
                 elif value.get("type") == "record":
                     record = RequestRecord.model_validate(value["record"])
+                    if type(value.get("sent")) is bool:
+                        record.sent = value["sent"]
+                    record._budget_exempt = value.get("budget_exempt", False)
+                    record._budget_exemption = value.get("budget_exemption")
                     # The journal precedes judging; never infer a judge outcome.
                     if record.judgement is not None or (record.evaluation and record.evaluation.scorer == "judge"):
                         record.score, record.score_message, record.judgement = None, None, None
                     records[record.id] = record
+                elif value.get("type") == "stop_cause":
+                    cause = value["stop_cause"]
+                    if cause is not None and (not isinstance(cause, dict)
+                            or cause.get("kind") not in states.STOP_KINDS
+                            or not isinstance(cause.get("text"), str)
+                            or cause.get("scope") not in (None, "gateway")):
+                        raise ValueError("Invalid stop cause")
+                    stop_cause = cause
                 elif value.get("type") == "progress":
                     event = value["progress"]
+                    if event.get("event") == "timeout_warning":
+                        warning = event["timeout_warning"]
+                        # Validate the fields the shared formatter needs before retaining.
+                        format_timeout_warning(warning)
+                        warnings = timeout_warnings.setdefault(warning["target"], OrderedDict())
+                        warnings[warning["key"]] = warning
+                        warnings.move_to_end(warning["key"])
+                        while len(warnings) > 16:
+                            warnings.popitem(last=False)
                     if event.get("event") == "scale_down_updated":
                         _recover_scale_down_event(scale_down, event)
                     if isinstance(event.get("check"), dict):
@@ -251,7 +423,18 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                 logger.warning("Ignoring incomplete evidence line in %s", directory.name)
     if not header and not records:
         return None
-    manifest = header.get("manifest", meta.get("manifest", {}))
+    try:
+        return _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
+                                 scale_down, timeout_warnings, dropped, preflight, snapshot)
+    except (ValueError, TypeError, KeyError, AttributeError, ValidationError):
+        logger.warning("Evidence journal in %s cannot be rebuilt into a report", directory.name)
+        return None
+
+
+def _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
+                      scale_down, timeout_warnings, dropped, preflight, snapshot) -> RunReport:
+    fallback = meta.get("manifest", {})
+    manifest = header.get("manifest", fallback if isinstance(fallback, dict) else {})
     config = manifest.get("config", {})
     for target in config.get("targets", []):
         for check_id in config.get("checks", []):
@@ -271,7 +454,7 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
         # Journal rows describe executor lifecycle, not persisted verdicts.
         # Let RunReport rebuild aggregates from the finished request evidence.
         condition = {**condition, "condition": condition.get("condition") or {"id": condition_id},
-                     "status": "interrupted", "reason": reason}
+                     "status": states.CONDITION_RECOVERED, "reason": reason}
         targets.setdefault(target, {"conditions": []})["conditions"].append(condition)
     settings = config.get("scale_down")
     if "scale_down" in config.get("checks", []) and isinstance(settings, dict) and isinstance(settings.get("target"), str):
@@ -281,15 +464,51 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
         targets.setdefault(target, {})["scale_down"] = evidence
         if check is not None:
             checks[(target, "scale_down")] = check
+    warning_messages = []
+    for target, warnings in timeout_warnings.items():
+        targets.setdefault(target, {})["timeout_warnings"] = list(warnings.values())
+        warning_messages.extend(format_timeout_warning(warning) for warning in warnings.values())
     from .models import overall_status
+    request_counts = _recovered_request_counts(records.values(), preflight, snapshot)
     return RunReport(run_id=header.get("run_id", meta.get("run_id", directory.name)),
         started_at=header.get("started_at", meta.get("started_at", datetime.now(timezone.utc).isoformat())),
         finished_at=datetime.now(timezone.utc).isoformat(), overall=overall_status(list(checks.values()), reason), manifest=manifest,
         requests=list(records.values()), checks=list(checks.values()),
         abort_reason=reason, warnings=["Judge scores are missing for recovered request evidence."] +
-            ([f"{dropped} evidence records not written to evidence.jsonl"] if dropped else []),
-        observations={"interrupted": True, "judge_scores_missing": True, "evidence_dropped_count": dropped,
-                      "targets": targets})
+            ([f"{dropped} evidence records not written to evidence.jsonl"] if dropped else []) +
+            list(dict.fromkeys(warning_messages)),
+        observations={"request_counts": request_counts, "interrupted": True, "judge_scores_missing": True, "evidence_dropped_count": dropped,
+                      "stop_cause": stop_cause, "targets": targets})
+
+
+def _recovered_request_counts(records, preflight, snapshot):
+    """Use one internally consistent snapshot, never infer missing traffic."""
+    saved = Counter(record.target for record in records
+                    if record.scenario not in states.SETUP_PROBE_SCENARIOS)
+    snapshot = known_request_counts(snapshot)
+    if snapshot is None:
+        return {"complete": False, "available": False, "saved_observations": sum(saved.values())}
+    result = deepcopy(snapshot)
+    result.update(complete=False, available=True, saved_observations=sum(saved.values()))
+    targets = result["targets"]
+    reason = states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT
+    for target, count in preflight.items():
+        if target not in targets:
+            continue  # A journal cannot establish missing per-target counters.
+        value = targets[target]
+        missing = max(0, count - value["budget_exempt_by_reason"].get(reason, 0))
+        if missing:
+            value["sent"] += missing
+            value["budget_exempt"] += missing
+            value["budget_exempt_by_reason"][reason] = value["budget_exempt_by_reason"].get(reason, 0) + missing
+    missing = max(0, sum(preflight.values()) - result["budget_exempt_by_reason"].get(reason, 0))
+    if missing:
+        result["sent"] += missing
+        result["budget_exempt"] += missing
+        result["budget_exempt_by_reason"][reason] = result["budget_exempt_by_reason"].get(reason, 0) + missing
+    for target, value in targets.items():
+        value["saved_observations"] = saved[target]
+    return result
 
 
 def _recover_scale_down_event(targets: dict, event: dict) -> None:

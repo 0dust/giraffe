@@ -1,17 +1,16 @@
 """Final empirical audit regressions; all transports run without sockets."""
 
 import asyncio
+from copy import deepcopy
 import json
-from pathlib import Path
 import time
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from giraffe import runner, telemetry
 from giraffe.fixtures import builtin_fixtures, final_answer, score_response, traffic_fixtures
-from giraffe.models import Arrival, Limits, RunConfig
+from giraffe.models import Limits, RunConfig
 from tests.test_fixtures import record
 from tests.test_gpu_reliability import snapshot
 from tests.test_runner import FakeClient, check, config
@@ -20,6 +19,11 @@ from tests.test_scoring_reliability import fixture
 from tests.test_workload_reliability import MemoryEndpoint
 from tests.test_workloads import config as workload_config
 from tests.measurement_clock import MeasurementClock
+from tests.clock_helpers import patch_clock
+
+# Historical example settings: their explicit budgets and limits keep timing scenarios stable.
+EXAMPLE_SOURCES = {"local": {"concurrency": 2, "context_limit": 4096, "limits": {"first_output_ms": 5000, "latency_ms": 15000, "max_error_rate": 0, "min_correctness": 1, "min_samples": 5, "recovery_max_ratio": 2, "regression_percent": 20, "stream_gap_ms": 3000}, "max_duration_seconds": 300, "max_output_tokens": 128, "max_requests": 400, "request_options": {"temperature": 0}, "request_timeout_seconds": 30, "retention": "failures", "samples": 6, "structured_json": True, "sustained_seconds": 5, "targets": [{"model": "qwen2.5:7b-instruct", "name": "local", "url": "http://127.0.0.1:11434/v1"}]}, "vllm": {"concurrency": 2, "context_limit": 4096, "limits": {"first_output_ms": 60000, "latency_ms": 90000, "max_error_rate": 0, "min_correctness": 1, "min_output_tokens_per_second": 1, "min_samples": 5, "recovery_max_ratio": 2, "regression_percent": 20, "stream_gap_ms": 10000}, "max_duration_seconds": 900, "max_output_tokens": 128, "max_requests": 400, "metrics": False, "request_options": {"temperature": 0}, "request_timeout_seconds": 120, "retention": "failures", "samples": 6, "structured_json": False, "sustained_seconds": 30, "targets": [{"identity": {"runtime": "vllm"}, "model": "your-served-model", "name": "vllm", "url": "http://127.0.0.1:8000/v1"}]}}
+
 
 
 @pytest.mark.parametrize('status,valid,maximum,expected', [
@@ -70,7 +74,7 @@ async def test_recovery_absolute_only_pass_discloses_slowdown(monkeypatch, ratio
             return result
 
     # Keep asyncio's clock real while the paired sustained slots advance runner time.
-    monkeypatch.setattr(runner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    patch_clock(monkeypatch, monotonic=lambda: clock[0])
     monkeypatch.setattr(runner, 'LLMClient', Client)
     outcome = check(await runner.run_suite(config(checks=['recovery'],
         limits=Limits(min_samples=2, latency_ms=1000, recovery_max_ratio=ratio_limit))), 'recovery')
@@ -83,13 +87,6 @@ async def test_recovery_absolute_only_pass_discloses_slowdown(monkeypatch, ratio
     if ratio_limit is None:
         assert '8.5' in outcome.summary
         assert 'no ratio limit configured' in outcome.summary.lower()
-
-
-@pytest.mark.parametrize('name', ['local', 'vllm', 'workloads'])
-def test_historical_examples_preserve_explicit_recovery_ratio(name):
-    snapshots = json.loads((Path(__file__).parent / "fixtures/run-limits-phase3-defaults.json").read_text())["cases"]
-    example = snapshots[f"examples/{name}.yaml"]["source"]
-    assert example['limits']['recovery_max_ratio'] == 2
 
 
 @pytest.mark.parametrize('access_timeout', [None, .05])
@@ -149,8 +146,7 @@ async def test_sustained_allowance_needs_successes_not_only_attempts(monkeypatch
 async def test_overlapping_heavy_hangs_survive_sustained_window_in_recovery_evidence(
     monkeypatch, example, mode, client_stall,
 ):
-    snapshots = json.loads((Path(__file__).parent / 'fixtures/run-limits-phase3-defaults.json').read_text())['cases']
-    values = dict(snapshots[f'examples/{example}.yaml']['source'])
+    values = deepcopy(EXAMPLE_SOURCES[example])
     # Keep the example's real budgets and limits. The fixture controls elapsed
     # measurement time and fault completion instead of racing subsecond sleeps.
     values.update(checks=['access', 'serving', 'first_output', 'recovery'])
@@ -438,9 +434,6 @@ def test_embedded_closed_reasoning_cannot_supply_contains_answer(tag):
 
 
 def test_new_optional_config_defaults_and_validation():
-    assert Arrival().max_client_wait_ms == 50
     assert Limits().gpu_max_temperature_c is None
-    with pytest.raises(ValueError):
-        Arrival(max_client_wait_ms=-1)
     with pytest.raises(ValueError):
         Limits(gpu_max_temperature_c=-1)

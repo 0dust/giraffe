@@ -8,13 +8,12 @@ def test_limits_resolve_nullable_nested_and_list_schema_fields():
     limits = capabilities()["limits"]
     assert limits["concurrency"] == {"type": "integer", "minimum": 1, "maximum": 512}
     assert limits["max_duration_seconds"] == {"type": "number", "exclusiveMinimum": 0}
-    assert limits["arrivals.requests"]["maximum"] == 10000
-    assert limits["arrivals.burst_size"]["maximum"] == 1024
+    assert limits["load_test.patterns.bursts.size"]["maximum"] == 1024
     assert limits["sessions.workloads"]["maxItems"] == 16
     assert limits["sessions.workloads[].turns"]["maxItems"] == 32
     assert limits["judging.concurrency"]["maximum"] == 512
-    assert limits["concurrent_load.profile.long.output_tokens"]["maximum"] == 65536
-    assert limits["concurrent_load.interference.max_slowdown"]["exclusiveMinimum"] == 1
+    assert limits["load_test.profile.long.output_tokens"]["maximum"] == 65536
+    assert limits["load_test.workloads.interference.max_slowdown"]["exclusiveMinimum"] == 1
 
 
 def test_each_check_exposes_only_its_supported_request_and_pass_fields():
@@ -25,22 +24,21 @@ def test_each_check_exposes_only_its_supported_request_and_pass_fields():
             assert limits[f"test_options.{check}.{field}"] == schema
         for field in CHECK_LIMIT_FIELDS[check]:
             assert limits[f"test_options.{check}.limits.{field}"] == limits[f"limits.{field}"]
-    assert "test_options.arrivals.concurrency" not in limits
     assert "test_options.sessions.max_output_tokens" not in limits
 
 
 def test_validator_and_payload_caps_have_discoverable_limits():
     limits = capabilities()["limits"]
-    assert limits["traffic.rates"] == {
+    assert limits["load_test.patterns.rates"] == {
         "type": "array", "minItems": 1, "maxItems": 16,
         "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 10000},
     }
-    assert limits["traffic.planned_arrivals"]["maximum"] == 100000
-    for field in ("concurrent_load.schedule.levels", "consistency.levels"):
+    assert limits["load_test.planned_arrivals"]["maximum"] == 100000
+    for field in ("load_test.patterns.concurrent.levels", "consistency.levels"):
         assert limits[field]["minItems"] == 1
         assert limits[field]["maxItems"] == 16
         assert limits[field]["items"] == limits["default_concurrency"]
-    assert limits["concurrent_load.mixed.shares.long_short"]["maximum"] == 100
+    assert limits["load_test.workloads.mixed.shares.long_short"]["maximum"] == 100
     assert limits["tool_checks.fixtures"]["maxItems"] == 16
     assert limits["tool_checks.bytes"]["maximum"] == 65536
     assert limits["request_pack.bytes"]["maximum"] == 1024 * 1024
@@ -61,6 +59,39 @@ def test_bounds_are_stable_when_request_settings_change():
                            default_concurrency=7, max_output_tokens=512,
                            test_options={"correctness": {"samples": 2}})
     assert capabilities(configured)["limits"] == capabilities()["limits"]
+
+
+def test_builtin_question_discovery_contains_every_executed_case_and_keeps_single_example():
+    from giraffe.fixtures import builtin_fixtures
+
+    configured = RunConfig(targets=[{"name": "local", "url": "http://localhost/v1", "model": "test"}], samples=1)
+    before = configured.model_dump_json()
+    discovery = capabilities(configured)
+    questions = discovery["builtin_questions"]
+    specs = builtin_fixtures(configured)["correctness"]
+    assert questions == [{"fixture_id": spec.fixture_id, "question": spec.messages[0]["content"], "expected": spec.expected}
+                         for spec in specs]
+    assert [question["expected"] for question in questions] == ["T8R2", "25", "B"]
+    assert len(questions) == 3
+    assert discovery["builtin_question_example"] == {key: questions[0][key] for key in ("question", "expected")}
+    assert configured.model_dump_json() == before
+
+
+def test_builtin_discovery_does_not_claim_to_preview_additional_local_fixtures(tmp_path):
+    import json
+    from giraffe.fixtures import builtin_fixtures, load_custom_fixtures
+    from giraffe.planning import request_plan
+
+    path = tmp_path / "additional.json"
+    path.write_text(json.dumps([{"fixture_id": f"custom-{index}", "messages": [{"role": "user", "content": "Return A"}],
+                                 "scorer": "exact", "expected": "A"} for index in range(7)]))
+    configured = RunConfig(targets=[{"name": "local", "url": "http://localhost/v1", "model": "test"}],
+                           checks=["correctness"], samples=6, custom_fixtures=str(path))
+    assert len(capabilities(configured)["builtin_questions"]) == 3
+    assert len(builtin_fixtures(configured)["correctness"] + load_custom_fixtures(str(path))) == 10
+    row, = [row for row in request_plan(configured)["rows"] if row["id"] == "correctness"]
+    assert row["requests_per_target"] is None and row["kind"] == "bounded"
+    assert "case count is unknown" in row["summary"]
 
 
 def test_inherited_consistency_output_rule_is_not_a_hard_cap():

@@ -9,6 +9,7 @@ from giraffe.gateway_policy import summarize
 from giraffe.gateway_response import response_evidence
 from giraffe.models import RunConfig
 from giraffe.runner import run_suite
+from tests.virtual_clock import run_virtual
 from tests.test_gateway_policy import CACHE_KEY, LIMITED_KEY_HASH, MODEL_POOL, configuration, exercise
 
 
@@ -225,7 +226,7 @@ async def test_policy_admits_only_at_prepared_transport(monkeypatch, shared, sta
     policy_records = [record for record in report.requests if record.identity is not None]
     assert len(shared_wire) == (3 if shared else 0)
     assert len(policy_wire) == len(policy_records) == sum(observation["offered"].values())
-    assert run.attempted == report.observations["request_budget_used"] == len(wire)
+    assert run.attempted == report.observations["request_counts"]["budget_counted"] == len(wire)
     assert run.slots.qsize() == run.max_connections
     assert all((at - run.start)*1000 < observation["end_ms"] for at in policy_wire)
     starts = {slot: at for event, slot, at in events if event == "request_started"}
@@ -681,17 +682,20 @@ async def test_priority_requires_canonical_rejection_and_confirmed_named_pools(m
     ("80", 30.0, "30.00%", .2, "pass"),
     ("80", 20.0, "20.00%", .2, "pass"),
 ])
-async def test_priority_saturation_requires_independent_rpm_evidence(
+def test_priority_saturation_requires_independent_rpm_evidence(
         monkeypatch, model_tpm, reported, header, threshold, expected):
-    check, report, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_tpm=model_tpm,
-        saturation_threshold=threshold, rejection_saturation=reported, saturation_header=header, peer_delay=.2,
-        users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
-               dict(identity="peer", requests=5, rpm=8, priority="high")])
-    rejection = next(record for record in report.requests if record.http_status == 429)
-    assert sum(record.http_status == 200 and record.completed_ms < rejection.dispatch_ms
-               for record in report.requests) == 2
-    assert check.metrics["gateway_policy"]["peer_continuation"]
-    assert check.status == expected, check.summary
+    async def scenario():
+        check, report, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_tpm=model_tpm,
+            saturation_threshold=threshold, rejection_saturation=reported, saturation_header=header, peer_delay=.2,
+            users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
+                   dict(identity="peer", requests=5, rpm=8, priority="high")])
+        rejection = next(record for record in report.requests if record.http_status == 429)
+        assert sum(record.http_status == 200 and record.completed_ms < rejection.dispatch_ms
+                   for record in report.requests) == 2
+        assert check.metrics["gateway_policy"]["peer_continuation"]
+        assert check.status == expected, check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")

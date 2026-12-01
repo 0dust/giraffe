@@ -49,14 +49,14 @@ const plan={count_kind:'exact',planned_total:4,request_limit:12,required_request
 api=()=>{throw new Error('Preview rendering must not send traffic');};
 let html=renderRunBlueprint(state.config,plan);
 assert.match(html,/4 requests planned/);assert.match(html,/Maximum requests/);
-assert.match(html,/data-plan-row="initial"/);assert.doesNotMatch(html,/data-plan-row="access"/);
+assert.match(html,/data-plan-row="access"/);assert.doesNotMatch(html,/data-plan-row="initial"/);
 assert.doesNotMatch(html,/data-plan-check=/);assert.match(html,/per endpoint/);
 assert.doesNotMatch(html,/Play example|800 ms|Passed/);
 html=renderRunBlueprint(state.config,null);assert.doesNotMatch(html,/4 requests planned|data-plan-row=/);
 assert.match(html,/Calculating traffic/);
 plan.rows[0].requests_per_target=null;plan.rows[0].kind='bounded';
 plan.rows[2].kind='estimate';html=renderRunBlueprint(state.config,plan);
-assert.match(html,/Adaptive/);assert.match(html,/~ 3/);
+assert.match(html,/adaptive per endpoint/);assert.match(html,/About 3 requests per endpoint/);
 assert.equal(JSON.stringify(state.config),original);
 """)
 
@@ -167,20 +167,22 @@ const check=(target,id,status)=>({target,id,status,title:id,required:true,summar
 const report={checks:[check('local','access','pass'),check('staging <b>','access','fail'),
  check('local','tools','skipped'),check('local','json','skipped'),check('local','baseline','fail')],
  manifest:{config},requests:[]};
-state.detail={report};state.selectedCheck='staging <b>:access';
+state.detail={report};runViewState.selectedCheck='staging <b>:access';
 const markup=renderChecks(report);
 assert.match(markup,/data-check="local:access"/);assert.match(markup,/data-check="staging &lt;b&gt;:access"/);
 assert.doesNotMatch(markup,/result-check-strip/);
 assert.match(markup,/data-check="local:tools"/);assert.doesNotMatch(markup,/data-check="local:baseline"/);
 assert.match(markup,/>[^<]*staging &lt;b&gt;/);
-nodes['#result-content']={};let selected;
-renderCheck=(value)=>{selected=value;return 'Evidence for '+value.target;};
+nodes['#result-content']={};
 let focused=false;
 nodes['.check-detail h2']={setAttribute(){},focus(){focused=true;}};
 const clicked={dataset:{check:'local:access'},closest:q=>q==='.result-check-strip'?{}:null};
 await listeners.click({target:{closest:q=>q==='[data-check]'?clicked:null}});
-assert.equal(state.selectedCheck,'local:access');assert.equal(selected.target,'local');
-assert.match(nodes['#result-content'].innerHTML,/Evidence for local/);assert(focused);
+assert.equal(runViewState.selectedCheck,'local:access');
+// The expanded evidence belongs to the clicked target's check, not the same check on the other target.
+const expanded=nodes['#result-content'].innerHTML,finding=key=>expanded.split('data-finding="').find(part=>part.startsWith(key+'"'))||'';
+assert.match(finding('local:access'),/class="finding-expanded check-detail"/);assert.doesNotMatch(finding('staging &lt;b&gt;:access'),/finding-expanded/);
+assert.match(finding('local:access'),/data-check="local:access" aria-pressed="true"/);assert(focused);
 """)
 
 

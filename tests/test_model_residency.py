@@ -90,6 +90,7 @@ def test_cli_observes_before_inference_preflight(tmp_path, monkeypatch):
         return {"state": "not_resident"}
     async def check(*args):
         events.append("inference")
+        return {"inference_requests_sent": 0}
     async def run(cfg, **kwargs):
         assert cfg._preparation_residency["local"]["state"] == "not_resident"
         return RunReport(run_id="r", started_at="now", finished_at="now", overall="pass", manifest={})
@@ -124,7 +125,11 @@ async def test_run_preserves_before_and_after_observations_and_recaptures_on_reu
     assert value["before_preparation"]["state"] == "not_resident"
     assert value["after_preparation"]["state"] == "resident"
     assert second.observations["targets"]["local"]["deployment"]["model_residency"]["before_preparation"]["state"] == "resident"
-    write_report(report, tmp_path, html=True)
-    html = (tmp_path / "report.html").read_text()
-    assert "Before preparation" in html and "After preparation" in html and "not_resident" in html
+    write_report(report, tmp_path)
     assert reproduction_export(report)["deployments"]["local"]["model_residency"] == value
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    assert write_report_html(tmp_path).status == "written"
+    text = rendered_text(tmp_path)
+    snapshot = text.split("Deployment snapshot and unknown fields", 1)[1].split("Deployment observations during the run", 1)[0]
+    assert '"model_residency"' in snapshot and '"not_resident"' in snapshot and '"resident"' in snapshot

@@ -29,8 +29,9 @@ def test_verdict_policy_and_quiet(policy, verdict, expected, tmp_path, monkeypat
                  '--output', str(tmp_path / 'run'), '--fail-on', policy, '--quiet']) == expected
     captured = capsys.readouterr()
     assert captured.out.startswith(verdict.upper())
-    assert len(captured.out.splitlines()) == 1
-    assert 'Giraffe:' not in captured.err and 'Per-check' not in captured.err
+    assert len(captured.out.splitlines()) == 2
+    assert captured.out.splitlines()[1] == "Requests: not recorded for this report"
+    assert 'Giraffe ·' not in captured.err and 'Timeouts' not in captured.err
     if (verdict == 'inconclusive' and policy in {'fail', 'never'}) or (verdict == 'fail' and policy == 'never'):
         assert verdict in captured.err and f'--fail-on {policy}' in captured.err
 
@@ -43,7 +44,8 @@ def test_compact_and_full_help(capsys):
     assert len(re.findall(r'^  -', short, re.M)) <= 30
     assert '--max-concurrency' in short and '--no-stream' in short
     assert '--nonstream' not in short and '--structured-output' not in short
-    assert '--latency-ms' not in short
+    # Advanced options have no entry of their own; --from names every flag that overrides a saved run.
+    assert not re.search(r'^  --latency-ms', short, re.M)
     with pytest.raises(SystemExit):
         main(['run', '--help-all'])
     full = capsys.readouterr().out
@@ -74,7 +76,11 @@ def test_init_valid_without_warnings_and_no_overwrite(engine, tmp_path, capsys):
     assert main(['init', '--engine', engine, '--output', str(output)]) == 0
     original = output.read_text()
     assert original.count('#') >= 5
+    assert ('# request_options: optional extra request fields, e.g. reasoning_effort or '
+            'chat_template_kwargs for reasoning models.\n') in original
+    assert 'https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml' in original
     config = yaml.safe_load(original)
+    assert 'request_options' not in config
     assert config['config_version'] == 2 and config['targets'][0]['metrics_profile'] != 'unknown'
     assert main(['validate', '--config', str(output), '--output-format', 'json']) == 0
     result = json.loads(capsys.readouterr().out.splitlines()[-1])
@@ -125,11 +131,11 @@ def test_never_does_not_remap_errors(failure, expected, tmp_path, monkeypatch, c
     if failure == 'model':
         def discover(*a):
             raise ModelSelectionError('Choose a model')
-        monkeypatch.setattr('giraffe.cli._discover_model', discover)
+        monkeypatch.setattr('giraffe.cli_parser.discover_model', discover)
     else:
         arguments += ['--model', 'tiny']
     if failure == 'preflight':
-        async def blocked(*a):
+        async def blocked(*a, **kwargs):
             raise PreflightError('endpoint unavailable', blocking=True)
         monkeypatch.setattr('giraffe.preflight.check_target', blocked)
     else:
@@ -294,7 +300,7 @@ async def test_quiet_suppresses_actual_run_progress(monkeypatch, capsys):
     from giraffe.cli import _run
     from giraffe.models import RunConfig
     async def suite(config, *, progress, stop_event):
-        progress({'target': 'local', 'scenario': 'warm', 'completed': 1, 'elapsed_seconds': 1})
+        progress({'event': 'request_started', 'target': 'local', 'scenario': 'warm', 'completed': 1, 'elapsed_seconds': 1})
         return RunReport(run_id='progress', started_at='now', finished_at='now',
                          overall='pass', manifest={})
     monkeypatch.setattr('giraffe.runner.run_suite', suite)
@@ -324,9 +330,10 @@ def test_baseline_regression_fails_and_exports(policy, expected, tmp_path, monke
                  '--skip-preflight', '--fail-on', policy, '--output', str(tmp_path / 'run'),
                  '--junit', str(junit), '--summary-md', str(summary)]) == expected
     assert capsys.readouterr().out.startswith('FAIL')
-    assert ET.parse(junit).findall('.//failure')
+    # The regression is an annotation; every testcase keeps its own result.
+    assert any('Baseline comparison' in (e.text or '') for e in ET.parse(junit).findall('.//system-out'))
     assert json.loads((tmp_path / 'run' / 'report.json').read_text())['overall'] == 'fail'
-    assert 'Baseline delta' in summary.read_text() and 'FAIL' in summary.read_text()
+    assert '### Baseline comparison vs ' in summary.read_text() and 'FAIL' in summary.read_text()
 
 
 @pytest.mark.parametrize('host,port', [('0.0.0.0', 8765), ('::', 8768)])
@@ -386,7 +393,7 @@ def test_blocked_runs_write_ci_outputs_without_changing_exit(blocker, tmp_path, 
     async def prepare(*a):
         if blocker == 'tokenizer':
             raise TokenizerUnavailable(reason)
-    async def preflight(*a):
+    async def preflight(*a, **kwargs):
         raise PreflightError(reason, blocking=True)
     monkeypatch.setattr('giraffe.local_tokenizer.ensure_tokenizers', prepare)
     monkeypatch.setattr('giraffe.preflight.check_target', preflight)
@@ -401,8 +408,151 @@ def test_blocked_runs_write_ci_outputs_without_changing_exit(blocker, tmp_path, 
     cases = ET.parse(junit).findall('.//testcase')
     assert [(c.get('name'), c.get('classname')) for c in cases] == [('access', 'local'), ('serving', 'local')]
     assert all(reason in ''.join(c.itertext()) and (c.find('error') is not None or c.find('skipped') is not None) for c in cases)
-    assert '**BLOCKED**' in summary.read_text() and reason in summary.read_text()
-    assert 'No report (run blocked before start)' in summary.read_text()
-    assert 'Report:' not in summary.read_text()
+    assert summary.read_text().startswith('## BLOCKED · ') and reason in summary.read_text()
+    assert '### Report' not in summary.read_text()
     assert not (tmp_path / 'run' / 'report.json').exists()
     assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('mode', [[], ['--quiet'], ['--json'], ['--verbose']])
+@pytest.mark.parametrize('retention,expected', [('all', 'sensitive answer'), ('none', '')])
+def test_cli_journals_completed_requests_before_suite_failure(
+        mode, retention, expected, tmp_path, monkeypatch, local_tokenizer):
+    from giraffe.evidence import recover_evidence
+    from giraffe.runner import record_sink
+    from tests.test_evidence import record
+
+    async def suite(config, *, progress, stop_event):
+        record_sink.get()(record())
+        progress({'event': 'condition_finished', 'condition_summary': {
+            'condition_id': 'warm', 'target': 'local', 'status': 'finished'}})
+        raise RuntimeError('suite died before final report')
+
+    previous_sink = record_sink.get()
+    monkeypatch.setattr('giraffe.runner.run_suite', suite)
+    with pytest.raises(RuntimeError, match='suite died'):
+        main(['run', '--url', 'http://server/v1', '--model', 'tiny',
+              '--checks', 'serving', '--skip-preflight', '--output', str(tmp_path / 'run'),
+              '--retention', retention, '--min-free-disk', '0', *mode])
+    recovered = recover_evidence(tmp_path / 'run', {})
+    assert recovered is not None, 'ordinary CLI runs must journal before final export'
+    assert len(recovered.requests) == 1 and recovered.requests[0].output == expected
+    assert recovered.conditions[0]['lifecycle_status'] == 'interrupted'
+    assert record_sink.get() is previous_sink
+    assert not (tmp_path / 'run' / 'report.json').exists()
+
+
+@pytest.fixture
+def interrupted_cli_run(tmp_path, monkeypatch):
+    import socket
+    from datetime import datetime, timezone
+    from giraffe.evidence import EvidenceWriter
+    from tests.test_evidence import record
+
+    writer = EvidenceWriter(tmp_path, {'config': {'retention': 'all'}}, run_id='interrupted')
+    writer.request_counts_start({'local': 1})
+    target_counts = {"sent": 2, "budget_counted": 1, "budget_counted_unsent": 0,
+                     "budget_exempt": 1, "saved_observations": 1,
+                     "budget_exempt_by_reason": {"preflight": 1}}
+    writer.request_counts_snapshot({**target_counts, "available": True, "complete": True,
+                                    "targets": {"local": target_counts}})
+    item = record().model_copy(update={'sent': True})
+    writer.record_finished(item)
+    writer.close()
+    with (tmp_path / 'evidence.jsonl').open('a') as stream:
+        stream.write('{"type":"record",')
+    meta = {'id': tmp_path.name, 'state': 'running', 'owner_host': socket.gethostname(), 'owner_pid': 12345,
+            'heartbeat_at': datetime.now(timezone.utc).isoformat()}
+    (tmp_path / '.web.json').write_text(json.dumps(meta))
+
+    def dead(pid, sig):
+        assert (pid, sig) == (12345, 0)
+        raise ProcessLookupError()
+
+    monkeypatch.setattr('giraffe.cli.os.kill', dead)
+    return tmp_path
+
+
+def test_report_saves_recovered_cli_journal_without_rewriting_evidence(interrupted_cli_run, capsys):
+    import xml.etree.ElementTree as ET
+
+    directory = interrupted_cli_run
+    before = {path.name: path.read_bytes() for path in directory.iterdir()}
+    junit, summary = directory / 'ci.xml', directory / 'ci.md'
+    assert main(['report', str(directory), '--html', '--junit', str(junit),
+                 '--summary-md', str(summary)]) == 0
+    from tests.test_report_export import export_text
+    exported = export_text(directory)
+    payload_counts = json.loads(exported[exported.index('{"schema"'):])['detail']['report']['request_counts']
+    assert payload_counts['sent'] == 2 and payload_counts['complete'] is False
+    assert 'sensitive answer' in exported  # The recovered, retained answer is in the page.
+    assert ET.parse(junit).findall('.//skipped')
+    assert 'INCONCLUSIVE' in summary.read_text()
+    output = capsys.readouterr()
+    assert 'Recovered 1 recorded requests' in output.err
+    assert 'INCONCLUSIVE' in output.out
+    assert 'Requests: 2 sent · 1 counted toward the limit · 1 exempt · 1 saved observation' in output.out
+    assert 'Exempt:' not in output.out  # the breakdown is a --verbose detail of the live run
+    recovered = RunReport.model_validate_json((directory / 'report.json').read_text())
+    assert recovered.overall == 'inconclusive' and len(recovered.requests) == 1
+    assert recovered.requests[0].output == 'sensitive answer'
+    assert (directory / 'evidence.jsonl').read_bytes() == before['evidence.jsonl']
+    metadata = json.loads((directory / '.web.json').read_text())
+    assert metadata['state'] == 'interrupted' and metadata['run_id'] == 'interrupted'
+
+
+@pytest.mark.parametrize('owner', ['live', 'self', 'permission', 'unknown_error', 'foreign', 'invalid'])
+def test_report_does_not_recover_possible_live_writer(interrupted_cli_run, monkeypatch, capsys, owner):
+    import os
+
+    directory = interrupted_cli_run
+    meta = json.loads((directory / '.web.json').read_text())
+    if owner == 'self':
+        meta['owner_pid'] = os.getpid()
+    elif owner == 'foreign':
+        meta['owner_host'] = 'different-host'
+    elif owner == 'invalid':
+        meta['owner_pid'] = True
+    (directory / '.web.json').write_text(json.dumps(meta))
+
+    def probe(pid, sig):
+        if owner == 'permission':
+            raise PermissionError()
+        if owner == 'unknown_error':
+            raise OSError('cannot determine owner')
+
+    monkeypatch.setattr('giraffe.cli.os.kill', probe)
+    assert main(['report', str(directory), '--html']) == 4
+    assert 'may still be running' in capsys.readouterr().err
+    assert not (directory / 'report.html').exists()
+    assert not (directory / 'report.json').exists()
+
+
+def test_intact_journal_outranks_summary(interrupted_cli_run, capsys):
+    # F14 (#223): summary.json does not block rebuilding the report from an intact journal.
+    directory = interrupted_cli_run
+    (directory / 'summary.json').write_text('{"overall":"fail"}')
+    assert main(['report', str(directory), '--html']) == 0
+    assert (directory / 'report.json').is_file() and not (directory / 'summary.json').exists()
+
+
+@pytest.mark.parametrize('saved', ['complete', 'corrupt'])
+def test_report_keeps_final_artifacts_authoritative(interrupted_cli_run, monkeypatch, capsys, saved):
+    directory = interrupted_cli_run
+    if saved == 'complete':
+        final = RunReport(run_id='final', started_at='now', finished_at='now',
+                          overall='pass', manifest={})
+        (directory / 'report.json').write_text(final.model_dump_json())
+    elif saved == 'corrupt':
+        (directory / 'report.json').write_text('{broken')
+    else:
+        (directory / 'summary.json').write_text('{"overall":"fail"}')
+    monkeypatch.setattr('giraffe.evidence.recover_evidence',
+                        lambda *a, **kw: pytest.fail('must not replace a final outcome'))
+    code = main(['report', str(directory), '--html'])
+    assert code == (0 if saved == 'complete' else 4)
+    if saved == 'complete':
+        from tests.test_report_export import export_text
+        assert 'sensitive answer' not in export_text(directory)  # The page shows the final report, not the journal.
+    else:
+        assert not (directory / 'report.html').exists()

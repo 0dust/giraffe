@@ -1,15 +1,19 @@
 """Findings-first results, navigation and safe actions in the real UI renderer."""
+import json
+
+import pytest
+
 from tests.test_ux_results import run_render_checks
 
 
 def test_finished_reports_open_results_and_keep_performance_deep_links():
     run_render_checks(r"""
 for(const overall of ['pass','fail','inconclusive']){
- reportView.id=null;location.hash='#runs/saved-run';detail(report([check('access',overall)],{overall}));
- assert.equal(reportView.tab,'results');
+ runViewState.reportView.id=null;location.hash='#runs/saved-run';detail(report([check('access',overall)],{overall}));
+ assert.equal(runViewState.reportView.tab,'results');
  assert($('#tab-results').parentNode.innerHTML.indexOf('tab-results')<$('#tab-results').parentNode.innerHTML.indexOf('tab-performance'));
 }
-reportView.id=null;location.hash='#runs/saved-run/performance';detail(report([check('access','pass')]));assert.equal(reportView.tab,'performance');
+runViewState.reportView.id=null;location.hash='#runs/saved-run/performance';detail(report([check('access','pass')]));assert.equal(runViewState.reportView.tab,'performance');
 """, dom=True)
 
 
@@ -27,8 +31,8 @@ assert.match(html,/<p class="finding-check-reason">Wrong city\.<\/p>/);
 
 def test_stopped_by_user_overrides_backend_budget_guidance():
     run_render_checks(r"""
-const value=report([check('generation','inconclusive',{summary:'Raise max_requests above 200.'})],{overall:'inconclusive',abort_reason:'Cancelled by user',requests:[{status:'completed'},{status:'cancelled'}],manifest:{request_plan:{planned_total:8},config:{checks:['generation'],targets:[]}}});
-const html=detail(value);assert.match(html,/<h1>Stopped by you<\/h1>/);assert.match(html,/2 of 8 planned requests finished\. Partial results below\./);
+const value=report([check('generation','inconclusive',{summary:'Raise max_requests above 200.'})],{overall:'inconclusive',abort_reason:'Cancelled by user',observations:{request_counts:requestCounts({sent:2,budget_counted:2})},requests:[{status:'completed'},{status:'cancelled'}],manifest:{request_plan:{planned_total:8},config:{checks:['generation'],targets:[]}}});
+const html=detail(value);assert.match(html,/<h1>Stopped by you<\/h1>/);assert.match(html,/2 of 8 planned requests counted\. Partial results below\./);
 assert.doesNotMatch(html.split('report-toolbar')[0],/Raise max_requests/);
 assert.equal(shortReason('One. Two. Three.').summary,'One. Two.');
 """)
@@ -75,9 +79,263 @@ assert.match(html,/\+30%/);assert.match(html,/-30%/);assert.match(html,/Regressi
 """)
 
 
+@pytest.mark.parametrize("comparison_status", ["pass", "fail", "inconclusive"])
+def test_headline_comparison_summary_keeps_current_failure_and_recorded_verdict(comparison_status):
+    from giraffe.run_wire import api_report
+    from tests.test_reporting import make_report
+
+    value = make_report(count=6)
+    value.checks[0].status = "fail"
+    value.checks[0].metrics = {"correct": 4, "scored": 6}
+    value.overall = "fail"
+    value.baseline = {
+        "run_id": "before-upgrade", "saved_baseline_name": "Reference <upgrade>",
+        "source_started_at": "2026-10-24T10:00:00Z", "status": comparison_status,
+        "acceptance": {"baseline": "fail", "current": "fail"},
+        "targets": [{"target": "local", "comparisons": [{
+            "check": "correctness", "scenario": "warm", "metric": "latency_ms",
+            "baseline": 222.6, "current": 288.4, "baseline_samples": 6, "current_samples": 6,
+            "observed_delta": 65.8, "observed_change": 29.5, "change_unit": "percent",
+            "status": comparison_status, "reason": "Sample variation crosses the threshold.",
+        }]}],
+    }
+    run_render_checks("const value=" + json.dumps(api_report(value)) + ";" + r"""
+detail(value);
+const summary=$('.comparison-summary');assert(summary,'comparison summary must be visible near the headline');
+assert.match(summary.textContent,/Current acceptance:.*Failed/);
+assert.match(summary.textContent,/Baseline comparison:/);
+assert.match(summary.textContent,new RegExp({pass:'No material regression',fail:'Regression detected',inconclusive:'Inconclusive'}[value.baseline.status]));
+assert.match(summary.textContent,/Reference <upgrade>/);assert.equal(summary.querySelector('upgrade'),null);
+assert.match(summary.textContent,/before-upgrade/);assert.match(summary.textContent,/2026/);
+assert.match(summary.textContent,/Reference acceptance:.*Failed/);
+const details=summary.querySelector('details.comparison-summary-details');assert(details);assert(!details.hasAttribute('open'));
+assert(details.classList.contains('comparison-support'));
+assert.equal(details.querySelector('summary').textContent,'Key changes (1)');
+function visibleText(node){if(node.nodeType===3)return node.nodeValue;if(node.matches('details,.field-help'))return '';return node.childNodes.map(visibleText).join('');}
+const visible=visibleText(summary);
+assert.match(visible,/Current acceptance:.*Failed/);assert.match(visible,/Baseline comparison:/);
+assert.match(visible,/Reference <upgrade>/);assert.match(visible,/Reference acceptance:.*Failed/);
+assert.doesNotMatch(visible,/Saving a reference does not approve/);
+assert(!visible.includes(value.comparison_summary.reason));
+const help=Array.from(summary.querySelectorAll('.field-help')).map(node=>node.textContent).join(' ');
+assert(help.includes(value.comparison_summary.reason));assert.match(help,/Saving a reference does not approve/);
+assert.match(summary.textContent,/222\.6 ms/);assert.match(summary.textContent,/288\.4 ms/);assert.match(summary.textContent,/\+29\.5%/);
+assert.match(summary.textContent,/Baseline n=6.*Current n=6/);
+assert.match(summary.textContent,/Sample variation crosses the threshold/);
+assert(!summary.closest('[role="tabpanel"]'),'summary must be shared by both tabs');
+chooseReportTab('performance');assert.equal($('.comparison-summary').textContent,summary.textContent);
+assert.equal($('#report-performance').hidden,false);
+""", dom=True)
+
+
+def test_comparison_summary_evidence_links_clear_filters_and_reveal_the_metric_section():
+    from giraffe.run_wire import api_report
+    from tests.test_reporting import make_report
+
+    value = make_report()
+    value.baseline = {"run_id": "reference", "status": "inconclusive", "targets": [{
+        "target": "local", "comparisons": [
+            {"check": "correctness", "scenario": "short", "metric": "latency_ms",
+             "baseline": 10, "current": 10, "status": "pass", "reason": "Stable response time."},
+            {"check": "correctness", "scenario": "warm", "metric": "latency_ms",
+             "baseline": 222.6, "current": 288.4, "status": "inconclusive",
+             "reason": "Too few samples."},
+        ]}]}
+    run_render_checks("const value=" + json.dumps(api_report(value)) + ";" + r"""
+(async()=>{
+detail(value);chooseReportTab('performance');runViewState.comparisonFilter='without_warnings';runViewState.comparisonCheck='other';renderDetail();
+const evidence=$('.comparison-summary [data-comparison-summary-section="timing"]');assert(evidence);
+assert.equal(evidence.getAttribute('href'),'#runs/saved-run/results/timing');
+await listeners.click({target:evidence,preventDefault(){}});
+await route();
+assert.equal(runViewState.comparisonFilter,'all');assert.equal(runViewState.comparisonCheck,'all');
+assert.equal(runViewState.reportView.tab,'results');assert($('#report-baseline-reference').open);
+assert.match($('#results-timing').textContent,/Too few samples/);
+assert.equal(document.activeElement,$('#results-comparison-metric-0-1'));
+assert.equal(document.activeElement.getAttribute('data-metric'),'latency_ms');
+const full=$('.comparison-summary [data-comparison-summary-section="comparison"]');assert(full);
+await listeners.click({target:full,preventDefault(){}});
+await route();
+assert.equal(document.activeElement,$('#report-baseline-reference summary'));
+})()
+""", dom=True)
+
+
+@pytest.mark.parametrize("metric,section,source,baseline,current", [
+    ("latency_ms", "timing", "comparisons", 200, 260),
+    ("correctness_rate", "answers", "comparisons", 1, 0.5),
+    ("output_tokens", "answers", "observed_outputs", 10, 20),
+    ("output_chars", "answers", "observed_outputs", 15, 30),
+    ("error_rate", "delivery", "comparisons", 0, 0.5),
+    ("valid_completion_rate", "delivery", "comparisons", 1, 0.5),
+])
+@pytest.mark.parametrize("with_load_test", [False, True], ids=["historical", "with_acceptance"])
+@pytest.mark.parametrize("start_tab", ["results", "performance"])
+def test_comparison_summary_load_metrics_reveal_their_category(
+    metric, section, source, baseline, current, with_load_test, start_tab,
+):
+    from giraffe.run_wire import api_report
+    from tests.test_reporting import make_report
+    from tests.test_ui_report_tabs import PERFORMANCE
+
+    value = make_report()
+    target = {"target": "local", source: [{
+        "check": "load", "scenario": "historical-load", "metric": metric,
+        "baseline": baseline, "current": current, "status": "fail",
+        "reason": "Recorded Load measurement changed.", "baseline_samples": 8, "current_samples": 8,
+        **({"descriptive": True} if source == "observed_outputs" else {}),
+    }]}
+    if with_load_test:
+        point = {"type": "combinations", "shape": "short_short", "pattern": "concurrent",
+                 "bursts": False, "level": 1, "status": "pass"}
+        target["load_test"] = {"status": "pass", "points": [{
+            "status": "pass", "acceptance_change": "unchanged_accepted", "baseline": point, "current": point,
+        }]}
+    value.baseline = {"run_id": "reference", "status": "fail", "targets": [target]}
+    evidence_id = "comparison-" + ("output" if source == "observed_outputs" else "metric") + "-0-0"
+    run_render_checks(PERFORMANCE + "const value=" + json.dumps(api_report(value)) + ";const expected=" +
+                      json.dumps({"section": section, "id": evidence_id, "metric": metric, "tab": start_tab,
+                                  "withLoadTest": with_load_test}) + ";value.performance=performanceFixture();" + r"""
+(async()=>{
+detail(value);chooseReportTab(expected.tab);
+runViewState.comparisonFilter='without_warnings';runViewState.comparisonCheck='other';renderDetail();
+$('#report-baseline-reference').open=false;$('.comparison-summary-details').open=true;
+assert.equal(Boolean($('#results-load-acceptance')),expected.withLoadTest);
+const action=$('[data-comparison-summary-evidence="'+expected.id+'"]');assert(action);
+await listeners.click({target:action,preventDefault(){}});await route();
+const destination=$('#results-'+expected.id);assert(destination);
+assert.equal(runViewState.comparisonFilter,'all');assert.equal(runViewState.comparisonCheck,'all');
+assert.equal(runViewState.reportView.tab,'results');
+assert($('#report-baseline-reference').open,'metric navigation must open the comparison disclosure');
+assert.equal(destination.closest('details:not([open])'),null,'metric evidence must be revealed');
+assert.equal(destination.closest('[hidden]'),null);assert(destination.getClientRects().length);
+assert.equal(document.activeElement,destination);assert.equal(destination.getAttribute('data-metric'),expected.metric);
+assert($('#results-'+expected.section).contains(destination));
+assert.equal(location.hash,'#runs/saved-run/results/'+expected.section);
+assert.equal(value.comparison_summary.rows.find(row=>row.evidence_id===expected.id).evidence_section,expected.section);
+})()
+""", dom=True)
+
+
+@pytest.mark.parametrize("evidence", ["load", "load_no_points"])
+def test_comparison_summary_opens_exact_target_for_load_evidence(evidence):
+    from giraffe.run_wire import api_report
+    from tests.test_reporting import make_report
+    from tests.test_ui_report_tabs import PERFORMANCE
+
+    value = make_report()
+    target = {"target": "loaded"}
+    point = {"type": "combinations", "shape": "short_short", "pattern": "concurrent", "bursts": False}
+    target["comparisons"] = [{"check": "correctness", "scenario": "warm", "metric": "latency_ms",
+        "baseline": 10, "current": 10, "status": "pass",
+        "output_work": {"current": {}, "baseline": {"valid_completions": 8}}}]
+    target["load_test"] = {"status": "fail", "points": [
+        {"status": "pass", "acceptance_change": "unchanged_accepted",
+         "baseline": {**point, "level": 1, "status": "pass"},
+         "current": {**point, "level": 1, "status": "pass"}},
+        {"status": "fail", "acceptance_change": "lost", "reason": "Loaded target lost concurrency 2.",
+         "baseline": {**point, "level": 2, "status": "pass"},
+         "current": {**point, "level": 2, "status": "fail"}},
+    ]}
+    expected_id = "results-comparison-load-1-1"
+    if evidence == "load_no_points":
+        target["load_test"] = {"status": "inconclusive", "reason": "Loaded target lost measurement coverage."}
+        expected_id = "results-comparison-load-1"
+    value.baseline = {"run_id": "reference", "status": "fail", "targets": [
+        {"target": "other", "comparisons": [{"check": "correctness", "metric": "correctness_rate",
+            "baseline": 1, "current": 1, "status": "pass"}]}, target,
+    ]}
+    run_render_checks(PERFORMANCE + "const value=" + json.dumps(api_report(value)) + ";const expectedId=" +
+                      json.dumps(expected_id) + ";value.performance=performanceFixture();" + r"""
+(async()=>{
+detail(value);chooseReportTab('performance');
+$('#report-baseline-reference').open=false;$('.comparison-summary-details').open=true;
+const action=$('.comparison-summary [data-comparison-summary-evidence="'+expectedId.slice('results-'.length)+'"]');assert(action);
+await listeners.click({target:action,preventDefault(){}});await route();
+const destination=$('#'+expectedId);assert(destination);
+assert.equal(document.activeElement,destination);assert($('#report-baseline-reference').open);
+assert.match(destination.textContent,/Loaded target lost/);
+assert.equal(destination.closest('[hidden]'),null);
+assert.equal(destination.closest('details:not([open])'),null);
+if(expectedId.includes('comparison-load-')){
+ assert.equal(action.getAttribute('data-comparison-summary-section'),'load-acceptance');
+ assert($('#results-load-acceptance').contains(destination));
+}
+const ids=$$('[id]').map(node=>node.id);assert.equal(new Set(ids).size,ids.length,'evidence IDs must be unique across report tabs');
+})()
+""", dom=True)
+
+
+@pytest.mark.parametrize("empty_side", ["baseline", "current"])
+def test_comparison_summary_output_evidence_skips_empty_work_before_a_valid_cohort(empty_side):
+    from giraffe.run_wire import api_report
+    from tests.test_reporting import make_report
+
+    value = make_report()
+    previous = {"reported_output_tokens_p50": 10, "reported_token_samples": 8,
+                "output_chars_p50": 15, "valid_completions": 8}
+    current = {**previous, "reported_output_tokens_p50": 20, "output_chars_p50": 30}
+    empty_work = {"baseline": previous, "current": current, empty_side: {}}
+    value.baseline = {"status": "pass", "run_id": "reference", "targets": [{"target": "local", "comparisons": [
+        {"check": "correctness", "scenario": "empty-work", "metric": "latency_ms", "status": "pass",
+         "baseline": 10, "current": 10, "output_work": empty_work},
+        {"check": "correctness", "scenario": "valid-work", "metric": "latency_ms", "status": "pass",
+         "baseline": 10, "current": 10, "output_work": {"baseline": previous, "current": current}},
+    ]}]}
+    run_render_checks("const value=" + json.dumps(api_report(value)) + ";" + r"""
+(async()=>{
+detail(value);const action=$('[data-comparison-summary-evidence="comparison-output-0-0"]');assert(action);
+await listeners.click({target:action,preventDefault(){}});await route();
+const evidence=$('#results-comparison-output-0-0');assert.equal(document.activeElement,evidence);
+assert.match(evidence.textContent,/10 tokens/);assert.match(evidence.textContent,/20 tokens/);
+assert.match(evidence.closest('[data-comparison-group]').textContent,/Valid work/);
+assert.doesNotMatch(evidence.closest('[data-comparison-group]').textContent,/Empty work/);
+})()
+""", dom=True)
+
+
+@pytest.mark.parametrize("baseline", [None, {"run_id": "old", "status": "inconclusive", "targets": [{
+    "target": "local", "status": "inconclusive", "reasons": ["Requested workload differs."]}]}])
+def test_comparison_summary_does_not_invent_missing_measurements(baseline):
+    from giraffe.run_wire import api_report
+    from tests.test_reporting import make_report
+
+    value = make_report()
+    value.baseline = baseline
+    run_render_checks("const value=" + json.dumps(api_report(value)) + ";" + r"""
+detail(value);const summary=$('.comparison-summary');assert(summary);
+assert.match(summary.textContent,value.baseline?/Requested workload differs/:/No baseline selected/);
+assert.doesNotMatch(summary.textContent,/0 ms|0%|n=0|No material regression/);
+if(!value.baseline){assert.equal((summary.textContent.match(/No baseline selected/g)||[]).length,1);assert.equal(summary.querySelector('button'),null);assert.equal(summary.querySelector('details'),null);}
+""", dom=True)
+
+
+def test_comparison_summary_reference_identity_and_legacy_disclosure():
+    run_render_checks(r"""
+state.detail={id:'saved-run'};
+for(const reference of [{run_id:'unique-reference-id'}, {name:'Named reference'}, {name:'Named reference',run_id:'other-run'}]){
+ const card=document.createElement('section');
+ card.innerHTML=renderBaselineSummary({baseline:{...reference,status:'pass',targets:[]}},'pass');
+ const line=card.querySelector('.comparison-summary-reference');
+ if(reference.run_id==='unique-reference-id'){assert.equal((line.textContent.match(/unique-reference-id/g)||[]).length,1);assert.equal(line.querySelector('code'),null);}
+ else if(!reference.run_id)assert.match(line.textContent,/Run not recorded/);
+ else assert.equal(line.querySelector('code').textContent,'other-run');
+ assert.equal(card.querySelector('.comparison-summary-details summary').textContent,'Full comparison');
+ assert.equal(card.querySelector('.comparison-summary-details').open,false);
+ assert.match(card.querySelector('#field-comparison-summary-reason-help').textContent,/Summary unavailable for this report/);
+ assert.equal(card.querySelector('.comparison-summary-reason'),null);
+ assert(card.querySelector('.comparison-summary-details .baseline-delta'));
+ assert(card.querySelector('.comparison-summary-actions [data-comparison-summary-section="comparison"]'));
+}
+const value=report([check('access','pass')],{baseline:{run_id:'reference',status:'pass'},comparison_summary:{comparison_status:'pass',reference:{name:'Reference',run_id:'reference'},rows:[{label:'Latency',scope:'Warm',baseline:'200 ms',current:'260 ms',change:'+30%',other_scopes:2}]}});
+detail(value);assert.match($('.comparison-summary-scope').textContent,/same result in 2 other scopes/);
+value.comparison_summary.rows[0].other_scopes=1;detail(value);assert.match($('.comparison-summary-scope').textContent,/same result in 1 other scope$/);
+""", dom=True)
+
+
 def test_live_plan_progress_collapsed_activity_and_one_completion_announcement():
     run_render_checks(r"""
-state.detail={id:'live',state:'running',request_plan:{planned_total:20},config:{max_requests:100,targets:[],checks:['access']},progress:{completed:4,attempted:6,elapsed_seconds:3},events:Array.from({length:8},(_,i)=>({event:'request_completed',elapsed_seconds:i,completed:i}))};
+state.detail={id:'live',state:'running',request_plan:{planned_total:20},config:{max_requests:100,targets:[],checks:['access']},progress:{completed:5,request_counts:requestCounts({sent:4,budget_counted:4}),attempted:6,elapsed_seconds:3},events:Array.from({length:8},(_,i)=>({event:'request_completed',elapsed_seconds:i,completed:i}))};
 renderDetail();assert.match($('#main').textContent,/Running/);assert.match($('#main').textContent,/4 of ~20 planned requests · 3s · limit 100/);
 const log=$('.live-activity');assert(!log.open);assert.equal(log.querySelectorAll('.event-row').length,5);assert.equal($('#tab-results').textContent,'Results');
 state.detail={id:'live',state:'completed',report:report([check('access','pass')])};renderDetail();const live=$('#run-announcement');assert.equal(live.getAttribute('aria-live'),'polite');assert.match(live.textContent,/Run complete/);const writes=live.writes;renderDetail();assert.equal(live.writes,writes);
@@ -134,8 +392,8 @@ def test_routes_rail_clicks_and_palette_follow_current_run_and_focus_heading():
  location.hash='#runs/A/results';await route();assertCurrent('A');
  location.hash='#runs/B/results';await route();assertCurrent('B');
  await listeners.click({target:$('#tab-performance'),preventDefault(){}});await route();
- assert.equal($('#report-sections').hidden,false);assert.equal($('#report-sections').querySelectorAll('a').length,9);
- await listeners.click({target:$('#report-sections a'),preventDefault(){}});await route();assert.equal(state.detail.id,'B');assert.equal(reportView.tab,'performance');
+ assert.equal($('#report-sections').hidden,false);assert.equal($('#report-sections').querySelectorAll('a').length,10);
+ await listeners.click({target:$('#report-sections a'),preventDefault(){}});await route();assert.equal(state.detail.id,'B');assert.equal(runViewState.reportView.tab,'performance');
  const dialog=document.createElement('dialog');dialog.setAttribute('id','command-dialog');document.body.insertBefore(dialog,null);
  dialog.showModal=function(){this.open=true;$('#command-search').focus=()=>{};};
  state.runs=[{id:'A',targets:[{model:'same-model'}]},{id:'B',targets:[{model:'same-model'}]}];openCommands();
@@ -166,12 +424,11 @@ assert.equal(shortReason(value).rest,'Third sentence.');
 """)
 
 
-def test_arrival_comparison_uses_request_rate_units_and_names_nested_load_points():
+def test_load_comparison_names_nested_load_points():
     run_render_checks(r"""
 const point={type:'combinations',shape:'short_short',pattern:'concurrent',level:2,status:'pass'};
-const value=report([check('load','fail')],{baseline:{run_id:'old',status:'fail',targets:[{target:'local',traffic_capacity:{status:'fail',baseline_highest_acceptable_rate_rps:5,current_highest_acceptable_rate_rps:4,reason:'Lost accepted rate.'},load_test:{points:[{baseline:point,current:{...point,status:'fail'},status:'fail',reason:'Lost acceptable load.'}]}}]}});
+const value=report([check('load','fail')],{baseline:{run_id:'old',status:'fail',targets:[{target:'local',load_test:{points:[{baseline:point,current:{...point,status:'fail'},status:'fail',reason:'Lost acceptable load.'}]}}]}});
 state.detail={id:'current',report:value};const html=renderComparison(value);
-assert.match(html,/5 req\/s/);assert.match(html,/4 req\/s/);assert.doesNotMatch(html,/500%|400%/);
 assert.match(html,/maintained concurrency 2/);assert.match(html,/Short input/);
 """)
 
@@ -204,8 +461,8 @@ def test_returning_to_same_run_during_evidence_fetch_starts_current_visit_fetch(
 
 def test_saved_partial_summary_uses_findings_and_user_stop_copy():
     run_render_checks(r"""
-state.detail={id:'partial',state:'interrupted',abort_reason:'cancelled by user',request_plan:{planned_total:8},config:{targets:[],checks:['access']},summary:{overall:'inconclusive',request_count:2,checks:[check('access','inconclusive'),check('json','skipped',{summary:'Not selected for this run.'})]},live_requests:[{id:'a',status:'completed'},{id:'b',status:'cancelled'}]};
-renderDetail();const html=nodes['#main'].innerHTML;assert.match(html,/<h1>Stopped by you<\/h1>/);assert.match(html,/2 of 8 planned requests finished/);
+state.detail={id:'partial',state:'interrupted',abort_reason:'cancelled by user',request_plan:{planned_total:8},config:{targets:[],checks:['access']},summary:{overall:'inconclusive',request_counts:requestCounts({sent:2,budget_counted:2}),checks:[check('access','inconclusive'),check('json','skipped',{summary:'Not selected for this run.'})]},live_requests:[{id:'a',status:'completed'},{id:'b',status:'cancelled'}]};
+renderDetail();const html=nodes['#main'].innerHTML;assert.match(html,/<h1>Stopped by you<\/h1>/);assert.match(html,/2 of 8 planned requests counted/);
 assert.match(html,/Not selected: JSON correctness/);assert.doesNotMatch(html,/data-verdict-check|data-check="local:json"/);assert.match(html,/<details class="run-diagnostics">/);
 nodes['#result-content']={innerHTML:''};listeners.click({target:{closest:q=>q==='[data-check]'?{dataset:{check:'local:access'}}:null}});
 assert.match(nodes['#result-content'].innerHTML,/finding-expanded/);

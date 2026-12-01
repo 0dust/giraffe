@@ -87,7 +87,8 @@ def test_storage_text_uses_binary_sizes_and_exact_default_limits(tmp_path, monke
 
     monkeypatch.setattr(giraffe.storage, "storage_summary", lambda *args, **kwargs: {
         "runs_bytes": 1024, "baselines_bytes": 2 * 1024**2, "free_bytes": 3 * 1024**4,
-        "baselines_shared_bytes": 0, "auto_cleanup": {}, "limits": DEFAULT_LIMITS, "runs": [{"id": "one", "bytes": 1536, "protected": False}]})
+        "baselines_shared_bytes": 0, "auto_cleanup": {}, "limits": DEFAULT_LIMITS, "runs": [{"id": "one", "bytes": 1536, "protected": False,
+                                                                          "recovery": {"state": "none"}}]})
     assert main(["storage", "--runs-dir", str(tmp_path)]) == 0
     text = capsys.readouterr().out
     for expected in ("Saved runs on disk: 1 KiB", "Baselines on disk: 2 MiB", "Free disk: 3 TiB",
@@ -163,15 +164,19 @@ def test_cli_marks_running_during_export_and_forwards_per_run_limit(tmp_path, mo
 
     directory = tmp_path / "run"
     original = giraffe.reporting.write_report
+    invocation_ids = []
 
     async def run(config, **kwargs):
         meta = json.loads((directory / ".web.json").read_text())
-        assert set(meta) == {"id", "state", "started_at", "owner_pid", "owner_host", "heartbeat_at"} and meta["state"] == "running"
+        assert set(meta) == {"id", "state", "started_at", "invocation_id", "owner_pid", "owner_host", "heartbeat_at"}
+        assert meta["state"] == "running"
         assert meta["owner_pid"] > 0
+        assert meta["invocation_id"]
+        invocation_ids.append(meta["invocation_id"])
         return RunReport(run_id="done", started_at="now", finished_at="now", overall="pass", manifest={})
 
     def export(report, path, **kwargs):
-        assert kwargs == {"max_run_storage": 7, "html": False}
+        assert kwargs == {"max_run_storage": 7}
         plan = cleanup_plan(tmp_path, keep_latest=0)
         assert not plan["candidates"] and plan["protected"][0]["id"] == "run"
         return original(report, path, **kwargs)
@@ -180,4 +185,6 @@ def test_cli_marks_running_during_export_and_forwards_per_run_limit(tmp_path, mo
     monkeypatch.setattr(giraffe.reporting, "write_report", export)
     assert main(["run", "--url", "http://localhost", "--model", "tiny", "--skip-preflight",
                  "--output", str(directory), "--min-free-disk", "0", "--max-run-storage", "7"]) == 0
-    assert json.loads((directory / ".web.json").read_text())["state"] == "completed"
+    meta = json.loads((directory / ".web.json").read_text())
+    assert meta["state"] == "completed"
+    assert meta["invocation_id"] == invocation_ids[0]

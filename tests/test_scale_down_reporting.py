@@ -2,9 +2,11 @@
 from copy import deepcopy
 import json
 
+import pytest
+
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe.models import RunReport
-from giraffe.reporting import _render, _retained, compare_baseline, reproduction_export
+from giraffe.reporting import _retained, compare_baseline, reproduction_export
 from giraffe.storage import cleanup_plan, write_metadata
 from tests.test_scale_down import scenario, evaluate
 
@@ -22,16 +24,21 @@ def report_fixture(*, interrupted=False):
         requests=records, checks=[check], observations={'targets':{'service':{'scale_down':evidence}}})
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_three_results_and_original_failed_request_are_visible_in_html():
     report = report_fixture(interrupted=True)
-    html = _render(_retained(report))
-    for label in ['Client-visible continuity', 'Backend drain semantics', 'Remaining capacity', 'Event timeline', 'router-boot-1', 'operator']:
-        assert label in html
-    assert 'peer closed' in html
-    assert 'Drain-window requests: pass; post-exit requests: pass.' in html
-    assert 'retained answer' not in html
     assert report.checks[0].metrics['results']['continuity']['status'] == 'fail'
     assert report.checks[0].metrics['results']['capacity']['status'] == 'pass'
+    from giraffe.reporting import _retained
+    from tests.test_ux_results import run_render_checks
+    run_render_checks('const saved=' + _retained(report).model_dump_json() + ';' + r"""
+const html=renderCheck(saved.checks[0],saved);
+for(const label of ['Client-visible continuity','Backend drain','Remaining capacity','Event timeline and request cohorts','router-boot-1','operator'])assert(html.includes(label),label);
+// The original interrupted request links to its evidence (its error, 'peer closed', is in that record).
+assert(html.includes(`data-request="${saved.requests[1].id}"`));
+assert.equal(saved.requests[1].error,'peer closed');
+assert(!html.includes('retained answer'));
+""")
 
 
 def test_reproduction_separates_executable_settings_from_historical_event():
@@ -107,10 +114,12 @@ def test_recovery_with_retention_none_preserves_output_budget_uncertainty(tmp_pa
         status='completed', valid=False, error=REASONING_BUDGET_ERROR, finish_reason='length',
         output='', reasoning='thinking...', reasoning_tokens=None, score=None, answer_chars=0))
     assert reasoning_budget(report.requests[2]) is True
+    assert report.requests[2].outcome == 'budget_exhausted'
     recovered = journal_report(tmp_path, report)
     post = next(record for record in recovered.requests if record.id == 'post')
     assert post.output == post.reasoning == '' and post.reasoning_tokens is None
-    assert reasoning_budget(post) is False
+    assert reasoning_budget(post) is True
+    assert post.reasoning_stripped and post.outcome == 'budget_exhausted'
     check = next(check for check in recovered.checks if check.id == 'scale_down')
     assert statuses(check) == dict(continuity='inconclusive', drain='inconclusive', capacity='inconclusive')
     window = check.metrics['results']['capacity']['metrics']['windows']['post_removal']

@@ -1,8 +1,9 @@
-"""Automatic bounded Prometheus scrapes; shared counters never imply causality."""
+"""Bounded runtime metrics scrapes; shared observations never imply causality."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -13,14 +14,24 @@ from datetime import datetime, timezone
 
 import httpx
 
+from giraffe import clock, outbound
+from . import states
 from .caps import (
     MAX_DEPLOYMENT_HISTORY, MAX_METRICS_BODY_BYTES, MAX_METRICS_LABELS,
     MAX_METRICS_LABEL_CHARS,
 )
-from giraffe.deployment import sanitize
+from giraffe.deployment import redact_url, sanitize
 from .models import MAX_SCALE_DOWN_SNAPSHOTS
 
 logger = logging.getLogger(__name__)
+
+# Public snapshot reasons emitted by the Prometheus parser.
+TELEMETRY_SNAPSHOT_REASONS = {
+    states.TELEMETRY_EMPTY_RESPONSE: "Successful response contains no usable statistics; system health and instrumentation state unknown.",
+    states.TELEMETRY_ABSENT_FAMILIES: "Relevant metric families absent; missing is unknown, not zero.",
+    states.TELEMETRY_UNSUPPORTED_FORMAT: "Unrecognized metrics format or runtime profile.",
+    states.TELEMETRY_STALE_SAMPLES: "Only stale source samples were returned.",
+}
 
 
 # Exact names and units, not substring guesses. Profiles are explicit runtime contracts.
@@ -98,6 +109,19 @@ TGI = {
     "tgi_request_inference_duration_bucket": ("server_inference_bucket", "counter", "requests"),
 }
 ENGINE_METRICS = {"llamacpp": LLAMACPP, "lmdeploy": LMDEPLOY, "tgi": TGI}
+# MTPLX v2.12.3 server/openai.py _metrics_envelope: completed-request values,
+# not cumulative counters, scheduler state, GPU memory or KV-cache occupancy.
+MTPLX = {
+    "ttft_s": ("mtplx_latest_ttft_seconds", "seconds", "TTFT"),
+    "request_elapsed_s": ("mtplx_latest_request_seconds", "seconds", "duration"),
+    "decode_tok_s": ("mtplx_latest_decode_tokens_per_second", "tokens/s", "decode rate"),
+    "prefill_tok_s": ("mtplx_latest_prefill_tokens_per_second", "tokens/s", "prefill rate"),
+    "prompt_tokens": ("mtplx_latest_prompt_tokens", "tokens", "prompt tokens"),
+    "completion_tokens": ("mtplx_latest_completion_tokens", "tokens", "completion tokens"),
+    "cached_tokens": ("mtplx_latest_cached_tokens", "tokens", "cached tokens"),
+}
+MTPLX_OUTCOME_FLAGS = ("stream_error", "request_cancelled", "stream_cancelled_by_client", "memory_refusal")
+MTPLX_REFERENCE = "https://github.com/youssofal/MTPLX/blob/v2.12.3/mtplx/server/openai.py"
 ENGINE_METRIC_REFERENCES = {
     "llamacpp": "llama.cpp tools/server/README.md /metrics contract (b11696)",
     "lmdeploy": "LMDeploy lmdeploy/metrics/loggers.py; runtime/version qualification required",
@@ -126,7 +150,7 @@ SPEC_LABEL = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\[\\n"]|[^"\\]
 SERVING_FAMILIES = {"cache_occupancy", "running", "waiting", "preemptions"}
 GPU_FAMILIES = {entry[0] for entry in GPU.values()}
 METRIC_FAMILIES = {entry[0] for mapping in (V1, LEGACY, SGLANG, *ENGINE_METRICS.values(), GPU, HOST)
-                   for entry in mapping.values()}
+                   for entry in mapping.values()} | {entry[0] for entry in MTPLX.values()}
 # NVIDIA DCGM adverse bits: HW slowdown, SW/HW thermal, power brake.
 # Idle/application-clock/sync-boost/display-clock reasons alone are not failures.
 GPU_THROTTLE_REASONS = {8: "hardware slowdown",
@@ -160,7 +184,7 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     warnings, informational = [], []
     completed = 0
     for index, snap in enumerate(snapshots):
-        if snap.get("status") not in {"available", "stale_samples", "absent_families"}:
+        if snap.get("status") not in states.TELEMETRY_USABLE_STATUSES:
             continue
         samples = [s for s in snap.get("samples", []) if s["family"] in GPU_FAMILIES]
         if _families_truncated(snap, GPU_FAMILIES):
@@ -332,7 +356,111 @@ def _spec_labels(raw_labels):
     return labels
 
 
+def _mtplx_number(value):
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _mtplx_envelope(body):
+    if not body.lstrip().startswith("{"):
+        return None
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if (isinstance(payload, dict) and "latest" in payload
+            and (payload["latest"] is None or isinstance(payload["latest"], dict))
+            and isinstance(payload.get("recent"), list)
+            and isinstance(payload.get("tool_parse_counters"), dict)):
+        return payload
+    return None
+
+
+def _parse_mtplx(payload, target, config):
+    latest = (payload.get("latest") or {}) if payload is not None else {}
+    flags, invalid_flags = {}, []
+    for field in MTPLX_OUTCOME_FLAGS:
+        if field in latest:
+            if type(latest[field]) is bool:
+                flags[field] = latest[field]
+            else:
+                invalid_flags.append(field)
+    if flags.get("stream_error") or flags.get("memory_refusal"):
+        outcome = "failed"
+    elif flags.get("request_cancelled") or flags.get("stream_cancelled_by_client"):
+        outcome = "cancelled"
+    else:
+        outcome = "unknown" if invalid_flags or not latest else "completed"
+    outcome_reason = (
+        f"MTPLX latest receipt {outcome}; partial-request measurements are withheld from completed-request observations."
+        if outcome in {"failed", "cancelled"} else
+        "MTPLX latest receipt has invalid outcome flags; completed-request measurements are withheld."
+        if invalid_flags else None)
+    completed = _mtplx_number(latest.get("completed_at_s"))
+    timestamp = completed * 1000 if completed is not None else None
+    if timestamp is not None and not math.isfinite(timestamp):
+        completed = timestamp = None
+    timestamp_reason = (
+        "MTPLX latest receipt has an invalid completion timestamp; completed-request measurements are withheld."
+        if latest.get("completed_at_s") is not None and completed is None else None)
+    measurements = latest if outcome_reason is None and timestamp_reason is None else {}
+    age = time.time() - completed if completed is not None else None
+    stale = age is not None and (age > config.metrics_max_age_seconds or age < -5)
+    samples, invalid, truncated = [], [], []
+    # Do not persist latest/recent wholesale: envelopes may contain user text,
+    # request/session identity and previews. Only safe outcome flags and numeric
+    # fields from a completed request are saved; error rates can use other timing.
+    for field, (family, unit, _) in MTPLX.items():
+        value = _mtplx_number(measurements.get(field))
+        if value is None or unit == "tokens" and not value.is_integer():
+            if measurements.get(field) is not None:
+                invalid.append(family)
+            continue
+        if len(samples) >= config.metrics_max_series:
+            truncated.append(family)
+            continue
+        samples.append({
+            "name": "mtplx:latest_" + field, "family": family, "kind": "gauge",
+            "unit": unit, "value": value, "labels": {},
+            "sample_timestamp_ms": timestamp, "age_seconds": age, "stale": stale,
+            "freshness": "completed-request timestamp" if completed is not None
+                         else "scrape only; completed-request freshness unknown",
+            "provenance": "MTPLX latest completed request; not linked to this run",
+        })
+    families = {sample["family"] for sample in samples if not sample["stale"]}
+    state = (states.TELEMETRY_UNSUPPORTED_FORMAT if payload is None else
+             states.TELEMETRY_STALE_SAMPLES if samples and stale else states.TELEMETRY_AVAILABLE)
+    return {
+        "status": state, "samples": samples,
+        "missing_families": sorted((SERVING_FAMILIES | {entry[0] for entry in MTPLX.values()}) - families),
+        "series_limit_reached": bool(truncated), "truncated_families": sorted(truncated),
+        "invalid_families": sorted(invalid), "mapping": "mtplx", "profile": "mtplx",
+        "profile_source": "observed MTPLX JSON envelope" if target.metrics_profile == "unknown" else "configured profile",
+        "mapping_reference": MTPLX_REFERENCE, "runtime_version": target.metrics_runtime_version,
+        "version_verification": "JSON contract matches MTPLX v2.12.3; runtime identity/version require deployment evidence.",
+        "instrumentation": target.instrumentation, "instrumentation_provenance": "user-supplied; unverified",
+        "latest_completed_at_s": completed, "latest_timestamp_reason": timestamp_reason,
+        "latest_outcome": outcome, "latest_outcome_flags": flags,
+        "invalid_outcome_flags": invalid_flags, "latest_outcome_reason": outcome_reason,
+        "reason": "Unrecognized MTPLX metrics JSON envelope." if payload is None else
+                  outcome_reason if outcome_reason is not None else
+                  timestamp_reason if timestamp_reason is not None else
+                  "Only stale completed-request samples were returned." if samples and stale else
+                  "MTPLX endpoint available; latest completed-request fields are missing or invalid, not zero." if not samples else
+                  "Latest completed request may predate this run; no request-window attribution or live scheduler coverage.",
+    }
+
+
 def parse(body, target, config, *, host=False):
+    if not host and target.metrics_profile in {"unknown", "mtplx"}:
+        envelope = _mtplx_envelope(body)
+        if envelope is not None or target.metrics_profile == "mtplx":
+            return _parse_mtplx(envelope, target, config)
     # Identify only published exact-name contracts. User-selected contracts win;
     # unrelated exporters and similarly named metrics cannot invent a runtime.
     detected = None
@@ -424,16 +552,16 @@ def parse(body, target, config, *, host=False):
             )
     families = {s["family"] for s in samples if not s["stale"]}
     state = (
-        "stale_samples"
+        states.TELEMETRY_STALE_SAMPLES
         if samples and all(s["stale"] for s in samples)
-        else "available"
+        else states.TELEMETRY_AVAILABLE
         if samples
-        else "absent_families"
+        else states.TELEMETRY_ABSENT_FAMILIES
         if recognized
-        else "unsupported_format"
+        else states.TELEMETRY_UNSUPPORTED_FORMAT
     )
     if not body.strip() or body.strip() in {"[]", "{}"}:
-        state = "empty_response"
+        state = states.TELEMETRY_EMPTY_RESPONSE
     required = {"host_cpu_seconds", "host_ram_total", "host_ram_available"} if host else (
         (SERVING_FAMILIES - {"preemptions"}) | {"retractions"}
         if target.metrics_profile == "sglang" else SERVING_FAMILIES
@@ -460,22 +588,18 @@ def parse(body, target, config, *, host=False):
                                  if detected else "user-supplied profile/version; verify with recorded deployment discovery"),
         "instrumentation": target.instrumentation,
         "instrumentation_provenance": "user-supplied; unverified",
-        "reason": {
-            "empty_response": "Successful response contains no usable statistics; system health and instrumentation state unknown.",
-            "absent_families": "Relevant metric families absent; missing is unknown, not zero.",
-            "unsupported_format": "Unrecognized metrics format or runtime profile.",
-            "stale_samples": "Only stale source samples were returned.",
-        }.get(state, "Observed metrics; shared traffic and between-scrape peaks remain unknown."),
+        "reason": TELEMETRY_SNAPSHOT_REASONS.get(
+            state, "Observed metrics; shared traffic and between-scrape peaks remain unknown."),
     }
 
 
 def _metrics_client(config, target, timeout):
     # Loading CA certificates can block even for an HTTP statistics endpoint.
     verify = ssl.create_default_context(cafile=config.ca_bundle) if config.ca_bundle else True
-    return httpx.AsyncClient(
+    return outbound.attach(httpx.AsyncClient(
         verify=verify, proxy=config.proxy, headers=_metrics_headers(target),
         timeout=timeout, follow_redirects=False,
-    )
+    ))
 
 
 def _parse_body(body, target, config, *, host=False):
@@ -491,7 +615,7 @@ async def _scrape_runtime(run, target, phase, *, force=False):
     result = {
         "phase": phase,
         "collected_at": stamp(),
-        "elapsed_seconds": time.monotonic() - run.start,
+        "elapsed_seconds": clock.monotonic() - run.start,
         "runtime_version": target.metrics_runtime_version,
         "profile": target.metrics_profile,
         "samples": [],
@@ -500,11 +624,11 @@ async def _scrape_runtime(run, target, phase, *, force=False):
         "endpoint_source": "configured metrics_url" if target.metrics_url else "same-origin /metrics discovery",
     }
     previous = run.observations[target.name].get("runtime_metrics_discovery")
-    if not target.metrics_url and previous and previous["status"] not in {"available", "stale_samples"}:
+    if not target.metrics_url and previous and previous["status"] not in states.TELEMETRY_DISCOVERY_REUSABLE_STATUSES:
         return result | {"status": previous["status"], "reason": previous["reason"], "attempted": False}
-    remaining = min(run.config.metrics_timeout_seconds, run.deadline - time.monotonic())
+    remaining = min(run.config.metrics_timeout_seconds, run.deadline - clock.monotonic())
     if run.stop.is_set() or remaining <= 0:
-        return result | {"status": "run_stopped", "reason": "Run stopped or deadline reached."}
+        return result | {"status": states.TELEMETRY_RUN_STOPPED, "reason": "Run stopped or deadline reached."}
     try:
         async with asyncio.timeout(remaining):
             client = await asyncio.to_thread(_metrics_client, run.config, target, remaining)
@@ -513,14 +637,14 @@ async def _scrape_runtime(run, target, phase, *, force=False):
                     result["http_status"] = response.status_code
                     if response.status_code in {401, 403}:
                         result.update({
-                            "status": "authentication_denied",
-                            "reason": f"Metrics endpoint {url} denied access (HTTP {response.status_code}); inference credentials were not forwarded.",
+                            "status": states.TELEMETRY_AUTHENTICATION_DENIED,
+                            "reason": f"Metrics endpoint {redact_url(url)} denied access (HTTP {response.status_code}); inference credentials were not forwarded.",
                         })
                         return _remember_discovery(run, target, result)
                     if response.status_code == 404:
                         result.update({
-                            "status": "endpoint_absent",
-                            "reason": f"Metrics endpoint {url} returned HTTP 404; no runtime exporter was available at that route.",
+                            "status": states.TELEMETRY_ENDPOINT_ABSENT,
+                            "reason": f"Metrics endpoint {redact_url(url)} returned HTTP 404; no runtime exporter was available at that route.",
                         })
                         return _remember_discovery(run, target, result)
                     response.raise_for_status()
@@ -528,7 +652,7 @@ async def _scrape_runtime(run, target, phase, *, force=False):
                     async for chunk in response.aiter_bytes():
                         if len(body) + len(chunk) > MAX_METRICS_BODY_BYTES:
                             result.update({
-                                "status": "response_limit",
+                                "status": states.TELEMETRY_RESPONSE_LIMIT,
                                 "reason": "Statistics response exceeds 1 MiB.",
                             })
                             return _remember_discovery(run, target, result)
@@ -537,7 +661,7 @@ async def _scrape_runtime(run, target, phase, *, force=False):
     except (httpx.HTTPError, OSError, ValueError, UnicodeError, TimeoutError) as exc:
         logger.debug("Statistics collection failed", exc_info=True)
         result.update(
-            status="connection_failure",
+            status=states.TELEMETRY_CONNECTION_FAILURE,
             reason=f"Statistics unavailable ({type(exc).__name__}); instrumentation state unknown.",
         )
     instrument = (
@@ -550,7 +674,7 @@ async def _scrape_runtime(run, target, phase, *, force=False):
         result["instrumentation_evidence"] = instrument
         result["instrumentation"] = instrument["value"]
         result["instrumentation_provenance"] = instrument["provenance"]
-    result["scrape_duration_seconds"] = time.monotonic() - run.start - result["elapsed_seconds"]
+    result["scrape_duration_seconds"] = clock.monotonic() - run.start - result["elapsed_seconds"]
     return _remember_discovery(run, target, result)
 
 
@@ -580,7 +704,7 @@ async def sample_during(run, target, *, stop_event: asyncio.Event):
                 limitations.append(reason)
 
     last = None
-    while not stop_event.is_set() and not run.stop.is_set() and time.monotonic() < run.deadline:
+    while not stop_event.is_set() and not run.stop.is_set() and clock.monotonic() < run.deadline:
         if len(data["snapshots"]) >= run.config.metrics_max_samples - 1:
             data["sample_limit_reached"] = True
             lifecycle_limit_reached()
@@ -626,11 +750,12 @@ async def sample_during(run, target, *, stop_event: asyncio.Event):
 
 def summarize(data, threshold):
     _, spec_deltas = _derive_spec_decode(data["snapshots"])
+    latest_request_families = {family for family, _, _ in MTPLX.values()}
     groups = defaultdict(list)
     phases = defaultdict(set)
     for snap in data["snapshots"]:
         for sample in snap.get("samples", []):
-            if not sample["stale"]:
+            if not sample["stale"] and sample["family"] not in latest_request_families:
                 key = (sample["name"], str(sorted(sample["labels"].items())))
                 groups[key].append((snap, sample))
                 phases[snap["phase"]].add(key)
@@ -683,7 +808,7 @@ def summarize(data, threshold):
             else "unverified",
         },
         label_scopes=sorted(identities),
-        failures=sum(s["status"] != "available" for s in data["snapshots"]),
+        failures=sum(s["status"] not in states.TELEMETRY_USABLE_STATUSES for s in data["snapshots"]),
         interpretation="Concurrent observations provide context, not causality. Sampling can miss peaks. Missing counters are unknown. Label changes create separate series; counters are never joined across replicas.",
     )
     data["derived"] = derive_server_metrics(data, host_configured=data.get("host_configured", False))
@@ -695,19 +820,19 @@ async def _scrape_host(run, target, phase):
     from urllib.parse import urlsplit
 
     result = {"phase": phase, "collected_at": stamp(),
-              "elapsed_seconds": time.monotonic() - run.start, "samples": [],
+              "elapsed_seconds": clock.monotonic() - run.start, "samples": [],
               "host_identity": urlsplit(target.host_metrics_url).hostname,
               "collection_period_seconds": run.config.metrics_interval_seconds,
               "max_age_seconds": run.config.metrics_max_age_seconds,
               "scope": "server-wide; configured exporter host, not runner resources"}
-    remaining = min(run.config.metrics_timeout_seconds, run.deadline - time.monotonic())
+    remaining = min(run.config.metrics_timeout_seconds, run.deadline - clock.monotonic())
     if run.stop.is_set() or remaining <= 0:
-        return result | {"status": "run_stopped", "reason": "Run stopped or deadline reached."}
+        return result | {"status": states.TELEMETRY_RUN_STOPPED, "reason": "Run stopped or deadline reached."}
     try:
         def make_client():
             verify = ssl.create_default_context(cafile=run.config.ca_bundle) if run.config.ca_bundle else True
-            return httpx.AsyncClient(verify=verify, proxy=run.config.proxy, timeout=remaining,
-                                     follow_redirects=False)
+            return outbound.attach(httpx.AsyncClient(verify=verify, proxy=run.config.proxy, timeout=remaining,
+                                                     follow_redirects=False))
         async with asyncio.timeout(remaining):
             client = await asyncio.to_thread(make_client)
             async with client:
@@ -716,7 +841,7 @@ async def _scrape_host(run, target, phase):
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(body) + len(chunk) > MAX_METRICS_BODY_BYTES:
-                            return result | {"status": "response_limit", "reason": "Host statistics response exceeds 1 MiB."}
+                            return result | {"status": states.TELEMETRY_RESPONSE_LIMIT, "reason": "Host statistics response exceeds 1 MiB."}
                         body.extend(chunk)
         result.update(await asyncio.to_thread(_parse_body, body, target, run.config, host=True))
         hosts = {s["labels"].get("nodename") for s in result["samples"]
@@ -724,8 +849,8 @@ async def _scrape_host(run, target, phase):
         result["reported_host_identities"] = sorted(h for h in hosts if h)
     except (httpx.HTTPError, OSError, ValueError, UnicodeError, TimeoutError) as exc:
         logger.debug("Statistics collection failed", exc_info=True)
-        result.update(status="connection_failure", reason=f"Host statistics unavailable ({type(exc).__name__}).")
-    result["scrape_duration_seconds"] = time.monotonic() - run.start - result["elapsed_seconds"]
+        result.update(status=states.TELEMETRY_CONNECTION_FAILURE, reason=f"Host statistics unavailable ({type(exc).__name__}).")
+    result["scrape_duration_seconds"] = clock.monotonic() - run.start - result["elapsed_seconds"]
     return result
 
 
@@ -739,11 +864,10 @@ async def scrape(run, target, phase, *, force=False):
     return result
 
 
-def _derived(value, unit, source, *, reason=None, state=None, samples=0, eligible=0, **details):
+def _derived(value, unit, source, *, reason=None, action=None, cause=None, detail=None, state=None, samples=0, eligible=0, **details):
     return {"value": value, "unit": unit, "source": source,
             "state": state or ("measured" if value is not None else "insufficient_evidence"),
-            "reason": reason or ("No fresh compatible observations or nonzero measurement population." if value is None else None),
-            "action": None if value is not None else "Collect at least two fresh compatible exporter samples during the workload.",
+            "reason": reason, "action": action, "cause": cause, "detail": detail,
             "sample_count": samples, "eligible_count": eligible, "scope": "server-wide",
             "details": details}
 
@@ -757,7 +881,7 @@ def _families_truncated(snapshot, families):
 
 def _fresh_families(snapshot, families):
     """A failed, truncated, duplicate or stale scope cannot form a counter interval."""
-    if (snapshot.get("status") not in {"available", "absent_families"}
+    if (snapshot.get("status") not in {states.TELEMETRY_AVAILABLE, states.TELEMETRY_ABSENT_FAMILIES}
             or _families_truncated(snapshot, families)
             or set(families).intersection(snapshot.get("invalid_families", []))):
         return None
@@ -846,6 +970,7 @@ def _derive_sglang_spec_decode(snapshots):
         row = _derived(value, unit, f"{definition}; latest SGLang-reported gauge, not a run-window total",
             samples=len(series), eligible=sum(s.get("family") == family for s in latest.get("samples", [])),
             reason=None if series else "No valid SGLang gauge in the latest scrape; enabled state is unknown.",
+            cause="data_missing" if value is None else None,
             measurement="scheduler_gauge", activity="unknown", series=series,
             collected_at=latest.get("collected_at"), elapsed_seconds=latest.get("elapsed_seconds"),
             aggregation="Each scheduler label series is separate; no pooling, sums or run-window averages.",
@@ -914,7 +1039,9 @@ def _derive_spec_decode(snapshots):
     for family, unit in zip(families, ("drafts", "tokens", "tokens")):
         metrics[family] = _derived(totals[family] if windows else None, unit,
             "Sum of matching adjacent speculative-decoding counter deltas; server-wide",
-            samples=len(windows), eligible=eligible, reason=None if windows else reason, **details)
+            samples=len(windows), eligible=eligible, reason=None if windows else reason,
+            cause="data_missing" if not windows else None,
+            action=None if windows else "Check that the exporter exposes coherent draft, proposed-token and accepted-token counters.", **details)
     for key, value, unit, formula in (
         ("spec_decode_proposal_length", proposed / drafts if drafts else None, "tokens/draft", "Δproposed tokens / Δdrafts"),
         ("spec_decode_acceptance_ratio", accepted / proposed if proposed else None, "fraction", "Δaccepted tokens / Δproposed tokens"),
@@ -922,6 +1049,8 @@ def _derive_spec_decode(snapshots):
         metrics[key] = _derived(value, unit, formula + "; pooled matching server-wide intervals",
             samples=len(windows), eligible=eligible,
             reason=None if value is not None else reason if not windows else "No nonzero denominator in valid observed intervals; ratio unavailable.",
+            cause="data_missing" if not windows else "too_few_samples" if value is None else None,
+            action=None if value is not None else "Run more requests so speculative-decoding counters change between scrapes.",
             **details)
     metrics["spec_decode_accepted_tokens"]["details"].update(
         accepted_tokens_by_position=[{"position": position, "accepted_tokens": count, "drafts": denominator,
@@ -940,6 +1069,10 @@ def _mean_duration(snapshots, family):
     return _derived(1000 * total / count if count else None, "ms", "1000 × matching Δsum / Δcount; server-wide",
                     samples=count, eligible=len(snapshots), reason=None if count else
                     "No fresh matching duration sum/count increments; reset, missing scope or zero count.",
+                    cause=("data_missing" if excluded else "too_few_samples") if not count else None,
+                    action=None if count else
+                    "Check exporter resets and matching label scopes; collect a fresh stable duration-counter interval." if excluded else
+                    "Run more requests so duration counters change between scrapes.",
                     duration_seconds=sum(t for t, _ in intervals), excluded_intervals=excluded,
                     attribution="Includes other server traffic; not request-linked.")
 
@@ -992,11 +1125,46 @@ def _histogram_percentiles(snapshots, family):
             state="estimated" if value is not None else "insufficient_evidence", samples=population,
             eligible=len(snapshots), reason=None if value is not None else
             "No complete compatible histogram increments, zero observations, or percentile falls in unbounded +Inf bucket.",
+            cause="too_few_samples" if value is None else None,
+            action=None if value is not None else "Run more requests so histogram counters change between scrapes.",
             bucket_bounds_seconds=bounds,
             bucket_resolution_seconds=[b for b in sorted(buckets) if math.isfinite(b)],
             excluded_intervals=excluded, observed_intervals=valid_intervals,
             approximation="Uniform observations within each finite bucket; no exact percentile or maximum.")
     return output
+
+
+def _derive_mtplx(snapshots):
+    if not any(snap.get("profile", snap.get("mapping")) == "mtplx" for snap in snapshots):
+        return {}
+    latest = snapshots[-1]
+    outcome_reason = latest.get("latest_outcome_reason")
+    timestamp_reason = latest.get("latest_timestamp_reason")
+    rows = {}
+    for family, unit, label in MTPLX.values():
+        fresh = (_fresh_families(latest, [family])
+                 if latest.get("latest_outcome") not in {"failed", "cancelled", "unknown"} else None)
+        values = fresh[family] if fresh else {}
+        value = next(iter(values.values())) if len(values) == 1 else None
+        row = _derived(value, unit,
+            "MTPLX latest completed request; may predate this run; not linked to the selected requests. No averaging or counter deltas.",
+            samples=int(value is not None), eligible=1,
+            reason=None if value is not None else outcome_reason or timestamp_reason or "No valid fresh field in the final scrape's latest completed request; missing is unknown, not zero.",
+            cause="data_missing" if value is None else None,
+            collected_at=latest.get("collected_at"), completed_at_s=latest.get("latest_completed_at_s"),
+            latest_outcome=latest.get("latest_outcome"), latest_outcome_flags=latest.get("latest_outcome_flags", {}),
+            invalid_outcome_flags=latest.get("invalid_outcome_flags", []),
+            freshness="Completed-request timestamp when supplied; otherwise source freshness is unknown.",
+            selected_window_attribution="not established",
+            aggregation="One latest completed request from the final scrape; repeated polls and recent records are not accumulated.")
+        row.update(label="MTPLX latest completed request " + label,
+                   scope="latest completed request at server endpoint")
+        if value is None:
+            row["action"] = ("Collect a successful MTPLX request receipt; failed, cancelled or invalid-outcome receipts cannot supply completed-request observations."
+                             if outcome_reason else
+                             "Collect an MTPLX envelope with a valid latest completed-request field; check the source timestamp and configured maximum age.")
+        rows[family] = row
+    return rows
 
 
 def derive_server_metrics(data, *, host_configured=False):
@@ -1011,6 +1179,7 @@ def derive_server_metrics(data, *, host_configured=False):
     snapshots = data.get("snapshots", [])
     metrics, _ = _derive_spec_decode(snapshots)
     metrics.update(_derive_sglang_spec_decode(snapshots))
+    metrics.update(_derive_mtplx(snapshots))
     for family in ("server_ttft", "server_queue", "server_inference"):
         metrics[family + "_mean_ms"] = _mean_duration(snapshots, family)
         for percentile, row in _histogram_percentiles(snapshots, family).items():
@@ -1025,14 +1194,18 @@ def derive_server_metrics(data, *, host_configured=False):
                                "Compatible server-wide counter delta / actual sample duration",
                                samples=len(intervals), eligible=max(0, len(snapshots)-1),
                                duration_seconds=duration, counter_delta=delta, excluded_intervals=excluded,
-                               reason=None if duration else "No fresh stable counter interval; resets, missing samples or changing labels.")
+                               reason=None if duration else "No fresh stable counter interval; resets, missing samples or changing labels.",
+                               cause="data_missing" if not duration else None,
+                               action=None if duration else "Check for fresh matching counter samples without resets or changing labels; run more requests between scrapes.")
     intervals, excluded = _counter_intervals(snapshots, ["prefix_hits", "prefix_queries"])
     hits = sum(sum(d["prefix_hits"].values()) for _, d in intervals)
     queries = sum(sum(d["prefix_queries"].values()) for _, d in intervals)
     metrics["prefix_cache_hit_ratio"] = _derived(hits / queries if queries and hits <= queries else None,
         "fraction", "Matching prefix-cache hit/query token-counter deltas; server-wide",
         samples=queries, eligible=len(snapshots), excluded_intervals=excluded,
-        reason=None if queries and hits <= queries else "No compatible nonzero hit/query deltas; missing is not zero.")
+        reason=None if queries and hits <= queries else "No compatible nonzero hit/query deltas; missing is not zero.",
+        cause="data_missing" if not (queries and hits <= queries) else None,
+        action=None if queries and hits <= queries else "Check that the exporter exposes matching prefix-cache hit and query counters; run more requests between scrapes.")
     # Runtime direct gauges retain their units; average samples is not a time-weighted average.
     for family in ("running", "waiting", "cache_occupancy", "prefix_hit_rate", "memory", "utilization",
                    "temperature", "throttling", "device_errors"):
@@ -1044,7 +1217,9 @@ def derive_server_metrics(data, *, host_configured=False):
             "temperature": "celsius", "throttling": "bitmask", "device_errors": "code"}[family]
         metrics[family] = _derived(max((s["value"] for s in samples), default=None), unit,
             "Maximum fresh runtime-reported gauge sample; server-wide", samples=len(samples),
-            eligible=len(snapshots), reason=None if samples else "No fresh gauge observations.",
+            eligible=len(snapshots), reason=None if samples else f"The exporter returned no fresh {family} samples.",
+            cause="data_missing" if not samples else None,
+            action=None if samples else "Check the exporter exposes this gauge for your hardware/runtime.",
             aggregation="Maximum across observed samples/replicas, not sum or time-weighted mean.")
     host_snapshots = [snap.get("host", {"status": "missing", "elapsed_seconds": snap.get("elapsed_seconds", 0)})
                       for snap in snapshots]
@@ -1059,27 +1234,75 @@ def derive_server_metrics(data, *, host_configured=False):
         row["details"].setdefault("partial_coverage", bool(row["details"].get("excluded_intervals")))
         if row["value"] is None and not key.startswith("host_"):
             if not snapshots or all(snap.get("status") == "not_enabled" for snap in snapshots):
-                row.update(state="not_collected", reason="This saved run has no runtime metrics discovery or collection evidence.",
+                row.update(state="not_collected", cause="collector_unavailable", reason="This saved run has no runtime metrics discovery or collection evidence.",
                            action="New runs discover same-origin /metrics automatically; set targets[].metrics_url only for a different exporter route.")
-            elif not any(snap.get("status") in {"available", "absent_families", "stale_samples"} for snap in snapshots):
+            elif not any(snap.get("status") in states.TELEMETRY_USABLE_STATUSES for snap in snapshots):
                 latest = snapshots[-1]
-                row.update(state="not_collected", reason=latest.get("reason", "Runtime metrics discovery did not return usable evidence."),
-                    action=("Supply targets[].metrics_url for an existing exporter at a different route." if latest.get("status") == "endpoint_absent"
-                            else "Supply metrics_api_key_env or metrics_headers_env for the exporter." if latest.get("status") == "authentication_denied"
+                row.update(state="not_collected", cause="collector_unavailable", reason=latest.get("reason") or "Runtime metrics discovery did not return usable evidence.",
+                    action=("Supply targets[].metrics_url for an existing exporter at a different route." if latest.get("status") == states.TELEMETRY_ENDPOINT_ABSENT
+                            else "Supply metrics_api_key_env or metrics_headers_env for the exporter." if latest.get("status") == states.TELEMETRY_AUTHENTICATION_DENIED
                             else "Check the recorded exporter discovery result; server-only evidence is unavailable from chat responses."))
                 row["details"].update(collection_status=latest.get("status"), endpoint=latest.get("endpoint"),
                                       endpoint_source=latest.get("endpoint_source"))
-            elif profiles and key.startswith("spec_decode_sglang_"):
-                if "sglang" not in profiles:
-                    row.update(state="not_supported", reason="SGLang scheduler gauges require the sglang metrics profile.", action=None)
-            elif profiles and key.startswith("spec_decode_") and "vllm-v1" not in profiles:
-                row.update(state="not_supported", reason="Optional speculative-decoding counters are documented only for the vllm-v1 profile.", action=None)
+            elif profiles == {"mtplx"} and not key.startswith("mtplx_latest_"):
+                row.update(state="not_supported", cause="endpoint_unsupported", reason="MTPLX completed-request JSON does not expose this live gauge or cumulative counter contract.",
+                           action=None)
+            elif profiles and key.startswith("spec_decode_sglang_") and "sglang" not in profiles:
+                row.update(state="not_supported", cause="endpoint_unsupported", reason="SGLang scheduler gauges require the sglang metrics profile.", action=None)
+            elif profiles and key.startswith("spec_decode_") and not key.startswith("spec_decode_sglang_") and "vllm-v1" not in profiles:
+                row.update(state="not_supported", cause="endpoint_unsupported", reason="Optional speculative-decoding counters are documented only for the vllm-v1 profile.", action=None)
             elif profiles and key.startswith(("server_ttft_", "server_queue_", "server_inference_")):
                 family = key.rsplit("_", 2)[0]
                 required = family + ("_bucket" if "_p95_" in key or "_p99_" in key else "_sum")
                 if required not in support:
-                    row.update(state="not_supported", reason=f"Runtime profile {', '.join(sorted(profiles))} exposes no documented {required} family in Giraffe's metric contract.",
-                               action=None)
+                    reason = (f"The metrics exporter at {redact_url(snapshots[-1].get('endpoint') or 'the configured endpoint')} "
+                              f"does not expose a TTFT histogram (profile {', '.join(sorted(profiles))})."
+                              if family == "server_ttft" else
+                              f"Runtime profile {', '.join(sorted(profiles))} exposes no documented {required} family in Giraffe's metric contract.")
+                    row.update(state="not_supported", cause="endpoint_unsupported",
+                               reason=reason if len(reason) <= 200 else "The metrics exporter does not expose this documented duration histogram in the selected runtime profile.",
+                               detail=reason if len(reason) > 200 else None, action=None)
+            # Partial staleness must not replace an interval-specific explanation or
+            # bypass duration-family applicability checks below.
+            if not row.get("cause") and row["state"] != "not_collected" and any(
+                    snap.get("status") == states.TELEMETRY_STALE_SAMPLES for snap in snapshots):
+                row.update(cause="data_missing", reason="Exporter samples were stale (no fresh timestamps or changing values).",
+                           action="Check the exporter is live during the run.")
+            if row.get("cause") == "endpoint_unsupported" or row["state"] == "not_collected":
+                if len(row["reason"] or "") > 200:
+                    row["detail"] = row["reason"]
+                    latest = snapshots[-1]
+                    row["reason"] = ("The metrics exporter returned HTTP 404." if latest.get("status") == states.TELEMETRY_ENDPOINT_ABSENT
+                                     else "Runtime metrics collection did not return usable evidence; see the recorded exporter discovery result.")
+                continue
+            duration_family = next((family for family in ("server_ttft", "server_queue", "server_inference")
+                                    if key.startswith(family + "_")), None)
+            required = (duration_family + ("_bucket" if "_p95_" in key or "_p99_" in key else "_sum")
+                        if duration_family else None)
+            present = {sample.get("family") for snap in snapshots for sample in snap.get("samples", [])}
+            if required and required not in present and profiles:
+                latest = snapshots[-1]
+                if duration_family == "server_ttft":
+                    reason = (f"The metrics exporter at {redact_url(latest.get('endpoint') or 'the configured endpoint')} "
+                              f"does not expose a TTFT histogram (profile {', '.join(sorted(profiles))}).")
+                else:
+                    reason = f"The metrics exporter does not expose {required} (profile {', '.join(sorted(profiles))})."
+                row.update(state="not_supported", cause="endpoint_unsupported",
+                           reason=reason if len(reason) <= 200 else "The metrics exporter does not expose a TTFT histogram in this runtime profile.",
+                           detail=reason if len(reason) > 200 else None, action=None)
+            elif (duration_family and not ("_p95_" in key or "_p99_" in key)
+                  and (len(snapshots) < 2 or not row.get("reason"))):
+                row.update(cause="too_few_samples",
+                           reason=(f"{'Server TTFT' if duration_family == 'server_ttft' else duration_family.replace('_', ' ').capitalize()} "
+                                   f"needs two scrapes with new requests between them; got {len(snapshots)} scrape(s) "
+                                   f"and {row['sample_count']:g} new request(s)."),
+                           action="Run more requests (raise Maximum requests) so the counters move between scrapes.")
+            elif not row.get("cause"):
+                row.update(cause="too_few_samples" if len(snapshots) < 2 else "unknown")
+                if not row.get("reason"):
+                    row["reason"] = f"The exporter returned no compatible {key} observations in {len(snapshots)} scrape(s)."
+                if not row.get("action"):
+                    row["action"] = "Check the exporter samples for missing fields, counter resets or changing labels; rerun with more requests."
     return metrics
 
 
@@ -1130,6 +1353,12 @@ def _derive_host(snapshots, configured):
             s["collection_period_seconds"] for s in snapshots if "collection_period_seconds" in s}),
             freshness="Exporter timestamp when supplied; otherwise scrape time only, source freshness unknown.")
         if not configured:
-            row.update(state="not_collected", reason="Server host exporter not configured.",
+            row.update(state="not_collected", cause="not_configured", reason="Server host exporter not configured.",
                        action="Set targets[].host_metrics_url to an existing node_exporter Prometheus-text endpoint.")
+        elif row["value"] is None:
+            row.update(cause="too_few_samples" if len(snapshots) < 2 else "data_missing",
+                       reason=("The host exporter returned no fresh matching CPU counter interval."
+                               if row["unit"] == "percent" else "The host exporter returned no fresh matching total/available RAM samples."))
+            if not row.get("action"):
+                row["action"] = "Check that node_exporter exposes fresh node_cpu_seconds_total samples; run more requests between scrapes."
     return rows

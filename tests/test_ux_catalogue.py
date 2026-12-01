@@ -27,15 +27,14 @@ def browser_logic(body, config=None):
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from MODULE_PATH;
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={},groups={},listeners={},storage=new Map();
-const context={assert,structuredClone,FormData,AbortController,...formConfig,nodes,groups,listeners,console,
+const context={assert,structuredClone,FormData,AbortController,TextEncoder,nodes,groups,listeners,console,
   sessionStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
   document:{querySelector:q=>nodes[q],querySelectorAll:q=>groups[q] || [],addEventListener:(event,fn)=>listeners[event]=fn},
   window:{addEventListener(){}},location:{hash:'#new'},setTimeout(){},clearTimeout(){}};
 context.bootstrap=BOOTSTRAP;context.config=CONFIG;
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-await vm.runInNewContext(source+'\nstate.bootstrap=bootstrap;state.bootstrap.config=config;state.config=config;\n(async()=>{'+BODY+'\n})()',context);
+await (await loadApp(context)).run('\nstate.bootstrap=bootstrap;state.bootstrap.config=config;state.config=config;\n(async()=>{'+BODY+'\n})()');
 """
     substitutions = {
         "MODULE_PATH": json.dumps((STATIC / "form-config.mjs").as_uri()),
@@ -60,7 +59,9 @@ assert.equal((markup.match(/data-test-card="/g)||[]).length,bootstrap.checks.len
 assert.equal((markup.match(/data-test-card="/g)||[]).length,20);
 for(const check of bootstrap.checks){
   assert.equal((markup.match(new RegExp('data-test-card="'+check.id+'"','g'))||[]).length,1);
-  const row=renderTestCard(check,config);assert.match(row,/<dt>Sends<\/dt>/);assert.match(row,/<dt>Shows<\/dt>/);
+  const row=renderTestCard(check,config);
+  if(['serving','correctness'].includes(check.id))assert.doesNotMatch(row,/<dt>Sends<\/dt>|<dt>Shows<\/dt>/);
+  else {assert.match(row,/<dt>Sends<\/dt>/);assert.match(row,/<dt>Shows<\/dt>/);}
 }
 for(const group of checkGroups)assert(markup.includes('data-action="catalogue-category" data-category="'+group.id+'"'));
 assert.equal((markup.match(/id="setup-dataset"/g)||[]).length,1);
@@ -171,7 +172,7 @@ const form={elements:{sessions_profile:{value:'correctness'},profile_edits_sessi
 const selector={name:'profile_sessions_modes',id:'field-profile_sessions_modes',tagName:'SELECT',dataset:{},value:'fixed',
   matches:()=>false,closest:key=>({'[data-profile-settings]':profile,'[data-test-editor]':{},'#new-run-form':form})[key]||null};
 form.elements.profile_sessions_modes=selector;nodes['#new-run-form']=form;
-state.bootstrap.checks=[];syncPackControls=()=>{};configChanged=()=>{};scheduleRequestPlan=()=>{};updateBounds=()=>{};handlePerformanceChange=()=>false;
+state.bootstrap.checks=[];syncPackControls=()=>{};configChanged=()=>{};scheduleRequestPlan=()=>{};updateBounds=()=>{};
 for(const mode of ['fixed','live','fixed,live','fixed']){
   selector.value=mode;listeners.change({target:selector});
   assert.equal(hint.textContent,sessionHistoryDescription(mode));
@@ -238,9 +239,9 @@ const check=bootstrap.checks.find(x=>x.id==='correctness');
 config.request_source='request_pack';config.request_pack={cases:Array.from({length:12},()=>({}))};
 config.test_options.correctness={samples:4,concurrency:2,limits:{min_correctness:.95}};
 const summary=effectiveCheckSummary(check,config);
-assert.match(summary,/12 saved questions · each once/);assert.match(summary,/95% correct required/);
+assert.match(summary,/12 saved questions · Individual pass, then repeated pass/);assert.match(summary,/95% correct required/);
 assert.doesNotMatch(summary,/sample requests|at a time/);
-config.request_pack.cases.length=1;assert.match(effectiveCheckSummary(check,config),/1 saved question · each once/);
+config.request_pack.cases.length=1;assert.match(effectiveCheckSummary(check,config),/1 saved question · Individual pass, then repeated pass/);
 """)
 
 
@@ -253,18 +254,23 @@ for(const check of bootstrap.checks){
   assert.match(row,new RegExp('</label><button type="button" class="field-info"[^>]*popovertarget="'+helpId+'"'));
   assert(row.includes('aria-label="About '+escape(catalogTitle(check.id))+'"'));
   assert(row.includes('id="'+helpId+'" class="field-help" popover="auto"'));
-  assert.match(row,/<dt>Sends<\/dt>/);assert.match(row,/<dt>Shows<\/dt>/);
-  assert.match(row,/<dt>Settings<\/dt><dd data-effective-settings>/);
-  assert.equal((row.match(/data-effective-settings/g)||[]).length,1);
+  if(['serving','correctness'].includes(check.id)){
+    assert(row.includes('id="'+helpId+'-text">'+escape(checkGuide[check.id].help)+'</p>'));
+    assert.doesNotMatch(renderCheckInfo(check,config),/<dt>|data-effective-settings/);
+  }else{
+    assert.match(row,/<dt>Sends<\/dt>/);assert.match(row,/<dt>Shows<\/dt>/);
+    assert.match(row,/<dt>Settings<\/dt><dd data-effective-settings>/);
+    assert.equal((row.match(/data-effective-settings/g)||[]).length,1);
+  }
 }
 const check=bootstrap.checks.find(item=>item.id==='correctness');
 const status={},effective={};const card={querySelector:selector=>({'[data-setting-state]':status,'[data-effective-settings]':effective})[selector]};
-updateCheckRow(check,config,card);assert.match(effective.textContent,/At least 6 questions/);
+updateCheckRow(check,config,card);assert.match(effective.textContent,/At least 6 requests/);
 config.test_options.correctness={samples:9,limits:{min_correctness:.95}};
-updateCheckRow(check,config,card);assert.match(effective.textContent,/At least 9 questions/);assert.match(effective.textContent,/95% correct required/);
+updateCheckRow(check,config,card);assert.match(effective.textContent,/At least 9 requests/);assert.match(effective.textContent,/95% correct required/);
 assert.equal(status.textContent,'Overrides');
 config.checks=[];updateCheckRow(check,config,card);
-assert.equal(status.textContent,'Saved overrides');assert.match(effective.textContent,/At least 9 questions/);
+assert.equal(status.textContent,'Saved overrides');assert.match(effective.textContent,/At least 9 requests/);
 assert.equal(effective.hidden,undefined); // Info stays available for checks not selected.
 assert.equal(catalogTitle('access'),'Endpoint response');
 assert.equal(catalogTitle('prefix'),'Prompt cache evidence');
@@ -298,22 +304,27 @@ assert.equal(JSON.stringify(config),original);
 """)
 
 
-def test_dataset_validation_and_evaluator_reveal_the_hosting_check():
+def test_dataset_validation_focuses_compact_actions_and_evaluator_opens_explicitly():
     browser_logic(r"""
-nodes['#check-search']={value:'gpu'};nodes['[data-action="add-example"]']={focus(){this.focused=true;}};
-const details={open:false};nodes['.judge-configuration']=details;
-nodes['[name="judge_0_url"]']={focus(){this.focused=true;}};
+nodes['#check-search']={value:'gpu'};nodes['[data-action="manage-questions"]']={focus(){this.focused=true;}};
+nodes['[data-action="configure-evaluator"]']={focus(){this.focused=true;}};
+nodes['[name="judge_0_model"]']={focus(){this.focused=true;}};
+nodes['#run-setup-content']={};nodes['#setup-workspace']={};
 syncTestControls=()=>{};revealSetupStep=step=>state.setupStep=step;
 readForm=()=>({config:state.config});state.config.request_source='request_pack';state.config.request_pack={cases:[]};
 state.catalogueCategory='server';state.catalogueFilter='selected';state.catalogueSearch='gpu';
 assert.throws(()=>validateSetupChecks(),/Add a question/);
 assert.equal(state.openTest,'correctness');assert.equal(state.setupStep,2);assert.equal(state.catalogueCategory,'all');
-assert(nodes['[data-action="add-example"]'].focused);
+assert(nodes['[data-action="manage-questions"]'].focused);
 state.config.checks=['load'];state.config.judging={judges:[{}]};state.openTest=null;state.setupStep=3;
-configureEvaluator();assert.equal(state.openTest,'load');assert.equal(state.setupStep,2);assert(details.open);
-assert(nodes['[name="judge_0_url"]'].focused);
-state.config.judging=null;let added=false;changeJudge=action=>{added=action==='add';assert.equal(state.openTest,'load');};
-state.openTest=null;configureEvaluator();assert(added);
+focusSetting('judging');assert.equal(state.openTest,'load');assert.equal(state.setupStep,2);
+assert.equal(state.setupWorkspace,null);assert(nodes['[data-action="configure-evaluator"]'].focused);
+const before=JSON.stringify(state.config.judging);configureEvaluator();
+assert.equal(state.setupWorkspace.view,'evaluator');assert(nodes['[name="judge_0_model"]'].focused);
+assert.equal(nodes['#run-setup-content'].hidden,true);assert.equal(nodes['#run-setup-content'].inert,true);
+assert.equal(JSON.stringify(state.config.judging),before);finishEvaluator();
+state.config.judging=null;configureEvaluator();assert.equal(state.config.judging,null);
+assert.equal(state.setupWorkspace.evaluatorDraft.judges.length,1);
 """)
 
 
@@ -415,7 +426,7 @@ values.getAll=key=>key==='check'?['correctness','serving']:[];values.set('traffi
 for(const name of check.option_fields)values.set('test_correctness_'+name,String(optionDefault(config,check,name)));
 for(const name of check.limit_fields)values.set('test_correctness_limit_'+name,config.limits[name]==null?'':String(config.limits[name]));
 values.set('test_correctness_limit_min_correctness','95');values.set('test_serving_limit_max_error_rate','5');
-const saved=configureTests(config,values,bootstrap.checks,config.traffic,{percentageInputs:true});
+const saved=configureTests(config,values,bootstrap.checks,{percentageInputs:true});
 assert.equal(saved.test_options.correctness.limits.min_correctness,.95);
 assert.equal(saved.test_options.serving.limits.max_error_rate,.05);
 const elements={samples:{value:'3'}};
@@ -517,9 +528,9 @@ const check=bootstrap.checks.find(item=>item.id==='correctness');
 assert.equal(optionValue(config,check,'concurrency'),4);
 const values=new FormData();values.append('check','correctness');
 values.set('test_mode_correctness','custom');values.set('test_correctness_concurrency','4');
-const saved=configureTests(config,values,bootstrap.checks,bootstrap.load_test.defaults);
+const saved=configureTests(config,values,bootstrap.checks);
 assert.equal(Object.hasOwn(saved,'default_concurrency'),false);
 assert.equal(Object.hasOwn(saved.test_options.correctness || {},'concurrency'),false);
 const explicit={...config,default_concurrency:4};
-assert.equal(configureTests(explicit,values,bootstrap.checks,bootstrap.load_test.defaults).default_concurrency,4);
+assert.equal(configureTests(explicit,values,bootstrap.checks).default_concurrency,4);
 """, RunConfig(targets=[{'name': 'local', 'url': 'http://local', 'model': 'm'}], checks=['correctness']))

@@ -58,9 +58,11 @@ def test_full_timeline_remedy_completes_windows_and_later_finite_work(monkeypatc
 
 
 def test_unknown_after_covered_windows_is_risk_without_a_lower_budget_action():
-    configured = config(checks=["capacity", "json"], max_duration_seconds=2,
+    configured = config(checks=["load", "json"], max_duration_seconds=2,
                         structured_json=True,
-                        traffic={"rates": [1], "duration_seconds": .5, "drain_timeout_seconds": .1})
+                        load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                                   "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
+                                   "schedule": {"duration_seconds": 1, "finish_seconds": .1}})
     configured.load_test.request_timeout_seconds = .1
     plan = request_plan(configured)
     risk, = plan["time_warnings"]
@@ -105,7 +107,7 @@ async def test_cancellation_observations_cover_real_controls_and_probes(monkeypa
     saved = await runner.run_suite(configured)
     plan = request_plan(configured, observations=observations(saved))
     assert {item["title"] for item in plan["time_components"]} == {
-        "Stop-sequence control", "Cancellation & limits", "Cancellation health probes"}
+        "Stop-sequence control", "Cancellation & timeouts", "Cancellation health probes"}
     unknown, = plan["unknown_time_components"]
     assert unknown["id"] == "cancellation_intentional"
     assert unknown["requests"] == 2

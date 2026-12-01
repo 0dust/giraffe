@@ -1,31 +1,12 @@
-"""Duration-based concurrent load, with individual replenishment and shared budgets."""
+"""Load-test prompt preparation and window measurement helpers shared with Multi-user."""
 from __future__ import annotations
 
 import math
 import uuid
-from collections import Counter
-from giraffe.stats import distribution, median, percentile
+from giraffe.stats import distribution
 
-from giraffe.fixtures import reasoning_budget
-from giraffe.models import RequestSpec, load_shape_label
+from giraffe.models import RequestSpec
 from giraffe.local_tokenizer import prepare_messages
-from giraffe.overlap import answer_window, peak_evidenced_concurrency, scheduling_delay_windows
-from giraffe.timing import run_quality
-
-LOAD_TITLES = {"combinations": "Input → output combinations", "mixed": "Mixed load",
-               "interference": "Long input during an active short stream", "stress": "Large-input / large-output stress"}
-
-
-def running_shapes(settings):
-    shapes = list(settings.combinations.selected) if settings.combinations.enabled else []
-    if settings.mixed.enabled:
-        shapes += [shape for shape, share in settings.mixed.shares.items() if share > 0]
-    if settings.interference.enabled:
-        shapes += ["short_short", "long_short"]
-    if settings.stress.enabled:
-        shapes += (["long_short"] if settings.stress.large_input else []) + (["short_long"] if settings.stress.large_output else [])
-    return list(dict.fromkeys(shapes))
-
 
 def context_window(target, observation=None):
     deployment = (observation or {}).get("deployment") or {}
@@ -44,48 +25,19 @@ def context_window(target, observation=None):
     return None, None
 
 
-def test_points(settings):
-    points = []
-    for kind in LOAD_TITLES:
-        if not getattr(settings, kind).enabled:
-            continue
-        workloads = (settings.combinations.selected if kind == "combinations" else ["mixed"] if kind == "mixed"
-                     else ["interference"] if kind == "interference" else
-                     (["input"] if settings.stress.large_input else []) + (["output"] if settings.stress.large_output else []))
-        for workload in workloads:
-            for level in settings.schedule.levels:
-                shape = workload if kind == "combinations" else {"input": "long_short", "output": "short_long"}.get(workload)
-                identifier = (f"load_combo_{workload}_c{level}" if kind == "combinations" else
-                              f"load_mixed_c{level}" if kind == "mixed" else
-                              f"load_interference_probe_c{level}" if kind == "interference" else f"load_stress_{workload}_c{level}")
-                points.append({"id": identifier, "type": kind, "workload": workload, "level": level,
-                    "shape": shape, "configured_window_seconds": settings.schedule.duration_seconds * (2 if kind == "interference" else 1)})
-    return points
+_LOAD_QUESTION = "Question: what is the box label? Start your reply with the label"
 
 
-def load_time_plan(settings):
-    points = test_points(settings)
-    return {kind: {"title": LOAD_TITLES[kind], "test_points": len(rows),
-                  "workloads": len({p["workload"] for p in rows}) * (2 if kind == "interference" else 1),
-                  "levels": list(settings.schedule.levels), "duration_seconds": settings.schedule.duration_seconds,
-                  "configured_load_seconds": sum(p["configured_window_seconds"] for p in rows)}
-            for kind in LOAD_TITLES if (rows := [p for p in points if p["type"] == kind])}
-
-
-def calibration_keys(settings):
-    return list(dict.fromkeys((shape.split("_")[0], "short_answer" if shape.split("_")[1] == "short" else "long_output")
-                             for shape in running_shapes(settings)))
-
-
-def minimum_reservation(settings):
-    return len(test_points(settings))
+def nonce_prefix(nonce):
+    """Cache-busting first line shared by Load and Multi-user prompts."""
+    return f"Notes {nonce}\n"
 
 
 def prompt(filler_chars, variant, *, nonce=None):
-    instruction = ("Write the box label first, with no introduction." if variant == "short_answer" else
-                   "Write the box label first, then continue a numbered list from 1 to 1000000, well beyond the output cap.")
+    instruction = (f"{_LOAD_QUESTION}." if variant == "short_answer" else
+                   f"{_LOAD_QUESTION}, then write every whole number from 1 to 100000 in order, separated by commas.")
     filler = ("The team reviewed the neutral delivery notes. " * (filler_chars // 44 + 1))[:filler_chars]
-    return f"Request {nonce or uuid.uuid4().hex}. The box label is K7P4.\n{filler}\n{instruction}"
+    return f"{nonce_prefix(nonce or uuid.uuid4().hex)}{filler}\nThe box label is K7P4.\n{instruction}"
 
 
 def prompt_overhead(variant):
@@ -106,10 +58,7 @@ def make_spec(settings, shape, scenario, point, filler_chars, *, calibration=Fal
     variant = "short_answer" if output_size == "short" else "long_output"
     text = prompt(filler_chars, variant, nonce=nonce)
     cap = 1 if calibration else getattr(settings.profile, output_size).output_tokens
-    condition_id = None
-    if point.get("type") == "interference":
-        condition_id = f"load_interference_{'probe' if (point.get('sub_window') or 0) % 2 else 'control'}_c{point['level']}"
-    return RequestSpec(condition_id=condition_id, fixture_id=f"load.{shape}.{variant}", scenario=scenario, check_ids=["load"],
+    return RequestSpec(fixture_id=f"load.{shape}.{variant}", scenario=scenario, check_ids=["load"],
         messages=[{"role": "user", "content": text}], scorer="none" if calibration else "label", expected=None if calibration else "K7P4",
         input_chars=len(text), max_tokens=cap, requested_input_tokens=getattr(settings.profile, input_size).input_tokens,
         requested_output_tokens=cap, request_timeout_seconds=request_timeout_seconds, load_point=point)
@@ -146,46 +95,6 @@ class OutputProgress:
         self.changed.set()
 
 
-def point_shapes(settings, point):
-    if point["type"] == "mixed":
-        return sorted(shape for shape, share in settings.mixed.shares.items() if share > 0)
-    return ["short_short", "long_short"] if point["type"] == "interference" else [point["shape"]]
-
-
-def interference_measurements(records, level, duration, latencies=(), never_triggered=0):
-    short = [r for r in records if r.load_point["role"] == "short_stream" and r.valid and r.status == "completed"]
-    probes = [r for r in records if r.load_point["role"] == "probe"]
-    groups, matched_groups, ambiguous = {}, {0: [], 1: []}, []
-    for record in short:
-        window = answer_window(record)
-        if record.answer_chunks < 2 or window is None:
-            continue
-        overlaps = {p.load_point["sub_window"] % 2 for p in probes
-                    if p.first_output_ms is not None and p.timing_start_ms is not None
-                    and max(window[0], p.timing_start_ms) < min(window[1], p.timing_start_ms + p.first_output_ms)}
-        if len(overlaps) > 1:
-            ambiguous.append(record.id)
-        elif overlaps:
-            matched_groups[next(iter(overlaps))].append(record)
-    for name, parity in (("control", 0), ("probe", 1)):
-        matched = matched_groups[parity]
-        groups[name] = {"matched_count": len(matched), "request_ids": [r.id for r in matched],
-            "decode_median_ms": median([r.last_output_ms - r.first_output_ms for r in matched]),
-            "response_median_ms": median([r.elapsed_ms for r in matched]),
-            "longest_stream_pause_ms": max((r.max_stream_gap_ms for r in matched if r.max_stream_gap_ms is not None), default=None)}
-    def ratio(field):
-        a, b = groups["control"][field], groups["probe"][field]
-        return b / a if a is not None and a > 0 and b is not None else None
-    return {**groups, "slowdown": ratio("decode_median_ms"), "response_time_ratio": ratio("response_median_ms"),
-            "buffered_stream": sum(r.answer_chunks < 2 for r in short) > len(short) / 2,
-            "valid_short_streams": len(short), "buffered_short_streams": sum(r.answer_chunks < 2 for r in short),
-            "ambiguous_short_streams": len(ambiguous), "ambiguous_request_ids": ambiguous,
-            "allocation": f"{level - 1} short {'stream' if level == 2 else 'streams'} + 1 probe slot alternating short/long every {duration / 4:g} s",
-            "trigger_latency_ms": _distribution(list(latencies)), "probes_never_triggered": never_triggered,
-            "sub_windows": [{"index": i, "phase": "B" if i % 2 else "A", "probe_shape": "long_short" if i % 2 else "short_short",
-                             "configured_seconds": duration / 4} for i in range(4)]}
-
-
 def _distribution(values):
     summary = distribution(values)
     return {key: summary[key] for key in ("median", "min", "max")}
@@ -207,76 +116,6 @@ def inflight(records, start, end):
     return average, peak
 
 
-def measurements(run, target, settings, point, records):
-    completed = [r for r in records if r.status == "completed"]
-    exhausted = [r for r in records if reasoning_budget(r)]
-    valid = [r for r in completed if r.valid and r not in exhausted]
-    scored = [r for r in records if r.score is not None and r not in exhausted]
-    failed = sum(r not in exhausted and (r.status == "failed" or r.status == "completed" and not r.valid) for r in records)
-    timeouts = sum(r.status == "timeout" for r in records)
-    cancelled = sum(r.status == "cancelled" for r in records)
-    population = len(records) - cancelled
-    start, end = point.get("sending_start_ms"), point.get("sending_end_ms")
-    average, peak = inflight(records, start, end)
-    evidenced = peak_evidenced_concurrency(records, scheduling_delay_windows(run))
-    response = [r.elapsed_ms for r in valid]
-    first = [r.first_output_ms for r in valid if r.first_output_ms is not None]
-    first_completion = min((r.completed_ms for r in completed if r.completed_ms is not None), default=None)
-    steady = max(0, (end - first_completion) / 1000) if end is not None and first_completion is not None else 0
-    steady_records = [r for r in completed if r.completed_ms is not None and first_completion <= r.completed_ms <= end] if steady > 0 else []
-    output = [r.completion_tokens for r in steady_records]
-    shapes = point_shapes(settings, point)
-    token_lengths = {}
-    for shape in shapes:
-        cohort = [r for r in records if r.load_point["shape"] == shape]
-        a, b = shape.split("_")
-        token_lengths[shape] = {"input_target": getattr(settings.profile, a).input_tokens,
-            "output_cap": getattr(settings.profile, b).output_tokens,
-            "input_tokens": _distribution([r.input_tokens for r in cohort if r.input_tokens is not None]),
-            "output_tokens": _distribution([r.completion_tokens for r in cohort if r.completion_tokens is not None]),
-            "cached_prompt_tokens": _distribution([r.cached_prompt_tokens for r in cohort if r.cached_prompt_tokens is not None])}
-    point.update(sent=len(records), completed=len(completed), failed=failed, timed_out=timeouts, cancelled=cancelled,
-        valid=len(valid), required=settings.pass_criteria.min_valid_responses, scored=len(scored), correct=sum(r.score is True for r in scored),
-        reasoning_budget_exhausted=len(exhausted), error_percent=(failed + timeouts) / population * 100 if population else 0,
-        correct_percent=sum(r.score is True for r in scored) / len(scored) * 100 if scored else None,
-        correctness_applicable=bool(scored), requested_concurrency=point["level"], client_mean_inflight=average,
-        client_peak_inflight=peak, server_evidenced_concurrency=evidenced,
-        load_qualified=point["level"] == 1 or run.config.stream and evidenced >= point["level"] and average >= .9 * point["level"],
-        concurrency_reason=None if run.config.stream or point["level"] == 1 else "client-delivered only; server overlap not evidenced",
-        first_output_p50_ms=median(first), first_output_p95_ms=percentile(first, .95),
-        response_p50_ms=median(response), response_p95_ms=percentile(response, .95),
-        longest_stream_pause_ms=max((r.max_stream_gap_ms for r in records if r.max_stream_gap_ms is not None), default=None),
-        steady_state_seconds=steady, requests_per_second=len(steady_records) / steady if steady > 0 else None,
-        output_tokens_per_second=sum(output) / steady if steady > 0 and output and all(n is not None for n in output) else None,
-        throughput_warning="window shorter than responses; throughput unreliable" if response and point.get("delivered_window_seconds", 0) < 3 * median(response) / 1000 else None,
-        token_lengths=token_lengths)
-    if point["type"] == "interference":
-        short = [r for r in records if r.load_point["role"] == "short_stream"]
-        short_mean, short_peak = inflight(short, start, end)
-        short_evidenced = peak_evidenced_concurrency(short, scheduling_delay_windows(run))
-        short_qualified = bool(run.config.stream and short_evidenced >= point["level"] - 1 and short_mean >= .9 * (point["level"] - 1))
-        groups = point.get("interference", {})
-        matched = min((groups.get(name, {}).get("matched_count", 0) for name in ("control", "probe")))
-        point.update(short_stream_mean_inflight=short_mean, short_stream_peak_inflight=short_peak,
-            short_stream_evidenced_concurrency=short_evidenced, short_stream_load_qualified=short_qualified,
-            load_qualified=short_qualified and matched >= settings.pass_criteria.min_valid_responses)
-    if point["type"] == "mixed":
-        durations = Counter()
-        for r in records:
-            durations[r.load_point["shape"]] += max(0, ((r.completed_ms or 0) - (r.dispatch_ms or 0)) / 1000)
-        counts, total = Counter(r.load_point["shape"] for r in records), sum(durations.values())
-        point["observed_mix"] = {s: {"requested_percent": settings.mixed.shares[s], "sent": counts[s],
-            "sent_percent": counts[s] / len(records) * 100 if records else None,
-            "inflight_seconds": durations[s], "inflight_percent": durations[s] / total * 100 if total else None} for s in sorted(settings.mixed.shares)}
-    if point["type"] == "stress" and point["workload"] == "output":
-        threshold = math.ceil(settings.profile.long.output_tokens * settings.stress.min_output_percent / 100)
-        point["coverage"] = {"threshold_tokens": threshold, "covered_valid_responses": sum(
-            r.completion_tokens is not None and r.completion_tokens >= threshold for r in valid), "required": point["required"]}
-    quality = run_quality(run, valid, target.name, ("first_output_ms", "latency_ms"))
-    point["timing_quality"] = quality
-    return point
-
-
 def later_reservation(config):
     from giraffe.planning import request_plan
     later = [c for c in config.checks if c in {"sessions", "consistency", "tools"}]
@@ -285,46 +124,6 @@ def later_reservation(config):
     if "sessions" in later and config.sessions:
         probes += sum(r["id"] == "sessions" and r["requests_per_target"] is None for r in plan["rows"])
     return plan["known_per_target"] + probes
-
-
-def remedies(metrics, config):
-    points = [p for g in metrics.get("load_types", {}).values() for p in g["points"]]
-    codes = {p.get("reason_code") for p in points if p.get("status") != "pass"}
-    guidance = []
-    if "budget_limited" in codes and config.max_requests is not None:
-        rates = [p["sent"] / p["delivered_window_seconds"] / p["level"] for p in points if p.get("delivered_window_seconds", 0) > 0]
-        remaining = sum(p["level"] * max(0, p["configured_window_seconds"] - p.get("delivered_window_seconds", 0)) for p in points)
-        suggested = config.max_requests + math.ceil(median(rates) * remaining) if rates else None
-        guidance.append(f"raise Maximum requests to approximately {suggested:,} (observed requests/second × remaining concurrency-seconds) and allow the configured load time" if suggested else "raise Maximum requests (max_requests) to allow the configured load windows")
-    if "time_limited" in codes and config.max_duration_seconds is not None:
-        guidance.append("raise Maximum duration (max_duration_seconds) to allow the configured load windows")
-    if "load_not_delivered" in codes:
-        guidance.append("raise Simultaneous limit or server concurrency (OLLAMA_NUM_PARALLEL or vLLM --max-num-seqs); disable response buffering")
-    if "insufficient_coverage" in codes:
-        guidance.append("raise the output cap or lower Minimum output length")
-    if "context_exceeded" in codes:
-        shapes = [f"{load_shape_label(shape)} ({lengths['input_target']} input + {lengths['output_cap']} output tokens)" for p in points if p.get("reason_code") == "context_exceeded" for shape, lengths in p["token_lengths"].items()]
-        guidance.append("lower the input/output size for " + ", ".join(dict.fromkeys(shapes)) + " or use a server with a larger context window")
-    if "client_delay" in codes:
-        guidance.append("reduce client load or use a less busy client, then rerun the same settings")
-    if "missing_slowdown_limit" in codes:
-        guidance.append("set Maximum slowdown vs short-only control")
-    for code, message in (
-        ("correctness", "check the model's label answers and prompt-following settings, then rerun"),
-        ("timing", "inspect slow requests and server load against the configured p95 targets"),
-        ("slowdown", "inspect short-stream pauses during long-input prefill and adjust server scheduling"),
-        ("error_rate", "inspect the failed requests and timeouts, correct the endpoint issue and rerun"),
-        ("calibration_failed", "correct the endpoint errors during token calibration and rerun"),
-        ("output_cap", "configure the endpoint to enforce the requested output cap"),
-        ("insufficient_responses", "allow enough valid responses to meet Minimum valid responses"),
-        ("input_not_calibrated", "check tokenizer setup and local cache access, or select the built-in tokenizer and rerun"),
-        ("input_not_verified", "enable accurate prompt token usage to verify large-input coverage"),
-        ("cached_input", "disable prefix caching for the long input and rerun"),
-        ("buffered_stream", "disable response buffering so short-stream interruptions can be measured"),
-        ("insufficient_matches", "allow more active short-stream and probe overlaps in both A/B groups")):
-        if code in codes:
-            guidance.append(message)
-    return "; ".join(guidance)
 
 
 def aggregate(statuses):

@@ -151,8 +151,10 @@ async def test_web_preview_and_cli_use_recent_summary_from_selected_runs_directo
 @pytest.mark.parametrize("command", ["validate", "preview", "run"])
 def test_cli_announces_time_coverage_and_estimate_risk_without_changing_budget(tmp_path, monkeypatch, capsys, command, local_tokenizer):
     config = RunConfig(targets=[{"name": "local", "url": "http://localhost", "model": "test"}],
-                       checks=["capacity"], max_duration_seconds=5,
-                       traffic={"rates": [1], "duration_seconds": 20})
+                       checks=["load"], max_duration_seconds=5,
+                       load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                                  "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
+                                  "schedule": {"duration_seconds": 20}})
     path = tmp_path / "config.json"
     path.write_text(config.model_dump_json())
 
@@ -167,5 +169,5 @@ def test_cli_announces_time_coverage_and_estimate_risk_without_changing_budget(t
     captured = capsys.readouterr()
     assert "Incomplete coverage" in captured.out + captured.err
     assert "Load test" in captured.out + captured.err
-    assert "estimated traffic duration may exceed" in captured.out + captured.err
+    assert "configured test schedule already exceeds" in captured.out + captured.err
     assert json.loads(path.read_text())["max_duration_seconds"] == 5

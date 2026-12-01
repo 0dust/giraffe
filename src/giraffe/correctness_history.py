@@ -23,8 +23,6 @@ def fixture_keys(config):
     load = config.load_test.model_dump(mode="json") if "load" in config.checks else None
     if load:
         load.pop("pass_criteria", None)
-        for migrated in load.get("migrated_tests", []):
-            migrated["settings"].pop("pass_criteria", None)
     context = fixture_hash({"version": 3, "fixtures": FIXTURE_VERSION, "checks": config.checks, "load": load,
         "proxy": config.proxy,
         "judging": judging_identity(config), "stream": config.stream, "options": config.request_options,
@@ -43,10 +41,7 @@ def fixture_keys(config):
 
 
 def measurements(report, target_name):
-    try:
-        config = RunConfig.model_validate(report.manifest.get("config", {}))
-    except ValueError:
-        return []
+    config = RunConfig.model_validate(report.manifest.get("config", {}))
     if config.restart_target:
         return []
     keys = fixture_keys(config)

@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -10,6 +11,8 @@ import tempfile
 from .caps import MAX_REPORT_TOP_LEVEL_MEMBERS
 from .models import RequestRecord, RunReport
 from .report_inputs import verify_input
+from .scoring_facts import scoring_facts
+from .storage import open_run_file
 
 
 _STRING_SPECIAL = re.compile(r'["\\]')
@@ -176,7 +179,7 @@ def expanded_report_chunks(path: Path):
     """
     with tempfile.TemporaryDirectory(prefix="giraffe-download-") as temporary, \
             closing(sqlite3.connect(str(Path(temporary) / "inputs.sqlite"), check_same_thread=False)) as inputs, \
-            path.open(encoding="utf-8") as handle:
+            os.fdopen(open_run_file(path), encoding="utf-8") as handle:
         inputs.execute("PRAGMA cache_size=-1024")
         inputs.execute("CREATE TABLE inputs (ref TEXT PRIMARY KEY, messages TEXT)")
         reader = _Reader(handle)
@@ -201,9 +204,18 @@ def expanded_report_chunks(path: Path):
                     if "input_ref" in raw and metadata.get("report_format") != 2:
                         raise ValueError("Input references require report format 2 before requests")
                     record = _request(raw, inputs)
+                    # Preserve availability facts before dropping large text and
+                    # evaluator payloads from this aggregation-only copy. The
+                    # second pass still emits the original saved request data.
+                    availability = {"_scoring": scoring_facts(record)}
                     measurements.append(record.model_copy(update={
-                            "output": "", "reasoning": "", "reasoning_stripped": bool(record.reasoning.strip()) or record.reasoning_stripped,
-                            "evaluation": None, "tool_calls": [], "assistant_message": None,
+                            "workload": {**record.workload, **availability},
+                            # These fields feed presence predicates. Keep bounded
+                            # sentinels rather than changing their truth values or
+                            # reinterpreting separate inline-reasoning evidence.
+                            "output": "present" if record.output else "",
+                            "reasoning": "present" if record.reasoning.strip() else "",
+                            "evaluation": None, "tool_calls": [{}] if record.tool_calls else [], "assistant_message": None,
                             "tool_conversation": None, "logprob_evidence": None,
                             "response_events": [], "judgement": None}))
             else:
@@ -213,8 +225,8 @@ def expanded_report_chunks(path: Path):
         report_format = metadata.pop("report_format", None)
         if has_inputs != (report_format == 2) or report_format not in (None, 2):
             raise ValueError("Unsupported saved report format")
-        # Schema-4 default summaries remain authoritative across code upgrades.
-        # RunReport migrates v2/v3 display caches, fills missing legacy blocks
+        # Schema-5 default summaries remain authoritative across code upgrades.
+        # RunReport migrates v2/v3/v4 summaries, fills missing derived blocks
         # and supplies the raw request series.
         header = RunReport.model_validate({**metadata, "requests": measurements})
         yield header.model_dump_json(exclude={"requests"})[:-1] + ',"requests":['
@@ -239,7 +251,7 @@ def load_request(path: Path, request_id: str):
     """Find retained evidence with one request and disk-backed shared inputs in RAM."""
     with tempfile.TemporaryDirectory(prefix="giraffe-request-") as temporary, \
             closing(sqlite3.connect(str(Path(temporary) / "inputs.sqlite"))) as inputs, \
-            path.open(encoding="utf-8") as handle:
+            os.fdopen(open_run_file(path), encoding="utf-8") as handle:
         inputs.execute("PRAGMA cache_size=-1024")
         inputs.execute("CREATE TABLE inputs (ref TEXT PRIMARY KEY, messages TEXT)")
         reader = _Reader(handle)

@@ -303,7 +303,7 @@ async def test_cap_errors_share_field_help_values_and_api_cli_copy(tmp_path, cap
 def test_retained_cap_help_is_present_at_actual_rendered_fields():
     tree = Markup(rendered_form())
     paths = {
-        "concurrency": "concurrency", "test_correctness_concurrency": "test_options.correctness.concurrency",
+        "concurrency": "concurrency",
         "sessions_count": "sessions.sessions", "profile_sessions_concurrency": "sessions.concurrency",
         "profile_prefix_repeats": "prefix.repeats", "profile_consistency_repetitions": "consistency.repetitions",
         "profile_consistency_levels": "consistency.levels",
@@ -319,6 +319,12 @@ def test_retained_cap_help_is_present_at_actual_rendered_fields():
         node_id = f"field-{name}-help" if name.startswith('load_') else f"field-{name}-help-text"
         help_text, = [node for node in tree.nodes if node.get("id") == node_id]
         assert policies[path]["help"] in help_text["text"], (name, help_text["text"])
+    correctness_help, = [node for node in tree.nodes if node.get("id") == "field-test_correctness_concurrency-help-text"]
+    assert correctness_help["text"] == "Start another request whenever one finishes."
+    correctness_input, = tree.named("test_correctness_concurrency")
+    bounds = capabilities()["limits"]["test_options.correctness.concurrency"]
+    assert correctness_input["min"] == str(bounds["minimum"])
+    assert correctness_input["max"] == str(bounds["maximum"])
 
 
 @pytest.mark.parametrize("settings,path,name", [
@@ -365,7 +371,7 @@ def test_warning_titles_use_catalogue_names_without_changing_breakdown():
         assert all("limits.stop_control" not in action["label"] and "recovery_baseline" not in action["label"]
                    for action in warning.get("actions", []))
     actions = {action["label"] for warning in warnings for action in warning.get("actions", [])}
-    assert "Edit Cancellation & limits" in actions
+    assert "Edit Cancellation & timeouts" in actions
     assert "Edit Recovery after load" in actions
 
 
@@ -401,30 +407,3 @@ assert(issue);assert.match(issue.msg,/must be greater than 0/);
 assert.match(nodes['#config-error'].textContent,/must be greater than 0/);
 assert.equal(settingDestination(PATH).name,NAME);
 """.replace("SETTINGS", json.dumps(settings)).replace("NAME", json.dumps(name)).replace("PATH", json.dumps(path)))
-
-
-@pytest.mark.parametrize('check,section,field,value,maximum', [
-    ('arrivals', 'arrivals', 'requests', 10001, 10000),
-    ('arrivals', 'arrivals', 'max_pending', 257, 256),
-    ('arrivals', 'arrivals', 'requests_per_second', 1001, 1000),
-    ('arrivals', 'arrivals', 'max_in_flight', 513, 512),
-    ('capacity', 'traffic', 'max_in_flight', 513, 512),
-])
-async def test_legacy_load_cap_errors_keep_the_original_field_and_safe_evidence(tmp_path, capsys, check, section, field, value, maximum):
-    values = config(checks=[check], **{section: {field: value}})
-    path = section + '.' + field
-    async with browser(tmp_path) as client:
-        response = await client.post('/api/config/preview', json=values)
-    assert response.status_code == 422, response.text
-    issue, = response.json()['detail']
-    assert issue['fields'] == [path]
-    assert issue['values'] == {path: value}
-    assert str(maximum) in issue['msg'].replace(',', '')
-    assert issue['actions'][0]['field'] == path
-    saved = tmp_path / 'legacy-cap.json'
-    saved.write_text(json.dumps(values))
-    assert cli.main(['validate', '--config', str(saved), '--output-format', 'json']) == 4
-    cli_issue, = json.loads(capsys.readouterr().out)['errors']
-    assert cli_issue['message'] == issue['msg']
-    for key in ('fields', 'values', 'actions'):
-        assert cli_issue[key] == issue[key]

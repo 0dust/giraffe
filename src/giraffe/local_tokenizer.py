@@ -14,9 +14,11 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import time
 
 import httpx
+
+from giraffe import clock
+from . import states
 
 PREPARATION_TIMEOUT_SECONDS = 10.0
 TARGET_PREPARATION_TIMEOUT_SECONDS = 20.0
@@ -213,7 +215,7 @@ async def ensure_tokenizers(config, *, include_server_metadata=True):
         name, source = target.tokenizer or "auto", "configured" if target.tokenizer else "automatic"
         automatic = name == "auto"
         if automatic:
-            started = time.monotonic()
+            started = clock.monotonic()
             try:
                 if discovery_remaining <= 0:
                     raise TimeoutError
@@ -223,7 +225,7 @@ async def ensure_tokenizers(config, *, include_server_metadata=True):
             except (TimeoutError, TokenizerUnavailable, ImportError):
                 name, source = BUILTIN, "builtin_fallback"
             finally:
-                discovery_remaining -= time.monotonic() - started
+                discovery_remaining -= clock.monotonic() - started
         if name == BUILTIN and source == "configured":
             source = "builtin"
         try:
@@ -298,7 +300,7 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
         _progress(run, target, scenario, "unavailable", reason=result["reason"])
         return result
     process = None
-    started = time.monotonic()
+    started = clock.monotonic()
     budgets = getattr(run, "_tokenizer_preparation_seconds", {})
     run._tokenizer_preparation_seconds = budgets
     remaining = TARGET_PREPARATION_TIMEOUT_SECONDS - budgets.get(target.name, 0)
@@ -322,7 +324,7 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             filler = 0
             for attempt in range(MAX_SIZING_ATTEMPTS):
                 reason = run.stop_reason(target.name) if hasattr(run, "stop_reason") else None
-                if reason and reason != "maximum request budget reached":
+                if reason and reason != states.STOP_REQUEST_BUDGET:
                     raise TokenizerUnavailable(reason)
                 messages = build_messages(filler)
                 process.stdin.write((json.dumps({"messages": messages, "content_only": content_only}) + "\n").encode())
@@ -365,7 +367,7 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
                               reason_code="input_sizing_unavailable")
     except asyncio.CancelledError:
         reason = run.stop_reason(target.name) if hasattr(run, "stop_reason") else None
-        if reason == "maximum request budget reached":
+        if reason == states.STOP_REQUEST_BUDGET:
             reason = None
         _progress(run, target, scenario, "cancelled", reason=reason or "Preparation cancelled")
         raise
@@ -374,7 +376,7 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             # Observe the execution deadline here, before worker cleanup. The
             # monitor may wake only after this unavailable result finishes.
             reason = run.stop_reason(target.name) if hasattr(run, "stop_reason") else None
-            result["reason"] = (f"Local prompt preparation stopped: {reason or 'maximum run duration reached'}; "
+            result["reason"] = (f"Local prompt preparation stopped: {reason or states.STOP_MAX_DURATION}; "
                                 "no inference calibration was sent.")
         elif deadline == target_deadline:
             result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s target budget; no inference calibration was sent."
@@ -389,8 +391,8 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             if process.returncode is None:
                 process.kill()
             await process.wait()
-        budgets[target.name] = budgets.get(target.name, 0) + time.monotonic() - started
-    result["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        budgets[target.name] = budgets.get(target.name, 0) + clock.monotonic() - started
+    result["elapsed_seconds"] = round(clock.monotonic() - started, 3)
     if builtin and result["status"] == "calibrated":
         result["reason"] = BUILTIN_NOTICE + (" " + result["reason"] if result["reason"] else "")
         result["encoding"] = BUILTIN_ENCODING

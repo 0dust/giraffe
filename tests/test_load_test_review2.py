@@ -7,7 +7,6 @@ import pytest
 
 from giraffe.load_test import execute, result
 from giraffe.models import RunConfig
-from giraffe.reporting import _load_test_html
 from giraffe.runner import _Run
 from tests import test_load_test_phase_a
 from tests.test_load_test_phase_a import Client, config, values
@@ -72,7 +71,6 @@ def test_saved_cap_is_sent_scored_and_disclosed_without_replacing_question():
     assert all(s.messages == [{"role": "user", "content": "Say K7P4"}] for s in client.specs)
     note = "Saved question budget 256 tokens used instead of profile Short output cap 64"
     assert [budget["note"] for budget in group["saved_question_budgets"]] == [note]
-    assert note in _load_test_html(observed)
 
 
 def test_long_combination_with_short_saved_question_cannot_establish_capacity():
@@ -183,9 +181,6 @@ def test_short_long_stress_saved_budget_warning_plan_and_report():
     assert check.status == "inconclusive" and observed["highest_accepted"] == []
     assert group["coverage"]["threshold_tokens"] == 410
     assert all(r.requested_max_tokens == 24 for r in rows)
-    html = _load_test_html(observed)
-    assert "Saved question budget 24" in html
-    assert "Required long-output stress coverage: 410 tokens (80% of Long output cap 512)" in html
 
 
 class GeneratedOutput(Client):

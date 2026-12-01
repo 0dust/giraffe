@@ -10,6 +10,7 @@ from giraffe import local_tokenizer as sizing
 from giraffe.load_test import execute
 from giraffe.runner import _Run
 from tests.test_load_test_phase_a import Client, config
+from tests.clock_helpers import patch_clock
 
 
 def run_and_target():
@@ -222,9 +223,7 @@ async def test_preparation_timeout_reports_the_binding_budget_without_a_monitor(
     from giraffe import runner
 
     clock = SimpleNamespace(now=0.)
-    local_time = SimpleNamespace(monotonic=lambda: clock.now)
-    monkeypatch.setattr(sizing, "time", local_time)
-    monkeypatch.setattr(runner, "time", local_time)
+    patch_clock(monkeypatch, monotonic=lambda: clock.now)
 
     class Worker:
         returncode = None
@@ -296,9 +295,7 @@ async def test_successful_preparation_cleanup_does_not_create_a_later_run_deadli
     from giraffe import runner
 
     clock = SimpleNamespace(now=0.)
-    local_time = SimpleNamespace(monotonic=lambda: clock.now)
-    monkeypatch.setattr(sizing, "time", local_time)
-    monkeypatch.setattr(runner, "time", local_time)
+    patch_clock(monkeypatch, monotonic=lambda: clock.now)
     original_start = sizing._start_worker
 
     async def start(name):

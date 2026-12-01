@@ -156,7 +156,7 @@ export function loadTestIssues(config, defaults, limits={}) {
   }
   if((standard&&p.concurrent.enabled||w.interference.enabled)&&config.concurrency!=null&&levels.some(n=>n>config.concurrency))issue('concurrency','Concurrency levels exceed the run ceiling. Update Run limits or lower the levels.');
   if(w.interference.enabled){
-    if(!levels.some(n=>Number.isInteger(n)&&n>=2))issue('patterns.concurrent.levels','The long-input / short-answer test needs a concurrency level of at least 2.');
+    if(!levels.some(n=>Number.isInteger(n)&&n>=2))issue('patterns.concurrent.levels',w.interference.mode==='short_during_long'?'The short-request / long-answer test needs a concurrency level of at least 2.':'The long-input / short-answer test needs a concurrency level of at least 2.');
     valid('workloads.interference.max_slowdown',w.interference.max_slowdown,1,{exclusive:true,label:'Maximum allowed slowdown of short answers (×)'});
   }
   if(w.stress.enabled&&w.stress.cases.some(shape=>shape.endsWith('_long'))){
@@ -217,7 +217,7 @@ export function configureLoadTest(source, values, defaults, {allowInvalid=false,
   return config;
 }
 
-export function configureTests(source, values, checks, trafficDefaults, {allowEmpty=false, allowInvalid=false, percentageInputs=false}={}) {
+export function configureTests(source, values, checks, {allowEmpty=false, allowInvalid=false, percentageInputs=false}={}) {
   const config = structuredClone(source);
   config.checks = values.getAll('check');
   if (!config.checks.length && !allowEmpty) throw new Error('Select at least one test before running.');
@@ -542,7 +542,6 @@ export function effectiveProfileDefaults(config, defaults, key) {
     profile.concurrency = inheritedConcurrency(config, Math.min(profile.concurrency, profile.sessions));
   }
   if (key === 'consistency') profile.levels = [...new Set(profile.levels.map(level => inheritedConcurrency(config, level)))].sort((left,right) => left-right);
-  if (key === 'arrivals') profile.max_in_flight = inheritedConcurrency(config, config.default_concurrency ?? profile.max_in_flight);
   return profile;
 }
 
@@ -619,7 +618,7 @@ export function configureProfiles(source, values, defaults, {allowInvalid=false,
       else if (textFields.has(name)) profile[name] = String(raw || '');
       else profile[name] = numeric(raw, name, allowInvalid);
     }
-    const inheritedField = {arrivals:'max_in_flight',sessions:'concurrency',consistency:'levels'}[key];
+    const inheritedField = {sessions:'concurrency',consistency:'levels'}[key];
     if (inheritedField && !edits.includes(inheritedField) && !Object.hasOwn(config[key] || {}, inheritedField)) {
       delete profile[inheritedField];
     }

@@ -10,7 +10,7 @@ def test_condition_row_keeps_later_page_number_and_existing_request_evidence():
     run_render_checks(DIALOG_SETUP+r"""
 (async()=>{
  remaining=757;aggregate={...aggregate,planned:757,started:757,running:757};draw();
- openConditionDialog([...conditionViews.keys()][0]);await settle();
+ openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();
  $('#condition-page-number').value='76';listeners.keydown({target:$('#condition-page-number'),key:'Enter',preventDefault(){}});await settle();
  const record={id:'r751',target:'local',scenario:'short',status:'completed',valid:true,score:true,output:'Saved answer',output_chars:12,evaluation:{messages:[{role:'user',content:'Saved input'}],scorer:'contains',expected:'answer',expected_provided:true}};
  state.detail.report=report([check('access','pass')],{requests:[record]});
@@ -18,7 +18,7 @@ def test_condition_row_keeps_later_page_number_and_existing_request_evidence():
  const dialog=$('#request-dialog');assert(dialog.open);assert($('#test-dialog').open);
  assert.match(dialog.textContent,/Request #0751 of 757 · Short input \/ short output/);assert.doesNotMatch(dialog.textContent,/Request 1 of 1/);
  assert.match(dialog.textContent,/What was sent/);assert.match(dialog.textContent,/Saved input|Saved answer/);
- closeRequestEvidence();assert($('#test-dialog').open);assert.equal(conditionDialog.page,76);assert.equal(document.activeElement,$('[data-condition-request="r751"]'));
+ closeRequestEvidence();assert($('#test-dialog').open);assert.equal(runViewState.conditionDialog.page,76);assert.equal(document.activeElement,$('[data-condition-request="r751"]'));
 })()
 """, dom=True)
 
@@ -39,13 +39,13 @@ assert.doesNotMatch(markup,/name="host_metrics_url"[^>]*required/);
 
 def test_host_exporter_setting_survives_form_snapshot_and_can_be_cleared():
     run_browser_logic(r"""
-state.bootstrap={...state.bootstrap,config:{traffic:{}},session_workloads:{defaults:{}},checks:[]};
+state.bootstrap={...state.bootstrap,config:{traffic:{}},session_workloads:{defaults:{}}};
 state.config={targets:[{name:'local',model:'test',url:'http://localhost/v1',host_metrics_url:null}],checks:[],limits:{},concurrency:4,max_requests:10,max_duration_seconds:30};
-const values=new Map([['url','http://localhost/v1'],['model','test'],['name','local']]);
-FormData=class {get(key){return values.get(key) ?? null;} has(key){return values.has(key);} set(key,value){values.set(key,value);}};
+const values=new Map([['url','http://localhost/v1'],['model','test'],['name','local'],['check','access']]);
+FormData=class {get(key){return values.get(key) ?? null;} getAll(key){return values.has(key)?[values.get(key)]:[];} has(key){return values.has(key);} set(key,value){values.set(key,value);}};
 const exporter={value:'  http://node:9100/metrics  '};
 nodes['#new-run-form']={elements:{metrics_url:{value:''},host_metrics_url:exporter},querySelectorAll:()=>[]};
-configureTests=configureLoadTest=configureJudging=configureProfiles=configureSessions=c=>c;
+
 let payload=readForm();assert.equal(payload.config.targets[0].host_metrics_url,'http://node:9100/metrics');assert.equal(state.config.targets[0].host_metrics_url,null);
 exporter.value='';payload=readForm();assert.equal(payload.config.targets[0].host_metrics_url,null);
 """)

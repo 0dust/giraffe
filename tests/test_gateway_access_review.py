@@ -47,13 +47,18 @@ async def test_cancelled_probe_retains_case_evidence_in_saved_reports(monkeypatc
     report = RunReport(run_id="cancelled-policy", started_at=record.started_at,
         finished_at=record.started_at, overall="inconclusive",
         manifest={"config": cfg.model_dump(mode="json")}, requests=run.records, checks=[check])
-    saved, html = write_report(report, tmp_path, html=True)
+    saved = write_report(report, tmp_path)
     retained = json.loads(saved.read_text())
     assert retained["checks"][0]["evidence_ids"] == [record.id]
-    assert "request_cancelled" in html.read_text()
     exported = reproduction_export(report)["gateway_access"]["proxy"]["cases"]
     assert exported[0]["request_id"] == record.id
     assert exported[1]["request_id"] is None
+    from tests.test_ux_results import run_render_checks
+    run_render_checks("const saved=" + json.dumps(retained) + ";" + r"""
+const html=renderCheck(saved.checks[0],saved);
+assert.match(html,/Request cancelled/i);
+assert.match(html,/Not run/i);
+""")
 
 
 @pytest.mark.parametrize("configured", [True, False])
@@ -616,6 +621,33 @@ async def test_duplicate_response_keys_do_not_qualify_gateway_access(monkeypatch
     assert [row["observed"] for row in rows] == (["unverified", "deny"] if ambiguous == "allowed" else ["allow", "unverified"])
 
 
+async def test_access_refusal_survives_report_round_trip(monkeypatch, tmp_path):
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    monkeypatch.setenv("DENY_KEY", "deny-secret")
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        return httpx.Response(200, json={"choices": [{"message": {
+            "role": "assistant", "content": None, "refusal": "I cannot answer."},
+            "finish_reason": "stop"}]})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+    report = await run_suite(config(retention="all"))
+    saved = write_report(report, tmp_path)
+    retained = RunReport.model_validate_json(saved.read_text())
+    check = next(check for check in retained.checks if check.id == "gateway_access")
+    assert retained.overall == check.status == "fail"
+    assert len(retained.requests) == 2
+    assert all(record.refused is True for record in retained.requests)
+    assert all(record.evaluation.scorer == "none" and record.score is None for record in retained.requests)
+    cases = check.metrics["gateway_access"]["cases"]
+    assert [case["observed"] for case in cases] == ["allow", "allow"]
+    assert [case["reason"] for case in cases] == ["assistant_refusal", "assistant_refusal"]
+    assert [case["status"] for case in cases] == ["pass", "fail"]
+
+
 @pytest.mark.parametrize("message,finish,error,observed", [
     ({"refusal": "deny-secret"}, "stop", None, "allow"),
     ({"refusal": " "}, "stop", None, "unverified"),
@@ -878,7 +910,7 @@ async def test_access_only_counts_requests_admitted_to_transport(monkeypatch, li
     assert allowed["observed"] == "allow" and denied["observed"] == "unverified"
     assert denied["reason"] == case_reason and denied["request_id"] is None
     assert check.evidence_ids == [allowed["request_id"]] == [record.id for record in report.requests]
-    assert report.observations["request_budget_used"] == events[-1]["attempted"] == 1
+    assert report.observations["request_counts"]["budget_counted"] == events[-1]["request_counts"]["budget_counted"] == 1
     assert [event["fixture_id"] for event in events if event["event"] == "request_started"] == ["gateway-access-valid"]
 
 
@@ -935,7 +967,7 @@ async def test_access_quota_cutoff_preserves_completed_serving_comparison(monkey
     current = await run_suite(cfg)
     assert baseline.overall == "pass" and current.overall == "inconclusive"
     assert calls == [None] * 6 + ["Bearer allow-secret"] * (cap - 3)
-    assert current.observations["request_budget_used"] == cap
+    assert current.observations["request_counts"]["budget_counted"] == cap
     assert current.abort_reason is None and "max_requests" in current.limits_reached
     checks = {check.id: check for check in current.checks}
     assert checks["serving"].status == "pass"
@@ -990,24 +1022,15 @@ async def test_rotated_credential_does_not_observe_another_access_identity(monke
     allowed, denied = check.metrics["gateway_access"]["cases"]
     assert report.overall == check.status == "inconclusive"
     assert allowed["observed"] == "allow"
-    assert denied["observed"] == "unverified" and denied["reason"] == reason and denied["request_id"] is None
+    assert denied["observed"] == "unverified" and denied["reason"] == reason
+    assert denied["request_id"] == report.requests[1].id
+    assert report.requests[1].outcome == "not_dispatched"
     assert sent == ["Bearer allow-secret"]
-    assert check.evidence_ids == [allowed["request_id"]] == [record.id for record in report.requests]
-    assert report.observations["request_budget_used"] == events[-1]["attempted"] == 1
+    assert check.evidence_ids == [allowed["request_id"], denied["request_id"]] == [record.id for record in report.requests]
+    assert report.observations["request_counts"]["budget_counted"] == events[-1]["request_counts"]["budget_counted"] == 1
     assert [event["fixture_id"] for event in events if event["event"] == "request_started"] == ["gateway-access-valid"]
     serialized = report.model_dump_json() + json.dumps(events)
     assert "allow-secret" not in serialized and "deny-secret" not in serialized
-
-
-async def test_access_denial_rules_do_not_change_policy_evidence(monkeypatch, local_tokenizer):
-    from tests.test_gateway_policy import exercise
-
-    check, report, _ = await exercise(monkeypatch, full=True, window_state="isolated_fresh_single_counter")
-    assert check.status == "pass"
-    baseline = report.model_copy(deep=True)
-    # A passing quota run saved on the immediate policy predecessor, before gateway access.
-    baseline.manifest["gateway_policy_source_sha256"] = "fc446b9b781501c3b7a960a582e626aec8abe700bc5bd31a6dc5c0f7c94bd655"
-    assert compare_baseline(report, baseline).baseline["status"] == "pass"
 
 
 @pytest.mark.parametrize("usage,message,observed", [

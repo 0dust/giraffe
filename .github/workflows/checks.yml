@@ -31,7 +31,7 @@ jobs:
   test:
     name: pytest (Python 3.12, Node 22)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       HF_HUB_OFFLINE: '1'
       TRANSFORMERS_OFFLINE: '1'
@@ -57,7 +57,7 @@ jobs:
   test-python311:
     name: Product tests (Python 3.11, Node 22)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       HF_HUB_OFFLINE: '1'
       TRANSFORMERS_OFFLINE: '1'

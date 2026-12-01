@@ -290,17 +290,13 @@ async def test_contract_report_retains_rules_and_verdicts_under_every_policy(pol
     from tests.fake_endpoint import FakeEndpoint
     with FakeEndpoint(mode='tool_choice_ignored') as endpoint:
         report = await run_suite(run_config(endpoint, [fixture(mode)], retention=policy))
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
     for record in workload_records(saved.requests):
         assert record.tool_evaluation.choice.status == ('fail' if mode == 'none' else 'pass')
         assert record.evaluation.tool_expectation.expected_calls is None
         assert record.tool_request_options['tool_choice'] == mode
         assert bool(record.tool_calls) == (policy == 'all' or (policy == 'failures' and mode == 'none'))
-    html = html_path.read_text()
-    for label in ['Tool choice rule', 'Argument schemas', 'Task expectations', 'Sent tool options',
-                  'No task-specific call expectation configured.']:
-        assert label in html
 
 
 def test_fixture_editor_round_trips_contract_only_and_empty_task_assertions():

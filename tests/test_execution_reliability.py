@@ -7,11 +7,13 @@ import pytest
 from giraffe import runner
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import RequestRecord, RunConfig
+from tests.clock_helpers import seam_time
+from giraffe import clock
 
 
 def config(**options):
     return RunConfig.model_validate({"targets": [{"name": "t", "model": "m", "url": "http://localhost:1"}],
-        "checks": ["access", "serving", "capacity", "correctness"], "samples": 2,
+        "checks": ["access", "serving", "load", "correctness"], "samples": 2,
         "concurrency": 8, "max_requests": 200, "limits": {"min_samples": 2}, **options})
 
 
@@ -140,7 +142,7 @@ async def test_restart_readiness_has_separate_deadline_and_error_accounting(monk
             attempts.append(spec.scenario)
             return await super().execute(spec, **kwargs)
     async def restart(run, target):
-        run.observations["t"]["restart"] = {"status": "hook_completed", "started_monotonic": runner.time.monotonic()}
+        run.observations["t"]["restart"] = {"status": "hook_completed", "started_monotonic": clock.monotonic()}
         return True
     monkeypatch.setattr(runner, "LLMClient", Cold)
     monkeypatch.setattr(runner, "_restart", restart)
@@ -166,14 +168,14 @@ async def test_restart_readiness_deadline_bounds_backoff_and_inflight_request(mo
         async def ready(self, deadline):
             await asyncio.sleep(30)
     async def restart(run, target):
-        run.observations["t"]["restart"] = {"status": "hook_completed", "started_monotonic": runner.time.monotonic()}
+        run.observations["t"]["restart"] = {"status": "hook_completed", "started_monotonic": clock.monotonic()}
         return True
     monkeypatch.setattr(runner, "LLMClient", Cold)
     monkeypatch.setattr(runner, "_restart", restart)
     run = runner._Run(cfg, None, None)
     await runner._target(run, cfg.targets[0], builtin_fixtures(cfg))
     assert run.observations["t"]["restart"]["status"] == "blocked"
-    assert run.errors == 0 and runner.time.monotonic()-run.start < 10
+    assert run.errors == 0 and clock.monotonic()-run.start < 10
 
 
 def test_healthy_capacity_retains_all_offers_and_following_serial_overlap(monkeypatch, local_tokenizer):
@@ -191,7 +193,7 @@ def test_healthy_capacity_retains_all_offers_and_following_serial_overlap(monkey
     async def scenario():
         # Exercise retention and overlap cleanup without treating a host pause
         # as measured scheduler lateness. Keep response and arrival clocks aligned.
-        monkeypatch.setattr('tests.test_concurrent_load.time', runner.time)
+        monkeypatch.setattr('tests.test_concurrent_load.time', seam_time())
         report = await runner.run_suite(cfg)
         p = next(c for c in report.checks if c.id == 'load').metrics['points'][0]
         g = p['groups'][0]

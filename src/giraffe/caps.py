@@ -7,9 +7,7 @@ that schema and exports aggregate caps alongside them.
 MAX_SIMULTANEOUS_REQUESTS = 512
 MAX_ARRIVAL_REQUESTS = 10_000
 MAX_BURST_SIZE = 1024
-MAX_PENDING_ARRIVALS = 256
 MAX_TRAFFIC_RATE = 10_000
-MAX_ARRIVAL_RATE = 1000
 MAX_STAGES = 16
 MAX_STAGE_SECONDS = 3600
 MAX_SESSIONS = 32
@@ -66,7 +64,7 @@ MAX_REQUEST_PACK_CASES = 1000
 _CAP_LABELS = {
     "max_duration_seconds": "Maximum duration (seconds)",
     "concurrency": "Simultaneous limit", "default_concurrency": "Default check concurrency",
-    "requests": "Arrival count", "burst_size": "Burst size", "max_pending": "Pending arrivals",
+    "requests": "Arrival count", "burst_size": "Burst size",
     "requests_per_second": "Arrival rate (requests/second)", "rates": "Sending rates (requests/second)",
     "max_in_flight": "In-flight requests", "duration_seconds": "Stage duration (seconds)",
     "sessions": "Conversation count", "turns": "Conversation turns", "workloads": "Conversation workloads",
@@ -75,7 +73,6 @@ _CAP_LABELS = {
     "repetitions": "Consistency repetitions", "prompts_per_shape": "Prompts per shape",
     "levels": "Concurrency levels", "input_tokens": "Input token target", "output_tokens": "Output token cap",
     "calibration_attempts": "Calibration attempts", "trigger_chunks": "Answer chunks before the long input",
-    "long_input_chars": "Long question (characters)", "long_output_words": "Long answer (words)",
     "cancel_after_chunks": "Chunks before cancellation", "cleanup_seconds": "Cleanup wait (seconds)",
     "trace_wait_seconds": "Trace wait (seconds)", "top_logprobs": "Top logprobs",
     "priming_rounds": "Priming rounds", "judges": "AI evaluators",
@@ -101,12 +98,10 @@ def cap_policy(path):
             label = path.split(".")[-2].capitalize() + (" input token target" if name == "input_tokens" else " output token cap")
     if name in {"concurrency", "default_concurrency", "max_in_flight", "levels"}:
         return label, "product policy", "the measured reliable client-load ceiling"
-    if path == "arrivals.max_pending":
-        return label, "product policy", "keeping queued dispatch delay visible"
-    if path in {"arrivals.requests_per_second", "traffic.rates", "load_test.patterns.rates"}:
+    if path == "load_test.patterns.rates":
         return label, "implementation constraint", "the arrival scheduler; accepted rates are not demonstrated delivery capacity"
     if name == "duration_seconds":
-        if path.startswith(("concurrent_load.", "load_test.")):
+        if path.startswith("load_test."):
             label = "Sending window (seconds)"
         return label, "product policy", "the length of an individual sending window"
     if ".limits." in path or path.startswith("limits.") or ".pass_criteria." in path:
@@ -117,12 +112,8 @@ def cap_policy(path):
         return label, "software safety bound", "repeated prompt and history generation"
     if path.startswith("consistency."):
         return label, "software safety bound", "repeated requests and comparison evidence"
-    if path.startswith(("concurrent_load.", "load_test.")):
+    if path.startswith("load_test."):
         return label, "software safety bound", "generated payloads, calibration and workload expansion"
-    if path.startswith("arrivals."):
-        return label, "software safety bound", "memory and scheduling"
-    if path.startswith("traffic."):
-        return label, "software safety bound", "schedule and generated-payload memory"
     return label, "software safety bound", "bounded configuration, payload and evidence processing"
 
 
@@ -142,7 +133,7 @@ def cap_explanations(limits):
                     maximum += f" ({bounds[key] * 100:g}%)"
                 phrase = (f"can contain at most {maximum}{unit}" if unit else f"can be at most {maximum}")
                 bound_ending = (" — a software safety bound on workload combinations and evidence growth; exceeding it rejects the configuration."
-                                if key == "maxItems" and path in {"traffic.rates", "consistency.levels", "concurrent_load.schedule.levels"} else ending)
+                                if key == "maxItems" and path == "consistency.levels" else ending)
                 messages[key] = label + " " + phrase + bound_ending
                 descriptions.append(messages[key])
         item = bounds.get("items", {})

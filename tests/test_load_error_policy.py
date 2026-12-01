@@ -108,22 +108,6 @@ async def test_load_connection_failures_still_feed_unresponsive_watchdog(scenari
     assert "unresponsive" in state.stop_reason("local")
 
 
-@pytest.mark.parametrize(
-    "scenario", ["fairness_short", "bucket_short_short_c2", "mixed_short_c2", "stress_input"]
-)
-def test_legacy_load_scenarios_keep_their_error_policy(scenario):
-    record = RequestRecord(
-        id="old",
-        target="local",
-        fixture_id="old",
-        scenario=scenario,
-        check_ids=[],
-        started_at="now",
-        status="timeout",
-    )
-    assert not runner._serving_failure(record, scenario)
-
-
 def test_other_checks_keep_fixed_request_budget_guidance_with_concurrent_load_selected():
     settings = config(
         max_requests=1,
@@ -133,7 +117,7 @@ def test_other_checks_keep_fixed_request_budget_guidance_with_concurrent_load_se
     guidance = runner._budget_guidance(settings)
     assert "Concurrent load" not in guidance
     assert "to at least" in guidance
-    assert f"at least {plan['known_total']} fixed requests" in guidance
+    assert f"{plan['known_total']} known planned requests" in guidance
     assert "sending windows" in runner._budget_guidance(settings, "load")
 
 

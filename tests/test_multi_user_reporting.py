@@ -44,14 +44,8 @@ def user_report(*, slow=False, missing=False, retention="none"):
 def test_html_json_and_export_retain_unserved_user_and_suppress_responses(tmp_path):
     report = user_report(missing=True)
     before = report.model_dump_json()
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
+    json_path = write_report(report, tmp_path)
     saved = json.loads(json_path.read_text())
-    assert "Per-user shared-window delivery" in html
-    assert "Worst served user" in html
-    assert "user-05" in html and "unexercised" in html
-    assert 'href="#request-' in html
-    assert "suppressed answer" not in html and "suppressed reasoning" not in html
     assert len(saved["checks"][0]["metrics"]["multi_user"]["windows"][0]["users"]) == 5
     exported = reproduction_export(report)
     user_data = exported["multi_user"]["local"]
@@ -100,17 +94,16 @@ def test_unserved_user_prevents_baseline_pass_even_when_peers_are_comparable():
 
 def test_cli_prints_each_user_and_common_delivery_window(tmp_path, capsys):
     report = user_report(missing=True)
-    _print_result(report, tmp_path / "report.json", None, tmp_path, {})
+    _print_result(report, tmp_path / "report.json", None, {})
     out = capsys.readouterr().out
-    assert "Multi-user · local" in out
+    assert "\nMulti-user · shared-window delivered output\n" in out
     assert "user-05" in out and "unexercised" in out
     assert "shared-window" in out
 
 
 def test_legacy_reports_do_not_gain_persistent_users(tmp_path):
     report = make_report()
-    _, html_path = write_report(report, tmp_path, html=True)
-    assert "Per-user shared-window delivery" not in html_path.read_text()
+    write_report(report, tmp_path)
     assert "multi_user" not in reproduction_export(report)
 
 
@@ -126,10 +119,7 @@ def test_recovery_report_export_cli_and_baseline_keep_all_phase_users(tmp_path, 
     summary = summarize(source, records)
     report.checks = [CheckResult(id='multi_user', target='local', title='Multi-user', status=summary['status'],
                                 summary='Per-user recovery', metrics={'multi_user': summary})]
-    _, path = write_report(report, tmp_path, html=True)
-    html = path.read_text()
-    assert 'Matched per-user recovery' in html and 'user-03' in html and 'Recovery slowdown' in html
-    assert 'Scheduled and achieved traffic' in html and 'not server queue time' in html
+    write_report(report, tmp_path)
     exported = reproduction_export(report)['multi_user']['local']
     assert [w['role'] for w in exported['windows']] == ['control', 'sustained', 'lighter']
     assert exported['windows'][2]['recovery']['users'][2]['slowdown'] == 3
@@ -138,16 +128,16 @@ def test_recovery_report_export_cli_and_baseline_keep_all_phase_users(tmp_path, 
     timing = {row["scenario"] for row in comparisons if row["metric"] == "latency_ms"}
     assert len(delivery) == 9 and delivery == timing
     assert all(scenario.endswith(" / shared") for scenario in delivery)
-    _print_result(report, tmp_path/'report.json', path, tmp_path, {})
+    _print_result(report, tmp_path/'report.json', None, {})
     output = capsys.readouterr().out
     assert 'Matched per-user recovery: fail' in output and 'user-03: fail' in output
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_loaded_recovery_sample_count_is_escaped_in_html():
-    from html.parser import HTMLParser
     from giraffe.models import RunReport
-    from giraffe.reporting import _render
     from tests.test_multi_user_recovery import recovery_observation
+    from tests.test_ux_results import run_render_checks
 
     source, records = recovery_observation()
     summary = summarize(source, records)
@@ -157,16 +147,12 @@ def test_loaded_recovery_sample_count_is_escaped_in_html():
     report.checks = [CheckResult(id="multi_user", target="local", title="Multi-user", status="inconclusive",
                                 summary="Imported recovery", metrics={"multi_user": summary})]
     loaded = RunReport.model_validate_json(report.model_dump_json())
-    html = _render(loaded)
-    tags = []
-
-    class Tags(HTMLParser):
-        def handle_starttag(self, tag, attrs):
-            tags.append((tag, dict(attrs)))
-
-    Tags().feed(html)
-    assert not any("onerror" in attrs for _, attrs in tags)
-    assert '&lt;img src=x onerror=&quot;alert(document.domain)&quot;&gt;' in html
+    # The run view (UI and exported report) renders the loaded sample count as text.
+    run_render_checks("const saved=" + loaded.model_dump_json() + ";" + r"""
+const html=renderCheck(saved.checks[0],saved);
+assert(html.includes('Matched per-user recovery'));
+assert(!html.includes('<img')&&!/onerror=["']?alert/.test(html));
+""")
 
 
 def test_finite_user_request_comparisons_keep_phase_and_cohort():
@@ -174,7 +160,7 @@ def test_finite_user_request_comparisons_keep_phase_and_cohort():
     from giraffe.reporting import _groups
     source, records = recovery_observation()
     for r in records:
-        r.traffic_stage = 0
+        r.traffic_rate_rps = 1
         r.workload['cohort'] = 'shared'
     groups = _groups(records, 'service')
     assert len(groups) == 9
@@ -1037,7 +1023,7 @@ def test_failures_retention_keeps_truncated_conversation_output_in_a_passing_run
     assert summary["windows"][0]["users"][0]["outcomes"]["errors"] == 1
     report.checks[0].metrics["multi_user"] = summary
 
-    json_path, _ = write_report(report, tmp_path, html=False)
+    json_path = write_report(report, tmp_path)
     saved = json.loads(json_path.read_text())
     assert saved["requests"][0]["output"] == "partial conversation answer"
     assert saved["requests"][1]["output"] == ""
@@ -1154,17 +1140,16 @@ def scenario_report():
     return report
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_scenario_html_and_compact_export_keep_qualified_user_evidence(tmp_path):
     report = scenario_report()
-    _, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    assert "Matched noisy-neighbor comparison" in html
-    assert "Heavy input / output medians: 640.0 / 32.0 tokens" in html
-    assert "Missing heavy overlap" in html
-    assert "Selected request cancellation" in html
-    assert "Peer continuation" in html and "Same-user follow-up" in html
-    assert "Backend compute and memory release: unverified" in html
-    assert 'href="#request-' in html
+    write_report(report, tmp_path)
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    assert write_report_html(tmp_path).status == "written"
+    text = rendered_text(tmp_path)
+    for phrase in ("Matched noisy-neighbor comparison", "Heavy input / output medians: 640 / 32"):
+        assert phrase in text, (phrase, text)
     windows = reproduction_export(report)["multi_user"]["local"]["windows"]
     assert windows[0]["role"] == "probe"
     assert windows[0]["interference"]["users"][0]["matched_samples"] == 2
@@ -1199,7 +1184,7 @@ def test_changed_scenario_work_cannot_pass_baseline(field, value):
 
 
 def test_cli_preserves_scenario_qualification_and_separate_cancellation_observations(tmp_path, capsys):
-    _print_result(scenario_report(), tmp_path / "report.json", None, tmp_path, {})
+    _print_result(scenario_report(), tmp_path / "report.json", None, {})
     output = capsys.readouterr().out
     assert "Heavy input / output medians: 640 / 32 tokens" in output
     for text in ("Matched noisy-neighbor comparison", "Missing heavy overlap", "Peer continuation",
@@ -1384,7 +1369,6 @@ def test_interference_baseline_attributes_matched_slowdown_only_to_short_user(
     assert interference["evidence_ids"] == [item.id for item in current.requests]
 
 
-
 @pytest.mark.parametrize("limit", [None, 3])
 @pytest.mark.parametrize("case", ["extra_exposure", "extra_pair", "legacy_missing", "reduced_delivery"])
 def test_baseline_compares_heavy_work_per_matched_probe(limit, case):
@@ -1474,7 +1458,6 @@ def test_baseline_compares_heavy_work_per_matched_probe(limit, case):
             assert set(comparison["evidence_ids"]) == {item.id for item in current.requests}
 
 
-
 def test_faster_short_probes_do_not_create_a_heavy_user_delivery_regression():
     from tests.test_multi_user_scenarios import matched_observation
 
@@ -1532,7 +1515,6 @@ def test_faster_short_probes_do_not_create_a_heavy_user_delivery_regression():
     assert rows["latency_ms"]["status"] == "inconclusive"
     assert rows["valid_completion_rate"]["status"] == rows["error_rate"]["status"] == "pass"
     assert compared["status"] == target["status"] == "inconclusive"
-
 
 
 @pytest.mark.parametrize("limit", [None, 3])

@@ -5,6 +5,7 @@ import pytest
 
 from giraffe.client import LLMClient
 from giraffe.models import RequestSpec, RunConfig, Target
+from tests.clock_helpers import patch_clock
 
 
 def spec(**changes):
@@ -62,6 +63,36 @@ async def test_stream_options_follow_effective_stream_mode(
     }}
     assert config.request_options == (options if option_source == "config" else {})
     assert request.options == (options if option_source == "request" else {})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_ordinary_request_payload_preserves_reasoning_options(monkeypatch, stream):
+    calls = []
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        if stream:
+            chunk = {"choices": [{"delta": {"content": "42"}, "finish_reason": "stop"}]}
+            return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+                                  headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "42"}, "finish_reason": "stop"}],
+        })
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(
+        transport=httpx.MockTransport(respond), **kw))
+    target = Target(name="local", url="http://local", model="test")
+    config = RunConfig(targets=[target], stream=stream, request_options={
+        "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": False},
+    })
+    async with LLMClient(target, config) as client:
+        record = await client.execute(spec(stream=stream))
+
+    assert record.valid and record.output == "42"
+    assert len(calls) == 1
+    assert calls[0]["reasoning_effort"] == "low"
+    assert calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
 
 
 async def test_ordinary_nonstream_json_keeps_existing_duplicate_member_handling(monkeypatch):
@@ -322,6 +353,27 @@ def setup_client(monkeypatch, chunks=None, *, body=None, timeout=1, stream=True,
     return LLMClient(target, config), transport_stream, calls
 
 
+@pytest.mark.parametrize(("header", "expected"), [
+    (" 2 ", 2), ("0", 0), ("0.25", .25),
+    ("Wed, 01 Jan 2025 00:00:07 GMT", 7),
+    ("Wed, 01 Jan 2025 00:00:00 GMT", 0),
+    ("Tuesday, 31-Dec-24 23:59:59 GMT", 0),
+    ("Wed Jan  1 00:00:07 2025", 7),
+    (None, None), ("-1", None), ("NaN", None), ("inf", None), ("bad", None),
+])
+def test_retry_after_parses_seconds_and_http_dates(monkeypatch, header, expected):
+    from datetime import datetime, timezone
+    from giraffe import client
+
+    class FrozenDate(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(client, "datetime", FrozenDate)
+    assert client._retry_after_seconds(header) == expected
+
+
 def event(content=None, *, reasoning=None, finish=None, usage=None):
     delta = {}
     if content is not None:
@@ -332,6 +384,91 @@ def event(content=None, *, reasoning=None, finish=None, usage=None):
     if usage is not None:
         data["usage"] = usage
     return ("data: " + json.dumps(data) + "\n\n").encode()
+
+
+@pytest.mark.parametrize("prefix", [
+    b'data: {"choices":[],"usage":null}\n\n',
+    event(finish=""),
+    b'event: ping\ndata: {}\n\n',
+    b'event: ping\ndata:\n\n',
+])
+@pytest.mark.parametrize("ending", [b'data: [DONE]\n\n', b'data: [DONE]\n', b'data: [DONE]'])
+async def test_stream_metadata_and_terminal_sentinel_compatibility(monkeypatch, prefix, ending):
+    client, response, _ = setup_client(monkeypatch, [prefix, event("42"), event(finish="stop"), ending])
+    async with client:
+        result = await client.execute(spec())
+    assert result.valid and result.output == "42" and result.finish_reason == "stop"
+    assert response.closed
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("check_ids", [["load"], ["correctness"]])
+async def test_load_retains_structured_refusal_as_a_scored_response(monkeypatch, stream, check_ids):
+    from giraffe.fixtures import score_response
+
+    refusal = "Declined by the model."
+    if stream:
+        chunks = [
+            b'data: {"choices":[{"delta":{"refusal":"Declined "},"finish_reason":null}]}\n\n',
+            b'data: {"choices":[{"delta":{"refusal":"by the model."},"finish_reason":"stop"}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        client, _, _ = setup_client(monkeypatch, chunks)
+    else:
+        client, _, _ = setup_client(monkeypatch, stream=False, body={
+            "choices": [{"message": {"content": None, "refusal": refusal}, "finish_reason": "stop"}],
+        })
+    request = spec(scorer="label", expected="K7P4").model_copy(update={"check_ids": check_ids})
+    async with client:
+        response = score_response(request, await client.execute(request))
+
+    assert response.valid and response.status == "completed"
+    assert response.output == refusal
+    assert response.refused is True
+    assert response.score is False
+    assert response.score_message == "Model refused the request."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("finish", ["abort", "made_up_reason", "error", "content_filter"])
+async def test_unusable_terminal_reason_cannot_complete_validly(monkeypatch, stream, finish):
+    client, _, _ = setup_client(monkeypatch,
+        [event("42"), event(finish=finish), b'data: [DONE]\n\n'] if stream else None,
+        stream=stream, body=None if stream else {
+            "choices": [{"message": {"content": "42"}, "finish_reason": finish}]})
+    async with client:
+        result = await client.execute(spec())
+    assert not result.valid and result.status == "failed"
+    assert "usable answer" in result.error
+    assert f"finish_reason={finish!r}" in result.error
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_unusable_terminal_reason_diagnostic_is_bounded_and_escaped(monkeypatch, stream):
+    finish = "abort\n\x1b\u202e" + "x" * 1000
+    client, _, _ = setup_client(monkeypatch,
+        [event("42"), event(finish=finish), b'data: [DONE]\n\n'] if stream else None,
+        stream=stream, body=None if stream else {
+            "choices": [{"message": {"content": "42"}, "finish_reason": finish}]})
+    async with client:
+        result = await client.execute(spec())
+    assert not result.valid and result.status == "failed"
+    assert "abort\\n\\x1b\\u202e" in result.error
+    assert not any(character in result.error for character in ("\n", "\x1b", "\u202e"))
+    assert len(result.error) < 200 and result.error.endswith("...)")
+
+
+@pytest.mark.parametrize("chunks", [
+    [b'data: {"choices":[]}\n\n', b'data: [DONE]'],
+    [event("42", finish=""), b'data: [DONE]'],
+    [b'event: ping\ndata: {"error":{"message":"SECRET"}}\n\n'],
+])
+async def test_compatible_metadata_cannot_hide_incomplete_or_error_response(monkeypatch, chunks):
+    client, _, _ = setup_client(monkeypatch, chunks)
+    async with client:
+        result = await client.execute(spec())
+    assert not result.valid and result.status == "failed"
+    assert "SECRET" not in result.error
 
 
 @pytest.mark.asyncio
@@ -395,7 +532,6 @@ async def test_reasoning_without_breakdown_preserves_zero_completion_usage(monke
 
 
 async def test_generation_timing_ends_at_answer_not_finish_or_usage(monkeypatch):
-    from types import SimpleNamespace
 
     client, _, _ = setup_client(monkeypatch, [
         event("33", usage={"completion_tokens": 2}), event("692F", usage={"completion_tokens": 4}),
@@ -404,7 +540,7 @@ async def test_generation_timing_ends_at_answer_not_finish_or_usage(monkeypatch)
         b'data: [DONE]\n\n',
     ])
     timestamps = iter([0, 0, 39, 39.25, 44, 44.5, 45])
-    monkeypatch.setattr("giraffe.client.time", SimpleNamespace(perf_counter=lambda: next(timestamps)))
+    patch_clock(monkeypatch, perf_counter=lambda: next(timestamps))
     async with client:
         result = await client.execute(spec())
     assert result.valid and result.output == "33692F"
@@ -416,7 +552,6 @@ async def test_generation_timing_ends_at_answer_not_finish_or_usage(monkeypatch)
 
 
 async def test_first_output_timestamp_precedes_json_processing(monkeypatch):
-    from types import SimpleNamespace
     from giraffe import client as module
 
     clock = [0.0]
@@ -428,7 +563,7 @@ async def test_first_output_timestamp_precedes_json_processing(monkeypatch):
         clock[0] += .2
         return original(payload)
 
-    monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    patch_clock(monkeypatch, perf_counter=lambda: clock[0])
     monkeypatch.setattr(module, "_object", slow_parse)
     async with client:
         result = await client.execute(spec())
@@ -437,7 +572,6 @@ async def test_first_output_timestamp_precedes_json_processing(monkeypatch):
 
 
 async def test_payload_hash_preparation_is_outside_inference_timer(monkeypatch):
-    from types import SimpleNamespace
     from giraffe import client as module
 
     clock = [0.0]
@@ -448,7 +582,7 @@ async def test_payload_hash_preparation_is_outside_inference_timer(monkeypatch):
         clock[0] += .25
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    patch_clock(monkeypatch, perf_counter=lambda: clock[0])
     monkeypatch.setattr(module.hashlib, "sha256", slow_hash)
     async with client:
         result = await client.execute(spec())
@@ -568,6 +702,98 @@ async def test_malformed_transport_tail_after_done_preserves_completed_response(
     assert result.status == "completed" and result.valid and result.output == "42"
     assert result.response_body_bytes == body_bytes
     assert response.closed and not client._stream_drains
+
+
+@pytest.mark.parametrize("repeat_cancel", [False, True])
+async def test_cancelled_shutdown_joins_stream_drain_before_propagating(monkeypatch, repeat_cancel):
+    import asyncio
+    from giraffe import client as module
+
+    close_release, second_cancel = asyncio.Event(), asyncio.Event()
+    responses, parsers, records, clients = [], [], [], []
+    owner = None
+
+    class PendingTail(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield event("42", finish="stop")
+            # Reproduce a ready monitor cancelling the owner before the newly
+            # scheduled drain has entered its response/parser cleanup scopes.
+            asyncio.get_running_loop().call_soon(owner.cancel)
+            yield b"data: [DONE]\n\n"
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            if repeat_cancel:
+                def cancel_again():
+                    owner.cancel()
+                    second_cancel.set()
+
+                asyncio.get_running_loop().call_soon(cancel_again)
+                await close_release.wait()
+            self.closed = True
+
+    body = PendingTail()
+
+    def respond(request):
+        response = httpx.Response(200, stream=body, request=request,
+            headers={"content-type": "text/event-stream"},
+            extensions={"http_version": b"HTTP/1.1"})
+        responses.append(response)
+        return response
+
+    actual_client, actual_events = httpx.AsyncClient, module._sse_events
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+
+    def capture_events(*args, **kwargs):
+        parser = actual_events(*args, **kwargs)
+        parsers.append(parser)
+        return parser
+
+    monkeypatch.setattr(module, "_sse_events", capture_events)
+    monkeypatch.setattr(module, "_STREAM_DRAIN_SECONDS", .01)
+    target = Target(name="local", url="http://local", model="test")
+
+    async def run():
+        nonlocal owner
+        owner = asyncio.current_task()
+        async with LLMClient(target, RunConfig(targets=[target])) as client:
+            clients.append(client)
+            records.append(await client.execute(spec()))
+
+    pending = asyncio.create_task(run())
+    repeated = None
+    try:
+        async with asyncio.timeout(1):
+            if repeat_cancel:
+                repeated = asyncio.create_task(second_cancel.wait())
+                await asyncio.wait((pending, repeated), return_when=asyncio.FIRST_COMPLETED)
+                if repeated.done():
+                    assert pending.cancelling() == 2
+                    assert not pending.done() and clients[0]._client is not None
+                    assert not body.closed
+                    close_release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        assert records[0].valid and records[0].status == "completed"
+        assert pending.cancelling() == (2 if repeat_cancel else 1)
+        assert responses[0].is_closed and body.closed
+        assert parsers[0].ag_frame is None
+        assert not clients[0]._stream_drains and clients[0]._client is None
+    finally:
+        close_release.set()
+        if repeated is not None:
+            repeated.cancel()
+            await asyncio.gather(repeated, return_exceptions=True)
+        await asyncio.gather(pending, return_exceptions=True)
+        for parser in parsers:
+            await parser.aclose()
+        for response in responses:
+            await response.aclose()
+        for client in clients:
+            await client.__aexit__()
 
 
 @pytest.mark.asyncio
@@ -920,19 +1146,28 @@ async def test_response_trace_limit_is_not_truncation_without_an_omitted_event(m
     assert not result.response_events_truncated
 
 
-async def test_response_activity_requires_body_including_comments_and_partial_sse_bytes(monkeypatch):
+def test_response_activity_requires_body_including_comments_and_partial_sse_bytes(monkeypatch):
     import asyncio
+
     from giraffe.client import no_response_failure
+    from tests.virtual_clock import run_virtual
 
     client, transport, _ = setup_client(monkeypatch, [
         b": heartbeat\n\n", .005, b"data: {", .005, b'"incomplete"', .1], timeout=.03)
     activity = []
     client.on_response = lambda: activity.append(asyncio.get_running_loop().time())
-    async with client:
-        record = await client.execute(spec())
+
+    async def scenario():
+        async with client:
+            return await client.execute(spec())
+
+    # Virtual time: the 30 ms read timeout can't fire before the 10 ms of chunks under load.
+    record = run_virtual(monkeypatch, scenario())
     assert record.status == "timeout" and record.http_status == 200
     assert record.output == "" and record.chunks == 0
     assert len(activity) == 3  # Only raw body reads, before SSE parsing.
+    # Each body read (comment, then partial bytes) counts as activity when it arrives.
+    assert [b - a for a, b in zip(activity, activity[1:])] == pytest.approx([.005, .005])
     assert record.response_body_bytes > 0
     assert not record.workload
     assert not no_response_failure(record)
@@ -1063,3 +1298,81 @@ async def test_execute_closes_untransferred_sse_iterator_before_return(monkeypat
         record = await client.execute(spec(cancel_after_chunks=1 if failure == "cancellation" else None))
         assert record.status == ("failed" if failure == "protocol" else "cancelled")
         assert closed.is_set() and response.closed
+
+
+async def test_completed_body_with_cancelled_close_is_not_valid(monkeypatch):
+    import asyncio
+
+    class CancelledClose(Chunks):
+        async def aclose(self):
+            self.closed = True
+            raise asyncio.CancelledError
+
+    transport = CancelledClose([event("42", finish="stop"), b"data: [DONE]\n\n"])
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+        transport=httpx.MockTransport(lambda _: httpx.Response(
+            200, stream=transport, headers={"content-type": "text/event-stream"},
+            extensions={"http_version": b"HTTP/2"},
+        )), **kwargs,
+    ))
+    target = Target(name="local", url="http://local", model="test")
+    async with LLMClient(target, RunConfig(targets=[target])) as client:
+        record = await client.execute(spec())
+
+    assert record.output == "42" and record.stream_terminated and transport.closed
+    assert record.status == "cancelled"
+    assert record.valid is False
+
+
+@pytest.mark.parametrize("base,path", [
+    ("http://server", "/v1"),
+    ("http://server/", "/v1"),
+    ("http://server/v1/", "/v1"),
+    ("http://server/v1/chat/completions", "/v1"),
+    ("http://server/v1/chat/completions/", "/v1"),
+    ("http://server/openai/deployments/a%2Fb", "/openai/deployments/a%2Fb"),
+])
+def test_completion_url_keeps_api_version_after_the_complete_path(base, path):
+    from giraffe.client import completion_url
+
+    query = "?api-version=2024-02-01"
+    assert completion_url(base + query) == "http://server" + path + "/chat/completions" + query
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("health_fallback", [False, True])
+async def test_inference_and_readiness_preserve_api_version(monkeypatch, stream, health_fallback):
+    import time
+
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(404 if health_fallback and request.url.path.endswith("/models") else 200)
+        if stream:
+            return httpx.Response(200, text=(
+                'data: {"choices":[{"delta":{"content":"42"},"finish_reason":"stop"}]}\n\n'
+                'data: [DONE]\n\n'), headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"choices": [
+            {"message": {"content": "42"}, "finish_reason": "stop"}]})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+        transport=httpx.MockTransport(respond), **kwargs))
+    monkeypatch.setenv("AZURE_TEST_KEY", "private-header-key")
+    target = Target(name="local", model="test",
+        url="http://server/openai/deployments/example?api-version=2024-02-01",
+        headers_env={"api-key": "AZURE_TEST_KEY"})
+    async with LLMClient(target, RunConfig(targets=[target], stream=stream)) as client:
+        assert await client.ready(time.monotonic() + 5)
+        record = await client.execute(spec(stream=stream))
+    assert record.valid and record.output == "42"
+    paths = ["/openai/deployments/example/models"]
+    if health_fallback:
+        paths.append("/health")
+    paths.append("/openai/deployments/example/chat/completions")
+    assert [request.url.path for request in requests] == paths
+    assert all(request.url.query == b"api-version=2024-02-01" for request in requests)
+    assert all(request.headers["api-key"] == "private-header-key" for request in requests)

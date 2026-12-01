@@ -209,10 +209,18 @@ def _nested(code: CodeType, name: str) -> CodeType:
     raise ValueError(f"Observed code object {name!r} is unavailable")
 
 
+# Clients read the product clock seam; older clients read the time module directly.
+_CLOCK_READS = ("clock.perf_counter()", "time.perf_counter()")
+
+
+def _spellings(text: str) -> tuple[str, ...]:
+    return tuple(text.format(read=read) for read in _CLOCK_READS) if "{read}" in text else (text,)
+
+
 def _line_number(code: CodeType, text: str) -> int:
     source = Path(code.co_filename).read_text().splitlines()
     valid = {line for _, _, line in code.co_lines() if line is not None}
-    matches = [line for line in valid if source[line - 1].strip().startswith(text)]
+    matches = [line for line in valid if source[line - 1].strip().startswith(_spellings(text))]
     if len(matches) != 1:
         raise ValueError(f"Expected exactly one observation site {text!r}; found {matches}")
     return matches[0]
@@ -236,25 +244,33 @@ class Observer:
         # responses. That assignment is not a fresh clock observation; omit
         # those two hooks rather than fabricate a bracket around the old time.
         execute_source = Path(self.execute.co_filename).read_text().splitlines()
-        fresh_nonstream_clock = any(
-            execute_source[line - 1].strip() == "observed_at = time.perf_counter()"
+        execute_lines = {
+            execute_source[line - 1].strip()
             for _, _, line in self.execute.co_lines() if line is not None
-        )
+        }
+        self.request_clock = self.execute
+        if not any(line.startswith(_spellings("start = {read}")) for line in execute_lines):
+            self.request_clock = _nested(self.execute, "begin_transport")
+            # Reject identities before the dispatch callback can admit them.
+            guard_line = _line_number(self.execute, "start = preparation_start")
+            self.sites[(self.execute, guard_line)] = "identity_guard"
+        self.client_codes = {self.execute, self.request_clock, self.sse, self.receive}
         for code, text, name in [
-            (self.execute, "start = time.perf_counter()", "request_clock_before"),
-            (self.execute, "record._timing_started_monotonic", "request_clock_after"),
+            (self.request_clock, "start = {read}", "request_clock_before"),
+            (self.request_clock, "record._timing_started_monotonic", "request_clock_after"),
             (self.execute, "async for event_type, event, observed_at", "response_bind"),
-            (self.execute, "observed_at = time.perf_counter()", "nonstream_before"),
+            (self.execute, "observed_at = {read}", "nonstream_before"),
             (self.execute, "receive(_object(body)", "nonstream_after"),
-            (self.execute, "now = time.perf_counter()", "completion_before"),
+            (self.execute, "now = {read}", "completion_before"),
             (self.execute, "record.elapsed_ms =", "completion_after"),
-            (self.sse, "observed_at = time.perf_counter()", "body_clock_before"),
+            (self.sse, "observed_at = {read}", "body_clock_before"),
             (self.sse, "consumed += len(chunk)", "body_clock_after"),
             (self.receive, 'trace("content"', "answer_ready"),
             (self.receive, "record.reasoning +=", "reasoning_ready"),
             (self.recv, "if not data:", "socket_bytes"),
         ]:
-            if name in {"nonstream_before", "nonstream_after"} and not fresh_nonstream_clock:
+            if (name in {"nonstream_before", "nonstream_after"}
+                    and not execute_lines & set(_spellings("observed_at = {read}"))):
                 continue
             self.sites[(code, _line_number(code, text))] = name
         self.state_bound = state_bound
@@ -300,7 +316,7 @@ class Observer:
         # CPython 3.12 does not permit a local PY_UNWIND event. This filtered
         # lifecycle hook observes no values outside the exact selected codes.
         monitor.set_events(self.tool_id, events.PY_UNWIND)
-        for code in (self.execute, self.sse, self.receive):
+        for code in self.client_codes:
             monitor.set_local_events(self.tool_id, code, events.LINE | events.PY_RETURN)
         monitor.set_local_events(self.tool_id, self.recv, events.LINE | events.CALL | events.C_RETURN |
                                  events.C_RAISE | events.PY_RETURN)
@@ -309,7 +325,7 @@ class Observer:
         if self.tool_id is None:
             return
         sys.monitoring.set_events(self.tool_id, 0)
-        for code in (self.execute, self.sse, self.receive, self.recv):
+        for code in self.client_codes | {self.recv}:
             sys.monitoring.set_local_events(self.tool_id, code, 0)
         for event in (sys.monitoring.events.LINE, sys.monitoring.events.CALL,
                       sys.monitoring.events.C_RETURN, sys.monitoring.events.C_RAISE,
@@ -323,7 +339,7 @@ class Observer:
             mapping.clear()
 
     def _exit(self, code: CodeType, offset: int, value: Any) -> None:
-        if code not in (self.execute, self.sse, self.receive, self.recv):
+        if code not in self.client_codes and code is not self.recv:
             return
         entered = time.monotonic_ns()
         try:
@@ -337,6 +353,7 @@ class Observer:
                     self.responses.pop(response, None)
                     self.response_sockets.pop(response, None)
                     self.body_sequences.pop(response, None)
+            if code in (self.execute, self.sse, self.request_clock):
                 for key in [key for key in self.pending if key[0] is frame]:
                     self.pending.pop(key, None)
             elif code is self.recv:
@@ -353,9 +370,13 @@ class Observer:
             return sys.monitoring.DISABLE
         # Reject unsupported direct API use before any request can be sent.
         # This deliberate refusal must escape the callback-error handlers.
-        if site == "request_clock_before" and getattr(self._frame(code).f_locals.get("spec"), "identity", None) is not None:
-            self.log.stats["unsupported_identity_requests"] += 1
-            raise RuntimeError("Timing observation does not support test identities.")
+        if site == "identity_guard" or (site == "request_clock_before" and code is self.execute):
+            if getattr(self._frame(code).f_locals.get("spec"), "identity", None) is not None:
+                self.log.stats["unsupported_identity_requests"] += 1
+                raise RuntimeError("Timing observation does not support test identities.")
+            if site == "identity_guard":
+                self.log.callback_work(entered)
+                return None
         if site.endswith("_before"):
             key = None
             try:

@@ -9,6 +9,8 @@ import pytest
 from giraffe.models import RequestRecord, RunReport
 from giraffe.performance import build_performance
 from tests.performance_fixture import synthetic_report_1000
+from tests.test_performance import report
+from tests.test_performance_scope import archived_performance_names
 from tests.test_ux_results import run_render_checks, stylesheet_rules
 
 
@@ -23,13 +25,35 @@ def render_assertions(performance, assertions):
     setup = "const fixture=" + json.dumps(performance) + ";\n" + r"""
 state.detail={id:'SYNTHETIC-1000-NOT-A-BENCHMARK',state:'completed',report:report([],{performance:fixture})};
 syncReportView();
-reportView.tab='performance';
+runViewState.reportView.tab='performance';
 const draw=()=>{document.querySelector('#main').innerHTML=renderPerformance();};
 draw();
 const selected=fixture.targets[0],summary=selected.summaries[selected.selected_window||selected.default_window];
 const kpiHeadline=card=>card.childNodes.find(node=>node.tagName==='STRONG');
 """
     run_render_checks(setup + assertions, dom=True)
+
+
+def test_archived_measurement_selector_uses_current_names_and_keeps_saved_values():
+    source = archived_performance_names()
+    displayed = build_performance(report([], performance=source))
+    assert source['targets'][0]['cohorts'][0]['label'] == 'Generation speed'
+    run_render_checks('const fixture=' + json.dumps(displayed) + r''';
+const target=fixture.targets[0],before=JSON.stringify(fixture);
+const select=document.createElement('select');select.innerHTML=performanceWindowOptions(target,target.windows[0]);
+assert.deepEqual(Array.from(select.querySelectorAll('option'),option=>option.getAttribute('value')).sort(),target.windows.map(window=>window.id).sort());
+for(const [id,label] of Object.entries({generation:'Generation',context:'Context recall',json_c4:'JSON correctness',
+ recovery:'Recovery after load · Recovery check','session_fixed:check=sessions':'Concurrent conversations · Fixed sessions',
+ 'session_live:check=sessions':'Concurrent conversations · Live sessions'})){
+  assert(select.querySelector('option[value="full:'+id+'"]').textContent.startsWith(label+' · full run'));
+  assert(select.querySelectorAll('optgroup').some(group=>group.getAttribute('label')===label));
+}
+assert.equal(select.querySelector('option[value="custom-window"]').textContent,'Generation speed · custom label');
+assert.equal(select.querySelector('option[value="custom-selection"]').textContent,'My selected view');
+assert.equal(select.querySelector('option[value="prefixed-custom-selection"]').textContent,'Generation speed · my imported selection');
+assert.equal(select.querySelector('option[selected]').getAttribute('value'),'full:generation');
+assert.equal(JSON.stringify(fixture),before);
+''', dom=True)
 
 
 def test_synthetic_thousand_sections_kpis_and_bounded_charts(performance):
@@ -158,7 +182,7 @@ def test_window_cohort_is_not_silently_expanded_to_all_request_series():
     render_assertions(value, r"""
 assert.equal(selected.request_series.length,1000);
 assert(summary.request_row_indices.length>0&&summary.request_row_indices.length<1000);
-assert.equal(performanceCharts.get('timing').rows.length,summary.request_row_indices.length);
+assert.equal(runViewState.performanceCharts.get('timing').rows.length,summary.request_row_indices.length);
 assert.match($('#performance-timing').textContent,new RegExp(summary.request_row_indices.length+' requests'));
 const chart=$('[data-performance-chart="timing"]');
 handlePerformanceKeydown({target:chart,key:'End',preventDefault(){}});
@@ -285,7 +309,7 @@ def test_zoom_inspection_holds_recorded_step_values_at_window_boundaries():
 state.detail={id:'zoom',state:'completed'};
 const rows=[{x:0,values:{actual:8}},{x:3,values:{intended:4}},{x:20,values:{actual:0}},{x:20,values:{intended:0}}];
 $('#main').innerHTML=renderPerformanceLineChart('concurrency','Actual and intended','Recorded steps',rows,[{key:'actual',label:'Actual',unit:'requests',color:'var(--accent)'},{key:'intended',label:'Intended',unit:'requests',color:'var(--text-2)'}],{step:true,bounds:[5,10]});
-const chart=performanceCharts.get('concurrency');assert.equal(chart.ymax,8);assert.equal(chart.rows[0].x,5);assert.equal(chart.rows.at(-1).x,10);
+const chart=runViewState.performanceCharts.get('concurrency');assert.equal(chart.ymax,8);assert.equal(chart.rows[0].x,5);assert.equal(chart.rows.at(-1).x,10);
 handlePerformanceKeydown({target:$('[data-performance-chart="concurrency"]'),key:'End',preventDefault(){}});
 assert.match($('#performance-inspection-concurrency').textContent,/Actual: 8 requests/);assert.match($('#performance-inspection-concurrency').textContent,/Intended: 4 requests/);
 """, dom=True)

@@ -14,11 +14,19 @@ Set any limit to `0` to disable it. `giraffe web`, `giraffe run`, and `giraffe s
 
 The per-run limit measures the compact, deduplicated JSON, including its storage notice and input table, after response retention. Export first removes response bodies from requests without failure evidence, then from the remaining requests in recorded order. Failure evidence includes incorrect answers, failed or invalid completions, evaluation errors, and requests referenced by failing, blocked, or inconclusive checks. Response text, reasoning text, tool response content, token text, and judge rationale follow the existing response retention rules. Request metadata, counts, scores, timings, check statuses, and the overall verdict remain. If metadata alone exceeds the JSON limit, it is saved in full and `manifest.storage.limit_exceeded` is true. The JSON and HTML report display explicit body omissions. Explicitly exported or legacy HTML, metadata files, markers, and temporary files also occupy disk space and count toward saved-run totals; the JSON limit is therefore a soft per-run export limit, not a hard directory quota.
 
-`--retention all`, `failures`, and `none` control whether response text is kept: all responses, only failure evidence, or no responses. Request metadata (timings, status, scores) is always saved. Retention does not cap disk usage; storage limits do.
+`--retention all`, `failures`, and `none` control whether response text is kept: all responses, only failure evidence, or no responses. Failure evidence includes requests cited by inconclusive checks. Request metadata (timings, status, scores) is always saved. Retention does not cap disk usage; storage limits do.
 
-Use `giraffe storage --runs-dir runs` or the Runs page to inspect saved runs on disk, saved baselines, available disk space, and limits. `giraffe cleanup --runs-dir runs --older-than 30 --keep-latest 10 --max-total 2GiB` previews cleanup; add `--yes` to delete the preview's eligible runs. The criteria combine with OR: old runs, runs beyond the newest count, and oldest eligible runs needed to meet the size target. The newest count includes protected runs. A cleanup maximum must be positive; `--max-total 0` is rejected. To remove all unprotected runs, explicitly use `--older-than 0` and confirm with `--yes`. Protected runs are never deleted. Use `giraffe keep RUN_DIR` to protect a run, or `--off` to remove that marker. The active run, live running or stopping runs, saved baseline source runs, and directories containing files Giraffe did not write are also protected. Filenames alone never prove ownership: cleanup requires a `.web.json` whose `id` matches the directory name, or a bounded Giraffe report header with nonempty `run_id`, `started_at`, `finished_at` and `suite_version`, a supported schema (`2`, `3` or `4`), a Giraffe `overall` verdict and an object-valued `manifest`. Four generic string fields alone are insufficient proof. Other report-like directories (including pytest coverage reports) appear as protected with reason **not a Giraffe run**. The same proof is rechecked immediately before manual or automatic deletion. Empty or temporary-only baseline directories left by failed saves do not protect other runs; malformed actual baseline files still trigger conservative protection. Legacy `tmpXXXXXXXX` files from Giraffe's old atomic writer are recognized. Baselines are never cleaned. The UI requires a preview followed by a separate delete confirmation. Apply builds one fresh plan and revalidates each confirmed directory and its protections before deletion; it never adds unconfirmed IDs. Both the UI and CLI report the actual deleted count and bytes freed on disk, followed by each skipped ID and its reason. The Runs page keeps this result visible after the dialog closes and history refreshes, including when no runs were deleted. Storage reads prefer web metadata or cached report identity/time fields, rather than repeatedly decoding retained bodies. Storage, cleanup, keep and pre-start filesystem work use the web threadpool. A storage lookup failure leaves run history usable with an unavailable-storage notice.
+To export replies from a replay, see
+[Replay saved prompts against vLLM](workloads.md#replay-saved-prompts-against-vllm).
 
-Limits are checked before starting, without reserving space. Concurrent writers can consume free disk while a run executes. If JSON export fails, Giraffe marks the run as an error and tries to save a small `summary.json` with the measured overall result, per-check summaries, and request count. Check summaries are capped at 2,048 characters and visibly marked when truncated; titles are capped at 256 characters. The error message states whether that summary was saved and how many requests lost their evidence. If a CLI run explicitly requests `--html` and JSON is complete but HTML saving fails, Giraffe keeps `report.json`, marks the run completed and displays an HTML-save warning; it does not claim request evidence was lost. A failure to save final status metadata also stays a warning when the complete report exists.
+Runs with an `evidence.jsonl` journal are protected from manual and automatic cleanup,
+including crashed runs and export failures with only a summary, until a valid `report.json`
+owns the evidence or that journal version is released with `giraffe runs keep RUN_DIR --off`.
+See [Evidence recovery](states.md#evidence-recovery).
+
+Use `giraffe storage --runs-dir runs` or the Runs page to inspect saved runs on disk, saved baselines, available disk space, and limits. `giraffe cleanup --runs-dir runs --older-than 30 --keep-latest 10 --max-total 2GiB` previews cleanup; add `--yes` to delete the preview's eligible runs. The criteria combine with OR: old runs, runs beyond the newest count, and oldest eligible runs needed to meet the size target. The newest count includes protected runs. A cleanup maximum must be positive; `--max-total 0` is rejected. To remove all unprotected runs, explicitly use `--older-than 0` and confirm with `--yes`. Protected runs are never deleted. Use `giraffe keep RUN_DIR` to protect a run, or `--off` to remove that marker. The active run, live running or stopping runs, saved baseline source runs, and directories containing files Giraffe did not write are also protected. Filenames alone never prove ownership: cleanup requires a `.web.json` whose `id` matches the directory name, or a bounded Giraffe report header with nonempty `run_id`, `started_at`, `finished_at` and `suite_version`, a supported schema (`2`, `3` or `4`), a Giraffe `overall` verdict and an object-valued `manifest`. Four generic string fields alone are insufficient proof. Other report-like directories (including pytest coverage reports) appear as protected with reason **not a Giraffe run**. The same proof is rechecked immediately before manual or automatic deletion. Empty or temporary-only baseline directories left by failed saves do not protect other runs; malformed actual baseline files still trigger conservative protection. Legacy `tmpXXXXXXXX` files from Giraffe's old atomic writer are recognized. Baselines are never cleaned. The UI requires a preview followed by a separate delete confirmation. Apply builds one fresh plan and revalidates each confirmed directory and its protections before deletion; it never adds unconfirmed IDs. Both the UI and CLI report the actual deleted count and bytes freed on disk, followed by each skipped ID and its reason. The Runs page keeps this result visible after the dialog closes and history refreshes, including when no runs were deleted. Storage reads prefer web metadata or cached report identity/time fields, rather than repeatedly decoding retained bodies: a `report.json` the server validated, unchanged since (the sweep records its identity in `.web.json`), is not parsed again by listing, storage or cleanup in any later process. Storage, cleanup, keep and pre-start filesystem work use the web threadpool. A storage lookup failure leaves run history usable with an unavailable-storage notice.
+
+Limits are checked before starting, without reserving space. Concurrent writers can consume free disk while a run executes. If JSON export fails, Giraffe marks the run as an error and tries to save a small `summary.json` with the measured overall result, per-check summaries, and request count. Check summaries are capped at 2,048 characters and visibly marked when truncated; titles are capped at 256 characters. The error message states whether that summary was saved and how many requests lost their evidence. If JSON is complete but `report.html` cannot be saved, or would exceed `--max-run-storage` (the limit covers `report.json` and `report.html` together), Giraffe keeps `report.json`, marks the run completed and shows one warning; it does not claim request evidence was lost. A failure to save final status metadata also stays a warning when the complete report exists.
 
 Implementation references reviewed before building: Python's [compact JSON and incremental encoding](https://docs.python.org/3/library/json.html), [hard links and atomic replacement](https://docs.python.org/3/library/os.html), [disk usage and directory removal APIs](https://docs.python.org/3/library/shutil.html), including their symlink safety behavior, and FastAPI's [HTTP error handling](https://fastapi.tiangolo.com/tutorial/handling-errors/). Giraffe adds its own directory recognition and protection checks before deletion.
 
@@ -26,17 +34,35 @@ CLI and web writers record their process ID and host. The web server's active jo
 
 ## Report artifacts and input compatibility
 
-Normal CLI and web runs save `report.json` and the small `.web.json` lifecycle file;
-HTML is generated only on request. The existing **Download HTML report** button
-uses `GET /api/runs/{id}/report.html`, rendering saved JSON with an attachment
-Content-Disposition. It never reruns a check or contacts a model. It creates a
-temporary response file, but no persistent run artifact. The same route regenerates
-HTML for older runs, avoiding a stale HTML file disagreeing with saved JSON. Legacy `report.html` remains recognized by
-storage accounting and cleanup.
+Every finished CLI, cold-start, web and recovered run saves `report.json`, the small
+`.web.json` lifecycle file and `report.html`. `report.html` is the UI's run page as one
+standalone file: the same results and performance views, with the run data embedded and
+nothing loaded from the network. Its actions (Save baseline, Run again, Compare with
+baseline, Keep run, Choose checks for next run) show the equivalent `giraffe` command
+to copy. `--no-html` skips it. report.html counts toward the per-run storage limit
+together with report.json; when both would exceed it, the HTML is skipped with one
+warning and the run still succeeds. `giraffe report RUN_DIR --html` applies the
+per-run storage limit the run was saved with (recorded in report.json; the default limit
+for a recovered run). The **Download HTML report** button
+(`GET /api/runs/{id}/report.html`) serves the saved file when it was rendered from the
+current report.json, otherwise it renders a fresh copy into a temporary response file;
+when that render fails the response is an HTTP 500 that names the reason. It never
+reruns a check or contacts a model.
 
-HTML and JSON downloads share a single-flight lock while generating a temporary
-response file. The lock is released before sending bytes, so a stalled client
-cannot block other downloads. The file is streamed in bounded chunks and removed
+The UI server renders report.html (after a run, after a comparison, and for a download)
+only in a child process, one render at a time; a download that waited checks again for
+a saved page it can serve instead. A render that takes longer than 15 minutes is stopped
+and the run records `report.html not written: rendering took longer than 15 minutes.
+Regenerate: giraffe report <dir> --html`. When the UI server stops, it waits up to
+10 seconds for renders in progress, then stops them and records the same warning with
+"the UI server stopped" as the reason. Report writers of one run folder, in every
+Giraffe process, take turns through the empty `.report.lock` file in that folder; it
+does not count toward storage. Unfinished `report.html.*.tmp` files older than one hour
+are removed by cleanup and when the UI server starts.
+
+JSON downloads are single-flight while generating a temporary response file. The
+lock is released before sending bytes, so a stalled client cannot block other
+downloads. The file is streamed in bounded chunks and removed
 on completion or disconnect; it never becomes a persistent run artifact. Temporary
 response files occupy disk for the lifetime of their transfers. Cancellation waits
 for in-flight generation work through a shielded completion callback, with no
@@ -60,45 +86,85 @@ samples saved during cleanup instead of overwriting them. Resources appear as
 never create a cached lifecycle state. Temporary lookup files and response files
 are closed and removed after errors or cancellation.
 
-Use `giraffe report RUN_DIR --html [--output PATH]` for a standalone HTML file, or
-`giraffe run ... --html` to write one at completion. Generated HTML links to
-`report.json` for full retained evidence; keep them together when sharing files.
+Use `giraffe report RUN_DIR --html [--output PATH]` to regenerate the HTML file, for
+example after a comparison (without `--output`: `report.html` for a run directory or its
+`report.json`, `<file name>.report.html` beside any other report file, e.g. `a.json.report.html`;
+Giraffe refuses to write over the input, a non-Giraffe file, or, at a default other than the run's
+own `report.html`, another run's HTML; `--junit`, `--summary-md` and the HTML must differ from the
+input and each other). The page shows everything without report.json; only its
+report.json link and the full record of requests that are not embedded refer to it.
+A page exported from any other report file is built from that file alone (nothing beside
+it is read); its JSON link and its **Run again** command (`giraffe run --from FILE`) use that file.
+
+### Recovering an interrupted run
+
+Every CLI `giraffe run` with an output directory also journals finished requests to
+`evidence.jsonl` in that directory (`--retention` applies: with `none`, response text is
+not journaled). The journal is deleted once `report.json` is saved, so a run that
+finishes normally leaves only `report.json` and `.web.json`; scale-down runs keep it.
+If the process dies first (for example `kill -9`), `giraffe report RUN_DIR` rebuilds a
+report from an intact journal when no valid `report.json` exists (an intact journal outranks
+`summary.json`; an existing `report.json` is never replaced, so move a corrupt or partial one
+aside first, as the error message says), saves `report.json`
+and `report.html` (within the default per-run storage limit) and prints the run summary.
+`report` exits 0 once it has printed a report, with or without `--html`, `--junit PATH` or
+`--summary-md PATH`, and 4 when the run folder or its report cannot be read.
+Recovery:
+
+- ignores the `.web.json` `state` value; it checks only whether the writer may still run;
+- refuses (exit 4) when it may: the owner PID is alive on this host (an uncertain probe
+  or this process's own PID counts as alive). When `.web.json` has no usable PID for this
+  host, a recent heartbeat also refuses. If a PID was recycled, delete the stale
+  `.web.json` and rerun the command;
+- leaves a valid `report.json`, or one from another schema, authoritative: it is never
+  replaced from the journal. A `report.json` that cannot be read right now is left alone
+  (exit 4); rerun the command once it can be read;
+- marks every check inconclusive and the report incomplete, with judge scores missing,
+  except `scale_down`: its confirmed failures stay `fail` (so the overall result is `fail`),
+  while its passing results become inconclusive;
+- can lose the newest requests after a hard kill, because the journal is fsynced about
+  every 50 records or second.
+
+Recovery saves `report.json`, marks the run interrupted in `.web.json`, and leaves
+`evidence.jsonl` unchanged. Once JSON is saved, the recovered run is eligible for
+normal cleanup. To explicitly release a journal the server will not recover (recovery
+state `given_up`, see [Evidence recovery](states.md#evidence-recovery)), use
+`giraffe runs keep RUN_DIR --off`, then preview and apply cleanup. A released journal is
+never recovered automatically. This releases only the current journal: appending or
+replacing evidence protects it again. Active runs,
+saved baseline sources and directories containing unrelated files remain protected.
 
 All newly serialized report, baseline, summary and web-state JSON is compact.
-Eligible immutable schema-4 baseline sources can be hard-linked as-is. Older
-sources are migrated and reserialized when saving a managed baseline. Fields are
+Eligible immutable schema-6 baseline sources can be hard-linked as-is. Fields are
 not omitted merely because they have default values. Native saved reports use
-`schema_version: "4"`, `report_format: 2` and an `inputs` table mapping SHA-256
+`schema_version: "6"`, `report_format: 2` and an `inputs` table mapping SHA-256
 references to exact message arrays. Nonempty `evaluation.messages` moves to that
 table; each request has `input_ref` instead. Empty messages stay empty. Table
 entries follow retention, so this cannot restore tool-conversation inputs stripped
 by `none` or `failures`. Readers verify each table entry's SHA-256 before
 rehydrating and reject mismatches rather than substituting altered input evidence.
 
-Schema 4 persists `conditions` and the default target/window `performance`
+Schema 6 persists `conditions` and the default target/window `performance`
 selection. The raw `request_series` is omitted from this snapshot because the
 requests already retain its measurements. Loading and downloads use the stored
 default metrics; explicit target/window selections are recomputed with the current
 measurement code. Missing derived blocks are recomputed and marked with
-`observations.derived_recomputed: true`. Schema-2 and schema-3 embedded Phase-A
-performance blocks were display caches rather than authoritative snapshots; their
-migration discards that cache and records its recomputation. Saved checks, overall
-verdicts and recorded conditions remain intact. Persisted evidence tolerates
+`observations.derived_recomputed: true`. Persisted evidence tolerates
 unknown fields, while user configuration validation remains strict.
 
-Native schema-4 reports require a reader that supports the current schema and
+Native schema-6 reports require a reader that supports the current schema and
 report-format-2 input table. Older pinned checkouts may not understand this
 representation. Inspect `schema_version`/`report_format` rather than relying on the
-package version alone. Current Giraffe migrates schema 2 and schema 3, accepting
-historical integer schema values as well as strings. For portable exchange,
-`giraffe baseline save RUN_DIR file.json` streams expanded schema-4 JSON with input
+package version alone. Reports saved with an older schema are not migrated: loading
+one reports "This run was saved by an older Giraffe (report schema N); rerun it."
+For portable exchange,
+`giraffe baseline save RUN_DIR file.json` streams expanded schema-6 JSON with input
 messages in each request and no table/reference fields. Portable exports retain
 the stored derived snapshots and omit duplicate request series. CLI baseline
 exports retain their previous `0644` mode and have an independent inode; they
 intentionally trade storage sharing for portability.
 
-`RunReport` validation, CLI loading and web loading accept both legacy reports and
-the current format, restoring independent message arrays for each request. API results,
+`RunReport` validation, CLI loading and web loading restore independent message arrays for each request. API results,
 including the JSON download, keep the expanded model representation with exact
 inputs. Direct disk JSON readers must understand `report_format`/`inputs`/`input_ref`.
 The validation suite does: its streaming decoder reads table entries individually

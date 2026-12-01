@@ -20,7 +20,7 @@ def test_export_directory_creation_failure_reports_unsaved_evidence(tmp_path, mo
     monkeypatch.setattr(Path, "mkdir", fail_export_directory)
     report = tiny_report()
     with pytest.raises(ReportWriteError) as raised:
-        write_report(report, directory, html=True)
+        write_report(report, directory)
 
     error = raised.value
     assert error.failed_file == "report.json"
@@ -33,7 +33,7 @@ def test_export_directory_creation_failure_reports_unsaved_evidence(tmp_path, mo
 
 
 def test_failed_fallback_baseline_publication_removes_empty_reservation(tmp_path, monkeypatch):
-    source, _ = write_report(tiny_report(), tmp_path / "run")
+    source = write_report(tiny_report(), tmp_path / "run")
     original = source.read_bytes()
     destination = tmp_path / "baselines" / "reference.json"
     replace = Path.replace

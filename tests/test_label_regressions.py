@@ -37,11 +37,13 @@ async def test_plain_requests_keep_empty_workloads_and_live_record_contract():
                 "read_output_tokens_source",
                 "max_stream_gap_ms", "input_tokens", "output_tokens",
                 "completion_tokens", "reasoning_tokens", "cached_prompt_tokens", "finish_reason",
-                "request_timeout_seconds", "termination_reason", "termination_limit_seconds"}
+                "request_timeout_seconds", "termination_reason", "termination_limit_seconds", "sent", "not_dispatched", "outcome"}
     for event in events:
         assert "workload" not in event
         if event["event"] == "request_completed":
             assert set(event["request"]) == expected
+            assert event["request"]["outcome"] == "ok"
+            assert event["request"]["not_dispatched"] is False
             assert not {"output", "reasoning", "tool_calls", "assistant_message", "evaluation",
                         "logprob_evidence", "content_reads", "reasoning_reads", "output_events"} & event["request"].keys()
             assert all(not isinstance(value, (dict, list)) for key, value in event["request"].items() if key != "check_ids")
@@ -115,8 +117,7 @@ def test_named_tool_selection_has_a_tool_call_label():
 
 def test_per_scenario_rows_keep_partner_turn_and_prompt_distinctions():
     run_render_checks(r"""
-const scenarios=[['mixed_short_long_input_before_output','short request'],['mixed_heavy_long_input_before_output','heavy partner'],
- ['session_live_turn1','turn 2'],['session_live_turn2','turn 3'],
+const scenarios=[['session_live_turn1','turn 2'],['session_live_turn2','turn 3'],
  ['consistency_c4_short_p2','prompt 3'],['consistency_c4_short_p3','prompt 4'],
  ['tools_lookup_stream_turn0','turn 1'],['tools_lookup_stream_turn1','turn 2']];
 const html=renderComparison(report([],{baseline:{targets:[{target:'local',comparisons:
@@ -125,9 +126,9 @@ assert.equal((html.match(/data-comparison-group=/g)||[]).length,scenarios.length
 for(const [scenario,part] of scenarios)assert(html.includes(phaseName(scenario)+' · '+part),scenario);
 assert(renderPhases([{event:'scenario_started',scenario:'session_live_turn1',target:'local'}]).includes('Live sessions · turn 2'));
 const reportValue=report([check('serving','pass',{evidence_ids:['one','two']})],{requests:scenarios.slice(0,2).map(([scenario],i)=>({id:i?'two':'one',scenario,target:'local',status:'completed'}))});
-detail(reportValue);state.selectedCheck='local:serving';renderDetail();
-assert(nodes['#main'].innerHTML.includes('interference · before output · short request'));
-assert(nodes['#main'].innerHTML.includes('interference · before output · heavy partner'));
+detail(reportValue);runViewState.selectedCheck='local:serving';renderDetail();
+assert(nodes['#main'].innerHTML.includes('Live sessions · turn 2'));
+assert(nodes['#main'].innerHTML.includes('Live sessions · turn 3'));
 """)
 
 
@@ -155,7 +156,7 @@ async def test_retained_unselected_workloads_keep_plain_requests_without_sockets
 
     monkeypatch.setattr(runner, "LLMClient", FakeClient)
     result = await runner.run_suite(config(SimpleNamespace(url="http://localhost:11434/v1"),
-        checks=["serving"], arrivals={}, prefix={}, buckets={}, sessions={}, consistency={}, tool_calling=True))
+        checks=["serving"], load_test={}, prefix={}, sessions={}, consistency={}, tool_calling=True))
     assert {check.id for check in result.checks if check.status != "skipped"} == {"serving"}
     assert not any(record.workload for record in result.requests)
 
@@ -185,10 +186,10 @@ async def test_live_api_keeps_shape_fields_separate_from_workload(tmp_path, monk
 
     async def waiting(config, *, progress, stop_event):
         shape = {"input_chars": 128, "requested_max_tokens": 24, "requested_input_tokens": 32}
-        progress({"event": "request_started", "request_slot": 0, "target": "local",
+        progress({"event": "request_started", "request_slot": 0, "budget_request_slot": 0, "target": "local",
                   "scenario": "warm", "fixture_id": "short", **shape})
         assert await asyncio.to_thread(release.wait, 3)
-        progress({"event": "request_completed", "request_slot": 0, **shape,
+        progress({"event": "request_completed", "request_slot": 0, "budget_request_slot": 0, **shape,
                   "request": {"id": "one", "status": "completed"}})
         await stop_event.wait()
         return report(config, cancelled=True)

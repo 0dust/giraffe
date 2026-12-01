@@ -11,7 +11,8 @@ import time
 
 from giraffe.deployment import safe_config, sanitize
 from giraffe.models import RequestRecord, RunReport
-from giraffe.reporting import _atomic_write, _render, _without_answer_excerpts, write_report
+from giraffe.report_html import write_report_html
+from giraffe.reporting import _atomic_write, _without_answer_excerpts, write_report
 from giraffe.resources import current_rss_bytes, peak_rss_bytes
 from measure_storage import synthetic_report
 
@@ -136,9 +137,11 @@ def measure(requests, body_size, approach, retention):
                 retained.schema_version = "2"
                 _atomic_write(directory / "report.json", _old_storage_limited(retained, 0))
                 if html:
-                    _atomic_write(directory / "report.html", _render(retained))
+                    write_report_html(directory)
             else:
-                write_report(report, directory, max_run_storage=0, html=html)
+                write_report(report, directory, max_run_storage=0)
+                if html:
+                    write_report_html(directory)
             artifact_files = sorted(path.name for path in directory.iterdir())
             json_bytes = (directory / "report.json").stat().st_size
             html_bytes = (directory / "report.html").stat().st_size if html else 0

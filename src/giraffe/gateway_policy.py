@@ -6,10 +6,12 @@ from bisect import bisect_left, bisect_right
 from decimal import Decimal
 from fractions import Fraction
 from math import ceil, floor, inf
-import time
 
+from giraffe import clock
+from . import states
 from .identities import gateway_identities_only, identity_headers, litellm_key_fingerprint
 from .models import CheckResult, RequestSpec
+from .request_outcome import dispatched_count, preparation_failure_reason, request_outcome
 
 
 VERSION = 23
@@ -47,7 +49,7 @@ async def _execute(run, target, client):
     settings = run.config.gateway_policy
     if settings is None:
         return
-    start = time.monotonic()
+    start = clock.monotonic()
     end = min(start + settings.duration_seconds, run.deadline)
     observation = {"version": VERSION, "settings": settings.model_dump(mode="json"),
         "start_ms": (start-run.start)*1000, "end_ms": (end-run.start)*1000,
@@ -68,7 +70,7 @@ async def _execute(run, target, client):
         return
     observation["identities_distinct"] = True
     if (not gateway_identities_only(run.config.checks) and run.remaining(target.name) == 0
-            and run.stop_reason(target.name) in (None, "maximum request budget reached")):
+            and run.stop_reason(target.name) in (None, states.STOP_REQUEST_BUDGET)):
         # A completed shared workload can legitimately use the entire quota.
         # An unsent optional probe does not interrupt that workload.
         run.mark_request_limit(gateway_probe=True)
@@ -79,9 +81,9 @@ async def _execute(run, target, client):
 
     async def user_loop(user):
         for sequence in range(user.requests):
-            if time.monotonic() >= end or not run.allowed(target.name, gateway_probe=True):
+            if clock.monotonic() >= end or not run.allowed(target.name, gateway_probe=True):
                 return
-            ready_ms = (time.monotonic()-run.start)*1000
+            ready_ms = (clock.monotonic()-run.start)*1000
             spec = RequestSpec(fixture_id="gateway-policy-v1", scenario="gateway_policy",
                 check_ids=["gateway_policy"], identity=user.identity,
                 messages=[{"role": "user", "content": PROMPT}], stream=False,
@@ -98,7 +100,7 @@ async def _execute(run, target, client):
             if record is None:
                 return
             if sequence+1 < user.requests:
-                await asyncio.sleep(min(settings.interval_seconds, max(0, end-time.monotonic())))
+                await asyncio.sleep(min(settings.interval_seconds, max(0, end-clock.monotonic())))
 
     tasks = [asyncio.create_task(user_loop(user)) for user in settings.users]
     try:
@@ -115,14 +117,14 @@ async def _execute(run, target, client):
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        finished = time.monotonic()
+        finished = clock.monotonic()
         if finished >= end:
             observation["complete"] = False
             observation["stop_reason"] = observation["stop_reason"] or "Policy traffic duration reached."
         observation["end_ms"] = min((finished-run.start)*1000, observation["end_ms"])
         if not observation["complete"]:
             reason = observation["stop_reason"] or run.stop_reason(target.name)
-            if reason in (None, "maximum request budget reached") and run.remaining(target.name) == 0:
+            if reason in (None, states.STOP_REQUEST_BUDGET) and run.remaining(target.name) == 0:
                 observation["budget_limited"] = True
                 reason = reason or "The target request limit interrupted the configured gateway policy probes."
             observation["stop_reason"] = reason
@@ -164,7 +166,7 @@ def _scoped_limit_conflicts(record, expected):
 
 
 def _proven_admission(record):
-    return (record.status == "completed" and record.valid
+    return (request_outcome(record) == "ok"
             and record.http_status is not None and 200 <= record.http_status < 300)
 
 
@@ -172,12 +174,13 @@ def summarize(settings, observation, records):
     users = []
     for user in settings.users if settings else []:
         own = [record for record in records if record.identity == user.identity]
-        completed = [record for record in own if record.status == "completed" and record.valid]
+        completed = [record for record in own if request_outcome(record) == "ok"]
+        # Cancellation is a lifecycle interruption count; 429s are policy evidence.
         users.append({"identity": user.identity, "declared_rpm": user.rpm, "priority": user.priority,
-            "planned": user.requests, "dispatched": len(own), "completed": len(completed),
+            "planned": user.requests, "dispatched": dispatched_count(own), "completed": len(completed),
             "admitted": sum(_proven_admission(record) for record in completed),
             "rejected": sum(record.http_status == 429 for record in own),
-            "other_failures": sum((record.status in {"failed", "timeout"} or record.status == "completed" and not record.valid) and record.http_status != 429 for record in own),
+            "other_failures": sum(request_outcome(record) in states.REQUEST_OUTCOME_ERRORS and record.http_status != 429 for record in own),
             "cancelled": sum(record.status == "cancelled" for record in own),
             "input_tokens": [record.input_tokens for record in completed],
             "output_tokens": [record.output_tokens for record in completed],
@@ -197,8 +200,20 @@ def summarize(settings, observation, records):
         "interpretation": "Observed admission under declared policy and window assumptions; no queue-order, latency-causality or production-wide guarantee."}
 
     def outcome(qualification, reason, status="inconclusive"):
+        preparation_reason = preparation_failure_reason(records)
+        budget_reason = ("Some responses exhausted Giraffe's output budget before an answer; policy evidence is incomplete."
+                         if any(request_outcome(record) == "budget_exhausted" for record in records) else None)
+        excluded_reasons = [text for text in (preparation_reason if status in {"pass", "inconclusive"} else None, budget_reason) if text]
+        if status == "pass" and excluded_reasons:
+            qualification, status = "unverified", "inconclusive"
+            reason = None
         summary.update(qualification=qualification, status=status)
-        summary["reasons"].append(reason)
+        if status != "fail":
+            summary["reasons"].extend(excluded_reasons)
+        if reason:
+            summary["reasons"].append(reason)
+        if status == "fail":
+            summary["reasons"].extend(excluded_reasons)
         return summary
 
     if settings is None:
@@ -335,7 +350,7 @@ def summarize(settings, observation, records):
             reported = rejection.gateway_evidence._reported_saturation
             # A recognized priority rejection changes neither counter. Other
             # failures may have been charged before the gateway replied.
-            possible = sum(record.id not in rejected_ids and (
+            possible = sum(request_outcome(record) != "not_dispatched" and record.id not in rejected_ids and (
                 record.dispatch_ms is None or rejection.completed_ms is None
                 or record.dispatch_ms <= rejection.completed_ms
             ) for record in records)
@@ -395,6 +410,7 @@ def summarize(settings, observation, records):
     if len(prior_admissions) < declared.rpm:
         # RPM can be charged before a downstream failure; its admission is unknown.
         uncertain_prior = sum(record.identity == settings.affected_identity
+                              and request_outcome(record) != "not_dispatched"
                               and record not in prior_admissions and record not in recognized
                               and (record.dispatch_ms is None or record.dispatch_ms < first_rejection)
                               for record in records)

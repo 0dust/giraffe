@@ -1,11 +1,9 @@
 """Request-level regressions found by the issue 26 adversarial comparison."""
 
-import json
 
 import pytest
 
 from giraffe import runner
-from giraffe.cli import migrated_configuration
 from giraffe.models import RunConfig
 from tests.test_runner import FakeClient
 
@@ -73,22 +71,6 @@ async def test_final_request_marks_exhaustion_even_without_another_admission_che
     assert len(report.requests) == 6
     assert ("max_requests" in report.limits_reached) == exhausted
     assert (report.abort_reason == "maximum request budget reached") == exhausted
-
-
-async def test_legacy_custom_fixture_caps_survive_v2_export_and_v2_keeps_own_caps(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "LLMClient", FakeClient)
-    path = tmp_path / "fixtures.json"
-    path.write_text(json.dumps([{"fixture_id": "custom", "messages": [{"role": "user", "content": "Hello"}],
-                               "scorer": "none", "max_tokens": 200}]))
-    values = {"targets": [{"name": "one", "url": "http://local", "model": "m"}],
-              "checks": ["correctness"], "max_output_tokens": 32, "custom_fixtures": str(path)}
-    legacy = migrated_configuration(values)
-    assert any(note.startswith("Custom-fixture output budgets") for note in legacy._migration_notes)
-    for configured, expected in ((legacy, 32), (RunConfig.model_validate(legacy.model_dump()), 32),
-                                 (RunConfig.model_validate(values), 200)):
-        report = await runner.run_suite(configured)
-        custom = [record for record in report.requests if record.fixture_id == "custom"]
-        assert custom and {record.requested_max_tokens for record in custom} == {expected}
 
 
 @pytest.mark.parametrize("check_id", ["generation", "correctness"])

@@ -1,7 +1,6 @@
 """Run-limit I/O, bounded live slots and workload-based baseline identities."""
 
 from collections import OrderedDict
-from copy import deepcopy
 
 import pytest
 
@@ -9,7 +8,7 @@ from giraffe.models import RunConfig
 from giraffe.reporting import _settings_reasons
 from giraffe.web import BROWSER_DEFAULT_RUN_LIMITS, _configuration_errors, _track_live_request
 from tests.test_reporting import make_report
-from tests.test_web import browser, config, finished, report, start
+from tests.test_web import browser, config
 
 
 @pytest.mark.parametrize("endpoint", ["draft", "preview", "validate", "plan"])
@@ -28,45 +27,12 @@ async def test_a4_null_limits_round_trip_web_config_channels(tmp_path, endpoint)
         assert second.json()["migration_notes"] == []
 
 
-async def test_a19_legacy_web_config_migrates_before_validation_and_reports_notes(tmp_path):
-    values = {"targets": [{"name": "local", "url": "http://localhost/v1", "model": "test"}],
-              "checks": ["correctness"], "concurrency": 40}
-    async with browser(tmp_path) as client:
-        response = await client.post("/api/config/validate", json=values)
-    assert response.status_code == 200, response.text
-    result = response.json()
-    assert result["config"]["concurrency"] == result["config"]["default_concurrency"] == 40
-    assert result["config"]["max_requests"] is result["config"]["max_duration_seconds"] is None
-    assert len(result["migration_notes"]) == 3
-    assert any("default_concurrency" in note for note in result["migration_notes"])
-
-
 async def test_a4_fresh_bootstrap_has_browser_limits_without_migration_notes(tmp_path):
     async with browser(tmp_path) as client:
         result = (await client.get("/api/bootstrap")).json()
     assert result["config"]["config_version"] == 2
     assert {field: result["config"][field] for field in BROWSER_DEFAULT_RUN_LIMITS} == BROWSER_DEFAULT_RUN_LIMITS
     assert result["migration_notes"] == []
-
-
-async def test_a19_start_preserves_migration_notes_and_null_limits_in_saved_config(tmp_path, monkeypatch):
-    seen = []
-
-    async def runner(configuration, *, progress, stop_event):
-        seen.append(configuration)
-        return report(configuration)
-
-    monkeypatch.setattr("giraffe.web.run_suite", runner)
-    values = {"targets": [{"name": "local", "url": "http://localhost/v1", "model": "test"}],
-              "checks": ["access"]}
-    async with browser(tmp_path) as client:
-        identifier = await start(client, values)
-        detail = await finished(client, identifier)
-        saved = await client.get(f"/api/runs/{identifier}/config.json")
-    assert len(seen[0]._migration_notes) == 3
-    assert saved.status_code == 200
-    assert saved.json()["max_requests"] is saved.json()["concurrency"] is None
-    assert detail["config"]["config_version"] == 2
 
 
 @pytest.mark.parametrize("endpoint", ["draft", "preview", "validate", "plan"])
@@ -111,14 +77,14 @@ def live_job():
 def test_a25_backend_unlimited_slots_keep_recent_window_and_complete_evicted_summary():
     job = live_job()
     for slot in range(4100):
-        _track_live_request(job, {"event": "request_started", "request_slot": slot}, None)
+        _track_live_request(job, {"event": "request_started", "request_slot": slot, "budget_request_slot": slot}, None)
     assert len(job["requests"]) == 4096
     assert list(job["requests"])[0] == 4
     assert job["live_request_count"] == 4100
     assert job["live_request_summary"] == {"evicted": 4, "through_slot": 3,
                                              "statuses": {"running": 4}}
     for slot in range(4):
-        _track_live_request(job, {"event": "request_completed", "request_slot": slot,
+        _track_live_request(job, {"event": "request_completed", "request_slot": slot, "budget_request_slot": slot,
                                  "request": {"status": "completed"}}, None)
     assert len(job["requests"]) == 4096
     assert list(job["requests"])[0] == 4
@@ -129,8 +95,8 @@ def test_a25_backend_unlimited_slots_keep_recent_window_and_complete_evicted_sum
 def test_live_slots_respect_explicit_budget_and_do_not_reorder_on_completion():
     job = live_job()
     for slot in range(3):
-        _track_live_request(job, {"event": "request_started", "request_slot": slot}, 2)
-    _track_live_request(job, {"event": "request_completed", "request_slot": 0,
+        _track_live_request(job, {"event": "request_started", "request_slot": slot, "budget_request_slot": slot}, 2)
+    _track_live_request(job, {"event": "request_completed", "request_slot": 0, "budget_request_slot": 0,
                              "request": {"status": "completed"}}, 2)
     assert list(job["requests"]) == [0, 1]
     assert job["live_request_count"] == 2
@@ -156,18 +122,6 @@ def test_baseline_limit_is_workload_setting_only_when_it_constrained_work(field)
     assert _settings_reasons(current, old) == []
     current.limits_reached = [field]
     assert any(field in reason and "limit stopped work" in reason for reason in _settings_reasons(current, old))
-
-
-def test_a23_legacy_arrivals_inflight_default_normalizes_without_losing_workload_changes():
-    current, old = make_report(), make_report("baseline")
-    current.manifest["config"].update(checks=["arrivals"], arrivals={"requests": 10, "max_in_flight": None})
-    old.manifest["config"] = deepcopy(current.manifest["config"])
-    old.manifest["config"].pop("config_version")
-    old.manifest["config"].pop("default_concurrency", None)
-    old.manifest["config"]["arrivals"].pop("max_in_flight")
-    assert _settings_reasons(current, old) == []
-    current.manifest["config"]["arrivals"]["max_in_flight"] = 8
-    assert "Run setting arrivals differs." in _settings_reasons(current, old)
 
 
 @pytest.mark.parametrize("endpoint", ["draft", "preview", "validate", "plan"])
