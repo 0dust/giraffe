@@ -230,26 +230,26 @@ class WindowFacts:
                 and window["start_ms"] <= record.completed_ms <= window["end_ms"]
                 and (window.get("end_inclusive") or record.completed_ms < window["end_ms"]))
 
-    @staticmethod
-    def fills(key, record):
-        """Whether this request supplies a value for metric ``key``: a valid completion that carries its field."""
-        from .performance import RECORD_VALUE_KEYS, record_value
-        from .request_outcome import request_outcome
-        return request_outcome(record) == "ok" and (key not in RECORD_VALUE_KEYS or record_value(key, record) is not None)
+    def measures(self, window, key):
+        """Whether the summary's own computation gives ``window`` a value or samples for ``key`` (computed once per window)."""
+        from .performance import window_metrics
+        cache = self.__dict__.setdefault("window_metric_cache", {})
+        if window["id"] not in cache:
+            cache[window["id"]] = window_metrics(self.report, window)
+        row = cache[window["id"]].get(key) or {}
+        return row.get("value") is not None or bool(row.get("sample_count"))
 
     def choose(self, matches, wording=None, fallback=None, key=None):
         """Point to Measurement-menu windows only when this target offers one other than this window.
 
         ``matches(window, records)`` tests an offered window and its cohort's records. Without ``wording`` the
         single match is named by its exact menu label; the explanation never names or implies a window it cannot open.
-        With ``key`` a window qualifies only if its own members include a request that supplies that metric.
+        With ``key`` a window qualifies only if its own computed metric has a value: the summary is the only judge.
         """
-        from .performance import RECORD_VALUE_KEYS, window_name
-        if key is not None and key not in RECORD_VALUE_KEYS:
-            return fallback
+        from .performance import window_name
         found = [w for w in self.offered if w.get("id") != self.window.get("id")
-                 and matches(w, rs := self.window_records.get(w.get("cohort_id"), []))
-                 and (key is None or any(self.holds(w, r) and self.fills(key, r) for r in rs))]
+                 and matches(w, self.window_records.get(w.get("cohort_id"), []))
+                 and (key is None or self.measures(w, key))]
         if not found:
             return fallback
         return f"Choose {wording or window_name(found[0])} in the Measurement menu."
@@ -321,6 +321,7 @@ RECORD_CAUSES = {
     "in_flight": ("had no completion time", ERRORS_ACTION, "data_missing"),
     "no_arrival": ("were held-concurrency requests with no arrival time", None, "not_applicable"),
     "not_streamed": ("were not streamed", None, "not_applicable"),
+    "no_reasoning": ("returned no reasoning content", None, "not_applicable"),
     "truncated": ("had truncated read timing", TRUNCATED_ACTION, "data_missing"),
     "single_read": ("arrived in a single read", BUFFER_ACTION, "endpoint_unsupported"),
     "tool_call": ("were tool-only replies with no answer text", None, "not_applicable"),
@@ -347,8 +348,11 @@ def record_cause(key, record):
         return {"timeout": "timeout", "cancelled": "cancelled"}.get(record.status, "failed")
     if key in ARRIVAL_KEYS and record.scheduled_ms is None:
         return "no_arrival"
-    if key in ANSWER_TIMING_KEYS - {"completion_tail"} and not record.stream:
+    # Absent by design, judged by the same facts the shared rules use.
+    if key in STREAMING_KEYS and not record.stream:
         return "not_streamed"
+    if key in REASONING_KEYS and not WindowFacts.has_reasoning(record):
+        return "no_reasoning"
     if key in ANSWER_TIMING_KEYS and record.read_timestamps_truncated:
         return "truncated"
     no_text = not record.answer_chars and not record.output
@@ -376,11 +380,15 @@ def lacking(key, records):
 def by_cause(causes, total, what, prefix=""):
     """One explanation naming every cause that occurs, with its count; actions for the causes that need one."""
     ordered = causes.most_common()
-    reason = prefix + "; ".join(f"{n}/{total} {RECORD_CAUSES[code][0]}" for code, n in ordered) + (f", so {what} is unknown." if what else ".")
+    # At most the two largest causes are spelled out, so the text always fits whole.
+    parts = [f"{n}/{total} {RECORD_CAUSES[code][0]}" for code, n in ordered[:2]]
+    if len(ordered) > 2:
+        parts.append(f"{sum(n for _, n in ordered[2:])}/{total} other causes (see the request timing evidence)")
+    reason = prefix + "; ".join(parts) + (f", so {what} is unknown." if what else ".")
     actions = list(dict.fromkeys(RECORD_CAUSES[code][1] for code, _ in ordered if RECORD_CAUSES[code][1]))
     action = " ".join(actions) if len(ordered) <= 2 and len(" ".join(actions)) <= LIMITS["action"] else (actions[0] if actions else None)
     # The dominant cause sets the kind; the reason still counts every cause on its own records.
-    return Explanation(RECORD_CAUSES[ordered[0][0]][2], reason[:LIMITS["reason"]], action)
+    return Explanation(RECORD_CAUSES[ordered[0][0]][2], reason, action)
 
 
 def no_arrival(f, records):
@@ -393,6 +401,12 @@ def missing_by_outcome(f, key, label):
     """Attribute each request lacking ``key`` to its own recorded cause."""
     causes = lacking(key, f.population)
     missing = sum(causes.values())
+    from .performance import record_value
+    stopped = [r for r in f.population if record_value(key, r) is None and cancelled_by_stop(r)]
+    if causes and f.run_stop and len(stopped) == missing:
+        # A recorded run stop ended them: name the stop, never request errors.
+        return Explanation("data_missing", f"{f.run_stop[1]} {missing}/{f.n} request(s) were cancelled by it before the client recorded {label}.",
+                           run_stop_action(f.run_stop[0]))
     if causes and set(causes) <= FAILURES:
         other = f.choose(lambda w, rs: True, key=key)
         return Explanation("data_missing", f"{missing}/{f.n} requests failed, timed out or were cancelled before the client recorded {label}.",
@@ -452,48 +466,50 @@ def failed_reply_summary(f):
     return f"; most common: {label}, {count} of {f.n_failed}" if label else ""
 
 
+def status_text(record):
+    """The request-result vocabulary for one request's recorded end state."""
+    from . import states
+    from .conditions import request_result_text
+    if record.status == states.REQUEST_COMPLETED:
+        return "marked completed" if record.completed_ms is None else "completed" if record.valid else "invalid"
+    return request_result_text({name: getattr(record, name) for name in
+                                ("status", "valid", "http_status", "termination_reason", "termination_limit_seconds")})
+
+
 def window_gap(rule, f):
-    # Dispatches with no completion inside the window: name where the replies that could fill it went.
+    """Dispatches with no completion inside the window: state where they ended, never a per-metric cause."""
     if "replies" not in rule.dependencies or f.c_in or not f.d:
         return None
+    from .request_outcome import request_outcome
     stage = f.window.get("kind") == "stage"
     duration = f"{f.duration:g} s " if f.duration else ""
-    prefix = f"This {duration}{'stage' if stage else 'window'} dispatched {f.d} request(s), but none completed inside its measurement interval; "
-    lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
-    fill = [r for r in f.late if f.fills(rule.key, r)]
-    if f.late and not fill:
-        # No late reply could supply this measure: name each request's own recorded cause instead.
-        records = [*f.late, *f.in_flight]
-        causes = Counter(record_cause(rule.key, r) for r in records)
-        if set(causes) == {"no_arrival"}:
-            return no_arrival(f, records)
-        return by_cause(causes, len(records), None, prefix)
-    if fill:
-        # Name only windows the Measurement menu offers, measured by the summary's membership rule.
-        from .performance import window_name
-        own = [w for w in f.offered if w.get("cohort_id") == f.cohort_id and w.get("id") != f.window.get("id")]
-        stages = [w for w in own if w["kind"] == "stage"]
-        places = Counter(next((window_name(w) for w in stages if f.holds(w, r)), None) for r in fill)
-        if len(places) == 1:
-            label = next(iter(places))
-            outcome = f"{len(fill)} finished {'later in the run' if label is None else f'in the window {label}'}."
-        else:
-            parts = "; ".join(f"{n} {'later in the run' if label is None else f'in {label}'}" for label, n in places.items())
-            outcome = f"{len(fill)} finished later ({parts})."
-            if len(prefix + outcome) > LIMITS["reason"]:
-                outcome = f"{len(fill)} finished later, in {len(places)} different places."
-        holder = next((w for w in stages if all(f.holds(w, r) for r in fill)), None)
-        holder = holder or next((w for w in own if w["kind"] == "full"), None)
-        action = f.choose(lambda w, rs: w is holder, key=rule.key) or "Open the request timing evidence for this workload."
-        if stage and f.ran("load"):
-            action += f" Or {lengthen}"
+    prefix = f"This {duration}{'stage' if stage else 'window'} dispatched {f.d} request(s), but none completed inside it; "
+
+    def counted(records):
+        return ", ".join(f"{n} {label}" for label, n in Counter(map(status_text, records)).items())
+    facts = [f"{len(f.late)} ended later in the run ({counted(f.late)})." if f.late else "",
+             f"{len(f.in_flight)} had no completion time ({counted(f.in_flight)})." if f.in_flight else ""]
+    # with_stop prefixes the recorded stop; keep room so nothing is ever cut.
+    budget = LIMITS["reason"] - (len(f.run_stop[1]) + 1 if f.run_stop else 0)
+    reason = prefix + " ".join(filter(None, facts))
+    if len(reason) > budget:
+        reason = prefix + " ".join(filter(None, (f"{len(f.late)} ended later in the run." if f.late else "",
+                                                 f"{len(f.in_flight)} had no completion time." if f.in_flight else "")))
+    if len(reason) > budget:
+        reason = prefix.removesuffix("; ") + "."
+    holder = f.choose(lambda w, rs: w["kind"] == "stage" and w.get("cohort_id") == f.cohort_id and bool(f.late)
+                      and all(f.holds(w, r) for r in f.late), key=rule.key) if rule.key else None
+    if holder:
+        action = holder
+    elif any(request_outcome(r) != "ok" for r in (*f.late, *f.in_flight)):
+        action = "Open the request results (see Outcomes)."
     else:
-        statuses = Counter(r.status for r in f.in_flight)
-        words = {"completed": "marked completed", "timeout": "timed out"}
-        outcome = f"{len(f.in_flight)} had no completion time ({', '.join(f'{n} {words.get(k, k)}' for k, n in statuses.items())})."
-        action = (f"To get replies inside it, {lengthen}" if stage and f.ran("load") else
-                  "Lower --max-output-tokens so replies finish before the run ends.")
-    return Explanation("too_few_samples", (prefix + outcome)[:LIMITS["reason"]], action)
+        action = (f.choose(lambda w, rs: w["kind"] == "full" and w.get("cohort_id") == f.cohort_id, key=rule.key) if rule.key else None
+                  ) or "Open the request timing evidence for this run."
+    lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+    if stage and f.ran("load") and len(action) + len(lengthen) + 4 <= LIMITS["action"]:
+        action += f" Or {lengthen}"
+    return Explanation("too_few_samples", reason, action)
 
 
 def no_replies(f, key=None):
@@ -939,6 +955,7 @@ REPLY_KEYS = {"response_latency", "first_useful_output", "first_reasoning", "rea
 TIMING_KEYS = {"first_reasoning", "client_ttft", "itl", "tpot", "tpot_estimate", "tpot_direct", "generation_pace",
                "answer_read_gap", "reasoning_read_gap", "longest_stream_pause", "answer_streaming", "completion_tail"}
 STREAMING_KEYS = TIMING_KEYS - {"completion_tail"}
+REASONING_KEYS = frozenset(key for key, function in RULES.items() if function is reasoning)
 for _key, _function in tuple(RULES.items()):
     _dependencies = {name for name, keys in (("replies", REPLY_KEYS), ("timing", TIMING_KEYS),
                      ("streaming", STREAMING_KEYS), ("rate", RATE_USAGE)) if _key in keys}

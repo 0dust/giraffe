@@ -443,12 +443,8 @@ def _read_gaps(record):
     return (getattr(record, "read_gaps_ms", None) or []) if getattr(record, "timing_schema", 0) >= 1 else []
 
 
-RECORD_VALUE_KEYS = frozenset({*_SERIES_FIELDS, *_RECORD_FIELDS, "tpot", "tpot_estimate", "tpot_direct", "generation_pace",
-                               "answer_read_gap", "longest_stream_pause"})
-
-
 def record_value(key, record):
-    """This request's own contribution to metric ``key`` (None when it has none); keys in RECORD_VALUE_KEYS only."""
+    """This request's own contribution to metric ``key`` (None when it has none)."""
     if key in _SERIES_FIELDS:
         return _series_values(record)[_SERIES_FIELDS[key]]
     if key in _RECORD_FIELDS:
@@ -469,7 +465,16 @@ def record_value(key, record):
     raise KeyError(key)
 
 
-def _window_summary(report, target, window, records, series, observation, offered=None):
+def window_metrics(report, window):
+    """The summary's own metric rows for one offered window, computed without explanations."""
+    target = window["target"]
+    records = sorted((r for r in report.requests if r.target == target and r.identity is None and _cohort(r) == window["cohort_id"]),
+                     key=lambda r: (r.dispatch_ms is None, r.dispatch_ms or 0, r.started_at, r.id))
+    observation = report.observations.get("targets", {}).get(target, {})
+    return _window_summary(report, target, window, records, _request_series(records), observation, explain=False)
+
+
+def _window_summary(report, target, window, records, series, observation, offered=None, explain=True):
     from .runner import _ordinary_rate_limit_scope, _stats
     from .timing import qualify, threshold
 
@@ -673,6 +678,8 @@ def _window_summary(report, target, window, records, series, observation, offere
                   + tuple(key for key in metrics if key.startswith("mtplx_latest_")),
         "baseline": ("baseline_throughput", "baseline_timing", "baseline_generation", "baseline_quality", "baseline_capacity"),
     }
+    if not explain:
+        return metrics
     from .availability import WindowFacts, explain_window
     facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
                         cohort=records, dispatched=dispatched, offered=offered)
