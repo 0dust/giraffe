@@ -312,16 +312,29 @@ def failed_reply_summary(f):
 
 
 def window_gap(rule, f):
-    if "replies" not in rule.dependencies or f.c_in or not f.d or f.window.get("kind") != "stage":
+    # Dispatches with no completion inside the window: name where the replies went.
+    if "replies" not in rule.dependencies or f.c_in or not f.d:
         return None
+    stage = f.window.get("kind") == "stage"
     duration = f"{f.duration:g} s " if f.duration else ""
     outcome = (f"{len(f.late)} finished after it ended (during drain)." if f.late else
                f"{len(f.in_flight)} had not finished when the run ended.")
-    reason = f"This {duration}stage dispatched {f.d} request(s), but none completed inside its measurement interval; {outcome}"
-    action = ("Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
-              if f.ran("load") else
-              "Choose the Drain window or the full run in the Measurement menu to see these replies.")
+    reason = f"This {duration}{'stage' if stage else 'window'} dispatched {f.d} request(s), but none completed inside its measurement interval; {outcome}"
+    lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
+    if f.late:
+        action = "Choose the Drain window or the full run in the Measurement menu."
+        if stage and f.ran("load"):
+            action += f" Or {lengthen}"
+    else:
+        action = (f"To get replies inside it, {lengthen}" if stage and f.ran("load") else
+                  "Lower --max-output-tokens so replies finish before the run ends.")
     return Explanation("too_few_samples", reason, action)
+
+
+def no_replies(f):
+    """Fallback for rules outside the shared chain: window gap first, then preconditions."""
+    rule = Rule(None, frozenset({"replies"}))
+    return window_gap(rule, f) or precondition(rule, f)
 
 
 def precondition(rule, f):
@@ -348,7 +361,7 @@ def request_rate(key, row, f):
         if f.stop_affected:
             return Explanation("too_few_samples", f"{f.run_stop[1]} No request had been sent in this window.",
                                run_stop_action(f.run_stop[0]))
-        return precondition(Rule(None, frozenset({"replies"})), f)
+        return no_replies(f)
     if f.missing_timestamps:
         if not f.d:
             return Explanation("data_missing", f"None of the {len(f.cohort)} request(s) in this window was dispatched, so requests per second cannot be computed.",
@@ -611,7 +624,7 @@ def arrival(key, row, f):
                            f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}.")
     if f.scheduled or f.arrival_rate_records:
         if not f.n:
-            return precondition(Rule(None, frozenset({"replies"})), f)
+            return no_replies(f)
         field, label = ARRIVAL_FIELDS[key]
         return missing_by_outcome(f.population, field, label, f.n)
     if f.load_window and f.arrival_pattern:
@@ -713,7 +726,7 @@ RULES = {
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
     "completion_tail": completion_tail,
     "client_preparation": lambda k, r, f: (missing_by_outcome(f.population, "client_preparation_ms", "preparation time", f.n) if f.n
-                                           else precondition(Rule(None, frozenset({"replies"})), f)),
+                                           else no_replies(f)),
     "configured_ceiling": lambda k, r, f: Explanation("not_configured", "No Simultaneous limit is set; Giraffe applied no cap on in-flight requests.", "Set Simultaneous limit (config key concurrency) to cap parallel requests."),
     "max_event_loop_delay": event_loop,
     "cached_tokens": cache, "cached_length": cache, "cached_share": cache,

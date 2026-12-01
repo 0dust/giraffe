@@ -632,6 +632,63 @@ def test_stage_dispatch_identity_survives_completion_in_drain():
     assert len(row['reason']) <= 200 and len(row['action']) <= 170
 
 
+def test_stage_whose_completions_all_land_in_drain_points_to_drain_window():
+    # 1 s Load stage at 2 requests/s; both replies complete during Drain.
+    records = [record(str(i), start=i * 500, end=1200 + i * 200, check_ids=['load'], scenario='load_c1',
+                      stream=True, timing_schema=1, first_output_ms=10, scheduled_ms=i * 500,
+                      client_preparation_ms=1, client_wait_ms=2, dispatch_lag_ms=3,
+                      load_point={'point_id': 'load_c1', 'source': 'primary', 'pattern': 'constant'},
+                      workload={'pattern': 'constant'}) for i in range(2)]
+    transitions = [dict(stage_id='send', kind='arrival_rate', start_ms=0, end_ms=1000, check_id='load',
+                        intended_rate_rps=2),
+                   dict(stage_id='drain', kind='drain', start_ms=1000, end_ms=2000, check_id='load')]
+    value = report(records, config={'targets': [{'name': 't'}], 'checks': list(CHECK_NAMES)},
+                   observations={'targets': {'t': {'schedule_transitions': transitions}}})
+    value.manifest['effective_checks'] = {name: {} for name in CHECK_NAMES}
+    value.performance = build_performance(value)
+    windows = value.performance['targets'][0]['windows']
+    stage = next(w for w in windows if w['kind'] == 'stage' and not w.get('includes_drain'))
+    drain = next(w for w in windows if w['kind'] == 'stage' and w.get('includes_drain'))
+    keys = ('client_preparation', 'client_wait', 'dispatch_delay', 'request_rate')
+    rows = summary(value, window=stage['id'])['metrics']
+    for key in keys[:3]:
+        assert rows[key]['value'] is None, key
+    for key in keys:
+        row = rows.get(key)
+        if row is None or row['value'] is not None:
+            continue
+        text = f"{row['reason']} {row['action']}"
+        assert '2 finished after it ended (during drain)' in row['reason'], (key, row)
+        assert 'Drain window' in row['action'], (key, row)
+        for forbidden in ('failed or invalid', '0 of 0', 'Fix the failing requests'):
+            assert forbidden not in text, (key, row)
+    drain_rows = summary(value, window=drain['id'])['metrics']
+    for key in keys[:3]:
+        assert drain_rows[key]['value'] is not None, (key, drain_rows[key])
+
+
+@pytest.mark.parametrize('completion', ['late', 'never'])
+def test_non_stage_window_with_dispatches_but_no_completions_names_where_they_went(completion):
+    value = identity_report('load', 'constant', 'late')
+    r = value.requests[0]
+    if completion == 'never':
+        r = r.model_copy(update={'completed_ms': None, 'elapsed_ms': None})
+    window = {'id': 'w', 'kind': 'interval', 'start_ms': 0, 'end_ms': 1000}
+    facts = WindowFacts(value, window, [], [], [], [], 1.0, [], cohort=[r], dispatched=[r])
+    stage = next(w for w in value.performance['targets'][0]['windows'] if w['id'].startswith('stage:0:'))
+    rows = summary(value, window=stage['id'])['metrics']
+    metrics = {key: {**rows[key], 'cause': None, 'reason': None, 'action': None}
+               for key in ('client_preparation', 'client_wait', 'dispatch_delay', 'client_ttft')}
+    explain_window(metrics, {}, facts)
+    for key, row in metrics.items():
+        text = f"{row['reason']} {row['action']}"
+        assert 'This 1 s window dispatched 1 request(s)' in row['reason'], (key, row)
+        assert ('finished after it ended (during drain)' if completion == 'late'
+                else 'had not finished when the run ended') in row['reason'], (key, row)
+        assert ('Drain window' in row['action']) == (completion == 'late'), (key, row)
+        assert 'failed or invalid' not in text and 'Fix the failing requests' not in text, (key, row)
+
+
 @pytest.mark.parametrize('check,pattern', [('load', 'concurrent'), ('load', 'constant'),
                                          ('correctness', 'concurrent'), ('sessions', 'concurrent')])
 @pytest.mark.parametrize('completion', ['early', 'late'])
