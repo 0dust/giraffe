@@ -85,9 +85,9 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              is_giraffe_run, remove_abandoned_pages, run_alive, set_kept, storage_summary, update_metadata,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
                              run_folder_lock, take_run_folder_lock,
-                             derived_run_metadata, update_metadata_if, run_lock, journal_intact, is_baseline_path,
+                             derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
-                             report_owns_evidence, evidence_version,
+                             RecoverySelection, committing, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
                              recovery_retry_at, run_recovery,
                              _read as read_saved_metadata)
@@ -1701,7 +1701,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         unreadable_logged.add(key)
                         logger.warning("Skipping run %s: %s", directory.name, error)
             return False
-        # A latency-only row (standalone write_report) has no lifecycle to reconcile.
+        # A latency-only row (standalone write_report) has no lifecycle to reconcile, and a
+        # folder the server does not adopt is never written to. The projection reads both
+        # as settled (none, or given_up with an intact journal), so this agrees with it.
         if not meta.get("state") or not is_giraffe_run(directory, meta):
             return False
         alive = run_alive(directory, meta)
@@ -1724,83 +1726,92 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         changes, remove = derived(meta)
         effective = {key: value for key, value in (meta | changes).items() if key not in remove}
         if saved is not None:
-            commit_metadata(directory, meta, derived)
             # A valid report supersedes a summary left by an interrupted cleanup (F14).
-            if directory.is_dir():
-                with contextlib.suppress(OSError):
-                    (directory / "summary.json").unlink(missing_ok=True)
+            commit_report(RecoverySelection.for_report(directory, meta, saved), derived)
             return False
-        # An empty or unparseable journal is not recoverable: derivation falls back to
-        # summary.json or the writer-stopped error, and the sweep stops retrying it.
-        # The same decision every API surface reports (a released journal is never
-        # recovered automatically; given_up is never retried).
-        # A journal unreadable now raises here: the sweep retries it, no attempt counted.
-        if (not journal_intact(directory) or effective.get("state") != states.RUN_INTERRUPTED
-                or run_recovery(directory, effective, report=saved)["state"] not in states.RECOVERY_ACTIVE_STATES):
-            commit_metadata(directory, meta, derived)
+        # The sweep's whole decision is the projection every surface reports
+        # (storage.select_recovery over this snapshot): an empty or unparseable journal, a
+        # released journal, given_up and an unreadable report are never selected. A journal
+        # that cannot be read now is selected; its failed rebuild counts as an attempt.
+        selection = select_recovery(directory, meta)
+        if selection is None:
+            commit_report(RecoverySelection.for_report(directory, meta, saved), derived)
             return False
         if (recovery_retry_at(meta) or 0) > time.time():
-            commit_metadata(directory, meta, derived)
+            commit_report(RecoverySelection.for_report(directory, meta, saved), derived)
             return True
         work = dict(effective)
         if meta.get("state") in states.RUN_OWNED_STATES:
             work.update(error=states.ERROR_WRITER_STOPPED, error_kind=states.ERROR_KIND_WRITER_STOPPED)
-        version = evidence_version(directory)  # the journal version this rebuild reads (act-time recheck)
         try:
             recovered = recover_evidence(directory, work, pause=recovery_pause)
         except Exception as error:
-            return recovery_attempt_failed(directory, meta, now, error)
+            return recovery_attempt_failed(selection, now, error)
         if recovery_pause.is_set():
             return True
         if recovered is None:
             # The journal can never become a report: give up once, keeping any
             # summary.json text, instead of re-parsing it every sweep (#8).
             error_id = uuid.uuid4().hex[:8]
-            with run_logging(directory):
-                logger.warning("Evidence journal is unrecoverable [error %s]", error_id)
             summary = read_saved_metadata(directory / "summary.json")
             reason = (summary.get("error") if isinstance(summary.get("error"), str) else None) or (
                 "Recovery failed: the evidence journal is unrecoverable.")
 
             def unrecoverable(current):
-                if not recovering(directory, current):
-                    return None
                 return ({"state": states.RUN_ERROR, "finished_at": current.get("finished_at") or now,
                          "error_id": error_id, "error_kind": states.ERROR_KIND_RECOVERY_FAILED,
                          "error": f"{reason} [error {error_id}]"}, states.RUN_RECOVERY_KEYS)
 
-            commit_metadata(directory, meta, unrecoverable)
+            if commit_selection(selection, unrecoverable):
+                with run_logging(directory):
+                    logger.warning("Evidence journal is unrecoverable [error %s]", error_id)
             return False
         if not directory.is_dir():
             return False  # Cleaned up meanwhile; write_report would recreate it (R-f).
         # The report write is one folder operation scheduled from the event loop (finish_recovery).
-        return _RECOVERY_WRITE, recovered, (meta, now, version)
+        return _RECOVERY_WRITE, recovered, (selection, now)
 
-    def recovering(directory: Path, current: dict) -> bool:
-        # Every state recovery starts from (F14's error/report_unsaved included), so a
-        # failed attempt always counts toward backoff and the cap (I2).
-        return ((current.get("state") in (*states.RUN_OWNED_STATES, states.RUN_INTERRUPTED)
-                 or (current.get("state") == states.RUN_ERROR
-                     and current.get("error_kind") == states.ERROR_KIND_REPORT_UNSAVED))
-                and not report_owns_evidence(directory))
+    def commit_report(token: RecoverySelection, compute, *, extra: dict | None = None) -> bool:
+        """Every derived-metadata commit: computed from the report.json read ``token`` names,
+        and made only while report.json still reads the same (storage.committing). A valid
+        report also records its ``report_identity`` (listings trust it unparsed) and
+        removes the summary.json it supersedes."""
+        directory = token.directory
+        identity = validated_report_identity(directory / "report.json", token.report)
 
-    def recovery_attempt_failed(directory: Path, meta: dict, now: str, error: Exception) -> bool:
-        """Count one failed recovery attempt (backoff, then error after RECOVERY_MAX_ATTEMPTS); True while pending."""
+        def with_identity(current):
+            changes, remove = compute(current, token.report)
+            return {**(extra or {}), **changes, **({"report_identity": identity} if identity else {})}, remove
+
+        with committing(token) as holds:
+            if holds and directory.is_dir():
+                if isinstance(token.report, ReportFacts):
+                    with contextlib.suppress(OSError):
+                        (directory / "summary.json").unlink(missing_ok=True)
+                commit_metadata(directory, token.meta, with_identity)
+            return holds
+
+    def commit_selection(selection: RecoverySelection, compute) -> bool:
+        """The sweep's metadata commits: compare-and-set from the selection's snapshot, only
+        while the selection still holds (storage.committing). False when it wrote nothing."""
+        with committing(selection) as holds:
+            if holds:
+                commit_metadata(selection.directory, selection.meta, compute)
+            return holds
+
+    def recovery_attempt_failed(selection: RecoverySelection, now: str, error: Exception) -> bool:
+        """Count one failed recovery attempt (backoff, then error after RECOVERY_MAX_ATTEMPTS); True while pending.
+
+        Only a rebuild whose selection still holds counts: a released, superseded or
+        resolved rebuild writes and counts nothing (the next sweep re-derives)."""
+        directory = selection.directory
         error_id = uuid.uuid4().hex[:8]
-        with run_logging(directory):
-            if not recovery_attempts(meta):
-                logger.error("Could not recover evidence [error %s]", error_id, exc_info=error)
-            else:
-                logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
-                               recovery_attempts(meta) + 1, type(error).__name__, error_id)
         reason = ("disk full" if getattr(error, "errno", None) == 28 else type(error).__name__)
         outcome = {}
 
         def failed(current):
-            if not recovering(directory, current):
-                return None  # Someone else resolved it; the next sweep re-derives.
             attempts = recovery_attempts(current) + 1
-            outcome["terminal"] = attempts >= states.RECOVERY_MAX_ATTEMPTS
+            outcome.update(terminal=attempts >= states.RECOVERY_MAX_ATTEMPTS, attempts=attempts)
             return ({"state": states.RUN_ERROR if outcome["terminal"] else states.RUN_INTERRUPTED,
                      "finished_at": current.get("finished_at") or now,
                      "error_id": error_id, "error_kind": states.ERROR_KIND_RECOVERY_FAILED,
@@ -1809,13 +1820,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                      "error": f"Recovery failed: {reason} (attempt {attempts}/{states.RECOVERY_MAX_ATTEMPTS})."
                               f" [error {error_id}]"}, ())
 
-        commit_metadata(directory, meta, failed)
+        if not commit_selection(selection, failed):
+            return False
+        with run_logging(directory):
+            if outcome.get("attempts", 1) <= 1:
+                logger.error("Could not recover evidence [error %s]", error_id, exc_info=error)
+            else:
+                logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
+                               outcome["attempts"], type(error).__name__, error_id)
         return not outcome.get("terminal", False)
 
     def finish_recovery(directory: Path, recovered: RunReport, context: tuple, outcome) -> tuple[bool, bool]:
         """After the folder operation that published (or failed to publish) a recovered report:
         ``(pending, published_here)``. ``outcome`` is publish_recovered_report's result or its exception."""
-        meta, now, _ = context
+        selection, now = context
+        meta = selection.meta
 
         def derived(current, report):
             return derived_metadata(directory, current, report=report, alive=False, now=now)
@@ -1824,32 +1843,29 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return True, False  # Nothing was written; not a failed attempt. The next sweep retries.
         if isinstance(outcome, BaseException):
             if not getattr(outcome, "json_complete", False):
-                return recovery_attempt_failed(directory, meta, now, outcome), False
+                return recovery_attempt_failed(selection, now, outcome), False
             # report.json is durably published; only cleanup after it failed (F4, F5).
             logger.warning("Recovered report saved for %s, but cleanup failed (%s)",
                            directory.name, type(outcome).__name__)
             outcome = True
+        try:
+            on_disk = report_facts(directory / "report.json")
+        except ReportUnreadableError:
+            on_disk = None
         if not outcome:
             # Another publisher won: adopt its report.json, exactly as for a saved report.
-            try:
-                on_disk = report_facts(directory / "report.json")
-            except ReportUnreadableError:
+            if on_disk is None:
                 return True, False
             if isinstance(on_disk, ReportFacts):
-                commit_metadata(directory, meta, lambda current: derived(current, on_disk))
+                commit_report(RecoverySelection.for_report(directory, meta, on_disk), derived)
             return False, False
-        try:
-            (directory / "summary.json").unlink(missing_ok=True)  # The rebuilt report supersedes it (F14).
-        except OSError:
-            pass
-        stop = {"run_id": recovered.run_id, **finished_fields(cause_of(recovered), recovered.abort_reason)}
-
-        def published(current):
-            changes, remove = derived(current, recovered)  # report_unsaved is resolved by the report.
-            return {**stop, **changes}, remove
-
-        # Same metadata as `giraffe report` recovery: no error once the report is saved (R-d).
-        commit_metadata(directory, meta, published)
+        # Tied to the rebuild: only while report.json is still the valid report read right
+        # after publishing. Same metadata as `giraffe report` recovery: no error once the
+        # report is saved (R-d); report_unsaved is resolved by the report.
+        if isinstance(on_disk, ReportFacts):
+            commit_report(selection.after_publish(on_disk), lambda current, _: derived(current, recovered),
+                          extra={"run_id": recovered.run_id,
+                                 **finished_fields(cause_of(recovered), recovered.abort_reason)})
         return False, True
 
     # Recovery's blocking work runs in worker threads and returns to the event loop; the report write is
@@ -1900,14 +1916,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return True
             if isinstance(step, tuple):
                 _, recovered, context = step
-                # Also re-checks, under the same locks, that this journal version is unchanged,
-                # unreleased and still eligible (a release saved after selection wins).
+                # Publishes only while the selection holds (storage.committing, under the
+                # same locks): a release, an append or a lost eligibility since selection wins.
                 # A folder operation that never waits: a folder another writer holds is recovered
                 # on the next pass, with nothing saved and no attempt counted. Re-checks report.json
                 # under the folder's and the run's locks (C1): when `giraffe report` published
                 # meanwhile, its report and journal stay.
                 write = partial(publish_recovered_report, directory, recovered, max_run_storage=max_run_storage,
-                                writer=write_report, journal_version=context[2])
+                                writer=write_report, selection=context[0])
                 try:
                     outcome = await folder_operations.write(directory, write, wait=False)
                 except FolderBusy:
@@ -2884,7 +2900,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if not directory.is_dir() or not any((directory / name).is_file() for name in
                                                 ("report.json", ".web.json", "summary.json")):
                 raise HTTPException(404, "Unknown run")
-            set_kept(directory, body.keep)
+            try:
+                set_kept(directory, body.keep)
+            except ValueError as error:  # nothing could be recorded: never a silent success
+                raise HTTPException(409, str(error)) from None
             return {"id": identifier, "kept": body.keep}
 
         return await run_in_threadpool(update_keep)
@@ -3090,29 +3109,32 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         "live_request_summary": detail["live_request_summary"],
                         "live_request_count": detail["live_request_count"]}
             recovery = dict(NO_RECOVERY)
-            # Rows the files can still advance show the same derived state as detail/list (I1).
-            # Interrupted/error rows re-derive every poll; every other terminal row whenever its
-            # saved files change (a completed run's report.json can later turn corrupt).
-            files = await run_in_threadpool(run_files_revision, identifier) if feed.get("terminal") else None
-            if feed.get("terminal") and (feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR)
-                                         or files != feed.get("files_revision")):
-                feed["files_revision"] = files
-                feed.pop("files_recovery", None)
-                revision = metadata_revision(identifier)  # taken before the read
-                # Listing mode: derivation needs the small cached report fields, never a
-                # full parse of an unchanged (possibly huge) report per poll (C2).
-                detail = await run_in_threadpool(partial(run_detail, identifier, listing=True))
-                recovery = detail["recovery"]  # the snapshot the feed's state is reconciled to below
-                feed["files_recovery"] = recovery  # reused while these files are unchanged
-                # Any other terminal row adopts the files' state only when it differs (so an
-                # unchanged finished feed gains no extra delta).
-                if feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR) or detail["state"] != feed["state"]:
+            pair = None
+            if feed.get("terminal"):
+                # Every terminal poll re-derives (state, recovery) from the files, as detail
+                # does: listing mode reads only per-revision caches (report_facts, listing
+                # fields, journal probes), never a full parse of an unchanged report (C2).
+                # Nothing derived is kept between polls. The response pair and the feed's
+                # reconcile come from one run_detail snapshot; it reconciles the feed only
+                # when the files and metadata did not change during the read. If no read is
+                # stable, the last read's pair is answered and nothing is stored.
+                for _ in range(3):
+                    read_from = (await run_in_threadpool(run_files_revision, identifier), metadata_revision(identifier))
+                    detail = await run_in_threadpool(partial(run_detail, identifier, listing=True))
+                    read_to = (await run_in_threadpool(run_files_revision, identifier), metadata_revision(identifier))
+                    if read_from == read_to:
+                        break
+                feed = feeds.get(identifier, feed)
+                pair = detail["state"], detail["recovery"]
+                # Interrupted/error rows always reconcile; any other terminal row adopts the
+                # files' state only when it differs (no extra delta when unchanged).
+                if read_from == read_to and (feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR)
+                                             or detail["state"] != feed["state"]):
                     reconcile_feed(identifier, {key: detail.get(key) for key in (
                         "state", "abort_reason", "stop_kind", "error", "error_id")},
-                        request_counts=detail["progress"].get("request_counts"), revision=revision)
-                feed = feeds.get(identifier, feed)
-            elif feed.get("terminal"):
-                recovery = dict(feed.get("files_recovery", NO_RECOVERY))
+                        request_counts=detail["progress"].get("request_counts"), revision=read_from[1])
+                    feed = feeds.get(identifier, feed)
+                recovery = dict(detail["recovery"])
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1
             reset = after < oldest - 1 or after > seq
@@ -3153,8 +3175,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 key = (event.get("target"), event["condition"]["id"])
                 checks[key] = feed.get("conditions", {}).get(key, event)
         return {"seq": seq, "reset": reset, "events": events, "records": list(records.values()),
-                "checks": list(checks.values()), "state": feed["state"],
-                "terminal": feed["state"] in states.RUN_TERMINAL_STATES,
+                "checks": list(checks.values()), "state": pair[0] if pair else feed["state"],
+                "terminal": (pair[0] if pair else feed["state"]) in states.RUN_TERMINAL_STATES,
                 "recovery": recovery, "recoverable": recovery["state"] in states.RECOVERY_ACTIVE_STATES,
                 "progress": run_wire.progress_snapshot(feed), "live_request_count": feed["live_request_count"],
                 "scale_down_control": feed.get("scale_down_control", feed["meta"].get("scale_down_control")),

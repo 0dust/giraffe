@@ -290,7 +290,7 @@ def test_undeclared_scale_down_transition_fails_in_tests_and_warns_in_production
 def test_recovery_state_follows_what_the_sweep_will_do(state, report_complete):
     def decide(**overrides):
         facts = {"error_kind": None, "journal_intact": True, "report_complete": report_complete,
-                 "released": False, "attempts": 0} | overrides
+                 "released": False, "attempts": 0, "adoptable": True} | overrides
         return states.recovery_state(state, **facts)
 
     assert decide(journal_intact=False) == "none"
@@ -304,6 +304,9 @@ def test_recovery_state_follows_what_the_sweep_will_do(state, report_complete):
     assert decide() == expected
     if expected == "pending":
         assert decide(attempts=2) == "retrying"
+        assert decide(attempts=states.RECOVERY_MAX_ATTEMPTS) == "given_up"  # capped in the projection
+        assert decide(attempts=7) == "given_up"
+        assert decide(adoptable=False) == "given_up"  # the server never adopts it
     if state == "error" and not report_complete:
         assert decide(error_kind=states.ERROR_KIND_REPORT_UNSAVED) == "pending"
         assert decide(error_kind=states.ERROR_KIND_RECOVERY_FAILED, attempts=5) == "given_up"

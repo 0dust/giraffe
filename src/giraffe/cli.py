@@ -178,14 +178,14 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
 
 
 def _corrupt_report_with_journal(path: Path) -> bool:
-    from giraffe.storage import is_baseline_path, journal_intact, report_facts
+    from giraffe.storage import REPORT_NOT_OWNS, is_baseline_path, journal_intact, report_ownership
 
     if not path.is_dir() or is_baseline_path(path):
         return False
     try:
-        return report_facts(path / "report.json") is None and journal_intact(path)
+        return report_ownership(path) == REPORT_NOT_OWNS and journal_intact(path)
     except OSError:
-        return False  # unreadable now: never replaced
+        return False  # the journal is unreadable now
 
 
 def _defer(deferred: list[OSError] | None, function, *args, **kwargs) -> None:
@@ -1116,12 +1116,16 @@ def _main(argv: list[str] | None = None) -> int:
             export_resources()
             if interrupted["requested"]:
                 cancelled = asyncio.CancelledError()
-            from giraffe.storage import automatic_cleanup, update_metadata
+            from giraffe.storage import automatic_cleanup, report_identity, update_metadata
 
             policy = _auto_cleanup_policy(args)
             metadata_saved = True
+            # In the same write as the final state: listings, storage and cleanup trust this
+            # unchanged report.json without parsing it (storage.report_ownership).
+            identity = report_identity(directory / "report.json")
             try:
                 save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
+                           **({"report_identity": identity} if identity is not None else {}),
                            **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}), resources={
                     "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
                     "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})

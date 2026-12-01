@@ -6,16 +6,21 @@ snapshot. Each reported state's documented next action works.
 """
 
 import asyncio
+import errno
 import json
+import os
+import threading
 import time
+from pathlib import Path
 from datetime import datetime
 
 import pytest
 
 from giraffe import run_wire, states, storage, web
 from giraffe.cli import main
+from giraffe.models import RunConfig
 from giraffe.storage import set_kept, update_metadata, write_metadata
-from tests.test_web_metadata_reconcile import WEB_THREADS_REALTIME, journal, meta_of
+from tests.test_web_metadata_reconcile import WEB_THREADS_REALTIME, config, journal, meta_of, report
 from tests.test_web_recovery_review import closure_value, served
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -428,3 +433,753 @@ async def test_events_follow_detail_when_completed_report_turns_corrupt(tmp_path
         for _ in range(2):  # the second poll sees unchanged files and keeps the same answer
             events = (await client.get(f"/api/runs/{identifier}/events", params={"after": cursor})).json()
             assert (events["state"], events["recovery"]) == (detail["state"], detail["recovery"])
+
+
+# ---------------------------------------------------------------------------------------
+# The recovery contract as matrices (I1-I8). Each row is one snapshot (S, J, R, M) or one
+# concurrent event at one point between the sweep's selection and its commit.
+# ---------------------------------------------------------------------------------------
+
+REPORTS = ("absent", "valid", "other_schema", "corrupt", "unreadable")
+JOURNALS = ("absent", "intact", "truncated", "unreadable")
+MARKERS = ("none", "current", "stale")
+SNAPSHOTS = ("interrupted", "dead_running", "queued_dead", "live_owner", "retrying_1", "retrying_4",
+             "attempts_over_cap", "recovery_failed_5", "report_unsaved", "completed", "not_adoptable")
+OWNING = {"valid", "other_schema"}
+RETRY_AT = 4102444800  # 2100-01-01T00:00:00Z: a backoff that has not elapsed
+
+
+def _snapshot_meta(kind):
+    return {
+        "interrupted": {"state": states.RUN_INTERRUPTED},
+        "dead_running": {"state": states.RUN_RUNNING, "owner_host": "other-host"},
+        "queued_dead": {"state": states.RUN_QUEUED, "owner_host": "other-host"},
+        "live_owner": {"state": states.RUN_RUNNING, "owner_host": "other-host",
+                       "heartbeat_at": "2100-01-01T00:00:00Z"},  # fresh for the whole test
+        "retrying_1": {"state": states.RUN_INTERRUPTED, "recovery_attempts": 1, "recovery_retry_at": RETRY_AT,
+                       "error_kind": states.ERROR_KIND_RECOVERY_FAILED, "error_id": "old00001",
+                       "error": "Recovery failed: OSError (attempt 1/5). [error old00001]"},
+        "retrying_4": {"state": states.RUN_INTERRUPTED, "recovery_attempts": 4, "recovery_retry_at": RETRY_AT,
+                       "error_kind": states.ERROR_KIND_RECOVERY_FAILED, "error_id": "old00004",
+                       "error": "Recovery failed: OSError (attempt 4/5). [error old00004]"},
+        # Attempts at the cap on a run still labelled interrupted: given_up, never "retrying 7/5".
+        "attempts_over_cap": {"state": states.RUN_INTERRUPTED, "recovery_attempts": 7},
+        # A renamed or copied folder: its .web.json names another folder, so the server never adopts it.
+        "not_adoptable": {"state": states.RUN_INTERRUPTED, "id": "renamed-from"},
+        "recovery_failed_5": {"state": states.RUN_ERROR, "error_kind": states.ERROR_KIND_RECOVERY_FAILED,
+                              "error_id": "old00005", "recovery_attempts": 5,
+                              "error": "Recovery failed: OSError (attempt 5/5). [error old00005]"},
+        "report_unsaved": {"state": states.RUN_ERROR, "error_kind": states.ERROR_KIND_REPORT_UNSAVED,
+                           "error_id": "old00001", "error": "The report could not be saved. [error old00001]"},
+        "completed": {"state": states.RUN_COMPLETED, "finished_at": "2000-01-01T00:00:01Z"},
+    }[kind]
+
+
+def _report_bytes(kind):
+    value = json.loads(report(RunConfig.model_validate(config())).model_dump_json())
+    if kind == "other_schema":
+        value["schema_version"] = "5"
+    return json.dumps(value).encode()
+
+
+def _state_combinations():
+    # Pruned: a release marker needs a journal version to name, so with no journal only
+    # M=none exists (set_kept records nothing without evidence.jsonl).
+    for r in REPORTS:
+        for j in JOURNALS:
+            for m in MARKERS:
+                if j == "absent" and m != "none":
+                    continue
+                for s in SNAPSHOTS:
+                    yield r, j, m, s
+
+
+def build_case(directory, r, j, m, s):
+    journal(directory, _snapshot_meta(s))
+    if j == "absent":
+        (directory / "evidence.jsonl").unlink()
+    elif j == "truncated":
+        (directory / "evidence.jsonl").write_bytes(b'{"kind": "hea')
+    version = storage.evidence_version(directory)
+    if m == "current":
+        update_metadata(directory, {"released_evidence": version})
+    elif m == "stale":
+        update_metadata(directory, {"released_evidence": [version[0], version[1], version[2] - 1, version[3] + 1]})
+    if r in ("valid", "other_schema"):
+        (directory / "report.json").write_bytes(_report_bytes(r))
+    elif r in ("corrupt", "unreadable"):
+        (directory / "report.json").write_text('{"run_id": "trunc')
+    if r == "unreadable":
+        (directory / "report.json").chmod(0)
+    if j == "unreadable":
+        (directory / "evidence.jsonl").chmod(0)
+
+
+def expected_recovery(r, j, m, s):
+    """The contract's projection, written independently of storage.run_recovery. An
+    unreadable journal (J unknown) reads as intact: the sweep's failed read of it counts."""
+    if j in ("absent", "truncated") or r != "absent" and r != "corrupt" or m == "current" or s == "live_owner":
+        return NONE  # no intact journal; a report owns it or cannot be read now (I5: none); released; live
+    if s in ("interrupted", "dead_running", "queued_dead", "report_unsaved"):
+        return {"state": "pending", "attempts": 0, "max_attempts": 5, "retry_at": None}
+    if s in ("retrying_1", "retrying_4"):
+        return {"state": "retrying", "attempts": int(s[-1]), "max_attempts": 5,
+                "retry_at": "2100-01-01T00:00:00+00:00"}
+    attempts = {"recovery_failed_5": 5, "attempts_over_cap": 7}.get(s, 0)
+    return {"state": "given_up", "attempts": attempts, "max_attempts": 5, "retry_at": None}
+
+
+def expected_protected(r, j, m, s):
+    """I1: an existing journal is protected unless a report confirmed by a read owns it or
+    the current version was released. An unreadable report or journal is never "owns". A
+    live writer's run, and a folder not proven to be a Giraffe run, are always protected."""
+    if s == "live_owner" or s == "not_adoptable" and r not in OWNING:
+        return True
+    return j != "absent" and r not in OWNING and m != "current"
+
+
+@pytest.fixture
+def restore_modes(tmp_path):
+    yield
+    for path in tmp_path.rglob("*"):
+        if not path.is_symlink() and path.is_file():
+            path.chmod(0o600)
+
+
+@pytest.mark.parametrize("r,j,m,s", list(_state_combinations()))
+def test_state_matrix_storage_and_cli(tmp_path, capsys, restore_modes, r, j, m, s):
+    """One snapshot: /api/storage's row, `giraffe runs list --json` and the projection agree with
+    the contract; protection follows I1; cleanup never removes a protected journal."""
+    directory = tmp_path / "saved"
+    build_case(directory, r, j, m, s)
+    expected = expected_recovery(r, j, m, s)
+    meta = meta_of(directory)
+    assert storage.run_recovery(directory, meta) == expected
+    row = next(row for row in storage.storage_summary(tmp_path, limits={})["runs"] if row["id"] == "saved")
+    assert row["recovery"] == expected
+    assert row["protected"] is expected_protected(r, j, m, s), row
+    if s == "live_owner":
+        assert row["protected_reason"] == "run is running"
+    assert runs_list(tmp_path, capsys)["recovery"] == expected
+    journal_bytes_present = (directory / "evidence.jsonl").exists()
+    storage.apply_cleanup(tmp_path, ["saved"], keep_latest=0)
+    if expected_protected(r, j, m, s):
+        assert (directory / "evidence.jsonl").exists() is journal_bytes_present  # I1
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("s", SNAPSHOTS)
+async def test_state_matrix_surfaces_and_one_sweep_pass(tmp_path, monkeypatch, capsys, restore_modes, s):
+    """Every (R, J, M) for one S in one runs directory: one sweep pass (server start) rebuilds
+    exactly the rows the projection reads pending, publishing the ones it can read and
+    counting one failed attempt for an unreadable journal; afterwards detail, history,
+    events, /api/storage and `giraffe runs list` report the same recovery, unknown files
+    included."""
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    rebuilt = []
+    original = web.recover_evidence
+    monkeypatch.setattr(web, "recover_evidence", lambda path, *a, **k: rebuilt.append(Path(path).name)
+                        or original(path, *a, **k))
+    cases = {}
+    for r, j, m, _ in (combo for combo in _state_combinations() if combo[3] == s):
+        name = f"{r}-{j}-{m}".replace("_", "")
+        directory = tmp_path / name
+        build_case(directory, r, j, m, s)
+        report_before = None if r in ("absent", "unreadable") else (directory / "report.json").read_bytes()
+        cases[name] = (r, j, m, expected_recovery(r, j, m, s), report_before, meta_of(directory))
+    async with served(tmp_path) as (_, client):
+        for name, (r, j, m, expected, report_before, meta_before) in cases.items():
+            directory = tmp_path / name
+            selected = expected["state"] == "pending"
+            published = selected and j != "unreadable"
+            assert (name in rebuilt) is selected, (name, expected)
+            counted = storage.recovery_attempts(meta_of(directory)) - storage.recovery_attempts(meta_before)
+            if published:
+                assert isinstance(storage.report_facts(directory / "report.json"), storage.ReportFacts)
+                assert not (directory / "evidence.jsonl").exists()
+                after = NONE
+            else:
+                if report_before is not None:
+                    assert (directory / "report.json").read_bytes() == report_before, name  # I5/I8
+                if j != "absent":
+                    assert (directory / "evidence.jsonl").exists(), name
+                after = expected
+            if selected and j == "unreadable":
+                assert counted == 1, name  # an unreadable journal is a failed attempt: it settles
+                after = {**expected, "state": "retrying", "attempts": 1}
+            else:
+                # Counts nothing (a report that owns the evidence may clear the count when reconciled).
+                assert counted <= 0, name
+            detail = await surfaces(client, name)
+            if after["state"] == "retrying" and j == "unreadable":
+                assert detail["recovery"]["retry_at"] is not None
+                after = {**after, "retry_at": detail["recovery"]["retry_at"]}
+            assert detail["recovery"] == after, (name, detail["recovery"])
+            assert runs_list_row(tmp_path, capsys, name)["recovery"] == detail["recovery"], name
+
+
+def runs_list_row(root, capsys, identifier):
+    capsys.readouterr()
+    assert main(["runs", "list", "--runs-dir", str(root), "--output-format", "json"]) == 0
+    return next(row for row in json.loads(capsys.readouterr().out)["runs"] if row["id"] == identifier)
+
+
+# Interleavings: a concurrent event injected at each point between the sweep's selection
+# and its commit. I3: a write happens only while the selection holds; I4: only an
+# eligible, unreleased rebuild of the current journal version counts; I5: an unreadable
+# report is never replaced and counts nothing.
+
+POINTS = ("during_rebuild", "before_failure_commit", "publish_fails", "before_unrecoverable_commit",
+          "after_publish")
+EVENTS = ("release", "append", "corrupt_report", "unreadable_report", "cli_publishes", "metadata_save_fails")
+
+
+def _inject(directory, event, monkeypatch):
+    if event == "release":
+        set_kept(directory, False)  # POST /keep {"keep": false}
+    elif event == "append":
+        with open(directory / "evidence.jsonl", "ab") as stream:
+            stream.write(b"\n")
+        os.utime(directory / "evidence.jsonl", ns=(1, 1))
+    elif event == "corrupt_report":
+        (directory / "report.json").write_text("{")
+    elif event == "unreadable_report":
+        (directory / "report.json").write_text("{")
+        (directory / "report.json").chmod(0)
+    elif event == "cli_publishes":
+        (directory / "report.json").write_bytes(_report_bytes("valid"))
+    elif event == "metadata_save_fails":
+        real = storage._write_metadata
+
+        def full(path, values):
+            monkeypatch.setattr(storage, "_write_metadata", real)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(storage, "_write_metadata", full)
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("event", EVENTS)
+@pytest.mark.parametrize("point", POINTS)
+@pytest.mark.parametrize("attempts", [0, 4])
+async def test_interleaving_matrix(tmp_path, monkeypatch, restore_modes, point, event, attempts):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path, attempts=attempts or None)
+    (directory / "summary.json").write_text(json.dumps({"error": "summary text"}))
+    original_recover, original_write = web.recover_evidence, web.write_report
+
+    def recover(path, *args, **kwargs):
+        recovered = original_recover(path, *args, **kwargs)
+        if point == "during_rebuild":
+            _inject(directory, event, monkeypatch)
+        elif point == "before_failure_commit":
+            _inject(directory, event, monkeypatch)
+            raise OSError(errno.EIO, "Input/output error")
+        elif point == "before_unrecoverable_commit":
+            _inject(directory, event, monkeypatch)
+            return None
+        return recovered
+
+    def write(*args, **kwargs):
+        if point == "publish_fails":
+            _inject(directory, event, monkeypatch)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        path = original_write(*args, **kwargs)
+        if point == "after_publish":
+            _inject(directory, event, monkeypatch)
+        return path
+
+    monkeypatch.setattr(web, "recover_evidence", recover)
+    monkeypatch.setattr(web, "write_report", write)
+    before = meta_of(directory)
+    async with served(tmp_path):
+        pass
+    meta = meta_of(directory)
+    counted = storage.recovery_attempts(meta) - attempts
+    if event == "unreadable_report":
+        directory.joinpath("report.json").chmod(0o600)
+    failure_path = point in ("before_failure_commit", "publish_fails")
+    untouched = all(meta.get(key) == before.get(key) for key in (
+        "state", "error_kind", "error_id", "recovery_attempts", "recovery_retry_at"))
+    if point == "after_publish":
+        # The derived commit and summary.json removal are tied to the report read after
+        # publishing: made only while report.json is still that valid report.
+        owns = event in ("release", "append", "cli_publishes")
+        assert counted <= 0
+        assert (directory / "summary.json").exists() is not (owns or event == "metadata_save_fails"), meta
+        if owns:
+            assert meta.get("state") in states.RUN_TERMINAL_STATES and meta.get("error_kind") is None, meta
+            assert "recovery_attempts" not in meta and meta.get("report_identity") == storage.report_identity(
+                directory / "report.json")
+        else:
+            # The metadata commit failed, or report.json changed since: no derived commit.
+            assert all(meta.get(key) == before.get(key) for key in (
+                "state", "recovery_attempts", "recovery_retry_at")), meta
+        return
+    if event == "corrupt_report" and failure_path:
+        # The selection still holds: exactly one attempt counts; the fifth gives up.
+        assert counted == 1, meta
+        assert meta.get("error_kind") == states.ERROR_KIND_RECOVERY_FAILED
+        assert meta.get("state") == (states.RUN_ERROR if attempts == 4 else states.RUN_INTERRUPTED), meta
+        assert storage.run_recovery(directory, meta)["state"] == ("given_up" if attempts == 4 else "retrying")
+        return
+    if event == "corrupt_report" and point == "before_unrecoverable_commit":
+        assert meta.get("state") == states.RUN_ERROR and "recovery_attempts" not in meta, meta
+        assert meta.get("error_kind") == states.ERROR_KIND_RECOVERY_FAILED
+        return
+    if event == "corrupt_report" or event == "metadata_save_fails" and point == "during_rebuild":
+        # Still eligible when the report is published (a failed latency-summary save is
+        # only a warning): recovered, nothing counted.
+        assert counted <= 0 and storage.run_recovery(directory, meta) == NONE, meta
+        assert isinstance(storage.report_facts(directory / "report.json"), storage.ReportFacts)
+        return
+    if event == "metadata_save_fails":
+        # The commit itself could not be saved: nothing changed, the journal stays.
+        assert counted == 0 and untouched, meta
+        assert (directory / "evidence.jsonl").exists() and not (directory / "report.json").exists()
+        return
+    if event == "cli_publishes":
+        # I8: the CLI's report stays; the sweep adopts it and never counts.
+        assert counted <= 0, meta
+        assert (directory / "report.json").read_bytes() == _report_bytes("valid")
+        assert storage.run_recovery(directory, meta) == NONE
+        return
+    # release, append, unreadable_report: the selection no longer holds, so nothing is
+    # written or counted and the journal is never consumed (I3/I4/I5).
+    assert counted == 0 and untouched, (point, event, meta)
+    assert (directory / "evidence.jsonl").exists()
+    assert storage.report_facts(directory / "report.json") is None  # I5: never replaced
+    if event == "release":
+        assert storage.run_recovery(directory, meta) == NONE
+        with open(directory / "evidence.jsonl", "ab") as stream:  # new evidence: protected again
+            stream.write(b"\n")
+        assert storage.run_recovery(directory, meta_of(directory))["attempts"] == attempts
+
+
+# 4752285793 exactly: four failures, the fifth rebuild paused, the journal released, its read
+# fails with EIO. Nothing is counted; appending afterwards restores retrying with 4 attempts.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_released_rebuild_never_uses_the_last_retry(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path, attempts=4)
+
+    def released_then_eio(path, *args, **kwargs):
+        set_kept(path, False)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(web, "recover_evidence", released_then_eio)
+    async with served(tmp_path) as (_, client):
+        detail = await surfaces(client)
+    assert detail["recovery"] == NONE and detail["state"] == states.RUN_INTERRUPTED
+    assert storage.recovery_attempts(meta_of(directory)) == 4
+    with open(directory / "evidence.jsonl", "ab") as stream:
+        stream.write(b"\n")
+    assert runs_list(tmp_path, capsys)["recovery"]["state"] == "retrying"
+    assert runs_list(tmp_path, capsys)["recovery"]["attempts"] == 4
+
+
+# 4752285777 exactly: a corrupt readable report protects the journal; made unreadable, it still
+# does, and cleanup with keep_latest=0 deletes nothing. A release then records the version.
+def test_unreadable_report_keeps_the_journal_protected(tmp_path, capsys, restore_modes):
+    directory = interrupted(tmp_path, state=states.RUN_COMPLETED, finished_at="2000-01-01T00:00:01Z")
+    (directory / "report.json").write_text('{"run_id": "trunc')
+    assert runs_list(tmp_path, capsys)["protected"] is True
+    (directory / "report.json").chmod(0)
+    row = runs_list(tmp_path, capsys)
+    assert row["protected"] is True and row["protected_reason"] == "unrecovered request evidence"
+    assert storage.apply_cleanup(tmp_path, ["saved"], keep_latest=0)["deleted"] == []
+    assert (directory / "evidence.jsonl").is_file()
+    set_kept(directory, False)  # I6: an unknown report is not "owns"
+    assert meta_of(directory)["released_evidence"] == storage.evidence_version(directory)
+    assert runs_list(tmp_path, capsys)["protected"] is False
+
+
+# 4752285762 exactly, both orderings: overlapping event polls never leave recovery stuck.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("ordering", ["older_poll_resumes_last", "poll_during_first_read_of_new_revision"])
+async def test_overlapping_event_polls(tmp_path, monkeypatch, ordering):
+    from tests.test_web import finished, start, successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    source = interrupted(tmp_path / "source")
+    async with served(tmp_path / "runs") as (_, client):
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        directory = tmp_path / "runs" / identifier
+        cursor = (await client.get(f"/api/runs/{identifier}/events")).json()["seq"]
+        # The retained journal changes the run's files, so the next poll re-derives.
+        (directory / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+        real = web.run_wire.run_detail
+        gate = {"armed": False, "entered": threading.Event(), "release": threading.Event()}
+
+        def paused(*args, **kwargs):
+            if kwargs.get("listing") and gate["armed"]:
+                gate["armed"] = False
+                result = real(*args, **kwargs) if ordering == "older_poll_resumes_last" else None
+                gate["entered"].set()
+                gate["release"].wait(10)
+                return result if result is not None else real(*args, **kwargs)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(web.run_wire, "run_detail", paused)
+        poll = lambda: client.get(f"/api/runs/{identifier}/events", params={"after": cursor})  # noqa: E731
+        if ordering == "poll_during_first_read_of_new_revision":
+            (directory / "report.json").write_text('{"run_id": "trunc')
+        gate["armed"] = True
+        first = asyncio.ensure_future(poll())
+        try:
+            assert await asyncio.to_thread(gate["entered"].wait, 10)
+        except BaseException:
+            gate["release"].set()
+            raise
+        if ordering == "older_poll_resumes_last":
+            (directory / "report.json").write_text('{"run_id": "trunc')  # after poll 1 read the valid report
+        try:
+            second = (await poll()).json()
+            detail = (await client.get(f"/api/runs/{identifier}")).json()
+        finally:
+            gate["release"].set()
+            first = (await first).json()
+        assert detail["recovery"]["state"] == "given_up"
+        assert (second["state"], second["recovery"]) == (detail["state"], detail["recovery"])
+        assert first["recovery"]["state"] in ("none", "given_up")
+        for _ in range(2):
+            events = (await poll()).json()
+            assert (events["state"], events["recovery"]) == (detail["state"], detail["recovery"])
+
+
+# A: the projection is the sweep's whole decision. A renamed or copied folder (its .web.json
+# names another folder) is one the server never adopts: every surface reads given_up, the
+# sweep never rebuilds it, a release that cannot be recorded errors, and the documented
+# manual step (`giraffe report RUN_DIR`) recovers it.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_folder_the_server_never_adopts_reads_given_up(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "recover_evidence", lambda *a, **k: pytest.fail("never adopted, never rebuilt"))
+    directory = interrupted(tmp_path)
+    directory = directory.rename(tmp_path / "saved-copy")
+    given = {"state": "given_up", "attempts": 0, "max_attempts": 5, "retry_at": None}
+    async with served(tmp_path) as (_, client):
+        detail = await surfaces(client, "saved-copy")
+        assert detail["recovery"] == given
+        keep = await client.post("/api/runs/saved-copy/keep", json={"keep": False})
+    assert keep.status_code == 409 and "giraffe report" in keep.json()["detail"]
+    assert "released_evidence" not in meta_of(directory)
+    with pytest.raises(ValueError):
+        set_kept(directory, False)
+    assert runs_list(tmp_path, capsys)["recovery"] == given
+    assert main(["report", str(directory), "--summary-md", str(tmp_path / "summary.md")]) == 0
+    assert isinstance(storage.report_facts(directory / "report.json"), storage.ReportFacts)
+    assert runs_list(tmp_path, capsys)["recovery"] == NONE
+
+
+# A: a journal that cannot be read settles by one rule, whether or not its probe is cached:
+# each sweep's failed read counts as an attempt, backing off, then given_up at the cap.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("warm", [False, True])
+async def test_unreadable_journal_settles_at_the_cap(tmp_path, monkeypatch, restore_modes, warm):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path)
+    storage._journal_probes.clear()
+    if warm:
+        assert storage.journal_intact(directory)  # a listing probed it while it was readable
+    (directory / "evidence.jsonl").chmod(0)
+    with pytest.raises(storage.JournalUnreadableError):
+        storage.journal_intact(directory)  # opened every call, never answered from the cache
+    seen = []
+    for attempt in range(1, states.RECOVERY_MAX_ATTEMPTS + 2):
+        async with served(tmp_path) as (_, client):
+            detail = await surfaces(client)
+        seen.append((detail["recovery"]["state"], detail["recovery"]["attempts"]))
+        update_metadata(directory, {"recovery_retry_at": 1.0})  # the backoff elapsed
+    assert seen == [("retrying", n) for n in range(1, 5)] + [("given_up", 5)] * 2, seen
+    meta = meta_of(directory)
+    assert meta["state"] == states.RUN_ERROR and meta["error_kind"] == states.ERROR_KIND_RECOVERY_FAILED
+    assert (directory / "evidence.jsonl").exists()
+    assert storage.storage_summary(tmp_path, limits={})["runs"][0]["protected"] is True  # I1: J unknown
+
+
+# F4: a report that owns the evidence, or a release of the current version, overrides an
+# unreadable journal for protection.
+@pytest.mark.parametrize("case", ["released", "valid_report"])
+def test_owning_report_or_release_overrides_unreadable_journal(tmp_path, restore_modes, case):
+    directory = interrupted(tmp_path)
+    if case == "released":
+        set_kept(directory, False)
+    else:
+        (directory / "report.json").write_bytes(_report_bytes("valid"))
+    (directory / "evidence.jsonl").chmod(0)
+    row = storage.storage_summary(tmp_path, limits={})["runs"][0]
+    assert row["protected"] is False and row["recovery"] == NONE
+    assert storage.apply_cleanup(tmp_path, ["saved"], keep_latest=0)["deleted"] == ["saved"]
+
+
+# B/F2: the token covers attempts and retry_at. A second server sharing the runs directory
+# that records this journal version's failure first leaves this sweep's failure uncounted.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_concurrent_sweeper_never_double_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path)
+    retry_at = time.time() + 30
+
+    def other_sweeper_then_fail(path, *args, **kwargs):
+        update_metadata(path, {"recovery_attempts": 1, "recovery_retry_at": retry_at,
+                               "error_kind": states.ERROR_KIND_RECOVERY_FAILED, "error_id": "other001",
+                               "error": "Recovery failed: OSError (attempt 1/5). [error other001]"})
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(web, "recover_evidence", other_sweeper_then_fail)
+    async with served(tmp_path):
+        pass
+    meta = meta_of(directory)
+    assert storage.recovery_attempts(meta) == 1 and meta["recovery_retry_at"] == retry_at
+    assert meta["error_id"] == "other001"
+
+
+# B/F3: when the act-time check itself cannot read, the selection does not hold: nothing is
+# written and nothing is counted.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_check_that_cannot_read_writes_and_counts_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path)
+    armed = {"on": False}
+    real_projection, real_recover = storage.run_recovery, web.recover_evidence
+
+    def projection(*args, **kwargs):
+        if armed["on"]:
+            armed["on"] = False
+            raise OSError(errno.EIO, "Input/output error")  # e.g. a stat inside the publish check
+        return real_projection(*args, **kwargs)
+
+    def recover(*args, **kwargs):
+        armed["on"] = True  # the next check is the publish's
+        return real_recover(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "run_recovery", projection)
+    monkeypatch.setattr(web, "recover_evidence", recover)
+    async with served(tmp_path):
+        pass
+    meta = meta_of(directory)
+    assert storage.recovery_attempts(meta) == 0 and "error_kind" not in meta, meta
+    assert not (directory / "report.json").exists() and (directory / "evidence.jsonl").exists()
+
+
+# B/F3: the same when the check as a whole raises (any OSError it lets escape).
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_check_that_raises_counts_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path)
+    real = storage.selection_holds
+    calls = {"n": 0}
+
+    def flaky(selection):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError(errno.EIO, "Input/output error")  # the publish's check
+        return real(selection)
+
+    monkeypatch.setattr(storage, "selection_holds", flaky)
+    async with served(tmp_path):
+        pass
+    assert calls["n"] >= 1 and storage.recovery_attempts(meta_of(directory)) == 0
+    assert not (directory / "report.json").exists() and (directory / "evidence.jsonl").exists()
+
+
+# B: a derived commit re-establishes the report it was computed from under the run lock.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_saved_report_commit_backs_off_when_the_report_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    directory = interrupted(tmp_path, attempts=2)
+    (directory / "report.json").write_bytes(_report_bytes("valid"))
+    (directory / "summary.json").write_text(json.dumps({"error": "summary text"}))
+    real = storage.validated_report_identity
+
+    def corrupt_meanwhile(path, facts):
+        identity = real(path, facts)
+        Path(path).write_text("{")  # after the sweep read it, before its commit
+        return identity
+
+    monkeypatch.setattr(web, "validated_report_identity", corrupt_meanwhile)
+    async with served(tmp_path):
+        pass
+    meta = meta_of(directory)
+    assert storage.recovery_attempts(meta) == 2 and "report_identity" not in meta, meta
+    assert (directory / "summary.json").exists()
+
+
+# D: a report.json Giraffe wrote or validated, unchanged since, is never parsed again by
+# listing, storage or cleanup, in any later process.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_listing_trusts_a_validated_report_without_parsing(tmp_path, monkeypatch, capsys):
+    from giraffe import models
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    for index in range(3):
+        directory = tmp_path / f"run{index}"
+        journal(directory, {"state": states.RUN_COMPLETED, "finished_at": "2000-01-01T00:00:01Z"})
+        (directory / "report.json").write_bytes(_report_bytes("valid"))  # not written by Giraffe
+    calls = []
+    original = models.RunReport.model_validate_json
+    monkeypatch.setattr(models.RunReport, "model_validate_json",
+                        lambda text, *a, **k: calls.append(1) or original(text, *a, **k))
+
+    def parses(command):
+        storage.report_facts.cache_clear()  # a fresh process
+        calls.clear()
+        capsys.readouterr()
+        json_output = [] if command[0] == "cleanup" else ["--output-format", "json"]
+        assert main([*command, "--runs-dir", str(tmp_path), *json_output]) == 0
+        capsys.readouterr()
+        return len(calls)
+
+    assert parses(["runs", "list"]) == 3  # no recorded identity: parsed
+    storage.report_facts.cache_clear()
+    async with served(tmp_path):
+        pass  # the sweep validates each report and records its identity
+    for command in (["runs", "list"], ["storage"], ["cleanup", "--older-than", "0"]):
+        assert parses(command) == 0, command
+    (tmp_path / "run0" / "report.json").write_text("{")
+    assert parses(["runs", "list"]) == 1  # a changed report is parsed again
+    rows = {row["id"]: row for row in storage.storage_summary(tmp_path, limits={})["runs"]}
+    assert rows["run0"]["protected"] is True and rows["run1"]["protected"] is False
+
+
+@pytest.mark.realtime(reason="real CLI runs against a FakeEndpoint HTTP server thread")
+def test_cli_run_records_report_identity_so_listings_never_parse(tmp_path, monkeypatch, capsys):
+    """A finished CLI run records the identity of its report.json in its final .web.json write,
+    so a fresh `runs list` / `storage` / `cleanup` never parses it, even beside a kept journal
+    (scale-down runs keep it)."""
+    from giraffe import models
+    from tests.fake_endpoint import FakeEndpoint
+
+    with FakeEndpoint() as endpoint:
+        for index in range(3):
+            directory = tmp_path / f"run{index}"
+            assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--output", str(directory)]) == 0
+            assert meta_of(directory)["report_identity"] == storage.report_identity(directory / "report.json")
+            kept = tmp_path / f"journal{index}"
+            journal(kept, {})
+            (directory / "evidence.jsonl").write_bytes((kept / "evidence.jsonl").read_bytes())
+    capsys.readouterr()
+    calls = []
+    original = models.RunReport.model_validate_json
+    monkeypatch.setattr(models.RunReport, "model_validate_json",
+                        lambda text, *a, **k: calls.append(1) or original(text, *a, **k))
+    for command in (["runs", "list", "--output-format", "json"], ["storage", "--output-format", "json"],
+                    ["cleanup", "--older-than", "0"]):
+        storage.report_facts.cache_clear()  # a fresh process
+        calls.clear()
+        assert main([*command, "--runs-dir", str(tmp_path)]) == 0
+        capsys.readouterr()
+        assert calls == [], command
+
+
+def test_recorded_identity_never_makes_an_unreadable_report_owner(tmp_path):
+    directory = tmp_path / "saved"
+    journal(directory, {"state": states.RUN_COMPLETED, "finished_at": "2000-01-01T00:00:01Z"})
+    (directory / "report.json").write_bytes(_report_bytes("valid"))
+    update_metadata(directory, {"report_identity": storage.report_identity(directory / "report.json")})
+    storage.report_facts.cache_clear()
+    assert storage.report_ownership(directory, meta=meta_of(directory)) == storage.REPORT_OWNS
+    (directory / "report.json").chmod(0)  # unreadable now: unknown even with a matching identity
+    try:
+        assert storage.report_ownership(directory, meta=meta_of(directory)) == storage.REPORT_UNKNOWN
+    finally:
+        (directory / "report.json").chmod(0o600)
+
+
+# C2: polls of a terminal in-memory feed with an unchanged report never parse it.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("retained", [False, True])
+async def test_terminal_feed_polls_never_parse_an_unchanged_report(tmp_path, monkeypatch, retained):
+    from giraffe import models
+    from tests.test_web import finished, start, successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    monkeypatch.setattr(web, "_REPORT_CACHE_BYTES", 0)
+    source = interrupted(tmp_path / "source")
+    async with served(tmp_path / "runs") as (_, client):
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        if retained:
+            (tmp_path / "runs" / identifier / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+        await client.get(f"/api/runs/{identifier}/events")  # warm
+        calls = []
+        original = models.RunReport.model_validate_json
+        monkeypatch.setattr(models.RunReport, "model_validate_json",
+                            lambda data, *a, **k: calls.append(1) or original(data, *a, **k))
+        for _ in range(5):
+            assert (await client.get(f"/api/runs/{identifier}/events")).json()["state"] == "completed"
+        assert calls == []
+
+
+async def _completed_feed_with_journal(tmp_path, client):
+    from tests.test_web import finished, start
+
+    source = interrupted(tmp_path / "source")
+    identifier = await start(client)
+    assert (await finished(client, identifier))["state"] == "completed"
+    directory = tmp_path / "runs" / identifier
+    (directory / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+    return identifier, directory
+
+
+# C (I7): report.json changes inside a paused poll's read. The poll answers one consistent
+# (state, recovery) pair, the newer one, never a mix and never the superseded read.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_events_poll_answers_one_snapshot_when_files_change_mid_read(tmp_path, monkeypatch):
+    from tests.test_web import successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    async with served(tmp_path / "runs") as (_, client):
+        identifier, directory = await _completed_feed_with_journal(tmp_path, client)
+        assert (await client.get(f"/api/runs/{identifier}/events")).json()["recovery"] == NONE
+        real = web.run_wire.run_detail
+        changed = {"done": False}
+
+        def read_then_change(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if kwargs.get("listing") and not changed["done"]:
+                changed["done"] = True
+                (directory / "report.json").write_text('{"run_id": "trunc')  # after this read
+            return result
+
+        monkeypatch.setattr(web.run_wire, "run_detail", read_then_change)
+        events = (await client.get(f"/api/runs/{identifier}/events")).json()
+        monkeypatch.setattr(web.run_wire, "run_detail", real)
+        detail = (await client.get(f"/api/runs/{identifier}")).json()
+    assert changed["done"] and detail["recovery"]["state"] == "given_up"
+    assert (events["state"], events["recovery"]) == (detail["state"], detail["recovery"])
+    assert events["recoverable"] is False and events["terminal"] is True
+
+
+# C (I7): when no read is stable (the files keep changing), the poll answers the last read's
+# pair from one snapshot and stores nothing; never NO_RECOVERY by default.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_events_poll_under_constant_churn_answers_the_last_read(tmp_path, monkeypatch):
+    from tests.test_web import successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    async with served(tmp_path / "runs") as (_, client):
+        identifier, directory = await _completed_feed_with_journal(tmp_path, client)
+        (directory / "report.json").write_text('{"run_id": "trunc')
+        detail = (await client.get(f"/api/runs/{identifier}")).json()
+        assert detail["recovery"]["state"] == "given_up"
+        real = web._file_revision
+        counter = {"n": 0}
+
+        def churn(path):
+            value = real(path)
+            if path.name == "report.json":
+                counter["n"] += 1
+                return (*value[:3], counter["n"])
+            return value
+
+        monkeypatch.setattr(web, "_file_revision", churn)
+        events = (await client.get(f"/api/runs/{identifier}/events")).json()
+        assert counter["n"] >= 6  # three unstable reads
+    assert (events["state"], events["recovery"]) == (detail["state"], detail["recovery"])
