@@ -1,6 +1,7 @@
 """Normal exports must shrink without changing measured or retained evidence."""
 
 import json
+import time
 import shutil
 
 from fastapi.testclient import TestClient
@@ -52,7 +53,8 @@ def test_footprint_round_trip_preserves_models_api_and_failure_evidence(tmp_path
         assert "comparison_summary" not in raw
         assert "comparison_summary" not in expected.model_dump(mode="json")
         assert {k: v for k, v in new.items()
-                if k not in {"requests", "request_counts", "requests_compact", "comparison_summary"}} == expected.model_dump(mode="json", exclude={"requests"})
+                if k not in {"requests", "request_counts", "requests_compact", "comparison_summary",
+                             "scenario_measurements"}} == expected.model_dump(mode="json", exclude={"requests"})
         for record in expected.requests:
             evidence = client.get(f"/api/runs/saved/requests/{record.id}")
             assert evidence.status_code == 200
@@ -64,32 +66,23 @@ def test_footprint_round_trip_preserves_models_api_and_failure_evidence(tmp_path
         assert "comparison_summary" not in exported
         html = client.get("/api/runs/saved/report.html")
         assert html.status_code == 200 and "attachment" in html.headers["content-disposition"]
-        assert html.content == client.get("/api/runs/legacy/report.html").content
+        from tests.test_report_export import page_payload
+        legacy_page = client.get("/api/runs/legacy/report.html").text
+        assert page_payload(html.text)["detail"]["report"] == page_payload(legacy_page)["detail"]["report"]
+    assert not (directory / "report.html").exists()  # A download never writes the run folder.
     assert (directory / "report.json").read_bytes() == saved_bytes
     assert (legacy / "report.json").read_bytes() == legacy_json
     assert report.model_dump_json() == original and expected.model_dump_json() == expected_json
     assert load_report(directory) == _report(directory / "report.json") == expected
-    assert not (directory / "report.html").exists()
 
 
-def test_cli_html_is_explicit_and_foreign_companion_html_is_refused(tmp_path, capsys):
+def test_cli_report_html_writes_the_export_where_asked(tmp_path, capsys):
     directory = tmp_path / "run"
     write_report(synthetic_report(10, 100, "failures"), directory)
-    assert not (directory / "report.html").exists()
-    (directory / "report.html").write_text("stale")
-    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
-        assert "stale" not in client.get("/api/runs/run/report.html").text
     output = tmp_path / "export.html"
     assert main(["report", str(directory), "--html", "--output", str(output)]) == 0
-    assert "<strong>Answer correctness</strong>" in output.read_text()
-    # A file at the companion path that is not Giraffe HTML is never overwritten.
-    assert main(["report", str(directory), "--html"]) == 4
-    assert "exists and is not a Giraffe HTML report" in capsys.readouterr().err
-    assert (directory / "report.html").read_text() == "stale"
-    (directory / "report.html").unlink()
+    assert 'id="giraffe-report"' in output.read_text() and not (directory / "report.html").exists()
     assert main(["report", str(directory), "--html"]) == 0
-    assert output.read_bytes() == (directory / "report.html").read_bytes()
-    assert main(["report", str(directory), "--html"]) == 0  # its own Giraffe HTML is regenerated
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -135,9 +128,9 @@ def test_automatic_cleanup_reuses_protections_and_records_exact_ids(tmp_path):
 
 def test_json_limit_measures_deduplicated_bytes(tmp_path):
     report = synthetic_report(60, 100, "all", input_size=4096, input_cases=2)
-    path, _ = write_report(report, tmp_path, max_run_storage=0)
+    path = write_report(report, tmp_path, max_run_storage=0)
     limit = path.stat().st_size + 200
-    path, _ = write_report(report, tmp_path, max_run_storage=limit)
+    path = write_report(report, tmp_path, max_run_storage=limit)
     assert path.stat().st_size <= limit
     assert load_report(path).manifest["storage"]["response_bodies_omitted"] == 0
     assert all(row.output for row in load_report(path).requests)
@@ -158,18 +151,24 @@ def test_web_automatic_cleanup_is_logged_and_policy_is_visible(tmp_path, monkeyp
         assert client.get("/api/storage").json()["auto_cleanup"] == policy
         identifier = client.post("/api/runs", json={"config": config()}).json()["id"]
         detail = completed(client, identifier)
+        # Cleanup runs after report.html is written, so the page counts toward storage.
+        for _ in range(500):
+            if detail.get("auto_cleanup"):
+                break
+            time.sleep(0.02)
+            detail = client.get(f"/api/runs/{identifier}").json()
+        assert (tmp_path / identifier / "report.html").is_file()
         assert detail["auto_cleanup"]["deleted"] == ["old"]
         assert client.get("/api/storage").json()["last_auto_cleanup"]["deleted"] == ["old"]
     metadata = json.loads((tmp_path / identifier / ".web.json").read_text())
     assert metadata["auto_cleanup"]["deleted"] == ["old"]
     assert metadata["auto_cleanup_policy"] == policy
-    assert not (tmp_path / identifier / "report.html").exists()
     with TestClient(create_app(tmp_path, auto_cleanup=policy), base_url="http://127.0.0.1:8787") as client:
         assert client.get("/api/storage").json()["last_auto_cleanup"]["deleted"] == ["old"]
 
 
 @pytest.mark.parametrize("html", [False, True])
-def test_cli_automatic_cleanup_and_explicit_html(tmp_path, monkeypatch, capsys, html, local_tokenizer):
+def test_cli_automatic_cleanup_with_and_without_html(tmp_path, monkeypatch, capsys, html, local_tokenizer):
     from tests.test_storage_cli_regressions import report, run_arguments
 
     write_report(synthetic_report(2, 10, "none"), tmp_path / "old")
@@ -180,12 +179,12 @@ def test_cli_automatic_cleanup_and_explicit_html(tmp_path, monkeypatch, capsys, 
     monkeypatch.setattr("giraffe.cli._run", runner)
     directory = tmp_path / "trigger"
     arguments = run_arguments(directory) + ["--runs-dir", str(tmp_path), "--auto-cleanup-older-than", "0"]
-    if html:
-        arguments += ["--html"]
+    if not html:
+        arguments += ["--no-html"]
     assert main(arguments) == 0
+    assert (directory / "report.html").exists() is html
     result = json.loads(capsys.readouterr().out)
     assert result["auto_cleanup"]["deleted"] == ["old"]
-    assert (directory / "report.html").is_file() is html
     metadata = json.loads((directory / ".web.json").read_text())
     assert metadata["auto_cleanup"]["deleted"] == ["old"]
     assert main(["storage", "--runs-dir", str(tmp_path), "--auto-cleanup-keep-latest", "5",
@@ -197,7 +196,7 @@ def test_input_table_streams_past_metadata_value_limit(tmp_path, monkeypatch):
     from validation_suite.scenarios import RESOURCE_POLICY
 
     report = synthetic_report(60, 10, "none", input_size=2048, input_cases=60)
-    path, _ = write_report(report, tmp_path)
+    path = write_report(report, tmp_path)
     # The table exceeds 64 keys and the per-metadata-value bound, but no entry does.
     monkeypatch.setitem(RESOURCE_POLICY["product_report_decoder"], "metadata_value_bytes", 10000)
     raw = json.loads(path.read_text())
@@ -214,7 +213,7 @@ def test_input_table_streams_past_metadata_value_limit(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("fault", ["unknown_version", "missing_input", "ambiguous_input", "invalid_requests"])
 def test_invalid_input_references_fail_loaders(tmp_path, fault):
-    path, _ = write_report(synthetic_report(2, 10, "all"), tmp_path)
+    path = write_report(synthetic_report(2, 10, "all"), tmp_path)
     raw = json.loads(path.read_text())
     if fault == "unknown_version":
         raw["report_format"] = 3
@@ -238,7 +237,7 @@ def test_tool_input_deduplication_follows_retention(tmp_path, retention):
         record.tool_conversation = {"final_content": "private", "calls": [{"result": "private"}]}
         record.evaluation.messages = [{"role": "user", "content": "café 🦒"},
                                       {"role": "tool", "content": "private", "tool_call_id": "exact"}]
-    path, _ = write_report(report, tmp_path, max_run_storage=0)
+    path = write_report(report, tmp_path, max_run_storage=0)
     expected = _retained(report)
     _storage_limited(expected, 0)
     assert load_report(path) == expected
@@ -266,7 +265,7 @@ def test_synthetic_thousand_default_performance_is_persisted_without_series(tmp_
     from giraffe.reporting import _json_size, _report_json_chunks
 
     report = synthetic_report_1000()
-    path, _ = write_report(report, tmp_path / "synthetic")
+    path = write_report(report, tmp_path / "synthetic")
     raw = json.loads(path.read_text())
     performance = raw["performance"]
 
@@ -303,7 +302,7 @@ def test_synthetic_thousand_default_performance_is_persisted_without_series(tmp_
     # Snapshot bytes count toward the existing per-run cap. This fixture has no
     # response bodies to trim, so a cap below its metadata size must be reported
     # as exceeded while all request evidence remains available.
-    limited_path, _ = write_report(report, tmp_path / "limited", max_run_storage=baseline_size)
+    limited_path = write_report(report, tmp_path / "limited", max_run_storage=baseline_size)
     limited = load_report(limited_path)
     assert limited.manifest["storage"]["limit_bytes"] == baseline_size
     assert limited.manifest["storage"]["limit_exceeded"] is True

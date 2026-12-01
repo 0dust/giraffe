@@ -6,7 +6,8 @@ from pathlib import Path
 import tempfile
 
 from giraffe.models import CheckResult, EvaluationEvidence, RequestRecord, RunConfig, RunReport, Target
-from giraffe.reporting import _atomic_write, _render, _retained, _storage_limited, write_report
+from giraffe.report_html import write_report_html
+from giraffe.reporting import _atomic_write, _retained, _storage_limited, write_report
 
 
 def synthetic_report(requests, body_size, retention, input_size=2048, input_cases=10):
@@ -31,16 +32,19 @@ def synthetic_report(requests, body_size, retention, input_size=2048, input_case
 
 
 def previous_artifacts(report):
-    """Previous disk format: defaults, repeated inputs, pretty JSON and automatic HTML."""
+    """Previous disk format: defaults, repeated inputs, pretty JSON, plus the HTML page."""
     retained = _retained(report)
     _storage_limited(retained, 0)
-    return retained.model_dump_json(indent=2).encode("utf-8"), _render(retained).encode("utf-8")
+    data = retained.model_dump_json(indent=2).encode("utf-8")
+    with tempfile.TemporaryDirectory(prefix="giraffe-storage-measure-") as temporary:
+        (Path(temporary) / "report.json").write_bytes(data)
+        page = write_report_html(Path(temporary)).path.read_bytes()
+    return data, page
 
 
 def measure(report, directory):
     old_json, old_html = previous_artifacts(report)
-    path, html = write_report(report, directory, max_run_storage=0)
-    assert html is None
+    path = write_report(report, directory, max_run_storage=0)
     lifecycle = {"id": report.run_id, "state": "completed", "run_id": report.run_id,
                  "started_at": report.started_at, "finished_at": report.finished_at}
     old_web = len((json.dumps(lifecycle, indent=2) + "\n").encode("utf-8"))

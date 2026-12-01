@@ -336,6 +336,11 @@ def _elapsed_column(seconds: float) -> str:
     return f"{seconds:.2f}s" if seconds < 10 else elapsed(seconds)
 
 
+def progress_line(seconds: float, text: str) -> str:
+    """One stage line: the time since the run started, then the stage."""
+    return f"{_elapsed_column(seconds):>{ProgressLines.TIME_WIDTH}}  {text}"
+
+
 class ProgressLines:
     """Elapsed time, then the stage, once per condition a target starts; a heartbeat while it keeps going.
 
@@ -362,7 +367,7 @@ class ProgressLines:
         self.started = False
 
     def _line(self, seconds: float, text: str) -> None:
-        self.console.write([f"{_elapsed_column(seconds):>{self.TIME_WIDTH}}  {text}"], separate=not self.started)
+        self.console.write([progress_line(seconds, text)], separate=not self.started)
         self.started = True
 
     def _where(self, target: str) -> str:

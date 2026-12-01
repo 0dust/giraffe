@@ -264,7 +264,7 @@ async def test_events_poll_paused_across_recovery_stays_consistent(tmp_path, cli
                 meta = json.loads((directory / ".web.json").read_text())
                 recovered = recover_evidence(directory, meta)
                 assert recovered is not None
-                write(recovered, directory, html=False, preserve_evidence=True)
+                write(recovered, directory, preserve_evidence=True)
                 meta.update(runner.finished_fields(runner.cause_of(recovered), recovered.abort_reason))
                 write_metadata(directory, meta)
 
@@ -413,7 +413,7 @@ async def test_events_poll_paused_after_report_lookup_across_journal_removal(tmp
                 recovered = recover_evidence(directory, meta)
                 assert recovered is not None
                 # Standard web recovery writes report.json and removes evidence.jsonl.
-                write(recovered, directory, html=False)
+                write(recovered, directory)
                 assert report_path.is_file() and not journal_path.exists()
                 meta.update(runner.finished_fields(runner.cause_of(recovered), recovered.abort_reason))
                 write_metadata(directory, meta)

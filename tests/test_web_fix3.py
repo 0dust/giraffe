@@ -18,7 +18,7 @@ pytestmark = pytest.mark.usefixtures('local_tokenizer')
 def save_report(root, count=1):
     value = report(RunConfig.model_validate(config()))
     value.requests = [value.requests[0].model_copy(update={'id': str(index)}) for index in range(count)]
-    path, _ = write_report(value, root / 'saved')
+    path = write_report(value, root / 'saved')
     return path
 
 

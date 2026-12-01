@@ -349,7 +349,6 @@ def test_attribution_selection_is_independent_and_uses_existing_planning():
 
 @pytest.mark.usefixtures("local_tokenizer")
 async def test_complete_runner_reports_and_exports_safe_identity_samples(monkeypatch, tmp_path, capsys):
-    from giraffe.cli import _print_result
     from giraffe.reporting import reproduction_export, write_report, compare_baseline
     cfg, report, check, requests, reads = await exercise(monkeypatch, full=True)
     assert check.status == "pass" and len(requests) == 2
@@ -359,16 +358,19 @@ async def test_complete_runner_reports_and_exports_safe_identity_samples(monkeyp
     performance = build_performance(report)
     assert not performance["targets"][0]["request_series"]
     assert not _groups(report.requests, "proxy")
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, directory=tmp_path)
     exported = reproduction_export(report)
     assert exported["gateway_attribution"]["proxy"]["matched_requests"] == 2
     assert exported["config"]["targets"][0]["test_identities"]["alice"]["api_key_env"] == "ALICE"
     assert RunConfig.model_validate(exported["config"]).gateway_attribution == cfg.gateway_attribution
-    _print_result(report, json_path, html_path, {})
     cli = capsys.readouterr().out
     assert "alice" in cli and "matched" in cli
-    assert "alice" in html_path.read_text()
-    for text in (json_path.read_text(), html_path.read_text(), json.dumps(exported), cli):
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(tmp_path)
+    for text in (json_path.read_text(), export_text(tmp_path), json.dumps(exported), cli):
         assert "secret-" not in text
     altered = report.model_copy(deep=True)
     altered.manifest["config"]["targets"][0]["test_identities"]["alice"]["api_key_env"] = "NEW_ALICE"

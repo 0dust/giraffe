@@ -7,7 +7,7 @@ import shlex
 from giraffe.models import RunConfig, RunReport
 
 
-def _delimiter(label: str, payload: str) -> str:
+def heredoc_delimiter(label: str, payload: str) -> str:
     """Keep data from ever closing its own quoted here-document."""
     base = f"GIRAFFE_{label}_EOF"
     delimiter = base
@@ -44,12 +44,12 @@ def cli_command(
         command = "giraffe cold-start --restart=" + shlex.quote(target.name)
     command += " --config - --output-format json"
     config_json = config.model_dump_json(indent=2)
-    config_delimiter = _delimiter("CONFIG", config_json)
+    config_delimiter = heredoc_delimiter("CONFIG", config_json)
     if baseline is None:
         return f"{command} <<'{config_delimiter}'\n{config_json}\n{config_delimiter}\n"
 
     baseline_json = baseline.model_dump_json(indent=2)
-    baseline_delimiter = _delimiter("BASELINE", baseline_json)
+    baseline_delimiter = heredoc_delimiter("BASELINE", baseline_json)
     return (
         "(\n"
         '  giraffe_baseline=$(mktemp "${TMPDIR:-/tmp}/giraffe-baseline.XXXXXX") || exit 1\n'

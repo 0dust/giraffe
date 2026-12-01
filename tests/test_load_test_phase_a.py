@@ -28,7 +28,6 @@ from giraffe.models import (
 )
 from giraffe.planning import request_plan
 from giraffe.runner import _Run, _checks
-from giraffe.reporting import _load_test_html
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -660,12 +659,6 @@ async def test_html_report_data_and_measure_only_has_no_accepted_capacity():
     await execute(run, c.targets[0], client)
     check = result(run, c.targets[0])
     assert check.id == "load" and not check.metrics["highest_accepted"]
-    html = _load_test_html(check.metrics)
-    assert (
-        "local drops" in html
-        and "aggregate output tokens/sec" in html
-        and "endpoint-reported" in html
-    )
 
 
 def test_virtual_clock_run_suite_uses_unified_load_and_preserves_accounting(monkeypatch):
@@ -1000,7 +993,6 @@ async def test_concurrent_window_extends_until_minimum_requests_start(minimum, e
         assert any(note in (row.get("reason") or "") for row in saved.conditions)
         _print_result(saved, tmp_path / "report.json", None, {})
         assert note in " ".join(capsys.readouterr().out.split())
-        assert note in _load_test_html(obs)
         sending, drain = run.observations["local"]["schedule_transitions"]
         assert sending["end_ms"] == point["sending_end_ms"] == drain["start_ms"]
         assert sending["end_ms"] == pytest.approx(max(r.dispatch_ms for r in run.records), abs=2)

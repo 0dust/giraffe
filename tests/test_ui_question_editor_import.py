@@ -107,7 +107,7 @@ def test_sample_downloads_use_only_fixed_content_and_release_the_object_url():
     browser_logic(r'''
 const before=JSON.stringify(config),downloads=[],released=[];
 Blob=class {constructor(parts,options){this.parts=parts;this.type=options.type;}};
-URL={createObjectURL:blob=>{downloads.push({blob});return 'blob:sample';},revokeObjectURL:url=>released.push(url)};
+globalThis.URL={createObjectURL:blob=>{downloads.push({blob});return 'blob:sample';},revokeObjectURL:url=>released.push(url)};
 document.createElement=tag=>{assert.equal(tag,'a');return {click(){Object.assign(downloads.at(-1),{name:this.download,url:this.href});}};};setTimeout=fn=>fn();
 downloadDatasetSample('csv');downloadDatasetSample('json');downloadDatasetSample('unknown');
 assert.equal(downloads.length,2);assert.equal(released.length,2);

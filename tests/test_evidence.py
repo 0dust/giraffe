@@ -92,7 +92,7 @@ def test_evidence_applies_retention_and_snapshots_pre_judging_record(tmp_path, r
     assert report.requests[0].score is None
     assert report.requests[0].output == expected
     assert (tmp_path / "evidence.jsonl").stat().st_mode & 0o777 == 0o600
-    saved, _ = write_report(report, tmp_path)
+    saved = write_report(report, tmp_path)
     assert RunReport.model_validate_json(saved.read_bytes()).requests[0].refused is True
 
 
@@ -374,7 +374,7 @@ def test_heartbeat_close_is_bounded_when_metadata_write_stalls(tmp_path, monkeyp
     write_metadata(tmp_path, {"state": "running"})
     entered, release = threading.Event(), threading.Event()
 
-    def held(*args):
+    def held(*args, **kwargs):
         entered.set()
         release.wait()
 

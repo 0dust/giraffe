@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import contextlib
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -24,8 +25,8 @@ from typing import Any
 from pydantic import ValidationError
 
 from . import states
-from .caps import (MAX_HTML_PREVIEW_CHARS, MAX_HTML_JSON_PREVIEW_CHARS,
-                   DEFAULT_HTML_REQUEST_DETAILS, MAX_FAILURE_SUMMARY_TITLE_CHARS,
+from .caps import (MAX_HTML_PREVIEW_CHARS, MAX_HTML_JSON_PREVIEW_CHARS, DEFAULT_HTML_REQUEST_DETAILS,
+                   MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import deployment_diff, safe_config, sanitize
 from .display_format import number as _format_number
@@ -39,7 +40,7 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import DEFAULT_LIMITS, format_size, fsync_directory, update_metadata, write_metadata
+from .storage import DEFAULT_LIMITS, format_size, fsync_directory, run_folder_lock, update_metadata, write_metadata
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 
@@ -1287,49 +1288,6 @@ def _compare_load_tests(
         result["reason"] += " No accepted baseline level can be assessed."
     return result
 
-
-
-def _load_group_notes_html(group):
-    notes = []
-    qualification = group.get("input_qualification")
-    if qualification:
-        notes.append("Input shape qualification: " + str(qualification.get("in_class", 0))
-                     + " / " + str(qualification.get("known_valid", 0))
-                     + " known-length valid responses in " + str(qualification.get("size", "")).capitalize()
-                     + " class; " + str(qualification.get("out_of_class", 0))
-                     + " outside; " + str(qualification.get("unknown_valid", 0))
-                     + " unknown-length valid responses. " + str(qualification.get("reason") or "Input class exercised."))
-    notes.extend(row["note"] for row in group.get("saved_question_budgets", []) if row.get("note"))
-    coverage = group.get("coverage") or {}
-    if coverage.get("threshold_tokens") is not None and "profile_output_cap" in coverage:
-        notes.append(f"Required long-output stress coverage: {coverage['threshold_tokens']} tokens "
-                     f"({coverage['min_output_percent']:g}% of Long output cap {coverage['profile_output_cap']})")
-        notes.append("Actual sent output budgets: " + ", ".join(str(budget) for budget in coverage.get("sent_budgets", [])) + " tokens")
-    return "".join("<br>" + _e(note) for note in notes)
-
-
-def _load_test_html(metrics):
-    parts = ['<h4>Load test</h4><p>Sequential workload × traffic tests. Highest accepted values are highest tested, not absolute capacity limits. Burst overlays are separate from steady-arrival capacity.</p>']
-    for calibration in metrics.get("calibrations", []):
-        if calibration.get("reason"):
-            parts.append('<p>Local input preparation: ' + _e(calibration["reason"]) + '</p>')
-    if metrics.get("workload_source"):
-        parts.append('<p>Active workload source: '+_e(metrics["workload_source"])+'. '+_e(metrics.get("context_note", ""))+'</p>')
-    for row in metrics.get("highest_accepted", []):
-        parts.append('<p>'+_e(row['workload'])+' · '+_e(row['pattern'])+(' + bursts' if row.get('bursts') else '')+': <strong>'+_e(row['label'])+' '+_e(row['value'])+'</strong> (highest tested).</p>')
-    for point in metrics.get("points", []):
-        from giraffe.load_test import point_label
-        parts.append('<h5>'+_e(point_label(point))+' · '+_e(point.get('status','inconclusive'))+'</h5><p>'+_e(point.get('reason',''))+'</p>')
-        parts.append('<p>Observed concurrency: mean '+_e(point.get('client_mean_inflight'))+', peak '+_e(point.get('client_peak_inflight'))+', streamed evidence '+_e(point.get('server_evidenced_concurrency'))+'. Timing clock: '+_e(point.get('timing_clock','unknown'))+'.</p>')
-        parts.append('<div class="table"><table><tr><th>Request type / delivery</th><th>Completions and evidence</th><th>Timing and throughput</th></tr>')
-        for group in point.get('groups', []):
-            lengths = group.get('lengths', {})
-            parts.append('<tr><td>'+_e(load_shape_label(group['shape']))+'<br>Requested: '+_e(group.get('requested'))+' · scheduled: '+_e(group.get('scheduled'))+' · dispatched: '+_e(group.get('dispatched'))+'<br>Not sent: '+_e(group.get('not_sent'))+' (local drops '+_e(group.get('local_drops'))+', late '+_e(group.get('late_arrivals'))+', not offered '+_e(group.get('not_offered'))+')</td><td>'+_e(group.get('status'))+' · '+_e(group.get('reason'))+'<br>Valid '+_e(group.get('valid'))+' · failed '+_e(group.get('failed'))+' · timeout '+_e(group.get('timed_out'))+' · cancelled '+_e(group.get('cancelled'))+'<br>Error denominator: '+_e(group.get('error_denominator'))+'. '+_e(group.get('error_denominator_description'))+'<br>Scored '+_e(group.get('scored'))+' · correct '+_e(group.get('correct'))+' · unknown judgments '+_e(group.get('unscored'))+'<br>Actual input tokens '+_e(lengths.get('input_tokens'))+'; output tokens '+_e(lengths.get('output_tokens'))+'; unknown input/output '+_e(lengths.get('unknown_input_count'))+'/'+_e(lengths.get('unknown_output_count'))+'. '+_e(lengths.get('input_method'))+'; '+_e(lengths.get('output_method'))+_load_group_notes_html(group)+'<br>Coverage: '+_e(group.get('coverage','not required'))+'</td><td>First-answer p50/p95 ms: '+_e(group.get('first_answer_p50_ms'))+'/'+_e(group.get('first_answer_p95_ms'))+'<br>Completion p50/p95 ms: '+_e(group.get('completion_p50_ms'))+'/'+_e(group.get('completion_p95_ms'))+'<br>Longest pause ms '+_e(group.get('longest_stream_pause_ms'))+' · generation tokens/sec '+_e(group.get('generation_tokens_per_second'))+'<br>'+_e(lengths.get('generation_speed_method'))+'<br>Dispatch delay ms '+_e(group.get('dispatch_delay_ms'))+'<br>Completed requests/sec '+_e(group.get('completed_requests_per_second'))+' · aggregate output tokens/sec '+_e(group.get('aggregate_output_tokens_per_second'))+'<br>Correct work meeting limits '+_e(group.get('correct_work_meeting_limits'))+' ('+_e(group.get('correct_work_per_second'))+'/sec)<br>Window '+_e(group.get('throughput_window_seconds'))+' seconds; '+_e(group.get('completed_during_finish'))+' completions after sending stopped. '+_e(group.get('throughput_description'))+'</td></tr>')
-        parts.append('</table></div>')
-        for key,label in (('observed_mix','Observed request shares'),('interference','Short-only vs long-request comparison'),('burst_delivery','Burst delivery and actual spread'),('response_by_origin','Steady-arrival and burst response degradation')):
-            if point.get(key):
-                parts.append('<details><summary>'+label+'</summary><pre>'+_json(point[key])+'</pre></details>')
-    return ''.join(parts)
 
 
 def _user_measurements(report: RunReport, target: str) -> dict[tuple, tuple[dict, dict]]:
@@ -2976,10 +2934,6 @@ def _storage_limited(report: RunReport, limit: int) -> None:
                          "all request metadata was preserved.")
 
 
-def _e(value: Any) -> str:
-    return escape(str(value), quote=True)
-
-
 def _without_answer_excerpts(text: str) -> str:
     return re.sub(r' Expected: "(?:[^"\\]|\\.)*"; received: "(?:[^"\\]|\\.)*"\.', '', text)
 
@@ -2999,6 +2953,672 @@ def connection_summary(records: list[RequestRecord], url: str) -> str | None:
     if not errors:
         return None
     return f"Could not connect to {url} ({', '.join(dict.fromkeys(errors))}); no checks could run"
+
+
+def _multi_user_scenario_export(window: dict[str, Any]) -> dict[str, Any]:
+    result = {}
+    if evidence := window.get("recovery"):
+        result["recovery"] = {key: evidence[key] for key in
+            ("status", "qualified", "control_window_id", "sustained_window_id", "reasons") if key in evidence}
+        result["recovery"]["users"] = [{key: user[key] for key in
+            ("user_id", "profile", "status", "qualified", "slowdown", "matched_samples", "reasons", "phases",
+             "control_request_ids", "lighter_request_ids", "sustained_request_ids") if key in user}
+            for user in evidence.get("users", [])]
+    if evidence := window.get("interference"):
+        fields = ("status", "qualified", "control_window_id", "trigger", "heavy_profile", "heavy_user_ids", "reasons")
+        user_fields = ("user_id", "status", "qualified", "reasons", "matched_samples", "control_request_ids",
+            "probe_request_ids", "heavy_request_ids", "probe_heavy_request_ids", "slowdown",
+            "first_answer_change_ms", "completion_change_ms",
+            "stream_gap_change_ms", "output_tokens_change", "control_input_median_tokens", "probe_input_median_tokens",
+            "control_output_median_tokens", "probe_output_median_tokens",
+            "heavy_input_median_tokens", "heavy_output_median_tokens")
+        result["interference"] = {key: evidence[key] for key in fields if key in evidence}
+        result["interference"]["users"] = [{key: user[key] for key in user_fields if key in user}
+                                             for user in evidence.get("users", [])]
+    if evidence := window.get("cancellation"):
+        result["cancellation"] = {key: evidence[key] for key in ("status", "selected_user_id", "backend_release") if key in evidence}
+        for name in ("cancellation", "peer_continuation", "followup"):
+            item = evidence.get(name, {})
+            result["cancellation"][name] = {key: item[key] for key in ("status", "request_ids", "reasons") if key in item}
+    return result
+
+
+def _multi_user_export(data: dict[str, Any]) -> dict[str, Any]:
+    """Export user plans and compact outcomes, never prompts or response bodies."""
+    user_fields = ("user_id", "profile", "status", "reasons", "activated_ms", "ready_count",
+        "dispatched_count", "request_ids", "outcomes", "known_output_tokens", "missing_usage_count",
+        "output_tokens_per_second", "late_output_tokens", "late_missing_usage_count", "late_completed",
+        "partial_output_tokens", "partial_missing_usage_count", "cancelled_output_tokens",
+        "cancelled_missing_usage_count", "latency", "lengths", "finish_reasons", "pending_wait",
+        "coverage", "criteria", "timing_quality", "stop_reason", "conversations", "think_time_plan",
+        "cohort", "activation_seconds", "scheduled_activation_ms", "active_duration_seconds", "offer_accounting")
+    window_fields = ("id", "scenario", "population", "phase", "start_ms", "end_ms", "planned_end_ms",
+        "duration_seconds", "planned_duration_seconds", "drain_seconds", "cut_short", "reason", "drain_reason", "status", "fairness",
+        "role", "trigger", "heavy_profile", "heavy_user_ids", "control_window_id", "selected_user_id",
+        "sustained_window_id", "requests_per_second", "planned_requests_per_second", "dispatched_requests_per_second",
+        "offer_accounting", "burst_offer_accounting", "peak_in_flight", "scheduler_stalls",
+        "max_in_flight", "slot_limit_reached")
+    value = {key: data.get(key) for key in ("version", "window_policy", "settings", "population",
+                                          "status", "worst_user", "interpretation")}
+    value["windows"] = [{**{key: window.get(key) for key in window_fields}, **_multi_user_scenario_export(window),
+                         **({"offers": [{key: offer[key] for key in ("index", "user_id", "profile", "cohort", "origin",
+                             "offset_seconds", "scheduled_ms", "scheduler_lag_ms", "request_sequence", "work_sequence",
+                             "matched_work_sequence", "outcome", "offered", "dispatched", "request_id", "burst_index") if key in offer}
+                             for offer in window["offers"]]} if "offers" in window else {}),
+                         "users": [{key: user[key] for key in user_fields if key in user}
+                                   for user in window.get("users", [])]}
+                        for window in data.get("windows", [])]
+    return sanitize(value, bounded=False)
+
+
+def _comparison_load_label(point):
+    from .load_test import LOAD_TITLES
+
+    shape, pattern = point.get("shape") or point.get("workload"), point.get("pattern")
+    short_during_long = point.get("interference_mode") == "short_during_long"
+    label = ("Short request during an active long answer" if short_during_long else
+             load_shape_label(shape) if shape in SHAPES else LOAD_TITLES.get(point.get("type"), str(shape)))
+    traffic = {"constant": "constant arrivals", "poisson": "Poisson arrivals", "bursts": "bursts",
+               "interference": "short-answer comparison"}.get(pattern, str(pattern))
+    if pattern == "concurrent":
+        traffic = "maintained concurrency" + (f" {point['level']}" if point.get("level") is not None else "")
+    label += " · " + traffic
+    if point.get("rate") is not None:
+        label += f" · {point['rate']:g} requests/second"
+    if point.get("bursts") and pattern != "bursts":
+        label += " + bursts"
+    if pattern == "interference":
+        if short_during_long:
+            phase = ("Long-answer background" if point.get("role") == "long_stream" else
+                     {"baseline": "Short-only control", "probe": "During a long answer"}.get(point.get("phase")))
+        else:
+            phase = "Long-input probe" if point.get("role") == "probe" else {"baseline": "Short-only control", "probe": "During long-input probe"}.get(point.get("phase"))
+        if phase:
+            label += " · " + phase
+    return label
+
+
+def _comparison_cohort(row):
+    point = row.get("load_point")
+    if point:
+        return tuple(point.get(name) for name in
+                     ("type", "workload", "shape", "pattern", "level", "rate", "bursts", "phase", "role"))
+    return row.get("scenario")
+
+
+def _comparison_outputs(target):
+    if "observed_outputs" in target:
+        return target["observed_outputs"]
+    outputs, seen = [], set()
+    for row in target.get("comparisons", []):
+        key = row.get("check"), _comparison_cohort(row)
+        work = row.get("output_work")
+        if key not in seen and work and work.get("current") and work.get("baseline"):
+            seen.add(key)
+            observations = _output_observations(row.get("check"), row.get("scenario"), work["current"], work["baseline"])
+            if row.get("load_point"):
+                for observation in observations:
+                    observation["load_point"] = row["load_point"]
+            outputs.extend(observations)
+    return outputs
+
+
+def _baseline_verdict(row: dict[str, Any]) -> tuple[str, str]:
+    if row.get("descriptive"):
+        return "Observed result", "muted"
+    if row.get("status") == "fail":
+        return "Worse", "fail"
+    if row.get("warnings"):
+        return "Interpretation limited", "inconclusive"
+    if row.get("status") != "pass":
+        return "Not comparable", "inconclusive"
+    if row.get("acceptance_improved"):
+        return "Better", "pass"
+    interval = row.get("worsening_interval_95") or []
+    threshold = row.get("threshold")
+    if (len(interval) == 2 and interval[1] is not None and threshold is not None
+            and interval[1] <= -threshold and row.get("worsening", 0) < 0):
+        return "Better", "pass"
+    return "No material change", "muted"
+
+
+def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> list[dict[str, Any]]:
+    rows = [dict(row, _evidence_id=f"comparison-metric-{target_index}-{index}")
+            for index, row in enumerate(target.get("comparisons", []))]
+    rows.extend(dict(row, _evidence_id=f"comparison-output-{target_index}-{index}")
+                for index, row in enumerate(_comparison_outputs(target)))
+    load = target.get("load_test")
+    if load:
+        from .load_test import point_label
+
+        for point_index, point in enumerate(load.get("points", [])):
+            before, after = point.get("baseline") or {}, point.get("current") or {}
+            rows.append(dict(point, metric="Load acceptance: " + point_label(after or before),
+                             _evidence_id=f"comparison-load-{target_index}-{point_index}",
+                             baseline=point.get("baseline_acceptance", before.get("status", "Unknown")),
+                             current=point.get("current_acceptance", after.get("status", "Unknown")), check="load",
+                             baseline_samples=before.get("dispatched"), current_samples=after.get("dispatched"),
+                             sample_basis="dispatched",
+                             scenario=point_label(after or before),
+                             acceptance_improved=(point.get("acceptance_change") == states.LOAD_ACCEPTANCE_GAINED
+                                 if "acceptance_change" in point else point.get("status") == "pass"
+                                 and before.get("status") == "fail" and after.get("status") == "pass")))
+        if not load.get("points"):
+            rows.append(dict(load, metric="Tested load acceptance", baseline=None, current=None,
+                             _evidence_id=f"comparison-load-{target_index}"))
+    if not rows:
+        rows.append(dict(metric="Comparison unavailable", status="inconclusive",
+                         _evidence_id=None,
+                         reason=" ".join(target.get("reasons", []))))
+    return rows
+
+
+def _summary_measurement(row: dict[str, Any], value: Any) -> str:
+    if value is None:
+        return "Not recorded"
+    if isinstance(value, str):
+        return value.replace("_", " ").capitalize()
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return "Not recorded"
+    metric = row.get("metric", "")
+    if row.get("change_unit") == "percentage_points" or metric.endswith("_rate"):
+        return f"{value * 100:,.1f}%"
+    unit = (" ms" if metric.endswith("_ms") else
+            " tok/s" if metric.endswith("tokens_per_second") else
+            " tokens" if metric == "output_tokens" else
+            " chars" if metric == "output_chars" else
+            " req/s" if "delta_rps" in row or metric.endswith("(requests/s)") else "")
+    return f"{value:,.1f}{unit}"
+
+
+def _summary_signed(value: float) -> str:
+    rounded = Decimal(str(value)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return f"{rounded:+,f}".removesuffix(".0")
+
+
+def _summary_change(row: dict[str, Any]) -> str:
+    change = row.get("observed_change")
+    if isinstance(change, (int, float)) and math.isfinite(change):
+        unit = " percentage points" if row.get("change_unit") == "percentage_points" else "%"
+        return f"{_summary_signed(change)}{unit}"
+    delta = row.get("observed_delta")
+    if isinstance(delta, (int, float)) and math.isfinite(delta):
+        return ("+" if delta >= 0 else "") + _summary_measurement(row, delta)
+    delta = row.get("delta_rps")
+    if isinstance(delta, (int, float)) and math.isfinite(delta):
+        return f"{delta:+,.1f} req/s"
+    change = row.get("acceptance_change")
+    if change:
+        return str(change).replace("_", " ").capitalize()
+    before, after = row.get("baseline"), row.get("current")
+    metric = row.get("metric", "")
+    if metric == "attribution_outcome" or (metric == "policy_acceptance" and row.get("check") == "gateway_access"):
+        return ("Not comparable" if row.get("status") == "inconclusive" else
+                "Same outcome" if before == after else "Outcome changed")
+    if metric == "policy_acceptance":
+        if row.get("status") == "inconclusive":
+            return "Not comparable"
+        if before is None or after is None:
+            return "Not recorded"
+        return "Same qualification" if before == after else "Qualification changed"
+    if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (before, after)):
+        return "Not recorded"
+    delta = after - before
+    if delta == 0:
+        return "No change"
+    if metric.endswith("_rate"):
+        return f"{_summary_signed(delta * 100)} percentage points"
+    if before == 0:
+        unit = _summary_measurement(row, delta).partition(" ")[2]
+        return f"{_summary_signed(delta)}{' ' + unit if unit else ''} · from zero"
+    return f"{_summary_signed(delta * 100 / before)}%"
+
+
+def comparison_summary(report: RunReport) -> dict[str, Any]:
+    """Project recorded comparison evidence for the app and portable report, without rescoring it."""
+    baseline = report.baseline
+    result = {"current_acceptance": _acceptance_status(report), "comparison_status": "absent",
+              "reference": None, "reason": "No baseline selected.", "rows": [],
+              "total_rows": 0, "omitted_rows": 0}
+    if not baseline:
+        return result
+    status = baseline.get("status") or "inconclusive"
+    result.update(comparison_status=status, reference={
+        "name": baseline.get("saved_baseline_name") or baseline.get("name") or baseline.get("run_id") or "Reference",
+        "run_id": baseline.get("run_id"), "started_at": baseline.get("source_started_at"),
+        "finished_at": baseline.get("source_finished_at"),
+        "acceptance": (baseline.get("acceptance") or {}).get("baseline"),
+    })
+    reason = {"pass": "No material regression was recorded in the comparable evidence.",
+              "fail": "A material regression was recorded in the compared evidence."}.get(
+                  status, "The evidence cannot confirm or rule out a regression.")
+    result["reason"] = reason
+    labels = {"correctness_rate": "Correct answers", "valid_completion_rate": "Completed valid responses",
+              "error_rate": "Request errors", "latency_ms": "Full response time",
+              "latency_p95_ms": "Full response time · p95", "first_output_ms": "First useful output",
+              "first_output_p95_ms": "First useful output · p95", "max_stream_gap_ms": "Longest pause per response",
+              "max_stream_gap_p95_ms": "Longest pause per response · p95",
+              "output_tokens_per_second": "Output rate, including initial wait",
+              "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",
+              "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome"}
+    core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
+    rows = []
+    scope_fields = {"scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
+    # A scope names each part once, and the target only when the run has several.
+    configured = [item.get("name") for item in (report.manifest.get("config") or {}).get("targets") or []]
+    multi_target = len(set(configured) | {target.get("target") for target in baseline.get("targets", [])} - {None}) > 1
+    for target_index, target in enumerate(baseline.get("targets", [])):
+        seen = set()
+        for row in _baseline_display_rows(target, target_index=target_index):
+            fingerprint = json.dumps({name: value for name, value in row.items()
+                                      if name != "_evidence_id"}, sort_keys=True)
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            check, metric = row.get("check"), row.get("metric", "Metric")
+            scope = (row.get("scenario_label") or
+                     (_comparison_load_label(row["load_point"]) if row.get("load_point") else
+                      _condition_label(row.get("condition_id") or row.get("scenario") or check or "Run comparison",
+                                       target=target.get("target"), report=report)))
+            section = ("gateway-attribution-outcomes" if metric == "attribution_outcome" else
+                       "gateway-access-decisions" if check == "gateway_access" else
+                       "gateway-policy-outcomes" if check == "gateway_policy" and metric == "policy_acceptance" else
+                       "load-acceptance" if (row["_evidence_id"] or "").startswith("comparison-load-") else
+                       "answers" if metric in {"correctness_rate", "output_tokens", "output_chars"} else
+                       "delivery" if metric in {"valid_completion_rate", "error_rate"} else
+                       "timing" if metric in labels else "comparison")
+            row_status = row.get("status") or "inconclusive"
+            row_reason = " ".join(dict.fromkeys(filter(None, [row.get("reason"), *(
+                warning.get("message") for warning in row.get("warnings", []))])))
+            if not row_reason and metric == "Comparison unavailable":
+                row_reason = target.get("summary") or "No comparable metric evidence was recorded."
+            label = labels.get(metric, str(metric).replace("_", " ").capitalize())
+            if row.get("aggregation") == "median" and "p95" not in label:
+                label += " · median"
+            display = {"target": target.get("target"), "check": check, "metric": metric,
+                         "scope": " · ".join(dict.fromkeys(str(value) for value in
+                             (target.get("target") if multi_target else None, CHECK_NAMES.get(check, check), scope)
+                             if value)),
+                         "label": label, "baseline": _summary_measurement(row, row.get("baseline")),
+                         "current": _summary_measurement(row, row.get("current")),
+                         "change": _summary_change(row),
+                         "status": row_status,
+                         "verdict": {"Observed result": "Observed result", "Worse": "Regression detected",
+                             "Interpretation limited": "Interpretation limited", "Better": "No material regression",
+                             "No material change": "No material regression"}.get(_baseline_verdict(row)[0], "Inconclusive"),
+                         "reason": row_reason, "samples": " · ".join(
+                             (f"{side.capitalize()} {row[side + '_samples']} dispatched" if row.get("sample_basis") == "dispatched"
+                              else f"{side.capitalize()} n={row[side + '_samples']}") if row.get(side + "_samples") is not None
+                             else f"{side.capitalize()} samples not recorded" for side in ("baseline", "current")),
+                         "evidence_section": section,
+                         "evidence_id": row["_evidence_id"]}
+            changed = row.get("baseline") is not None and row.get("current") is not None and row["baseline"] != row["current"]
+            severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2}.get(row_status, 1)
+            empty = display["baseline"] == display["current"] == "Not recorded"
+            priority = (display["verdict"] == "Observed result", empty, severity, not changed,
+                        core_metrics.index(metric) if metric in core_metrics else len(core_metrics))
+            evidence = json.dumps({name: value for name, value in row.items()
+                                   if name not in scope_fields}, sort_keys=True)
+            rows.append((priority, display, evidence))
+    groups: dict[tuple, list[dict[str, Any]]] = {}
+    unique = {}
+    for priority, row, evidence in sorted(rows, key=lambda entry: entry[0]):
+        key = row["reason"], evidence
+        if key in unique:
+            representative = unique[key]
+            representative["other_scopes"] = representative.get("other_scopes", 0) + 1
+            continue
+        unique[key] = row
+        groups.setdefault(priority[:3], []).append(row)
+    selected = []
+    for candidates in groups.values():
+        representatives = {}
+        for row in candidates:
+            representatives.setdefault(row["evidence_section"], row)
+        ordered = [*representatives.values(), *(row for row in candidates
+                   if row is not representatives[row["evidence_section"]])]
+        selected.extend(ordered[:3 - len(selected)])
+        if len(selected) == 3:
+            break
+    result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - len(selected)))
+    return result
+
+
+def scenario_measurements(report: RunReport) -> list[dict[str, Any]]:
+    """Whole-run measurements per (target, scenario), in first-seen order.
+
+    Latency percentiles use valid completed requests only; failures and timeouts
+    are counted alongside them. Missing values are None.
+    """
+    groups: dict[tuple[str, str], list[RequestRecord]] = defaultdict(list)
+    for record in report.requests:
+        groups[(record.target, record.scenario)].append(record)
+    rows = []
+    for (target, scenario), records in groups.items():
+        valid = [r for r in records if r.valid and r.status == "completed"]
+        times = [r.elapsed_ms for r in valid]
+        first = [r.first_output_ms for r in valid if r.first_output_ms is not None]
+        generation = [rate for r in valid if (rate := r.generation_tokens_per_second) is not None]
+        end_to_end = [rate for r in valid if (rate := _rate(r)) is not None]
+        scored = [r for r in records if r.score is not None]
+
+        def finite(value):
+            return value if value is not None and math.isfinite(value) else None
+
+        rows.append({"target": target, "scenario": scenario,
+                     "label": _condition_label(scenario, target=target, report=report, workload=records[0].workload),
+                     "requests": len(records), "valid": len(valid),
+                     "errors": sum(r.status == "failed" for r in records),
+                     "timeouts": sum(r.status == "timeout" for r in records),
+                     "cancelled": sum(r.status == "cancelled" for r in records),
+                     "latency_p50_ms": finite(percentile(times, .5)), "latency_p95_ms": finite(percentile(times, .95)),
+                     "first_output_p50_ms": finite(percentile(first, .5)),
+                     "generation_pace_p50": finite(percentile(generation, .5)), "generation_pace_samples": len(generation),
+                     "end_to_end_p50": finite(percentile(end_to_end, .5)),
+                     "scored_correct": sum(r.score is True for r in scored), "scored": len(scored)})
+    return rows
+
+
+def _condition_label(scenario: str, *, target: str | None = None,
+                     report: RunReport | None = None, workload: dict[str, Any] | None = None) -> str:
+    from .conditions import condition_display_name
+
+    summaries = list(report.conditions or []) if report else []
+    if report:
+        summaries.extend({**row, "target": name} for name, observation in report.observations.get("targets", {}).items()
+                         for row in observation.get("conditions", []))
+    summary = next((row for row in summaries if (target is None or row.get("target", target) == target)
+                    and (row.get("condition_id") or row.get("condition", {}).get("id")) == scenario), {})
+    return condition_display_name(scenario, workload, condition=summary.get("condition"), name=summary.get("name"))
+
+
+def check_timing_violation_ids(check: CheckResult) -> set[str]:
+    violations = check.metrics.get("violations", [])
+    return {rid for rid in violations if isinstance(rid, str)} if isinstance(violations, list) else set()
+
+
+def refresh_saved_observations(report: RunReport) -> RunReport:
+    """Refresh measurement counts from the records actually retained in the report."""
+    raw_counts = report.observations.get("request_counts")
+    counts = known_request_counts(raw_counts)
+    if counts is None:
+        unavailable = unavailable_request_counts(raw_counts)
+        if unavailable is not None:
+            unavailable["saved_observations"] = sum(
+                record.scenario not in states.SETUP_PROBE_SCENARIOS for record in report.requests)
+            report.observations["request_counts"] = unavailable
+        return report
+    targets = counts["targets"]
+    for target_counts in targets.values():
+        target_counts["saved_observations"] = 0
+    saved = 0
+    for record in report.requests:
+        if record.scenario not in states.SETUP_PROBE_SCENARIOS:
+            saved += 1
+            if record.target in targets:
+                targets[record.target]["saved_observations"] += 1
+    counts["saved_observations"] = saved
+    report.observations["request_counts"] = counts
+    return report
+
+
+def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]:
+    """Format recorded inference accounting without inventing missing evidence.
+
+    ``grouped=False`` keeps plain digits (15014), the format the machine-read ``--quiet`` output keeps."""
+    format_number = _format_number if grouped else str
+    raw_counts = report.observations.get("request_counts")
+    counts = known_request_counts(raw_counts)
+    if counts is None:
+        unavailable = unavailable_request_counts(raw_counts)
+        if unavailable is None:
+            return ["Requests: not recorded for this report"]
+        saved = unavailable["saved_observations"]
+        noun = "saved observation" if saved == 1 else "saved observations"
+        return [f"Requests: counts unavailable for this recovered run · {format_number(saved)} {noun}"]
+    saved = counts["saved_observations"]
+    saved_label = "saved observation" if saved == 1 else "saved observations"
+    lines = [f"Requests: {format_number(counts['sent'])} sent · {format_number(counts['budget_counted'])} counted toward the limit"
+             f" · {format_number(counts['budget_exempt'])} exempt · {format_number(saved)} {saved_label}"]
+    if counts.get("budget_counted_unsent", 0):
+        lines[0] += f" · {format_number(counts['budget_counted_unsent'])} counted but not sent"
+    if counts.get("complete") is False:
+        lines[0] += " (recovered; may be incomplete)"
+    if counts["budget_exempt"]:
+        labels = {states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT: "connection preflight", states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS: "restart readiness probe"}
+        reasons = [f"{format_number(count)} {labels[reason]}{'s' if count != 1 else ''}"
+                   for reason, count in counts["budget_exempt_by_reason"].items() if count]
+        lines.append("Exempt: " + ", ".join(reasons))
+    return lines
+
+
+def _atomic_write_chunks(path: Path, chunks) -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=path.name + ".",
+                                         suffix=".tmp", dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            for chunk in chunks:
+                file.write(chunk)
+            file.flush()
+            os.fsync(file.fileno())
+        temporary.replace(path)
+        fsync_directory(path.parent)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _atomic_write(path: Path, contents: str) -> None:
+    if path.name == ".web.json":
+        write_metadata(path.parent, json.loads(contents))
+    else:
+        _atomic_write_chunks(path, (contents,))
+
+
+class ReportWriteError(OSError):
+    def __init__(self, error: OSError, failed_file: str, *, json_complete: bool):
+        super().__init__(error.errno, error.strerror, error.filename)
+        self.failed_file = failed_file
+        self.json_complete = json_complete
+
+
+def _write_failure_reason(error: OSError) -> str:
+    return {errno.ENOSPC: "disk full", errno.EDQUOT: "disk quota exceeded",
+            errno.EROFS: "read-only disk", errno.EACCES: "permission denied",
+            errno.EPERM: "permission denied"}.get(error.errno, "disk write error")
+
+
+def report_write_warning(error: ReportWriteError) -> str:
+    """One line for a write_report error that left report.json complete (cleanup after it failed)."""
+    return f"Report cleanup could not finish: {_write_failure_reason(error)}; report.json is complete"
+
+
+def write_comparison_report(report: RunReport, directory: Path, *, max_run_storage: int) -> None:
+    """Replace a saved report atomically without reapplying response retention.
+
+    Baseline snapshots may share the original inode. Atomic replacement preserves
+    those snapshots, and a comparison never discards existing request evidence.
+    """
+    if max_run_storage and _json_size(report) > max_run_storage:
+        raise OSError(errno.ENOSPC, "Comparison exceeds the per-run storage limit")
+    directory = Path(directory)
+    with run_folder_lock(directory):
+        _atomic_write_chunks(directory / "report.json", _report_json_chunks(report))
+        _remove_previous_page(directory)
+
+
+def _remove_previous_page(directory: Path) -> None:
+    # A previous report.html describes a different report.json; never leave it stale.
+    # Only a Giraffe page is removed: any other file there is not the run's to delete.
+    from .report_html import remove_giraffe_page
+
+    remove_giraffe_page(directory / "report.html")
+
+
+def write_report(report: RunReport, directory: Path, *, max_run_storage: int = DEFAULT_LIMITS["max_run_storage"],
+                 preserve_evidence: bool = False) -> Path:
+    """Save compact JSON. report.html is written afterwards by report_html.write_report_html."""
+    if isinstance(max_run_storage, bool) or not isinstance(max_run_storage, int) or max_run_storage < 0:
+        raise ValueError("max_run_storage must be a non-negative integer")
+    directory = Path(directory)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise ReportWriteError(error, "report.json", json_complete=False) from error
+    retained = refresh_saved_observations(_retained(report))
+    # Retention owns a separate count object; explicitly publish its saved count
+    # to the caller so CLI summaries match the report written below.
+    if "request_counts" in retained.observations:
+        from copy import deepcopy
+
+        report.observations["request_counts"] = deepcopy(retained.observations["request_counts"])
+    json_path = directory / "report.json"
+    from .latency import latency_summary
+
+    try:
+        update_metadata(directory, {"latency_summary": latency_summary(report)})
+    except Exception as error:
+        logger.exception("Could not save latency summary for %s", report.run_id)
+        reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
+        warning = f"Latency summary could not be saved: {reason}"
+        report.warnings.append(warning)
+        if retained.warnings is not report.warnings:
+            retained.warnings.append(warning)
+    _storage_limited(retained, max_run_storage)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(run_folder_lock(directory))
+            _atomic_write_chunks(json_path, _report_json_chunks(retained))
+        except OSError as error:
+            raise ReportWriteError(error, "report.json", json_complete=False) from error
+        # The completed, durably published report now owns the evidence. A crash
+        # before this point must leave the journal available for recovery.
+        try:
+            if not preserve_evidence:
+                (directory / "evidence.jsonl").unlink(missing_ok=True)
+            fsync_directory(directory)
+        except OSError as error:
+            raise ReportWriteError(error, "evidence.jsonl", json_complete=True) from error
+        _remove_previous_page(directory)
+    return json_path
+
+
+def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> str:
+    if getattr(error, "json_complete", False):
+        return report_write_warning(error)
+    from .runner import cause_of, finished_fields
+
+    reason = _write_failure_reason(error)
+    prefix = (f"Report could not be saved ({reason}). Request evidence for "
+              f"{len(report.requests)} requests was lost; ")
+    directory = Path(directory)
+    for name in ("report.json", "report.html"):
+        try:
+            (directory / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    message = prefix + "a summary was saved."
+    summary = {**finished_fields(cause_of(report), report.abort_reason), "run_id": report.run_id, "overall": report.overall, "state": states.RUN_ERROR,
+               "started_at": report.started_at, "finished_at": report.finished_at,
+               "request_counts": report.observations.get("request_counts"), "summary_saved": True, "error": message,
+               "checks": [{"id": check.id, "target": check.target, "title": check.title[:MAX_FAILURE_SUMMARY_TITLE_CHARS],
+                           "status": check.status, "summary": (
+                               text if len(text := _without_answer_excerpts(check.summary)) <= MAX_FAILURE_SUMMARY_CHARS
+                               else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]")}
+                          for check in report.checks]}
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        _atomic_write(directory / "summary.json", json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
+    except OSError:
+        return prefix + "no summary could be saved."
+    return message
+
+
+def reproduction_export(report: RunReport) -> dict:
+    from .invocation import safe_invocation
+    retained = _retained(report)
+    return {"schema_version": "1", "source_run_id": report.run_id,
+            "source_outcome": report.overall,
+            "invocation": safe_invocation(retained.manifest.get("invocation")),
+            "config": retained.manifest.get("config", {}),
+            "fixture_pack": retained.manifest.get("fixture_pack", {}),
+            **({"gateway_access": {check.target: check.metrics["gateway_access"]
+                                   for check in retained.checks
+                                   if check.id == "gateway_access" and check.metrics.get("gateway_access")}}
+               if any(check.id == "gateway_access" and check.metrics.get("gateway_access") for check in retained.checks) else {}),
+            **({"gateway_policy": {check.target: check.metrics["gateway_policy"] for check in retained.checks
+                                   if check.id == "gateway_policy" and check.metrics.get("gateway_policy")}}
+               if any(check.id == "gateway_policy" for check in retained.checks) else {}),
+            **({"gateway_attribution": {check.target: check.metrics for check in retained.checks
+                                         if check.id == "gateway_attribution"}}
+               if any(check.id == "gateway_attribution" for check in retained.checks) else {}),
+            **({"multi_user": {check.target: _multi_user_export(check.metrics["multi_user"])
+                               for check in retained.checks
+                               if check.id == "multi_user" and check.metrics.get("multi_user")}}
+               if any(check.id == "multi_user" and check.metrics.get("multi_user") for check in retained.checks) else {}),
+            "deployments": {name: obs.get("deployment") for name, obs in retained.observations.get("targets", {}).items()},
+            "scale_down_history": {name: obs["scale_down"] for name, obs in retained.observations.get("targets", {}).items() if "scale_down" in obs},
+            "deployment_history": {name: obs.get("deployment_history", []) for name, obs in retained.observations.get("targets", {}).items()},
+            "instructions": ["Supply secret environment-variable references locally.",
+                "Match suite and fixture hashes; supply any local fixture/metadata files.",
+                "Verify unknown server settings manually. This export cannot recreate inaccessible server state.",
+                "Imported launch arguments describe intent and are never executed by this export.",
+                "A saved failed run is a reference, not an approved deployment."] +
+                (["Scale-down history is evidence only. A new run creates a fresh nonce and requires a new external removal marker."]
+                 if any("scale_down" in obs for obs in retained.observations.get("targets", {}).values()) else [])}
+
+
+# --- The Python HTML renderer -------------------------------------------------------------------
+# Superseded by report_export (report.html is the exported run view); nothing calls it any more.
+
+def _load_group_notes_html(group):
+    notes = []
+    qualification = group.get("input_qualification")
+    if qualification:
+        notes.append("Input shape qualification: " + str(qualification.get("in_class", 0))
+                     + " / " + str(qualification.get("known_valid", 0))
+                     + " known-length valid responses in " + str(qualification.get("size", "")).capitalize()
+                     + " class; " + str(qualification.get("out_of_class", 0))
+                     + " outside; " + str(qualification.get("unknown_valid", 0))
+                     + " unknown-length valid responses. " + str(qualification.get("reason") or "Input class exercised."))
+    notes.extend(row["note"] for row in group.get("saved_question_budgets", []) if row.get("note"))
+    coverage = group.get("coverage") or {}
+    if coverage.get("threshold_tokens") is not None and "profile_output_cap" in coverage:
+        notes.append(f"Required long-output stress coverage: {coverage['threshold_tokens']} tokens "
+                     f"({coverage['min_output_percent']:g}% of Long output cap {coverage['profile_output_cap']})")
+        notes.append("Actual sent output budgets: " + ", ".join(str(budget) for budget in coverage.get("sent_budgets", [])) + " tokens")
+    return "".join("<br>" + _e(note) for note in notes)
+
+
+def _load_test_html(metrics):
+    parts = ['<h4>Load test</h4><p>Sequential workload × traffic tests. Highest accepted values are highest tested, not absolute capacity limits. Burst overlays are separate from steady-arrival capacity.</p>']
+    for calibration in metrics.get("calibrations", []):
+        if calibration.get("reason"):
+            parts.append('<p>Local input preparation: ' + _e(calibration["reason"]) + '</p>')
+    if metrics.get("workload_source"):
+        parts.append('<p>Active workload source: '+_e(metrics["workload_source"])+'. '+_e(metrics.get("context_note", ""))+'</p>')
+    for row in metrics.get("highest_accepted", []):
+        parts.append('<p>'+_e(row['workload'])+' · '+_e(row['pattern'])+(' + bursts' if row.get('bursts') else '')+': <strong>'+_e(row['label'])+' '+_e(row['value'])+'</strong> (highest tested).</p>')
+    for point in metrics.get("points", []):
+        from giraffe.load_test import point_label
+        parts.append('<h5>'+_e(point_label(point))+' · '+_e(point.get('status','inconclusive'))+'</h5><p>'+_e(point.get('reason',''))+'</p>')
+        parts.append('<p>Observed concurrency: mean '+_e(point.get('client_mean_inflight'))+', peak '+_e(point.get('client_peak_inflight'))+', streamed evidence '+_e(point.get('server_evidenced_concurrency'))+'. Timing clock: '+_e(point.get('timing_clock','unknown'))+'.</p>')
+        parts.append('<div class="table"><table><tr><th>Request type / delivery</th><th>Completions and evidence</th><th>Timing and throughput</th></tr>')
+        for group in point.get('groups', []):
+            lengths = group.get('lengths', {})
+            parts.append('<tr><td>'+_e(load_shape_label(group['shape']))+'<br>Requested: '+_e(group.get('requested'))+' · scheduled: '+_e(group.get('scheduled'))+' · dispatched: '+_e(group.get('dispatched'))+'<br>Not sent: '+_e(group.get('not_sent'))+' (local drops '+_e(group.get('local_drops'))+', late '+_e(group.get('late_arrivals'))+', not offered '+_e(group.get('not_offered'))+')</td><td>'+_e(group.get('status'))+' · '+_e(group.get('reason'))+'<br>Valid '+_e(group.get('valid'))+' · failed '+_e(group.get('failed'))+' · timeout '+_e(group.get('timed_out'))+' · cancelled '+_e(group.get('cancelled'))+'<br>Error denominator: '+_e(group.get('error_denominator'))+'. '+_e(group.get('error_denominator_description'))+'<br>Scored '+_e(group.get('scored'))+' · correct '+_e(group.get('correct'))+' · unknown judgments '+_e(group.get('unscored'))+'<br>Actual input tokens '+_e(lengths.get('input_tokens'))+'; output tokens '+_e(lengths.get('output_tokens'))+'; unknown input/output '+_e(lengths.get('unknown_input_count'))+'/'+_e(lengths.get('unknown_output_count'))+'. '+_e(lengths.get('input_method'))+'; '+_e(lengths.get('output_method'))+_load_group_notes_html(group)+'<br>Coverage: '+_e(group.get('coverage','not required'))+'</td><td>First-answer p50/p95 ms: '+_e(group.get('first_answer_p50_ms'))+'/'+_e(group.get('first_answer_p95_ms'))+'<br>Completion p50/p95 ms: '+_e(group.get('completion_p50_ms'))+'/'+_e(group.get('completion_p95_ms'))+'<br>Longest pause ms '+_e(group.get('longest_stream_pause_ms'))+' · generation tokens/sec '+_e(group.get('generation_tokens_per_second'))+'<br>'+_e(lengths.get('generation_speed_method'))+'<br>Dispatch delay ms '+_e(group.get('dispatch_delay_ms'))+'<br>Completed requests/sec '+_e(group.get('completed_requests_per_second'))+' · aggregate output tokens/sec '+_e(group.get('aggregate_output_tokens_per_second'))+'<br>Correct work meeting limits '+_e(group.get('correct_work_meeting_limits'))+' ('+_e(group.get('correct_work_per_second'))+'/sec)<br>Window '+_e(group.get('throughput_window_seconds'))+' seconds; '+_e(group.get('completed_during_finish'))+' completions after sending stopped. '+_e(group.get('throughput_description'))+'</td></tr>')
+        parts.append('</table></div>')
+        for key,label in (('observed_mix','Observed request shares'),('interference','Short-only vs long-request comparison'),('burst_delivery','Burst delivery and actual spread'),('response_by_origin','Steady-arrival and burst response degradation')):
+            if point.get(key):
+                parts.append('<details><summary>'+label+'</summary><pre>'+_json(point[key])+'</pre></details>')
+    return ''.join(parts)
+
+
+
+
+def _e(value: Any) -> str:
+    return escape(str(value), quote=True)
 
 
 def _preview(value: Any, limit: int = MAX_HTML_PREVIEW_CHARS) -> str:
@@ -3121,6 +3741,7 @@ def _pack_table(check: CheckResult) -> str:
 
 
 
+
 def _gateway_access_html(data: dict[str, Any]) -> str:
     rows = ''.join('<tr>' + ''.join(f'<td>{_e(row.get(key) if row.get(key) is not None else "—")}</td>'
                    for key in ("name", "identity", "expected", "observed", "http_status", "status", "reason"))
@@ -3128,60 +3749,6 @@ def _gateway_access_html(data: dict[str, Any]) -> str:
     return ('<h3>Declared access cases</h3><div class="table-wrap"><table><thead><tr>'
             '<th>Case</th><th>Identity</th><th>Expected</th><th>Observed</th><th>HTTP</th><th>Outcome</th><th>Evidence</th>'
             '</tr></thead><tbody>' + rows + '</tbody></table></div><p>' + _e(data.get("qualification", "")) + '</p>')
-def _multi_user_scenario_export(window: dict[str, Any]) -> dict[str, Any]:
-    result = {}
-    if evidence := window.get("recovery"):
-        result["recovery"] = {key: evidence[key] for key in
-            ("status", "qualified", "control_window_id", "sustained_window_id", "reasons") if key in evidence}
-        result["recovery"]["users"] = [{key: user[key] for key in
-            ("user_id", "profile", "status", "qualified", "slowdown", "matched_samples", "reasons", "phases",
-             "control_request_ids", "lighter_request_ids", "sustained_request_ids") if key in user}
-            for user in evidence.get("users", [])]
-    if evidence := window.get("interference"):
-        fields = ("status", "qualified", "control_window_id", "trigger", "heavy_profile", "heavy_user_ids", "reasons")
-        user_fields = ("user_id", "status", "qualified", "reasons", "matched_samples", "control_request_ids",
-            "probe_request_ids", "heavy_request_ids", "probe_heavy_request_ids", "slowdown",
-            "first_answer_change_ms", "completion_change_ms",
-            "stream_gap_change_ms", "output_tokens_change", "control_input_median_tokens", "probe_input_median_tokens",
-            "control_output_median_tokens", "probe_output_median_tokens",
-            "heavy_input_median_tokens", "heavy_output_median_tokens")
-        result["interference"] = {key: evidence[key] for key in fields if key in evidence}
-        result["interference"]["users"] = [{key: user[key] for key in user_fields if key in user}
-                                             for user in evidence.get("users", [])]
-    if evidence := window.get("cancellation"):
-        result["cancellation"] = {key: evidence[key] for key in ("status", "selected_user_id", "backend_release") if key in evidence}
-        for name in ("cancellation", "peer_continuation", "followup"):
-            item = evidence.get(name, {})
-            result["cancellation"][name] = {key: item[key] for key in ("status", "request_ids", "reasons") if key in item}
-    return result
-
-
-def _multi_user_export(data: dict[str, Any]) -> dict[str, Any]:
-    """Export user plans and compact outcomes, never prompts or response bodies."""
-    user_fields = ("user_id", "profile", "status", "reasons", "activated_ms", "ready_count",
-        "dispatched_count", "request_ids", "outcomes", "known_output_tokens", "missing_usage_count",
-        "output_tokens_per_second", "late_output_tokens", "late_missing_usage_count", "late_completed",
-        "partial_output_tokens", "partial_missing_usage_count", "cancelled_output_tokens",
-        "cancelled_missing_usage_count", "latency", "lengths", "finish_reasons", "pending_wait",
-        "coverage", "criteria", "timing_quality", "stop_reason", "conversations", "think_time_plan",
-        "cohort", "activation_seconds", "scheduled_activation_ms", "active_duration_seconds", "offer_accounting")
-    window_fields = ("id", "scenario", "population", "phase", "start_ms", "end_ms", "planned_end_ms",
-        "duration_seconds", "planned_duration_seconds", "drain_seconds", "cut_short", "reason", "drain_reason", "status", "fairness",
-        "role", "trigger", "heavy_profile", "heavy_user_ids", "control_window_id", "selected_user_id",
-        "sustained_window_id", "requests_per_second", "planned_requests_per_second", "dispatched_requests_per_second",
-        "offer_accounting", "burst_offer_accounting", "peak_in_flight", "scheduler_stalls",
-        "max_in_flight", "slot_limit_reached")
-    value = {key: data.get(key) for key in ("version", "window_policy", "settings", "population",
-                                          "status", "worst_user", "interpretation")}
-    value["windows"] = [{**{key: window.get(key) for key in window_fields}, **_multi_user_scenario_export(window),
-                         **({"offers": [{key: offer[key] for key in ("index", "user_id", "profile", "cohort", "origin",
-                             "offset_seconds", "scheduled_ms", "scheduler_lag_ms", "request_sequence", "work_sequence",
-                             "matched_work_sequence", "outcome", "offered", "dispatched", "request_id", "burst_index") if key in offer}
-                             for offer in window["offers"]]} if "offers" in window else {}),
-                         "users": [{key: user[key] for key in user_fields if key in user}
-                                   for user in window.get("users", [])]}
-                        for window in data.get("windows", [])]
-    return sanitize(value, bounded=False)
 
 
 def _gateway_policy_html(data):
@@ -3355,32 +3922,6 @@ def _session_performance_html(data: dict[str, Any]) -> str:
 
 
 
-def _comparison_load_label(point):
-    from .load_test import LOAD_TITLES
-
-    shape, pattern = point.get("shape") or point.get("workload"), point.get("pattern")
-    short_during_long = point.get("interference_mode") == "short_during_long"
-    label = ("Short request during an active long answer" if short_during_long else
-             load_shape_label(shape) if shape in SHAPES else LOAD_TITLES.get(point.get("type"), str(shape)))
-    traffic = {"constant": "constant arrivals", "poisson": "Poisson arrivals", "bursts": "bursts",
-               "interference": "short-answer comparison"}.get(pattern, str(pattern))
-    if pattern == "concurrent":
-        traffic = "maintained concurrency" + (f" {point['level']}" if point.get("level") is not None else "")
-    label += " · " + traffic
-    if point.get("rate") is not None:
-        label += f" · {point['rate']:g} requests/second"
-    if point.get("bursts") and pattern != "bursts":
-        label += " + bursts"
-    if pattern == "interference":
-        if short_during_long:
-            phase = ("Long-answer background" if point.get("role") == "long_stream" else
-                     {"baseline": "Short-only control", "probe": "During a long answer"}.get(point.get("phase")))
-        else:
-            phase = "Long-input probe" if point.get("role") == "probe" else {"baseline": "Short-only control", "probe": "During long-input probe"}.get(point.get("phase"))
-        if phase:
-            label += " · " + phase
-    return label
-
 
 def _load_baseline_html(target: dict[str, Any]) -> str:
     changes = {states.LOAD_ACCEPTANCE_GAINED: "Newly accepted", states.LOAD_ACCEPTANCE_LOST: "Lost", states.LOAD_ACCEPTANCE_UNCHANGED_ACCEPTED: "Still accepted",
@@ -3446,142 +3987,6 @@ def _load_baseline_html(target: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def _comparison_cohort(row):
-    point = row.get("load_point")
-    if point:
-        return tuple(point.get(name) for name in
-                     ("type", "workload", "shape", "pattern", "level", "rate", "bursts", "phase", "role"))
-    return row.get("scenario")
-
-
-def _comparison_outputs(target):
-    if "observed_outputs" in target:
-        return target["observed_outputs"]
-    outputs, seen = [], set()
-    for row in target.get("comparisons", []):
-        key = row.get("check"), _comparison_cohort(row)
-        work = row.get("output_work")
-        if key not in seen and work and work.get("current") and work.get("baseline"):
-            seen.add(key)
-            observations = _output_observations(row.get("check"), row.get("scenario"), work["current"], work["baseline"])
-            if row.get("load_point"):
-                for observation in observations:
-                    observation["load_point"] = row["load_point"]
-            outputs.extend(observations)
-    return outputs
-
-
-def _baseline_verdict(row: dict[str, Any]) -> tuple[str, str]:
-    if row.get("descriptive"):
-        return "Observed result", "muted"
-    if row.get("status") == "fail":
-        return "Worse", "fail"
-    if row.get("warnings"):
-        return "Interpretation limited", "inconclusive"
-    if row.get("status") != "pass":
-        return "Not comparable", "inconclusive"
-    if row.get("acceptance_improved"):
-        return "Better", "pass"
-    interval = row.get("worsening_interval_95") or []
-    threshold = row.get("threshold")
-    if (len(interval) == 2 and interval[1] is not None and threshold is not None
-            and interval[1] <= -threshold and row.get("worsening", 0) < 0):
-        return "Better", "pass"
-    return "No material change", "muted"
-
-
-def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> list[dict[str, Any]]:
-    rows = [dict(row, _evidence_id=f"comparison-metric-{target_index}-{index}")
-            for index, row in enumerate(target.get("comparisons", []))]
-    rows.extend(dict(row, _evidence_id=f"comparison-output-{target_index}-{index}")
-                for index, row in enumerate(_comparison_outputs(target)))
-    load = target.get("load_test")
-    if load:
-        from .load_test import point_label
-
-        for point_index, point in enumerate(load.get("points", [])):
-            before, after = point.get("baseline") or {}, point.get("current") or {}
-            rows.append(dict(point, metric="Load acceptance: " + point_label(after or before),
-                             _evidence_id=f"comparison-load-{target_index}-{point_index}",
-                             baseline=point.get("baseline_acceptance", before.get("status", "Unknown")),
-                             current=point.get("current_acceptance", after.get("status", "Unknown")), check="load",
-                             baseline_samples=before.get("dispatched"), current_samples=after.get("dispatched"),
-                             sample_basis="dispatched",
-                             scenario=point_label(after or before),
-                             acceptance_improved=(point.get("acceptance_change") == states.LOAD_ACCEPTANCE_GAINED
-                                 if "acceptance_change" in point else point.get("status") == "pass"
-                                 and before.get("status") == "fail" and after.get("status") == "pass")))
-        if not load.get("points"):
-            rows.append(dict(load, metric="Tested load acceptance", baseline=None, current=None,
-                             _evidence_id=f"comparison-load-{target_index}"))
-    if not rows:
-        rows.append(dict(metric="Comparison unavailable", status="inconclusive",
-                         _evidence_id=None,
-                         reason=" ".join(target.get("reasons", []))))
-    return rows
-
-
-def _summary_measurement(row: dict[str, Any], value: Any) -> str:
-    if value is None:
-        return "Not recorded"
-    if isinstance(value, str):
-        return value.replace("_", " ").capitalize()
-    if not isinstance(value, (int, float)) or not math.isfinite(value):
-        return "Not recorded"
-    metric = row.get("metric", "")
-    if row.get("change_unit") == "percentage_points" or metric.endswith("_rate"):
-        return f"{value * 100:,.1f}%"
-    unit = (" ms" if metric.endswith("_ms") else
-            " tok/s" if metric.endswith("tokens_per_second") else
-            " tokens" if metric == "output_tokens" else
-            " chars" if metric == "output_chars" else
-            " req/s" if "delta_rps" in row or metric.endswith("(requests/s)") else "")
-    return f"{value:,.1f}{unit}"
-
-
-def _summary_signed(value: float) -> str:
-    rounded = Decimal(str(value)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
-    return f"{rounded:+,f}".removesuffix(".0")
-
-
-def _summary_change(row: dict[str, Any]) -> str:
-    change = row.get("observed_change")
-    if isinstance(change, (int, float)) and math.isfinite(change):
-        unit = " percentage points" if row.get("change_unit") == "percentage_points" else "%"
-        return f"{_summary_signed(change)}{unit}"
-    delta = row.get("observed_delta")
-    if isinstance(delta, (int, float)) and math.isfinite(delta):
-        return ("+" if delta >= 0 else "") + _summary_measurement(row, delta)
-    delta = row.get("delta_rps")
-    if isinstance(delta, (int, float)) and math.isfinite(delta):
-        return f"{delta:+,.1f} req/s"
-    change = row.get("acceptance_change")
-    if change:
-        return str(change).replace("_", " ").capitalize()
-    before, after = row.get("baseline"), row.get("current")
-    metric = row.get("metric", "")
-    if metric == "attribution_outcome" or (metric == "policy_acceptance" and row.get("check") == "gateway_access"):
-        return ("Not comparable" if row.get("status") == "inconclusive" else
-                "Same outcome" if before == after else "Outcome changed")
-    if metric == "policy_acceptance":
-        if row.get("status") == "inconclusive":
-            return "Not comparable"
-        if before is None or after is None:
-            return "Not recorded"
-        return "Same qualification" if before == after else "Qualification changed"
-    if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (before, after)):
-        return "Not recorded"
-    delta = after - before
-    if delta == 0:
-        return "No change"
-    if metric.endswith("_rate"):
-        return f"{_summary_signed(delta * 100)} percentage points"
-    if before == 0:
-        unit = _summary_measurement(row, delta).partition(" ")[2]
-        return f"{_summary_signed(delta)}{' ' + unit if unit else ''} · from zero"
-    return f"{_summary_signed(delta * 100 / before)}%"
-
-
 def _baseline_change(row: dict[str, Any]) -> str:
     """Use the same recorded-value change in the portable table and summary."""
     before, after = row.get("baseline"), row.get("current")
@@ -3619,112 +4024,6 @@ def _summary_change_html(row: dict[str, Any]) -> str:
     ):
         return _summary_change(row)
     return _baseline_change(row).replace("—", "Not recorded")
-
-
-def comparison_summary(report: RunReport) -> dict[str, Any]:
-    """Project recorded comparison evidence for the app and portable report, without rescoring it."""
-    baseline = report.baseline
-    result = {"current_acceptance": _acceptance_status(report), "comparison_status": "absent",
-              "reference": None, "reason": "No baseline selected.", "rows": [],
-              "total_rows": 0, "omitted_rows": 0}
-    if not baseline:
-        return result
-    status = baseline.get("status") or "inconclusive"
-    result.update(comparison_status=status, reference={
-        "name": baseline.get("saved_baseline_name") or baseline.get("name") or baseline.get("run_id") or "Reference",
-        "run_id": baseline.get("run_id"), "started_at": baseline.get("source_started_at"),
-        "finished_at": baseline.get("source_finished_at"),
-        "acceptance": (baseline.get("acceptance") or {}).get("baseline"),
-    })
-    reason = {"pass": "No material regression was recorded in the comparable evidence.",
-              "fail": "A material regression was recorded in the compared evidence."}.get(
-                  status, "The evidence cannot confirm or rule out a regression.")
-    result["reason"] = reason
-    labels = {"correctness_rate": "Correct answers", "valid_completion_rate": "Completed valid responses",
-              "error_rate": "Request errors", "latency_ms": "Full response time",
-              "latency_p95_ms": "Full response time · p95", "first_output_ms": "First useful output",
-              "first_output_p95_ms": "First useful output · p95", "max_stream_gap_ms": "Longest pause per response",
-              "max_stream_gap_p95_ms": "Longest pause per response · p95",
-              "output_tokens_per_second": "Output rate, including initial wait",
-              "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",
-              "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome"}
-    core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
-    rows = []
-    scope_fields = {"scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
-    for target_index, target in enumerate(baseline.get("targets", [])):
-        seen = set()
-        for row in _baseline_display_rows(target, target_index=target_index):
-            fingerprint = json.dumps({name: value for name, value in row.items()
-                                      if name != "_evidence_id"}, sort_keys=True)
-            if fingerprint in seen:
-                continue
-            seen.add(fingerprint)
-            check, metric = row.get("check"), row.get("metric", "Metric")
-            scope = (row.get("scenario_label") or
-                     (_comparison_load_label(row["load_point"]) if row.get("load_point") else
-                      _condition_label(row.get("condition_id") or row.get("scenario") or check or "Run comparison",
-                                       target=target.get("target"), report=report)))
-            section = ("gateway-attribution-outcomes" if metric == "attribution_outcome" else
-                       "gateway-access-decisions" if check == "gateway_access" else
-                       "gateway-policy-outcomes" if check == "gateway_policy" and metric == "policy_acceptance" else
-                       "load-acceptance" if (row["_evidence_id"] or "").startswith("comparison-load-") else
-                       "answers" if metric in {"correctness_rate", "output_tokens", "output_chars"} else
-                       "delivery" if metric in {"valid_completion_rate", "error_rate"} else
-                       "timing" if metric in labels else "comparison")
-            row_status = row.get("status") or "inconclusive"
-            row_reason = " ".join(dict.fromkeys(filter(None, [row.get("reason"), *(
-                warning.get("message") for warning in row.get("warnings", []))])))
-            if not row_reason and metric == "Comparison unavailable":
-                row_reason = target.get("summary") or "No comparable metric evidence was recorded."
-            label = labels.get(metric, str(metric).replace("_", " ").capitalize())
-            if row.get("aggregation") == "median" and "p95" not in label:
-                label += " · median"
-            display = {"target": target.get("target"), "check": check, "metric": metric,
-                         "scope": " · ".join(str(value) for value in
-                             (target.get("target"), CHECK_NAMES.get(check, check), scope) if value),
-                         "label": label, "baseline": _summary_measurement(row, row.get("baseline")),
-                         "current": _summary_measurement(row, row.get("current")),
-                         "change": _summary_change(row), "change_html": _summary_change_html(row),
-                         "status": row_status,
-                         "verdict": {"Observed result": "Observed result", "Worse": "Regression detected",
-                             "Interpretation limited": "Interpretation limited", "Better": "No material regression",
-                             "No material change": "No material regression"}.get(_baseline_verdict(row)[0], "Inconclusive"),
-                         "reason": row_reason, "samples": " · ".join(
-                             (f"{side.capitalize()} {row[side + '_samples']} dispatched" if row.get("sample_basis") == "dispatched"
-                              else f"{side.capitalize()} n={row[side + '_samples']}") if row.get(side + "_samples") is not None
-                             else f"{side.capitalize()} samples not recorded" for side in ("baseline", "current")),
-                         "evidence_section": section,
-                         "evidence_id": row["_evidence_id"]}
-            changed = row.get("baseline") is not None and row.get("current") is not None and row["baseline"] != row["current"]
-            severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2}.get(row_status, 1)
-            empty = display["baseline"] == display["current"] == "Not recorded"
-            priority = (display["verdict"] == "Observed result", empty, severity, not changed,
-                        core_metrics.index(metric) if metric in core_metrics else len(core_metrics))
-            evidence = json.dumps({name: value for name, value in row.items()
-                                   if name not in scope_fields}, sort_keys=True)
-            rows.append((priority, display, evidence))
-    groups: dict[tuple, list[dict[str, Any]]] = {}
-    unique = {}
-    for priority, row, evidence in sorted(rows, key=lambda entry: entry[0]):
-        key = row["reason"], evidence
-        if key in unique:
-            representative = unique[key]
-            representative["other_scopes"] = representative.get("other_scopes", 0) + 1
-            continue
-        unique[key] = row
-        groups.setdefault(priority[:3], []).append(row)
-    selected = []
-    for candidates in groups.values():
-        representatives = {}
-        for row in candidates:
-            representatives.setdefault(row["evidence_section"], row)
-        ordered = [*representatives.values(), *(row for row in candidates
-                   if row is not representatives[row["evidence_section"]])]
-        selected.extend(ordered[:3 - len(selected)])
-        if len(selected) == 3:
-            break
-    result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - len(selected)))
-    return result
 
 
 def _summary_when(value: str | None) -> str:
@@ -3822,19 +4121,6 @@ def _deployment_change_html(diff: dict[str, Any]) -> str:
     if diff.get("interpretation"):
         parts.append(f'<p class="muted">{_e(diff["interpretation"])}</p>')
     return "".join(parts)
-
-
-def _condition_label(scenario: str, *, target: str | None = None,
-                     report: RunReport | None = None, workload: dict[str, Any] | None = None) -> str:
-    from .conditions import condition_display_name
-
-    summaries = list(report.conditions or []) if report else []
-    if report:
-        summaries.extend({**row, "target": name} for name, observation in report.observations.get("targets", {}).items()
-                         for row in observation.get("conditions", []))
-    summary = next((row for row in summaries if (target is None or row.get("target", target) == target)
-                    and (row.get("condition_id") or row.get("condition", {}).get("id")) == scenario), {})
-    return condition_display_name(scenario, workload, condition=summary.get("condition"), name=summary.get("name"))
 
 
 def _baseline_table_html(baseline: dict[str, Any], report: RunReport | None = None) -> str:
@@ -4028,11 +4314,6 @@ def _json_export_html(report: RunReport) -> str:
             'report.json — keep it next to this file</p>')
 
 
-def _check_timing_violation_ids(check: CheckResult) -> set[str]:
-    violations = check.metrics.get("violations", [])
-    return {rid for rid in violations if isinstance(rid, str)} if isinstance(violations, list) else set()
-
-
 _SCALE_DOWN_LABELS = {"continuity": "Client-visible continuity", "drain": "Backend drain semantics", "capacity": "Remaining capacity"}
 
 
@@ -4088,61 +4369,6 @@ def _scale_down_html(check, report, anchors):
     return "".join(parts)
 
 
-def refresh_saved_observations(report: RunReport) -> RunReport:
-    """Refresh measurement counts from the records actually retained in the report."""
-    raw_counts = report.observations.get("request_counts")
-    counts = known_request_counts(raw_counts)
-    if counts is None:
-        unavailable = unavailable_request_counts(raw_counts)
-        if unavailable is not None:
-            unavailable["saved_observations"] = sum(
-                record.scenario not in states.SETUP_PROBE_SCENARIOS for record in report.requests)
-            report.observations["request_counts"] = unavailable
-        return report
-    targets = counts["targets"]
-    for target_counts in targets.values():
-        target_counts["saved_observations"] = 0
-    saved = 0
-    for record in report.requests:
-        if record.scenario not in states.SETUP_PROBE_SCENARIOS:
-            saved += 1
-            if record.target in targets:
-                targets[record.target]["saved_observations"] += 1
-    counts["saved_observations"] = saved
-    report.observations["request_counts"] = counts
-    return report
-
-
-def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]:
-    """Format recorded inference accounting without inventing missing evidence.
-
-    ``grouped=False`` keeps plain digits (15014), the format the machine-read ``--quiet`` output keeps."""
-    format_number = _format_number if grouped else str
-    raw_counts = report.observations.get("request_counts")
-    counts = known_request_counts(raw_counts)
-    if counts is None:
-        unavailable = unavailable_request_counts(raw_counts)
-        if unavailable is None:
-            return ["Requests: not recorded for this report"]
-        saved = unavailable["saved_observations"]
-        noun = "saved observation" if saved == 1 else "saved observations"
-        return [f"Requests: counts unavailable for this recovered run · {format_number(saved)} {noun}"]
-    saved = counts["saved_observations"]
-    saved_label = "saved observation" if saved == 1 else "saved observations"
-    lines = [f"Requests: {format_number(counts['sent'])} sent · {format_number(counts['budget_counted'])} counted toward the limit"
-             f" · {format_number(counts['budget_exempt'])} exempt · {format_number(saved)} {saved_label}"]
-    if counts.get("budget_counted_unsent", 0):
-        lines[0] += f" · {format_number(counts['budget_counted_unsent'])} counted but not sent"
-    if counts.get("complete") is False:
-        lines[0] += " (recovered; may be incomplete)"
-    if counts["budget_exempt"]:
-        labels = {states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT: "connection preflight", states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS: "restart readiness probe"}
-        reasons = [f"{format_number(count)} {labels[reason]}{'s' if count != 1 else ''}"
-                   for reason, count in counts["budget_exempt_by_reason"].items() if count]
-        lines.append("Exempt: " + ", ".join(reasons))
-    return lines
-
-
 def _request_counts_html(report: RunReport) -> str:
     lines = request_count_lines(report)
     summary = '<div class="muted">' + _e(lines[0])
@@ -4160,10 +4386,9 @@ def _request_counts_html(report: RunReport) -> str:
             + _e(explanation) + '</span></details></div>')
 
 
-HTML_RUN_ID_META = "giraffe-run-id"  # names the run an HTML file was rendered from
-
-
 def _render(report: RunReport) -> str:
+    from .report_html import HTML_RUN_ID_META
+
     from .performance import build_performance, refresh_performance
     from .performance_html import STYLE, render_performance
 
@@ -4171,7 +4396,7 @@ def _render(report: RunReport) -> str:
     evidence = {rid for check in report.checks if check.status in states.PROBLEM_STATUSES
                 for rid in check.evidence_ids}
     timing_failures = {rid for check in report.checks if check.status == "fail"
-                       for rid in _check_timing_violation_ids(check)}
+                       for rid in check_timing_violation_ids(check)}
     evidence.update(timing_failures)
     ordered = sorted(report.requests, key=lambda r: (
         r.id not in evidence,
@@ -4461,192 +4686,3 @@ def _render(report: RunReport) -> str:
     parts.append('</section></main></html>')
     return "".join(parts)
 
-
-def _atomic_write_chunks(path: Path, chunks) -> None:
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=path.name + ".",
-                                         suffix=".tmp", dir=path.parent, delete=False) as file:
-            temporary = Path(file.name)
-            for chunk in chunks:
-                file.write(chunk)
-            file.flush()
-            os.fsync(file.fileno())
-        temporary.replace(path)
-        fsync_directory(path.parent)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-def _atomic_write(path: Path, contents: str) -> None:
-    if path.name == ".web.json":
-        write_metadata(path.parent, json.loads(contents))
-    else:
-        _atomic_write_chunks(path, (contents,))
-
-
-class ReportWriteError(OSError):
-    def __init__(self, error: OSError, failed_file: str, *, json_complete: bool):
-        super().__init__(error.errno, error.strerror, error.filename)
-        self.failed_file = failed_file
-        self.json_complete = json_complete
-
-
-def _write_failure_reason(error: OSError) -> str:
-    return {errno.ENOSPC: "disk full", errno.EDQUOT: "disk quota exceeded",
-            errno.EROFS: "read-only disk", errno.EACCES: "permission denied",
-            errno.EPERM: "permission denied"}.get(error.errno, "disk write error")
-
-
-def html_failure_warning(error: OSError) -> str:
-    if getattr(error, "failed_file", "report.html") != "report.html":
-        return f"Report cleanup could not finish: {_write_failure_reason(error)}; report.json is complete"
-    return f"HTML report could not be saved: {_write_failure_reason(error)}; report.json is complete"
-
-
-def write_comparison_report(report: RunReport, directory: Path, *, max_run_storage: int) -> None:
-    """Replace a saved report atomically without reapplying response retention.
-
-    Baseline snapshots may share the original inode. Atomic replacement preserves
-    those snapshots, and a comparison never discards existing request evidence.
-    """
-    if max_run_storage and _json_size(report) > max_run_storage:
-        raise OSError(errno.ENOSPC, "Comparison exceeds the per-run storage limit")
-    directory = Path(directory)
-    _atomic_write_chunks(directory / "report.json", _report_json_chunks(report))
-    html_path = directory / "report.html"
-    if html_path.exists():
-        try:
-            _atomic_write(html_path, _render(report))
-        except OSError as error:
-            try:
-                html_path.unlink(missing_ok=True)
-            finally:
-                raise ReportWriteError(error, "report.html", json_complete=True) from error
-
-
-def write_report(report: RunReport, directory: Path, *, max_run_storage: int = DEFAULT_LIMITS["max_run_storage"],
-                 html: bool = False, preserve_evidence: bool = False) -> tuple[Path, Path | None]:
-    """Save compact JSON; standalone HTML is an explicit optional export."""
-    if isinstance(max_run_storage, bool) or not isinstance(max_run_storage, int) or max_run_storage < 0:
-        raise ValueError("max_run_storage must be a non-negative integer")
-    directory = Path(directory)
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-    except OSError as error:
-        raise ReportWriteError(error, "report.json", json_complete=False) from error
-    retained = refresh_saved_observations(_retained(report))
-    # Retention owns a separate count object; explicitly publish its saved count
-    # to the caller so CLI summaries match the report written below.
-    if "request_counts" in retained.observations:
-        from copy import deepcopy
-
-        report.observations["request_counts"] = deepcopy(retained.observations["request_counts"])
-    json_path, html_path = directory / "report.json", directory / "report.html"
-    from .latency import latency_summary
-
-    try:
-        update_metadata(directory, {"latency_summary": latency_summary(report)})
-    except Exception as error:
-        logger.exception("Could not save latency summary for %s", report.run_id)
-        reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
-        warning = f"Latency summary could not be saved: {reason}"
-        report.warnings.append(warning)
-        if retained.warnings is not report.warnings:
-            retained.warnings.append(warning)
-    _storage_limited(retained, max_run_storage)
-    try:
-        _atomic_write_chunks(json_path, _report_json_chunks(retained))
-    except OSError as error:
-        raise ReportWriteError(error, "report.json", json_complete=False) from error
-    # The completed, durably published report now owns the evidence. A crash
-    # before this point must leave the journal available for recovery.
-    try:
-        if not preserve_evidence:
-            (directory / "evidence.jsonl").unlink(missing_ok=True)
-        fsync_directory(directory)
-    except OSError as error:
-        raise ReportWriteError(error, "evidence.jsonl", json_complete=True) from error
-    if not html:
-        return json_path, None
-    try:
-        _atomic_write(html_path, _render(retained))
-    except OSError as error:
-        for path in (html_path, html_path.with_name("report.html.tmp")):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise ReportWriteError(error, "report.html", json_complete=True) from error
-    return json_path, html_path
-
-
-def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> str:
-    if getattr(error, "json_complete", False):
-        for name in ("report.html", "report.html.tmp"):
-            try:
-                (Path(directory) / name).unlink(missing_ok=True)
-            except OSError:
-                pass
-        return html_failure_warning(error)
-    from .runner import cause_of, finished_fields
-
-    reason = _write_failure_reason(error)
-    prefix = (f"Report could not be saved ({reason}). Request evidence for "
-              f"{len(report.requests)} requests was lost; ")
-    directory = Path(directory)
-    for name in ("report.json", "report.html"):
-        try:
-            (directory / name).unlink(missing_ok=True)
-        except OSError:
-            pass
-    message = prefix + "a summary was saved."
-    summary = {**finished_fields(cause_of(report), report.abort_reason), "run_id": report.run_id, "overall": report.overall, "state": states.RUN_ERROR,
-               "started_at": report.started_at, "finished_at": report.finished_at,
-               "request_counts": report.observations.get("request_counts"), "summary_saved": True, "error": message,
-               "checks": [{"id": check.id, "target": check.target, "title": check.title[:MAX_FAILURE_SUMMARY_TITLE_CHARS],
-                           "status": check.status, "summary": (
-                               text if len(text := _without_answer_excerpts(check.summary)) <= MAX_FAILURE_SUMMARY_CHARS
-                               else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]")}
-                          for check in report.checks]}
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        _atomic_write(directory / "summary.json", json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
-    except OSError:
-        return prefix + "no summary could be saved."
-    return message
-
-
-def reproduction_export(report: RunReport) -> dict:
-    from .invocation import safe_invocation
-    retained = _retained(report)
-    return {"schema_version": "1", "source_run_id": report.run_id,
-            "source_outcome": report.overall,
-            "invocation": safe_invocation(retained.manifest.get("invocation")),
-            "config": retained.manifest.get("config", {}),
-            "fixture_pack": retained.manifest.get("fixture_pack", {}),
-            **({"gateway_access": {check.target: check.metrics["gateway_access"]
-                                   for check in retained.checks
-                                   if check.id == "gateway_access" and check.metrics.get("gateway_access")}}
-               if any(check.id == "gateway_access" and check.metrics.get("gateway_access") for check in retained.checks) else {}),
-            **({"gateway_policy": {check.target: check.metrics["gateway_policy"] for check in retained.checks
-                                   if check.id == "gateway_policy" and check.metrics.get("gateway_policy")}}
-               if any(check.id == "gateway_policy" for check in retained.checks) else {}),
-            **({"gateway_attribution": {check.target: check.metrics for check in retained.checks
-                                         if check.id == "gateway_attribution"}}
-               if any(check.id == "gateway_attribution" for check in retained.checks) else {}),
-            **({"multi_user": {check.target: _multi_user_export(check.metrics["multi_user"])
-                               for check in retained.checks
-                               if check.id == "multi_user" and check.metrics.get("multi_user")}}
-               if any(check.id == "multi_user" and check.metrics.get("multi_user") for check in retained.checks) else {}),
-            "deployments": {name: obs.get("deployment") for name, obs in retained.observations.get("targets", {}).items()},
-            "scale_down_history": {name: obs["scale_down"] for name, obs in retained.observations.get("targets", {}).items() if "scale_down" in obs},
-            "deployment_history": {name: obs.get("deployment_history", []) for name, obs in retained.observations.get("targets", {}).items()},
-            "instructions": ["Supply secret environment-variable references locally.",
-                "Match suite and fixture hashes; supply any local fixture/metadata files.",
-                "Verify unknown server settings manually. This export cannot recreate inaccessible server state.",
-                "Imported launch arguments describe intent and are never executed by this export.",
-                "A saved failed run is a reference, not an approved deployment."] +
-                (["Scale-down history is evidence only. A new run creates a fresh nonce and requires a new external removal marker."]
-                 if any("scale_down" in obs for obs in retained.observations.get("targets", {}).values()) else [])}
