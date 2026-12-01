@@ -481,6 +481,10 @@ def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | No
         for key, value in (("run_id", report.run_id), ("finished_at", report.finished_at)):
             if not meta.get(key) and value:
                 target[key] = value
+        # A stored report identity ties the run ID to that revision. A later
+        # authoritative export supersedes it; legacy, unstamped rows retain their IDs.
+        if meta.get("report_identity"):
+            target["run_id"] = report.run_id
         # The saved report owns the stop fields (stop_kind, abort_reason).
         for key, value in finished_fields(cause_of(report), report.abort_reason).items():
             if value is not None or key in meta:
@@ -745,56 +749,60 @@ RECONCILE_ATTEMPTS = 3
 
 
 def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | None" = None, *,
-                           alive: bool | None = None, now: str | None = None) -> dict | None:
-    """Commit the metadata the files on disk imply, idempotently.
+                           alive: bool | None = None, now: str | None = None, published: bool = False) -> dict | None:
+    """Commit the metadata implied by the current files, retrying a changed snapshot.
 
-    Writes only .web.json, plus removing a summary.json that a valid report.json
-    supersedes.
-
-    Compare-and-set: the write is skipped when .web.json changed since it was read (or
-    the directory vanished, so a cleaned-up run is never recreated) and the derivation
-    is retried up to ``RECONCILE_ATTEMPTS`` times. Returns the resulting metadata, or
-    None when the directory has no own metadata (legacy, foreign or ``.baselines``) or
-    every attempt lost a race. Raises OSError when the write itself fails.
-
-    A valid report.json outranks summary.json everywhere (derivation ignores it).
-    This removes a superseded summary.json, best effort, so a removal lost to a crash
-    or OSError is retried by the next reconciliation; the web sweep's own recovery
-    (``recover_directory``) removes it the same way. Nothing in a ``.baselines``
-    directory is touched, summary.json included.
+    The report lock covers removal of a superseded summary and the metadata CAS.
+    Recheck the report revision under that lock so a CLI read before a concurrent
+    replacement can never write the old report's fields. A settled run needs no lock.
+    The optional in-memory ``report`` remains accepted for existing callers; only the
+    current revision on disk can authorize a write. ``published`` records the revision
+    this caller just recovered together with its run ID.
     """
     directory = Path(directory)
-    # Nothing, not even the summary.json removal, touches a baseline directory.
     if is_baseline_path(directory) or directory.is_symlink() or not directory.is_dir():
         return None
-    if report is None:
+    path = directory / "report.json"
+    for _ in range(RECONCILE_ATTEMPTS):
         try:
-            report = report_facts(directory / "report.json")
-        except ReportUnreadableError as error:
+            report = report_facts(path)
+            if isinstance(report, ForeignReport):
+                return None
+            meta = read_run_metadata(directory / ".web.json")
+        except (UnreadableMetadataError, ReportUnreadableError) as error:
             logger.warning("Not reconciling %s: %s", directory.name, error)
             return None
-    if isinstance(report, ForeignReport):
-        return None  # complete under another schema: its metadata and summary.json stay
-    if report is not None:
+        _, changes, remove = derived_run_metadata(directory, meta=meta, report=report, alive=alive, now=now)
+        owned = meta.get("id") == directory.name
+        if owned and isinstance(report, ReportFacts) and (published or meta.get("report_identity")):
+            identity = validated_report_identity(path, report)
+            if identity and meta.get("report_identity") != identity:
+                changes.update(report_identity=identity, run_id=report.run_id)
+        summary = directory / "summary.json"
+        if not (owned and (changes or remove)) and not (report is not None and summary.exists()):
+            return meta if owned else None
         try:
-            (directory / "summary.json").unlink(missing_ok=True)
-        except OSError:
-            pass
-    try:
-        read_run_metadata(directory / ".web.json")
-    except UnreadableMetadataError as error:
-        # Unreadable metadata is "no change": never adopted, derived from or rewritten.
-        logger.warning("Not reconciling %s: %s", directory.name, error)
-        return None
-    for _ in range(RECONCILE_ATTEMPTS):
-        meta, changes, remove = derived_run_metadata(directory, report=report, alive=alive, now=now)
-        if not meta or meta.get("id") != directory.name:
+            with run_folder_lock(directory):
+                if report_facts(path) is not report:
+                    continue
+                if report is not None:
+                    with contextlib.suppress(OSError):
+                        summary.unlink(missing_ok=True)
+                if not owned:
+                    return None
+                if not changes and not remove:
+                    return meta
+                if update_metadata_if(directory, meta, changes, remove):
+                    return {key: value for key, value in (meta | changes).items() if key not in remove}
+        except (FileNotFoundError, NotADirectoryError):
+            if directory.is_dir():
+                raise
             return None
-        if not changes and not remove:
-            return meta
-        if update_metadata_if(directory, meta, changes, remove):
-            return {key: value for key, value in (meta | changes).items() if key not in remove}
+        except ReportUnreadableError:
+            return None
     return None
+
+
 def read_metadata(directory: Path | str) -> dict:
     """A run folder's `.web.json`, or {} when it is missing, unreadable or not an object."""
     return _read(Path(directory) / ".web.json")

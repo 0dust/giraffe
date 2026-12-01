@@ -154,6 +154,27 @@ async def test_sweep_tolerates_malformed_retry_metadata(tmp_path, monkeypatch, v
 
 
 @pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("attempts", [0, "2", 1])
+async def test_sweep_waits_only_for_a_projected_retry_deadline(tmp_path, monkeypatch, attempts):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    deadline = int(time.time()) + 3600
+    async with served(tmp_path) as (_, client):
+        directory = interrupted(tmp_path, attempts=attempts, recovery_retry_at=deadline)
+        before = (await surfaces(client))["recovery"]
+    if attempts == 1:
+        assert before["state"] == "retrying" and datetime.fromisoformat(before["retry_at"]).timestamp() == deadline
+    else:
+        assert before["state"] == "pending" and before["retry_at"] is None
+
+    async with served(tmp_path) as (_, client):  # startup runs one sweep
+        detail = await surfaces(client)
+    if attempts == 1:
+        assert detail["recovery"] == before and not (directory / "report.json").exists()
+    else:
+        assert detail["recovery"] == NONE and detail["report"] is not None
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_failed_attempt_with_malformed_count_counts_from_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     monkeypatch.setattr(web, "recover_evidence", lambda *a, **k: (_ for _ in ()).throw(OSError("nope")))
@@ -1250,3 +1271,112 @@ async def test_post_publish_metadata_matches_the_report_on_disk(tmp_path, monkey
     if "report_identity" in meta:
         assert meta["report_identity"] == storage.report_identity(directory / "report.json")
         assert meta["run_id"] == "replacement-run", meta
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("publisher", ["web", "cli"])
+async def test_final_writer_waits_for_recovery_metadata(tmp_path, monkeypatch, publisher):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from giraffe import reporting
+
+    directory = interrupted(tmp_path, attempts=1)
+    replacement = report(RunConfig.model_validate(config())).model_copy(update={"run_id": "authoritative"})
+    commit_started, probed = threading.Event(), threading.Event()
+    original_write = storage._write_metadata
+
+    def pause_commit(path, values):
+        if values.get("run_id") and not commit_started.is_set():
+            commit_started.set()
+            assert probed.wait(10)
+        original_write(path, values)
+
+    def final_writer():
+        assert commit_started.wait(10)
+        # Try once without waiting while the recovery commit is paused, then publish
+        # normally. A separate thread starts with its own lock context.
+        try:
+            with storage.run_folder_lock(directory, blocking=False):
+                blocked = False
+        except storage.FolderBusy:
+            blocked = True
+        finally:
+            probed.set()
+        with storage.run_folder_lock(directory):
+            before = meta_of(directory)
+            recovered_id = json.loads((directory / "report.json").read_text())["run_id"]
+            reporting.write_report(replacement, directory)
+        return blocked, before, recovered_id
+
+    monkeypatch.setattr(storage, "_write_metadata", pause_commit)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        contender = pool.submit(final_writer)
+        if publisher == "web":
+            async with served(tmp_path):
+                pass
+        else:
+            assert main(["report", str(directory)]) == 0
+        blocked, before, recovered_id = contender.result(timeout=10)
+    assert blocked and before["run_id"] == recovered_id
+    assert not set(states.RUN_RECOVERY_KEYS) & before.keys()
+    async with served(tmp_path):  # repair the earlier identity after the authoritative export
+        pass
+    after = meta_of(directory)
+    assert after["run_id"] == replacement.run_id
+    assert after["report_identity"] == storage.report_identity(directory / "report.json")
+    assert after["state"] == states.RUN_COMPLETED and after.get("abort_reason") is None
+
+
+def test_cli_reconciles_the_current_report_after_its_read(tmp_path, monkeypatch):
+    from giraffe import cli, reporting
+
+    directory = interrupted(tmp_path)
+    earlier = report(RunConfig.model_validate(config()))
+    reporting.write_report(earlier, directory)
+    replacement = earlier.model_copy(update={"run_id": "later-writer", "abort_reason": "later stop"})
+    original_load = cli.load_report
+
+    def read_then_publish(path):
+        loaded = original_load(path)
+        reporting.write_report(replacement, directory)
+        return loaded
+
+    monkeypatch.setattr(cli, "load_report", read_then_publish)
+    assert main(["report", str(directory)]) == 0
+    meta = meta_of(directory)
+    assert meta["run_id"] == replacement.run_id
+    assert meta["abort_reason"] == replacement.abort_reason
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_first_validated_identity_names_the_report_on_disk(tmp_path):
+    from giraffe import reporting
+
+    directory = interrupted(tmp_path, run_id="previous")
+    current = report(RunConfig.model_validate(config()))
+    reporting.write_report(current, directory)
+    assert "report_identity" not in meta_of(directory)
+
+    async with served(tmp_path):
+        pass
+    meta = meta_of(directory)
+    assert meta["report_identity"] == storage.report_identity(directory / "report.json")
+    assert meta["run_id"] == current.run_id
+
+
+@pytest.mark.realtime(reason="a separate process probes the report lock during the latency summary write")
+def test_final_report_latency_summary_is_published_under_its_report_lock(tmp_path, monkeypatch):
+    from giraffe import reporting
+    from tests.test_folder_operations import taken_elsewhere
+
+    observed = []
+    original_update = reporting.update_metadata
+
+    def update(path, changes):
+        if "latency_summary" in changes:
+            observed.append(taken_elsewhere(path))
+        return original_update(path, changes)
+
+    monkeypatch.setattr(reporting, "update_metadata", update)
+    reporting.write_report(report(RunConfig.model_validate(config())), tmp_path)
+    assert observed == [True]

@@ -89,7 +89,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
                              RecoverySelection, committing, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
-                             recovery_retry_at, run_recovery, UNREADABLE_RUN_REASON,
+                             run_recovery, UNREADABLE_RUN_REASON,
                              _read as read_saved_metadata)
 from giraffe import storage as _storage
 
@@ -1737,7 +1737,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if selection is None:
             commit_report(RecoverySelection.for_report(directory, meta, saved), derived)
             return False
-        if (recovery_retry_at(meta) or 0) > time.time():
+        retry_at = selection.recovery["retry_at"]
+        if retry_at is not None and datetime.fromisoformat(retry_at).timestamp() > time.time():
             commit_report(RecoverySelection.for_report(directory, meta, saved), derived)
             return True
         work = dict(effective)
@@ -1768,7 +1769,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return False
         if not directory.is_dir():
             return False  # Cleaned up meanwhile; write_report would recreate it (R-f).
-        # The report write is one folder operation scheduled from the event loop (finish_recovery).
+        # The report write is one folder operation scheduled from the event loop (publish_and_finish_recovery).
         return _RECOVERY_WRITE, recovered, (selection, now)
 
     def commit_report(token: RecoverySelection, compute, *, extra: dict | None = None) -> bool:
@@ -1781,9 +1782,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
         def with_identity(current):
             changes, remove = compute(current, token.report)
-            return {**(extra or {}), **changes, **({"report_identity": identity} if identity else {})}, remove
+            if identity:
+                changes.update(report_identity=identity, run_id=token.report.run_id)
+            return {**(extra or {}), **changes}, remove
 
-        with committing(token) as holds:
+        with run_folder_lock(directory, blocking=False), committing(token) as holds:
             if holds and directory.is_dir():
                 if isinstance(token.report, ReportFacts):
                     with contextlib.suppress(OSError):
@@ -1830,28 +1833,29 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                outcome["attempts"], type(error).__name__, error_id)
         return not outcome.get("terminal", False)
 
-    def finish_recovery(directory: Path, recovered: RunReport, context: tuple, outcome) -> tuple[bool, bool]:
-        """After the folder operation that published (or failed to publish) a recovered report:
-        ``(pending, published_here)``. ``outcome`` is publish_recovered_report's result or its exception."""
+    def publish_and_finish_recovery(directory: Path, recovered: RunReport, context: tuple) -> tuple[bool, bool]:
+        """Publish and reconcile in the same folder operation. Return (pending, published_here)."""
         selection, now = context
         meta = selection.meta
-
         def derived(current, report):
             return derived_metadata(directory, current, report=report, alive=False, now=now)
 
-        if isinstance(outcome, ReportUnreadableError):
-            return True, False  # Nothing was written; not a failed attempt. The next sweep retries.
-        if isinstance(outcome, BaseException):
-            if not getattr(outcome, "json_complete", False):
-                return recovery_attempt_failed(selection, now, outcome), False
+        try:
+            outcome = publish_recovered_report(directory, recovered, writer=write_report,
+                                               max_run_storage=max_run_storage, selection=selection)
+        except ReportUnreadableError:
+            return True, False  # No write or failed attempt; the next sweep retries.
+        except Exception as error:
+            if not getattr(error, "json_complete", False):
+                return recovery_attempt_failed(selection, now, error), False
             # report.json is durably published; only cleanup after it failed (F4, F5).
             logger.warning("Recovered report saved for %s, but cleanup failed (%s)",
-                           directory.name, type(outcome).__name__)
+                           directory.name, type(error).__name__)
             outcome = True
         try:
             on_disk = report_facts(directory / "report.json")
         except ReportUnreadableError:
-            on_disk = None
+            return True, False
         if not outcome:
             # Another publisher won: adopt its report.json, exactly as for a saved report.
             if on_disk is None:
@@ -1866,7 +1870,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # report_identity) names, so a report another publisher put in place meanwhile
         # is never recorded under this rebuild's run ID.
         if isinstance(on_disk, ReportFacts):
-            commit_report(selection.after_publish(on_disk), lambda current, _: derived(current, on_disk),
+            commit_report(selection.after_publish(on_disk), derived,
                           extra={"run_id": on_disk.run_id,
                                  **finished_fields(cause_of(on_disk), on_disk.abort_reason)})
         return False, True
@@ -1925,17 +1929,13 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 # on the next pass, with nothing saved and no attempt counted. Re-checks report.json
                 # under the folder's and the run's locks (C1): when `giraffe report` published
                 # meanwhile, its report and journal stay.
-                write = partial(publish_recovered_report, directory, recovered, max_run_storage=max_run_storage,
-                                writer=write_report, selection=context[0])
+                write = partial(guarded_recovery, directory, publish_and_finish_recovery, directory,
+                                recovered, context)
                 try:
-                    outcome = await folder_operations.write(directory, write, wait=False)
+                    step = await folder_operations.write(directory, write, wait=False)
                 except FolderBusy:
                     pending = True
                     continue
-                except Exception as error:
-                    outcome = error
-                step = await run_in_threadpool(guarded_recovery, directory, finish_recovery, directory,
-                                               recovered, context, outcome)
                 if isinstance(step, tuple):
                     step, published_here = step
                     if published_here:

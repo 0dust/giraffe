@@ -3517,20 +3517,23 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     json_path = directory / "report.json"
     from .latency import latency_summary
 
-    try:
-        if not is_baseline_path(directory):
-            update_metadata(directory, {"latency_summary": latency_summary(report)})
-    except Exception as error:
-        logger.exception("Could not save latency summary for %s", report.run_id)
-        reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
-        warning = f"Latency summary could not be saved: {reason}"
-        report.warnings.append(warning)
-        if retained.warnings is not report.warnings:
-            retained.warnings.append(warning)
-    _storage_limited(retained, max_run_storage)
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(run_folder_lock(directory))
+        except OSError as error:
+            raise ReportWriteError(error, "report.json", json_complete=False) from error
+        try:
+            if not is_baseline_path(directory):
+                update_metadata(directory, {"latency_summary": latency_summary(report)})
+        except Exception as error:
+            logger.exception("Could not save latency summary for %s", report.run_id)
+            reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
+            warning = f"Latency summary could not be saved: {reason}"
+            report.warnings.append(warning)
+            if retained.warnings is not report.warnings:
+                retained.warnings.append(warning)
+        _storage_limited(retained, max_run_storage)
+        try:
             _atomic_write_chunks(json_path, _report_json_chunks(retained))
         except PublishedWriteError as error:
             # report.json is durably renamed into place; only the directory fsync failed.
