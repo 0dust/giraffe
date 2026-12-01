@@ -125,8 +125,9 @@ Recovery:
 - can lose the newest requests after a hard kill, because the journal is fsynced about
   every 50 records or second.
 
-Recovery saves `report.json`, marks the run interrupted in `.web.json`, and leaves
-`evidence.jsonl` unchanged. Once JSON is saved, the recovered run is eligible for
+Manual recovery saves `report.json`, marks the run interrupted in `.web.json`, and keeps
+`evidence.jsonl`. Automatic recovery removes a journal created under the evidence lock
+only after durably saving a report built from that revision. It keeps older journals. Once JSON is saved, the recovered run is eligible for
 normal cleanup. To explicitly release a journal the server will not recover (recovery
 state `given_up`, see [Evidence recovery](states.md#evidence-recovery)), use
 `giraffe runs keep RUN_DIR --off`, then preview and apply cleanup. A released journal is
