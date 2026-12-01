@@ -364,7 +364,9 @@ async def test_a_lock_file_that_cannot_open_keeps_the_fallback_summary(tmp_path,
         from tests.test_web import finished
 
         detail = await finished(server.client, identifier)
-    assert detail["state"] == "error"
+    # PR 239 (F14): the intact journal outranks summary.json, so the run is interrupted and recoverable,
+    # not given up, while its error still explains the unsaved report.
+    assert detail["state"] == "interrupted" and detail["recoverable"]
     assert "Report could not be saved (disk full)" in detail["error"] and "a summary was saved" in detail["error"]
     summary = json.loads((directory / "summary.json").read_text())
     assert [(check["id"], check["status"]) for check in summary["checks"]] == [("serving", "pass")]

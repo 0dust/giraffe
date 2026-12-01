@@ -42,7 +42,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from giraffe.storage import format_size, fsync_directory, run_folder_lock, update_metadata
+from giraffe import states
+from giraffe.storage import (NotRegularFileError, format_size, fsync_directory, open_run_file, read_run_metadata,
+                             run_folder_lock, run_lock, update_metadata)
 
 logger = logging.getLogger(__name__)
 
@@ -78,14 +80,10 @@ def _open_regular(path: Path):
     or not), and never a directory or other special file; ``None`` otherwise. Every check of a destination or a
     page reads through this, so a path is judged by what it is, not by what it points to."""
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-                             | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
+        descriptor = open_run_file(path)
+    except (OSError, NotRegularFileError):
         return None
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            os.close(descriptor)
-            return None
         return os.fdopen(descriptor, "rb")
     except BaseException:
         os.close(descriptor)
@@ -243,10 +241,11 @@ def html_warning(status: str, *, directory: Path, detail: object = None) -> str 
 def _source_hash(report_path: Path) -> str | None:
     """SHA-256 of a report file, read in chunks; None when it does not exist."""
     try:
-        with open(report_path, "rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
-    except (FileNotFoundError, NotADirectoryError):
+        descriptor = open_run_file(report_path, follow_symlinks=True)
+    except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
         return None
+    with os.fdopen(descriptor, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 class ReportUnreadable(ValueError):
@@ -651,11 +650,17 @@ def _display_dir(directory: Path) -> str:
 
 
 def record_html_warning(directory: Path, warning: str | None) -> None:
-    """Append a report.html warning to the run's saved status; never creates the folder."""
+    """Append a report.html warning to the run's saved status; never creates the folder.
+
+    The warning is `error_kind` html_export unless the status already carries another error's kind:
+    reconciliation then clears it once report.html exists (an earlier error keeps its own kind)."""
     if not warning:
         return
     try:
-        update_metadata(directory, {}, append_error=warning, create=False)
+        with run_lock(directory):
+            kind = read_run_metadata(Path(directory) / ".web.json").get("error_kind")
+            update_metadata(directory, {} if kind else {"error_kind": states.ERROR_KIND_HTML_EXPORT},
+                            append_error=warning)
     except (FileNotFoundError, NotADirectoryError):
         logger.debug("Run folder %s is gone; report.html warning not recorded: %s", directory, warning)
     except (OSError, ValueError):

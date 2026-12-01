@@ -74,20 +74,64 @@ def _storage_limits(args: argparse.Namespace) -> dict:
     return {name: getattr(args, name) for name in DEFAULT_LIMITS}
 
 
-def _report_for_render(path: Path) -> RunReport:
+def _reconcile(path: Path, report: RunReport | None = None, **options) -> None:
+    """Commit the metadata the files on disk imply; OSError propagates (exit 4)."""
+    if path.is_dir():
+        from giraffe.storage import reconcile_run_metadata
+
+        try:
+            reconcile_run_metadata(path, report, **options)
+        except OSError as error:
+            # One clear line naming the file, whichever render path failed.
+            clear = OSError(f"Could not update run metadata {path / '.web.json'}: "
+                            f"{error.strerror or error}")
+            clear.errno = error.errno
+            raise clear from error
+
+
+def _report_published(directory: Path | None, report: RunReport) -> bool:
+    """Whether this run's report.json is already durable (an interrupt hit after its rename)."""
     try:
-        return load_report(path)
-    except FileNotFoundError:
-        if (not path.is_dir() or not (path / "evidence.jsonl").is_file()
-                or (path / "summary.json").exists()):
+        return directory is not None and load_report(directory).run_id == report.run_id
+    except (OSError, ValueError):
+        return False
+
+
+def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> RunReport:
+    """Load (or recover) a run's report for rendering. A failed .web.json update is
+    appended to ``deferred`` rather than raised, so the caller still renders and prints
+    every output it wrote before exiting 4 with that one error. Without a list it raises."""
+    try:
+        report = load_report(path)
+    except FileNotFoundError as error:
+        # An intact journal outranks summary.json: it is rebuilt into a report (F14).
+        from giraffe.storage import is_baseline_path, journal_intact
+
+        if not path.is_dir() or is_baseline_path(path) or not journal_intact(path):
+            if path.is_dir() and not is_baseline_path(path):
+                # A publisher renames report.json in before removing the journal, so a
+                # journal gone after the first read may mean the report is now there.
+                try:
+                    report = load_report(path)
+                except FileNotFoundError:
+                    pass
+                else:
+                    _defer(deferred, _reconcile, path, report)
+                    return report
+                try:
+                    _reconcile(path)  # e.g. a summary.json run left running (R-e)
+                except OSError:
+                    pass
             raise
         from giraffe.evidence import recover_evidence
         from giraffe.reporting import write_report
-        from giraffe.storage import pid_alive, read_metadata, run_alive, update_metadata
+        from giraffe.storage import pid_alive, read_metadata, run_alive
 
         meta = read_metadata(path)
         pid = meta.get("owner_pid")
-        if (meta.get("owner_host") == socket.gethostname()
+        if meta and meta.get("state") not in states.RUN_OWNED_STATES:
+            alive = False  # A finished run has no writer, whatever its owner PID is doing now.
+        elif (meta.get("owner_host") == socket.gethostname()
                 and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
             # Stricter than run_alive: recovery reads a journal a live writer may
             # still append to, so an indeterminate probe counts as alive here.
@@ -96,17 +140,43 @@ def _report_for_render(path: Path) -> RunReport:
             alive = run_alive(path, meta)
         if alive:
             raise ValueError("Run may still be running; wait until its writer stops before recovering evidence") from None
-        recovered = recover_evidence(path, meta)
+        from giraffe.storage import publish_recovered_report
+
+        try:
+            recovered = recover_evidence(path, meta)
+        except FileNotFoundError:
+            recovered = None  # another publisher removed the journal after publishing
         if recovered is None:
-            raise
-        write_report(recovered, path, preserve_evidence=True)
-        update_metadata(path, {"state": states.RUN_INTERRUPTED, "run_id": recovered.run_id,
-                               **finished_fields(cause_of(recovered), recovered.abort_reason)},
-                        remove=("recovery_attempts", "recovery_retry_at", "error", "error_id"))
+            try:
+                report = load_report(path)  # e.g. the web sweep recovered it meanwhile
+            except FileNotFoundError:
+                raise error from None
+            _defer(deferred, _reconcile, path, report)
+            return report
+        # The single recovery publisher (C1): under the run's lock it backs off when a
+        # valid report.json was published (by the web sweep) after the journal read.
+        if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
+            report = load_report(path)
+            _defer(deferred, _reconcile, path, report)
+            return report
+        # Reconciliation removes the superseded summary.json and derives the state and
+        # stop fields from the rebuilt report in one compare-and-set write.
+        _defer(deferred, _reconcile, path, recovered, alive=False)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
         recovered._recovered_now = True
         return recovered
+    _defer(deferred, _reconcile, path, report)
+    return report
+
+
+def _defer(deferred: list[OSError] | None, function, *args, **kwargs) -> None:
+    try:
+        function(*args, **kwargs)
+    except OSError as error:
+        if deferred is None:
+            raise
+        deferred.append(error)
 
 
 def _run_records(path: Path) -> dict[str, Path]:
@@ -384,6 +454,10 @@ def _main(argv: list[str] | None = None) -> int:
     latest_cause = None
     live_stop_fields = stopping_fields(None)
     interruption_finalized = False
+    published = False  # report.json is durable; an interruption must not mark it interrupted (F7).
+    # The report-export warning finish_interruption persists as error/error_kind. Not
+    # named `warning`: _main rebinds that name in plain warning loops (planning etc.).
+    export_warning = export_warning_kind = None
 
     def remember_cause(cause, *, finished=None):
         nonlocal latest_cause, live_stop_fields
@@ -450,8 +524,15 @@ def _main(argv: list[str] | None = None) -> int:
                     pass
             if save_state is not None and last_saved_state not in states.RUN_TERMINAL_STATES:
                 try:
-                    save_state(states.RUN_INTERRUPTED, preserve_terminal=True,
-                               finished_at=datetime.now(timezone.utc).isoformat(), **fields)
+                    if report is not None and (published or _report_published(directory, report)):
+                        recovered = bool(report.observations.get("interrupted"))
+                        save_state(states.RUN_INTERRUPTED if recovered
+                                   else states.RUN_COMPLETED, preserve_terminal=True,
+                                   run_id=report.run_id, finished_at=report.finished_at, **fields,
+                                   **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}))
+                    else:
+                        save_state(states.RUN_INTERRUPTED, preserve_terminal=True,
+                                   finished_at=datetime.now(timezone.utc).isoformat(), **fields)
                 except (OSError, KeyboardInterrupt, asyncio.CancelledError):
                     pass
             try:
@@ -681,7 +762,8 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == "report":
             if args.output and not args.html:
                 raise ValueError("--output requires --html")
-            report = _report_for_render(args.run_dir)
+            deferred: list[OSError] = []
+            report = _report_for_render(args.run_dir, deferred)
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
             html_path = None
             from giraffe.report_html import (INTERRUPTED, companion_html, default_html_path, output_collision,
@@ -711,13 +793,17 @@ def _main(argv: list[str] | None = None) -> int:
                     if recovered_page:
                         record_html_warning(directory, result.warning)
                 elif args.html:
-                    print(f"HTML: {html_path.resolve()}")
+                    print(f"HTML: {html_path.resolve()}")  # written, even if the metadata update fails
+                    if not deferred:
+                        _defer(deferred, _reconcile, args.run_dir, report)  # clears its warning (F11)
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
             if html_path is None and args.run_dir.is_dir():
                 html_path = companion_html(json_path)
             _ci_outputs(report, args, json_path, html_path, directory)
             _print_result(report, json_path, html_path, {}, directory=directory)
+            if deferred:
+                raise deferred[0]  # exit 4 after every output above was written
             return 0
         if args.command in {"export", "inspect"}:
             from giraffe.reporting import reproduction_export, _retained
@@ -878,13 +964,11 @@ def _main(argv: list[str] | None = None) -> int:
         def save_state(state: str, *, preserve_terminal: bool = False, **details) -> None:
             nonlocal last_saved_state
             from giraffe.reporting import _atomic_write
-            from giraffe.storage import metadata_lock, write_metadata_unless
+            from giraffe.storage import read_run_metadata, run_lock, write_metadata_unless
 
-            with metadata_lock:
-                try:
-                    saved = json.loads((directory / ".web.json").read_text())
-                except (OSError, ValueError):
-                    saved = {}
+            with run_lock(directory):
+                # Strict: an unreadable file raises instead of being replaced (fields lost).
+                saved = read_run_metadata(directory / ".web.json")
                 states.check_run_transition(last_saved_state, state)
                 contents = json.dumps(
                     {"id": directory.name, "state": state, "started_at": started_at,
@@ -910,7 +994,6 @@ def _main(argv: list[str] | None = None) -> int:
             console.write(run_header_lines(config, console.term), separate=True)
         from giraffe.reporting import _retained, compare_baseline, report_write_warning, save_failure_summary, write_report
 
-        warning = None
         cancelled = None
 
         async def run_with_partial_report():
@@ -959,6 +1042,7 @@ def _main(argv: list[str] | None = None) -> int:
                     try:
                         save_state(states.RUN_ERROR, finished_at=datetime.now(timezone.utc).isoformat(),
                                    error=f"Run could not finish ({type(error).__name__}).",
+                                   error_kind=states.ERROR_KIND_RUN_FAILED,
                                    **finished_fields(cause, reason))
                     except OSError:
                         pass
@@ -979,19 +1063,22 @@ def _main(argv: list[str] | None = None) -> int:
                         json_path = write_report(report, directory, max_run_storage=args.max_run_storage,
                                                  **({"preserve_evidence": True} if "scale_down" in config.checks else {}))
                         html_path = None
+                    published = True
                 except OSError as error:
                     logger.exception("CLI report export failed")
                     export_resources()
                     if getattr(error, "json_complete", False):
-                        warning = report_write_warning(error)
-                        warnings.append(warning)
+                        published = True
+                        export_warning = report_write_warning(error)
+                        export_warning_kind = states.ERROR_KIND_REPORT_CLEANUP
+                        warnings.append(export_warning)
                         json_path, html_path = directory / "report.json", None
-                        _warn(warning)
+                        _warn(export_warning)
                     else:
                         stop_heartbeat()
                         message = save_failure_summary(report, directory, error)
                         try:
-                            save_state(states.RUN_ERROR, error=message, run_id=report.run_id, finished_at=report.finished_at,
+                            save_state(states.RUN_ERROR, error=message, error_kind=states.ERROR_KIND_REPORT_UNSAVED, run_id=report.run_id, finished_at=report.finished_at,
                                        progress={"completed": len(report.requests)}, resources=resources,
                                        **finished_fields(cause_of(report), report.abort_reason))
                         except OSError:
@@ -1013,14 +1100,16 @@ def _main(argv: list[str] | None = None) -> int:
             metadata_saved = True
             try:
                 save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
-                           **({"error": warning} if warning else {}), resources={
+                           **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}), resources={
                     "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
                     "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})
             except OSError as error:
                 metadata_saved = False
-                warning = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
-                warnings.append(warning)
-                _warn(warning)
+                # A separate notice: export_warning/export_warning_kind stay the export result that an
+                # interruption still persists as error/error_kind.
+                notice = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
+                warnings.append(notice)
+                _warn(notice)
             if not getattr(args, "no_html", False) and json_path.is_file() and not (directory / "summary.json").exists():
                 page = _write_report_html(
                     directory, max_run_storage=args.max_run_storage,
@@ -1045,8 +1134,7 @@ def _main(argv: list[str] | None = None) -> int:
                         print(f"Automatic cleanup deleted run: {identifier}")
                 if metadata_saved:
                     try:
-                        update_metadata(directory, {"auto_cleanup": cleanup_result, "auto_cleanup_policy": policy},
-                                        create=False)
+                        update_metadata(directory, {"auto_cleanup": cleanup_result, "auto_cleanup_policy": policy})
                     except (OSError, ValueError) as error:
                         logger.warning("Could not save the automatic cleanup result for %s: %s", directory, error)
             from giraffe.runner import model_identity_warnings

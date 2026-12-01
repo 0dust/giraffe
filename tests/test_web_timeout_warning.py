@@ -233,14 +233,15 @@ async def test_external_run_without_readable_journal_waits_and_returns_idle(
     journal = directory / "evidence.jsonl"
     if journal_state == "unreadable":
         journal.write_text("\n")
-        original_open = Path.open
+        from giraffe import web
+        original_open = web.open_run_file  # the one opener of run-folder files
 
         def open_path(path, *args, **kwargs):
-            if path == journal:
+            if Path(path) == journal:
                 raise PermissionError("journal unavailable")
             return original_open(path, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", open_path)
+        monkeypatch.setattr(web, "open_run_file", open_path)
     elif journal_state == "symlink":
         source = tmp_path / "other.jsonl"
         source.write_text("\n")

@@ -74,7 +74,11 @@ def test_web_export_memory_survives_and_is_distinct_from_disk(tmp_path, monkeypa
             if detail["state"] not in {"running", "stopping"}:
                 break
             time.sleep(.01)
-        assert detail["state"] == ("error" if write_fails else "completed")
+        # F14: the journal is kept when report.json cannot be saved, so the run stays
+        # recoverable (interrupted) instead of a dead-end error.
+        assert detail["state"] == ("interrupted" if write_fails else "completed")
+        assert detail["recoverable"] is write_fails
+        assert (tmp_path / identifier / "evidence.jsonl").exists() is write_fails
         assert detail["resources"]["sampled_peak_rss_bytes"]["export"] == 321
         assert detail["bytes"] > 0
         saved = json.loads((tmp_path / identifier / ".web.json").read_text())

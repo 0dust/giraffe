@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import contextlib
 import contextvars
+import errno
 from datetime import datetime, timezone
 from functools import lru_cache
 import json
@@ -20,8 +21,11 @@ import threading
 import time
 from typing import Any, Callable
 
+from pydantic import ValidationError
+
 from . import states
 from . import models
+from .stop_cause import cause_of, finished_fields
 
 try:
     import fcntl
@@ -35,7 +39,7 @@ DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3
 RUN_LOCK_FILE = ".report.lock"
 # A report.html temporary file older than this was left by a writer that stopped.
 ABANDONED_PAGE_SECONDS = 3600
-_FILES = {"report.json", "report.html", ".web.json", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
+_FILES = {"report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
           ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE}
 _PAGE_TEMPORARY = re.compile(r"report\.html\.[A-Za-z0-9_-]+\.tmp")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -58,9 +62,157 @@ def fsync_directory(directory: Path | str) -> None:
         os.close(descriptor)
 
 
-def _write_metadata(directory: Path, values: dict, *, create: bool = True) -> None:
-    if create:
-        directory.mkdir(parents=True, exist_ok=True)
+class NotRegularFileError(ValueError):
+    """A run-folder path that is a symbolic link, FIFO, directory or other non-regular file."""
+
+
+def open_run_file(path: Path | str, *, follow_symlinks: bool = False) -> int:
+    """Open a run folder's file for reading; the one opener every reader of report.json,
+    summary.json, .web.json, evidence.jsonl, report.html, status and baseline files uses.
+
+    Never blocks (``O_NONBLOCK``: a FIFO there opens at once) and never follows a symbolic
+    link unless ``follow_symlinks``; the type is checked on the descriptor, not the path.
+    Returns the descriptor. Two definite answers raise: FileNotFoundError/NotADirectoryError
+    (nothing there) and NotRegularFileError (a link or non-regular file). Every other
+    OSError (EIO, EACCES, EMFILE, ...) is transient: callers never cache it, count it as a
+    failed attempt or change a run's state because of it.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise NotRegularFileError(f"{path} is a symbolic link") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise NotRegularFileError(f"{path} is not a regular file")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_lock(path: Path, mode: int) -> int:
+    """A lock file opened (created if missing) for flock: never through a link, never blocking on a
+    FIFO, and only a regular file."""
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0), mode)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EINVAL, "Lock file is not a regular file", str(path))
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+# All three tables are guarded by _run_locks_guard. An entry lives only while some
+# thread holds or waits for that run's lock, so a long-lived server never accumulates
+# one lock per run it has ever touched.
+_run_locks_guard = threading.Lock()
+_run_locks: dict[str, threading.RLock] = {}
+_run_lock_users: dict[str, int] = {}
+_file_locks: dict[str, list] = {}
+
+
+BASELINES_DIRECTORY = ".baselines"
+
+
+def is_baseline_path(path: Path | str) -> bool:
+    """Whether ``path`` lies in a ``.baselines`` tree (as given, absolute or resolved).
+
+    The one guard for "baselines are untouched": every run-metadata writer, lock-file
+    creation, reconciliation, recovery and failure-summary write refuses such paths.
+    Managed baselines have their own writers (``save_baseline_report``).
+    """
+    # By identity, not spelling: on a case-insensitive volume (macOS default)
+    # ``.BASELINES`` is the real ``.baselines`` directory.
+    return any(_is_baselines_directory(ancestor)
+               for form in (path, os.path.abspath(path), os.path.realpath(path))
+               for ancestor in (Path(form), *Path(form).parents))
+
+
+def _is_baselines_directory(path: Path) -> bool:
+    if path.name == BASELINES_DIRECTORY:
+        return True
+    if path.name.casefold() != BASELINES_DIRECTORY.casefold():
+        return False
+    try:
+        return os.path.samefile(path, path.parent / BASELINES_DIRECTORY)
+    except OSError:
+        return False
+
+
+def _refuse_baseline(path: Path | str) -> None:
+    if is_baseline_path(path):
+        raise PermissionError(errno.EPERM, "Run metadata is never written into .baselines", str(path))
+
+
+@contextlib.contextmanager
+def _run_lock(directory: Path):
+    """Hold one run's metadata transaction across threads and processes.
+
+    A per-run RLock serializes this process's threads; an flock on
+    ``<dir>/.web.json.lock`` serializes processes. Neither touches the global
+    ``metadata_lock``, so a stalled lock on one run never blocks another run's
+    writers or heartbeat. Reentrant per thread. Opening the lock file never creates
+    a missing run directory (a deleted run raises FileNotFoundError), never follows a
+    symlink and is refused (PermissionError) inside ``.baselines``. Lock order:
+    run_lock before metadata_lock, never the reverse.
+    """
+    _refuse_baseline(directory)  # before the lock file could be created
+    key = os.path.realpath(directory)
+    with _run_locks_guard:
+        thread_lock = _run_locks.setdefault(key, threading.RLock())
+        _run_lock_users[key] = _run_lock_users.get(key, 0) + 1
+    try:
+        with thread_lock:
+            if fcntl is None:
+                yield
+                return
+            with _run_locks_guard:
+                held = _file_locks.get(key)
+                if held is not None:
+                    held[1] += 1
+            if held is not None:
+                try:
+                    yield
+                finally:
+                    with _run_locks_guard:
+                        held[1] -= 1
+                return
+            descriptor = _open_lock(Path(directory) / ".web.json.lock", 0o600)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                with _run_locks_guard:
+                    _file_locks[key] = [descriptor, 1]
+                try:
+                    yield
+                finally:
+                    with _run_locks_guard:
+                        del _file_locks[key]
+            finally:
+                os.close(descriptor)  # closing releases the flock
+    finally:
+        with _run_locks_guard:
+            users = _run_lock_users[key] - 1
+            if users:
+                _run_lock_users[key] = users
+            else:
+                del _run_lock_users[key]
+                del _run_locks[key]
+
+
+# Public: hold this around any read-modify-write of an existing run's .web.json.
+run_lock = _run_lock
+
+
+def _write_metadata(directory: Path, values: dict) -> None:
+    """Publish .web.json into an existing run directory; never creates it."""
+    _refuse_baseline(directory)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".web.json.",
@@ -77,31 +229,70 @@ def _write_metadata(directory: Path, values: dict, *, create: bool = True) -> No
 
 
 def write_metadata(directory: Path | str, values: dict) -> None:
-    """The single publisher for web metadata, shared with report and timer writers."""
-    with _metadata_lock:
-        _write_metadata(Path(directory), values)
+    """The single publisher for web metadata, shared with report and timer writers.
+
+    The only metadata writer that may create the run directory (a run's first write).
+    Every update of an existing run (update_metadata, write_metadata_unless,
+    update_metadata_if, reconcile_run_metadata) never creates it.
+    """
+    directory = Path(directory)
+    _refuse_baseline(directory)  # before mkdir
+    directory.mkdir(parents=True, exist_ok=True)
+    with _run_lock(directory):
+        _write_metadata(directory, values)
 
 
 def write_metadata_unless(directory: Path | str, values: dict,
                           predicate: Callable[[dict], bool]) -> bool:
-    """Replace metadata unless its current contents match, in one transaction."""
-    with _metadata_lock:
-        directory = Path(directory)
-        if predicate(_read(directory / ".web.json")):
+    """Replace metadata unless its current contents match, in one cross-process transaction."""
+    directory = Path(directory)
+    with _run_lock(directory):
+        if predicate(read_run_metadata(directory / ".web.json")):
             return False
         _write_metadata(directory, values)
         return True
 
 
-def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = (),
-                    append_error: str | None = None, create: bool = True) -> dict:
-    """Merge `changes` into `.web.json`; `append_error` adds a sentence to the saved error.
+def update_metadata_if(directory: Path | str, expected: dict, changes: dict,
+                       remove: tuple[str, ...] = ()) -> bool:
+    """Compare-and-set: apply ``changes``/``remove`` only if .web.json still equals ``expected``.
 
-    With `create=False` a missing run folder raises FileNotFoundError instead of being created.
+    Returns False, writing nothing, when another thread or process changed it (or the run
+    directory is gone). Replaces whole-dict overwrites that could drop concurrent fields.
     """
-    with _metadata_lock:
-        directory = Path(directory)
-        values = _read(directory / ".web.json")
+    directory = Path(directory)
+    try:
+        lock = _run_lock(directory)
+        lock.__enter__()
+    except FileNotFoundError:
+        return False
+    try:
+        current = read_run_metadata(directory / ".web.json")
+        if current != expected:
+            return False
+        if "state" in changes:
+            states.check_run_transition(current.get("state"), changes["state"])
+        values = {key: value for key, value in (current | changes).items() if key not in remove}
+        try:
+            _write_metadata(directory, values)
+        except FileNotFoundError:
+            if directory.is_dir():
+                raise
+            return False  # cleanup deleted the run while it was locked
+        return True
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = (),
+                    append_error: str | None = None) -> dict:
+    """Merge `changes` into an existing run's `.web.json`; `append_error` adds a sentence to the saved error.
+
+    Never creates the run folder: a missing one raises FileNotFoundError.
+    """
+    directory = Path(directory)
+    with _run_lock(directory):
+        values = read_run_metadata(directory / ".web.json")
         if "state" in changes:
             states.check_run_transition(values.get("state"), changes["state"])
         values |= changes
@@ -109,10 +300,479 @@ def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, 
             values.pop(key, None)
         if append_error and append_error not in (values.get("error") or ""):
             values["error"] = " ".join(filter(None, (values.get("error"), append_error)))
-        _write_metadata(directory, values, create=create)
+        _write_metadata(directory, values)
         return values
 
 
+def journal_intact(directory: Path | str) -> bool:
+    """Whether ``<directory>/evidence.jsonl`` can still be rebuilt into a report.
+
+    The one predicate for "an intact journal": derivation (it outranks summary.json),
+    failure-summary wording and recovery eligibility use it. Cleanup protection does
+    not: it keeps any unreleased ``evidence.jsonl`` bytes until ``set_kept(False)``.
+    It accepts exactly what ``evidence.recover_evidence`` can rebuild: some complete
+    line is a usable header or record (``evidence.journal_line_usable``), decoded and
+    split the same way, blank or unusable lines skipped. Bounded: at most
+    ``MAX_JOURNAL_PROBE_BYTES`` of any line is held; a longer line is judged by its
+    header/record prefix (the one approximation). A missing, symlinked, non-regular,
+    empty or truncated journal is not intact.
+    """
+    path = Path(directory) / "evidence.jsonl"
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        _journal_probes.discard(str(path))
+        return False
+    except OSError as error:
+        raise JournalUnreadableError(error.errno, f"evidence.jsonl is unreadable: {error.strerror or error}",
+                                     str(path)) from error
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    # Memoized per file revision: a journal with no usable line is scanned to EOF once,
+    # not on every listing, detail and sweep; any append changes size/mtime and re-probes.
+    revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    result = _journal_probes.get(str(path), revision)
+    if result is _MISSING:
+        try:
+            result = _probe_journal(path)
+        except OSError as error:  # transient: never cached as "not intact"
+            raise JournalUnreadableError(error.errno, f"evidence.jsonl is unreadable: {error.strerror or error}",
+                                         str(path)) from error
+        _journal_probes.put(str(path), revision, result)
+    return result
+
+
+class JournalUnreadableError(OSError):
+    """evidence.jsonl exists but could not be read now (EIO, EACCES, EMFILE, ...).
+
+    Transient, like ReportUnreadableError: never cached, never a failed recovery attempt,
+    never a reason to change the run's state. The next sweep or request retries.
+    """
+
+
+_MISSING = object()
+
+
+class _RevisionCache:
+    """One entry per file path, replaced when that file's revision changes.
+
+    Bounded by the files still on disk, not by a constant smaller than the run history
+    (an LRU smaller than the history evicts every entry before a sweep reaches it): an
+    entry goes when its file is found missing, and entries whose file vanished are
+    pruned each time the cache doubles past its last pruned size.
+    """
+
+    def __init__(self):
+        self._entries: dict[str, tuple[tuple, Any]] = {}
+        self._lock = threading.Lock()
+        self._prune_at = 256
+
+    def get(self, path: str, revision: tuple):
+        with self._lock:
+            entry = self._entries.get(path)
+        return entry[1] if entry is not None and entry[0] == revision else _MISSING
+
+    def put(self, path: str, revision: tuple, value) -> None:
+        with self._lock:
+            self._entries[path] = (revision, value)
+            if len(self._entries) <= self._prune_at:
+                return
+            paths = list(self._entries)
+        gone = [item for item in paths if not os.path.lexists(item)]
+        with self._lock:
+            for item in gone:
+                self._entries.pop(item, None)
+            self._prune_at = max(256, 2 * len(self._entries))
+
+    def discard(self, path: str) -> None:
+        with self._lock:
+            self._entries.pop(path, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._prune_at = 256
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+_journal_probes = _RevisionCache()
+
+
+def _probe_journal(path: Path) -> bool:
+    """Whether some complete journal line is usable; OSError (transient) propagates."""
+    from .evidence import journal_line_usable, open_journal
+
+    try:
+        stream = open_journal(path)
+    except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
+        return False
+    with stream:
+        # Decoded and split exactly as recover_evidence reads it; blank and
+        # unusable lines are skipped like recovery skips them.
+        while line := stream.readline(MAX_JOURNAL_PROBE_BYTES):
+            if not line.endswith("\n"):
+                if len(line) < MAX_JOURNAL_PROBE_BYTES:
+                    return False  # an interrupted final append
+                # A line longer than the probe: EvidenceWriter writes "type" first, so
+                # judge it by its prefix and skip (in bounded chunks) to its newline.
+                if line.startswith(('{"type":"header",', '{"type":"record",')):
+                    while chunk := stream.read(_JOURNAL_SCAN_CHUNK):
+                        if "\n" in chunk:
+                            return True
+                    return False
+                while (chunk := stream.readline(_JOURNAL_SCAN_CHUNK)) and not chunk.endswith("\n"):
+                    pass
+                continue
+            if journal_line_usable(line):
+                return True
+    return False
+
+
+def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | None", summary: dict | None,
+                        journal: bool, html: bool, alive: bool,
+                        now: str | None = None) -> tuple[dict, tuple[str, ...]]:
+    """Derive the metadata the files on disk imply; pure, so callers can use it read-only.
+
+    ``name`` is the run directory's name, ``report`` the parsed valid report.json (or None),
+    ``summary`` the parsed summary.json (or None), ``journal`` whether ``journal_intact``
+    holds, ``html`` whether report.html exists and ``alive`` whether an in-progress
+    writer may still own the run (ignored for any other state). ``now`` fills a missing ``finished_at`` when a dead
+    writer left nothing. Returns ``(changes, remove)`` to apply to ``meta``; both are
+    empty when nothing differs, when ``meta`` is missing or not this directory's
+    (legacy and ``.baselines`` rows are never adopted), or while a live writer owns it.
+    State changes are limited to transitions ``states.RUN_TRANSITIONS`` declares.
+    Precedence: valid report.json > intact journal > summary.json > a dead owner.
+    """
+    if not meta or meta.get("id") != name:
+        return {}, ()
+    state = meta.get("state")
+    if state in states.RUN_IN_PROGRESS_STATES and alive:
+        return {}, ()
+    kind = meta.get("error_kind")
+    target: dict = {}
+    drop: set[str] = set()
+
+    def move(new: str) -> bool:
+        if states.run_transition_allowed(state, new) and new in states.RUN_TRANSITIONS:
+            target["state"] = new
+            return True
+        return False
+
+    if report is not None:
+        new = (states.RUN_COMPLETED if state == states.RUN_COMPLETED
+               else states.RUN_INTERRUPTED if report.observations.get("interrupted") else states.RUN_COMPLETED)
+        # error -> completed is undeclared: a failed finalization keeps its error state.
+        move(new)
+        for key, value in (("run_id", report.run_id), ("finished_at", report.finished_at)):
+            if not meta.get(key) and value:
+                target[key] = value
+        # The saved report owns the stop fields (stop_kind, abort_reason).
+        for key, value in finished_fields(cause_of(report), report.abort_reason).items():
+            if value is not None or key in meta:
+                target[key] = value
+        drop.update(states.RUN_RECOVERY_KEYS)
+        resolved = (kind in states.ERROR_KINDS_RESOLVED_BY_REPORT
+                    or (kind == states.ERROR_KIND_HTML_EXPORT and html))
+        # Error keys go only when the row leaves the error state: an error row always
+        # keeps its explanation.
+        if resolved and target.get("state", state) != states.RUN_ERROR:
+            drop.update(states.RUN_ERROR_KEYS)
+    elif journal:
+        # The journal stays authoritative over summary.json (F14); a live in-progress
+        # writer already returned above. A given-up recovery waits for an explicit retry.
+        # Only an error whose report could not be saved (summary.json) returns to recovery;
+        # given-up recoveries, failed runs and finalizations keep their error state.
+        if state == states.RUN_ERROR and kind != states.ERROR_KIND_REPORT_UNSAVED:
+            return {}, ()
+        if move(states.RUN_INTERRUPTED) and not meta.get("finished_at") and now:
+            target["finished_at"] = now
+    elif summary is not None:
+        if move(states.RUN_ERROR):
+            target["error"] = summary.get("error") or meta.get("error")
+            target["error_kind"] = states.ERROR_KIND_REPORT_UNSAVED
+            for key in ("run_id", "finished_at"):
+                if not meta.get(key) and summary.get(key):
+                    target[key] = summary[key]
+            drop.update(states.RUN_RECOVERY_KEYS)
+    elif state in states.RUN_OWNED_STATES:
+        move(states.RUN_INTERRUPTED)
+        target.update(error=states.ERROR_WRITER_STOPPED, error_kind=states.ERROR_KIND_WRITER_STOPPED)
+        drop.add("error_id")
+        if not meta.get("finished_at") and now:
+            target["finished_at"] = now
+    changes = {key: value for key, value in target.items() if key not in meta or meta[key] != value}
+    remove = tuple(sorted(key for key in drop if key in meta and key not in target))
+    return changes, remove
+
+
+def _valid_report(path: Path) -> "models.RunReport | None":
+    try:
+        with os.fdopen(open_run_file(path), encoding="utf-8") as stream:
+            return models.RunReport.model_validate_json(stream.read())
+    except (OSError, ValueError):
+        return None
+
+
+_report_facts_cache = _RevisionCache()
+_report_facts_inflight: dict[tuple, threading.Event] = {}
+_report_facts_guard = threading.Lock()
+
+
+class ReportUnreadableError(OSError):
+    """report.json exists but could not be read now (EIO, EACCES, EMFILE, ...).
+
+    Transient: never cached, never a reason to replace the report or downgrade the
+    run's state. Callers leave everything as it is and retry on the next sweep or request.
+    """
+
+
+class ReportFacts:
+    """The small validated fields derivation and recovery need from a valid report.json.
+
+    Duck-types the ``RunReport`` attributes ``derive_run_metadata`` reads (``run_id``,
+    ``finished_at``, ``abort_reason``, ``observations``), so a 25 MiB report is
+    parsed once per file revision instead of on every sweep, listing and detail.
+    """
+
+    __slots__ = ("run_id", "finished_at", "abort_reason", "_interrupted", "_stop_cause")
+
+    def __init__(self, report: "models.RunReport"):
+        self.run_id = report.run_id
+        self.finished_at = report.finished_at
+        self.abort_reason = report.abort_reason
+        self._interrupted = bool(report.observations.get("interrupted"))
+        cause = report.observations.get("stop_cause")
+        self._stop_cause = json.dumps(cause) if cause is not None else None
+
+    @property
+    def observations(self) -> dict:
+        # A fresh dict per access: callers may not mutate the shared cached entry.
+        observations = {"interrupted": self._interrupted}
+        if self._stop_cause is not None:
+            observations["stop_cause"] = json.loads(self._stop_cause)
+        return observations
+
+
+class ForeignReport:
+    """A complete report.json saved under another schema (``models.report_schema_error``).
+
+    Never migrated, rewritten, recovered over or derived from: like the web's HTTP 410,
+    it is complete and not recoverable, and the run's metadata is left as it is.
+    """
+
+    __slots__ = ("message",)
+
+    def __init__(self, message: str):
+        self.message = message
+
+
+def _report_facts_clear() -> None:
+    _report_facts_cache.clear()
+
+
+def _parse_report_facts(descriptor: int) -> "ReportFacts | ForeignReport | None":
+    try:
+        with os.fdopen(os.dup(descriptor), encoding="utf-8") as stream:
+            text = stream.read()
+    except UnicodeDecodeError:
+        return None
+    except OSError as error:
+        raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
+    try:
+        return ReportFacts(models.RunReport.model_validate_json(text))
+    except ValidationError as error:
+        schema = next((item["msg"] for item in error.errors(include_url=False) if item["type"] == "report_schema"), None)
+        return ForeignReport(schema) if schema is not None else None
+    except ValueError:
+        return None
+
+
+def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
+    """What ``path`` (a report.json) holds, for deciding whether a report is published.
+
+    - ``ReportFacts``: a valid report (published, complete).
+    - ``ForeignReport``: a report from another schema (published, complete, never
+      replaced or derived from).
+    - None: no report, or a corrupt/partial/invalid one (recovery may replace it).
+    - raises ``ReportUnreadableError``: it exists but could not be read now; nothing
+      is cached, so the next call retries.
+
+    So ``is not None`` means "a complete report is published". Cached per path and
+    file revision (dev, ino, size, mtime_ns) taken from the open descriptor, one entry
+    per path; concurrent callers of one revision share a single parse.
+    """
+    path = Path(path)
+    try:
+        descriptor = open_run_file(path)
+    except (FileNotFoundError, NotADirectoryError):
+        _report_facts_cache.discard(str(path))
+        return None
+    except NotRegularFileError:
+        return None  # a symlink, FIFO or directory is never a published report
+    except OSError as error:
+        raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
+    try:
+        try:
+            info = os.fstat(descriptor)
+        except OSError as error:
+            raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
+        revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        key = (str(path), revision)
+        while True:
+            facts = _report_facts_cache.get(str(path), revision)
+            if facts is not _MISSING:
+                return facts
+            with _report_facts_guard:
+                pending = _report_facts_inflight.get(key)
+                if pending is None:
+                    pending = _report_facts_inflight[key] = threading.Event()
+                    break
+            pending.wait()
+        try:
+            facts = _parse_report_facts(descriptor)
+            _report_facts_cache.put(str(path), revision, facts)
+        finally:
+            with _report_facts_guard:
+                _report_facts_inflight.pop(key, None)
+            pending.set()
+        return facts
+    finally:
+        os.close(descriptor)
+
+
+report_facts.cache_clear = _report_facts_clear
+
+
+def publish_recovered_report(directory: Path | str, report: "models.RunReport", *,
+                             preserve_evidence: bool = False, writer=None, **options) -> bool:
+    """The single publisher of a report rebuilt from evidence.jsonl (web sweep, ``giraffe report``).
+
+    Under the run's cross-process lock it re-checks, immediately before writing, that no
+    complete report.json (valid, or from another schema) is published; if one is (another process recovered the same run
+    after this caller read the journal), it backs off without touching report.json or
+    the journal and returns False. Otherwise it writes report.json (removing the journal
+    unless ``preserve_evidence``) and returns True. Never recreates a deleted directory.
+    ``writer`` defaults to ``reporting.write_report``. Raises ``ReportUnreadableError``
+    (touching nothing) when report.json exists but cannot be read now.
+    """
+    if writer is None:
+        from .reporting import write_report as writer
+
+    directory = Path(directory)
+    _refuse_baseline(directory)  # before run_folder_lock could create its lock file
+    # Lock order: the folder's report lock before the run's metadata lock (write_report
+    # takes both again, re-entrantly).
+    with run_folder_lock(directory), run_lock(directory):
+        if report_facts(directory / "report.json") is not None:
+            return False
+        writer(report, directory, preserve_evidence=preserve_evidence, create_directory=False, **options)
+        return True
+
+
+def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
+                         report: "models.RunReport | None" = None, alive: bool | None = None,
+                         now: str | None = None) -> tuple[dict, dict, tuple[str, ...]]:
+    """Read-only: return ``(meta, changes, remove)`` for a run directory (GET paths).
+
+    ``report`` skips re-reading report.json when the caller already holds it;
+    ``alive`` defaults to ``run_alive``. Nothing is written.
+    """
+    directory = Path(directory)
+    meta = _read(directory / ".web.json") if meta is None else meta
+    if (not meta or meta.get("id") != directory.name or is_baseline_path(directory)
+            or directory.is_symlink() or not directory.is_dir()):
+        return meta, {}, ()
+    if report is None:
+        try:
+            report = report_facts(directory / "report.json")
+        except ReportUnreadableError:
+            return meta, {}, ()  # no change until it can be read
+    if isinstance(report, ForeignReport):
+        return meta, {}, ()  # a complete report from another schema is never derived from
+    # Lazy, in precedence order (F14): a lower-precedence file is read only when every
+    # higher one is absent or invalid, so its transient error never blocks their decision.
+    journal = False
+    summary = None
+    if report is None:
+        try:
+            journal = journal_intact(directory)
+            if not journal:
+                try:
+                    summary = read_json_object(directory / "summary.json") or None
+                except (FileNotFoundError, NotADirectoryError, ValueError):
+                    pass  # absent, or not a usable summary
+        except OSError:
+            return meta, {}, ()  # unreadable now (transient): no change until it can be read
+    # An html_export warning is resolved only by the run's own Giraffe page: any other file at
+    # report.html (kept, never replaced) leaves the warning true.
+    html = False
+    if meta.get("error_kind") == states.ERROR_KIND_HTML_EXPORT and report is not None:
+        from .report_html import html_run_id
+        html = html_run_id(directory / "report.html") == report.run_id
+    if alive is None:
+        # Only an in-progress row has a writer that may still own it.
+        alive = meta.get("state") in states.RUN_IN_PROGRESS_STATES and run_alive(directory, meta)
+    changes, remove = derive_run_metadata(meta, name=directory.name, report=report, summary=summary,
+                                          journal=journal, html=html, alive=alive, now=now)
+    return meta, changes, remove
+
+
+RECONCILE_ATTEMPTS = 3
+
+
+def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | None" = None, *,
+                           alive: bool | None = None, now: str | None = None) -> dict | None:
+    """Commit the metadata the files on disk imply, idempotently.
+
+    Writes only .web.json, plus removing a summary.json that a valid report.json
+    supersedes.
+
+    Compare-and-set: the write is skipped when .web.json changed since it was read (or
+    the directory vanished, so a cleaned-up run is never recreated) and the derivation
+    is retried up to ``RECONCILE_ATTEMPTS`` times. Returns the resulting metadata, or
+    None when the directory has no own metadata (legacy, foreign or ``.baselines``) or
+    every attempt lost a race. Raises OSError when the write itself fails.
+
+    A valid report.json outranks summary.json everywhere (derivation ignores it).
+    This removes a superseded summary.json, best effort, so a removal lost to a crash
+    or OSError is retried by the next reconciliation; the web sweep's own recovery
+    (``recover_directory``) removes it the same way. Nothing in a ``.baselines``
+    directory is touched, summary.json included.
+    """
+    directory = Path(directory)
+    # Nothing, not even the summary.json removal, touches a baseline directory.
+    if is_baseline_path(directory) or directory.is_symlink() or not directory.is_dir():
+        return None
+    if report is None:
+        try:
+            report = report_facts(directory / "report.json")
+        except ReportUnreadableError as error:
+            logger.warning("Not reconciling %s: %s", directory.name, error)
+            return None
+    if isinstance(report, ForeignReport):
+        return None  # complete under another schema: its metadata and summary.json stay
+    if report is not None:
+        try:
+            (directory / "summary.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        read_run_metadata(directory / ".web.json")
+    except UnreadableMetadataError as error:
+        # Unreadable metadata is "no change": never adopted, derived from or rewritten.
+        logger.warning("Not reconciling %s: %s", directory.name, error)
+        return None
+    for _ in range(RECONCILE_ATTEMPTS):
+        meta, changes, remove = derived_run_metadata(directory, report=report, alive=alive, now=now)
+        if not meta or meta.get("id") != directory.name:
+            return None
+        if not changes and not remove:
+            return meta
+        if update_metadata_if(directory, meta, changes, remove):
+            return {key: value for key, value in (meta | changes).items() if key not in remove}
+    return None
 def read_metadata(directory: Path | str) -> dict:
     """A run folder's `.web.json`, or {} when it is missing, unreadable or not an object."""
     return _read(Path(directory) / ".web.json")
@@ -147,9 +807,7 @@ def _lock_key(directory: Path | str) -> str:
 
 
 def _open_lock_file(directory: Path | str) -> int:
-    path = Path(directory) / RUN_LOCK_FILE
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    return os.open(path, flags, 0o644)
+    return _open_lock(Path(directory) / RUN_LOCK_FILE, 0o644)
 
 
 def _try_lock(descriptor: int, directory: Path | str, *, blocking: bool) -> bool:
@@ -299,12 +957,16 @@ class Heartbeat:
     def _run(self):
         while not self._stop.is_set():
             try:
-                with _metadata_lock:
-                    values = _read(self.directory / ".web.json")
+                with _run_lock(self.directory):
+                    values = read_run_metadata(self.directory / ".web.json")
                     if values.get("state") not in states.RUN_OWNED_STATES:
                         return
                     values["heartbeat_at"] = datetime.now(timezone.utc).isoformat()
                     _write_metadata(self.directory, values)
+            except UnreadableMetadataError as error:
+                # Logged once: retrying every interval cannot fix the file.
+                logger.error("Stopped heartbeat for %s: %s", self.directory.name, error)
+                return
             except Exception:
                 logger.exception("Could not save heartbeat for %s", self.directory.name)
             self._stop.wait(self.interval)
@@ -371,12 +1033,67 @@ def run_size(directory: Path | str, *, seen: set[tuple[int, int]] | None = None)
     return total
 
 
-def _read(path: Path) -> dict:
-    if path.is_symlink():
-        return {}
+# Bounded metadata reads keep a corrupt or hostile file from being loaded whole on
+# GET /api/runs, run detail, events or the sweep. summary.json and baseline.json are
+# small JSON objects: 1 MiB.
+MAX_METADATA_BYTES = 1024 * 1024
+# .web.json is not small: a web run keeps MAX_LIVE_EVENTS (100) progress events,
+# up to MAX_LIVE_CONDITIONS (2048) live conditions, phases, config and the latency
+# summary. Real runs measured 0.94 MiB (events 0.78 MiB, conditions 0.17 MiB at ~800
+# of 2048 conditions), so 1 MiB would make legitimate runs unreadable. 64 MiB is far
+# above any file the writers produce yet still bounds a runaway or hostile file.
+MAX_RUN_METADATA_BYTES = 64 * 1024 * 1024
+# Bound on the journal prefix journal_intact holds in memory.
+MAX_JOURNAL_PROBE_BYTES = 1024 * 1024
+_JOURNAL_SCAN_CHUNK = 64 * 1024
+
+
+def read_json_object(path: Path | str, limit: int | None = None) -> dict:
+    """Read a bounded regular JSON-object file; never follows a symlink or blocks on a FIFO.
+
+    ``limit`` defaults to ``MAX_RUN_METADATA_BYTES`` for .web.json and
+    ``MAX_METADATA_BYTES`` otherwise. Raises OSError, or ValueError when the file is
+    not regular, exceeds ``limit`` bytes or is not a JSON object.
+    """
+    if limit is None:
+        limit = MAX_RUN_METADATA_BYTES if Path(path).name == ".web.json" else MAX_METADATA_BYTES
+    with os.fdopen(open_run_file(path), "rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("JSON file exceeds its byte limit")
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError("Expected a JSON object")
+    return value
+
+
+class UnreadableMetadataError(OSError):
+    """.web.json exists but cannot be read as a JSON object (oversize, corrupt,
+    truncated, not an object, a symlink, FIFO or other non-regular file, or an I/O
+    error). Read-modify-write paths raise it instead of merging into ``{}`` and
+    erasing every other field; the file is left byte-identical. An OSError so
+    existing writer error handling reports it."""
+
+
+def read_run_metadata(path: Path | str) -> dict:
+    """Strict read for read-modify-write paths: ``{}`` only when the file is absent.
+
+    Raises UnreadableMetadataError for any file that exists but is unreadable.
+    """
     try:
-        value = json.loads(path.read_text())
-        return value if isinstance(value, dict) else {}
+        return read_json_object(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except (OSError, ValueError) as error:
+        raise UnreadableMetadataError(errno.EIO, f"Run metadata is unreadable ({error}); not rewriting it",
+                                      str(path)) from error
+
+
+def _read(path: Path) -> dict:
+    """Lenient read for display and derivation only: unreadable reads as ``{}``
+    ("unknown"). Never use its result as the base of a write."""
+    try:
+        return read_json_object(path)
     except (OSError, ValueError):
         return {}
 
@@ -423,7 +1140,8 @@ def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
     decoder = json.JSONDecoder()
     fields = {}
     try:
-        with open(path) as stream:
+        # An OSError other than "not a regular file" propagates: lru_cache never keeps it (transient).
+        with os.fdopen(open_run_file(path), encoding="utf-8") as stream:
             prefix = stream.read(65536)
         if not prefix.lstrip().startswith("{"):
             return fields
@@ -450,7 +1168,7 @@ def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
                        "finished_at", "overall"}:
                 fields[key] = value
         return fields
-    except (OSError, ValueError, IndexError):
+    except (FileNotFoundError, NotADirectoryError, ValueError, IndexError):
         # Unknown/reordered/oversized headers are protected, never decoded in full.
         return fields
 
@@ -461,8 +1179,8 @@ def _fields(path: Path) -> dict:
             return {}
         info = path.stat()
         return _report_fields(str(path), info.st_mtime_ns, info.st_size)
-    except (FileNotFoundError, NotADirectoryError):
-        return {}
+    except OSError:
+        return {}  # not cached: the next read retries
 
 
 def _baseline_sources(root: Path) -> tuple[set[str], bool]:
@@ -804,7 +1522,7 @@ def apply_cleanup(root: Path | str, ids: list[str], *,
 
 def set_kept(directory: Path | str, kept: bool) -> None:
     directory = Path(directory)
-    if directory.is_symlink() or not directory.is_dir():
+    if directory.is_symlink() or not directory.is_dir() or is_baseline_path(directory):
         raise ValueError("Run directory unavailable")
     marker = directory / ".keep"
     if marker.is_symlink():

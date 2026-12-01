@@ -120,12 +120,12 @@ def test_successful_final_metadata_retry_clears_only_its_warning_and_cache(tmp_p
 
     original, attempts = web._write, []
 
-    def write(path, value):
+    def write(path, value, **options):
         if path.name == ".web.json" and value.get("state") in {"completed", "error"}:
             attempts.append(1)
             if len(attempts) == 1:
                 raise OSError(errno.ENOSPC, "disk full")
-        return original(path, value)
+        return original(path, value, **options)
 
     monkeypatch.setattr(web, "run_suite", runner)
     monkeypatch.setattr(web, "_write", write)
