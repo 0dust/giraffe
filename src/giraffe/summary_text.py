@@ -159,7 +159,7 @@ def stage_name(scenario: str, config=None) -> str | None:
 
 
 # Same identity and wording as loadPointIdentity / loadPointLabel in static/app.js.
-_LOAD_POINT = re.compile(r"^load_(?P<source>primary|legacy_.+?)_(?:combinations|mixed|stress)_[a-z_]+?_"
+_LOAD_POINT = re.compile(r"^load_primary_(?:combinations|mixed|stress)_[a-z_]+?_"
                          r"(?P<pattern>concurrent|constant|poisson|bursts)(?P<bursts>_bursts)?_(?:c[0-9]+|r[0-9.e+-]+|only)(?:\.|$)")
 LOAD_PATTERN_LABELS = {"constant": "Constant", "poisson": "Poisson", "bursts": "Bursts only"}
 
@@ -186,8 +186,6 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
         # The run page's traffic label (loadPointLabel in app.js): equal rates of two patterns stay distinct.
         parts.append(LOAD_PATTERN_LABELS[traffic["pattern"]]
                      + (" + bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""))
-    if traffic and traffic["source"] != "primary":
-        parts.append(traffic["source"].replace("_", " ").capitalize())
     return " · ".join(parts)
 
 
@@ -315,14 +313,12 @@ def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, 
     return titled("Multi-user", target, "shared-window delivered output"), out
 
 
-def comparison_scope(summary: RunSummary, row: dict) -> str:
-    """The row's scope as the run-detail page shows it (``comparison-summary-scope`` in app.js), each part once.
+def comparison_scope(row: dict) -> str:
+    """The row's scope as the run page shows it (``comparison-summary-scope`` in run-view.mjs).
 
-    A single-target run drops the target name; a check whose condition is the check itself is named once."""
-    parts = [part for part in row["scope"].split(" · ") if part]
-    if not summary.multi and parts and parts[0] in summary.targets:
-        parts = parts[1:]
-    scope = " · ".join(dict.fromkeys(parts))
+    ``row["scope"]`` is the wire's scope (``reporting.comparison_summary``, served by ``run_wire``), which
+    already names each part once and the target only on multi-target runs; only the other-scopes suffix is added."""
+    scope = row["scope"]
     if count := row.get("other_scopes"):
         scope += f" · same result in {count} other scope{'' if count == 1 else 's'}"
     return scope
@@ -335,7 +331,7 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
                "inconclusive": "Inconclusive"}.get(comparison["comparison_status"], "Inconclusive")
     lines: list[SectionLine] = [(0, f"{verdict}; current acceptance: {comparison['current_acceptance']}")]
     for row in comparison["rows"]:
-        lines.append((0, f"{row['label']} ({comparison_scope(summary, row)}): {row['baseline']} -> {row['current']} "
+        lines.append((0, f"{row['label']} ({comparison_scope(row)}): {row['baseline']} -> {row['current']} "
                          f"({row['change']}); {row['verdict']}"))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))

@@ -82,7 +82,7 @@ Open the link it prints, paste your server's address, choose checks and press
 **Launch**. Or stay in the terminal:
 
 ```sh
-giraffe run --url http://127.0.0.1:11434/v1 --html
+giraffe run --url http://127.0.0.1:11434/v1
 ```
 
 The default run checks access, valid responses, answer correctness and time to

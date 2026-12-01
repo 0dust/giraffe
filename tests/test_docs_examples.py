@@ -51,7 +51,7 @@ def test_examples_validate_and_preview_without_traffic(path, monkeypatch, capsys
     assert all(quota is None or quota >= plan['conservative_requests_per_target']
                for quota in plan['target_quotas'].values()), plan['warnings']
     notices = [notice for name in ('time_warnings', 'request_warnings', 'load_warnings',
-                                  'concurrency_warnings', 'capacity_warnings') for notice in plan[name]]
+                                  'concurrency_warnings') for notice in plan[name]]
     assert set(plan['warnings']) == {notice['msg'] for notice in notices}
     assert all(notice['fields'] for notice in notices)
     assert {notice['kind'] for notice in plan['request_warnings']} <= {'adaptive_risk', 'incomplete_coverage'}
@@ -65,7 +65,7 @@ def test_quickstart_uses_shared_defaults_and_model_discovery():
     assert 'python3 -m venv .venv' in quickstart and 'source .venv/bin/activate' in quickstart
     assert 'python -m pip install "giraffe-llm==0.1.0a2"' in quickstart
     command = next(line for line in quickstart.splitlines() if line.startswith('giraffe run '))
-    assert command == 'giraffe run --url http://127.0.0.1:11434/v1 --html'
+    assert command == 'giraffe run --url http://127.0.0.1:11434/v1'
     args = parser().parse_args(shlex.split(command)[1:])
     assert args.model is None
     assert args.checks is None

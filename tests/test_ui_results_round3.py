@@ -80,30 +80,13 @@ record.output='';record.output_chars=0;record.evaluation={scorer:'tool',tool_exp
 """, dom=True)
 
 
-@pytest.mark.parametrize('before,after,verdict,delta', [(1, 4, 'better', '+300%'), (4, 1, 'worse', '-75%')])
-def test_capacity_comparison_direction_and_delta(before, after, verdict, delta):
-    run_render_checks(r"""
-const before=BEFORE,after=AFTER,expected=VERDICT;
-const capacity={status:after>before?'pass':'fail',baseline_highest_acceptable_rate_rps:before,current_highest_acceptable_rate_rps:after,delta_rps:after-before,change_percent:(after-before)/before*100,reason:'Matched complete stages.'};
-const value=report([check('access','pass')],{baseline:{run_id:'old',targets:[{target:'local',traffic_capacity:capacity}]}});detail(value);
-const html=renderComparison(value);assert.match(html,/Tested arrival capacity/);assert(html.includes(DELTA));
-assert(html.includes(`Baseline accepted rate</dt><dd>${before} req/s`));assert(html.includes(`Current accepted rate</dt><dd>${after} req/s`));
-assert(html.includes(after>before?'Passed':'Failed'));
-for(const metric of ['throughput','output_tokens_per_second','generation_tokens_per_second']){
- const row={metric,status:after>before?'pass':'fail',baseline:before,current:after,threshold:20,worsening:after>before?-300:75,worsening_interval_95:after>before?[-310,-290]:[70,80]};
- const table=comparisonTable([row]);assert(table.includes(expected==='better'?'No material regression':'Regression detected'));assert(table.includes(DELTA));
- const uncertain=comparisonTable([{...row,status:'inconclusive',reason:'Insufficient samples'}]);assert(uncertain.includes('Insufficient samples'));assert(!uncertain.includes('Regression detected'));
-}
-""".replace('BEFORE', str(before)).replace('AFTER', str(after)).replace('VERDICT', repr(verdict)).replace('DELTA', repr(delta)))
-
-
 def test_performance_baseline_route_focuses_only_the_visible_panel():
     run_render_checks(PERFORMANCE + r"""
 (async()=>{
  clearPoll=schedulePoll=updateNav=()=>{};
  const value=report([check('access','pass')],{performance:performanceFixture(),baseline:{run_id:'old',targets:[]}});
  api=async()=>({id:'B',state:'completed',report:value});location.hash='#runs/B/performance/baseline';await route();
- const focused=document.activeElement;assert.equal(reportView.tab,'performance');assert($('#report-performance').contains(focused));assert.equal(focused.closest('[hidden]'),null);assert.equal(focused.closest('details:not([open])'),null);
+ const focused=document.activeElement;assert.equal(runViewState.reportView.tab,'performance');assert($('#report-performance').contains(focused));assert.equal(focused.closest('[hidden]'),null);assert.equal(focused.closest('details:not([open])'),null);
  assert($('#performance-baseline').contains(focused));
  location.hash='#runs/B/results/baseline';await route();assert($('#report-results').contains(document.activeElement));assert.equal(document.activeElement.closest('[hidden]'),null);
 })()

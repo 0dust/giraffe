@@ -65,15 +65,14 @@ async def test_load_guard_matches_dispatch_schedule_and_requests(monkeypatch):
     # Replace the scheduler's wait/transport boundary, preserving arrival_window's
     # final schedule_override, spec_factory and execute callbacks.
     monkeypatch.setattr(concurrent_load.uuid, "uuid4", lambda: SimpleNamespace(hex=NONCE))
-    settings, sources, points = _load_guard_cases()
+    settings, points = _load_guard_cases()
     guard = _load_test()
-    assert settings.migrated_tests
     request_index = 0
     for point_index, original in enumerate(points):
         point = deepcopy(original)
         config = _config(checks=["load"])
         run = DispatchCaptureRun(config, one_request=point["pattern"] == "concurrent")
-        source = sources[point["source"]]
+        source = settings
         calibration = {(size, variant): {"filler_chars": 400}
                        for size in ("short", "medium", "long")
                        for variant in ("short_answer", "long_output")}

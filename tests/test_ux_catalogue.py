@@ -27,15 +27,14 @@ def browser_logic(body, config=None):
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from MODULE_PATH;
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={},groups={},listeners={},storage=new Map();
-const context={assert,structuredClone,FormData,AbortController,...formConfig,nodes,groups,listeners,console,
+const context={assert,structuredClone,FormData,AbortController,TextEncoder,nodes,groups,listeners,console,
   sessionStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
   document:{querySelector:q=>nodes[q],querySelectorAll:q=>groups[q] || [],addEventListener:(event,fn)=>listeners[event]=fn},
   window:{addEventListener(){}},location:{hash:'#new'},setTimeout(){},clearTimeout(){}};
 context.bootstrap=BOOTSTRAP;context.config=CONFIG;
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-await vm.runInNewContext(source+'\nstate.bootstrap=bootstrap;state.bootstrap.config=config;state.config=config;\n(async()=>{'+BODY+'\n})()',context);
+await (await loadApp(context)).run('\nstate.bootstrap=bootstrap;state.bootstrap.config=config;state.config=config;\n(async()=>{'+BODY+'\n})()');
 """
     substitutions = {
         "MODULE_PATH": json.dumps((STATIC / "form-config.mjs").as_uri()),
@@ -173,7 +172,7 @@ const form={elements:{sessions_profile:{value:'correctness'},profile_edits_sessi
 const selector={name:'profile_sessions_modes',id:'field-profile_sessions_modes',tagName:'SELECT',dataset:{},value:'fixed',
   matches:()=>false,closest:key=>({'[data-profile-settings]':profile,'[data-test-editor]':{},'#new-run-form':form})[key]||null};
 form.elements.profile_sessions_modes=selector;nodes['#new-run-form']=form;
-state.bootstrap.checks=[];syncPackControls=()=>{};configChanged=()=>{};scheduleRequestPlan=()=>{};updateBounds=()=>{};handlePerformanceChange=()=>false;
+state.bootstrap.checks=[];syncPackControls=()=>{};configChanged=()=>{};scheduleRequestPlan=()=>{};updateBounds=()=>{};
 for(const mode of ['fixed','live','fixed,live','fixed']){
   selector.value=mode;listeners.change({target:selector});
   assert.equal(hint.textContent,sessionHistoryDescription(mode));
@@ -427,7 +426,7 @@ values.getAll=key=>key==='check'?['correctness','serving']:[];values.set('traffi
 for(const name of check.option_fields)values.set('test_correctness_'+name,String(optionDefault(config,check,name)));
 for(const name of check.limit_fields)values.set('test_correctness_limit_'+name,config.limits[name]==null?'':String(config.limits[name]));
 values.set('test_correctness_limit_min_correctness','95');values.set('test_serving_limit_max_error_rate','5');
-const saved=configureTests(config,values,bootstrap.checks,config.traffic,{percentageInputs:true});
+const saved=configureTests(config,values,bootstrap.checks,{percentageInputs:true});
 assert.equal(saved.test_options.correctness.limits.min_correctness,.95);
 assert.equal(saved.test_options.serving.limits.max_error_rate,.05);
 const elements={samples:{value:'3'}};
@@ -529,9 +528,9 @@ const check=bootstrap.checks.find(item=>item.id==='correctness');
 assert.equal(optionValue(config,check,'concurrency'),4);
 const values=new FormData();values.append('check','correctness');
 values.set('test_mode_correctness','custom');values.set('test_correctness_concurrency','4');
-const saved=configureTests(config,values,bootstrap.checks,bootstrap.load_test.defaults);
+const saved=configureTests(config,values,bootstrap.checks);
 assert.equal(Object.hasOwn(saved,'default_concurrency'),false);
 assert.equal(Object.hasOwn(saved.test_options.correctness || {},'concurrency'),false);
 const explicit={...config,default_concurrency:4};
-assert.equal(configureTests(explicit,values,bootstrap.checks,bootstrap.load_test.defaults).default_concurrency,4);
+assert.equal(configureTests(explicit,values,bootstrap.checks).default_concurrency,4);
 """, RunConfig(targets=[{'name': 'local', 'url': 'http://local', 'model': 'm'}], checks=['correctness']))

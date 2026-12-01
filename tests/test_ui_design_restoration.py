@@ -27,7 +27,7 @@ def test_index_and_app_have_no_inline_scripts_or_handlers():
 
 
 def test_reference_coat_stepper_mosaic_and_quick_fill_are_present():
-    app = (STATIC / "app.js").read_text()
+    app = (STATIC / "app.js").read_text() + (STATIC / "run-view.mjs").read_text()
     css = (STATIC / "styles.css").read_text()
     for name in ("coatGeometry", "coatPolygons", "reticulateCells", "initReticulate", "renderHeroCoat",
                  "request-mosaic", "conditionGeometry", "spotGlyph", "handleConditionChange", "jumpConditionPage"):

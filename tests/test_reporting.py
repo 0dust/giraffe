@@ -1,11 +1,10 @@
 import json
-import re
 from pathlib import Path
 
 import pytest
 
 from giraffe.models import CheckResult, RequestRecord, RunConfig, RunReport, Target
-from giraffe.reporting import _compare_metric, compare_baseline, write_report
+from giraffe.reporting import _compare_metric, _summary_change, compare_baseline, write_report
 
 
 def make_report(run_id: str = "current", *, latency: float = 100, count: int = 8) -> RunReport:
@@ -36,10 +35,52 @@ def baseline_check(report: RunReport) -> CheckResult:
     return next(check for check in report.checks if check.id == "baseline")
 
 
+def test_per_record_error_rate_uses_evaluated_outcomes():
+    from giraffe.reporting import _metric_values
+
+    template = make_report(count=1).requests[0]
+    records = [template.model_copy(update=changes) for changes in (
+        {}, {"status": "cancelled", "valid": False}, {"valid": False},
+        {"status": "timeout", "valid": False, "intentional": True},
+    )]
+    assert _metric_values(records)["error_rate"] == [0.0, 1.0]
+
+
+def test_multi_user_per_record_error_rate_retains_wrong_answer_error():
+    from giraffe.reporting import _metric_values
+
+    record = make_report(count=1).requests[0]
+    record.check_ids = ["multi_user"]
+    record.workload = {"session_id": "one-session"}
+    record.score = False
+    assert _metric_values([record], check="multi_user")["error_rate"] == [1.0]
+
+
+@pytest.mark.parametrize("status,error", [
+    ("completed", "reasoning exhausted the output budget before an answer"),
+    ("failed", "response contained no useful answer output"),
+])
+def test_retention_none_preserves_reasoning_budget_outcome(status, error, tmp_path):
+    from giraffe.cli import load_report
+
+    report = make_report(count=1)
+    report.manifest["config"]["retention"] = "none"
+    record = report.requests[0]
+    record.status, record.error, record.valid = status, error, False
+    record.output, record.reasoning, record.reasoning_tokens = "", "private reasoning", None
+    record.finish_reason = "length"
+    json_path = write_report(report, tmp_path)
+    raw = json.loads(json_path.read_text())["requests"][0]
+    saved = load_report(json_path).requests[0]
+    assert raw["outcome"] == saved.outcome == record.outcome == "budget_exhausted"
+    assert saved.reasoning == "" and saved.reasoning_stripped
+    assert record.reasoning_stripped is False
+
+
 @pytest.mark.parametrize("comparison_status", ["pass", "fail", "inconclusive"])
 def test_comparison_summary_keeps_absolute_failure_separate_from_recorded_verdict(comparison_status):
-    from giraffe.reporting import _render, comparison_summary
-    from giraffe.web import _api_report
+    from giraffe.reporting import comparison_summary
+    from giraffe.run_wire import api_report
 
     report = make_report()
     report.checks[0].status = "fail"
@@ -68,29 +109,22 @@ def test_comparison_summary_keeps_absolute_failure_separate_from_recorded_verdic
     assert row["baseline"] == "222.6 ms" and row["current"] == "288.4 ms"
     assert row["change"] == "+29.6%"
     assert row["samples"] == "Baseline n=6 · Current n=6"
-    assert row["scope"] == "local · Answer correctness · Warm-up"
+    assert row["scope"] == "Answer correctness · Warm-up"  # One target: no target name.
     assert row["status"] == comparison_status
     assert row["evidence_section"] == "timing"
     assert "Sample variation" in row["reason"]
-    assert _api_report(report)["comparison_summary"] == summary
+    assert api_report(report)["comparison_summary"] == summary
     assert report.model_dump(mode="json") == before
-    html = _render(report)
-    top = html[html.index('class="comparison-summary"'):html.index('<div id="html-results"')]
-    assert "Current acceptance:" in top and "Baseline comparison:" in top
-    assert "222.6 ms" in top and "288.4 ms" in top and "+29.6%" in top
-    assert "Oct 24, 2026, 12:00 UTC" in top and "Reference acceptance: fail" in top
-    assert "Saving a reference does not approve its acceptance result." in top
 
 
 def test_comparison_summary_absent_incompatible_and_legacy_evidence_remain_explicit():
-    from giraffe.reporting import _render, comparison_summary
+    from giraffe.reporting import comparison_summary
 
     report = make_report()
     assert comparison_summary(report) == {
         "current_acceptance": "pass", "comparison_status": "absent", "reference": None,
         "reason": "No baseline selected.", "rows": [], "total_rows": 0, "omitted_rows": 0,
     }
-    assert "No baseline selected." in _render(report)
     report.baseline = {"run_id": "old", "status": "inconclusive", "source_outcome": "pass",
                        "targets": [{"target": "local", "reasons": ["Workloads differ."],
                                     "comparisons": []}]}
@@ -129,7 +163,6 @@ def test_comparison_summary_legacy_change_matches_each_table(metric, before, aft
     }]}
     row = comparison_summary(report)["rows"][0]
     assert row["change"] == change
-    assert row["change_html"] == change_html
 
 
 def test_comparison_summary_deduplicates_scopes_and_prefers_recorded_values():
@@ -162,8 +195,8 @@ def test_comparison_summary_does_not_claim_a_policy_change_without_baseline_evid
     qualification, tmp_path, capsys,
 ):
     from giraffe.cli import _print_result
-    from giraffe.reporting import _baseline_summary_html, comparison_summary
-    from giraffe.web import _api_report
+    from giraffe.reporting import comparison_summary
+    from giraffe.run_wire import api_report
     from tests.test_gateway_policy import configuration
 
     current, previous = make_report(count=0), make_report("baseline", count=0)
@@ -188,12 +221,10 @@ def test_comparison_summary_does_not_claim_a_policy_change_without_baseline_evid
     summary = comparison_summary(compared)
     row = summary["rows"][0]
     assert row["baseline"] == "Not recorded"
-    assert row["change"] == row["change_html"] == "Not comparable"
+    assert row["change"] == "Not comparable"
     assert row["status"] == "inconclusive"
-    assert _api_report(compared)["comparison_summary"] == summary
-    html = _baseline_summary_html(compared)
-    assert "<dt>Observed change</dt><dd>Not comparable</dd>" in html
-    _print_result(compared, tmp_path / "report.json", None, {})
+    assert api_report(compared)["comparison_summary"] == summary
+    _print_result(compared, tmp_path / "report.json", None, {}, directory=tmp_path)
     output = capsys.readouterr().out
     assert "(Not comparable); Inconclusive" in " ".join(output.split())
     assert "Same qualification" not in output and "Qualification changed" not in output
@@ -201,8 +232,8 @@ def test_comparison_summary_does_not_claim_a_policy_change_without_baseline_evid
 
 
 def test_comparison_summary_preserves_distinct_target_incompatibility_reasons():
-    from giraffe.reporting import _baseline_summary_html, comparison_summary
-    from giraffe.web import _api_report
+    from giraffe.reporting import comparison_summary
+    from giraffe.run_wire import api_report
 
     current, previous = make_report(count=0), make_report("baseline", count=0)
     for report in (current, previous):
@@ -219,9 +250,7 @@ def test_comparison_summary_preserves_distinct_target_incompatibility_reasons():
     assert "Target url differs or is unknown." in rows["other"]["reason"]
     assert all(not row.get("other_scopes") for row in rows.values())
     assert summary["total_rows"] == 2 and summary["omitted_rows"] == 0
-    assert _api_report(compared)["comparison_summary"] == summary
-    html = _baseline_summary_html(compared)
-    assert all(row["reason"] in html for row in rows.values())
+    assert api_report(compared)["comparison_summary"] == summary
 
 
 @pytest.mark.parametrize("same_scope", [False, True])
@@ -234,7 +263,7 @@ def test_comparison_summary_preserves_distinct_target_incompatibility_reasons():
     {"timing_quality": {"current": {"status": "client_delayed", "affected_requests": 1}}},
 ])
 def test_comparison_summary_does_not_merge_different_recorded_evidence(same_scope, difference):
-    from giraffe.reporting import _render, comparison_summary
+    from giraffe.reporting import comparison_summary
 
     original = {
         "check": "correctness", "scenario": "warm", "metric": "latency_ms",
@@ -257,23 +286,7 @@ def test_comparison_summary_does_not_merge_different_recorded_evidence(same_scop
         "comparison-metric-0-0", "comparison-metric-0-1",
     }
     assert all(not row.get("other_scopes") for row in summary["rows"])
-    html = _render(report)
-    for row in summary["rows"]:
-        assert f'href="#{row["evidence_id"]}"' in html
-        assert html.count(f'id="{row["evidence_id"]}"') == 1
     assert report.model_dump(mode="json") == before
-
-
-@pytest.mark.parametrize("value,expected", [
-    (None, "Date not recorded"),
-    ("2026-10-04T10:00:00.123456Z", "Oct 4, 2026, 10:00 UTC"),
-    ("2026-10-04T10:00:00.123456", "Oct 4, 2026, 10:00"),
-    ("<unrecorded>", "&lt;unrecorded&gt;"),
-])
-def test_comparison_summary_human_date(value, expected):
-    from giraffe.reporting import _summary_when
-
-    assert _summary_when(value) == expected
 
 
 @pytest.mark.parametrize("row,expected", [
@@ -305,12 +318,10 @@ def test_comparison_summary_change_formats_outcomes_and_observed_values(row, exp
 def test_comparison_summary_policy_change_uses_the_same_evidence_guard_in_html(
     before, after, status, expected, expected_html,
 ):
-    from giraffe.reporting import _summary_change, _summary_change_html
 
     row = {"metric": "policy_acceptance", "check": "gateway_policy", "aggregation": "observed",
            "baseline": before, "current": after, "status": status}
     assert _summary_change(row) == expected
-    assert _summary_change_html(row) == expected_html
 
 
 @pytest.mark.parametrize("change,expected,expected_html", [
@@ -320,34 +331,9 @@ def test_comparison_summary_policy_change_uses_the_same_evidence_guard_in_html(
     ({"observed_delta": 4}, "+4.0", "+4.0"),
 ])
 def test_comparison_summary_policy_guard_preserves_recorded_numeric_changes(change, expected, expected_html):
-    from giraffe.reporting import _summary_change, _summary_change_html
 
     row = {"metric": "policy_acceptance", "check": "gateway_policy", "status": "inconclusive", **change}
     assert _summary_change(row) == expected
-    assert _summary_change_html(row) == expected_html
-
-
-def test_comparison_summary_html_collapses_evidence_and_formats_reference_once():
-    from giraffe.reporting import _baseline_summary_html, comparison_summary
-
-    report = make_report()
-    absent = _baseline_summary_html(report)
-    assert absent.count("No baseline selected") == 1 and "<details" not in absent
-    report.baseline = {"run_id": "unique-reference-id", "status": "fail",
-        "source_started_at": "2026-10-04T15:30:00.123456+05:30", "targets": [{
-            "target": "local", "comparisons": [{"metric": "correctness_rate", "baseline": 1,
-                "current": 0, "status": "fail", "scenario": scope} for scope in ("warm", "cold", "other")],
-        }]}
-    html = _baseline_summary_html(report)
-    head, details = html.split('<details class="comparison-summary-details">')
-    assert " open" not in html
-    assert "Oct 4, 2026, 10:00 UTC" in head
-    assert "2026-10-04T" not in html and "123456" not in html
-    assert html.count("unique-reference-id") == 1
-    assert 'class="comparison-summary-row"' in details and "-100.0 pp" in details
-    assert "same result in 2 other scopes" in details
-    for text in (comparison_summary(report)["reason"], "Saving a reference does not approve its acceptance result."):
-        assert text in details and text not in head
 
 
 def test_comparison_summary_prioritizes_recorded_failures_and_bounds_the_headline():
@@ -366,7 +352,7 @@ def test_comparison_summary_prioritizes_recorded_failures_and_bounds_the_headlin
 
 
 def test_comparison_summary_uses_load_dispatch_counts_and_keeps_unique_evidence_targets():
-    from giraffe.reporting import _render, comparison_summary
+    from giraffe.reporting import comparison_summary
 
     report = make_report()
     metric = {"metric": "latency_ms", "check": "correctness", "scenario": "warm",
@@ -388,11 +374,6 @@ def test_comparison_summary_uses_load_dispatch_counts_and_keeps_unique_evidence_
     assert load["evidence_id"] == "comparison-load-0-0"
     assert qualified["status"] == "pass" and qualified["verdict"] == "Interpretation limited"
     assert qualified["evidence_id"] == "comparison-metric-0-0"
-    html = _render(report)
-    assert 'href="#comparison-metric-0-0"' in html
-    assert html.count('id="comparison-metric-0-0"') == 1
-    assert 'href="#comparison-load-0-0"' in html
-    assert html.count('id="comparison-load-0-0"') == 1
 
 
 @pytest.mark.parametrize("before,after,change,expected", [
@@ -413,15 +394,11 @@ def test_html_export_summary_preserves_recorded_load_acceptance_changes(tmp_path
     }]}
 
     assert comparison_summary(report)["rows"][0]["change"] == expected
-    _, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    summary = html.split('class="comparison-summary"', 1)[1].split('<div id="html-results"', 1)[0]
-    assert f'<dt>Observed change</dt><dd>{expected}</dd>' in summary
-    assert '<dt>Observed change</dt><dd>Not recorded</dd>' not in summary
+    write_report(report, tmp_path)
 
 
 def test_comparison_summary_surfaces_changed_latency_and_correctness_among_uncertain_metrics():
-    from giraffe.reporting import _render, comparison_summary
+    from giraffe.reporting import comparison_summary
 
     current = make_report(latency=288.4, count=4)
     reference = make_report("reference", latency=222.6, count=4)
@@ -442,15 +419,12 @@ def test_comparison_summary_surfaces_changed_latency_and_correctness_among_uncer
     assert rows["latency_ms"]["status"] == "inconclusive"
     assert rows["correctness_rate"]["baseline"] == rows["correctness_rate"]["current"] == "75.0%"
     assert len(summary["rows"]) == 3
-    html = _render(compared)
-    top = html.split('class="comparison-summary"', 1)[1].split('<div id="html-results"', 1)[0]
-    assert "222.6 ms" in top and "288.4 ms" in top and "75.0%" in top
 
 
 @pytest.mark.parametrize("include_samples", [True, False])
 def test_comparison_api_accepts_legacy_token_only_output_work_without_fabricating_missing_fields(include_samples):
-    from giraffe.reporting import _render, comparison_summary
-    from giraffe.web import _api_report
+    from giraffe.reporting import comparison_summary
+    from giraffe.run_wire import api_report
 
     report = make_report()
     work = {"baseline": {"reported_output_tokens_p50": 10},
@@ -463,7 +437,7 @@ def test_comparison_api_accepts_legacy_token_only_output_work_without_fabricatin
             "scenario": "warm", "status": "inconclusive", "output_work": work}],
     }]}
     before = report.model_dump(mode="json")
-    api = _api_report(report)
+    api = api_report(report)
     assert api["comparison_summary"] == comparison_summary(report)
     rows = {row["metric"]: row for row in api["comparison_summary"]["rows"]}
     assert rows["output_tokens"]["baseline"] == "10.0 tokens"
@@ -473,18 +447,12 @@ def test_comparison_api_accepts_legacy_token_only_output_work_without_fabricatin
     assert rows["output_tokens"]["evidence_id"] == "comparison-output-0-0"
     assert rows["output_chars"]["baseline"] == rows["output_chars"]["current"] == "Not recorded"
     assert rows["output_chars"]["evidence_id"] == "comparison-output-0-1"
-    html = _render(report)
-    assert "10.0 tokens" in html
-    assert html.count('id="comparison-output-0-0"') == 1
-    assert 'href="#comparison-output-0-0"' in html
     assert report.model_dump(mode="json") == before
 
 
-@pytest.mark.parametrize("empty_traffic", [False, True])
 @pytest.mark.parametrize("empty_output_side", ["baseline", "current"])
-def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(empty_traffic, empty_output_side):
-    from giraffe.reporting import _render
-    from giraffe.web import _api_report
+def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(empty_output_side):
+    from giraffe.run_wire import api_report
 
     report = make_report()
     point = {"type": "combinations", "shape": "short_short", "pattern": "concurrent",
@@ -496,10 +464,6 @@ def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(
         {"target": "other", "comparisons": []},
         {"target": "local", "comparisons": [{"metric": "latency_ms", "check": "load",
             "scenario": "warm", "status": "pass", "output_work": work}],
-         "traffic_capacity": {} if empty_traffic else {
-             "status": "fail", "baseline_highest_acceptable_rate_rps": 4,
-             "current_highest_acceptable_rate_rps": 2, "delta_rps": -2, "reason": "Accepted rate fell.",
-         },
          "load_test": {"status": "fail", "points": [
              {"baseline": point, "current": point, "status": "pass", "reason": "Still accepted."},
              {"baseline": {**point, "level": 4}, "current": {**point, "level": 4, "status": "fail"},
@@ -507,17 +471,10 @@ def test_comparison_evidence_ids_follow_sources_despite_empty_optional_evidence(
          ]}},
     ]}
     before = report.model_dump(mode="json")
-    summary = _api_report(report)["comparison_summary"]
+    summary = api_report(report)["comparison_summary"]
     load = next(row for row in summary["rows"] if row["reason"] == "Lost accepted load.")
     assert load["evidence_id"] == "comparison-load-1-1"
-    html = _render(report)
-    assert 'href="#comparison-load-1-1"' in html and html.count('id="comparison-load-1-1"') == 1
-    if not empty_traffic:
-        traffic = next(row for row in summary["rows"] if row["reason"] == "Accepted rate fell.")
-        assert traffic["evidence_id"] == "comparison-traffic-1"
-        assert html.count('id="comparison-traffic-1"') == 1
-    else:
-        assert all(not row["metric"].endswith("(requests/s)") for row in summary["rows"])
+    assert all(not row["metric"].endswith("(requests/s)") for row in summary["rows"])
     assert report.model_dump(mode="json") == before
 
 
@@ -575,9 +532,9 @@ def dead_endpoint_report():
 
     report = make_report(count=8)
     report.overall = "fail"
-    report.checks = [CheckResult(id="capacity", target="local", title="Capacity", status="fail",
-        summary="Some incoming rates exceeded known-answer, error or timing limits.",
-        metrics={"traffic_stages": [], "highest_acceptable_rate_rps": None})]
+    report.checks = [CheckResult(id="load", target="local", title="Load test", status="fail",
+        summary="Some load points exceeded known-answer, error or timing limits.",
+        metrics={"points": []})]
     for record in report.requests:
         record.status, record.valid, record.http_status = "failed", False, None
         record.error, record.score = "request failed (ConnectError)", None
@@ -598,13 +555,7 @@ def test_short_baseline_summary_names_sample_gate_for_both_runs():
 def test_dead_endpoint_headline_and_bounded_html_keep_complete_json(tmp_path):
     report = dead_endpoint_report()
     before = report.model_dump_json()
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    print(f"dead endpoint HTML bytes: {html_path.stat().st_size}")
-    assert "Could not connect to http://localhost:8000 (ConnectError); no checks could run" in html
-    assert "highest tested acceptable arrival rate" not in html
-    assert html_path.stat().st_size < 60_000
-    assert 'href="report.json"' in html
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
     assert saved.requests[0].evaluation == report.requests[0].evaluation
     assert report.model_dump_json() == before
@@ -615,11 +566,7 @@ def test_html_caps_request_details_and_raw_bodies_without_losing_json(tmp_path):
     report.manifest["config"]["retention"] = "all"
     report.requests[-1].output = "<script>" + "long body " * 10000
     report.requests[-1].score = False
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    assert "Showing 25 of 80 request details" in html
-    assert "&lt;script&gt;" in html and "<script>" not in html
-    assert html_path.stat().st_size < 120_000
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
     assert saved.requests[-1].output == report.requests[-1].output
 
@@ -638,43 +585,22 @@ def test_html_logprob_alternatives_are_visible_despite_large_token_byte_arrays(p
     record.output, record.output_chars = text, len(text)
     record.logprob_evidence = collect_logprobs({"content": [entry]}, text, 2)
     before = report.model_dump_json()
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    html, data = html_path.read_text(), json_path.read_text()
-    assert ("ALT_ONLY_SECRET" in html) == retained
+    json_path = write_report(report, tmp_path)
+    data = json_path.read_text()
     assert ("ALT_ONLY_SECRET" in data) == retained
-    assert "<script>" not in html
-    assert ("ALT_ONLY_SECRET&lt;script&gt;" in html) == retained
-    baseline = report.model_copy(deep=True)
-    baseline.requests[0].logprob_evidence = None
-    _, baseline_html = write_report(baseline, tmp_path / "without-logprobs", html=True)
-    # Bound evidence growth independently of shared report markup. Raw byte
-    # arrays must not be duplicated into the human-readable HTML.
-    assert html_path.stat().st_size - baseline_html.stat().st_size < 6_000
-    assert '"bytes":' not in html
-    assert 'data:application/json' not in html
     saved = RunReport.model_validate_json(data)
     if retained:
         assert saved.requests[0].logprob_evidence == record.logprob_evidence
-        assert 'href="report.json"' in html
     else:
         assert saved.requests[0].logprob_evidence.tokens == []
+    # The exported page follows retention too; its text stays inert.
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    assert write_report_html(tmp_path).status == "written"
+    exported = export_text(tmp_path)
+    assert ("ALT_ONLY_SECRET" in exported) == retained
+    assert "ALT_ONLY_SECRET<script>" not in exported.split('<script type="application/json"')[0]
     assert report.model_dump_json() == before
-
-
-@pytest.mark.parametrize("change", ["http_error", "success", "timeout", "no_requests"])
-def test_connection_headline_requires_only_connection_failures(change, tmp_path):
-    report = dead_endpoint_report()
-    if change == "http_error":
-        report.requests[0].http_status = 503
-    elif change == "success":
-        report.requests[0].status, report.requests[0].valid = "completed", True
-    elif change == "timeout":
-        report.requests[0].status, report.requests[0].error = "timeout", "request timeout (ReadTimeout)"
-    else:
-        report.requests = []
-    _, path = write_report(report, tmp_path, html=True)
-    assert "Could not connect to" not in path.read_text()
-    assert "highest tested acceptable arrival rate" in path.read_text()
 
 
 @pytest.mark.parametrize("policy", ["all", "failures", "none"])
@@ -692,11 +618,8 @@ def test_mismatch_excerpts_are_escaped_and_follow_retention(policy, tmp_path):
     check.status = "fail"
     check.summary = report.requests[0].score_message
     check.metrics["scenarios"] = {"example": {"title": "Example", "status": "fail", "summary": check.summary}}
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
-    html = html_path.read_text()
-    assert "<received" not in html
-    assert ('&lt;received' in html) == (policy != "none")
     assert ("received:" in saved.requests[0].score_message) == (policy != "none")
     assert ("received:" in saved.checks[0].summary) == (policy != "none")
     assert ("received:" in saved.checks[0].metrics["scenarios"]["example"]["summary"]) == (policy != "none")
@@ -1076,7 +999,7 @@ def test_serialized_retention_preserves_measurements_scores_and_source(policy, t
     report.requests[2].status = "timeout"
     report.requests[2].valid = False
     report.requests[2].error = "Request timed out"
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
     assert saved.requests[1].score is False
     assert saved.requests[1].output_chars == 9
@@ -1086,9 +1009,6 @@ def test_serialized_retention_preserves_measurements_scores_and_source(policy, t
     assert bool(saved.requests[0].output) is (policy == "all")
     assert bool(saved.requests[1].output) is (policy != "none")
     assert bool(saved.requests[1].reasoning) is (policy != "none")
-    assert html_path.exists()
-    assert "Measurements by scenario" in html_path.read_text()
-    assert "Errors / timeouts" in html_path.read_text()
 
 
 @pytest.mark.parametrize("policy", ["all", "failures", "none"])
@@ -1132,7 +1052,7 @@ def test_tool_evidence_retention_and_html(policy, content_status, tmp_path):
         "response_events": events, "response_events_truncated": True,
     })
     before = report.model_dump()
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text()).requests[0]
     retained = policy == "all" or (policy == "failures" and content_status == "fail")
     assert saved.tool_evaluation.model_dump() == outcomes | {
@@ -1146,32 +1066,20 @@ def test_tool_evidence_retention_and_html(policy, content_status, tmp_path):
     assert saved.response_events_truncated is True
     assert saved.score == (content_status != "fail")
     assert report.model_dump() == before
-    html = html_path.read_text()
-    for label in ("Tool-call expectations", "Assistant content", "Tool calls", "Protocol"):
-        assert label in html
-    assert "Content &lt;verdict&gt;." in html
-    assert "&lt;Delhi&gt;" in html
-    assert "<actual-response>" not in html
-    assert "<observed-secret>" not in html
-    assert ("&lt;observed-secret&gt;" in html) == retained
-    assert ("&lt;actual-response&gt;" in html) == retained
-    assert ("Expected &lt;tail&gt;" in html) == (content_status != "not_checked")
-    assert "No expected answer configured." not in html
 
 
 def test_legacy_tool_report_remains_readable(tmp_path):
     report = make_report(count=1)
     report.requests[0].evaluation = None
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
     assert saved.requests[0].tool_evaluation is None
-    assert "Request evidence" in html_path.read_text()
 
 
 def test_baseline_roundtrip_works_after_bodies_are_stripped(tmp_path: Path):
     previous = make_report("baseline")
     previous.manifest["config"]["retention"] = "none"
-    saved, _ = write_report(previous, tmp_path)
+    saved = write_report(previous, tmp_path)
     reloaded = RunReport.model_validate_json(saved.read_text())
     assert reloaded.requests[0].output == ""
     result = compare_baseline(make_report(latency=200), reloaded)
@@ -1186,19 +1094,13 @@ def test_html_escapes_target_response_and_request_links(tmp_path: Path):
     report.requests[0].output = payload
     report.requests[0].id = '" onclick="alert(1)'
     report.checks[0].evidence_ids = [report.requests[0].id]
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    assert payload not in html
-    assert "&lt;script&gt;" in html
-    assert 'href="#request-0"' in html
-    assert '<script' not in html
-    assert 'src="http' not in html
+    json_path = write_report(report, tmp_path)
     assert json.loads(json_path.read_text())["requests"][0]["output"] == payload
 
 
 def test_regression_evidence_bodies_are_retained_as_failures(tmp_path: Path):
     report = compare_baseline(make_report(latency=200), make_report("baseline"))
-    json_path, _ = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
     assert saved.requests[0].output == "42"
     assert saved.baseline["status"] == "fail"
@@ -1255,7 +1157,7 @@ def test_intentional_cancellation_is_not_a_retention_failure(tmp_path: Path):
     report.requests[0].status = "cancelled"
     report.requests[0].valid = False
     report.requests[0].score = None
-    json_path, _ = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
     assert saved.requests[0].output == ""
 
@@ -1277,33 +1179,6 @@ def test_intentional_client_deadline_does_not_create_baseline_error_regression(s
                    for row in result.baseline["targets"][0]["comparisons"])
 
 
-def test_unselected_traffic_configuration_does_not_invalidate_other_checks():
-    current, previous = make_report(), make_report("baseline")
-    for report in (current, previous):
-        report.manifest["config"]["checks"] = ["correctness"]
-        report.manifest["effective_traffic"] = report.manifest["config"]["traffic"].copy()
-    current.manifest["config"]["traffic"]["rates"] = [1, 20]
-    current.manifest["effective_traffic"]["rates"] = [1, 20]
-    assert baseline_check(compare_baseline(current, previous)).status == "pass"
-
-
-def test_pack_html_separates_rates_and_qualifies_quiet_failure():
-    from giraffe.models import CheckResult
-    from giraffe.reporting import _traffic_table
-
-    check = CheckResult(id="capacity", target="local", title="Capacity", status="fail",
-                        summary="Quiet failed", metrics={
-        "request_pack": {"control_status": "fail", "all_cases_scored": False},
-        "traffic_stages": [{"rate_rps": 10, "status": "pass", "goodput_rps": 3,
-                            "valid_throughput_rps": 8}],
-    })
-    content = _traffic_table(check)
-    assert "Valid throughput" in content and "8 requests/s" in content
-    assert "Scored-subset correct goodput" in content and "3 requests/s" in content
-    assert "Loaded result: pass; quiet failed" in content
-    assert 'class="badge pass"' not in content
-
-
 @pytest.mark.parametrize("policy,score,retained", [
     ("all", True, True), ("failures", False, True),
     ("failures", True, False), ("none", False, False),
@@ -1318,14 +1193,10 @@ def test_judge_rationale_follows_answer_retention_without_losing_votes(tmp_path,
         "judgement": {"status": "pass" if score else "fail", "votes": [vote]},
     })
     original = report.model_copy(deep=True)
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = json.loads(json_path.read_text())["requests"][0]
     assert saved["judgement"]["votes"][0]["verdict"] == score
     assert bool(saved["judgement"]["votes"][0]["reason"]) == retained
-    content = html_path.read_text()
-    assert "AI judge verdicts" in content
-    assert "<script>private rationale</script>" not in content
-    assert ("&lt;script&gt;private rationale&lt;/script&gt;" in content) == retained
     assert report == original
 
 
@@ -1341,23 +1212,18 @@ def test_evaluation_context_and_schema_error_survive_report_retention(policy, tm
     record.evaluation = EvaluationEvidence(messages=[{"role": "user", "content": "<question>"}],
                                             scorer="json", expected=None, expected_provided=True,
                                             schema={"$ref": "#"}, rubric="No <invention>")
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text()).requests[0]
     assert saved.evaluation.messages == record.evaluation.messages
     assert saved.evaluation.schema_ == {"$ref": "#"}
     assert saved.evaluation.expected_provided and saved.evaluation.expected is None
     assert saved.evaluation_error == "schema_recursion"
     assert bool(saved.output) is (policy != "none")
-    html = html_path.read_text()
-    for text in ("Input messages", "Expected answer", "Answer check", "JSON schema", "&lt;question&gt;", "No &lt;invention&gt;"):
-        assert text in html
-    assert "<question>" not in html
 
 
 @pytest.mark.parametrize("scorer", ["none", "json", "judge"])
 def test_request_evidence_distinguishes_unscored_purpose_from_expected_answer(scorer):
     from giraffe.models import EvaluationEvidence
-    from giraffe.reporting import _render
 
     report = make_report(count=1)
     record = report.requests[0]
@@ -1366,11 +1232,6 @@ def test_request_evidence_distinguishes_unscored_purpose_from_expected_answer(sc
         messages=[], scorer=scorer, expected={"purpose": "observe <sustained> answer generation"},
         expected_provided=True,
     )
-    html = _render(report)
-    assert "observe &lt;sustained&gt; answer generation" in html
-    assert "<sustained>" not in html
-    assert ("<h3>Purpose</h3>" in html) is (scorer == "none")
-    assert ("<h3>Expected answer</h3>" in html) is (scorer != "none")
     assert record.score is None
 
 
@@ -1383,36 +1244,6 @@ def test_schema_evaluation_error_cannot_produce_passing_comparison(side):
     result = compare_baseline(current, baseline)
     assert result.baseline["status"] == "inconclusive"
     assert "answer evaluation failed" in str(result.baseline)
-
-
-@pytest.mark.parametrize("status", ["fail", "inconclusive", "blocked"])
-@pytest.mark.parametrize("evidence_count", [3, 30])
-def test_html_prioritizes_all_check_evidence_over_request_detail_cap(status, evidence_count, tmp_path):
-    import re
-
-    report = make_report(count=80)
-    evidence = report.requests[-evidence_count:]
-    for index, record in enumerate(evidence):
-        record.score = None
-        record.valid = index % 3 != 0
-        record.elapsed_ms = 1000
-    for record in report.requests[:30]:
-        record.score = False
-    report.checks = [CheckResult(id=name, target="local", title=name, status=status,
-                                summary="Measured evidence", evidence_ids=[r.id for r in evidence] + ["missing"])
-                     for name in ["generation", "first_output", "serving"]]
-    _, path = write_report(report, tmp_path, html=True)
-    html = path.read_text()
-    for index, record in enumerate(evidence):
-        assert f'href="#request-{index}"' in html
-        assert f'<details id="request-{index}">' in html
-        assert f'Request {record.id} ' in html
-    links = re.findall(r'href="#(request-[^"]+)"', html)
-    assert links and all(f'id="{anchor}"' in html for anchor in links)
-    assert len(re.findall(r'<details id="request-', html)) == max(25, evidence_count)
-    if evidence_count < 25:
-        assert 'Request current-0 ' in html
-    assert 'Request current-30 ' not in html
 
 
 def test_old_baseline_none_effective_defaults_match_same_explicit_config():
@@ -1447,41 +1278,14 @@ async def test_saved_report_records_and_displays_applied_sanity_limits(tmp_path,
     if explicit:
         values['limits'] = {'first_output_ms': 800, 'stream_gap_ms': 700}
     report = await runner.run_suite(RunConfig.model_validate(values))
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
-    html = html_path.read_text()
-    for check_id, field, limit, label in (
-        ('first_output', 'first_output_ms', 800 if explicit else 10000, 'p95 first useful output'),
-        ('generation', 'stream_gap_ms', 700 if explicit else 5000, 'Stream pause'),
-    ):
+    for check_id, field, limit in (('first_output', 'first_output_ms', 800 if explicit else 10000),
+                                   ('generation', 'stream_gap_ms', 700 if explicit else 5000)):
         assert saved.manifest['effective_checks'][check_id]['limits'][field] == limit
         assert (field in saved.manifest['default_check_limits'][check_id]) == (not explicit)
-        duration = f'{limit / 1000:g} s' if limit >= 1000 else f'{limit} ms'
-        assert f'{label} ≤ {duration}' + ('' if explicit else ' (default)') in html
     if not explicit:
         assert 'default_concurrency' not in saved.manifest['config']
-
-
-def test_old_report_with_null_effective_limit_metadata_keeps_rendering(tmp_path):
-    report = make_report()
-    report.checks = [CheckResult(id='first_output', target='local', title='First useful output',
-                                status='inconclusive', summary='Timing observed; no acceptance limit configured.')]
-    report.manifest['effective_checks'] = {'first_output': {'limits': None}}
-    report.manifest['default_check_limits'] = None
-    _, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    assert 'Timing observed; no acceptance limit configured.' in html
-    assert 'p95 first useful output ≤' not in html
-
-
-@pytest.mark.parametrize('limit,label', [(999, '999 ms'), (1000, '1 s'), (1500, '1.5 s'), (10000, '10 s')])
-def test_html_applied_limit_uses_readable_duration_units(tmp_path, limit, label):
-    report = make_report()
-    report.checks = [CheckResult(id='first_output', target='local', title='First useful output',
-                                status='pass', summary='Timing met the recorded limit.')]
-    report.manifest['effective_checks'] = {'first_output': {'limits': {'first_output_ms': limit}}}
-    _, html_path = write_report(report, tmp_path, html=True)
-    assert f'p95 first useful output ≤ {label}' in html_path.read_text()
 
 
 def test_comparison_preserves_observations_and_all_interpretation_warnings():
@@ -1504,15 +1308,10 @@ def test_comparison_preserves_observations_and_all_interpretation_warnings():
     assert outputs['observed_change'] == -50
     assert outputs['descriptive'] is True
     assert result.baseline['acceptance'] == {'baseline': 'pass', 'current': 'pass'}
-    from giraffe.reporting import _render
-    html = _render(result)
-    assert 'What changed?' in html and 'Observed change' in html
-    assert 'output lengths differ' in html and 'client scheduling delay' in html
 
 
 @pytest.mark.parametrize("scoped", [False, True])
 def test_comparison_timing_warning_distinguishes_legacy_delay_from_request_overlap(scoped):
-    from giraffe.reporting import _render
 
     current, previous = make_report(), make_report("before")
     current.observations["generator_max_lag_ms"] = 500
@@ -1537,7 +1336,6 @@ def test_comparison_timing_warning_distinguishes_legacy_delay_from_request_overl
         assert "Request-level overlap was not recorded" in warning
         assert "overlaps 8/8" not in warning
         assert "maximum overlapping delay" not in warning
-        assert "run-wide maximum client scheduling delay" in _render(result)
         assert "Overlapping client scheduling delay" not in result.baseline["targets"][0]["summary"]
 
 
@@ -1550,29 +1348,7 @@ def test_low_samples_keep_values_without_claiming_confidence():
     assert 'worsening_interval_95' not in row
 
 
-@pytest.mark.parametrize('old_status,status,label', [('inconclusive', 'pass', 'Accepted now; not established in baseline'),
-    ('fail', 'pass', 'Newly accepted'), ('pass', 'fail', 'Lost'),
-    ('pass', 'pass', 'Still accepted'), ('fail', 'fail', 'Still not accepted')])
-def test_load_comparison_html_labels_acceptance_and_response_measurements(old_status, status, label):
-    from giraffe.reporting import _baseline_table_html, _load_baseline_html
-    from tests.test_load_test_baseline import concurrent_report
-    previous, current = concurrent_report(), concurrent_report()
-    for run, outcome in [(previous, old_status), (current, status)]:
-        point = run.checks[0].metrics['points'][1]
-        point['status'] = point['groups'][0]['status'] = outcome
-    target = compare_baseline(current, previous).baseline['targets'][0]
-    html = _load_baseline_html(target)
-    assert label in html
-    assert 'Highest accepted concurrency (tested)' in html
-    assert 'Baseline:' in html and 'Current:' in html
-    assert 'Short input → Short output · maintained concurrency 4' in html
-    measurements = _baseline_table_html({"targets": [target]})
-    assert 'maintained concurrency 4' in measurements
-    assert 'load_primary_' not in measurements
-
-
 async def test_interference_comparison_keeps_phase_context_in_export(local_tokenizer):
-    from giraffe.reporting import _baseline_table_html
     from tests.test_concurrent_load_reporting import saved_report
     report = await saved_report(interference=True)
     target = compare_baseline(report, report).baseline['targets'][0]
@@ -1580,29 +1356,6 @@ async def test_interference_comparison_keeps_phase_context_in_export(local_token
     assert {row['load_point']['phase'] for row in rows} == {'baseline', 'probe'}
     outputs = [row for row in target['observed_outputs'] if row['load_point']['role'] == 'short_stream']
     assert {row['load_point']['phase'] for row in outputs} == {'baseline', 'probe'}
-    html = _baseline_table_html({"targets": [target]})
-    assert 'Short-only control' in html and 'During long-input probe' in html
-
-
-def test_load_acceptance_export_shows_sample_evidence_neutral_changes_and_exclusions():
-    from giraffe.reporting import _load_baseline_html
-    from tests.test_load_test_baseline import concurrent_report
-    previous, current = concurrent_report(), concurrent_report()
-    point = previous.checks[0].metrics['points'][1]
-    point.update(status='inconclusive', valid=2, reason_code='insufficient_responses',
-                 reason='Two valid responses; more required.')
-    point['groups'][0]['status'] = 'inconclusive'
-    target = compare_baseline(current, previous).baseline['targets'][0]
-    target['load_exclusions'] = [{'scenario': 'raw', 'load_point': target['comparisons'][0]['load_point'],
-                                 'reason': 'Fixture <old> differs.'}]
-    html = _load_baseline_html(target)
-    assert 'Accepted now; not established in baseline' in html
-    assert '2 valid' in html and '12 dispatched' in html and '2 required' in html
-    assert 'Load measurements not compared' in html and 'Fixture &lt;old&gt; differs.' in html
-    neutral = next(row for row in html.split('<tr>') if 'Accepted now; not established' in row)
-    assert 'badge pass' not in neutral
-    del target['load_test']
-    assert 'Fixture &lt;old&gt; differs.' in _load_baseline_html(target)
 
 
 def test_comparison_acceptance_keeps_memory_interruption_and_legacy_output_evidence():
@@ -1616,102 +1369,9 @@ def test_comparison_acceptance_keeps_memory_interruption_and_legacy_output_evide
     assert _comparison_outputs(target) == expected
 
 
-def test_html_baseline_table_uses_actual_comparison_contract():
-    from giraffe.reporting import _render
-
-    report = compare_baseline(make_report(latency=200), make_report("baseline"))
-    html = _render(report)
-    assert '<th>Metric</th><th>Baseline</th><th>Current</th><th>Observed change</th><th>Interpretation</th>' in html
-    assert '+100.0%' in html
-    assert '>Worse</strong>' in html
-    assert '>No material change</strong>' in html
-    assert 'Material worsening exceeds observed sample uncertainty.' in html
-    assert html.count('>Baseline comparison</h2>') == 1
-    assert 'Entry 1' not in html
-    assert 'Reference: <strong>baseline</strong>' in html
-    assert 'Baseline comparison:</strong> Regression detected' in html
-
-
-def test_html_json_export_is_relative_with_filename_note_and_no_embedded_json():
-    from giraffe.reporting import _render
-
-    report = make_report(count=1)
-    for output in ('42', 'large retained answer ' * 110_000):
-        report.requests[0].output = output
-        html = _render(report)
-        assert 'href="report.json"' in html
-        assert 'report.json — keep it next to this file' in html
-        assert 'data:application/json' not in html
-        assert 'base64' not in html
-        assert len(html.encode()) < 50_000
-
-
-@pytest.mark.parametrize("current_latency, expected", [(50, "Better"), (100, "No material change"),
-                                                       (200, "Worse")])
-def test_html_baseline_verdicts_follow_material_comparison(current_latency, expected):
-    from giraffe.reporting import _baseline_table_html
-
-    report = compare_baseline(make_report(latency=current_latency), make_report("baseline"))
-    html = _baseline_table_html(report.baseline)
-    assert f'>{expected}</strong>' in html
-
-
-def test_html_low_sample_comparison_is_not_comparable():
-    from giraffe.reporting import _render
-
-    report = compare_baseline(make_report(count=1), make_report("baseline", count=1))
-    html = _render(report)
-    assert '>Not comparable</strong>' in html
-    assert 'Needs at least 5 measured samples in each run.' in html
-    assert 'Entry 1' not in html
-
-
-def test_html_findings_include_three_bounded_expected_received_rows():
-    from giraffe.models import EvaluationEvidence
-    from giraffe.reporting import _render
-
-    report = make_report(count=5)
-    report.overall = "fail"
-    report.checks[0].status = "fail"
-    report.checks[0].summary = "Answers did not match."
-    for record in report.requests:
-        record.score = False
-        record.output = '<received> ' * 100
-        record.evaluation = EvaluationEvidence(messages=[], scorer="exact", expected='<expected> ' * 100,
-                                               expected_provided=True)
-    html = _render(report)
-    findings = html[html.index('<section id="findings">'):html.index('<section id="checks">')]
-    assert findings.count('class="answer-finding"') == 3
-    assert 'Expected: &lt;expected&gt;' in findings
-    assert 'Received: &lt;received&gt;' in findings
-    assert '<received>' not in findings
-
-
-def test_html_traffic_only_baseline_includes_capacity_delta_and_summary():
-    from giraffe.reporting import _render, comparison_summary
-    from tests.test_traffic_reporting import traffic_report
-
-    report = compare_baseline(traffic_report(high_failure="latency"), traffic_report("baseline"))
-    assert report.baseline["targets"][0]["comparisons"] == []
-    html = _render(report)
-    summary = html.split('class="comparison-summary"', 1)[1].split('<div id="html-results"', 1)[0]
-    assert 'Regression detected' in summary
-    assert 'Highest acceptable tested arrival rate (requests/s)' in summary
-    assert 'req/s' in summary and '-75.0%' not in summary  # Only recorded absolute capacity change is summarized.
-    assert comparison_summary(report)["rows"][0]["change"].endswith(' req/s')
-    assert '0 measurements' not in summary
-    assert comparison_summary(report)["rows"][0]["evidence_id"] == "comparison-traffic-0"
-    assert 'href="#comparison-traffic-0"' in summary
-    assert html.count('id="comparison-traffic-0"') == 1
-    table = html[html.index('<table class="baseline-table">'):]
-    assert 'Highest acceptable tested arrival rate (requests/s)' in table
-    assert '-75.0%' in table
-    assert '>Worse</strong>' in table
-
-
 @pytest.mark.parametrize('has_points', [True, False])
 def test_html_load_baseline_table_names_qualification_and_missing_comparisons(has_points):
-    from giraffe.reporting import _render, comparison_summary
+    from giraffe.reporting import comparison_summary
 
     report = make_report()
     point = dict(type='combinations', shape='short_short', pattern='concurrent',
@@ -1722,172 +1382,14 @@ def test_html_load_baseline_table_names_qualification_and_missing_comparisons(ha
                                    status='fail', reason='Lost acceptable load.')] if has_points else [])
     report.baseline = dict(run_id='before', status=comparison['status'],
                            targets=[dict(target='local', load_test=comparison)])
-    html = _render(report)
     evidence_id = "comparison-load-0-0" if has_points else "comparison-load-0"
     assert comparison_summary(report)["rows"][0]["evidence_id"] == evidence_id
-    assert f'href="#{evidence_id}"' in html
-    assert html.count(f'id="{evidence_id}"') == 1
-    table = re.search(r'<table class="baseline-table">(.*?)</table>', html, re.S).group(1)
-    assert html.count('<section id="baseline">') == 1
-    if has_points:
-        assert 'short input' in table.lower() and 'concurrency 2' in table
-        assert '<td>Pass</td>' in table and '<td>Fail</td>' in table
-        assert 'Worse' in table and 'Lost acceptable load.' in table
-    else:
-        assert 'Not comparable' in table and 'No matched load points.' in table
 
 
-def test_html_baseline_groups_each_condition_with_changed_rows_first():
-    from giraffe.reporting import _baseline_table_html
-
-    unchanged = dict(status="pass", reason="No material worsening detected in these samples.",
-                     baseline=100, current=100, check="correctness", scenario="warm")
-    rows = [dict(unchanged, metric="only-unchanged", scenario="quiet"),
-            dict(unchanged, metric="unchanged"),
-            dict(unchanged, metric="uncertain", status="inconclusive", reason="Needs more samples."),
-            dict(unchanged, metric="better", current=50, worsening=-50,
-                 worsening_interval_95=[-50, -50], threshold=10),
-            dict(unchanged, metric="worse", current=200, status="fail", reason="Latency doubled.")]
-    html = _baseline_table_html(dict(targets=[dict(target="local", comparisons=rows)]))
-    assert html.index('local · Answer correctness · Warm-up') < html.index('local · Answer correctness · Quiet')
-    assert html.index('>Worse (1)</h4>') < html.index('>Better (1)</h4>')
-    assert html.index('>Better (1)</h4>') < html.index('<summary>Unchanged (1)</summary>')
-    assert html.index('<summary>Unchanged (1)</summary>') < html.index('<summary>Not comparable (1)</summary>')
-    assert html.count('<details class="baseline-group">') == 3
-    assert '<details class="baseline-group" open' not in html
-    assert 'Needs more samples.' in html and 'Latency doubled.' in html
-    assert 'No material worsening detected in these samples.' not in html
-    assert html.count('<th>Reason</th>') == 2
-    assert 'Entry ' not in html
-
-
-def test_html_baseline_no_regression_summary_includes_uncompared_count_and_focus_target():
-    from giraffe.reporting import _render
-
-    report = make_report()
-    report.baseline = dict(name="before-upgrade", targets=[dict(target="local", comparisons=[
-        dict(status="pass", metric=f"unchanged-{index}") for index in range(64)
-    ] + [dict(status="inconclusive", metric=f"uncompared-{index}", reason="No samples.")
-         for index in range(30)])])
-    html = _render(report)
-    assert 'Reference: <strong>before-upgrade</strong>' in html
-    assert '<a href="#baseline-heading">Open full comparison (94 recorded rows)</a>' in html
-    assert html.count('class="comparison-summary-row"') == 3
-    assert '<h2 tabindex="-1" id="baseline-heading">Baseline comparison</h2>' in html
-    assert '<summary>Unchanged (64)</summary>' in html
-    assert '<summary>Not comparable (30)</summary>' in html
-
-
-@pytest.mark.parametrize('status, verdict', [('pass', 'Better'), ('inconclusive', 'Not comparable')])
-def test_html_load_improvement_requires_comparable_evidence(status, verdict):
-    from giraffe.reporting import _baseline_table_html, _baseline_summary_html
-
-    point = dict(type='combinations', shape='short_short', pattern='concurrent',
-                 bursts=False, level=2, rate=None, source='primary', status='fail')
-    baseline = dict(run_id='before', targets=[dict(target='local', load_test=dict(
-        reason='Complete matched load evidence.' if status == 'pass' else 'Client-limited evidence.',
-        points=[dict(baseline=point, current={**point, 'status': 'pass'}, status=status,
-                     reason='Acceptance changed.')]))])
-    html = _baseline_table_html(baseline)
-    assert f'>{verdict}</strong>' in html
-    assert ('Complete matched load evidence.' if status == 'pass' else 'Client-limited evidence.') in html
-    assert '<td>Fail</td>' in html and '<td>Pass</td>' in html
-    report = make_report()
-    report.baseline = baseline
-    summary = _baseline_summary_html(report)
-    assert 'Open full comparison (1 recorded rows)' in summary
-    assert '0 measurements' not in summary
-    assert ('No material regression' if status == 'pass' else 'Inconclusive') in summary
-    assert 'Baseline</dt><dd>Fail</dd>' in summary and 'Current</dt><dd>Pass</dd>' in summary
-
-
-@pytest.mark.parametrize('scorer, criterion, options', [
-    ('json', 'JSON schema', {'schema': {'type': 'object', 'required': ['answer']}}),
-    ('judge', 'Rubric', {'rubric': 'Answer must identify the failed deployment.'}),
-])
-def test_html_findings_include_schema_and_rubric_failures_without_expected_value(scorer, criterion, options):
-    from giraffe.models import EvaluationEvidence
-    from giraffe.reporting import _render
-
-    report = make_report(count=1)
-    record = report.requests[0]
-    report.overall = report.checks[0].status = 'fail'
-    record.score = False
-    record.score_message = 'Answer failed the configured criterion.'
-    record.evaluation = EvaluationEvidence(messages=[{'role': 'user', 'content': 'What failed in this deployment?'}],
-                                           scorer=scorer, **options)
-    html = _render(report)
-    findings = html[html.index('<section id="findings">'):html.index('<section id="checks">')]
-    assert '<summary>What failed in this deployment?' in findings
-    assert f'<strong>{criterion}:</strong>' in findings
-    assert 'Answer failed the configured criterion.' in findings
-    assert 'Expected: Not retained' not in findings
-
-
-def test_html_tool_only_findings_and_request_evidence_show_tool_calls():
-    from giraffe.models import EvaluationEvidence
-    from giraffe.reporting import _render
-
-    report = make_report(count=1)
-    record = report.requests[0]
-    report.overall = report.checks[0].status = 'fail'
-    record.score, record.output = False, ''
-    record.evaluation = EvaluationEvidence(messages=[{'role': 'user', 'content': 'Check the weather in Paris.'}],
-                                           scorer='tool')
-    record.tool_calls = [{'type': 'function', 'function': {'name': 'weather', 'arguments': '{"city":"Paris"}'}}]
-    html = _render(report)
-    assert 'Tool calls: weather({&quot;city&quot;:&quot;Paris&quot;})' in html
-    assert '<h3>Tool response</h3>' in html
-    assert 'No retained response body' not in html
-
-
-def test_html_coverage_includes_selected_blocked_and_skipped_reasons():
-    from giraffe.reporting import _render
-
-    report = make_report()
-    report.manifest['config']['checks'] = ['correctness', 'load']
-    report.checks = [
-        CheckResult(id='correctness', target='local', title='Answer correctness', status='blocked',
-                    summary='Model unavailable.'),
-        CheckResult(id='load', target='local', title='Load test', status='skipped', required=False,
-                    summary='Request budget exhausted.'),
-        CheckResult(id='json', target='local', title='JSON correctness', status='skipped', required=False,
-                    summary='Not selected.'),
-    ]
-    html = _render(report)
-    coverage = html[html.index('<h2>Coverage and limitations</h2>'):html.index('<section id="checks">')]
-    assert 'Answer correctness: Model unavailable.' in coverage
-    assert 'Load test: Request budget exhausted.' in coverage
-    assert 'JSON correctness: Not selected.' not in coverage
-
-
-@pytest.mark.parametrize("reason", [
-    "Timing observed; no acceptance limit configured. To conclude, set limits.first_output_ms to your service's acceptance target and rerun.",
-    "Timing observed; no acceptance limit configured. Set limits.first_output_ms (--first-output-ms) to your target and rerun.",
-    "Stopped by you after 16 of 20 planned requests.",
-])
-def test_html_preserves_backend_reason_sentences_without_rewriting(reason):
-    from html import escape
-    from giraffe.reporting import _render
-
-    report = make_report(count=1)
-    report.overall = report.checks[0].status = "inconclusive"
-    report.checks[0].summary = reason
-    html = _render(report)
     # HTML does not strip prefixes or split sentences; preserve backend copy.
-    assert f"<p>{escape(reason)}</p>" in html
-    assert "Stopped by you Stopped by you" not in html
-    assert "--First-output-ms" not in html
-
-
-
-
-
-
 
 
 def test_html_integrates_findings_acceptance_warnings_and_observed_outputs():
-    from giraffe.reporting import _render
 
     report = make_report(count=1)
     report.baseline = {
@@ -1903,88 +1405,13 @@ def test_html_integrates_findings_acceptance_warnings_and_observed_outputs():
         }]}],
     }
     original = report.model_dump_json()
-    html = _render(report)
-    baseline = html.split('<section id="baseline">', 1)[1].split('</section>', 1)[0]
-    assert '<h1>Passed</h1>' in html
-    assert html.index('<section id="findings">') < html.index('<section id="baseline">')
-    assert html.count('>Baseline comparison</h2>') == 1
-    assert 'Reference: <strong>Before &lt;upgrade&gt;</strong>' in html
-    assert 'Interpretation limited' in html and 'Longer &lt;answers&gt;' in html
-    assert 'Baseline: pass · Current: pass' in baseline
-    assert 'Interpretation limited' in baseline and 'Observed result' in baseline
-    assert 'Longer &lt;answers&gt; Client delay' in baseline
-    assert '<td>100.0</td><td>200.0</td>' in baseline and '<td>10.0</td><td>20.0</td>' in baseline
-    assert '>Worse</strong>' not in baseline
     assert report.model_dump_json() == original
 
 
-def test_html_preserves_partial_capacity_and_load_evidence_without_stage_details():
-    from giraffe.reporting import _render
-
-    report = make_report(count=1)
-    report.baseline = {"run_id": "before", "targets": [{
-        "target": "local", "traffic_capacity": {"status": "inconclusive", "delta_rps": 3},
-        "load_test": {"status": "inconclusive", "reason": "No matched load points"},
-    }]}
-    html = _render(report)
-    assert 'Change: +3 requests/s.' in html
-    assert 'No matched load points' in html
-    assert 'Tested load and arrival details' in html
-    assert 'nan' not in html.lower()
-
-
-@pytest.mark.parametrize("metric,before,after,expected_change", [
-    ("output_tokens", 0, 10, "+10.0 tokens · from zero"),
-    ("output_chars", 0, 10, "+10.0 chars · from zero"),
-    ("latency_ms", 0, 10, "+10.0 ms · from zero"),
-    ("generation_tokens_per_second", 0, 10, "+10.0 tok/s · from zero"),
-    ("output_tokens", 0, 0, "+0.0%"),
-    ("output_tokens", None, 10, "—"),
-    ("output_tokens", 0, None, "—"),
-    ("output_tokens", 10, 20, "+100.0%"),
-    ("error_rate", 0, 0.25, "+25.0 pp"),
-    ("error_rate", 0.25, 0, "-25.0 pp"),
-])
-def test_html_export_preserves_observed_changes_from_zero(tmp_path, metric, before, after, expected_change):
-    report = make_report(count=1)
-    descriptive = metric in {"output_tokens", "output_chars"}
-    row = {"check": "serving", "scenario": "warm", "metric": metric,
-           "baseline": before, "current": after, "status": "inconclusive",
-           "descriptive": descriptive,
-           "change_unit": "percentage_points" if metric.endswith("_rate") else "percent"}
-    report.baseline = {"run_id": "before", "targets": [{
-        "target": "local", "observed_outputs" if descriptive else "comparisons": [row],
-    }]}
-    _, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    table = re.search(r'<table class="baseline-table">(.*?)</table>', html, re.S).group(1)
-    interpretation = "Observed result" if descriptive else "Not comparable"
-    assert f'>{expected_change}</td>' in table
-    assert f'>{interpretation}</strong>' in table
-    assert '>Better</strong>' not in table and '>Worse</strong>' not in table
-
-
-def test_html_export_zero_baseline_delta_keeps_interpretation_warning(tmp_path):
-    report = make_report(count=1)
-    report.baseline = {"run_id": "before", "targets": [{
-        "target": "local", "comparisons": [{
-            "check": "serving", "scenario": "warm", "metric": "latency_ms",
-            "baseline": 0, "current": 10, "status": "inconclusive",
-            "warnings": [{"message": "Client scheduling delay limits timing attribution."}],
-        }],
-    }]}
-    _, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    table = re.search(r'<table class="baseline-table">(.*?)</table>', html, re.S).group(1)
-    assert '>+10.0 ms · from zero</td>' in table
-    assert '>Interpretation limited</strong>' in table
-    assert 'Client scheduling delay limits timing attribution.' in table
-    assert '>Better</strong>' not in table and '>Worse</strong>' not in table
-
-
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 @pytest.mark.parametrize("count", [1, 2])
 def test_written_request_counts_are_explicit_and_match_cli_summaries(tmp_path, capsys, count):
-    from giraffe.cli import _print_result, main
+    from giraffe.cli import main
     from giraffe.reporting import _retained
 
     report = make_report(count=count)
@@ -1996,27 +1423,30 @@ def test_written_request_counts_are_explicit_and_match_cli_summaries(tmp_path, c
     retained = _retained(report)
     retained.observations["request_counts"]["targets"]["local"]["saved_observations"] = 77
     assert report.observations["request_counts"]["targets"]["local"]["saved_observations"] == 99
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, quiet=True, directory=tmp_path)
     saved = json.loads(json_path.read_text())
     assert report.observations["request_counts"] == saved["observations"]["request_counts"]
     assert report.observations["request_counts"]["saved_observations"] == count
     assert report.observations["request_counts"]["targets"]["local"]["saved_observations"] == count
-    _print_result(report, json_path, html_path, {}, quiet=True)
     live = capsys.readouterr().out
     main(["report", str(tmp_path)])
     replay = capsys.readouterr().out
     expected = f"Requests: {count} sent · {count} counted toward the limit · 0 exempt · {count} saved observation"
     if count != 1:
         expected += "s"
-    html = html_path.read_text()
-    assert expected in live and expected in replay and expected in html
-    assert 'aria-label="Request count definitions"' in html
+    assert expected in live and expected in replay
     assert f"{count} {'request' if count == 1 else 'requests'} sent" in live
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    assert write_report_html(tmp_path).status == "written"
+    assert expected in rendered_text(tmp_path, checks=False)
 
 
 def test_unavailable_recovered_counts_render_without_inventing_totals(tmp_path, capsys):
     from giraffe.cli import _print_result
-    from giraffe.reporting import _request_counts_html, refresh_saved_observations, request_count_lines
+    from giraffe.reporting import refresh_saved_observations, request_count_lines
 
     report = make_report(count=1)
     report.observations["request_counts"] = {"available": False, "complete": False, "saved_observations": 0}
@@ -2026,7 +1456,6 @@ def test_unavailable_recovered_counts_render_without_inventing_totals(tmp_path, 
     }
     line = "Requests: counts unavailable for this recovered run · 1 saved observation"
     assert request_count_lines(report) == [line]
-    assert line in _request_counts_html(report)
     _print_result(report, tmp_path / "report.json", None, {}, quiet=True)
     output = capsys.readouterr().out
     assert line in output
@@ -2036,14 +1465,13 @@ def test_unavailable_recovered_counts_render_without_inventing_totals(tmp_path, 
 @pytest.mark.parametrize("counts", [None, {}, {"sent": 1}, {"available": True, "sent": 1},
                                      {"available": False, "complete": False, "saved_observations": "1"}])
 def test_missing_or_invalid_request_counts_are_explicit(counts):
-    from giraffe.reporting import request_count_lines, refresh_saved_observations, _request_counts_html
+    from giraffe.reporting import request_count_lines, refresh_saved_observations
 
     source = make_report(count=1)
     if counts is not None:
         source.observations["request_counts"] = counts
     refresh_saved_observations(source)
     assert request_count_lines(source) == ["Requests: not recorded for this report"]
-    assert _request_counts_html(source) == '<div class="muted">Requests: not recorded for this report</div>'
 
 
 def test_saved_observations_does_not_invent_missing_target_accounting():
@@ -2060,3 +1488,22 @@ def test_saved_observations_does_not_invent_missing_target_accounting():
     assert counts["saved_observations"] == 1
     assert counts["targets"] == {"other": row}
     assert counts["targets"]["other"]["saved_observations"] == 0
+
+
+def test_comparison_scope_names_each_part_once_and_the_target_only_with_several_targets():
+    from giraffe.reporting import comparison_summary
+
+    def compared(targets, condition_label):
+        rows = [{"metric": "latency_ms", "check": "correctness", "scenario": "correctness", "scenario_label": condition_label,
+                 "baseline": 100, "current": 130, "status": "fail", "worsening": 30}]
+        return RunReport(run_id="current", started_at="2026-10-20T00:00:00Z", finished_at="2026-10-20T00:00:01Z",
+                         overall="pass", manifest={"config": {"targets": [{"name": name, "model": "m", "url": "http://x"}
+                                                                        for name in targets]}},
+                         baseline={"run_id": "old", "status": "fail",
+                                   "targets": [{"target": name, "comparisons": rows} for name in targets]})
+
+    single = comparison_summary(compared(["local"], "Answer correctness"))
+    assert [row["scope"] for row in single["rows"]] == ["Answer correctness"]
+    multi = comparison_summary(compared(["alpha", "beta"], "Warm-up"))
+    assert {row["scope"] for row in multi["rows"]} <= {"alpha · Answer correctness · Warm-up", "beta · Answer correctness · Warm-up"}
+    assert multi["rows"][0].get("other_scopes") == 1

@@ -333,7 +333,7 @@ assert.doesNotMatch($('.mosaic-legend').textContent,/Unused|Reserved/);
 state.detail.live_requests[1]={slot:501,id:'pending',status:'completed',valid:true,score:true};renderDetail();
 assert.equal($('.request-mosaic'),mosaic);assert.equal($('[data-live-slot="501"]',mosaic),pending);assert.equal(pending.dataset.state,'pass');assert.equal(pending.animationCalls.length,1);
 renderDetail();assert.equal(pending.animationCalls.length,1);assert(disclosure.open);
-state.mosaicFollow=false;state.mosaicPage=0;renderDetail();
+runViewState.mosaicFollow=false;runViewState.mosaicPage=0;renderDetail();
 assert.match($('.all-requests').textContent,/Earlier request evidence was evicted from the live window/);assert.equal($('.request-mosaic'),null);
 """, dom=True)
 

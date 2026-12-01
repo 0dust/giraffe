@@ -6,7 +6,7 @@ import math
 import re
 from typing import Any
 
-from giraffe.models import CATALOGUE_NAMES, ConcurrentLoad, LoadTest, RunConfig, Sessions
+from giraffe.models import CATALOGUE_NAMES, LoadTestSettings, RunConfig, Sessions
 
 
 def configuration_errors(items: list[dict], body: Any) -> list[dict]:
@@ -26,9 +26,8 @@ def configuration_errors(items: list[dict], body: Any) -> list[dict]:
         config = {}
     labels = {"max_requests": "Maximum requests", "concurrency": "Simultaneous limit", "max_output_tokens": "Output cap (tokens)",
               "request_timeout_seconds": "Request timeout (seconds)",
-              "max_duration_seconds": "Maximum duration", "max_memory_mb": "Maximum memory", "concurrent_load.schedule.levels": "Concurrency levels",
-              "multi_user.levels": "User population levels", "consistency.levels": "Concurrency levels", "sessions.concurrency": "Session concurrency",
-              "traffic.max_in_flight": "Capacity requests at once"}
+              "max_duration_seconds": "Maximum duration", "max_memory_mb": "Maximum memory",
+              "multi_user.levels": "User population levels", "consistency.levels": "Concurrency levels", "sessions.concurrency": "Session concurrency"}
 
     def numeric(value):
         return type(value) is int or type(value) is float and math.isfinite(value)
@@ -52,15 +51,11 @@ def configuration_errors(items: list[dict], body: Any) -> list[dict]:
                       result[int(key)] if isinstance(result, list) and key.isdigit() and int(key) < len(result) else None)
         if result is None:
             parts = path.split(".")
-            model = RunConfig if len(parts) == 1 else {"sessions": Sessions, "concurrent_load": ConcurrentLoad, "load_test": LoadTest}.get(parts[0])
+            model = RunConfig if len(parts) == 1 else {"sessions": Sessions, "load_test": LoadTestSettings}.get(parts[0])
             if model and len(parts) <= 2 and parts[-1] in model.model_fields:
                 result = model.model_fields[parts[-1]].get_default(call_default_factory=True)
         if result is None and path.startswith("load_test."):
-            result = LoadTest().model_dump()
-            for key in path.split(".")[1:]:
-                result = result.get(key) if isinstance(result, dict) else None
-        if result is None and path.startswith("concurrent_load."):
-            result = ConcurrentLoad().model_dump()
+            result = LoadTestSettings().model_dump()
             for key in path.split(".")[1:]:
                 result = result.get(key) if isinstance(result, dict) else None
         if isinstance(result, list):
@@ -110,8 +105,7 @@ def configuration_errors(items: list[dict], body: Any) -> list[dict]:
         if item["type"] == "missing" and parts[-1:] == ["name"] and "targets" in parts:
             message = "Target name is required; add e.g. name: local"
         if path == "config_version":
-            message = ("Unsupported configuration version. Use config_version: 2; "
-                       "older unversioned files can omit config_version.")
+            message = "Unsupported configuration version. Use config_version: 2."
         fields = [path] if path else []
         override = re.search(r"test_options\.([a-z_]+)\.([a-z_]+) must not exceed", message)
         levels = re.search(r"(consistency)\.levels must not exceed", message)
@@ -130,28 +124,6 @@ def configuration_errors(items: list[dict], body: Any) -> list[dict]:
                 message = "Remove the unrecognized setting under Load test."
             elif item["type"] != "value_error":
                 message = label + ": " + message
-        elif path.startswith("concurrent_load."):
-            parts = path.split(".")[1:]
-            label = {"schedule.levels": "Concurrency levels", "schedule.duration_seconds": "Send new requests for",
-                "combinations.selected": "Input/output combinations", "combinations.enabled": "Input → output combinations",
-                "mixed.shares": "Share of requests", "mixed.seed": "Mixed load seed",
-                "interference.trigger": "Introduce the long input", "interference.trigger_chunks": "Answer chunks per short stream",
-                "interference.max_slowdown": "Maximum slowdown vs short-only control",
-                "stress.min_output_percent": "Minimum output length (% of cap)",
-                "pass_criteria.first_output_p95_ms": "First answer p95 at most (ms)", "pass_criteria.response_p95_ms": "Response p95 at most (ms)",
-                "pass_criteria.max_error_percent": "Errors allowed (%)", "pass_criteria.min_correct_percent": "Correct answers required (%)",
-                "pass_criteria.min_valid_responses": "Minimum valid responses per test point",
-                "input_token_tolerance": "Input token tolerance", "calibration_attempts": "Calibration attempts"}.get(".".join(parts[:2]), "Concurrent load")
-            if parts[0] == "profile" and len(parts) >= 3 and parts[1] in {"short", "medium", "long"}:
-                label = parts[1].capitalize() + (" input token target" if parts[2] == "input_tokens" else " output token cap")
-            if item["type"] == "literal_error" and parts[:2] == ["interference", "trigger"]:
-                message = "Introduce the long input after the short streams begin responding or after a number of answer chunks."
-            elif item["type"] == "extra_forbidden":
-                message = "Remove the unrecognized setting under Concurrent load."
-            elif message.startswith("Input should be "):
-                message = label + " must be " + message.removeprefix("Input should be ").rstrip(".") + "."
-            elif item["type"] != "value_error":
-                message = label + ": " + message
         elif override:
             path = f"test_options.{override[1]}.{override[2]}"
             fields = [path, override[2]]
@@ -161,9 +133,6 @@ def configuration_errors(items: list[dict], body: Any) -> list[dict]:
             path = levels[1] + ".levels"
             fields = [path, "concurrency"]
             message = f"Concurrency level {max(value(path) or [0])} exceeds Simultaneous limit {value('concurrency')}."
-        elif message.startswith("traffic.max_in_flight must not exceed"):
-            fields = ["traffic.max_in_flight", "concurrency"]
-            message = f"Capacity requests at once {value(fields[0])} exceeds Simultaneous limit {value('concurrency')}."
         elif message.startswith("session concurrency must not exceed"):
             fields = ["sessions.concurrency", "concurrency"]
             message = f"Session concurrency {value(fields[0])} exceeds Simultaneous limit {value('concurrency')}."
@@ -214,7 +183,7 @@ def configuration_errors(items: list[dict], body: Any) -> list[dict]:
             message = cap_message
             fields = [cap_path]
         safe_fields = set(labels) | {"samples", "max_requests", "sessions.max_tokens"} | set(fields if override or levels or structured else [])
-        safe_fields.update(field for field in fields if field.startswith(("concurrent_load.", "load_test."))
+        safe_fields.update(field for field in fields if field.startswith("load_test.")
                            or re.fullmatch(r"sessions\.workloads\.\d+\.max_tokens", field))
         values = {field: setting for field in fields if field in safe_fields and not sensitive(field)
                   and (setting := value(field)) is not None and evidence(setting)}

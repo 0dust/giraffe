@@ -45,7 +45,7 @@ def test_url_only_defaults_assess_a_single_slot_server(
     monkeypatch.setattr(runner.LLMClient, "execute", measured)
     directory = tmp_path / "run"
     with FakeEndpoint(mode="wrong" if condition == "wrong_answer" else "healthy", service_slots=1) as endpoint:
-        assert main(["run", "--url", endpoint.url, "--html", "--output", str(directory)]) == exit_code
+        assert main(["run", "--url", endpoint.url, "--output", str(directory)]) == exit_code
     output = capsys.readouterr()
     assert "Using model fake-model (only model served)" in output.err
     assert output.out.startswith(verdict.upper() + "  ")

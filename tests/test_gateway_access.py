@@ -19,6 +19,34 @@ def config(**changes):
             {"name": "invalid", "identity": "denied", "expected": "deny"}]}, **changes)
 
 
+async def test_local_preparation_failure_is_retained_and_stops_access_probes(monkeypatch):
+    from giraffe.gateway_access import execute, result
+
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    monkeypatch.setenv("DENY_KEY", "deny-secret")
+    cfg = config(stop_after_errors=1)
+    state = _Run(cfg, None, None)
+    async with LLMClient(cfg.targets[0], cfg) as client:
+        def invalid_request(*args, **kwargs):
+            raise ValueError("invalid request inputs")
+
+        monkeypatch.setattr(client._client, "build_request", invalid_request)
+        await execute(state, cfg.targets[0], client)
+    assert state.errors == 1
+    assert state.stop_reason() == "error threshold reached"
+    assert len(state.records) == 1
+    record, = state.records
+    assert record.outcome == "not_dispatched"
+    assert state.attempted == state.budget_used == 0
+    check = result(state, cfg.targets[0])
+    assert check.status == "inconclusive"
+    assert check.summary.startswith("Access policy unverified:")
+    first, second = check.metrics["gateway_access"]["cases"]
+    assert first["reason"] == "request_not_dispatched"
+    assert first["request_id"] == record.id
+    assert second["reason"] == "run_stopped"
+
+
 @pytest.mark.parametrize("status,error_type,body,expected", [
     (401, "token_not_found_in_db", None, "pass"),
     (403, "key_model_access_denied", None, "pass"),
@@ -92,7 +120,6 @@ async def test_full_runner_keeps_policy_separate_and_preserves_exports(monkeypat
     from giraffe.runner import run_suite
     from giraffe.planning import request_plan
     from giraffe.reporting import reproduction_export, write_report, compare_baseline
-    from giraffe.cli import _print_result
     from giraffe.performance import build_performance
 
     monkeypatch.setenv("ALLOW_KEY", "sensitive-allow-value")
@@ -126,11 +153,11 @@ async def test_full_runner_keeps_policy_separate_and_preserves_exports(monkeypat
     assert exported["config"]["targets"][0]["test_identities"]["allowed"]["api_key_env"] == "ALLOW_KEY"
     assert exported["gateway_access"]["proxy"]["cases"][1]["observed"] == "deny"
     assert RunConfig.model_validate(exported["config"]).gateway_access == cfg.gateway_access
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    _print_result(report, json_path, html_path, {})
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, directory=tmp_path)
     cli = capsys.readouterr().out
     assert "expected deny, observed deny" in cli
-    assert "Declared access cases" in html_path.read_text()
     assert "sensitive-allow-value" not in cli and "sensitive-deny-value" not in cli
     for path in tmp_path.rglob("*"):
         if path.is_file():

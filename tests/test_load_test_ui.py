@@ -166,7 +166,7 @@ for(const text of ['Highest accepted request rate (tested): 10','Long input → 
 assert.match(renderLoadTestResults({points:[rate],highest_accepted:[]}),/Highest accepted request rate \(tested\): Unconfirmed/);
 const conditions=[{target:'local',condition:{id:'load_primary_combinations_long_short_poisson_bursts_r10',check:'load'}},{target:'local',condition:{id:'load_primary_combinations_long_short_constant_r10',check:'load'}}];
 html=renderTests([],{conditions,live:true});
-const views=[...conditionViews.values()];assert.equal(views.length,2);
+const views=[...runViewState.conditionViews.values()];assert.equal(views.length,2);
 assert(views.every(view=>view.name==='Long input / short output'));
 assert.equal(views[0].description,'Poisson arrivals · 10 requests/s · with bursts');
 assert.equal(views[1].description,'Constant arrivals · 10 requests/s');
@@ -243,13 +243,6 @@ assert(!localSettingErrors().some(issue=>issue.fields.includes('load_test.patter
 """)
 
 
-def test_historical_condition_labels_remain_readable_without_active_legacy_traffic():
-    from giraffe.conditions import condition_for
-    config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'])
-    assert condition_for('arrival',{'requests_per_second':2},config)['label']=='Arrivals · 2 per second'
-    assert condition_for('traffic_stage_0',{'rate_rps':3},config)['label']=='3 requests/s'
-
-
 @pytest.mark.parametrize('poisson,label,headline',[(False,'20','20 requests planned'),(True,'≈ 20','≈ 20 requests')])
 def test_local_preparation_preserves_exact_and_expected_scheduled_counts(poisson,label,headline):
     config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'],
@@ -288,7 +281,6 @@ assert(preserved.includes('>Use suggested rates</button>'));assert(preserved.inc
 
 
 def test_load_results_disclose_saved_budgets_and_input_qualification_without_hiding_metrics():
-    from giraffe.reporting import _load_test_html
 
     budget = 'Saved question budget 256 tokens used instead of profile Short output cap 64'
     reason = 'Long input not exercised: actual median 2 tokens, target 2048 (Long ≥ 1024)'
@@ -305,12 +297,6 @@ def test_load_results_disclose_saved_budgets_and_input_qualification_without_hid
     point = {'id': 'shape', 'type': 'combinations', 'workload': 'long_short', 'shape': 'long_short',
              'pattern': 'concurrent', 'level': 1, 'rate': None, 'bursts': None, 'groups': [group], 'status': 'inconclusive', 'reason': reason}
     metrics = {'workload_source': 'saved questions', 'points': [point], 'highest_accepted': []}
-    html = _load_test_html(metrics)
-    assert budget in html
-    assert 'Input shape qualification' in html
-    assert '0 / 5 known-length valid responses' in html
-    assert reason in html
-    assert '12' in html and '34' in html and 'Scored 5 · correct 5' in html
     run_render_checks('const metrics='+json.dumps(metrics)+',budget='+json.dumps(budget)+r''';
 const html=renderLoadTestResults(metrics);
 assert(html.includes(budget));assert(html.includes('Input shape qualification'));

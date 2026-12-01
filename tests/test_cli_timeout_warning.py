@@ -6,6 +6,7 @@ import pytest
 
 from giraffe.cli import _run
 from giraffe.models import RunConfig, RunReport
+from tests.clock_helpers import patch_clock
 
 
 def warning(count, *, key="local|30.0|run"):
@@ -45,7 +46,7 @@ async def emit_events(monkeypatch, events, *, final_payloads=None, **options):
 
 
 async def test_timeout_progress_bypasses_throttle_and_only_reprints_at_doubling(monkeypatch, capsys):
-    monkeypatch.setattr("giraffe.terminal_summary.time.monotonic", lambda: 10.0)
+    patch_clock(monkeypatch, monotonic=lambda: 10.0)
     events = [{"event": "request_completed", "target": "local", "scenario": "generation"}]
     events += [warning(count) for count in [3, 4, 5, 6, 7, 11, 12]]
     events += [warning(3, key="other|30.0|run")]

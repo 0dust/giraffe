@@ -8,9 +8,9 @@ import json
 import os
 import re
 import stat
-import time
 
 from vllm.v1.core.sched.scheduler import Scheduler
+from giraffe import clock
 from giraffe.sglang_traces import MAX_FILE_BYTES, MAX_LINE_BYTES
 
 
@@ -26,12 +26,12 @@ class CancellationScheduler(Scheduler):
         path, model = os.environ.get("GIRAFFE_TRACE_FILE"), os.environ.get("GIRAFFE_TRACE_MODEL")
         if not match or not reason or not path or not model:
             return result
-        ended = time.time_ns()
+        ended = clock.time_ns()
         row = {"schema_version": 1, "source": "vllm::scheduler",
                "request_id": match[1], "internal_request_id": request.request_id,
                "model": model, "finish_reasons": [reason],
                "started_at_ns": int(request.arrival_time * 1e9),
-               "finished_at_ns": ended, "received_at_ns": time.time_ns()}
+               "finished_at_ns": ended, "received_at_ns": clock.time_ns()}
         tokens = getattr(request, "num_output_tokens", None)
         if type(tokens) is int and tokens >= 0:
             row["completion_tokens"] = tokens

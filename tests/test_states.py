@@ -95,7 +95,7 @@ def test_check_phase_vocabulary_and_docs():
         "inference": {"inference", "judging", "done"},
         "judging": {"judging", "done"}, "done": {"done"},
     }
-    assert states.JUDGED_CHECKS == frozenset({"correctness", "capacity", "load"})
+    assert states.JUDGED_CHECKS == frozenset({"correctness", "load"})
     section = (ROOT / "docs" / "states.md").read_text().split("## Check phases\n", 1)[1].split("\n## ", 1)[0]
     for phase in states.CHECK_PHASES:
         assert f"`{phase}`" in section
@@ -156,6 +156,9 @@ def test_describe():
         "request_statuses": list(states.REQUEST_STATUSES), "run_states": list(states.RUN_STATES),
         "request_budget_exemptions": list(states.REQUEST_BUDGET_EXEMPTIONS),
         "setup_probe_scenarios": list(states.SETUP_PROBE_SCENARIOS),
+        "request_outcomes": list(states.REQUEST_OUTCOMES),
+        "request_outcome_errors": sorted(states.REQUEST_OUTCOME_ERRORS),
+        "request_outcome_excluded": sorted(states.REQUEST_OUTCOME_EXCLUDED),
         "judged_checks": sorted(states.JUDGED_CHECKS),
         "baseline_comparability": list(states.BASELINE_COMPARABILITY),
         "baseline_reason_codes": dict(states.BASELINE_REASON_CODES),
@@ -201,7 +204,7 @@ def test_describe():
 def test_javascript_run_state_vocabulary(name):
     expected = json.dumps(sorted(getattr(states, name)))
     assertions = f"assert.deepEqual([...{name}].sort(),{expected});"
-    run_browser_script(f"const page=browser();page.run({json.dumps(assertions)});")
+    run_browser_script(f"const page=await browser();page.run({json.dumps(assertions)});")
 
 
 def test_scale_down_phase_vocabulary():
@@ -290,13 +293,11 @@ def test_only_interrupted_runs_with_pending_evidence_are_recoverable(state, repo
 
 def test_metric_availability_vocabulary_is_shared_and_described():
     from giraffe.availability import CAUSES
-    from giraffe.performance_html import STATES
 
     description = states.describe()
     assert states.UNAVAILABLE_CAUSES == CAUSES
     assert description["unavailable_causes"] == list(CAUSES)
     assert description["metric_states"] == list(states.METRIC_STATES)
-    assert set(STATES) == set(states.METRIC_STATES) - {"measured", "estimated"}
     json.dumps(capabilities(), allow_nan=False)
 
 

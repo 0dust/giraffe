@@ -1359,7 +1359,6 @@ details.connection-row > .row-control .form-field > .field-label { display: flex
 .load-results-table small { display: block; margin-top: 5px; color: var(--text-2); }
 .load-measurement-note { margin-top: 18px; }
 .load-measurement-note p { margin-top: 10px; max-width: 75ch; }
-.concurrent-load-results, .concurrent-load-results .concurrent-result { min-width: 0; max-width: 100%; }
 @media (min-width: 1180px) {
   .test-card > #settings-load:not([hidden]) { width: min(680px,calc(100vw - 440px)); }
   #settings-load .load-section > .fields, #settings-load .load-pass-criteria > .fields { grid-template-columns: repeat(2,minmax(0,1fr)); }
@@ -1549,6 +1548,13 @@ main > #report-results { padding-top:20px; }
 .performance-distribution-scroll th { text-align:left; white-space:normal; text-transform:none; letter-spacing:normal; }
 .performance-distribution-scroll td { font:11px var(--mono); }
 .performance-distribution-scroll small { display:block; margin-top:4px; font:10px/1.5 var(--font); color:var(--text-3); }
+/* By scenario: numbers never wrap; the header row and scenario column stay in view while scrolling. */
+.performance-scenario-table { max-height:70vh; }
+.performance-scenario-table td { text-align:right; white-space:nowrap; }
+.performance-scenario-table td small { display:inline; margin:0; }
+.performance-scenario-table thead th { position:sticky; top:0; z-index:1; background:var(--surface); vertical-align:bottom; }
+.performance-scenario-table tbody th { position:sticky; left:0; background:var(--surface); }
+.performance-scenario-table thead th:first-child { left:0; z-index:2; }
 .performance-plot { min-width:0; padding:20px; border:1px solid var(--line-2); border-radius:var(--r); background:var(--surface); }
 .performance-plot h3 { margin:0 0 6px; font-size:13px; font-weight:550; }
 .performance-caption { margin:6px 0 12px; color:var(--text-3); font-size:10.5px; line-height:1.7; max-width:90ch; }
@@ -1814,3 +1820,33 @@ main > #report-results { padding-top:20px; }
 @media (max-width: 599px) {
   .connection-auth > .api-key-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; }
 }
+/* Exported report (report-view.mjs): page chrome and command dialogs only. */
+.export-topbar { position: sticky; top: 0; z-index: 8; display: flex; align-items: center; justify-content: space-between; gap: 14px; height: var(--app-header-height); padding: 0 32px; background: color-mix(in oklab, var(--bg) 78%, transparent); backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%); border-bottom: 1px solid var(--line); }
+.export-topbar .brand:hover .brand-mark { transform: none; }
+.export-generated { font: 500 12px var(--mono); color: var(--text-3); text-align: right; }
+.export-json-note { max-width: 1240px; margin: -56px auto 48px; padding: 0 48px; }
+.command-block { max-height: 360px; overflow: auto; overscroll-behavior: contain; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); white-space: pre-wrap; overflow-wrap: break-word; }
+/* The command stays visible above the footer; only the check list scrolls (and shrinks). */
+.export-command-dialog { max-height: min(86vh, 760px); overflow: hidden; overscroll-behavior: contain; }
+.export-command-dialog[open] { display: flex; flex-direction: column; }
+.export-command-dialog .dialog-head, .export-command-dialog .dialog-footer { flex: none; }
+.export-command-dialog .dialog-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.export-command-dialog .dialog-body > * { flex: none; }
+.export-command-dialog .dialog-body > .export-check-list { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.export-command-region { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.export-command-region .command-block { max-height: calc(9 * 1.5em + 28px); line-height: 1.5; }
+.export-command-form { display: flex; align-items: center; gap: 8px; }
+.export-command-form .command-form-tabs { margin: 0; }
+.export-check-row.is-disabled .test-selection, .export-check-row.is-disabled .test-description { color: var(--text-3); cursor: default; }
+.export-command-dialog .dialog-footer { align-items: center; }
+.export-command-dialog [data-copy-fallback] { margin-right: auto; }
+.export-command-dialog .dialog-footer .button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+.export-check-groups { display: grid; gap: 16px; }
+.export-check-group { margin: 0; padding: 0; border: 0; display: grid; gap: 10px; }
+.export-check-group legend { padding: 0; margin-bottom: 8px; font: 600 11px/1.4 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--text-2); }
+.export-check-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.export-check-row .test-description { flex-basis: 100%; margin: 2px 0 0 28px; color: var(--text-2); font-size: 13px; }
+.export-in-run { font: 500 11px var(--mono); color: var(--text-3); }
+@media (max-width: 640px) { .export-topbar { padding: 0 16px; } .export-json-note { padding: 0 16px; } }
+/* Print hides controls only: content buttons (check titles, request links) and disclosures print as text. */
+@media print { .exported-report :is(.export-topbar, .export-json-note, main .actions, .report-toolbar, [data-action], .field-info, .field-help, dialog) { display: none !important; } }

@@ -159,9 +159,11 @@ async def test_structured_speculation_is_sanitized_before_snapshot_and_export(
     report = make_report()
     report.manifest["config"] = config.model_dump(mode="json")
     report.observations = {"targets": {"local": {"deployment": saved}}}
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    for output in (json_path, html_path):
-        rendered = output.read_text()
+    json_path = write_report(report, tmp_path)
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(tmp_path)
+    for rendered in (json_path.read_text(), export_text(tmp_path)):
         assert marker not in rendered
         assert "org/example-model" in rendered
         assert "--max-num-seqs" in rendered
@@ -323,9 +325,11 @@ def test_legacy_launch_baseline_is_sanitized_in_new_json_and_html_exports(tmp_pa
     diff = comparison.baseline["targets"][0]["configuration_diff"]
     assert diff["fields"][0]["baseline"]["configured"]["value"] == [*PREFIX, "--speculative-config=[redacted]"]
     assert diff["launch_comparison"]["settings"][0]["baseline"] == "[redacted]"
-    json_path, html_path = write_report(comparison, tmp_path / "comparison", html=True)
-    for path in json_path, html_path:
-        rendered = path.read_text()
+    json_path = write_report(comparison, tmp_path / "comparison")
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    assert write_report_html(json_path.parent).status == "written"
+    for rendered in json_path.read_text(), export_text(json_path.parent):
         assert marker not in rendered
         assert "--speculative-config" in rendered
         assert "[redacted]" in rendered
@@ -377,11 +381,7 @@ async def test_tensor_parallel_alias_in_structured_metadata_and_saved_baselines(
     confounded = counts[0] != counts[1]
     assert diff["confounded"] is confounded
     assert (diff["launch_comparison"]["status"] == "unverified") is unverified
-    _, html_path = write_report(comparison, tmp_path / "comparison", html=True)
-    html = html_path.read_text()
-    assert ("Confounded: multiple unrelated changes." in html) is confounded
-    assert ("Launch setting comparison unverified." in html) is unverified
-    assert ("Deployment change: runtime.image (one intended change)" in html) is not (confounded or unverified)
+    write_report(comparison, tmp_path / "comparison")
     assert baseline.model_dump_json() == original
 
 
@@ -422,7 +422,7 @@ async def test_malformed_option_names_are_redacted_in_metadata_and_reports(tmp_p
     assert "Additional launch arguments are redacted; their equivalence is unverified." in (
         diff["launch_comparison"]["warnings"])
 
-    for path in write_report(comparison, tmp_path / "comparison", html=True):
+    for path in [write_report(comparison, tmp_path / "comparison")]:
         rendered = path.read_text()
         assert "harmless-marker" not in rendered
         assert "org/example-model" in rendered

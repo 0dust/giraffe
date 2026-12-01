@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -288,7 +289,7 @@ def test_report_command_shows_an_existing_html_and_hides_the_command(tmp_path, c
 def test_report_rows_name_the_files_written_for_a_run_directory_ending_in_json(tmp_path, capsys):
     run = tmp_path / "run.json"
     with FakeEndpoint(mode="healthy") as endpoint:
-        assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access", "--html",
+        assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access",
                      "--output", str(run), "--summary-md", str(tmp_path / "run.md")]) == 0
     assert (run / "report.json").is_file() and (run / "report.html").is_file()
     out = capsys.readouterr().out.splitlines()
@@ -393,30 +394,38 @@ def test_html_export_refuses_unsafe_destinations(tmp_path, capsys):
     assert "other-run" in (run / "report.html").read_text()
 
 
-LEGACY_HTML = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Giraffe — {}</title><main></main>"
+# HTML without the run-id marker (e.g. from a renderer before the marker existed) is not
+# recognised as Giraffe HTML, so it is never overwritten.
+UNMARKED_HTML = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Giraffe — {}</title><main></main>"
 
 
-@pytest.mark.parametrize("existing", ["legacy no marker", "other run"])
-def test_run_directory_regenerates_its_companion_over_legacy_or_other_run_html(tmp_path, existing):
+def _other_run_html(tmp_path, destination):
+    _saved(tmp_path / "other" / "report.json", "fail", "theirs")
+    assert main(["report", str(tmp_path / "other"), "--html", "--output", str(destination)]) == 0
+
+
+def test_run_directory_regenerates_its_companion_over_other_run_html(tmp_path):
     _saved(tmp_path / "report.json", "pass", "mine")
-    (tmp_path / "report.html").write_text(LEGACY_HTML.format("mine" if existing == "legacy no marker" else "theirs"))
+    _other_run_html(tmp_path, tmp_path / "report.html")
     assert main(["report", str(tmp_path), "--html"]) == 0
     assert '<meta name="giraffe-run-id" content="mine">' in (tmp_path / "report.html").read_text()
 
 
-def test_legacy_same_run_html_is_listed_on_reopen(tmp_path, capsys):
+def test_unmarked_html_at_the_companion_path_is_refused(tmp_path, capsys):
     _saved(tmp_path / "report.json", "pass", "mine")
-    (tmp_path / "report.html").write_text(LEGACY_HTML.format("mine"))
-    assert main(["report", str(tmp_path)]) == 0
-    assert f"  HTML   {tmp_path / 'report.html'}" in capsys.readouterr().out.splitlines()
+    (tmp_path / "report.html").write_text(UNMARKED_HTML.format("mine"))
+    assert main(["report", str(tmp_path), "--html"]) == 4
+    assert "exists and is not a Giraffe HTML report" in capsys.readouterr().err
+    assert (tmp_path / "report.html").read_text() == UNMARKED_HTML.format("mine")
 
 
-def test_default_destination_with_legacy_html_of_another_run_is_refused(tmp_path, capsys):
+def test_default_destination_with_html_of_another_run_is_refused(tmp_path, capsys):
     _saved(tmp_path / "a.snapshot", "pass", "mine")
-    (tmp_path / "a.snapshot.report.html").write_text(LEGACY_HTML.format("theirs"))
+    _other_run_html(tmp_path, tmp_path / "a.snapshot.report.html")
+    before = (tmp_path / "a.snapshot.report.html").read_bytes()
     assert main(["report", str(tmp_path / "a.snapshot"), "--html"]) == 4
     assert "run theirs" in capsys.readouterr().err
-    assert (tmp_path / "a.snapshot.report.html").read_text() == LEGACY_HTML.format("theirs")
+    assert (tmp_path / "a.snapshot.report.html").read_bytes() == before
 
 
 @pytest.mark.parametrize("args", [[], ["report.json"], ["--output", "report.html"]])
@@ -445,14 +454,9 @@ def test_json_quoting_a_giraffe_title_is_not_giraffe_html(tmp_path, capsys):
     assert (canonical / "report.html").read_bytes() == before
 
 
-@pytest.mark.parametrize("existing", ["legacy", "current"])
-def test_canonical_companion_regenerates_over_giraffe_html_of_any_run(tmp_path, existing):
+def test_canonical_companion_regenerates_over_giraffe_html_of_any_run(tmp_path):
     _saved(tmp_path / "report.json", "pass", "mine")
-    if existing == "legacy":
-        (tmp_path / "report.html").write_text(LEGACY_HTML.format("theirs"))
-    else:
-        _saved(tmp_path / "other" / "report.json", "fail", "theirs")
-        assert main(["report", str(tmp_path / "other"), "--html", "--output", str(tmp_path / "report.html")]) == 0
+    _other_run_html(tmp_path, tmp_path / "report.html")
     assert main(["report", str(tmp_path), "--html"]) == 0
     assert '<meta name="giraffe-run-id" content="mine">' in (tmp_path / "report.html").read_text()
 
@@ -492,7 +496,48 @@ def test_ci_outputs_never_alias_the_input_or_each_other(tmp_path, capsys):
         assert main([*common, "--output", str(tmp_path / "new"), "--junit", str(tmp_path / "ci"),
                      "--summary-md", str(tmp_path / "ci")]) == 4
         assert main([*common, "--output", str(tmp_path / "new"), "--summary-md", str(tmp_path / "new" / "report.json")]) == 4
+        # Every run writes report.html, so a CI file there collides before the run starts; --no-html frees it.
+        assert main([*common, "--output", str(tmp_path / "new"), "--junit", str(tmp_path / "new" / "report.html")]) == 4
+        assert "HTML and --junit are the same file" in capsys.readouterr().err
+        assert not (tmp_path / "new").exists()
+        assert main([*common, "--output", str(tmp_path / "free"), "--no-html",
+                     "--junit", str(tmp_path / "free" / "report.html")]) == 0
+        assert (tmp_path / "free" / "report.html").read_text().startswith("<?xml")
     assert source.read_bytes() == before and not (tmp_path / "ci").exists() and not (tmp_path / "new" / "report.json").exists()
+
+
+@pytest.mark.realtime(reason="FakeEndpoint is a real socket server")
+def test_no_run_output_aliases_a_file_the_run_reads(tmp_path, capsys):
+    """--from (a folder's report.json or a report file), --manifest, --baseline and --config are inputs: no CI file
+    or saved configuration may be one of them, by path or as the same file, and the run never starts."""
+    with FakeEndpoint(mode="healthy") as endpoint:
+        saved = report([check("access", "pass")], overall="pass")
+        saved.manifest = {"config": RunConfig(targets=[{"name": "local", "url": endpoint.url, "model": "fake-model"}],
+                                              checks=["access"]).model_dump(mode="json")}
+        old = tmp_path / "old"
+        old.mkdir()
+        (old / "report.json").write_text(saved.model_dump_json())
+        (tmp_path / "backup.json").write_text(saved.model_dump_json())
+        (tmp_path / "run.json").write_text(json.dumps(saved.manifest["config"]))
+        os.link(old / "report.json", tmp_path / "linked.json")  # the same file under another name
+        inputs = {path: path.read_bytes() for path in (old / "report.json", tmp_path / "backup.json", tmp_path / "run.json")}
+        cases = [(["--from", str(old)], old / "report.json"), (["--from", str(old)], tmp_path / "linked.json"),
+                 (["--from", str(tmp_path / "backup.json")], tmp_path / "backup.json"),
+                 (["--manifest", str(old / "report.json")], old / "report.json"),
+                 (["--config", str(tmp_path / "run.json")], tmp_path / "run.json"),
+                 (["--config", str(tmp_path / "run.json"), "--baseline", str(old)], old / "report.json")]
+        for source, target in cases:
+            for flag in ("--summary-md", "--junit", "--save-config"):
+                capsys.readouterr()
+                assert main(["run", *source, "--output", str(tmp_path / "new"), flag, str(target)]) == 4, (source, flag)
+                err = capsys.readouterr().err
+                assert f"{target} is the --" in err and "pass a different path" in err, err
+                assert {path: path.read_bytes() for path in inputs} == inputs
+                assert not (tmp_path / "new").exists()  # the run never started
+        # The same flags with other paths run.
+        assert main(["run", "--from", str(tmp_path / "backup.json"), "--output", str(tmp_path / "new"),
+                     "--summary-md", str(tmp_path / "s.md"), "--save-config", str(tmp_path / "saved.json")]) == 0
+    assert {path: path.read_bytes() for path in inputs} == inputs
 
 
 def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
@@ -502,18 +547,20 @@ def test_report_html_defaults_for_directories_and_report_json(tmp_path, capsys):
     assert (run / "report.html").is_file() and not (tmp_path / "run.html").exists()
     assert main(["report", str(run / "report.json"), "--html"]) == 0
     assert f"HTML: {run / 'report.html'}" in capsys.readouterr().out
-    assert sorted(p.name for p in run.iterdir()) == ["report.html", "report.json"]
+    # Only the run's own page (and the writer's folder lock file); no second HTML file.
+    assert sorted(p.name for p in run.iterdir() if p.name != ".report.lock") == ["report.html", "report.json"]
 
 
-@pytest.mark.parametrize("stale", ["other run", "older", "no marker or title"])
+@pytest.mark.parametrize("stale", ["other run", "report changed", "no marker or title"])
 def test_reopened_directory_lists_only_its_own_html(tmp_path, capsys, stale):
     _saved(tmp_path / "report.json", "pass", "mine")
     if stale == "other run":
         _saved(tmp_path / "other" / "report.json", "fail", "theirs")
         assert main(["report", str(tmp_path / "other"), "--html", "--output", str(tmp_path / "report.html")]) == 0
-    elif stale == "older":
+    elif stale == "report changed":  # an exported page records the report.json it shows, whatever the times
         assert main(["report", str(tmp_path), "--html"]) == 0
-        os.utime(tmp_path / "report.html", (1, 1))
+        (tmp_path / "report.json").write_bytes((tmp_path / "report.json").read_bytes() + b"\n")
+        os.utime(tmp_path / "report.json", (1, 1))
     else:
         (tmp_path / "report.html").write_text("<html><title>mine</title></html>")
     capsys.readouterr()
@@ -737,7 +784,7 @@ def test_header_lists_facts_and_only_differing_timeouts():
     assert "  Checks     Endpoint response, Load test" in text
     assert "Requests 2,000 · Simultaneous not set · Duration not set" in text
     assert "  Requests   100s timeout · 128 output tokens max (checks override some values)" in text
-    assert "  Timeouts   load/primary 300s (saved requests may override these)" in text
+    assert "  Timeouts   load 300s (saved requests may override these)" in text
     plain = "\n".join(run_header_lines(RunConfig(
         targets=[{"name": name, "url": "http://x/v1", "model": "tiny"} for name in ("a", "b")], checks=["access"]),
         Terminal(Stream(), {})))
@@ -1026,7 +1073,8 @@ def test_baseline_row_names_each_scope_part_once_like_the_run_page(tmp_path):
     value.baseline["targets"][0]["comparisons"] = [
         {"check": "correctness", "metric": "correctness_rate", "status": "fail", "baseline": 1.0, "current": 0.5}]
     from giraffe.reporting import comparison_summary
-    assert comparison_summary(value)["rows"][0]["scope"] == "local · Answer correctness · Answer correctness"
+    # The wire scope names each part once (A1); the terminal and the run page both show it as is.
+    assert comparison_summary(value)["rows"][0]["scope"] == "Answer correctness"
     text = " ".join(render_summary(value)[0].split())
     assert "Correct answers (Answer correctness): 100.0% -> 50.0%" in text
     assert "Answer correctness · Answer correctness" not in text
@@ -1036,14 +1084,23 @@ def test_baseline_row_names_each_scope_part_once_like_the_run_page(tmp_path):
     assert "Answer correctness · Answer correctness" not in path.read_text()
 
 
-def test_baseline_row_other_scopes_use_the_run_pages_wording():
+def test_baseline_row_scope_is_the_wire_scope_plus_the_run_pages_other_scopes_wording():
+    """A1: the scope is worded once, by the wire's comparison summary; the CLI shows it as is."""
+    from giraffe.run_wire import api_report
     from giraffe.summary_text import comparison_scope
 
-    single = build_run_summary(report([check("access", "pass")]))
-    row = {"scope": "local · Answer correctness · Warm-up", "other_scopes": 1}
-    assert comparison_scope(single, row) == "Answer correctness · Warm-up · same result in 1 other scope"
-    multi = build_run_summary(report([check("access", "pass")], targets=("alpha", "beta")))
-    assert comparison_scope(multi, {"scope": "alpha · Answer correctness · Answer correctness"}) == "alpha · Answer correctness"
+    assert comparison_scope({"scope": "Answer correctness · Warm-up", "other_scopes": 1}) == (
+        "Answer correctness · Warm-up · same result in 1 other scope")
+    assert comparison_scope({"scope": "alpha · Answer correctness", "other_scopes": 2}) == (
+        "alpha · Answer correctness · same result in 2 other scopes")
+    assert comparison_scope({"scope": "Answer correctness"}) == "Answer correctness"
+    for targets in (("local",), ("local", "beta")):
+        value = baseline_regression_report()
+        if len(targets) > 1:
+            value.manifest["config"]["targets"].append({**value.manifest["config"]["targets"][0], "name": "beta"})
+        wire = api_report(value)["comparison_summary"]["rows"][0]
+        assert wire["scope"] == ("local · " if len(targets) > 1 else "") + "Endpoint response · Warm-up"
+        assert f"({wire['scope']}): " in " ".join(render_summary(value)[0].split())
 
 
 @pytest.mark.parametrize("width", [60, 100])
@@ -1111,3 +1168,98 @@ def test_rerun_hint_keeps_its_checks_command_whole_at_60_columns(tmp_path, monke
     path = tmp_path / "summary.md"
     write_summary_md(value, path, None)
     assert f"To add checks, rerun with `{command}`." in path.read_text()
+
+
+def _journal_only_run(directory: Path, config: dict) -> Path:
+    """A run folder whose writer died before report.json: its status (with the configuration) and journal."""
+    import socket
+
+    from giraffe.evidence import EvidenceWriter
+    from tests.test_evidence import record
+
+    directory.mkdir()
+    writer = EvidenceWriter(directory, {"config": config}, run_id="pending")
+    writer.record_finished(record().model_copy(update={"sent": True}))
+    writer.close()
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as owner:
+        owner.wait(timeout=5)
+    (directory / ".web.json").write_text(json.dumps({
+        "id": "pending", "state": "running", "owner_pid": owner.pid, "owner_host": socket.gethostname(),
+        "started_at": "2026-01-01T00:00:00+00:00", "heartbeat_at": "2000-01-01T00:00:00Z", "config": config}))
+    return directory
+
+
+@pytest.mark.parametrize("output", ["--summary-md", "--junit", "--save-config", "run folder"])
+@pytest.mark.parametrize("kind", ["--config file", "--manifest folder", "--manifest file", "--from folder",
+                                  "--from folder recovered after the read", "--from file", "--baseline folder",
+                                  "--baseline file"])
+def test_a_run_never_writes_over_the_exact_file_it_read(tmp_path, monkeypatch, capsys, kind, output):
+    """I1: the output check uses the paths the loaders opened, never resolved again. With recovery finishing
+    between the read of a journal-only --from folder and the check (injected at that boundary), the status file
+    read and the recovered report.json are both protected; nothing is written and the run never starts."""
+    from giraffe import cli_parser
+    from giraffe.cli import _report_for_render
+
+    saved = report([check("access", "pass")], overall="pass")
+    config = RunConfig(targets=[{"name": "local", "url": "http://127.0.0.1:9", "model": "fake-model"}],
+                       checks=["access"]).model_dump(mode="json")
+    saved.manifest = {"config": config}
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "report.json").write_text(saved.model_dump_json())
+    (old / ".web.json").write_text(json.dumps({"id": "old", "state": "completed", "config": config}))
+    (tmp_path / "backup.json").write_text(saved.model_dump_json())
+    (tmp_path / "run.json").write_text(json.dumps(config))
+    pending = tmp_path / "pending"
+    use_config = ["--config", str(tmp_path / "run.json")]
+    source, targets = {
+        "--config file": (use_config, [tmp_path / "run.json"]),
+        "--manifest folder": (["--manifest", str(old)], [old / "report.json"]),
+        "--manifest file": (["--manifest", str(tmp_path / "backup.json")], [tmp_path / "backup.json"]),
+        "--from folder": (["--from", str(old)], [old / "report.json", old / ".web.json"]),
+        "--from folder recovered after the read": (["--from", str(pending)], [pending / ".web.json", pending / "report.json"]),
+        "--from file": (["--from", str(tmp_path / "backup.json")], [tmp_path / "backup.json"]),
+        "--baseline folder": ([*use_config, "--baseline", str(old)], [old / "report.json"]),
+        "--baseline file": ([*use_config, "--baseline", str(tmp_path / "backup.json")], [tmp_path / "backup.json"]),
+    }[kind]
+    if kind.endswith("after the read"):
+        _journal_only_run(pending, config)
+        read = cli_parser.saved_run_configuration
+
+        def recovered_after_the_read(*args, **kwargs):
+            value = read(*args, **kwargs)
+            _report_for_render(pending)  # a real journal recovery finishes between the read and the check
+            return value
+
+        monkeypatch.setattr(cli_parser, "saved_run_configuration", recovered_after_the_read)
+    for target in targets:
+        if kind.endswith("after the read") and (pending / "report.json").exists():
+            shutil.rmtree(pending)
+            _journal_only_run(pending, config)
+        if output == "run folder":
+            flags = ["--output", str(target.parent)]
+        else:
+            flags = ["--output", str(tmp_path / "new"), output, str(target)]
+        capsys.readouterr()
+        read_files = [path for path in tmp_path.rglob("*") if path.is_file() and ".report.lock" not in path.name]
+
+        def recovered(path):
+            return path.parent == pending and path.name in {"report.json", ".web.json"}
+
+        before = {path: path.read_bytes() for path in read_files}
+        assert main(["run", *source, *flags]) == 4, (kind, output, target)
+        err = capsys.readouterr().err
+        if output == "run folder":
+            assert "Output directory is not empty" in err, err
+        else:
+            assert f"{target} is " in err and "pass a different path" in err, err
+        after = {path: path.read_bytes() for path in tmp_path.rglob("*")
+                 if path.is_file() and ".report.lock" not in path.name}
+        # Every file read is byte-identical; a recovered file is exactly what recovery saved.
+        for path, content in before.items():
+            if not recovered(path):
+                assert after[path] == content, path
+        if kind.endswith("after the read"):
+            assert RunReport.model_validate_json((pending / "report.json").read_bytes()).run_id
+            assert json.loads((pending / ".web.json").read_text())["state"] == "interrupted"
+        assert not (tmp_path / "new").exists()  # the run never started

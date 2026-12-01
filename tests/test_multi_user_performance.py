@@ -1,6 +1,5 @@
 import pytest
 
-from giraffe.models import CheckResult
 from giraffe.multi_user_metrics import summarize
 from giraffe.performance import build_performance
 from tests.test_multi_user_reporting import user_report
@@ -20,7 +19,7 @@ def test_scenario_measurement_labels_preserve_condition_identity(scenarios):
     labels = []
     for scenario in scenarios:
         request = record("user-01", scenario=scenario)
-        request.traffic_stage = 0
+        request.traffic_rate_rps = 1
         request.workload.update(role=scenario.rsplit("_", 1)[-1],
                                 scenario="noisy_neighbors" if "neighbors" in scenario else
                                          "recovery" if "recovery" in scenario else "arrivals",
@@ -29,35 +28,6 @@ def test_scenario_measurement_labels_preserve_condition_identity(scenarios):
         assert label == condition_for(scenario, request.workload)["label"]
         labels.append(label)
     assert len(set(labels)) == len(scenarios)
-
-
-def test_saved_multi_user_stage_numbers_do_not_join_capacity_baselines():
-    from giraffe.reporting import compare_baseline
-    from tests.test_traffic_reporting import traffic_report
-
-    current, baseline = traffic_report("current"), traffic_report("baseline")
-    user_window = "multi_user_5_arrivals"
-    for report, tokens in ((current, 64), (baseline, 10)):
-        for row in report.requests:
-            row.output_tokens = 10
-        arrivals = user_report().requests
-        for row in arrivals:
-            row.scenario = user_window
-            row.traffic_stage = 0
-            row.workload.update(window_id=user_window, scenario="arrivals", role="arrivals")
-            row.output_tokens = tokens
-        report.requests.extend(arrivals)
-
-    compared = compare_baseline(current, baseline)
-    stage = compared.baseline["targets"][0]["traffic_capacity"]["stages"][0]
-    assert stage["evidence_ids"] == [r.id for r in current.requests if "capacity" in r.check_ids and r.traffic_stage == 0]
-    assert stage["timing_comparable"]
-    assert stage["output_work"]["current"] == stage["output_work"]["baseline"]
-
-    scope = f"full:{user_window}"
-    data = build_performance(compared, window=scope)["targets"][0]["summaries"][scope]
-    assert data["metrics"]["baseline_capacity"]["value"] is None
-    assert data["metrics"]["baseline_throughput"]["value"] is None
 
 
 @pytest.mark.parametrize(("scenario", "role"), [("arrivals", "arrivals"), ("recovery", "control")])
@@ -333,44 +303,6 @@ def test_scheduled_user_timing_and_acceptance_qualify_observed_work(monkeypatch,
     assert {row["status"] for row in first_answer} == {"pass" if work in {"same", "visible_mix"} else "inconclusive"}
     assert {row["status"] for row in acceptance} == {expected}
     assert {row["status"] for row in delivery} == {"pass"}
-
-
-def test_scheduled_user_and_capacity_windows_keep_separate_offer_ledgers():
-    from tests.test_multi_user_metrics import record
-
-    report = user_report()
-    user_window = "multi_user_5_arrivals"
-    for request in report.requests:
-        request.scenario = user_window
-        request.traffic_stage = 0
-        request.workload.update(window_id=user_window, scenario="arrivals", role="arrivals")
-    summary_window = report.checks[0].metrics["multi_user"]["windows"][0]
-    summary_window.update(id=user_window, scenario="arrivals", offer_accounting={
-        "planned": 48, "offered": 47, "dispatched": 40, "dropped_local": 3,
-        "dropped_late": 2, "unissued": 2, "not_offered": 1})
-    capacity_request = record("user-01", identity="capacity", scenario="traffic_stage_0",
-                              target="local", check_ids=["capacity"], traffic_stage=0, workload={})
-    report.requests.append(capacity_request)
-    report.manifest["config"]["checks"].append("capacity")
-    report.checks.append(CheckResult(id="capacity", target="local", title="Capacity", status="pass",
-        summary="Capacity completed.", metrics={"traffic_stages": [{
-            "stage_index": 0, "rate_rps": 50, "accepted": True, "dropped_local": 25,
-        }]}))
-
-    def metrics(window):
-        target = build_performance(report, window=window)["targets"][0]
-        return target["summaries"][window]["metrics"]
-
-    arrivals = metrics(f"full:{user_window}")
-    drops, = arrivals["drops"]["value"]
-    assert drops["dropped_local"] == 3
-    assert drops["dropped_late"] == 2
-    assert drops["unissued"] == 2
-    assert drops["not_offered"] == 1
-    assert arrivals["highest_acceptable_rate"]["value"] is None
-    capacity = metrics("full:traffic:check=capacity")
-    assert capacity["drops"]["value"][0]["dropped_local"] == 25
-    assert capacity["highest_acceptable_rate"]["value"] == 50
 
 
 @pytest.mark.parametrize("scenario,population", [("arrivals", 1), ("recovery", 2)])

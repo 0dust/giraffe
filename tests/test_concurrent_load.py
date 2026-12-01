@@ -15,10 +15,11 @@ from giraffe.local_tokenizer import _builtin_encoding
 from giraffe.load_test import (
     execute, interference_measurements, load_time_plan, minimum_reservation, result, assess_point, score_group,
 )
-from giraffe.models import CHECK_LIMIT_FIELDS, CHECK_OPTION_FIELDS, LoadSize, LoadTest, RequestRecord, RunConfig, SHAPES
+from giraffe.models import CHECK_LIMIT_FIELDS, CHECK_OPTION_FIELDS, LoadSize, LoadTestSettings, RequestRecord, RunConfig, SHAPES
 from giraffe.planning import request_plan
 from giraffe.runner import _Run, run_suite
-from giraffe.web import _configuration_errors, create_app
+from giraffe.web import _configuration_errors
+from tests.clock_helpers import seam_time
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -32,7 +33,7 @@ def test_long_output_prompt_covers_maximum_output_cap(local_tokenizer):
     count = int(re.search(r"whole number from 1 to (\d+)", instruction).group(1))
     max_output_cap = next(bound.le for bound in LoadSize.model_fields["output_tokens"].metadata
                           if hasattr(bound, "le"))
-    threshold = math.ceil(LoadTest().workloads.stress.min_output_percent / 100 * max_output_cap)
+    threshold = math.ceil(LoadTestSettings().workloads.stress.min_output_percent / 100 * max_output_cap)
     # N numbers require at least N tokens under any tokenizer, giving a tokenizer-independent lower bound.
     assert count >= threshold
     complete_answer = "K7P4," + ",".join(str(number) for number in range(1, count + 1))
@@ -79,15 +80,12 @@ def configuration(**values):
     merge(settings, extra)
     if "request_timeout_seconds" in values:
         settings["request_timeout_seconds"] = values["request_timeout_seconds"]
-    if "checks" in values:
-        values["checks"] = list(dict.fromkeys("load" if c in {"concurrency", "capacity", "arrivals"} else c for c in values["checks"]))
     return RunConfig.model_validate({"targets": [TARGET], "checks": ["load"], "max_requests": 500,
         "load_test": settings, **values})
 
 
 def short_windows(config, seconds=.2):
-    for settings in [config.load_test, *[v.settings for v in config.load_test.migrated_tests]]:
-        settings.schedule.duration_seconds = seconds
+    config.load_test.schedule.duration_seconds = seconds
     return config
 
 
@@ -168,7 +166,7 @@ def point(check):
 
 
 def test_defaults_and_planning_numbers():
-    settings = LoadTest()
+    settings = LoadTestSettings()
     assert settings.profile.long.output_tokens == 512
     assert settings.schedule.duration_seconds == 15
     assert not hasattr(settings.schedule, "finish_seconds")
@@ -357,7 +355,6 @@ async def test_interference_alternates_and_triggers_after_chunks():
 
 @pytest.mark.parametrize("slowdown,limit,status", [(2, 1.5, "fail"), (1.1, 1.5, "pass"), (1.1, None, "inconclusive")])
 def test_interference_slowdown_scoring(slowdown, limit, status, monkeypatch):
-    from giraffe import runner
     from tests.virtual_clock import run_virtual
 
     # Slowdown now compares matched completion times in independent windows.
@@ -371,7 +368,7 @@ def test_interference_slowdown_scoring(slowdown, limit, status, monkeypatch):
     async def scenario():
         # Keep synthetic client timestamps and scheduling on the same clock.
         # Real wall-clock jitter must not change this scoring-only assertion.
-        monkeypatch.setattr("tests.test_concurrent_load.time", runner.time)
+        monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
         run, check, _, _ = await perform(c)
         p = point(check)
         rows = [r for r in run.records if r.load_point.get('point_id') == p['id']]
@@ -387,25 +384,32 @@ def test_interference_slowdown_scoring(slowdown, limit, status, monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-async def test_budget_cut_short_failures_precede_evidence_and_later_reservation():
-    c = configuration(max_requests=8, checks=['load','consistency'], consistency={'repetitions':2,'levels':[1],'shapes':['short'],'prompts_per_shape':2})
-    run, check, _, _ = await perform(c)
-    p = point(check)
-    assert p['request_allowance'] == 4 and p['reserved_later_requests'] == 4
-    assert run.remaining('local') == 4 and p['cut_short'] and check.status == 'inconclusive'
-    for kind in ('error', 'wrong', 'timing'):
+def test_budget_cut_short_failures_precede_evidence_and_later_reservation(monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    async def scenario():
+        # Synthetic client timestamps and the load scheduler share one virtual clock.
+        monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
+        c = configuration(max_requests=8, checks=['load','consistency'], consistency={'repetitions':2,'levels':[1],'shapes':['short'],'prompts_per_shape':2})
+        run, check, _, _ = await perform(c)
+        p = point(check)
+        assert p['request_allowance'] == 4 and p['reserved_later_requests'] == 4
+        assert run.remaining('local') == 4 and p['cut_short'] and check.status == 'inconclusive'
+        for kind in ('error', 'wrong', 'timing'):
+            g = copy.deepcopy(p['groups'][0])
+            if kind == 'error':
+                g['error_percent'] = 100
+            elif kind == 'wrong':
+                g.update(scored=1, correct=0, correct_percent=0)
+            else:
+                g['timing_violations'] = ['response']
+            assert score_group(c.load_test, p, g, [])['status'] == 'fail'
+        # Enough samples never erase a truncated sending window under issue 45.
         g = copy.deepcopy(p['groups'][0])
-        if kind == 'error':
-            g['error_percent'] = 100
-        elif kind == 'wrong':
-            g.update(scored=1, correct=0, correct_percent=0)
-        else:
-            g['timing_violations'] = ['response']
-        assert score_group(c.load_test, p, g, [])['status'] == 'fail'
-    # Enough samples never erase a truncated sending window under issue 45.
-    g = copy.deepcopy(p['groups'][0])
-    g['valid'] = 100
-    assert score_group(c.load_test, p, g, [])['status'] == 'inconclusive'
+        g['valid'] = 100
+        assert score_group(c.load_test, p, g, [])['status'] == 'inconclusive'
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('reported', [False, True])
@@ -447,18 +451,6 @@ async def test_error_threshold_stop_still_fails_and_remaining_points_not_run():
     assert run.errors == 1 and check.status == "fail"
 
 
-@pytest.mark.parametrize("endpoint", ["draft", "validate", "preview", "plan"])
-async def test_migration_metadata_endpoints(endpoint, tmp_path):
-    old = {"targets": [TARGET], "checks": ["buckets"], "buckets": {"levels": [1], "samples_per_bucket": 7}}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url="http://127.0.0.1:8787") as client:
-        response = await client.post(f"/api/config/{endpoint}", json=old)
-    assert response.status_code == 200, response.text
-    data = response.json()
-    assert any("samples_per_bucket=7" in n for n in data["migration_notes"])
-    assert "concurrent_load" in data["config"] and "buckets" not in data["config"]
-    assert not RunConfig.model_validate(data["config"])._migration_notes
-
-
 async def test_suite_wires_new_check_and_manifest_notes(monkeypatch):
     from giraffe import runner
     class ContextClient(Client):
@@ -471,17 +463,12 @@ async def test_suite_wires_new_check_and_manifest_notes(monkeypatch):
     monkeypatch.setattr(runner, 'LLMClient', ContextClient)
     c = short_windows(configuration())
     c._migration_notes = ['saved migration note']
-    c._migration_warnings = [{'msg': 'Some imported work was removed', 'removed_check': None}]
     report = await run_suite(c)
     check = next(x for x in report.checks if x.id == 'load')
     assert check.status == 'pass'
     assert 'scenarios' not in check.metrics
     assert report.manifest['config_migration_notes'] == ['saved migration note']
-    assert report.manifest['config_migration_warnings'] == c._migration_warnings
-    from giraffe.reporting import _render
-    assert '<strong>Warning:</strong> Some imported work was removed' in _render(report)
-    assert check.metrics['migration_notes'] == ['saved migration note']
-    assert not {'fairness', 'buckets', 'mixed', 'token_stress'} & set(report.manifest['config']['checks'])
+    assert 'config_migration_warnings' not in report.manifest
 
 
 async def test_socket_endpoint_load_integration():
@@ -510,7 +497,7 @@ async def test_request_timeout_drain_and_deadline_cancellation():
     run.deadline = time.monotonic() + .04
     await execute(run, c.targets[0], Slow())
     p = point(result(run, c.targets[0]))
-    assert p['cancelled'] == 1 and p['timed_out'] == 0 and p['groups'][0]['error_percent'] == 0
+    assert p['cancelled'] == 1 and p['timed_out'] == 0 and p['groups'][0]['error_percent'] is None
     assert p['status'] == 'inconclusive'
 
 
@@ -571,7 +558,7 @@ async def test_recovery_reserves_load_points_and_later_checks(monkeypatch):
     from giraffe import runner
     from tests.test_runner import FakeClient
     monkeypatch.setattr(runner, 'LLMClient', FakeClient)
-    c = short_windows(configuration(checks=['recovery', 'concurrency'], max_requests=25, samples=2, sustained_seconds=.01,
+    c = short_windows(configuration(checks=['recovery', 'load'], max_requests=25, samples=2, sustained_seconds=.01,
                                   limits={'min_samples': 2, 'recovery_max_ratio': 2}))
     report = await run_suite(c)
     reserved = report.observations['targets']['local']['sustained_budget']['reserved_later']
@@ -666,7 +653,7 @@ async def test_cancelling_executor_finalizes_inflight_and_unreached_points():
         await asyncio.wait_for(task, 1)
     rows = result(run, c.targets[0]).metrics['points']
     assert rows[0]['cancelled'] == rows[0]['dispatched'] > 0
-    assert rows[0]['groups'][0]['error_percent'] == 0 and rows[0]['status'] == 'inconclusive'
+    assert rows[0]['groups'][0]['error_percent'] is None and rows[0]['status'] == 'inconclusive'
     assert rows[1]['not_run'] and rows[1]['status'] == 'inconclusive'
     assert run.records[0].id == 'quiet' and run.records[0].load_point is None
 

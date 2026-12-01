@@ -7,7 +7,7 @@ import pytest
 from giraffe.cli import _print_result, _run, main
 from giraffe.models import RequestRecord, RunConfig, RunReport, Target
 from giraffe.preflight import PreflightError, check_target
-from giraffe.reporting import _render, refresh_saved_observations, request_count_lines
+from giraffe.reporting import refresh_saved_observations, request_count_lines
 
 
 def report():
@@ -23,10 +23,6 @@ def test_text_and_html_accounting(tmp_path, capsys):
     assert request_count_lines(value) == [expected, "Exempt: 1 restart readiness probe"]
     _print_result(value, tmp_path / "report.json", None, {}, quiet=True)
     assert expected in capsys.readouterr().out
-    html = _render(value)
-    assert expected in html
-    assert '<details class="html-info">' in html
-    assert "Connection preflight and readiness probes" in html
     path = tmp_path / "report.json"
     path.write_text(value.model_dump_json())
     assert main(["report", str(path)]) == 0
@@ -155,7 +151,6 @@ def test_counted_unsent_and_recovered_suffix_on_text_and_html():
     expected = ("Requests: 2 sent · 3 counted toward the limit · 1 exempt · 0 saved observations"
                 " · 2 counted but not sent (recovered; may be incomplete)")
     assert request_count_lines(value)[0] == expected
-    assert expected in _render(value)
 
 
 def test_saved_observations_keeps_missing_target_unknown():
@@ -189,7 +184,7 @@ async def test_journal_drops_do_not_remove_saved_report_observations(monkeypatch
     monkeypatch.setattr("giraffe.runner.run_suite", run)
     config = RunConfig(targets=[Target(name="local", url="http://server", model="tiny")], retention="none")
     value = await _run(config, directory=tmp_path, quiet=True)
-    path, _ = write_report(value, tmp_path, max_run_storage=0, preserve_evidence=True)
+    path = write_report(value, tmp_path, max_run_storage=0, preserve_evidence=True)
     saved = json.loads(path.read_text())
     assert saved["observations"]["evidence_dropped_count"] == 1
     assert len(saved["requests"]) == saved["observations"]["request_counts"]["saved_observations"] == 1

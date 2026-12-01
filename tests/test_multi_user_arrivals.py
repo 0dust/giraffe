@@ -49,12 +49,13 @@ def test_preparation_failures_are_unissued_and_do_not_stop_peer_arrivals(monkeyp
         assert len(state.records) == 3
         failed, = [record for record in state.records if record.status == "failed"]
         assert failed.dispatch_ms is None
+        assert failed.outcome == "not_dispatched"
         assert failed.error == "request could not be prepared (ValueError)"
         assert window["users"][0]["stop_reason"] == "request could not be prepared"
         assert all(offer["outcome"] == "unissued" for offer in window["offers"]
                    if offer["user_id"] == "user-01")
         check = result(state, target)
-        assert check.status == "fail"
+        assert check.status == "inconclusive"
         assert check.metrics["multi_user"]["worst_user"]["user_id"] == "user-01"
 
     run_virtual(monkeypatch, scenario())
@@ -386,7 +387,7 @@ def test_arrival_schedule_reports_steady_activation_stages_and_burst_offers(monk
         assert second["end_ms"] - second["start_ms"] == pytest.approx(100)
         assert [first["intended_rate_rps"], second["intended_rate_rps"]] == [20, 40]
         assert drain["kind"] == "drain"
-        assert all(row.traffic_stage is None and row.traffic_rate_rps is None for row in state.records)
+        assert all(row.traffic_rate_rps is None for row in state.records)
         check = result(state, target)
         window, = check.metrics["multi_user"]["windows"]
         assert window["scheduled_offers"] == 9

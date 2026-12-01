@@ -10,7 +10,7 @@ from tests.test_ui_question_navigation import navigation_browser
 
 def test_live_run_transitions_preserve_terminal_and_stopping_states():
     run_browser_script(r"""
-const page=browser();
+const page=await browser();
 page.run(`
 const incoming=['queued','running','stopping','completed','interrupted','error'];
 const stopping=['stopping','stopping','stopping','completed','interrupted','error'];
@@ -35,7 +35,7 @@ assert.equal(nextLiveRunState('completed','unknown'),'completed');
 
 def test_current_discovery_requires_matching_key_and_pending_route():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 page.run(`
 nodes['#new-run-form']={elements:{url:{value:'http://localhost:8000/v1'},model:{value:'test-model'}}};
 assert.equal(currentDiscovery(),null);
@@ -54,7 +54,7 @@ assert.equal(currentDiscovery(),state.modelDiscovery);
 
 def test_settled_discovery_survives_navigation_and_stale_result_alone_does_not_block_launch():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 page.run(`
 nodes['#new-run-form']={elements:{url:{value:'http://localhost:8000/v1'},model:{value:'test-model'}}};
 const status=nodes['#model-discovery-status']={textContent:'',classList:{toggle(){}}};
@@ -86,7 +86,7 @@ assert.equal(canStartRun(),true);
 @pytest.mark.parametrize('outcome', ['resolve', 'reject'])
 def test_superseded_connection_fetch_blocks_launch_until_settled(change, outcome):
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
 currentRequestPlan=()=>({});currentSettingErrors=()=>[];currentResourceErrors=()=>[];tokenizerSetupReady=()=>true;
@@ -143,31 +143,31 @@ def test_new_performance_load_clears_error_but_dropped_load_keeps_it():
   renderDetail();
   api=async()=>{throw Error('Old performance failure');};
   await loadPerformance({force:true});
-  assert.equal(reportView.error,'Old performance failure');assert.equal(reportView.pending,false);
+  assert.equal(runViewState.reportView.error,'Old performance failure');assert.equal(runViewState.reportView.pending,false);
   assert(document.querySelector('#report-performance').textContent.includes('Old performance failure'));
-  await loadPerformance();assert.equal(reportView.error,'Old performance failure');
-  reportView.target='other-target';reportView.window='other-window';
+  await loadPerformance();assert.equal(runViewState.reportView.error,'Old performance failure');
+  runViewState.reportView.target='other-target';runViewState.reportView.window='other-window';
   let resolve;api=()=>new Promise(done=>{resolve=done;});
   const pending=loadPerformance({force:true});
-  assert.equal(reportView.pending,true);assert.equal(reportView.error,'');
+  assert.equal(runViewState.reportView.pending,true);assert.equal(runViewState.reportView.error,'');
   assert(!renderPerformance().includes('Old performance failure'));
   assert(!document.querySelector('#report-performance').textContent.includes('Old performance failure'));
-  resolve({targets:[]});await pending;assert.equal(reportView.pending,false);
+  resolve({targets:[]});await pending;assert.equal(runViewState.reportView.pending,false);
 """)
 
 
 @pytest.mark.parametrize('supersede', ['run', 'terminal', 'comparison'])
 def test_performance_invalidation_resets_pending_and_ignores_old_finally(supersede):
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   const transition='SUPERSEDE';
   state.detail={id:'saved',state:transition==='terminal'?'running':'completed'};
   syncReportView();
   let finishOld;api=()=>new Promise(resolve=>{finishOld=resolve;});
-  const old=loadPerformance({force:true}),sequence=reportView.sequence;
-  assert.equal(reportView.pending,true);
+  const old=loadPerformance({force:true}),sequence=runViewState.reportView.sequence;
+  assert.equal(runViewState.reportView.pending,true);
   if(transition==='run'){
     state.detail={id:'different',state:'completed'};syncReportView();
   }else if(transition==='terminal'){
@@ -176,19 +176,19 @@ await page.run(`
     const button={disabled:false};
     nodes['#comparison-error']={};nodes['#comparison-dialog']={close(){}};
     FormData=class{get(){return 'baseline';}};
-    chooseReportTab=()=>{};renderDetail=()=>{};toast=()=>{};
+    renderDetail=()=>{};toast=()=>{};
     location.hash='#runs/saved';state.reportRouteActive=true;
     api=async path=>path.endsWith('/compare')?{}:{id:'saved',state:'completed'};
     await compareSavedRun({preventDefault(){},target:{dataset:{runId:'saved'},querySelector:()=>button}});
     assert.equal(pendingComparisons.size,0);assert.equal(button.disabled,false);
   }
-  assert(reportView.sequence>sequence);assert.equal(reportView.pending,false);
+  assert(runViewState.reportView.sequence>sequence);assert.equal(runViewState.reportView.pending,false);
   let finishNew;api=()=>new Promise(resolve=>{finishNew=resolve;});
-  const fresh=loadPerformance({force:true});assert.equal(reportView.pending,true);
+  const fresh=loadPerformance({force:true});assert.equal(runViewState.reportView.pending,true);
   finishOld({targets:[{name:'obsolete'}]});await old;
-  assert.equal(reportView.pending,true);assert.equal(reportView.performance,null);
+  assert.equal(runViewState.reportView.pending,true);assert.equal(runViewState.reportView.performance,null);
   const result={targets:[]};finishNew(result);await fresh;
-  assert.equal(reportView.pending,false);assert.equal(reportView.performance,result);
+  assert.equal(runViewState.reportView.pending,false);assert.equal(runViewState.reportView.performance,result);
 })()
 `);
 """.replace('SUPERSEDE', supersede))

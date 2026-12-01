@@ -111,18 +111,6 @@ console.log(JSON.stringify({markup:renderRunBlueprint(config,plan),summary:loadP
         assert f'{users} user{"s" if users != 1 else ""} for 15 seconds per endpoint' in rows['multi_user']['text']
 
 
-def test_migrated_load_schedules_keep_their_execution_details_in_one_check():
-    config = configuration(checks=['capacity', 'arrivals'])
-    browser_logic('const plan=' + json.dumps(request_plan(config)) + r''';
-const markup=renderCheckPlan(config,plan),groups=selectedCheckPlan(config,plan);
-assert.equal(groups.map(group=>group.id).join(','),'load');
-assert.equal((markup.match(/data-plan-row="/g)||[]).length,1);
-for(const note of plan.load_test.execution_order_notes)assert(markup.includes(escape(note)));
-for(const text of plan.load_test.execution_order)assert(markup.includes(escape(text)));
-assert.match(markup,/Migrated/);
-''', config)
-
-
 def test_eta_requires_complete_evidence_but_actionable_warnings_and_errors_always_survive():
     browser_logic(r'''
 const base={estimated_seconds:5,estimated_low_seconds:3,estimated_high_seconds:7,confidence:'medium',

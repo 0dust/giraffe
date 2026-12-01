@@ -54,7 +54,7 @@ def reference_size(report):
     value["performance"] = {**value["performance"], "targets": [
         {key: field for key, field in target.items() if key != "request_series"}
         for target in value["performance"].get("targets", [])]}
-    value.update(schema_version="5", report_format=2, inputs={})
+    value.update(schema_version="6", report_format=2, inputs={})
     for row in value["requests"]:
         if row["evaluation"] and row["evaluation"]["messages"]:
             messages = row["evaluation"].pop("messages")
@@ -70,7 +70,7 @@ def reference_limited(report, limit, legacy):
     # Availability reads retained reasoning/tool evidence as well as token fields.
     # Rebuild the oracle summary after its independent retention transform.
     report.performance = build_performance(report)
-    report.schema_version = "5"
+    report.schema_version = "6"
     storage = {"limit_bytes": limit, "response_bodies_omitted": 0,
                "reason": "Per-run JSON storage limit on disk.", "limit_exceeded": False}
     report.manifest["storage"] = storage
@@ -100,7 +100,7 @@ def test_streamed_export_matches_reference_and_does_not_mutate_input(tmp_path, l
     report = report_fixture(policy)
     before = report.model_dump_json()
     expected = reference_limited(report, limit, legacy_export)
-    json_path, _ = write_report(report, tmp_path, max_run_storage=limit)
+    json_path = write_report(report, tmp_path, max_run_storage=limit)
     raw = json.loads(json_path.read_text())
     saved = RunReport.model_validate(raw)
     assert len(saved.requests) == len(expected.requests) == len(report.requests)
@@ -147,7 +147,7 @@ def test_streamed_export_never_serializes_all_requests_together(tmp_path, monkey
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(RunReport, "model_dump_json", metadata_only)
-    json_path, _ = write_report(report, tmp_path, max_run_storage=1)
+    json_path = write_report(report, tmp_path, max_run_storage=1)
     assert len(json.loads(json_path.read_text())["requests"]) == 3
 
 
@@ -155,7 +155,7 @@ def test_empty_requests_streams_valid_identical_json(tmp_path, legacy_export):
     report = report_fixture("none")
     report.requests = []
     expected = json.loads(legacy_export._old_storage_limited(legacy_export._old_retained(report), 0))
-    json_path, _ = write_report(report, tmp_path, max_run_storage=0)
+    json_path = write_report(report, tmp_path, max_run_storage=0)
     loaded = RunReport.model_validate_json(json_path.read_text())
     # New writes aggregate final evidence, then loading uses that stored snapshot.
     assert loaded.requests == RunReport.model_validate(expected).requests

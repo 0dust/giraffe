@@ -1,7 +1,6 @@
 """Deterministic arithmetic/contract tests
     no endpoint or socket."""
 import json
-import re
 
 import pytest
 
@@ -92,6 +91,19 @@ def test_buckets_boundary_final_partial_and_failed_completions():
     assert result["buckets"][-1]["duration_s"] == .5
 
 
+def test_performance_success_cohorts_follow_declared_outcomes():
+    records = [record("ok"), record("designed-stop", intentional=True),
+               record("local-failure", not_dispatched=True)]
+    buckets = completion_buckets(records, 0, 1000)
+    assert sum(bucket["count"] for bucket in buckets["buckets"]) == 3
+    assert sum(bucket["valid_completions"] for bucket in buckets["buckets"]) == 1
+    value = report(records)
+    result = summary(value)
+    assert result["metrics"]["request_throughput"]["value"] == 1
+    assert result["distributions"]["response_latency"]["sample_count"] == 1
+    assert value.performance["targets"][0]["cohorts"][0]["valid_completions"] == 1
+
+
 def test_tokens_do_not_double_count_reasoning_cache_or_missing_usage():
     a = record("a", input_tokens=100, output_tokens=20, completion_tokens=30, reasoning_tokens=10, cached_prompt_tokens=50)
     b = record("b",start=100,end=2000,input_tokens=None,output_tokens=None,completion_tokens=None)
@@ -154,6 +166,21 @@ def test_outcomes_classify_only_ordinary_429s_separately(scenarios, rate_limited
     assert metrics["error_rate"]["value"] == pytest.approx((2 - rate_limited) / eligible)
     assert metrics["error_rate"]["counts"] == {"sample": eligible, "eligible": eligible, "missing": 0}
     assert metrics["rate_limited"] in result["sections"]["outcomes"]
+def test_error_rate_sample_metadata_counts_only_evaluated_outcomes():
+    values = [record(str(index)) for index in range(6)]
+    values[1].valid = False
+    values[2].intentional = True
+    values[3].not_dispatched = True
+    values[3].status = "failed"
+    values[4].status = "cancelled"
+    values[5].valid = False
+    values[5].finish_reason = "length"
+    values[5].reasoning = "private reasoning"
+    values[5].error = "reasoning exhausted the output budget before an answer"
+
+    metric = summary(report(values))["metrics"]["error_rate"]
+    assert metric["value"] == .5
+    assert metric["sample_count"] == metric["eligible_count"] == 2
 
 
 def test_no_intended_history_invented_from_ceiling_and_zero_window():
@@ -207,7 +234,7 @@ def test_synthetic_thousand_preserves_full_dataset_and_reconciles():
 
 
 def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
-    from giraffe.reporting import _render, write_report
+    from giraffe.reporting import write_report
     from giraffe.cli import load_report
     from giraffe.performance import default_window_summaries
     from giraffe.report_stream import expanded_report_chunks
@@ -215,7 +242,7 @@ def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     value = report([record(output="private answer", reasoning="private thought", input_tokens=10, completion_tokens=2, output_tokens=2)])
     value.manifest["config"]["retention"] = "none"
     value.requests[0].first_output_ms = 100
-    path, html = write_report(value, tmp_path, html=True)
+    path = write_report(value, tmp_path)
     saved = load_report(path)
     # AM5 stores the default summary while avoiding a duplicate raw series.
     assert "performance" in json.loads(path.read_text())
@@ -229,10 +256,6 @@ def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     assert entry.unavailable and all(group.state and group.metrics and group.reason for group in entry.unavailable)
     # The standalone report renders the same KPI as a card, with its unit in
     # separate markup, rather than the Phase A placeholder's CLI-style line.
-    rendered = _render(saved)
-    throughput_card = re.search(r'<article class="html-kpi"><h3>Request throughput.*?</article>', rendered).group()
-    assert '<div class="html-value">1 <small>req/s</small></div>' in throughput_card
-    assert 'Performance overview</h2>' in html.read_text()
     assert not saved.requests[0].output and not saved.requests[0].reasoning
     assert summary(saved)["metrics"]["baseline_timing"]["state"] == "no_baseline"
     assert summary(saved)["metrics"]["websocket_rtt"]["state"] == "not_applicable"
@@ -354,26 +377,11 @@ def test_empty_and_larger_than_thousand_runs_keep_missing_distinct_from_zero():
 def test_baseline_rows_reuse_comparable_results_and_preserve_no_baseline_states():
     from giraffe.reporting import compare_baseline
     from tests.test_reporting import make_report
-    from tests.test_traffic_reporting import traffic_report
     compared=compare_baseline(make_report(latency=200),make_report("baseline"))
     rows=summary(compared)["metrics"]
     assert rows["baseline_timing"]["state"] == "measured"
     assert rows["baseline_quality"]["state"] == "measured"
     assert rows["baseline_capacity"]["value"] is None
-    traffic=compare_baseline(traffic_report(),traffic_report("baseline"))
-    rows=summary(traffic)["metrics"]
-    assert rows["highest_acceptable_rate"]["value"] == 4
-    assert rows["goodput"]["value"] is None  # Distinct qualified stages are not pooled into one rate.
-    assert rows["goodput"]["sample_count"] == 2
-    assert rows["baseline_capacity"]["state"] == "measured"
-    # A subset still binds only its own existing stage qualification. The full
-    # request window now spans the sweep, rather than defaulting to rate 1.
-    low=traffic.model_copy(update={"requests":[r for r in traffic.requests if r.traffic_stage == 0]})
-    target=build_performance(low)["targets"][0]
-    rows=target["summaries"][target["default_window"]]["metrics"]
-    assert rows["highest_acceptable_rate"]["value"] == 1
-    assert rows["goodput"]["value"] == 1
-    assert rows["baseline_capacity"]["state"] == "measured"
 
 
 @pytest.mark.parametrize("stored_without_point_id", [False, True])
@@ -533,25 +541,6 @@ def test_goodput_requires_scoring_and_latency_limits_without_losing_measured_zer
     assert group["correct_work_meeting_limits"] == correct
 
 
-@pytest.mark.parametrize("scored,latency_limit,expected", [(True, None, None), (False, 150, None), (True, 150, 0)])
-def test_historical_capacity_goodput_requires_scored_answers_and_saved_latency_limit(scored, latency_limit, expected):
-    from tests.test_traffic_reporting import traffic_report
-
-    value = traffic_report(high_failure="correctness")
-    value.requests = [r for r in value.requests if r.traffic_stage == 1]
-    if not scored:
-        for item in value.requests:
-            item.score = None
-    for config in (value.manifest["config"], value.manifest["effective_checks"]["capacity"]):
-        config["limits"].update(first_output_ms=None, latency_ms=latency_limit)
-    data = build_performance(value)['targets'][0]
-    metric = data['summaries'][data['default_window']]['metrics']['goodput']
-    assert metric['value'] == expected
-    assert metric['state'] == ('measured' if expected is not None else
-                               'not_collected' if not scored or latency_limit is None else 'insufficient_evidence')
-    assert value.checks[0].metrics['traffic_stages'][1]['goodput_rps'] == 0
-
-
 @pytest.mark.parametrize("probe_only", [False, True])
 def test_probe_measurement_scope_and_default_window(probe_only):
     probe = record("probe").model_copy(update={"scenario": "performance_evidence_probe", "check_ids": []})
@@ -566,28 +555,6 @@ def test_probe_measurement_scope_and_default_window(probe_only):
     assert scopes["performance_evidence_probe"] is False
     if not probe_only:
         assert scopes["initial"] is scopes["warm"] is True
-
-
-@pytest.mark.parametrize("eligibility", ["excluded", "legacy", "eligible", "default", "selected"])
-def test_html_measurement_catalog_uses_scope_and_preserves_selection(eligibility):
-    from giraffe.performance_html import render_performance
-
-    records = [record(scenario).model_copy(update={"scenario": scenario, "check_ids": []})
-               for scenario in ("initial", "warm", "performance_evidence_probe")]
-    value = report(records)
-    performance = build_performance(value, window="full:performance_evidence_probe" if eligibility == "selected" else None)
-    target = performance["targets"][0]
-    probe = next(row for row in target["cohorts"] if row["id"] == "performance_evidence_probe")
-    probe["measurement_scope"] = eligibility == "eligible"
-    if eligibility == "legacy":
-        probe.pop("measurement_scope")
-    if eligibility in {"default", "selected"}:
-        target[eligibility + "_window"] = "full:performance_evidence_probe"
-    for window in target["windows"]:
-        window["selection_label"] = "Catalog entry " + window["cohort_id"]
-    html = render_performance(performance)
-    assert ("Catalog entry performance_evidence_probe" in html) == (eligibility != "excluded")
-    assert "Catalog entry initial" in html and "Catalog entry warm" in html
 
 
 def test_mixed_probe_cohort_is_in_measurement_scope():
@@ -611,3 +578,21 @@ def test_window_summary_exposes_shared_precondition_without_dropping_row_copy():
         row = window['metrics'][key]
         assert {field: row[field] for field in ('cause', 'reason', 'action')} == note
     assert summary(report([record(stream=True, timing_schema=1)]))['availability'] is None
+
+
+OUTCOME_COUNT_ROWS = ("completed", "failed", "timed_out", "cancelled", "reasoning_budget_exhausted",
+                      "intentional_stop", "not_dispatched", "rate_limited")
+
+
+@pytest.mark.parametrize("stopped,row", [
+    ({"status": "cancelled", "valid": False, "intentional": True}, "intentional_stop"),
+    ({"status": "failed", "valid": False, "not_dispatched": True}, "not_dispatched"),
+])
+def test_outcome_rows_account_for_deliberate_stops_and_preparation_failures(stopped, row):
+    data = summary(report([record("ok"), record("stop", 100, 600).model_copy(update=stopped)]))
+    metrics, section = data["metrics"], data["sections"]["outcomes"]
+    assert metrics["attempted"]["value"] == 2 and metrics["completed"]["value"] == 1
+    assert metrics[row]["value"] == 1 and metrics["cancelled"]["value"] == 0
+    assert {"intentional_stop", "not_dispatched"} <= {item["id"] for item in section}
+    assert sum(metrics[key]["value"] for key in OUTCOME_COUNT_ROWS) == metrics["attempted"]["value"]
+    assert metrics["error_rate"]["value"] == 0

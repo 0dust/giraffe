@@ -1,12 +1,11 @@
 import json
 import math
-from collections import Counter
 
 import pytest
 from pydantic import ValidationError
 
 from giraffe.models import ConfigDraft, RequestPack, RunConfig, Target, TrafficConfig
-from giraffe.request_pack import (active_pack, case_sequence, load_request_pack,
+from giraffe.request_pack import (active_pack, load_request_pack,
                                   pack_identity, pack_preview, pack_settings, pack_specs)
 
 
@@ -16,7 +15,7 @@ def case(fixture_id="one", **updates):
 
 
 def config(cases=None, **updates):
-    traffic = TrafficConfig.model_validate(updates.get("traffic", {}))
+    traffic = TrafficConfig.model_validate(updates.pop("traffic", {}))
     return RunConfig(targets=[Target(name="local", url="http://localhost", model="test")],
         checks=["load", "correctness"], request_source="request_pack",
         request_pack={"version": 1, "cases": cases or [case()]},
@@ -32,7 +31,6 @@ def config(cases=None, **updates):
     (["correctness"], 128, None, 4, 4, 19),
     (["correctness"], 2, None, 2, 2, 19),
     (["correctness", "load"], 128, "load", None, None, 73),
-    (["correctness", "capacity"], 128, "load", None, None, 19),
 ])
 def test_correctness_execution_metadata_tracks_phases_and_actual_request_sources(checks, ceiling, shared, repeated, parallelism, timeout):
     configured = RunConfig(targets=[{"name": "local", "url": "http://localhost", "model": "test"}],
@@ -157,26 +155,11 @@ def test_explicit_case_output_budget_overrides_suite_default_and_options_merge()
 def test_effective_identity_ignores_order_weight_scale_and_inactive_settings():
     first = config([case("a", weight=1), case("b", weight=3)])
     second = config([case("b", weight=6), case("a", weight=2)],
-                    traffic={"mix": {"short": 0, "long_input": 1, "long_output": 0},
-                             "long_input_chars": 5000},
                     test_options={"json": {"samples": 8}})
     assert pack_identity(first) == pack_identity(second)
     for updates in ({"expected": "B"}, {"weight": 2}, {"options": {"temperature": .3}},
                     {"messages": [{"role": "user", "content": "Return B"}]}):
         assert pack_identity(first) != pack_identity(config([case("a", **updates), case("b", weight=3)]))
-
-
-def test_weighted_sequence_preserves_mix_without_forcing_coverage():
-    configured = config([case("rare", weight=1), case("common", weight=99)],
-                        traffic={"rates": [1], "duration_seconds": 2})
-    assert Counter(s.workload["case_id"] for s in case_sequence(configured, 2, 0)) == {"common": 2}
-    sequence = case_sequence(configured, 100, 0)
-    assert Counter(s.workload["case_id"] for s in sequence) == {"common": 99, "rare": 1}
-    assert sequence == case_sequence(configured, 100, 0)
-    preview = pack_preview(configured)
-    assert preview["load_test"]["expected_scheduled_requests"] == 2
-    assert preview["stages"] == []
-    assert preview["warnings"]
 
 
 def test_content_is_not_sanitized_and_unscored_is_explicit():
@@ -352,7 +335,6 @@ def test_final_pack_summary_matches_preview_and_evaluator_bounds(arrival, checks
     assert summary == expected
     assert summary["request_cap"] == 3 and summary["per_target_request_quota"] == {"a": 2, "b": 1}
     assert summary["quiet_requests"] == (2 if "correctness" in checks else 0)
-    assert summary["stages"] == []
     assert summary["judging"]["ready"] is ready
     if "load" in checks:
         assert summary["load_test"]["expected_scheduled_requests"] == 9
@@ -431,7 +413,7 @@ async def test_load_request_pack_structured_refusal_is_saved_and_counted_wrong(
         },
     )
     report = await run_suite(configured)
-    path, _ = write_report(report, tmp_path)
+    path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(path.read_text())
 
     response, = [record for record in saved.requests if "load" in record.check_ids]
@@ -442,3 +424,61 @@ async def test_load_request_pack_structured_refusal_is_saved_and_counted_wrong(
     group, = load.metrics["points"][0]["groups"]
     assert group["correct"] == 0
     assert group["refused"] == 1
+
+
+@pytest.mark.parametrize("checks", [["correctness"], ["load", "correctness"]])
+async def test_pack_rejects_unsupported_correctness_overrides_before_execution(monkeypatch, checks):
+    from giraffe import runner
+    from tests.test_runner import FakeClient, pack_config
+
+    monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    with pytest.raises(ValidationError) as error:
+        await runner.run_suite(pack_config(checks=checks,
+            test_options={"correctness": {"samples": 9, "concurrency": 1,
+                                          "limits": {"min_correctness": .5}}}))
+    detail = error.value.errors(include_input=False)[0]
+    assert detail["type"] == "request_pack_override"
+    assert detail["msg"] == ("Request-pack correctness does not support request-setting overrides: "
+                             "test_options.correctness.concurrency, test_options.correctness.samples. "
+                             "Per-check pass criteria are supported.")
+    # Cross-field model errors navigate using ctx.fields at the I/O boundary.
+    assert detail["loc"] == ()
+    assert detail["ctx"]["fields"] == ["test_options.correctness.concurrency", "test_options.correctness.samples"]
+    from giraffe.configuration_errors import configuration_errors
+    diagnostic, = configuration_errors([detail], {})
+    assert diagnostic["field"] == "test_options.correctness.concurrency"
+    assert diagnostic["fields"] == detail["ctx"]["fields"]
+
+
+@pytest.mark.parametrize("checks", [["correctness"], ["load", "correctness"]])
+def test_pack_accepts_correctness_pass_criteria(checks):
+    from tests.test_runner import pack_config
+
+    configured = pack_config(checks=checks, test_options={"correctness": {"limits": {"min_correctness": .5}}})
+    assert configured.effective_check("correctness")["limits"]["min_correctness"] == .5
+
+
+@pytest.mark.parametrize("field,value", [("samples", 9), ("context_limit", 1024), ("sustained_seconds", .1)])
+async def test_executed_pack_ignores_unused_global_fixture_settings(monkeypatch, field, value):
+    from giraffe import runner
+    from giraffe.reporting import _settings_reasons
+    from tests.test_runner import FakeClient, pack_config
+
+    monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    old = await runner.run_suite(pack_config())
+    current = await runner.run_suite(pack_config(**{field: value}))
+    assert current.manifest["request_pack"] == old.manifest["request_pack"]
+    assert _settings_reasons(current, old) == []
+
+
+@pytest.mark.parametrize("field,value", [("max_output_tokens", 8), ("request_options", {"temperature": .4}),
+                                         ("limits", {"latency_ms": 300, "min_samples": 2})])
+async def test_executed_pack_keeps_payload_and_criteria_changes_incomparable(monkeypatch, field, value):
+    from giraffe import runner
+    from giraffe.reporting import _settings_reasons
+    from tests.test_runner import FakeClient, pack_config
+
+    monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    old = await runner.run_suite(pack_config())
+    current = await runner.run_suite(pack_config(**{field: value}))
+    assert _settings_reasons(current, old)

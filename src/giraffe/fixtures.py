@@ -138,12 +138,12 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
 
     short = [
         request(
-            "short.code", "short", ["serving", "first_output", "generation", "capacity"],
+            "short.code", "short", ["serving", "first_output", "generation"],
             "The box label is K7P4. Reply with the box label only.", expected="K7P4",
             version=2,
         ),
         request(
-            "short.copy", "short", ["serving", "first_output", "generation", "capacity"],
+            "short.copy", "short", ["serving", "first_output", "generation"],
             "Copy exactly, with no extra text:\n"
             "The blue box holds seven red cards. The label on each card is K7P4.",
             expected="The blue box holds seven red cards. The label on each card is K7P4.",
@@ -160,7 +160,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
         next((spec for spec in context if spec.fixture_id == "context.long.middle.v2"), context[-1]).model_copy(update={
             "fixture_id": "long.prefill.v2",
             "scenario": "long",
-            "check_ids": ["serving", "capacity"],
+            "check_ids": ["serving"],
         })
     ]
     correctness = [
@@ -271,21 +271,20 @@ def traffic_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
     Repeated fixtures intentionally exercise a reproducible canary workload;
     production cache locality and workload coverage must be assessed separately.
     """
-    traffic = config.traffic
     prefix = "Notes:\nThe box label is L8N2.\n"
     suffix = "\nReply with the box label only."
-    filler_size = max(0, traffic.long_input_chars - len(prefix + suffix))
+    filler_size = max(0, 4096 - len(prefix + suffix))
     filler = ("The box is gray. " * (filler_size // 17 + 1))[:filler_size]
     word_bank = "blue red green yellow orange silver violet brown white black".split()
     answer = " ".join(word_bank[index % len(word_bank)]
-                      for index in range(traffic.long_output_words))
+                      for index in range(32))
     groups = {
         "short": builtin_fixtures(config)["short"],
-        "long_input": [_request("traffic.long_input", "capacity", ["capacity"],
+        "long_input": [_request("traffic.long_input", "sustained", ["recovery"],
                                 prefix + filler + suffix, expected="L8N2",
                                 max_tokens=config.max_output_tokens,
                                 request_timeout_seconds=config.request_timeout_seconds)],
-        "long_output": [_request("traffic.long_output", "capacity", ["capacity"],
+        "long_output": [_request("traffic.long_output", "sustained", ["recovery"],
                                  "Copy exactly, with no extra text:\n" + answer,
                                  expected=answer, max_tokens=config.max_output_tokens,
                                  request_timeout_seconds=config.request_timeout_seconds)],
@@ -473,13 +472,18 @@ def _parsed_tool_arguments(arguments: Any, schema: dict) -> dict:
 
 
 def reasoning_budget(record: RequestRecord) -> bool:
+    from giraffe.client import NO_ANSWER_ERROR, REASONING_BUDGET_ERROR
     if record.valid or record.finish_reason != "length":
         return False
     answer, stripped, _ = final_answer(record.output)
-    return (not answer.strip()
-        and (bool(record.reasoning.strip()) or stripped or record.reasoning_stripped or (record.reasoning_tokens or 0) > 0) and (
-        record.status == "completed" and record.error == "reasoning exhausted the output budget before an answer"
-        or record.status == "failed" and record.error == "response contained no useful answer output"))
+    if answer.strip():
+        return False
+    if record.status == "completed" and record.error == REASONING_BUDGET_ERROR:
+        # The client writes this diagnostic only after observing reasoning, so it
+        # is itself the evidence; retention may since have cleared the reasoning.
+        return True
+    return (record.status == "failed" and record.error == NO_ANSWER_ERROR
+        and (bool(record.reasoning.strip()) or stripped or record.reasoning_stripped or (record.reasoning_tokens or 0) > 0))
 
 
 def matched_calls(expected: list, names: list, values: list) -> list[int] | None:
@@ -811,7 +815,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     return record.model_copy(update={"score": score, "score_message": message})
 
 
-def load_custom_fixtures(path: str, *, legacy_max_output_tokens: int | None = None) -> list[RequestSpec]:
+def load_custom_fixtures(path: str) -> list[RequestSpec]:
     """Read a local JSON list of RequestSpec objects with convenient defaults.
 
     Required fields are fixture_id, messages and scorer. Exact/contains scorers
@@ -864,8 +868,6 @@ def load_custom_fixtures(path: str, *, legacy_max_output_tokens: int | None = No
             if spec.schema_ is not None:
                 validated_json_schema(spec.schema_)
             spec.input_chars = sum(len(message["content"]) for message in spec.messages)
-            if legacy_max_output_tokens is not None:
-                spec.max_tokens = min(spec.max_tokens or legacy_max_output_tokens, legacy_max_output_tokens)
             spec.workload = {**spec.workload, "request_source": "custom_fixtures"}
             ids.add(spec.fixture_id)
             fixtures.append(spec)

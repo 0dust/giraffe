@@ -11,6 +11,7 @@ import pytest
 from giraffe import runner
 from giraffe.models import Limits, RequestRecord
 from tests.test_runner import check, config
+from tests.clock_helpers import seam_time
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -111,7 +112,7 @@ def test_recovery_refills_workers_while_slow_peer_is_still_running(endpoint, mon
     from tests.virtual_clock import run_virtual
 
     async def scenario():
-        monkeypatch.setattr("tests.test_load_reliability.time", runner.time)
+        monkeypatch.setattr("tests.test_load_reliability.time", seam_time())
         def delay(spec, index):
             return .07 if spec.scenario == "sustained" and index == 0 else .008
         monkeypatch.setattr(endpoint, "delay", staticmethod(delay))
@@ -149,7 +150,7 @@ def test_recovery_tiny_load_allowance_cannot_claim_configured_concurrency(endpoi
     from tests.virtual_clock import run_virtual
 
     async def scenario():
-        monkeypatch.setattr("tests.test_load_reliability.time", runner.time)
+        monkeypatch.setattr("tests.test_load_reliability.time", seam_time())
         monkeypatch.setattr(endpoint, "delay", staticmethod(
             lambda spec, index: .06 if spec.scenario == "sustained" else .004))
         report = await runner.run_suite(config(checks=["recovery"], concurrency=3, max_requests=5,
@@ -214,9 +215,7 @@ async def test_matched_ratio_qualifies_client_delay_in_both_controls_and_probes(
         return original(run, target)
 
     monkeypatch.setattr(runner, '_checks', delayed)
-    limits = Limits(min_samples=2, **{
-        'recovery_max_ratio' if check_id == 'recovery' else 'fairness_max_ratio': 100,
-    })
+    limits = Limits(min_samples=2, recovery_max_ratio=100)
     report = await runner.run_suite(config(checks=[check_id], sustained_seconds=.25, limits=limits))
     outcome = check(report, check_id)
     assert outcome.status == expected

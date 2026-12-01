@@ -117,11 +117,6 @@ def test_selected_traffic_limit_cannot_exceed_global_concurrency():
         RunConfig(targets=[target], checks=["load"], concurrency=4,
             load_test={"patterns": {"concurrent": {"levels": [5]}}})
     assert caught.value.errors()[0]["ctx"]["fields"] == ["load_test.patterns.concurrent.levels", "concurrency"]
-    # Legacy local admission caps have no second control in the merged check.
-    legacy = RunConfig(targets=[target], checks=["capacity"], concurrency=4, traffic={"max_in_flight": 5})
-    assert legacy.checks == ["load"]
-    assert legacy.concurrency == 4
-    assert any("max_in_flight dropped" in note for note in legacy._migration_notes)
 
 
 @pytest.mark.parametrize("options", [
@@ -157,12 +152,9 @@ def test_workload_defaults_and_explicit_selection_preserve_disabled_configuratio
     default = RunConfig(targets=[target])
     assert not (set(default.checks) - ((set(CORE_CHECKS) - {"fairness"}) | {"load"}))
     from giraffe.cli import migrated_configuration
-    implicit = migrated_configuration(dict(targets=[target], sessions={}, buckets={}, tool_calling=True))
-    assert {"sessions", "load", "tools"} <= set(implicit.checks)
-    assert implicit.load_test.workloads.combinations.enabled
-    assert implicit.load_test.workloads.stress.enabled
-    assert not implicit.load_test.workloads.mixed.enabled
-    explicit = migrated_configuration(dict(targets=[target], checks=["serving"], sessions={}, buckets={},
+    implicit = migrated_configuration(dict(targets=[target], sessions={}, tool_calling=True))
+    assert {"sessions", "tools"} <= set(implicit.checks)
+    explicit = migrated_configuration(dict(targets=[target], checks=["serving"], sessions={}, load_test={},
                          tool_calling=True))
     assert explicit.checks == ["serving"]
     assert explicit.sessions is not None and explicit.load_test is not None
@@ -254,18 +246,6 @@ def test_serial_answer_verdict_preserves_concurrency_intent_on_round_trip(explic
         assert result.metrics['evidenced_overlap'] < 2
         if not explicit:
             assert 'overlapping streamed answers were not observed' in result.summary
-
-
-@pytest.mark.parametrize('legacy,explicit', [({}, False), ({'concurrency': None}, False),
-                                            ({'concurrency': 4}, True)])
-def test_legacy_migration_preserves_whether_parallelism_was_requested(legacy, explicit):
-    from giraffe.cli import _migrated_values
-
-    values, _, _ = _migrated_values({'targets': [{'name': 'local', 'url': 'http://local', 'model': 'm'}], **legacy})
-    config = RunConfig.model_validate(values)
-    assert config.default_concurrency == 4
-    assert config.parallelism_requested('correctness') == explicit
-    assert ('default_concurrency' in config.model_dump(mode='json')) == explicit
 
 
 @pytest.mark.parametrize("changes", [

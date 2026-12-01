@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 import httpx
 
+from giraffe import clock, outbound
 from . import states
 from .caps import (
     MAX_DEPLOYMENT_HISTORY, MAX_METRICS_BODY_BYTES, MAX_METRICS_LABELS,
@@ -595,10 +596,10 @@ def parse(body, target, config, *, host=False):
 def _metrics_client(config, target, timeout):
     # Loading CA certificates can block even for an HTTP statistics endpoint.
     verify = ssl.create_default_context(cafile=config.ca_bundle) if config.ca_bundle else True
-    return httpx.AsyncClient(
+    return outbound.attach(httpx.AsyncClient(
         verify=verify, proxy=config.proxy, headers=_metrics_headers(target),
         timeout=timeout, follow_redirects=False,
-    )
+    ))
 
 
 def _parse_body(body, target, config, *, host=False):
@@ -614,7 +615,7 @@ async def _scrape_runtime(run, target, phase, *, force=False):
     result = {
         "phase": phase,
         "collected_at": stamp(),
-        "elapsed_seconds": time.monotonic() - run.start,
+        "elapsed_seconds": clock.monotonic() - run.start,
         "runtime_version": target.metrics_runtime_version,
         "profile": target.metrics_profile,
         "samples": [],
@@ -625,7 +626,7 @@ async def _scrape_runtime(run, target, phase, *, force=False):
     previous = run.observations[target.name].get("runtime_metrics_discovery")
     if not target.metrics_url and previous and previous["status"] not in states.TELEMETRY_DISCOVERY_REUSABLE_STATUSES:
         return result | {"status": previous["status"], "reason": previous["reason"], "attempted": False}
-    remaining = min(run.config.metrics_timeout_seconds, run.deadline - time.monotonic())
+    remaining = min(run.config.metrics_timeout_seconds, run.deadline - clock.monotonic())
     if run.stop.is_set() or remaining <= 0:
         return result | {"status": states.TELEMETRY_RUN_STOPPED, "reason": "Run stopped or deadline reached."}
     try:
@@ -673,7 +674,7 @@ async def _scrape_runtime(run, target, phase, *, force=False):
         result["instrumentation_evidence"] = instrument
         result["instrumentation"] = instrument["value"]
         result["instrumentation_provenance"] = instrument["provenance"]
-    result["scrape_duration_seconds"] = time.monotonic() - run.start - result["elapsed_seconds"]
+    result["scrape_duration_seconds"] = clock.monotonic() - run.start - result["elapsed_seconds"]
     return _remember_discovery(run, target, result)
 
 
@@ -703,7 +704,7 @@ async def sample_during(run, target, *, stop_event: asyncio.Event):
                 limitations.append(reason)
 
     last = None
-    while not stop_event.is_set() and not run.stop.is_set() and time.monotonic() < run.deadline:
+    while not stop_event.is_set() and not run.stop.is_set() and clock.monotonic() < run.deadline:
         if len(data["snapshots"]) >= run.config.metrics_max_samples - 1:
             data["sample_limit_reached"] = True
             lifecycle_limit_reached()
@@ -819,19 +820,19 @@ async def _scrape_host(run, target, phase):
     from urllib.parse import urlsplit
 
     result = {"phase": phase, "collected_at": stamp(),
-              "elapsed_seconds": time.monotonic() - run.start, "samples": [],
+              "elapsed_seconds": clock.monotonic() - run.start, "samples": [],
               "host_identity": urlsplit(target.host_metrics_url).hostname,
               "collection_period_seconds": run.config.metrics_interval_seconds,
               "max_age_seconds": run.config.metrics_max_age_seconds,
               "scope": "server-wide; configured exporter host, not runner resources"}
-    remaining = min(run.config.metrics_timeout_seconds, run.deadline - time.monotonic())
+    remaining = min(run.config.metrics_timeout_seconds, run.deadline - clock.monotonic())
     if run.stop.is_set() or remaining <= 0:
         return result | {"status": states.TELEMETRY_RUN_STOPPED, "reason": "Run stopped or deadline reached."}
     try:
         def make_client():
             verify = ssl.create_default_context(cafile=run.config.ca_bundle) if run.config.ca_bundle else True
-            return httpx.AsyncClient(verify=verify, proxy=run.config.proxy, timeout=remaining,
-                                     follow_redirects=False)
+            return outbound.attach(httpx.AsyncClient(verify=verify, proxy=run.config.proxy, timeout=remaining,
+                                                     follow_redirects=False))
         async with asyncio.timeout(remaining):
             client = await asyncio.to_thread(make_client)
             async with client:
@@ -849,7 +850,7 @@ async def _scrape_host(run, target, phase):
     except (httpx.HTTPError, OSError, ValueError, UnicodeError, TimeoutError) as exc:
         logger.debug("Statistics collection failed", exc_info=True)
         result.update(status=states.TELEMETRY_CONNECTION_FAILURE, reason=f"Host statistics unavailable ({type(exc).__name__}).")
-    result["scrape_duration_seconds"] = time.monotonic() - run.start - result["elapsed_seconds"]
+    result["scrape_duration_seconds"] = clock.monotonic() - run.start - result["elapsed_seconds"]
     return result
 
 

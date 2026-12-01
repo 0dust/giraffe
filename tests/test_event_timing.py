@@ -1,7 +1,6 @@
 """Socket-free, synthetic SSE endpoint with deterministic receipt timestamps."""
 import asyncio
 import json
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -9,6 +8,7 @@ import pytest
 from giraffe.client import LLMClient
 from giraffe.concurrent_load import OutputProgress
 from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
+from tests.clock_helpers import patch_clock
 
 
 def sse(delta=None, *, finish=None, usage=None, tokens=None):
@@ -43,7 +43,6 @@ class TimedStream(httpx.AsyncByteStream):
 
 
 async def execute(monkeypatch, events, *, stream=True, body=None, progress=None, **spec_options):
-    from giraffe import client as module
 
     clock = [0.0]
     source = TimedStream(events, clock)
@@ -51,7 +50,7 @@ async def execute(monkeypatch, events, *, stream=True, body=None, progress=None,
     client = LLMClient(target, RunConfig(targets=[target], stream=stream))
     transport = httpx.MockTransport(lambda _: httpx.Response(200, json=body) if body else
         httpx.Response(200, stream=source, headers={"content-type": "text/event-stream"}))
-    monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    patch_clock(monkeypatch, perf_counter=lambda: clock[0])
     async with httpx.AsyncClient(transport=transport) as http:
         client._client = http
         try:

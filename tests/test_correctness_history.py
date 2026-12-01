@@ -225,9 +225,11 @@ assert.equal(state.datasetTry.fixture_id,'question');
 def test_failed_answer_deep_link_opens_request_after_run_load_and_same_run_navigation():
     from tests.test_ui_navigation import run_browser_script
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`(async()=>{
-let opened=[];openRequest=async id=>opened.push(id);
+let opened=[];runViewData.loadRequest=id=>{opened.push(id);return Promise.reject(Error('not loaded in this test'));};
+nodes['#request-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},close(){this.open=false;}};
+const loadDetail=api;api=async(...args)=>{const value=await loadDetail(...args);if(value?.report)Object.assign(value.report,{requests_compact:true,requests:[{id:'bad/id'},{id:'second'}]});return value;};
 assert.equal(reportRoute('#runs/previous/results/load-acceptance').section,'load-acceptance');
 assert.equal(reportRoute('#runs/previous/results/unknown-section'),null);
 assert.equal(reportRoute('#runs/previous/requests/%ZZ'),null);
@@ -372,11 +374,14 @@ def test_failed_answer_deep_link_survives_initial_app_routing():
     from tests.test_ui_navigation import run_browser_script
 
     run_browser_script(r"""
-const page=browser(undefined,'#runs/previous%2Frun/requests/bad%2Fid');
-await page.run(`let opened=[];openRequest=async id=>opened.push(id);init()`);
+const page=await browser(undefined,'#runs/previous%2Frun/requests/bad%2Fid');
+await page.run(`globalThis.opened=[];runViewData.loadRequest=id=>{opened.push(id);return Promise.reject(Error('not loaded in this test'));};
+nodes['#request-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},close(){this.open=false;}};
+const loadDetail=api;api=async(...args)=>{const value=await loadDetail(...args);if(value?.report)Object.assign(value.report,{requests_compact:true,requests:[{id:'bad/id'}]});return value;};
+init()`);
 await page.run(`
 assert.equal(location.hash,'#runs/previous%2Frun/requests/bad%2Fid');
 assert.equal(state.detail.id,'previous/run');assert.equal(opened[0],'bad/id');
-assert.equal(reportView.tab,'results');
+assert.equal(runViewState.reportView.tab,'results');
 `);
 """)

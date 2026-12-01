@@ -42,15 +42,9 @@ _SCENARIOS = {
     "backend_cancel_followup": ("Server cancellation follow-up", "cancellation"),
     "cancellation_probe": ("Cancellation probes", "cancellation"),
     "cancellation_baseline": ("Cancellation baseline", "cancellation"),
-    "fairness": ("Mixed long/short fairness", "fairness"),
-    "fairness_baseline": ("Short requests alone", "fairness"),
-    "fairness_short": ("Short requests with competing load", "fairness"),
-    "fairness_long": ("Competing long requests", "fairness"),
     "pack_control": ("Quiet baseline", "correctness"),
     "pack_loaded": ("Your questions under load", "correctness"),
     "request_pack": ("Your questions", "correctness"),
-    "arrival": ("Scheduled arrivals", "arrivals"),
-    "mixed_control": ("Short-request baseline", "mixed"),
     "prefix_shared": ("Shared prefix", "prefix"),
     "prefix_independent": ("Independent prefixes", "prefix"),
     "prefix_history": ("Growing conversation history", "prefix"),
@@ -86,7 +80,7 @@ def condition_display_name(scenario: str, workload: Mapping[str, Any] | None = N
         return condition_labels()[scenario]
     info = {**_identity(scenario, workload), **(condition or {})}
     parameters = info.get("parameters") or {}
-    point = re.match(r"^load_(?:primary|legacy_.+?)_(combinations|mixed|stress)_([a-z_]+?)_(?:concurrent|constant|poisson|bursts)(?:_bursts)?_(?:c[0-9]+|r[0-9.e+-]+|only)(?:\.|$)", scenario)
+    point = re.match(r"^load_primary_(combinations|mixed|stress)_([a-z_]+?)_(?:concurrent|constant|poisson|bursts)(?:_bursts)?_(?:c[0-9]+|r[0-9.e+-]+|only)(?:\.|$)", scenario)
     if point:
         kind, shape = point.groups()
         if shape in SHAPES:
@@ -97,7 +91,7 @@ def condition_display_name(scenario: str, workload: Mapping[str, Any] | None = N
         if kind == "stress":
             return {"input": "Large-input stress", "large_input": "Large-input stress",
                     "output": "Large-output stress", "large_output": "Large-output stress"}.get(shape, "Token stress")
-    if re.match(r"^load_(?:primary|legacy_.+?)_interference_c[0-9]+(?:\.|$)", scenario):
+    if re.match(r"^load_primary_interference_c[0-9]+(?:\.|$)", scenario):
         return "Short answers alone" if ".baseline" in scenario else "Short answers with a long request"
     first, last = info.get("input", parameters.get("input_shape")), info.get("output", parameters.get("output_shape"))
     if first and last:
@@ -107,9 +101,7 @@ def condition_display_name(scenario: str, workload: Mapping[str, Any] | None = N
         label = condition_labels()[info["check"]]
     label = re.sub(r"\s*[·→]?\s*(?:at )?[\d,]+ (?:at once|concurrent requests?)$", "", label, flags=re.I).rstrip(" ·")
     if not (condition or name):
-        if role := re.match(r"^mixed_(short|heavy)_", scenario):
-            label += " · short request" if role[1] == "short" else " · heavy partner"
-        elif turn := re.search(r"_turn(\d+)$", scenario):
+        if turn := re.search(r"_turn(\d+)$", scenario):
             if scenario.startswith(("session_", "tools_")):
                 label += f" · turn {int(turn[1]) + 1}"
         elif prompt := re.fullmatch(r"consistency_.+_p(\d+)", scenario):
@@ -135,49 +127,22 @@ def _identity(scenario: str, workload: Mapping[str, Any] | None = None) -> dict[
                 "phase": workload.get("phase", "measurement")}
     if calibration := re.fullmatch(r"load_calibration_v45_(short|medium|long)_(short_answer|long_output)", scenario):
         return {"id": scenario, "label": f"Calibrating {calibration[1]} input tokens", "check": "load", "load_type": "calibration"}
-    if comparison := re.fullmatch(r"load_(?:primary|legacy_.+?)_interference_c(\d+)\.(baseline|probe)(?:\..+)?", scenario):
+    if comparison := re.fullmatch(r"load_primary_interference_c(\d+)\.(baseline|probe)(?:\..+)?", scenario):
         level, phase = comparison.groups()
         name = "Short answers alone" if phase == "baseline" else "Short answers with a long request"
         return {"id": scenario, "label": f"{name} at {int(level)} concurrent requests", "check": "load", "load_type": "interference", "level": int(level)}
-    if scenario.startswith(("load_primary_", "load_legacy_")):
+    if scenario.startswith("load_primary_"):
         condition = {"id": scenario, "label": _plain(scenario.removeprefix("load_primary_")), "check": "load"}
         if level := re.search(r"_c(\d+)(?:\.|$)", scenario):
             condition["level"] = int(level[1])
         if rate := re.search(r"_r([0-9.e+-]+)(?:\.|$)", scenario):
             condition["rate_rps"] = float(rate[1].rstrip('.'))
         return condition
-    if role := re.fullmatch(r"load_interference_c(\d+)\.(short_stream|short_probe|long_probe)", scenario):
-        level, name = role.groups()
-        scenario = f"load_interference_{'probe' if name == 'long_probe' else 'control'}_c{level}"
-    if combo := re.fullmatch(r"load_combo_(short|medium|long)_(short|medium|long)_c(\d+)", scenario):
-        a, b, level = combo.groups()
-        return {"id": scenario, "label": f"{a.capitalize()} input → {b.capitalize()} output at {int(level)} concurrent request{'s' if int(level) != 1 else ''}",
-                "check": "concurrency", "load_type": "combinations", "level": int(level), "input": a, "output": b}
-    if mixed := re.fullmatch(r"(load_mixed_c(\d+))(?:\.(?:short|medium|long)_(?:short|medium|long))?", scenario):
-        identifier, level = mixed.groups()
-        return {"id": identifier, "label": f"Mixed load at {int(level)} concurrent request{'s' if int(level) != 1 else ''}", "check": "concurrency", "load_type": "mixed", "level": int(level)}
-    if load := re.fullmatch(r"load_(interference|stress)_(control|probe|input|output)_c(\d+)", scenario):
-        kind, workload, level = load.groups()
-        name = {"control": "Short-only control", "probe": "Long input during short streams", "input": "Large-input stress", "output": "Large-output stress"}[workload]
-        return {"id": scenario, "label": f"{name} at {int(level)} concurrent request{'s' if int(level) != 1 else ''}", "check": "concurrency", "load_type": kind, "level": int(level)}
-    if calibration := re.fullmatch(r"load_calibration_(short|medium|long)_(short_answer|long_output)", scenario):
-        size, variant = calibration.groups()
-        name = "long-output" if variant == "long_output" else "short-answer"
-        return {"id": scenario, "label": f"Calibrating {size.capitalize()} input tokens ({name} prompt)", "check": "concurrency", "load_type": "calibration"}
-    if cell := re.fullmatch(r"bucket_c(\d+)_(short|medium|long)_(short|medium|long)", scenario):
-        level, input_shape, output_shape = cell.groups()
-        return {"id": scenario, "label": f"{input_shape.capitalize()} input / {output_shape} output · {int(level)} at once",
-                "check": "buckets", "level": int(level), "input": input_shape, "output": output_shape}
     if consistency := re.fullmatch(r"consistency_c(\d+)_(.+?)(?:_p\d+)?", scenario):
         level, shape = consistency.groups()
         return {"id": f"consistency_c{int(level)}_{shape}",
                 "label": f"{_plain(shape)} input consistency · {int(level)} at once",
                 "check": "consistency", "level": int(level), "input": shape}
-    if mixed := re.fullmatch(r"mixed_(?:(?:short|heavy)_)?(.+)_(before_output|active_stream)", scenario):
-        kind, phase = mixed.groups()
-        phase_label = "before output" if phase == "before_output" else "during output"
-        return {"id": f"mixed_{kind}_{phase}", "label": f"{_plain(kind)} interference · {phase_label}",
-                "check": "mixed", "level": 2}
     if session := re.fullmatch(r"session_(.+?)(?:_turn\d+)?", scenario):
         mode = session[1]
         return {"id": f"session_{mode}", "label": f"{_plain(mode)} sessions", "check": "sessions"}
@@ -190,23 +155,6 @@ def _identity(scenario: str, workload: Mapping[str, Any] | None = None) -> dict[
         fixture, mode = conversation.groups()
         return {"id": f"tools_{fixture}_{mode}", "label": f"{_plain(fixture)} conversation · {'streaming' if mode == 'stream' else 'non-streaming'}",
                 "check": "tools"}
-    if stress := re.fullmatch(r"stress_(.+)_c(\d+)", scenario):
-        case, level = stress.groups()
-        return {"id": scenario, "label": f"{_plain(case)} · {int(level)} at once",
-                "check": "token_stress", "level": int(level)}
-    if scenario.startswith("stress_calibration_"):
-        return {"id": scenario, "label": f"Input calibration · {_plain(scenario.removeprefix('stress_calibration_')).lower()}",
-                "check": "token_stress"}
-    if scenario == "arrival":
-        rate = next((workload[key] for key in ("requests_per_second", "rate_rps", "arrival_rate_rps", "rate")
-                     if workload.get(key) is not None), None)
-        if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0:
-            value = str(rate).removesuffix(".0")
-            return {"id": f"arrival_r{value}", "label": f"Arrivals · {value} per second", "check": "arrivals"}
-    if re.fullmatch(r"traffic_stage_\d+", scenario):
-        rate = workload.get("rate_rps", workload.get("traffic_rate_rps"))
-        label = f"{str(rate).removesuffix('.0')} requests/s" if rate is not None else "Capacity traffic"
-        return {"id": scenario, "label": label, "check": "capacity"}
     if levelled := re.fullmatch(r"(correctness|json)_c(\d+)", scenario):
         check, level = levelled.groups()
         return {"id": scenario, "label": f"{_SCENARIOS[check][0]} · {int(level)} at once",
@@ -227,7 +175,6 @@ _PURPOSES = {
     "multi_user": "Measures each persistent user over the same window while sharing request slots.",
     "scale_down": "Observe active answers and continued traffic across one external replica removal.",
     "load": "Measures selected request shapes under maintained concurrency, arrivals or bursts; compares delivery and per-response criteria.",
-    "concurrency": "Measures serving under sustained request concurrency with individually replenished slots.",
     "access": "Checks that the server is reachable and can answer a request.",
     "serving": "Checks that the server returns valid answers reliably.",
     "generation": "Measures how quickly the server generates an answer.",
@@ -236,13 +183,7 @@ _PURPOSES = {
     "json": "Checks whether answers follow the required JSON structure.",
     "recovery": "Checks whether normal answers return after sustained heavy traffic.",
     "cancellation": "Checks request limits, cancellation, and the server's ability to keep serving afterwards.",
-    "fairness": "Checks whether competing long requests delay short answers.",
-    "mixed": "Checks whether a heavy partner delays a short request before or during its answer.",
     "prefix": "Compares serving behavior when requests share an input prefix or use independent prefixes.",
-    "arrivals": "Checks whether the server keeps up with requests sent on a fixed schedule.",
-    "capacity": "Measures how many requests the server can handle at the configured arrival rate.",
-    "buckets": "Checks serving speed and reliability for this input size, output cap, and number of simultaneous requests.",
-    "token_stress": "Checks serving behavior with a large input or a long generated answer under load.",
     "consistency": "Checks whether repeated copies of each prompt produce consistent answers under load.",
     "sessions": "Checks whether answers stay correct as conversation history grows across turns.",
     "tools": "Checks whether the model selects tools and uses their results correctly.",
@@ -262,12 +203,6 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
     """
     workload = dict(workload or {})
     details = request_parameters or {}
-    if config is not None and (stage := re.fullmatch(r"traffic_stage_(\d+)", scenario)):
-        rates = config.effective_traffic().rates
-        if int(stage[1]) < len(rates):
-            workload.setdefault("rate_rps", rates[int(stage[1])])
-    if config is not None and scenario == "arrival" and config.arrivals:
-        workload.setdefault("requests_per_second", config.arrivals.requests_per_second)
     condition = _identity(scenario, workload)
     if scenario == "performance_evidence_probe":
         condition.update(label="Streamed token and usage support", load_type="preparation")
@@ -275,21 +210,14 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
     parameters = {}
     if condition.get("level") is not None:
         parameters["concurrency"] = condition["level"]
-    same = check in {"buckets", "token_stress", "arrivals", "generation"} or scenario in {
-        "performance_evidence_probe", "mixed_control", "fairness", "fairness_baseline", "fairness_short", "initial", "readiness",
+    same = check == "generation" or scenario in {
+        "performance_evidence_probe", "initial", "readiness",
         "recovery", "recovery_baseline", "recovery_prime", "stop_control", "client_cancel", "client_deadline",
         "backend_cancel", "backend_cancel_control", "backend_cancel_followup"}
     parameters["same_prompt"] = details.get("same_prompt", same)
-    if scenario.startswith("stress_calibration_"):
-        parameters["same_prompt"] = False
-    if check == "fairness":
-        parameters["concurrency"] = 1 if scenario in {"fairness", "fairness_baseline"} else 2
     if config is not None:
         if check == "load":
-            from .load_test import settings_sets
-            source = workload.get("source", "primary")
-            own = dict(settings_sets(config.load_test)).get(source, config.load_test)
-            parameters["request_timeout_seconds"] = own.request_timeout_seconds
+            parameters["request_timeout_seconds"] = config.load_test.request_timeout_seconds
         else:
             from .models import CHECK_OPTION_FIELDS
             effective = config.effective_initial() if scenario == "initial" else (
@@ -311,10 +239,6 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
                                   prompts_per_shape=1)
         if check == "sessions" and config.sessions:
             parameters["concurrency"] = min(config.sessions.concurrency, config.sessions.sessions)
-        if check == "capacity" and (traffic := config.effective_traffic()) is not None:
-            parameters["concurrency"] = traffic.max_in_flight
-        if check == "arrivals" and (arrivals := config.effective_arrivals()) is not None:
-            parameters["concurrency"] = arrivals.max_in_flight
         if check == "recovery":
             parameters["concurrency"] = config.effective_check("recovery")["concurrency"] if scenario == "sustained" else 1
         if check in {"correctness", "json"}:
@@ -337,8 +261,6 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
         parameters["concurrency"] = 1
     purpose = {
         "performance_evidence_probe": "Checks whether the server returns streamed token boundaries and prompt and completion token counts.",
-        "fairness_baseline": "Measures short-request timing without competing load for comparison.",
-        "mixed_control": "Measures short-request timing alone for comparison with heavy partners.",
         "prefix_shared": "Measures serving behavior with a shared input prefix and a different ending on each request.",
         "prefix_independent": "Measures serving behavior with independently generated input prefixes.",
         "prefix_history": "Checks recall as fixed conversation history grows across requests.",
@@ -359,7 +281,7 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
     """
     from .fixtures import builtin_fixtures
     from .gateway_access import eligible_probe_count
-    from .load_test import scheduled_count, settings_sets, test_points
+    from .load_test import scheduled_count, test_points
     from .logprob_workload import corpus_width, sample_count
     from .planning import request_plan
     from .session_metrics import workload_plan
@@ -439,33 +361,17 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
         add("prefix_independent", settings.repeats, "exact")
         add("prefix_history", settings.history_turns, "upper_bound")
     if "load" in selected:
-        settings = dict(settings_sets(config.load_test))
         for point in test_points(config.load_test):
-            own = settings[point["source"]]
-            count = scheduled_count(own, point)
+            count = scheduled_count(config.load_test, point)
             # Poisson uses unconditioned draws: an expectation is not a plan.
             if point["pattern"] == "poisson":
                 count = None
             for phase in ("baseline", "probe") if point["type"] == "interference" else (None,):
-                workload = {"source": point["source"]}
-                if point["rate"] is not None:
-                    workload["rate_rps"] = point["rate"]
+                workload = {} if point["rate"] is None else {"rate_rps": point["rate"]}
                 identifier = point["id"] + (f".{phase}" if phase else "")
                 add(identifier, count, "exact" if count is not None else "unknown", workload)
                 if point["pattern"] in {"concurrent", "interference"}:
                     scenarios[identifier]["planned_reason"] = "Unknown — duration-based"
-    if "capacity" in selected:
-        traffic = config.effective_traffic()
-        if traffic is not None:
-            from .models import MAX_PLANNED_ARRIVALS
-            from .planning import _steady_count
-            for stage, rate in enumerate(traffic.rates):
-                count = (_steady_count(rate, traffic.duration_seconds) if traffic.arrival == "steady"
-                         else min(round(rate * traffic.duration_seconds), MAX_PLANNED_ARRIVALS))
-                add(f"traffic_stage_{stage}", count, "exact", {"rate_rps": rate})
-    if "arrivals" in selected and config.arrivals:
-        add("arrival", config.arrivals.requests, "exact",
-            {"requests_per_second": config.arrivals.requests_per_second})
     if "multi_user" in selected and config.multi_user:
         from .multi_user import _planned_observation
 
@@ -511,6 +417,7 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
 
 def request_status(record: Mapping[str, Any]) -> str:
     """UI result classes; transport completion alone never establishes correctness."""
+    # UI classes retain local preparation failures and correctness; they are not server-error outcomes.
     status = record.get("status")
     if status == "running":
         return "running"
@@ -618,18 +525,10 @@ def _condition_verdicts(checks: list[dict]) -> dict[tuple[str, str], str]:
             if point.get("type") == "interference":
                 for suffix in (".baseline", ".probe"):
                     add(target, str(point.get("id")) + suffix, point.get("status"))
-        for group in (metrics.get("load_types") or {}).values():
-            for point in group.get("points", []):
-                add(target, point.get("id"), point.get("status"))
-                if point.get("type") == "interference":
-                    add(target, str(point.get("id")).replace("_probe_", "_control_"), point.get("status"))
         for identifier, row in (metrics.get("buckets") or {}).items():
             add(target, identifier, row.get("status"))
         for row in (metrics.get("logprobs") or {}).get("conditions", []):
             add(target, f"consistency_c{row['level']}_{row['shape']}", row.get("status"))
-        for name, item in (metrics.get("cases") or {}).items():
-            for level, row in item.get("levels", {}).items():
-                add(target, f"stress_{name}_c{level}", row.get("status"))
         for row in metrics.get("conversations", []):
             add(target, f"tools_{row.get('fixture_id')}_{row.get('mode')}", row.get("status"))
         for scenario in (metrics.get("scenarios") or {}).values():
@@ -707,6 +606,11 @@ def aggregate_conditions(report: Any) -> list[dict[str, Any]]:
             for key, summary in groups.items()]
 
 
+# Status filters for a condition's request list, and the spellings they also accept.
+REQUEST_STATUS_FILTERS = ("all", "running", "passed", "failed", "timed_out", "not_started", "cancelled", "unscored")
+REQUEST_STATUS_ALIASES = {"timeout": "timed_out", "not-started": "not_started", "pass": "passed", "fail": "failed"}
+
+
 class ConditionRequestIndex:
     """Compact keyed rows for live polling; completed rows survive UI-cache eviction.
 
@@ -767,7 +671,12 @@ class ConditionRequestIndex:
             result.update({"event": "request_completed", "request_slot": slot, "request": record})
         return result
 
+    def all_rows(self, condition_id, *, target=None):
+        """Every row of one condition (with placeholders), as a single page."""
+        return self.page(condition_id, target=target, page=1, page_size=None)
+
     def page(self, condition_id, *, target=None, status=None, page=1, page_size=10):
+        """One page of a condition's requests; `page_size=None` returns all of them."""
         keys = [key for key in self.summaries.keys() | self.slots.keys() if key[1] == condition_id and (target is None or key[0] == target)]
         if not keys:
             raise KeyError(condition_id)
@@ -787,13 +696,13 @@ class ConditionRequestIndex:
         placeholder_count = missing if exact else 0
         totals = {name: len(statuses.get(name, set())) for name in ("running", "passed", "failed", "timed_out", "cancelled", "unscored")}
         totals["not_started"] = missing if planned is not None else None
-        aliases = {"timeout": "timed_out", "not-started": "not_started", "pass": "passed", "fail": "failed"}
-        status = aliases.get(status, status)
-        if status and status not in {"all", "running", "passed", "failed", "timed_out", "not_started", "cancelled", "unscored"}:
+        status = REQUEST_STATUS_ALIASES.get(status, status)
+        if status and status not in REQUEST_STATUS_FILTERS:
             raise ValueError("Unknown request status")
         selected = sorted(statuses.get(status, set())) if status and status != "all" and status != "not_started" else slots if status != "not_started" else []
         include_placeholders = status in {None, "", "all", "not_started"}
         total = len(selected) + (placeholder_count if include_placeholders else 0)
+        page_size = max(1, total) if page_size is None else page_size
         pages = max(1, (total + page_size - 1) // page_size)
         page = min(max(1, page), pages)
         start = (page - 1) * page_size

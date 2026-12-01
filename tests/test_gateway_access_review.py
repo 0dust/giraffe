@@ -47,13 +47,18 @@ async def test_cancelled_probe_retains_case_evidence_in_saved_reports(monkeypatc
     report = RunReport(run_id="cancelled-policy", started_at=record.started_at,
         finished_at=record.started_at, overall="inconclusive",
         manifest={"config": cfg.model_dump(mode="json")}, requests=run.records, checks=[check])
-    saved, html = write_report(report, tmp_path, html=True)
+    saved = write_report(report, tmp_path)
     retained = json.loads(saved.read_text())
     assert retained["checks"][0]["evidence_ids"] == [record.id]
-    assert "request_cancelled" in html.read_text()
     exported = reproduction_export(report)["gateway_access"]["proxy"]["cases"]
     assert exported[0]["request_id"] == record.id
     assert exported[1]["request_id"] is None
+    from tests.test_ux_results import run_render_checks
+    run_render_checks("const saved=" + json.dumps(retained) + ";" + r"""
+const html=renderCheck(saved.checks[0],saved);
+assert.match(html,/Request cancelled/i);
+assert.match(html,/Not run/i);
+""")
 
 
 @pytest.mark.parametrize("configured", [True, False])
@@ -630,7 +635,7 @@ async def test_access_refusal_survives_report_round_trip(monkeypatch, tmp_path):
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
     report = await run_suite(config(retention="all"))
-    saved, _ = write_report(report, tmp_path)
+    saved = write_report(report, tmp_path)
     retained = RunReport.model_validate_json(saved.read_text())
     check = next(check for check in retained.checks if check.id == "gateway_access")
     assert retained.overall == check.status == "fail"
@@ -1017,15 +1022,15 @@ async def test_rotated_credential_does_not_observe_another_access_identity(monke
     allowed, denied = check.metrics["gateway_access"]["cases"]
     assert report.overall == check.status == "inconclusive"
     assert allowed["observed"] == "allow"
-    assert denied["observed"] == "unverified" and denied["reason"] == reason and denied["request_id"] is None
+    assert denied["observed"] == "unverified" and denied["reason"] == reason
+    assert denied["request_id"] == report.requests[1].id
+    assert report.requests[1].outcome == "not_dispatched"
     assert sent == ["Bearer allow-secret"]
-    assert check.evidence_ids == [allowed["request_id"]] == [record.id for record in report.requests]
+    assert check.evidence_ids == [allowed["request_id"], denied["request_id"]] == [record.id for record in report.requests]
     assert report.observations["request_counts"]["budget_counted"] == events[-1]["request_counts"]["budget_counted"] == 1
     assert [event["fixture_id"] for event in events if event["event"] == "request_started"] == ["gateway-access-valid"]
     serialized = report.model_dump_json() + json.dumps(events)
     assert "allow-secret" not in serialized and "deny-secret" not in serialized
-
-
 
 
 @pytest.mark.parametrize("usage,message,observed", [

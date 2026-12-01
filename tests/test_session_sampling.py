@@ -240,10 +240,15 @@ async def test_sampled_live_history_lengths_pauses_planning_and_report_roundtrip
         "workload_versions": {name: WORKLOAD_VERSIONS[name] for name in ("session_plan",)},
         "settings": {"sessions": value.sessions.model_dump(mode="json")},
     })
-    write_report(report, tmp_path, html=True)
+    write_report(report, tmp_path)
+    # The run view lists each sampled request's requested and actual pause and its lengths.
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    assert write_report_html(tmp_path).status == "written"
+    text = rendered_text(tmp_path)
+    assert "Pause requested / actual (s)" in text and "Input target / local new message" in text
     saved = json.loads((tmp_path / "report.json").read_text())
     assert saved["manifest"]["config"]["sessions"]["sampling"]["seed"] == 42
-    assert "Sampled pauses and lengths" in (tmp_path / "report.html").read_text()
     # A different seed changes the workload identity, even with the same prompts.
     changed = report.model_copy(deep=True)
     changed.manifest["config"]["sessions"]["sampling"]["seed"] = 99

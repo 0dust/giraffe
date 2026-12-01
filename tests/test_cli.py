@@ -183,11 +183,10 @@ def test_ui_rejects_invalid_port_before_starting_server(capsys):
     assert "Port must be" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("command", ["ui", "web"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
-    tmp_path, monkeypatch, capsys, legacy, command, interrupted,
+    tmp_path, monkeypatch, capsys, command, interrupted,
 ):
     import uvicorn
     import giraffe.web
@@ -195,7 +194,7 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
     config = tmp_path / "ui.yaml"
     config.write_text(json.dumps({"targets": [{"name": "local", "url": "http://localhost",
                                              "model": "tiny", "restart_command": ["false"]}],
-                                  "restart_target": "local", **({"checks": ["buckets"], "buckets": {"samples_per_bucket": 7}} if legacy else {"config_version": 2})}))
+                                  "restart_target": "local", "config_version": 2}))
     captured = {}
 
     def create_app(**kwargs):
@@ -242,10 +241,7 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
     assert not output.err
     assert captured["defaults"]["restart_target"] is None
     assert captured["defaults"]["targets"][0]["restart_command"] == ["false"]
-    if legacy:
-        assert any("samples_per_bucket=7" in note for note in captured["migration_notes"])
-    else:
-        assert captured["migration_notes"] == []
+    assert captured["migration_notes"] == []
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
@@ -356,8 +352,7 @@ def test_run_json_outcome_has_saved_report_paths_and_preserves_exit_code(
     assert result["kind"] == command and result["outcome"] == outcome and result["exit_code"] == exit_code
     assert result["run_id"] == "machine-run"
     assert json.loads(Path(result["report_paths"]["json"]).read_text())["run_id"] == "machine-run"
-    assert result["report_paths"]["html"] is None
-    assert not (tmp_path / "report.html").exists()
+    assert Path(result["report_paths"]["html"]).name == "report.html"
     assert "Giraffe · tiny at http://localhost" in captured.err
     assert captured_config[0].restart_target == ("local" if command == "cold-start" else None)
 
@@ -481,7 +476,7 @@ def test_interrupt_before_first_metadata_rename_replaces_previous_completion(tmp
 
     write_metadata = storage._write_metadata
 
-    def interrupt_before_replace(directory, values):
+    def interrupt_before_replace(directory, values, **options):
         if values["state"] == "running":
             raise KeyboardInterrupt
         write_metadata(directory, values)
@@ -514,7 +509,7 @@ def test_run_banner_distinguishes_default_and_effective_load_timeout(tmp_path, c
                  "--output", str(tmp_path)]) == 0
     stderr = capsys.readouterr().err
     assert "Requests   1s timeout · 128 output tokens max (checks override some values)" in stderr
-    assert "Timeouts   load/primary 300s (saved requests may override these)" in stderr
+    assert "Timeouts   load 300s (saved requests may override these)" in stderr
 
 
 def operator_pack():
@@ -578,7 +573,7 @@ def test_preview_stdin_allows_blank_model_without_side_effects(monkeypatch, caps
                     resource_issues=[dict(issue, blocking=True) for issue in guard["errors"]]
                     + [dict(issue, blocking=False) for issue in guard["warnings"]])
     assert json.loads(capsys.readouterr().out) == {
-        "config": draft.model_dump(mode="json"), "migration_notes": [], "migration_limit_notes": [], "migration_warnings": [], "request_pack_preview": pack_preview(draft),
+        "config": draft.model_dump(mode="json"), "migration_notes": [], "request_pack_preview": pack_preview(draft),
         "request_plan": expected}
     assert not list(tmp_path.iterdir())
 
@@ -699,7 +694,7 @@ def test_cli_rejects_credential_query_urls_without_echoing_values(suffix, capsys
 
 def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, capsys):
     from giraffe.cli import migrated_configuration
-    from giraffe.models import RunConfig, migrate_run_limits
+    from giraffe.models import RunConfig
     values = {
         "targets": [{"name": "one", "url": "http://local", "model": "m"}],
         "checks": ["load"],
@@ -707,7 +702,6 @@ def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, cap
                       "patterns": {"concurrent": {"levels": [1]}},
                       "schedule": {"duration_seconds": 20}},
     }
-    assert migrate_run_limits(values) == (values, [])
     assert RunConfig.model_validate(values)._migration_notes == []
     config = migrated_configuration(values)
     assert config._migration_notes == []
@@ -721,18 +715,3 @@ def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, cap
     assert "Earlier Giraffe versions" not in captured.err + captured.out
 
 
-def test_legacy_fixture_preview_prints_one_combined_limit_note(tmp_path, capsys):
-    import yaml
-    from giraffe.models import migrate_run_limits
-    values = yaml.safe_load(Path("tests/fixtures/legacy-run-limits-overlap.yaml").read_text())
-    _, notes = migrate_run_limits(values)
-    expected = ("Earlier Giraffe versions capped runs at 300 requests and 300 s of traffic by default. "
-                "This configuration sets none of these limits, so they no longer apply. "
-                "Use Edit limits to keep them.")
-    assert [note for note in notes if note.startswith("Earlier Giraffe versions")] == [expected]
-    path = tmp_path / "legacy.yaml"
-    path.write_text(yaml.safe_dump(values))
-    assert main(["preview", "--config", str(path), "--output-format", "text"]) == 0
-    captured = capsys.readouterr()
-    assert captured.err.count("Migration: Earlier Giraffe versions") == 1
-    assert f"Migration: {expected}" in captured.err

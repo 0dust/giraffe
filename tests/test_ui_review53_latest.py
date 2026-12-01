@@ -41,7 +41,7 @@ renderLive();let html=nodes['#main'].innerHTML;
 assert(html.indexOf('run-preparation')<html.indexOf('report-toolbar'));
 assert.match(html,/Preparing test traffic/);assert.match(html,/Loading matching tokenizer/);
 assert.match(html,/Test traffic for this preparation has not started/);
-const clock=[...state.preparationClocks.values.values()][0];clock.at-=9000;
+const clock=[...runViewState.preparationClocks.values.values()][0];clock.at-=9000;
 assert.match(renderPreparation(),/9s/);
 state.detail.state='completed';state.detail.progress={};state.detail.report={observations:{targets:{local:{preparation:{step:'Local tokenization',status:'unavailable',elapsed_seconds:2,reason:'Matching tokenizer not cached'}}}}};
 html=renderPreparation();assert.match(html,/Preparation unavailable/);assert.match(html,/Matching tokenizer not cached/);
@@ -60,7 +60,7 @@ assert.match(html,/--condition-display-width:84px/);assert.match(html,/>○<\/te
 assert.match(html,/Condition #01/);assert.match(html,/Request timeout: 1m 15s/);assert.match(html,/Send new requests for: 20s/);
 assert.match(html,/Short input \/ short output · 4 at once/);
 renderTests([],{live:true,conditions:[row,{...row,condition:{id:'extra',label:'Extra recorded work'},planned_condition:false}]});
-assert.match(conditionIdentity([...conditionViews.values()][1]),/Additional recorded condition/);
+assert.match(conditionIdentity([...runViewState.conditionViews.values()][1]),/Additional recorded condition/);
 ''')
     css = (Path(__file__).parents[1] / 'src/giraffe/static/styles.css').read_text()
     assert '.condition-spot.current polygon { stroke:var(--spot); }' in css

@@ -14,6 +14,7 @@ from giraffe.models import Limits, RequestRecord, TrafficConfig, required_concur
 from giraffe.reporting import compare_baseline
 from giraffe.runner import run_suite
 from tests.fake_endpoint import FakeEndpoint
+from giraffe import clock
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -168,11 +169,17 @@ async def test_arrivals_reach_http_server_before_prior_requests_complete():
 async def test_mixed_http_workload_scores_short_long_input_and_long_output(monkeypatch, pause):
     pause_evidence = arrival_host_pause(monkeypatch, pause, 30)
     with FakeEndpoint(first_token_delay=.001,chunk_delay=0) as endpoint:
-        cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[30],duration_seconds=1,seed=42,max_in_flight=32,long_input_chars=512,long_output_words=16),limits=Limits(latency_ms=1000,min_samples=2))
+        cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[30],duration_seconds=1,seed=42,max_in_flight=32),limits=Limits(latency_ms=1000,min_samples=2))
         report=await run_suite(cfg)
     rows=traffic_records(report)
     p=capacity(report).metrics['points'][0]
-    assert {r.load_point['shape'] for r in rows} == {'short_short','long_short','short_long'}
+    # The host pause may drop every late arrival of one shape, so coverage is claimed on the
+    # offers; each dispatched row must still carry its own offer's shape.
+    assert {o['shape'] for o in p['offers']} == {'short_short','long_short','short_long'}
+    shape_by_id = {o['request_id']: o['shape'] for o in p['offers'] if o['outcome'] == 'started'}
+    assert {r.id: r.load_point['shape'] for r in rows} == shape_by_id
+    if not pause:
+        assert {r.load_point['shape'] for r in rows} == {'short_short','long_short','short_long'}
     assert pause_evidence["paused"] == pause
     if pause:
         assert p["late_arrivals"] > 0
@@ -259,7 +266,7 @@ async def test_request_pack_quiet_passes_but_loaded_wrong_answer_is_case_failure
 
         endpoint._answer = answer_under_load
         config = traffic_config(
-            endpoint, checks=["capacity", "correctness"], max_output_tokens=9,
+            endpoint, checks=["load", "correctness"], max_output_tokens=9,
             request_source="request_pack", request_options={"temperature": .2},
             request_pack={"version": 1, "cases": [
                 {"fixture_id": "alpha", "messages": [{"role": "user", "content": "Copy exactly: PACK_ALPHA"}],
@@ -307,7 +314,7 @@ async def test_request_pack_quiet_passes_but_loaded_wrong_answer_is_case_failure
 
 def reference_judging_config(endpoint, judge, **overrides):
     values = dict(
-        checks=["capacity", "correctness"], stream=False,
+        checks=["load", "correctness"], stream=False,
         request_source="request_pack", request_pack={"version": 1, "cases": [
             {"fixture_id": "refund", "messages": [{"role": "user", "content": "What is the refund window?"}],
              "scorer": "judge", "expected": "Within 30 days.", "rubric": "The number of days must agree."},
@@ -378,7 +385,7 @@ def test_reference_judging_has_separate_budget_and_does_not_extend_arrival_measu
             pass
 
         async def execute(self, spec, **kwargs):
-            began = runner.time.monotonic()
+            began = clock.monotonic()
             if self.target.name == "reviewer":
                 assert len(inference_finished) == 4
                 judge_started.append(began)
@@ -389,8 +396,8 @@ def test_reference_judging_has_separate_budget_and_does_not_extend_arrival_measu
             else:
                 await asyncio.sleep(.005)
                 output = "Within thirty days." if spec.scenario == "pack_control" else "Within 60 days."
-                inference_finished.append(runner.time.monotonic())
-            elapsed = (runner.time.monotonic() - began) * 1000
+                inference_finished.append(clock.monotonic())
+            elapsed = (clock.monotonic() - began) * 1000
             return RequestRecord(
                 id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
                 scenario=spec.scenario, check_ids=spec.check_ids, started_at="now",
@@ -409,7 +416,7 @@ def test_reference_judging_has_separate_budget_and_does_not_extend_arrival_measu
         report = await runner.run_suite(config)
         assert len(report.requests) == len({record.id for record in report.requests}) == 4
         assert min(judge_started) >= max(inference_finished)
-        assert runner.time.monotonic() > config.max_duration_seconds
+        assert clock.monotonic() > config.max_duration_seconds
         return report
 
     report = run_virtual(monkeypatch, scenario())

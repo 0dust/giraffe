@@ -144,11 +144,11 @@ for(const [id,criterion,percentage,expected] of [['serving','max_error_rate','5'
   const values=new FormData();values.append('check',id);values.set('test_mode_'+id,'custom');
   for(const name of check.option_fields)values.set('test_'+id+'_'+name,'');
   values.set('test_'+id+'_limit_'+criterion,percentage);
-  const read=configureTests(source,values,bootstrap.checks,bootstrap.traffic_defaults,{percentageInputs:true});
+  const read=configureTests(source,values,bootstrap.checks,{percentageInputs:true});
   for(const name of check.option_fields)assert.equal(read.test_options[id][name],undefined);
   assert.equal(read.test_options[id].limits[criterion],expected);
   values.set('test_'+id+'_limit_'+criterion,'');
-  const blank=configureTests(source,values,bootstrap.checks,bootstrap.traffic_defaults,{percentageInputs:true});
+  const blank=configureTests(source,values,bootstrap.checks,{percentageInputs:true});
   assert.equal(blank.test_options[id].limits[criterion],null);
   const markup=renderTestCard(check,read),input=markup.match(new RegExp('<input\\b[^>]*name="test_'+id+'_limit_'+criterion+'"[^>]*>'))[0];
   assert.match(input,/\brequired\b/);assert.match(input,/\bmin="0"/);assert.match(input,/\bmax="100"/);

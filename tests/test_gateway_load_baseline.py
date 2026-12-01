@@ -10,6 +10,7 @@ import pytest
 from giraffe import runner
 from giraffe.models import RunConfig, RunReport
 from giraffe.reporting import _settings_reasons, compare_baseline, write_report
+from tests.virtual_clock import run_virtual
 from tests.test_load_test_phase_a import config
 
 
@@ -61,51 +62,54 @@ async def test_policy_does_not_spend_load_reserve_for_sessions_and_tools(monkeyp
     ["serving", "sessions"],
     ["sessions", "gateway_attribution"],
 ])
-async def test_saved_fixed_sessions_baseline_survives_gateway_dispatch(monkeypatch, local_tokenizer, tmp_path, checks):
-    cfg = RunConfig.model_validate({**config().model_dump(), "checks": checks, "stream": True,
-        "sessions": {"sessions": 2, "modes": ["fixed"], "concurrency": 2}, "limits": {"min_samples": 2}})
-    usage = {"prompt_tokens": 128, "completion_tokens": 4}
+def test_saved_fixed_sessions_baseline_survives_gateway_dispatch(monkeypatch, local_tokenizer, tmp_path, checks):
+    async def scenario():
+        cfg = RunConfig.model_validate({**config().model_dump(), "checks": checks, "stream": True,
+            "sessions": {"sessions": 2, "modes": ["fixed"], "concurrency": 2}, "limits": {"min_samples": 2}})
+        usage = {"prompt_tokens": 128, "completion_tokens": 4}
 
-    class Answer(httpx.AsyncByteStream):
-        def __init__(self, text):
-            self.text = text
+        class Answer(httpx.AsyncByteStream):
+            def __init__(self, text):
+                self.text = text
 
-        async def __aiter__(self):
-            for part in (self.text[:2], self.text[2:]):
-                await asyncio.sleep(.01)
-                yield ("data: " + json.dumps({"choices": [{"delta": {"content": part}}]}) + "\n\n").encode()
-            yield ("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage})
-                   + "\n\ndata: [DONE]\n\n").encode()
+            async def __aiter__(self):
+                for part in (self.text[:2], self.text[2:]):
+                    await asyncio.sleep(.01)
+                    yield ("data: " + json.dumps({"choices": [{"delta": {"content": part}}]}) + "\n\n").encode()
+                yield ("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage})
+                       + "\n\ndata: [DONE]\n\n").encode()
 
-    def handler(request):
-        if request.method != "POST":
-            return httpx.Response(404)
-        payload = json.loads(request.content)
-        marker = re.search(r"Session_\d+_fixed", payload["messages"][0]["content"])
-        answer = marker[0] if marker else "K7P4"
-        if payload.get("stream"):
-            return httpx.Response(200, stream=Answer(answer))
-        return httpx.Response(200, json={"choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
-                                        "usage": usage})
+        def handler(request):
+            if request.method != "POST":
+                return httpx.Response(404)
+            payload = json.loads(request.content)
+            marker = re.search(r"Session_\d+_fixed", payload["messages"][0]["content"])
+            answer = marker[0] if marker else "K7P4"
+            if payload.get("stream"):
+                return httpx.Response(200, stream=Answer(answer))
+            return httpx.Response(200, json={"choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
+                                            "usage": usage})
 
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
-    current = await runner.run_suite(cfg)
-    assert current.overall == "pass"
-    baseline = current.model_copy(deep=True)
-    baseline.run_id = "saved-current-workload"
-    saved, _ = write_report(baseline, tmp_path)
-    baseline = RunReport.model_validate_json(saved.read_bytes())
-    for report, previous in ((current, baseline), (baseline, current)):
-        assert _settings_reasons(report, previous) == []
-        result = compare_baseline(report, previous).baseline["targets"][0]
-        assert result["status"] == "pass"
-        assert {row["check"] for row in result["comparisons"]} >= set(checks) - {"gateway_attribution"}
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+        current = await runner.run_suite(cfg)
+        assert current.overall == "pass"
+        baseline = current.model_copy(deep=True)
+        baseline.run_id = "saved-current-workload"
+        saved = write_report(baseline, tmp_path)
+        baseline = RunReport.model_validate_json(saved.read_bytes())
+        for report, previous in ((current, baseline), (baseline, current)):
+            assert _settings_reasons(report, previous) == []
+            result = compare_baseline(report, previous).baseline["targets"][0]
+            assert result["status"] == "pass"
+            assert {row["check"] for row in result["comparisons"]} >= set(checks) - {"gateway_attribution"}
 
-    unverified = baseline.model_copy(deep=True)
-    unverified.manifest["fixture_pack"]["workload_fixture_sha256"] = "unknown"
-    unverified.manifest["fixture_pack"]["shared_workload_fixture_sha256"] = "unknown"
-    assert "Fixture pack identity differs." in _settings_reasons(current, unverified)
+        unverified = baseline.model_copy(deep=True)
+        unverified.manifest["fixture_pack"]["workload_fixture_sha256"] = "unknown"
+        unverified.manifest["fixture_pack"]["shared_workload_fixture_sha256"] = "unknown"
+        assert "Fixture pack identity differs." in _settings_reasons(current, unverified)
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("bad_digest", ["unknown", "a" * 63, "A" * 64, "g" * 64, None])

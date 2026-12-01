@@ -10,17 +10,16 @@ import os
 import re
 import shutil
 import sys
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from giraffe import clock as _clock
 from . import states
 from .conditions import condition_for
 from .deployment import redact_url
 from .display_format import display_width, elapsed, number, pad
-from .load_test import settings_sets
 from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary
@@ -337,6 +336,11 @@ def _elapsed_column(seconds: float) -> str:
     return f"{seconds:.2f}s" if seconds < 10 else elapsed(seconds)
 
 
+def progress_line(seconds: float, text: str) -> str:
+    """One stage line: the time since the run started, then the stage."""
+    return f"{_elapsed_column(seconds):>{ProgressLines.TIME_WIDTH}}  {text}"
+
+
 class ProgressLines:
     """Elapsed time, then the stage, once per condition a target starts; a heartbeat while it keeps going.
 
@@ -355,7 +359,7 @@ class ProgressLines:
 
     def __init__(self, console: Console, config, *, verbose: bool = False, clock: Callable[[], float] | None = None):
         self.console, self.config, self.verbose = console, config, verbose
-        self.clock = clock or time.monotonic
+        self.clock = clock or _clock.monotonic
         self.stage: dict[str, str] = {}  # last title printed per target
         self.announced: dict[str, set[tuple[str, str]]] = {}  # stage instances already printed per target
         self.last: dict[str, float] = {}
@@ -363,7 +367,7 @@ class ProgressLines:
         self.started = False
 
     def _line(self, seconds: float, text: str) -> None:
-        self.console.write([f"{_elapsed_column(seconds):>{self.TIME_WIDTH}}  {text}"], separate=not self.started)
+        self.console.write([progress_line(seconds, text)], separate=not self.started)
         self.started = True
 
     def _where(self, target: str) -> str:
@@ -430,7 +434,7 @@ def run_header_lines(config, term: Terminal) -> list[str]:
     overrides = []
     for check_id in config.checks:
         if check_id == "load":
-            timeouts = [(f"load/{name}", settings.request_timeout_seconds) for name, settings in settings_sets(config.load_test)]
+            timeouts = [("load", config.load_test.request_timeout_seconds)]
         else:
             timeouts = [(check_id, config.effective_check(check_id).get("request_timeout_seconds"))]
         overrides += [f"{name} {timeout:g}s" for name, timeout in timeouts

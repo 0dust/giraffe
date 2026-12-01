@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from giraffe.models import ConcurrentLoad, LoadTest
+from giraffe.models import LoadTestSettings
 from giraffe.models import CHECK_LIMIT_FIELDS, CHECK_NAMES, CHECK_OPTION_FIELDS, RunConfig
 
 
@@ -17,21 +17,18 @@ def test_first_run_goals_sizes_and_confirmed_live_plan():
         pytest.skip("Node is needed to exercise browser setup behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     script = rf"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from {json.dumps((static / 'form-config.mjs').as_uri())};
+const {{loadApp}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={{'#request-plan':{{innerHTML:''}},'#request-pack-preview':{{innerHTML:''}}}},listeners={{}},timers=[];
-const context={{assert,structuredClone,...formConfig,nodes,listeners,timers,
+const context={{assert,structuredClone,nodes,listeners,timers,
   setTimeout(fn){{timers.push(fn);return timers.length;}},clearTimeout(){{}},
   document:{{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn}},window:{{addEventListener(){{}}}}}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
 context.bootstrap={json.dumps(capabilities())};
 context.config={json.dumps(RunConfig(targets=[{'name':'local','url':'http://localhost/v1','model':'test'}],checks=['access','load'],concurrency=8,load_test={'patterns':{'concurrent':{'levels':[1,4,8]}}}).model_dump(mode='json'))};
-await vm.runInNewContext(source+`
+await (await loadApp(context)).run(`
 (async()=>{{
 state.bootstrap=bootstrap;state.bootstrap.config=config;state.config=config;state.setupPreset='concurrent';state.jsonDraft=state.jsonBase='synced';
 const before=JSON.stringify(config);
@@ -51,7 +48,7 @@ config.load_test.profile.long.output_tokens=config.max_output_tokens+1;
 assert.doesNotMatch(renderSettingIssues(loadTestIssues(config,bootstrap.load_test.defaults,bootstrap.limits)),/output cap.*run.*cap/i);
 assert.doesNotMatch(renderSettingIssues(loadTestIssues(config,bootstrap.load_test.defaults,bootstrap.limits)),/data-setting-path="max_output_tokens"/);
 config.load_test.profile.long.output_tokens=512;
-const plan={{count_kind:'exact',planned_per_target:164,planned_total:164,known_per_target:164,known_total:164,request_limit:20,required_request_limit:164,target_quotas:{{local:20}},rows:[{{id:'initial',title:'Connection check',requests_per_target:1,kind:'exact',source:'generated examples',summary:'One generated request checks the connection.'}},{{id:'access',title:'Shared accounting',requests_per_target:0,kind:'exact',source:'generated examples',summary:'Adds no requests.'}}],bucket_cases:[{{input_chars:64,actual_input_chars:96,output_tokens:16}}],bucket_levels:[],evaluator:{{active:true,ready:true,call_upper_bound:12,judge_count:1,readiness_errors:[]}},warnings:[]}};
+const plan={{count_kind:'exact',planned_per_target:164,planned_total:164,known_per_target:164,known_total:164,request_limit:20,required_request_limit:164,target_quotas:{{local:20}},rows:[{{id:'initial',title:'Connection check',requests_per_target:1,kind:'exact',source:'generated examples',summary:'One generated request checks the connection.'}},{{id:'access',title:'Shared accounting',requests_per_target:0,kind:'exact',source:'generated examples',summary:'Adds no requests.'}}],evaluator:{{active:true,ready:true,call_upper_bound:12,judge_count:1,readiness_errors:[]}},warnings:[]}};
 config.max_requests=20;
 plan.request_warnings=[{{kind:'incomplete_coverage',fields:['max_requests'],msg:'The request budget leaves checks unfinished.',actions:[{{label:'Use 164 total requests',field:'max_requests',value:164}}]}}];
 plan.estimated_seconds=0;plan.estimated_low_seconds=0;plan.estimated_high_seconds=0;plan.confidence='unknown';
@@ -61,7 +58,7 @@ assert.match(nodes['#request-plan'].innerHTML,/164 requests/);
 assert.match(nodes['#request-plan'].innerHTML,/12 evaluator calls/);
 assert.match(nodes['#request-plan'].innerHTML,/data-action="use-request-budget"/);
 assert.match(nodes['#request-plan'].innerHTML,/<details class="(?:[^"]* +)?request-planning(?: +[^"]*)?">/);
-assert.match(nodes['#request-plan'].innerHTML,/96 characters sent/);assert.match(nodes['#request-plan'].innerHTML,/64 configured, plus instructions/);
+
 assert.match(nodes['#request-plan'].innerHTML,/Initial request/);assert.match(nodes['#request-plan'].innerHTML,/data-plan-phase="initial"/);assert.match(nodes['#request-plan'].innerHTML,/1 request per endpoint/);assert.match(nodes['#request-plan'].innerHTML,/One generated request checks the connection/);assert.doesNotMatch(nodes['#request-plan'].innerHTML,/Shared accounting/);
 configChanged();assert.match(nodes['#request-plan'].innerHTML,/stale/i);
 assert.doesNotMatch(nodes['#request-plan'].innerHTML,/data-action="use-request-budget"|164 requests/);
@@ -121,35 +118,31 @@ resolve({{config:current,request_plan:plan}});
 await assert.rejects(navigationPreview,/changed during preview/);
 assert.equal(state.requestPreview,null);
 }})()
-`,context);
+`);
 """
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("capacity_limit", [700, None])
-def test_setup_presets_render_one_control_per_value_and_keep_real_form_state(capacity_limit):
+def test_setup_presets_render_one_control_per_value_and_keep_real_form_state():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to exercise browser setup behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     config = RunConfig(targets=[{"name": "local", "url": "http://localhost/v1", "model": "test"}],
                        checks=["access", "correctness"], prefix={"repeats": 7},
                        request_pack={"version": 1, "cases": [{"fixture_id": "saved",
                                       "messages": [{"role": "user", "content": "Private <question>"}],
                                       "scorer": "exact", "expected": "Answer"}]},
                        limits={"latency_ms": 2000, "first_output_ms": 1000},
-                       test_options={"recovery": {"sustained_seconds": 2},
-                                     "capacity": {"limits": {"latency_ms": capacity_limit,
-                                                              "first_output_ms": 300}}})
+                       test_options={"recovery": {"sustained_seconds": 2}})
     script = rf"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from {json.dumps((static / 'form-config.mjs').as_uri())};
+const {{loadApp}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={{}},controls=[],listeners={{}},snapshots=[];
 const decode=value=>(value || '').replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
 const attr=(tag,key)=>decode(tag.match(new RegExp('(?:^|\\s)'+key+'="([^"]*)"'))?.[1]);
@@ -176,12 +169,11 @@ class FormValues {{
   has(name){{return this.values.has(name);}}
   keys(){{return this.values.keys();}}
 }}
-const context={{assert,structuredClone,...formConfig,nodes,form,controls,listeners,snapshots,FormData:FormValues,location:{{hash:'#new'}},
+const context={{assert,structuredClone,nodes,form,controls,listeners,snapshots,FormData:FormValues,location:{{hash:'#new'}},
  document:{{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn}},window:{{addEventListener(){{}}}},
  setTimeout(){{}},clearTimeout(){{}},console}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
 context.bootstrap={json.dumps(capabilities())};context.config={json.dumps(config.model_dump(mode='json'))};
-await vm.runInNewContext(source+`
+await (await loadApp(context)).run(`
 (async()=>{{
 state.bootstrap=bootstrap;state.bootstrap.config=structuredClone(config);state.config=structuredClone(config);
 state.jsonDraft=state.jsonBase='synced';
@@ -289,7 +281,7 @@ assert.equal(runPayload.config.request_source,'builtin');
 assert.equal(state.config.request_source,'request_pack');assert.equal(state.config.request_pack,null);
 console.log(JSON.stringify(snapshots));
 }})()
-`,context);
+`);
 """
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
@@ -309,18 +301,14 @@ def test_field_help_preserves_labels_and_escapes_details():
         pytest.skip("Node is needed to execute browser configuration behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     script = f"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {{optionDefault,optionValue,limitValue,sameConfig,effectiveProfileDefaults,loadTestSettings,loadFieldName,multiUserSettings,gatewayPolicySettings}} from {json.dumps((static / 'form-config.mjs').as_uri())};
-const context={{structuredClone,optionDefault,optionValue,limitValue,sameConfig,effectiveProfileDefaults,loadTestSettings,loadFieldName,multiUserSettings,gatewayPolicySettings,
-  document:{{addEventListener(){{}}}},window:{{addEventListener(){{}}}}}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\\n/,'').replace(/\\ninit\\(\\);\\s*$/,'');
-vm.runInNewContext(source,context);
-const html=vm.runInNewContext(`field('concurrency','Maximum in-flight requests',8)`,context);
+const {{loadApp}}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const context={{structuredClone,document:{{addEventListener(){{}}}},window:{{addEventListener(){{}}}}}};
+const app=await loadApp(context);
+const html=app.run(`field('concurrency','Maximum in-flight requests',8)`);
 assert.match(html,/<label for="field-concurrency">Maximum in-flight requests<\\/label>/);
 assert.match(html,/<input id="field-concurrency" name="concurrency"/);
 assert.match(html,/aria-describedby="field-concurrency-hint"/);
@@ -328,18 +316,18 @@ assert.match(html,/<button type="button"[^>]*popovertarget="field-concurrency-he
 assert.match(html,/aria-label="About Maximum in-flight requests"/);
 assert.match(html,/id="field-concurrency-help"[^>]*popover="auto"/);
 assert.doesNotMatch(html,/<label[^>]*>[^<]*<button/);
-const unsafe=vm.runInNewContext(`field('custom','<img src=x>',1,{{help:'<script>bad</script>'}})`,context);
+const unsafe=app.run(`field('custom','<img src=x>',1,{{help:'<script>bad</script>'}})`);
 assert.doesNotMatch(unsafe,/<img|<script>/);
-const text=vm.runInNewContext(`textField('example_expected','Expected answer','answer',{{hint:'Use a JSON value.',hintId:'answer-hint'}})`,context);
+const text=app.run(`textField('example_expected','Expected answer','answer',{{hint:'Use a JSON value.',hintId:'answer-hint'}})`);
 assert.match(text,/aria-describedby="answer-hint"/);
 assert.match(text,/id="answer-hint"/);
-assert.doesNotMatch(vm.runInNewContext(`textField('example_schema','JSON schema','{{}}')`,context),/aria-describedby="field-example_schema-hint"/);
+assert.doesNotMatch(app.run(`textField('example_schema','JSON schema','{{}}')`),/aria-describedby="field-example_schema-hint"/);
 context.bootstrap={json.dumps(capabilities())};
 context.config={json.dumps(RunConfig(targets=[{'name':'local','url':'http://localhost','model':'test'}]).model_dump(mode='json'))};
-vm.runInNewContext('state.bootstrap=bootstrap;state.bootstrap.config=config;',context);
+app.run('state.bootstrap=bootstrap;state.bootstrap.config=config;');
 for(const check of context.bootstrap.checks) {{
   context.check=check;
-  const markup=vm.runInNewContext('renderTestCard(check,config)',context);
+  const markup=app.run('renderTestCard(check,config)');
   if(['serving','correctness'].includes(check.id)) {{
     assert.doesNotMatch(markup,/class="check-info-details"/);assert(!markup.includes('<dt>Sends</dt>'));
     assert(markup.includes(`popovertarget="field-check_${{check.id}}-help"`));
@@ -468,9 +456,8 @@ def test_browser_configuration_behavior(scenario):
         pytest.skip("Node is needed to execute browser configuration behavior")
     config = RunConfig(targets=[{"name": "a", "url": "http://localhost:8000/v1", "model": "a"},
                                 {"name": "b", "url": "http://localhost:8001/v1", "model": "b"}],
-                       checks=["correctness", "capacity"], limits={"latency_ms": 1000},
-                       arrivals={"requests_per_second": 3}, prefix={"repeats": 7},
-                       concurrent_load={"schedule": {"levels": [1]}}, sessions={"sessions": 3},
+                       checks=["correctness", "load"], limits={"latency_ms": 1000},
+                       prefix={"repeats": 7}, sessions={"sessions": 3},
                        consistency={"repetitions": 8},
                        test_options={"correctness": {"samples": 9},
                                      "recovery": {"sustained_seconds": 2}})
@@ -484,7 +471,6 @@ def test_browser_configuration_behavior(scenario):
 import assert from 'node:assert/strict';
 import {{configureTests, configureLoadTest, loadFieldName, optionValue, limitValue, sameConfig}} from {json.dumps(module)};
 const {{source, checks}} = {json.dumps(context)};
-const defaults=structuredClone(source.traffic);
 function valuesFor(config) {{
   const values=new FormData();
   for(const id of config.checks) values.append('check',id);
@@ -492,11 +478,6 @@ function valuesFor(config) {{
     values.set(`test_mode_${{check.id}}`,config.test_options?.[check.id]?'custom':'default');
     for(const name of check.option_fields) values.set(`test_${{check.id}}_${{name}}`,optionValue(config,check,name) ?? '');
     for(const name of check.limit_fields) values.set(`test_${{check.id}}_limit_${{name}}`,limitValue(config,check,name) ?? '');
-  }}
-  values.set('traffic_mode',sameConfig(config.traffic,defaults)?'default':'custom');
-  for(const [name,value] of Object.entries(config.traffic)) {{
-    if(name==='mix')for(const [kind,weight] of Object.entries(value)) values.set(`traffic_mix_${{kind}}`,weight);
-    else values.set(`traffic_${{name}}`,Array.isArray(value)?value.join(', '):value ?? '');
   }}
   return values;
 }}
@@ -508,7 +489,7 @@ function loadValues() {{
   else if(value&&typeof value==='object')walk(value,p);else values.set(name,typeof value==='boolean'?(value?'on':'off'):value??'');
  }}}}walk(s);
 }}
-const build=()=>configureLoadTest(configureTests(source,values,checks,defaults),values,{json.dumps(LoadTest().model_dump(mode="json"))});
+const build=()=>configureLoadTest(configureTests(source,values,checks),values,{json.dumps(LoadTestSettings().model_dump(mode="json"))});
 const before=JSON.stringify(source);
 switch ({json.dumps(scenario)}) {{
   case 'request_pack': {{
@@ -516,19 +497,14 @@ switch ({json.dumps(scenario)}) {{
     source.request_pack={{version:1,cases:[{{fixture_id:'one',messages:[{{role:'user',content:'secret literal <tag>'}}],weight:1,scorer:'exact',expected:'answer'}}]}};
     source.test_options.correctness.concurrency=4;
     values.set('test_correctness_samples','100');values.set('test_correctness_concurrency','100');
-    values.set('traffic_mode','custom');values.set('traffic_mix_short','9');
-    values.set('traffic_long_input_chars','999');values.set('traffic_rates','3, 6');
     let result=build();
     assert.deepEqual(result.request_pack,source.request_pack);
     assert.deepEqual(result.test_options.correctness,source.test_options.correctness);
-    assert.deepEqual(result.traffic.mix,source.traffic.mix);
-    assert.equal(result.traffic.long_input_chars,source.traffic.long_input_chars);
-    assert.deepEqual(result.traffic.rates,source.traffic.rates); // Retired traffic controls cannot edit Load test.
     values.delete('check');
-    result=configureTests(result,values,checks,defaults,{{allowEmpty:true}});
+    result=configureTests(result,values,checks,{{allowEmpty:true}});
     assert.deepEqual(result.checks,[]);assert.deepEqual(result.request_pack,source.request_pack);
     result.request_source='builtin';
-    const roundtrip=configureTests(result,valuesFor(result),checks,defaults,{{allowEmpty:true}});
+    const roundtrip=configureTests(result,valuesFor(result),checks,{{allowEmpty:true}});
     assert.equal(roundtrip.request_source,'builtin');assert.deepEqual(roundtrip.request_pack,source.request_pack);
     break;
   }}
@@ -542,7 +518,7 @@ switch ({json.dumps(scenario)}) {{
     assert.equal(result.test_options.cancellation.trace_file,'/tmp/sglang traces.jsonl');
     assert.equal(result.test_options.cancellation.cleanup_seconds,1);
     assert.equal(result.test_options.cancellation.backend_verification,'required');
-    const again=configureTests(result,valuesFor(result),checks,defaults);
+    const again=configureTests(result,valuesFor(result),checks);
     assert.deepEqual(again.test_options.cancellation,result.test_options.cancellation);
     break;
   }}
@@ -568,20 +544,20 @@ switch ({json.dumps(scenario)}) {{
     loadValues();values.set('load_pass_criteria_max_completion_ms','');values.set('load_pass_criteria_max_first_answer_ms','500');
     const result=build();assert.equal(result.load_test.pass_criteria.max_completion_ms,null);assert.equal(result.load_test.pass_criteria.max_first_answer_ms,500);
     assert.equal(result.limits.latency_ms,1000);
-    assert.deepEqual(configureLoadTest(result,values,{json.dumps(LoadTest().model_dump(mode="json"))}).load_test,result.load_test);
+    assert.deepEqual(configureLoadTest(result,values,{json.dumps(LoadTestSettings().model_dump(mode="json"))}).load_test,result.load_test);
     break;
   }}
   case 'traffic': {{
     loadValues();values.set('load_patterns_rates','2, 5, 8');values.set('load_patterns_poisson_enabled','on');values.set('load_patterns_poisson_seed','17');
     let result=build();assert.deepEqual(result.load_test.patterns.rates,[2,5,8]);assert.equal(result.load_test.patterns.poisson.enabled,true);assert.equal(result.load_test.patterns.poisson.seed,17);
     assert.equal(result.load_test.patterns.max_in_flight,undefined);assert.equal(result.load_test.patterns.max_pending,undefined);
-    assert.deepEqual(configureLoadTest(result,values,{json.dumps(LoadTest().model_dump(mode="json"))}).load_test,result.load_test);
+    assert.deepEqual(configureLoadTest(result,values,{json.dumps(LoadTestSettings().model_dump(mode="json"))}).load_test,result.load_test);
     values.set('load_patterns_rates','2, Infinity');assert.throws(build,/positive, increasing/);
     break;
   }}
   case 'empty_selection': {{
     values.delete('check');assert.throws(build,/Select at least one test/);
-    const preview=configureTests(source,values,checks,defaults,{{allowEmpty:true}});
+    const preview=configureTests(source,values,checks,{{allowEmpty:true}});
     assert.deepEqual(preview.checks,[]);
     assert.deepEqual(preview.test_options,source.test_options);
     break;
@@ -593,16 +569,16 @@ switch ({json.dumps(scenario)}) {{
     values.delete('check');values.append('check','prefix');values.append('check','tools');
     let result=build();
     assert.deepEqual(result.checks,['prefix','tools']);assert.equal(result.tool_calling,true);
-    for(const key of ['arrivals','prefix','concurrency','sessions','consistency'])assert.deepEqual(result[key],source[key]);
+    for(const key of ['prefix','concurrency','sessions','consistency'])assert.deepEqual(result[key],source[key]);
     assert.deepEqual(result.targets,source.targets);
     const next=valuesFor(result);next.delete('check');next.append('check','correctness');
-    result=configureTests(result,next,checks,defaults);
+    result=configureTests(result,next,checks);
     assert.deepEqual(result.checks,['correctness']);assert.equal(result.tool_calling,false);
     assert.deepEqual(result.prefix,source.prefix);assert.deepEqual(result.targets,source.targets);
     break;
   }}
   case 'round_trip': {{
-    const first=build(),second=configureTests(first,valuesFor(first),checks,defaults);
+    const first=build(),second=configureTests(first,valuesFor(first),checks);
     assert.deepEqual(first,second);
     assert(sameConfig({{a:1,b:{{c:2}}}},{{b:{{c:2}},a:1}}));
     assert(!sameConfig([1,2],[2,1]));
@@ -615,75 +591,64 @@ switch ({json.dumps(scenario)}) {{
     assert result.returncode == 0, result.stderr
 
 
-def test_form_inheritance_and_capacity_comparison_rendering():
+def test_form_inheritance_and_comparison_rendering():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser configuration behavior")
-    static = Path(__file__).parents[1] / "src/giraffe/static"
-    script = rf"""
+    script = r"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {{optionDefault}} from {json.dumps((static / 'form-config.mjs').as_uri())};
-const elements={{}};
-for(const [name,value] of Object.entries({{
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const elements={};
+for(const [name,value] of Object.entries({
   context_limit:4096,concurrency:8,max_requests:160,max_duration_seconds:300,
   request_timeout_seconds:30,max_output_tokens:128,limit_latency_ms:2000,
   test_correctness_samples:9,test_correctness_concurrency:4,
-  test_capacity_limit_latency_ms:1000,test_capacity_limit_first_output_ms:500,
-}})) elements[name]={{value:String(value),dataset:{{inherited:'true'}}}};
+  test_first_output_limit_latency_ms:1000,test_first_output_limit_first_output_ms:500,
+})) elements[name]={value:String(value),dataset:{inherited:'true'}};
 elements.test_correctness_samples.dataset.inherited='false';
-elements.test_capacity_limit_first_output_ms.dataset.inherited='false';
-const form={{elements}};
-const context={{structuredClone,optionDefault,elements,assert,
-  document:{{querySelector:()=>form,addEventListener:()=>{{}}}},
-  window:{{addEventListener:()=>{{}}}}}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-vm.runInNewContext(source+`
-state.config={{samples:6,default_concurrency:3,concurrency:4,limits:{{latency_ms:1000,first_output_ms:null}}}};
-state.bootstrap={{checks:[
-  {{id:'correctness',option_fields:['samples','concurrency'],limit_fields:[],defaults:{{}}}},
-  {{id:'capacity',option_fields:[],limit_fields:['latency_ms','first_output_ms'],defaults:{{}}}}
-]}};
+elements.test_first_output_limit_first_output_ms.dataset.inherited='false';
+const form={elements};
+const context={structuredClone,elements,assert,
+  document:{querySelector:()=>form,addEventListener:()=>{}},
+  window:{addEventListener:()=>{}}};
+(await loadApp(context)).run(`
+state.config={samples:6,default_concurrency:3,concurrency:4,limits:{latency_ms:1000,first_output_ms:null}};
+state.bootstrap={checks:[
+  {id:'correctness',option_fields:['samples','concurrency'],limit_fields:[],defaults:{}},
+  {id:'first_output',option_fields:[],limit_fields:['latency_ms','first_output_ms'],defaults:{}}
+]};
 refreshInheritedFields('correctness',true);
-refreshInheritedFields('capacity',true);
+refreshInheritedFields('first_output',true);
 assert.equal(elements.test_correctness_samples.value,'9');
 assert.equal(elements.test_correctness_concurrency.value,3);
-assert.equal(elements.test_capacity_limit_latency_ms.value,2000);
-assert.equal(elements.test_capacity_limit_first_output_ms.value,'500');
+assert.equal(elements.test_first_output_limit_latency_ms.value,2000);
+assert.equal(elements.test_first_output_limit_first_output_ms.value,'500');
 refreshInheritedFields('correctness');
 assert.equal(elements.test_correctness_samples.value,6);
 assert.equal(elements.test_correctness_samples.dataset.inherited,'true');
-// A capacity-only comparison has stage evidence, not an empty metric table.
-const target={{target:'local',status:'pass',comparisons:[],
-  summary:'No material regression detected in 0 comparable metrics.',
-  traffic_capacity:{{status:'pass',reason:'Both rates remained acceptable.',
-    stages:[{{rate_rps:10,status:'pass'}},{{rate_rps:20,status:'pass'}}]}}}};
-const report={{checks:[],baseline:{{run_id:'before',status:'pass',targets:[target]}}}};
-state.comparisonFilter='all';
-let markup=renderComparison(report);
-assert.match(markup,/Tested arrival capacity/);
-assert(markup.includes('10 req/s'));assert(markup.includes('20 req/s'));
-assert.match(markup,/Both rates remained acceptable/);
-assert.doesNotMatch(markup,/0 recorded metric comparisons|0 comparable metrics|No metric rows|id="comparison-outcome"|comparison-values/);
-target.comparisons.push({{check:'correctness',metric:'error_rate',status:'pass'}});
+const target={target:'local',status:'pass',comparisons:[],
+  summary:'No material regression detected in 0 comparable metrics.'};
+const report={checks:[],baseline:{run_id:'before',status:'pass',targets:[target]}};
+runViewState.comparisonFilter='all';
+let markup;
+target.comparisons.push({check:'correctness',metric:'error_rate',status:'pass'});
 markup=renderComparison(report);
 assert.match(markup,/comparison-filters/);
 assert.match(markup,/1 measurements · 0 with warnings/);
 assert.match(markup,/data-comparison-group="correctness"/);
-target.configuration_diff={{confounded:true,changed_fields:['runtime.version']}};
-target.telemetry={{coverage:'partial'}};
+target.configuration_diff={confounded:true,changed_fields:['runtime.version']};
+target.telemetry={coverage:'partial'};
 markup=renderComparison(report);
 assert.match(markup,/runtime.version/);assert.match(markup,/Confounded experiment/);
 assert.match(markup,/partial/);
 assert.match(markup,/Deployment and comparison details/);
-assert.match(markup,/Tested arrival capacity/);
-state.detail={{id:'run-one'}};
-const configMarkup=renderConfig({{manifest:{{config:{{}}}},observations:{{targets:{{local:{{deployment:{{runtime:'vllm'}},serving_telemetry:{{coverage:'partial'}}}}}}}}}});
+state.detail={id:'run-one'};
+const configMarkup=renderConfig({manifest:{config:{}},observations:{targets:{local:{deployment:{runtime:'vllm'},serving_telemetry:{coverage:'partial'}}}}});
 assert.match(configMarkup,/Deployment and serving observations/);
 assert.match(configMarkup,/reproduction.json/);assert.match(configMarkup,/config.json/);
-`,context);
+`);
 """
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
@@ -694,61 +659,58 @@ def test_compact_test_editors_preserve_drafts_and_reveal_invalid_fields():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser configuration behavior")
-    static = Path(__file__).parents[1] / "src/giraffe/static"
-    script = rf"""
+    script = r"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {{optionDefault, optionValue, limitValue, sameConfig}} from {json.dumps((static / 'form-config.mjs').as_uri())};
-const listeners={{}}, elements={{}}, cards={{}};
-const checks=[{{id:'correctness',title:'Known answers',description:'Check answers',option_fields:['samples'],limit_fields:[],defaults:{{samples:6}}}},
-  {{id:'first_output',title:'Capacity',description:'Test traffic',option_fields:[],limit_fields:['latency_ms'],defaults:{{limits:{{latency_ms:null}}}}}},
-  {{id:'consistency',title:'Bucket coverage',description:'Test levels',option_fields:[],limit_fields:[],defaults:{{}}}}];
-const traffic={{rates:[1,2,4],arrival:'steady',duration_seconds:5,mix:{{short:.6,long_input:.2,long_output:.2}}}};
-for(const id of ['correctness','first_output','consistency']){{
-  const fieldset={{disabled:true}}, selection={{checked:id==='first_output'}}, status={{textContent:''}}, draft={{hidden:true}};
-  const trigger={{attributes:{{}},setAttribute(k,v){{this.attributes[k]=v;}},focus(){{this.focused=true;}}}};
-  const editor={{hidden:true,querySelectorAll:()=>[fieldset]}};
-  const card={{dataset:{{testCard:id}},fieldset,selection,status,draft,trigger,editor,
-    classList:{{toggle(){{}}}},querySelector(q){{return {{'input[name="check"]':selection,
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const listeners={}, elements={}, cards={};
+const checks=[{id:'correctness',title:'Known answers',description:'Check answers',option_fields:['samples'],limit_fields:[],defaults:{samples:6}},
+  {id:'first_output',title:'Capacity',description:'Test traffic',option_fields:[],limit_fields:['latency_ms'],defaults:{limits:{latency_ms:null}}},
+  {id:'consistency',title:'Bucket coverage',description:'Test levels',option_fields:[],limit_fields:[],defaults:{}}];
+const traffic={rates:[1,2,4],arrival:'steady',duration_seconds:5,mix:{short:.6,long_input:.2,long_output:.2}};
+for(const id of ['correctness','first_output','consistency']){
+  const fieldset={disabled:true}, selection={checked:id==='first_output'}, status={textContent:''}, draft={hidden:true};
+  const trigger={attributes:{},setAttribute(k,v){this.attributes[k]=v;},focus(){this.focused=true;}};
+  const editor={hidden:true,querySelectorAll:()=>[fieldset]};
+  const card={dataset:{testCard:id},fieldset,selection,status,draft,trigger,editor,
+    classList:{toggle(){}},querySelector(q){return {'input[name="check"]':selection,
       '[data-setting-state]':status,'[data-test-editor]':editor,'[data-configure-test]':trigger,
-      '.draft-notice':draft,'.traffic-profile-summary':{{}}}}[q];}}}};
-  cards[id]=card;elements[`test_mode_${{id}}`]={{value:'default'}};
-}}
-elements.traffic_mode={{value:'default'}};
-for(const [name,value] of Object.entries({{context_limit:4096,concurrency:8,max_requests:160,
-  max_duration_seconds:300,request_timeout_seconds:30,max_output_tokens:128}}))elements[name]={{value:String(value)}};
-function input(name,id,section,value){{
-  const item={{name,value,dataset:{{inherited:'true'}},disabled:false,valid:true,
-    closest(q){{if(q==='[data-test-card]')return cards[id];if(q==='fieldset')return cards[id].fieldset;
-      if(q==='[data-test-settings]'&&['test','bucket'].includes(section))return {{dataset:{{testSettings:id}}}};
-      if(q==='[data-concurrent-settings]'&&section==='bucket')return {{}};
-      if(q==='[data-traffic-settings]'&&section==='traffic')return {{}};
-      return null;}},checkValidity(){{return this.valid;}},reportValidity(){{this.reported=true;}}}};
+      '.draft-notice':draft,'.traffic-profile-summary':{}}[q];}};
+  cards[id]=card;elements[`test_mode_${id}`]={value:'default'};
+}
+elements.traffic_mode={value:'default'};
+for(const [name,value] of Object.entries({context_limit:4096,concurrency:8,max_requests:160,
+  max_duration_seconds:300,request_timeout_seconds:30,max_output_tokens:128}))elements[name]={value:String(value)};
+function input(name,id,section,value){
+  const item={name,value,dataset:{inherited:'true'},disabled:false,valid:true,
+    closest(q){if(q==='[data-test-card]')return cards[id];if(q==='fieldset')return cards[id].fieldset;
+      if(q==='[data-test-settings]'&&['test','bucket'].includes(section))return {dataset:{testSettings:id}};
+      if(q==='[data-concurrent-settings]'&&section==='bucket')return {};
+      if(q==='[data-traffic-settings]'&&section==='traffic')return {};
+      return null;},checkValidity(){return this.valid;},reportValidity(){this.reported=true;}};
   elements[name]=item;return item;
-}}
+}
 const samples=input('test_correctness_samples','correctness','test','6');
 const latency=input('test_first_output_limit_latency_ms','first_output','test','');
 const rates=input('traffic_rates','first_output','traffic','1, 2, 4');
 const levels=input('test_consistency_concurrency','consistency','bucket','1, 8');
-const form={{elements,querySelectorAll:()=>[samples,latency,rates,levels]}};
-const document={{addEventListener:(kind,fn)=>listeners[kind]=fn,querySelectorAll:()=>[],querySelector(q){{
+const form={elements,querySelectorAll:()=>[samples,latency,rates,levels]};
+const document={addEventListener:(kind,fn)=>listeners[kind]=fn,querySelectorAll:()=>[],querySelector(q){
   if(q==='#new-run-form')return form;
   const card=q.match(/^\[data-test-card="(.*?)"\]$/);if(card)return cards[card[1]];
   const trigger=q.match(/^\[data-configure-test="(.*?)"\]$/);if(trigger)return cards[trigger[1]].trigger;
-}}}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-const context={{structuredClone,optionDefault,optionValue,limitValue,sameConfig,
-  document,window:{{addEventListener(){{}}}},assert,checks,traffic,cards,elements,form,samples,latency,rates,levels,listeners}};
-vm.runInNewContext(source+`
-state.bootstrap={{checks,config:{{traffic}},concurrent_load:{{defaults:{json.dumps(ConcurrentLoad().model_dump())}}},option_schema:{{properties:{{samples:{{type:'integer',minimum:1}}}}}},
- limits_schema:{{properties:{{latency_ms:{{anyOf:[{{type:'number'}},{{type:'null'}}]}}}}}},
- traffic_schema:{{properties:{{rates:{{type:'array'}},arrival:{{enum:['steady','poisson']}}}},$defs:{{TrafficMix:{{properties:{{short:{{type:'number'}},long_input:{{type:'number'}},long_output:{{type:'number'}}}}}}}}}}}};
-state.config={{checks:['first_output'],targets:[{{}}],samples:6,concurrency:8,max_output_tokens:128,traffic,limits:{{latency_ms:null,min_samples:5}},test_options:{{correctness:{{samples:9}}}}}};
+}};
+const context={structuredClone,
+  document,window:{addEventListener(){}},assert,checks,traffic,cards,elements,form,samples,latency,rates,levels,listeners};
+(await loadApp(context)).run(`
+state.bootstrap={checks,config:{traffic},option_schema:{properties:{samples:{type:'integer',minimum:1}}},
+ limits_schema:{properties:{latency_ms:{anyOf:[{type:'number'},{type:'null'}]}}},
+ traffic_schema:{properties:{rates:{type:'array'},arrival:{enum:['steady','poisson']}},$defs:{TrafficMix:{properties:{short:{type:'number'},long_input:{type:'number'},long_output:{type:'number'}}}}}};
+state.config={checks:['first_output'],targets:[{}],samples:6,concurrency:8,max_output_tokens:128,traffic,limits:{latency_ms:null,min_samples:5},test_options:{correctness:{samples:9}}};
 state.catalogueFilter='all';
-syncConfigView=()=>{{}};
-updateBounds=()=>{{}}; // The DOM mock exercises disclosure and input behavior, not report markup.
+syncConfigView=()=>{};
+updateBounds=()=>{}; // The DOM mock exercises disclosure and input behavior, not report markup.
 let markup=renderTestCard(checks[0],state.config);
 assert.match(markup,/aria-expanded="false"/);
 assert.match(markup,/data-test-editor="correctness" hidden/);
@@ -784,25 +746,21 @@ assert.equal(cards.correctness.editor.hidden,true);
 assert.equal(cards.correctness.fieldset.disabled,true);
 assert.equal(samples.value,'9');
 assert.equal(cards.first_output.editor.hidden,false);
-rates.value='2, 5';editTestField(rates);
-assert.equal(elements.traffic_mode.value,'custom');
 toggleTestEditor('first_output',true);
 assert.equal(cards.first_output.trigger.focused,true);
 assert.equal(cards.first_output.editor.hidden,true);
-assert.equal(rates.value,'2, 5');
 toggleTestEditor('correctness');
 assert.equal(samples.value,'9');
-listeners.click({{target:{{closest(q){{return q==='[data-reset-test]'?{{dataset:{{resetTest:'correctness'}}}}:null;}}}}}});
+listeners.click({target:{closest(q){return q==='[data-reset-test]'?{dataset:{resetTest:'correctness'}}:null;}}});
 assert.equal(elements.test_mode_correctness.value,'default');
 assert.equal(samples.value,6);
 assert.equal(samples.dataset.inherited,'true');
-assert.equal(elements.traffic_mode.value,'custom');
 // Labels reflect serialized overrides, not sticky edit flags, even after closing/reopening.
 const effective=structuredClone(state.config);effective.checks=['correctness','first_output'];
-effective.test_options={{}};
+effective.test_options={};
 assert.equal(testSettingsLabel(checks[0],effective),'');
 assert.equal(testSettingsLabel(checks[1],effective),'');
-effective.test_options.correctness={{samples:9}};
+effective.test_options.correctness={samples:9};
 assert.equal(testSettingsLabel(checks[0],effective),'Overrides');
 effective.checks=['first_output'];assert.equal(testSettingsLabel(checks[0],effective),'Saved overrides');
 cards.correctness.status.textContent='Defaults';elements.test_mode_correctness.value='custom';
@@ -826,7 +784,7 @@ assert.equal(validateRunForm(form),false);
 assert.equal(state.openTest,'consistency');
 assert.equal(cards.consistency.fieldset.disabled,false);
 assert.equal(levels.reported,true);
-`,context);
+`);
 """
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
@@ -839,12 +797,11 @@ def test_form_json_views_validate_one_snapshot_and_preserve_unapplied_drafts():
         pytest.skip("Node is needed to execute browser configuration behavior")
     from giraffe.capabilities import capabilities
 
-    static = Path(__file__).parents[1] / "src/giraffe/static"
     script = rf"""
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {{positiveBoundErrors}} from {json.dumps((static / 'form-config.mjs').as_uri())};
+const {{loadApp}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={{}},listeners={{}},downloads=[];
 for(const id of ['config-tab-form','config-tab-json','config-panel-form','config-panel-json',
   'config-draft-notice','config-editor','json-status','config-error','cli-fallback','cli-command','execution-settings']){{
@@ -855,12 +812,10 @@ nodes['#new-run-form']=form;
 nodes['[data-action="use-request-budget"]']={{disabled:false}};
 const document={{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn,
   createElement:()=>({{click(){{this.clicked=true;}}}})}};
-const context={{positiveBoundErrors,structuredClone,document,window:{{addEventListener(){{}}}},location:{{hash:'#new'}},assert,nodes,form,listeners,
+const context={{structuredClone,document,window:{{addEventListener(){{}}}},location:{{hash:'#new'}},assert,nodes,form,listeners,
   Blob,URL:{{createObjectURL(blob){{downloads.push(blob);return 'blob:config';}},revokeObjectURL(){{}}}},
   navigator:{{clipboard:{{async writeText(){{throw new Error('denied');}}}}}},setTimeout(){{}},clearTimeout(){{}},downloads}};
-const source=fs.readFileSync({json.dumps(str(static / 'app.js'))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-await vm.runInNewContext(source+`
+await (await loadApp(context)).run(`
 state.bootstrap={json.dumps(capabilities())};
 (async()=>{{
 let current={{config:{{targets:[{{name:'local',model:'a'}}],checks:[],concurrency:null,restart_target:null}},baseline_id:'before',mode:'normal',restart_target:null}};
@@ -895,21 +850,21 @@ await importConfig({{text:async()=>'{{"checks":[]}}'}});
 assert.equal(JSON.stringify(state.config),before);assert.equal(state.jsonDraft,base);
 // Input arriving during async validation wins over an older Apply response.
 let resolve;api=()=>new Promise(done=>resolve=done);
-state.jsonDraft='{{"checks":["capacity"]}}';state.configRevision++;
+state.jsonDraft='{{"checks":["load"]}}';state.configRevision++;
 const pending=applyConfig();
 state.jsonDraft='{{"checks":["correctness"]}}';state.configRevision++;
-resolve({{config:{{checks:['capacity']}}}});await pending;
+resolve({{config:{{checks:['load']}}}});await pending;
 assert.equal(JSON.stringify(state.config),before);
 assert.equal(state.jsonDraft,'{{"checks":["correctness"]}}');
 // Successful import makes an explicit restart intent visible.
 discardConfig();let renders=0;
 renderNew=()=>{{renders++;state.jsonDraft=JSON.stringify({{...state.config,restart_target:state.formRestartTarget}});state.jsonBase=state.jsonDraft;}};
-api=async()=>({{config:{{targets:[{{name:'local',model:'b'}}],checks:['capacity'],restart_target:'local'}}}});
+api=async()=>({{config:{{targets:[{{name:'local',model:'b'}}],checks:['load'],restart_target:'local'}}}});
 await importConfig({{text:async()=>'{{"restart_target":"local"}}'}});
 assert.equal(renders,1);assert.equal(state.formMode,'cold-start');assert.equal(state.formRestartTarget,'local');
 assert.equal(state.config.restart_target,null);
 // Export and CLI use the current form snapshot, including shared baseline/execution settings.
-current={{config:{{targets:[{{name:'local',model:'current'}}],checks:['capacity'],restart_target:null}},baseline_id:'before',mode:'cold-start',restart_target:'local'}};
+current={{config:{{targets:[{{name:'local',model:'current'}}],checks:['load'],restart_target:null}},baseline_id:'before',mode:'cold-start',restart_target:'local'}};
 const requests=[];api=async(path,options)=>{{const body=JSON.parse(options.body);requests.push({{path,body}});return path==='/api/config/cli'?{{command:'giraffe cold-start --config -'}}:{{config:body}};}};
 await exportConfig();assert.equal(downloads.length,1);
 assert.equal(requests[0].path,'/api/config/draft');
@@ -926,7 +881,7 @@ await applyConfig();assert.equal(requests.at(-1).path,'/api/config/draft');
 assert.equal(state.config.targets[0].model,'');assert.equal(state.config.checks.length,0);
 await exportConfig();assert.equal(downloads.length,2);
 assert.equal(JSON.parse(await downloads[1].text()).targets[0].model,'');
-current.config.checks=['capacity'];state.configView='json';
+current.config.checks=['load'];state.configView='json';
 const beforeCopy=requests.length;await copyCli();
 assert.equal(requests.length,beforeCopy);assert.equal(state.configView,'form');
 assert.equal(form.elements.model.focused,true);
@@ -944,9 +899,9 @@ api=()=>new Promise(done=>resolve=done);
 const snapshot=validatedSnapshot();state.configRevision++;
 resolve({{config:current.config}});await assert.rejects(snapshot,/changed during validation/);
 // New-run keyboard tabs are scoped and never mutate the result tab selection.
-state.tab='baseline';state.configView='json';state.jsonDraft=state.jsonBase;
+runViewState.tab='baseline';state.configView='json';state.jsonDraft=state.jsonBase;
 listeners.keydown({{key:'Home',preventDefault(){{}},target:{{closest(q){{return q==='[data-config-tab]'?{{}}:null;}}}}}});
-assert.equal(state.configView,'form');assert.equal(state.tab,'baseline');
+assert.equal(state.configView,'form');assert.equal(runViewState.tab,'baseline');
 // The shared review action updates whichever configuration view is visible.
 state.configView='json';state.jsonDraft=state.jsonBase;
 form.elements.max_requests={{value:'1'}};
@@ -966,7 +921,7 @@ await listeners.click(budgetEvent);
 assert.equal(JSON.parse(nodes['#config-editor'].value).max_requests,16);
 assert.equal(state.jsonDraft,state.jsonBase);
 }})()
-`,context);
+`);
 """
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
@@ -984,13 +939,12 @@ def test_request_pack_import_preview_revision_guards_and_run_snapshot():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {positiveBoundErrors} from MODULE_PATH;
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={},listeners={};
 for(const id of ['request-pack-preview','config-error','start-run','form-error','request-pack-file'])nodes['#'+id]={hidden:true,innerHTML:'',textContent:'',click(){this.clicked=true;}};
 const form={elements:{request_source:{value:'builtin'}}};nodes['#new-run-form']=form;
-const context={assert,positiveBoundErrors,structuredClone,nodes,form,fetch:async()=>({ok:false,status:404,json:async()=>({detail:'Not Found'})}),document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},window:{addEventListener(){}},location:{hash:'#new'}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-await vm.runInNewContext(source+`
+const context={assert,structuredClone,nodes,form,fetch:async()=>({ok:false,status:404,json:async()=>({detail:'Not Found'})}),document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},window:{addEventListener(){}},location:{hash:'#new'}};
+await (await loadApp(context)).run(`
 state.bootstrap=BOOTSTRAP;
 (async()=>{
 const initial={request_source:'builtin',request_pack:null,targets:[{name:'local',model:''}],checks:[],traffic:{rates:[1]}};
@@ -1028,7 +982,7 @@ changeRequestSource('builtin');assert.equal(state.config.request_source,'builtin
 changeRequestSource('request_pack');assert.equal(state.config.request_source,'request_pack');assert.equal(state.config.checks.length,0);
 changeRequestSource('builtin',{remove:true});assert.equal(state.config.request_pack,null);assert.equal(state.config.checks.length,0);
 // Run uses the strict validated snapshot, then previews that same snapshot before sending.
-current={...initial,targets:[{name:'local',model:'model'}],checks:['capacity'],request_source:'request_pack',request_pack:pack};state.config=current;
+current={...initial,targets:[{name:'local',model:'model'}],checks:['load'],request_source:'request_pack',request_pack:pack};state.config=current;
 validateRunForm=()=>true;setActive=()=>{};const sent=[];
 state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,plan:{}};
 api=async(path,options)=>{const config=JSON.parse(options.body);sent.push({path,config});if(path==='/api/runs')return {id:'done'};return {config,request_pack_preview:preview};};
@@ -1044,26 +998,8 @@ assert(!sent.includes('/api/runs'));assert.match(nodes['#form-error'].textConten
 const rendered=renderPackResults({control_status:'fail',cases:[{case_id:'<unsafe>',quiet:{status:'fail',correct:0,scored:1,valid:1},stages:[{rate_rps:2,correct:0,scored:0,valid:0}]}]});
 assert.match(rendered,/&lt;unsafe&gt;/);assert.match(rendered,/insufficient evidence/);assert.match(rendered,/Quiet control/);
 
-// Service throughput and scored-subset goodput remain separate human-facing claims.
-const stage={rate_rps:2,status:'inconclusive',valid_throughput_rps:1.8,scored_subset_correct_goodput_rps:.7,goodput_rps:.7,all_cases_scored:false};
-const mixedPack={control_status:'inconclusive',all_cases_scored:false,cases:[]};
-let stageMarkup=renderTrafficStages([stage],mixedPack);
-assert.match(stageMarkup,/Valid throughput/);assert.match(stageMarkup,/Scored-subset correct goodput/);
-assert(stageMarkup.includes('1.8 req/s'));assert(stageMarkup.includes('0.7 req/s'));
-assert.doesNotMatch(stageMarkup,/Cohort goodput/);
-const failedQuiet={control_status:'fail',all_cases_scored:true,cases:[]};
-const capacity={id:'capacity',title:'Capacity',target:'local',status:'fail',required:true,metrics:{highest_acceptable_rate_rps:2,request_pack:failedQuiet,traffic_stages:[{...stage,status:'pass',all_cases_scored:true}]}};
-assert(keyMetric(capacity).includes('2 requests/s loaded · quiet failed'));
-const detail=renderCheck(capacity,{requests:[],manifest:{config:{}}});
-assert.match(detail,/Highest acceptable tested loaded rate · quiet failed/);
-assert.match(detail,/Loaded result · quiet failed/);
-assert(!detail.includes('Highest accepted arrival rate'));assert(!detail.includes('requests/s accepted'));
-assert(detail.includes('<th>Correct goodput</th>'));
-assert.doesNotMatch(detail,/class="status pass"/);
-const builtin=renderTrafficStages([{...stage,status:'pass'}]);
-assert.match(builtin,/Cohort goodput/);assert.doesNotMatch(builtin,/Scored-subset correct goodput/);
 // Preview has one warming explanation and names only the pack subtotal.
-state.config=current;state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:current,data:{...preview,active:true,consumers:['capacity'],planned_requests_per_target:12,warnings:['Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.','Other selected checks consume additional shared request and time budget.']}};
+state.config=current;state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:current,data:{...preview,active:true,consumers:['load'],planned_requests_per_target:12,warnings:['Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.','Other selected checks consume additional shared request and time budget.']}};
 renderRequestPreview();const previewMarkup=nodes['#request-pack-preview'].innerHTML;
 assert.match(previewMarkup,/Pack requests per target: 12/);
 assert.doesNotMatch(previewMarkup,/Known selected-check subtotal/);
@@ -1071,7 +1007,7 @@ assert.equal((previewMarkup.match(/warmed workload/g)||[]).length,1);
 assert.match(previewMarkup,/Other selected checks/);
 
 })()
-`,context);
+`);
 """.replace("MODULE_PATH", json.dumps((static / "form-config.mjs").as_uri())).replace("BOOTSTRAP", json.dumps(capabilities())).replace("APP_PATH", json.dumps(str(static / "app.js")))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
@@ -1159,6 +1095,7 @@ assert.equal(requests.length,0);
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {configureJudging} from FORM_PATH;
 const config={request_source:'request_pack',request_pack:{version:1,cases:[{fixture_id:'refund',scorer:'judge',expected:'30 days',rubric:'Preserve eligibility',messages:[{role:'user',content:'Refund?'}]}]},judging:{judges:[{name:'reviewer',url:'http://localhost:9000/v1',model:'judge-model',api_key_env:null,headers_env:{'X-Auth':'JUDGE_HEADER'}}],concurrency:2,request_timeout_seconds:30,max_duration_seconds:300,max_output_tokens:256,proxy:'http://localhost:3128',ca_bundle:'/cert.pem'}};
 const values=new FormData();
@@ -1176,9 +1113,8 @@ values.set('judging_concurrency','bad');assert.throws(()=>configureJudging(confi
 assert.equal(configureJudging(config,values,{allowInvalid:true}).judging.concurrency,'bad');
 const nodes={'#main':{innerHTML:''},'#request-pack-preview':{innerHTML:''},'#config-error':{hidden:true},'#request-dialog':{innerHTML:'',showModal(){this.shown=true;}}};
 const context={assert,structuredClone,nodes,config,draft,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},location:{hash:'#new'}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
 context.bootstrap=BOOTSTRAP;
-vm.runInNewContext(source+`
+(await loadApp(context)).run(`
 state.bootstrap=bootstrap;
 state.config=draft;state.jsonDraft=state.jsonBase='synced';
 let markup=renderJudging(draft);assert.match(markup,/AI evaluator/);assert.match(markup,/judge_0_model/);assert.match(markup,/Evaluation limits/);assert.match(markup,/configured evaluators/);
@@ -1197,7 +1133,7 @@ openRequest('r');assert(nodes['#request-dialog'].shown);assert.match(nodes['#req
 state.detail={id:'run',state:'running',config:{targets:[{name:'target',model:'m'}],judging:config.judging,max_requests:50},progress:{event:'judging_progress',attempted:20,completed:20,judge_calls_total:40,judge_calls_completed:7,elapsed_seconds:10},events:[]};
 renderLive();markup=nodes['#main'].innerHTML;assert.match(markup,/Evaluating answers/);assert.match(markup,/Target traffic finished/);assert.match(markup,/Evaluation calls/);assert.match(markup,/7.*40/s);assert.match(markup,/data-action="stop"/);assert(!markup.includes('Measuring the configured endpoint'));
 state.detail.progress={event:'request_finished',attempted:20,completed:19};renderLive();assert(nodes['#main'].innerHTML.includes('<h1>Running</h1>'));assert(nodes['#main'].innerHTML.includes('One spot per test. Select a spot for its requests and results.'));
-`,context);
+`);
 """.replace("APP_PATH", json.dumps(str(static / "app.js"))).replace(
         "FORM_PATH", json.dumps((static / "form-config.mjs").as_uri()))
     script=script.replace("BOOTSTRAP", json.dumps(capabilities()))
@@ -1217,7 +1153,8 @@ def test_dataset_editor_preserves_canonical_cases_and_stages_imports():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {datasetCaseFromValues,changeDatasetScorer,limitValue} from FORM_PATH;
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
+import {datasetCaseFromValues,changeDatasetScorer} from FORM_PATH;
 const original={fixture_id:'conversation',messages:[{role:'system',content:'Return JSON'},{role:'user',content:'Nothing'}],scorer:'json',schema:{type:'null'},expected:null,weight:2,max_tokens:null,options:{temperature:0,response_format:{type:'json_object'}}};
 const values=new FormData();
 values.set('example_id','conversation');values.set('message_count','2');
@@ -1239,9 +1176,8 @@ nodes['#dataset-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},c
 nodes['#new-run-form']={elements:{request_source:{value:'builtin'}}};
 nodes['#dataset-import-form']={elements:{input_field:{value:'question'},expected_field:{value:'answer'},import_scorer:{value:'judge'}}};
 nodes['#dataset-try-form']={elements:{try_target:{value:'secondary'},save_try_output:{checked:true}}};
-const context={assert,structuredClone,nodes,listeners,datasetCaseFromValues,changeDatasetScorer,limitValue,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},window:{addEventListener(){}},location:{hash:'#new'}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-await vm.runInNewContext(source+`
+const context={assert,structuredClone,nodes,listeners,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},window:{addEventListener(){}},location:{hash:'#new'}};
+await (await loadApp(context)).run(`
 (async()=>{
 state.bootstrap=BOOTSTRAP;
 const initial={request_source:'builtin',request_pack:null,targets:[{name:'local',model:''},{name:'secondary',model:'m'}],checks:[],retention:'failures',max_requests:99,traffic:{rates:[1]}};
@@ -1309,7 +1245,7 @@ assert.equal(trial[1].body.config.retention,'none');assert.equal(state.config.re
 // Removing the last row preserves My dataset as an empty draft.
 state.active=null;api=async(path,options)=>({config:JSON.parse(options.body)});await removeExample(0);assert.equal(state.config.request_source,'request_pack');assert.equal(state.config.request_pack,null);assert.equal(state.config.targets[0].model,'');
 })()
-`,context);
+`);
 """.replace("APP_PATH", json.dumps(str(static / "app.js"))).replace(
         "FORM_PATH", json.dumps((static / "form-config.mjs").as_uri()))
     script = script.replace("BOOTSTRAP", json.dumps(capabilities()))
@@ -1327,6 +1263,7 @@ def test_scorer_conversion_sample_and_request_evidence():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {convertExpectedAnswer,datasetCaseFromValues} from FORM_PATH;
 assert.equal(convertExpectedAnswer('"Paris"','json','text'),'Paris');
 assert.equal(convertExpectedAnswer('Paris','text','json'),'"Paris"');
@@ -1339,9 +1276,8 @@ assert.throws(()=>convertExpectedAnswer('{broken','json','text'),/Fix the JSON r
 const nodes={};
 for(const id of ['example-expected-label','example-rubric-label','example-schema-label','example-expected-hint','dataset-error'])nodes['#'+id]={hidden:false,textContent:''};
 nodes['#dataset-example-form']={elements:{example_scorer:{value:'json'},example_expected:{value:'"Paris"'}}};
-const context={assert,nodes,structuredClone,convertExpectedAnswer,datasetCaseFromValues,FormData,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-await vm.runInNewContext(source+`
+const context={assert,nodes,structuredClone,FormData,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
+await (await loadApp(context)).run(`
 (async()=>{
 const form=nodes['#dataset-example-form'];
 state.datasetEditor={expectedFormat:'json',scorer:'json'};
@@ -1371,7 +1307,7 @@ const old={manifest:{config:{request_source:'request_pack',request_pack:{cases:[
 assert.match(renderEvaluationEvidence({fixture_id:'pack:city'},old),/Paris/);
 assert.match(renderEvaluationEvidence({fixture_id:'missing'},old),/not saved/);
 })()
-`,context);
+`);
 '''.replace("FORM_PATH", json.dumps((static / "form-config.mjs").as_uri())).replace(
         "APP_PATH", json.dumps(str(static / "app.js")))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
@@ -1390,6 +1326,7 @@ def test_dataset_readiness_and_contextual_controls():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={
   '#form-error':{hidden:true},'#start-run':{},
   '[data-action="manage-questions"]':{focus(){this.focused=true;}},
@@ -1398,9 +1335,8 @@ const nodes={
 const context={assert,nodes,structuredClone,
   document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},
   window:{addEventListener(){}},location:{hash:'#new'}};
-const source=fs.readFileSync(APP_PATH,'utf8').replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
 context.bootstrap=BOOTSTRAP;
-await vm.runInNewContext(source+`
+await (await loadApp(context)).run(`
 (async()=>{
 state.bootstrap=bootstrap;
 state.config={request_source:'request_pack',checks:['correctness','recovery'],request_pack:null};
@@ -1431,7 +1367,7 @@ assert(markup.includes('dataset-bulk-scorer'));
 state.config.request_pack.cases[0].scorer='exact';markup=renderAnswerChecks(state.config);
 assert(!markup.includes('judge_count'));assert(markup.includes('Not needed'));assert(markup.includes('Configure evaluator'));
 })()
-`,context);
+`);
 """.replace("APP_PATH", json.dumps(str(app)))
     script=script.replace("BOOTSTRAP", json.dumps(capabilities()))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
@@ -1446,7 +1382,6 @@ def test_cancellation_ui_renders_independent_verdicts(server_status, answer_stat
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser rendering")
-    app = Path(__file__).parents[1] / "src/giraffe/static/app.js"
     outcomes = {
         "server_stopped": {"title": "Cancellation — verify server stopped", "status": server_status,
                            "summary": "Native evidence only", "verified": 3, "attempted": 3},
@@ -1457,9 +1392,9 @@ def test_cancellation_ui_renders_independent_verdicts(server_status, answer_stat
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const source=fs.readFileSync({json.dumps(str(app))},'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-vm.runInNewContext(source+`
+const {{loadApp}}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const context={{assert,structuredClone,document:{{addEventListener(){{}}}},window:{{addEventListener(){{}}}}}};
+(await loadApp(context)).run(`
 const outcomes={json.dumps(outcomes)};
 const check={{id:'cancellation',title:'Limits and cancellation',status:'fail',required:true,
   target:'local',metrics:{{cancellation_results:outcomes}},evidence_ids:[]}};
@@ -1474,7 +1409,7 @@ assert.ok(sections[1].includes('class="status '+outcomes.answer.status+'"'));
 assert.ok(keyMetric(check).includes('Server stopped:'));
 assert.ok(keyMetric(check).includes('Answer:'));
 assert.match(renderCancellationResults({{}}),/older report/);
-`,{{assert,structuredClone,document:{{addEventListener(){{}}}},window:{{addEventListener(){{}}}}}});
+`);
 """
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

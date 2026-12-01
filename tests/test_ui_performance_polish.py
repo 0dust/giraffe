@@ -21,9 +21,9 @@ assert.deepEqual(performanceIntegerTicks(0,1,4),[0,1]);
 def test_resize_observer_reflows_chart_geometry_without_changing_data(performance):
     render_assertions(performance, r"""
 const before=JSON.stringify(summary.metrics);
-performanceChartWidths.set('size',330);draw();
+runViewState.performanceChartWidths.set('size',330);draw();
 const svg=$('[data-performance-chart="size"]');assert.equal(svg.getAttribute('viewBox'),'0 0 330 292');
-const chart=performanceCharts.get('size');assert.equal(chart.width,330);
+const chart=runViewState.performanceCharts.get('size');assert.equal(chart.width,330);
 svg.getBoundingClientRect=()=>({left:0,width:330});
 handlePerformancePointer({target:svg,clientX:chart.right,clientY:150});
 assert.match($('#performance-inspection-size').textContent,/SYNTHETIC-1000/);
@@ -33,7 +33,7 @@ ResizeObserver=class{constructor(fn){callback=fn;}observe(node){observed.push(no
 state.reportRouteActive=true;
 observePerformanceCharts();assert(observed.includes(svg));
 let rendered=0;renderDetail=()=>{rendered++;};
-callback([{target:svg,contentRect:{width:390}}]);assert.equal(performanceChartWidths.get('size'),390);assert.equal(rendered,1);
+callback([{target:svg,contentRect:{width:390}}]);assert.equal(runViewState.performanceChartWidths.get('size'),390);assert.equal(rendered,1);
 state.reportRouteActive=false;
 callback([{target:svg,contentRect:{width:400}}]);assert.equal(rendered,1,'pending resize must not reopen a report after navigation');
 """)
@@ -81,7 +81,7 @@ def test_narrow_toolbar_is_in_normal_flow_and_chart_text_remains_readable():
     rules=list(stylesheet_rules(css))
     assert any('.report-toolbar' in selector and row.get('position')=='static' and any('max-width:640px' in parent.replace(' ','') for parent in parents) for selector,row,parents in rules)
     assert any('.performance-chart text' in selector and '11px' in row.get('font','') for selector,row,parents in rules)
-    assert 'ResizeObserver' in (Path(__file__).parents[1]/'src/giraffe/static/app.js').read_text()
+    assert 'ResizeObserver' in (Path(__file__).parents[1]/'src/giraffe/static/run-view.mjs').read_text()
 
 
 def test_measurement_groups_readable_workload_names_and_describes_full_schedule():
@@ -99,5 +99,5 @@ assert.match(select.textContent,/Stage C4.*80 requests/);
 assert.match(select.textContent,/Drain/);
 assert.doesNotMatch(select.textContent,/synthetic_stage_|cohort|check=load/);
 assert.match($('.performance-window-description').textContent,/Full request window.*1,000 requests.*six changing concurrency stages/);
-assert.equal(performanceCharts.get('timing').rows.length,1000);
+assert.equal(runViewState.performanceCharts.get('timing').rows.length,1000);
 """)

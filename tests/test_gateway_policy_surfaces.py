@@ -45,7 +45,7 @@ for(const [scope,prefix] of [['results','results'],['performance','performance-c
  for(const details of article.querySelectorAll('details:not([open])'))details.parentNode.removeChild(details);
  assert.equal(article.textContent.split(row.reason.trim()).length-1,1);
 }
-state.comparisonCheck='gateway_attribution';
+runViewState.comparisonCheck='gateway_attribution';
 const filtered=renderComparison(result);
 assert.match(filtered,/id="results-gateway-policy-outcomes"/);
 assert.match(filtered,/No measurements match these filters/);
@@ -130,7 +130,6 @@ async def test_baseline_preserves_current_inconclusive_policy_reason(monkeypatch
 async def test_baseline_counts_one_policy_failure_and_keeps_each_identity_outcome(monkeypatch):
     import json
 
-    from giraffe.reporting import _baseline_table_html
     from tests.test_ux_catalogue import browser_logic
 
     with monkeypatch.context() as context:
@@ -153,11 +152,6 @@ async def test_baseline_counts_one_policy_failure_and_keeps_each_identity_outcom
     assert [user["admitted"] for user in row["baseline_outcomes"]] == [2, 8]
     assert [user["admitted"] for user in row["current_outcomes"]] == [3, 8]
 
-    html = _baseline_table_html(comparison)
-    assert html.count(">Policy acceptance<") == 1
-    assert "limited · 2 admitted · 3 rejected" in html
-    assert "limited · 3 admitted · 2 rejected" in html
-    assert html.count("peer · 8 admitted · 0 rejected") == 2
 
     browser_logic("const rows=" + json.dumps([row]) + """
 const html=comparisonTable(rows);

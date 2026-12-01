@@ -6,18 +6,15 @@ import threading
 import pytest
 
 from giraffe import resources, runner, states
+from tests.clock_helpers import patch_clock
 from tests.test_runner import client as client, config
 
 
 @pytest.mark.parametrize("judging_pending", [False, True])
-@pytest.mark.parametrize("check", ["correctness", "capacity", "load", "serving", "gpu"])
+@pytest.mark.parametrize("check", ["correctness", "load", "serving", "gpu"])
 def test_finish_checks_pending_view(monkeypatch, judging_pending, check):
     cfg = config(unresponsive_after_failures=0)
-    # Exercise the internal legacy capacity name without config normalization to load.
     cfg.checks = [check]
-    if check == "capacity":
-        monkeypatch.setattr("giraffe.conditions.planned_conditions", lambda _: [])
-        monkeypatch.setattr("giraffe.planning.request_plan", lambda _: {"rows": []})
     cfg.targets.append(cfg.targets[0].model_copy(update={"name": "second"}))
     run = runner._Run(cfg, None, None)
     run.judging_pending = judging_pending
@@ -31,7 +28,7 @@ def test_finish_checks_pending_view(monkeypatch, judging_pending, check):
 
     for _ in range(2):
         run.finish_checks("service", [check])
-        if judging_pending and check in {"correctness", "capacity", "load"}:
+        if judging_pending and check in {"correctness", "load"}:
             expected["service", check] = "judging"
         else:
             expected.pop(("service", check), None)
@@ -108,7 +105,7 @@ def test_watchdog_retires_when_last_ordinary_inference_finishes(
     run = runner._Run(cfg, events.append, None)
     run.judging_pending = judging_pending
     now = run.start + .5
-    monkeypatch.setattr(runner.time, "monotonic", lambda: now)
+    patch_clock(monkeypatch, monotonic=lambda: now)
     run.endpoint_health["service"].update(first_attempt_seconds=0, consecutive_failures=1)
     run.finish_checks("service", ["serving"])
     assert not run._retired_endpoint_watchdogs

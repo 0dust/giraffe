@@ -147,7 +147,6 @@ async def test_core_builders_place_their_own_request_settings_on_every_spec(chec
         options['concurrency'] = 1
     config = RunConfig(targets=[TARGET], checks=[check], samples=2, max_requests=40,
                        request_timeout_seconds=.02, max_output_tokens=4,
-                       traffic={'rates': [1], 'duration_seconds': .01},
                        test_options={check: options})
     await runner.run_suite(config)
     owned = [spec for spec in specs if spec.scenario not in {'initial', 'readiness'}

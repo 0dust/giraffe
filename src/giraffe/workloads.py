@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import random
-import time
 import uuid
 from collections import Counter
 
+from giraffe import clock
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import corpus_width, refill, sample_count
+from giraffe.request_outcome import request_outcome
+from giraffe.states import REQUEST_OUTCOME_ERRORS
 from giraffe.overlap import NEEDS_STREAM, evidenced_overlap, scheduling_delay_windows
 from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, CheckResult, RequestSpec, ToolExpectation
 from giraffe.tool_checks import default_tool_fixture, is_discovery_rejection, resolved_tool_fixtures, resolved_tool_modes
@@ -109,12 +111,6 @@ def label_context(chars, prefix="", *, instruction_chars=CONTEXT_TEMPLATE_RESERV
 def label_prompt(chars, prefix=""):
     return prefix + label_context(chars, prefix, instruction_chars=len(LABEL_INSTRUCTION)) + LABEL_INSTRUCTION
 
-
-
-async def arrivals(run, target, client, fixtures=None):
-    """Compatibility import; legacy configs are migrated to the unified check."""
-    from giraffe.load_test import execute
-    return await execute(run, target, client)
 
 
 def prefix_admitted(input_chars, max_tokens, context_limit):
@@ -296,7 +292,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
             "input_tokens": None, "output_tokens": settings.max_tokens}
         budget = sampled["output_tokens"]
         delay = sampled["think_time_seconds"]
-        due = time.monotonic() + delay
+        due = clock.monotonic() + delay
         if not run.allowed(target.name):
             item["stop_reason"] = run.reason or "target request budget reached"
             run.unfinished[target.name].add(check)
@@ -307,7 +303,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
                 break
         else:
             await asyncio.sleep(
-                max(0, min(due - time.monotonic(), run.deadline - time.monotonic()))
+                max(0, min(due - clock.monotonic(), run.deadline - clock.monotonic()))
             )
         if not run.allowed(target.name):
             item["stop_reason"] = run.reason or "request budget reached during turn pause"
@@ -591,7 +587,7 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
                              "gateway_policy"} and not run.allowed(target.name):
                 run.unfinished[target.name].update(selected)
                 continue
-            if field in {"arrivals", "consistency"}:
+            if field == "consistency":
                 await callback(run, target, client, fixtures)
             else:
                 await callback(run, target, client)
@@ -623,8 +619,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             from giraffe.multi_user import result as user_result
             result_value = user_result(run, target)
             result.append(result_value)
-            continue
-        if check in {"concurrency", "token_stress"}:
             continue
         if check not in selected:
             continue
@@ -738,17 +732,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 ),
                 "interpretation": "First observed use is not proof of an empty cache; timing alone does not establish reuse.",
             }
-        if check == "arrivals":
-            metrics["schedule"] = run.observations[target.name].get("arrivals", {})
-            if (metrics["schedule"].get("unissued") or metrics["schedule"].get("delayed")
-                    or metrics["schedule"].get("incomplete")):
-                status, summary = (
-                    "inconclusive",
-                    "Scheduled traffic was delayed, unissued or cancelled before completion; "
-                    "configured arrival rate is not established.",
-                )
-            elif not configured_metrics(config.limits, check):
-                status, summary = "inconclusive", "Arrivals observed; no acceptance limit configured."
         if check == "sessions":
             metrics["sessions"] = run.observations[target.name].get("sessions")
             from .session_metrics import performance
@@ -824,7 +807,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 else "rejected or unverified; see request outcomes"
             )
             if any(not is_discovery_rejection(r) and
-                   (r.score is False or (not r.valid or r.status != "completed") and not reasoning_budget(r)) for r in auto) or any(
+                   (r.score is False or request_outcome(r) in REQUEST_OUTCOME_ERRORS) for r in auto) or any(
                        session["status"] == "fail" for session in conversations):
                 status, summary = (
                     "fail",
@@ -883,7 +866,8 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
         prefix_rejected_ids = {r.id for r in prefix_rejected}
         if check == "prefix":
             metrics["context_rejections"] = len(prefix_rejected)
-        budget_records = [r for r in assessed if check in {"prefix", "sessions", "tools"} and reasoning_budget(r)]
+        budget_records = [r for r in assessed if check in {"prefix", "sessions", "tools"}
+                          and request_outcome(r) == "budget_exhausted"]
         if check in {"prefix", "sessions", "tools"}:
             metrics["reasoning_budget_unscored"] = len(budget_records)
         successful = assessed_stats["completed"] + (len(budget_records) if check == "prefix" else 0)
@@ -894,7 +878,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
              r.logprob_evidence.status == "rejected" and config.consistency.logprobs and
              config.consistency.logprobs.support == "discover")
             or (r.tool_conversation and r.tool_conversation["status"] == "inconclusive")
-            or (check in {"prefix", "sessions", "tools"} and reasoning_budget(r))
             or r.id in prefix_rejected_ids
         )])["error_rate"]
         if budget_records or prefix_rejected:

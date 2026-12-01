@@ -22,15 +22,15 @@ def test_ram_limit_field_is_required_nonnegative_and_keeps_zero_and_blank_values
     assert '0 turns off the memory limit.' in html
     assert not Markup(html).named('max_memory_mb_enabled')
     run_render_checks(r"""
-state.bootstrap={...state.bootstrap,limits_schema:{properties:{min_samples:{minimum:1}}},checks:[],config:{traffic:{}},session_workloads:{defaults:{}}};
+state.bootstrap={...state.bootstrap,limits_schema:{properties:{min_samples:{minimum:1}}},config:{traffic:{}},session_workloads:{defaults:{}}};
 const config={targets:[{name:'local',model:'test',url:'http://localhost/v1'}],checks:[],limits:{max_error_rate:0,min_correctness:1,min_samples:1},max_requests:10,max_duration_seconds:30,concurrency:2,max_memory_mb:0};
 assert.equal(settingDestination('max_memory_mb').name,'max_memory_mb');
 assert.equal(settingDestination('max_memory_mb').label,'Maximum memory');
 state.config=config;
-const values=new Map([['url','http://localhost/v1'],['model','test'],['name','local'],['max_memory_mb','0']]);
-FormData=class {constructor(){} get(key){return values.get(key) ?? null;} has(key){return values.has(key);} set(key,value){values.set(key,value);}};
+const values=new Map([['url','http://localhost/v1'],['model','test'],['name','local'],['max_memory_mb','0'],['check','access']]);
+FormData=class {constructor(){} get(key){return values.get(key) ?? null;} getAll(key){return values.has(key)?[values.get(key)]:[];} has(key){return values.has(key);} set(key,value){values.set(key,value);}};
 nodes['#new-run-form']={elements:{metrics_url:{value:''}},querySelectorAll:()=>[]};
-configureTests=(c)=>c;configureConcurrentLoad=(c)=>c;configureJudging=(c)=>c;configureProfiles=(c)=>c;configureSessions=(c)=>c;concurrentFormDefaults=()=>({});
+
 let payload=readForm();assert.equal(payload.config.max_memory_mb,0);assert.equal(portableConfig(payload).max_memory_mb,0);
 values.set('max_memory_mb','512');payload=readForm();assert.equal(payload.config.max_memory_mb,512);
 values.set('max_memory_mb','');assert.throws(()=>readForm(),/Enter.*value/);payload=readForm(true);assert.equal(payload.config.max_memory_mb,'');

@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -6,11 +5,12 @@ import pytest
 from giraffe.client import LLMClient
 from giraffe.models import RunConfig, Target
 from tests.test_client import setup_client, spec
+from tests.clock_helpers import patch_clock
 
 
 async def test_readiness_deadline_at_zero_is_expired(monkeypatch):
     client, _, calls = setup_client(monkeypatch)
-    monkeypatch.setattr("giraffe.client.time", SimpleNamespace(monotonic=lambda: 10.0))
+    patch_clock(monkeypatch, monotonic=lambda: 10.0)
 
     async with client:
         ready = await client.ready(deadline=10.0)

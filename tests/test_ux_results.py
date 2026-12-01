@@ -12,7 +12,7 @@ from giraffe.capabilities import capabilities
 
 
 def run_render_checks(
-    assertions: str, *, dom: bool = False, timeout_seconds: int = 60, strict: bool = False
+    assertions: str, *, dom: bool = False, timeout_seconds: int = 60
 ) -> None:
     node = shutil.which("node")
     if not node:
@@ -22,17 +22,15 @@ def run_render_checks(
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from FORM_PATH;
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {browserDOM} from DOM_PATH;
 const bootstrap=BOOTSTRAP;
 const nodes={'#main':{innerHTML:''},'#run-filter':{value:'all'}},listeners={},warnings=[];
-const context={assert,structuredClone,...formConfig,bootstrap,nodes,listeners,warnings,console:{warn:(...args)=>warnings.push(args)},
+const context={assert,structuredClone,bootstrap,nodes,listeners,warnings,console:{warn:(...args)=>warnings.push(args)},
   document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},
   window:{addEventListener(kind,fn){listeners['window:'+kind]=fn;}}};
 if(USE_DOM){context.document=browserDOM(listeners);context.location={hash:'#runs/live'};context.setTimeout=()=>{};context.clearTimeout=()=>{};context.window.innerWidth=1280;context.window.innerHeight=800;context.window.matchMedia=()=>({matches:false});nodes['#main']=context.document.querySelector('#main');}
-const source=fs.readFileSync(APP_PATH,'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-vm.runInNewContext((STRICT_MODE ? "'use strict';" : '')+source+`
+await (await loadApp(context)).run(`
 state.bootstrap=bootstrap;
 function requestCounts(values={}) {
   return {available:true,complete:true,sent:0,budget_counted:0,budget_counted_unsent:0,
@@ -50,10 +48,10 @@ function report(checks,extra={}) {
 }
 function detail(value,extra={}) {
   state.detail={id:'saved-run',state:'completed',report:value,...extra};
-  state.tab='checks';state.selectedCheck=null;renderDetail();return nodes['#main'].innerHTML;
+  runViewState.tab='checks';runViewState.selectedCheck=null;renderDetail();return nodes['#main'].innerHTML;
 }
-`+ASSERTIONS,context);
-""".replace("DOM_PATH", json.dumps((Path(__file__).parent / "ui_dom.mjs").as_uri())).replace("USE_DOM", "true" if dom else "false").replace("STRICT_MODE", "true" if strict else "false").replace("APP_PATH", json.dumps(str(app))).replace(
+`+ASSERTIONS);
+""".replace("DOM_PATH", json.dumps((Path(__file__).parent / "ui_dom.mjs").as_uri())).replace("USE_DOM", "true" if dom else "false").replace("APP_PATH", json.dumps(str(app))).replace(
         "ASSERTIONS", json.dumps(assertions)
     ).replace("BOOTSTRAP", json.dumps(capabilities())).replace("FORM_PATH", json.dumps(app.with_name("form-config.mjs").as_uri()))
     result = subprocess.run(
@@ -375,15 +373,15 @@ assert.match(disclosure,/Not selected: JSON correctness/);
 assert.doesNotMatch(html,/data-check="local:json"/);
 assert.match(html,/Server did not expose &lt;tools&gt;/);
 assert.doesNotMatch(disclosure,/data-check="local:access"|data-check="local:correctness"/);
-state.selectedCheck='local:tools';html=renderChecks(value);
+runViewState.selectedCheck='local:tools';html=renderChecks(value);
 assert.match(html,/This check was skipped/);
-state.selectedCheck='local:json';html=renderChecks(value);
+runViewState.selectedCheck='local:json';html=renderChecks(value);
 assert.doesNotMatch(html,/data-check="local:json"/);
 const allSkipped=report([check('json','skipped',{summary:'Not selected for this run.'})],{overall:'skipped'});
 html=detail(allSkipped);
 assert.match(html,/<h1>No checks ran<\/h1>/);
 assert.match(html,/<details class="checks-not-selected">/);
-assert.equal(state.selectedCheck,null);
+assert.equal(runViewState.selectedCheck,null);
 const selectedSkipped=report([check('access','pass'),check('tools','skipped',{
   summary:'The server did not expose <tools>.'})]);
 selectedSkipped.manifest.config.checks.push('tools');
@@ -436,10 +434,10 @@ assert.match(html,/data-comparison-group="context"/);assert.match(html,/Context 
 assert.match(html,/Regression detected/);assert.match(html,/Change/);assert.match(html,/125 ms/);assert.match(html,/n=6/);
 assert.match(html,/Question &lt;one&gt;/);assert.doesNotMatch(html,/<one>|<upgrade>|<gpu>/);
 assert.doesNotMatch(html,/<details class="comparison-check-group"[^>]* open/);
-state.comparisonFilter='all';html=renderComparison(value);
+runViewState.comparisonFilter='all';html=renderComparison(value);
 assert.equal((html.match(/data-comparison-group=/g)||[]).length,2);
 assert.equal((html.match(/data-metric=/g)||[]).length,3); // All measured differences are visible by default.
-state.comparisonFilter='with_warnings';state.comparisonCheck='correctness';html=renderComparison(value);
+runViewState.comparisonFilter='with_warnings';runViewState.comparisonCheck='correctness';html=renderComparison(value);
 assert.match(html,/No measurements match/);
 assert.equal(JSON.stringify(value),original);
 """)
@@ -470,7 +468,7 @@ assert.equal((html.match(/data-comparison-group="load"/g)||[]).length,3,'same te
 assert(resultsSections().some(([id,label,parent])=>id==='load-acceptance'&&label==='Tested load acceptance'&&parent==='comparison'));
 assert.match(renderResultsJump(),/value="load-acceptance"/);
 assert.match(html,/class="metric-table load-acceptance-table" tabindex="0" role="region"/);
-state.comparisonFilter='without_warnings';html=renderComparison(value);
+runViewState.comparisonFilter='without_warnings';html=renderComparison(value);
 assert.match(html,/Newly accepted/);assert.doesNotMatch(html,/data-metric="latency_ms"/);
 assert.equal(JSON.stringify(value),original);
 const fallback=comparisonOutputs({comparisons:[{...rows[0],output_work:{baseline:{reported_output_tokens_p50:10,reported_token_samples:6},current:{reported_output_tokens_p50:12,reported_token_samples:8}}}]});
@@ -535,12 +533,12 @@ for(const [id,bad,failed,good] of [['correctness','correct-bad','correct-timeout
 def test_checks_without_request_evidence_show_explanation_and_measurements():
     run_render_checks(r"""
 const value=report([check('first_output','blocked',{summary:'Endpoint &lt;local&gt; did not become ready.',metrics:{attempted:3,completed:0,failed:2,timed_out:1,first_output_p95_ms:321}}),check('generation','inconclusive',{summary:'No measurable generation samples.',metrics:{attempted:2,completed:0,generation_rate_samples:0}})],{overall:'inconclusive'});
-state.selectedCheck='local:first_output';state.detail={report:value};
+runViewState.selectedCheck='local:first_output';state.detail={report:value};
 let html=renderChecks(value);
 assert.match(html,/Endpoint &amp;lt;local&amp;gt; did not become ready/);
 assert.match(html,/321 ms/);assert.match(html,/2 failed · 1 timed out/);
 assert.match(html,/No request evidence was recorded for this check/);
-state.selectedCheck='local:generation';html=renderChecks(value);
+runViewState.selectedCheck='local:generation';html=renderChecks(value);
 assert.match(html,/No measurable generation samples/);assert.match(html,/0 measured samples/);
 assert.match(html,/No request evidence was recorded for this check/);
 """)
@@ -555,11 +553,11 @@ assert.equal($('#tab-performance').getAttribute('tabindex'),'-1');
 let prevented=0;
 const key=key=>listeners.keydown({target:document.activeElement,key,preventDefault(){prevented++;}});
 $('#tab-performance').focus({preventScroll:true});key('ArrowRight');
-assert.equal(reportView.tab,'results');assert.equal(document.activeElement,$('#tab-results'));
+assert.equal(runViewState.reportView.tab,'results');assert.equal(document.activeElement,$('#tab-results'));
 assert.equal($('#tab-results').getAttribute('aria-selected'),'true');
 assert.equal($('#tab-performance').getAttribute('tabindex'),'-1');
-key('Home');assert.equal(reportView.tab,'results');
-key('ArrowLeft');assert.equal(reportView.tab,'performance');
+key('Home');assert.equal(runViewState.reportView.tab,'results');
+key('ArrowLeft');assert.equal(runViewState.reportView.tab,'performance');
 assert.equal(prevented,3);assert.equal($$('[role="tab"][tabindex="0"]').length,1);
 """, dom=True)
 
@@ -686,15 +684,15 @@ const row=(metric,status,warnings=[])=>({check:'load',scenario:'same',metric,sta
 const value=report([],{baseline:{targets:[{target:'local',comparisons:[
   row('latency_ms','fail'),row('first_output_ms','pass',[{message:'Partial timing evidence'}]),
   row('correctness_rate','inconclusive')],observed_outputs:[{...row('output_tokens',null),descriptive:true}]}]}});
-state.detail={report:value};state.comparisonFilter='with_warnings';
+state.detail={report:value};runViewState.comparisonFilter='with_warnings';
 let html=renderComparison(value);
 assert.match(html,/data-metric="first_output_ms"/);assert.match(html,/data-metric="correctness_rate"/);
 assert.doesNotMatch(html,/data-metric="latency_ms"|data-metric="output_tokens"/);
-state.comparisonFilter='without_warnings';html=renderComparison(value);
+runViewState.comparisonFilter='without_warnings';html=renderComparison(value);
 assert.match(html,/data-metric="latency_ms"/);assert.match(html,/Regression detected/);
 assert.match(html,/data-metric="output_tokens"/);
 assert.doesNotMatch(html,/data-metric="first_output_ms"|data-metric="correctness_rate"/);
-state.comparisonFilter='all';html=renderComparison(value);
+runViewState.comparisonFilter='all';html=renderComparison(value);
 assert.equal((html.match(/data-metric=/g)||[]).length,4);
 """)
 
@@ -723,7 +721,7 @@ const target={target:'GPU <blue>',comparisons:[{check:'serving',scenario:'warm',
   telemetry:{baseline:{kind:'before-telemetry'},current:{kind:'after-telemetry'}}};
 const value=report([],{baseline:{targets:[target]}});
 for(const filter of ['all','with_warnings','without_warnings']){
-  state.comparisonFilter=filter;state.comparisonCheck='correctness';
+  runViewState.comparisonFilter=filter;runViewState.comparisonCheck='correctness';
   const html=renderComparison(value);
   assert.match(html,/Deployment and comparison details/);
   assert.match(html,/GPU &lt;blue&gt;/);assert.doesNotMatch(html,/<blue>/);
@@ -732,32 +730,6 @@ for(const filter of ['all','with_warnings','without_warnings']){
 }
 target.configuration_diff={unknown_baseline:true,unknown_fields:['runtime.version']};
 assert.match(renderComparison(value),/Causality unverified/);
-""")
-
-
-def test_traffic_only_comparison_preserves_accepted_rate_goodput_and_stage_loss():
-    run_render_checks(r"""
-const value=report([],{baseline:{targets:[{target:'arrival <gpu>',comparisons:[],traffic_capacity:{
-  status:'fail',reason:'Previously accepted arrival rate was lost.',
-  baseline_highest_acceptable_rate_rps:50,current_highest_acceptable_rate_rps:10,
-  delta_rps:-40,change_percent:-80,stages:[{rate_rps:50,status:'fail',
-    baseline:{goodput_rps:49},current:{goodput_rps:8},
-    reason:'This previously acceptable arrival stage now fails its configured criteria.'}]
-}}]}});
-state.detail={report:value};
-for(const filter of ['all','with_warnings','without_warnings']){
-  state.comparisonFilter=filter;
-  const html=renderComparison(value);
-  assert.match(html,/arrival &lt;gpu&gt;/);
-  assert.match(html,/Tested arrival capacity/);
-  assert.match(html,/Baseline accepted rate<\/dt><dd>50 req\/s/);
-  assert.match(html,/Current accepted rate<\/dt><dd>10 req\/s/);
-  assert.match(html,/-40 req\/s/);assert.match(html,/-80%/);
-  assert.match(html,/Baseline goodput/);assert.match(html,/49 req\/s/);
-  assert.match(html,/Current goodput/);assert.match(html,/8 req\/s/);
-  assert.match(html,/Previously accepted arrival rate was lost\./);
-  assert.match(html,/This previously acceptable arrival stage now fails its configured criteria\./);
-}
 """)
 
 
@@ -873,7 +845,7 @@ def test_baseline_reply_respects_report_navigation(mode, action):
  assert.equal(dialog.open,mode==='P');
  if(mode==='R')assert.equal(state.reportRouteActive,false);
  if(mode==='O')assert.equal(state.detail.id,'other');
- if(mode==='T')assert.equal(reportView.tab,'performance');
+ if(mode==='T')assert.equal(runViewState.reportView.tab,'performance');
 })()
 """.replace('MODE', json.dumps(mode)).replace('ACTION', json.dumps(action)), dom=True)
 
@@ -988,7 +960,7 @@ def test_saved_comparison_reply_respects_report_and_dialog(mode, phase):
  if(['C','T','L'].includes(MODE))assert.equal(state.detail.baseline_id,'reference');
  else assert.equal($('#main').innerHTML,before);
  if(MODE!=='C')assert.equal(location.hash,hash);
- if(MODE==='T')assert.equal(reportView.tab,'performance');
+ if(MODE==='T')assert.equal(runViewState.reportView.tab,'performance');
  if(MODE==='P')assert(dialog.open);
 })()
 """.replace('MODE', json.dumps(mode)).replace('PHASE', json.dumps(phase)), dom=True)
@@ -1003,7 +975,7 @@ def test_report_background_reply_cannot_repaint_after_hash_leave(mode, flow):
  globalThis.history={replaceState(_a,_b,hash){replaces++;location.hash=hash;}};
  if(['stop','poll','plan'].includes(flow)){
   state.detail={id:'saved-run',state:'running',config:{targets:[],checks:['access'],max_requests:10},seq:0};
-  reportView.id=null;renderDetail();
+  runViewState.reportView.id=null;renderDetail();
  }
  if(flow==='evidence'){
   state.detail.report=report([check('correctness','fail',{evidence_ids:['bad']})],{overall:'fail',requests_compact:true,requests:[{id:'bad',target:'local',score:false,status:'completed'}]});
@@ -1021,7 +993,7 @@ def test_report_background_reply_cannot_repaint_after_hash_leave(mode, flow):
  if(mode==='P'){assert.equal(reportRenders,writes);assert.equal(replaces,0);assert.equal(location.hash,'#runs');}
  else assert(reportRenders>writes,flow+' should render');
  if(flow==='stop')assert.equal(state.stopPending,null);
- if(flow==='performance')assert.equal(reportView.pending,false);
+ if(flow==='performance')assert.equal(runViewState.reportView.pending,false);
  if(mode==='T')assert.equal(location.hash,hash);
 })()
 """.replace('MODE', json.dumps(mode)).replace('FLOW', json.dumps(flow)), dom=True)
@@ -1070,7 +1042,7 @@ def test_comparison_refreshes_visible_performance_after_chooser_loses_ownership(
  for(let i=0;i<12;i++)await Promise.resolve();
  loads[0].resolve({targets:[],available_targets:[]});
  for(let i=0;i<12;i++)await Promise.resolve();
- assert.equal(reportView.pending,false);assert.equal(reportView.tab,'performance');
+ assert.equal(runViewState.reportView.pending,false);assert.equal(runViewState.reportView.tab,'performance');
  assert.equal(location.hash,hash);assert.equal($('#report-performance').hidden,false);
  assert.match($('#report-performance').textContent,/12.5 tok\/s/);
  assert.equal(messages.length,MODE==='closed'?1:0);
@@ -1166,16 +1138,16 @@ api=async path=>({rows:[],totals:{timed_out:3},page:1,pages:1,total:3});
 state.detail.timeout_warnings.push({...warning,key:'other|30|run',target:'other'});
 state.detail.live_requests=Array.from({length:10},(_,i)=>({id:'timeout-'+i,slot:i*30,target:i<5?'local':'other',scenario:i===0?'initial':'warm',condition_id:i===0?'other':'answer',status:'timeout',valid:false,elapsed_ms:2000,check_ids:['serving']}));
 state.detail.live_requests.push({id:'good',slot:301,target:'local',scenario:'warm',status:'completed',valid:true,score:true,check_ids:['serving']});
-renderLive();state.mosaicPage=2;showTimedOutRequests();await Promise.resolve();await Promise.resolve();
-assert.equal(reportView.tab,'results');assert.equal(state.requestStatusFilter,'timed_out');assert.equal(state.mosaicPage,0);
-assert.equal(conditionDialog,null);assert.equal(dialog.open,false);assert.equal(document.querySelector('#all-requests-filter').value,'timed_out');
+renderLive();runViewState.mosaicPage=2;showTimedOutRequests();await Promise.resolve();await Promise.resolve();
+assert.equal(runViewState.reportView.tab,'results');assert.equal(runViewState.requestStatusFilter,'timed_out');assert.equal(runViewState.mosaicPage,0);
+assert.equal(runViewState.conditionDialog,null);assert.equal(dialog.open,false);assert.equal(document.querySelector('#all-requests-filter').value,'timed_out');
 const requests=document.querySelector('.all-requests');assert.equal(requests.open,true);
 assert.equal(requests.querySelectorAll('.request-spot').length,10);
 for(let i=0;i<10;i++)assert(requests.querySelector('[data-request-id="timeout-'+i+'"]'));
 assert.equal(requests.querySelector('[data-request-id="good"]'),null);
-renderLive();assert.equal(state.requestStatusFilter,'timed_out');assert.equal(document.querySelector('.all-requests').querySelectorAll('.request-spot').length,10);
+renderLive();assert.equal(runViewState.requestStatusFilter,'timed_out');assert.equal(document.querySelector('.all-requests').querySelectorAll('.request-spot').length,10);
 const filter=document.querySelector('#all-requests-filter');filter.value='passed';await listeners.change({target:filter});
-assert.equal(state.requestStatusFilter,'passed');assert.equal(state.mosaicPage,0);
+assert.equal(runViewState.requestStatusFilter,'passed');assert.equal(runViewState.mosaicPage,0);
 assert.equal(document.querySelector('.all-requests').querySelectorAll('.request-spot').length,1);
 let passed;
 rerun=async options=>{passed=options;};
@@ -1259,8 +1231,8 @@ assert.equal(document.querySelectorAll('.report-timeout-warning').length,1);choo
 assert(nodes['#main'].innerHTML.indexOf('report-timeout-warning')<nodes['#main'].innerHTML.indexOf('condition-mosaic'));
 const buttons=notice.querySelectorAll('[data-action="timeout-setting"]');assert.equal(buttons.length,2);
 let options;rerun=async value=>{options=value;};await listeners.click({target:buttons[1],preventDefault(){}});assert.equal(options.focusPath,'load_test.request_timeout_seconds');
-state.mosaicPage=2;await listeners.click({target:notice.querySelector('[data-action="show-timeouts"]'),preventDefault(){}});
-assert.equal(state.requestStatusFilter,'timed_out');assert.equal(state.mosaicPage,0);assert.equal(conditionDialog,null);assert.equal(document.querySelector('#test-dialog').open,false);
+runViewState.mosaicPage=2;await listeners.click({target:notice.querySelector('[data-action="show-timeouts"]'),preventDefault(){}});
+assert.equal(runViewState.requestStatusFilter,'timed_out');assert.equal(runViewState.mosaicPage,0);assert.equal(runViewState.conditionDialog,null);assert.equal(document.querySelector('#test-dialog').open,false);
 const requests=document.querySelector('.all-requests');assert(requests.open);assert.equal(requests.querySelectorAll('.request-spot').length,2);assert.equal(requests.querySelector('[data-request-id="good"]'),null);
 })();
 """, dom=True)
@@ -1286,13 +1258,13 @@ const config={targets:[{name:'local',model:'m'}],max_requests:1000};
 state.detail=live?{id:'live',state:'running',config,events:[],progress:{},live_requests:records}:{id:'saved',state:'completed',report:report([check('serving','fail')],{requests:records})};
 renderDetail();showTimedOutRequests();
 let requests=document.querySelector('.all-requests');
-assert.equal(requests.querySelectorAll('.request-spot').length,240);assert.equal(state.mosaicPage,0);
+assert.equal(requests.querySelectorAll('.request-spot').length,240);assert.equal(runViewState.mosaicPage,0);
 await listeners.click({target:requests.querySelector('[data-action="mosaic-next"]'),preventDefault(){}});
-requests=document.querySelector('.all-requests');assert.equal(state.mosaicPage,1);assert.equal(requests.querySelectorAll('.request-spot').length,1);
+requests=document.querySelector('.all-requests');assert.equal(runViewState.mosaicPage,1);assert.equal(requests.querySelectorAll('.request-spot').length,1);
 const last=requests.querySelector('[data-request-id="timeout-240"]');assert(last);assert.equal(last.getAttribute(live?'data-live-slot':'data-request'),live?'480':'timeout-240');
 assert.equal(requests.querySelector('[data-request-id="good"]'),null);assert.equal(document.querySelector('#test-dialog').open,false);
-renderDetail();assert.equal(state.mosaicPage,1);assert.equal(document.querySelector('#all-requests-filter').value,'timed_out');
-showTimedOutRequests();assert.equal(state.mosaicPage,0);
+renderDetail();assert.equal(runViewState.mosaicPage,1);assert.equal(document.querySelector('#all-requests-filter').value,'timed_out');
+showTimedOutRequests();assert.equal(runViewState.mosaicPage,0);
 })();
 """.replace("LIVE", "true" if live else "false"), dom=True)
 
@@ -1328,7 +1300,7 @@ assert.equal(siblings[siblings.indexOf(notice)+1],document.querySelector('.repor
 if(LIVE){state.detail.live_requests=[{id:'timeout',slot:0,target:'local',scenario:'warm',status:'timeout',valid:false}];renderLive();}
 else {state.detail.report.requests=[{id:'timeout',target:'local',scenario:'warm',status:'timeout',valid:false}];renderDetail();}
 const show=document.querySelector(selector).querySelector('[data-action="show-timeouts"]');assert(show);
-await listeners.click({target:show,preventDefault(){}});assert.equal(reportView.tab,'results');assert.equal(state.requestStatusFilter,'timed_out');
+await listeners.click({target:show,preventDefault(){}});assert.equal(runViewState.reportView.tab,'results');assert.equal(runViewState.requestStatusFilter,'timed_out');
 })();
 """.replace('LIVE', 'true' if live else 'false'), dom=True)
 
