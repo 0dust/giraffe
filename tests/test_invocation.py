@@ -53,10 +53,13 @@ def test_report_files_redact_imported_invocation(tmp_path):
     from giraffe.reporting import write_report
     report = RunReport(run_id="r", started_at="now", finished_at="now", overall="pass",
                        manifest={"invocation": {"source": "cli", "argv": ["run", "--api-key=secret-value"]}})
-    write_report(report, tmp_path, html=True)
+    write_report(report, tmp_path)
     saved = json.loads((tmp_path / "report.json").read_text())
     assert saved["manifest"]["invocation"]["argv"] == ["run", "--api-key=[redacted]"]
-    assert "secret-value" not in (tmp_path / "report.html").read_text()
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(tmp_path)
+    assert "secret-value" not in export_text(tmp_path)
 
 
 @pytest.mark.parametrize("flag", ["--url", "--metrics-url", "--host-metrics-url", "--proxy"])
@@ -76,10 +79,13 @@ def test_imported_url_arguments_are_redacted_at_every_export_boundary(tmp_path, 
     report = RunReport(run_id="r", started_at="now", finished_at="now", overall="pass",
                       manifest={"invocation": {"source": "cli", "argv": argv}})
     exported = reproduction_export(report)
-    write_report(report, tmp_path, html=True)
+    write_report(report, tmp_path)
     saved = json.loads((tmp_path / "report.json").read_text())
     assert exported["invocation"]["argv"] == saved["manifest"]["invocation"]["argv"] == safe_argv
-    for text in (json.dumps(saved), (tmp_path / "report.html").read_text(), json.dumps(exported)):
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(tmp_path)
+    for text in (json.dumps(saved), export_text(tmp_path), json.dumps(exported)):
         for private in ("alice", "private-value", "hidden-query", "hidden-fragment"):
             assert private not in text
 
@@ -96,7 +102,7 @@ def test_overridden_url_credentials_never_reach_saved_reports_or_exports(
     unsafe_url = f"{scheme}://alice:{password}@example.com/v1?tenant=hidden-query#hidden-fragment"
     arguments = ["run", *([f"--url={unsafe_url}"] if equals else ["--url", unsafe_url]),
                  "--url", safe_url, "--model", "tiny", "--checks", "correctness",
-                 "--skip-preflight", "--html", "--output", str(tmp_path), "--output-format", "json"]
+                 "--skip-preflight", "--output", str(tmp_path), "--output-format", "json"]
 
     async def run(config, **kwargs):
         assert config.targets[0].url == safe_url
@@ -113,7 +119,10 @@ def test_overridden_url_credentials_never_reach_saved_reports_or_exports(
     assert exported["invocation"] == invocation == cli_invocation(arguments)
     expected_url = f"{scheme.lower()}://example.com/v1[redacted]"
     assert invocation["argv"][1 if equals else 2] == ("--url=" if equals else "") + expected_url
-    for text in (saved.read_text(), (tmp_path / "report.html").read_text(), json.dumps(exported)):
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(tmp_path)
+    for text in (saved.read_text(), export_text(tmp_path), json.dumps(exported)):
         for private in ("alice", "synthetic-url-value", "synthetic-quote-value", "synthetic-punctuation",
                         "hidden-query", "hidden-fragment"):
             assert private not in text

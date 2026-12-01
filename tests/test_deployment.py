@@ -28,11 +28,14 @@ def test_large_baseline_comparison_preserves_all_rows_while_redacting_secrets(tm
             {"request_id": str(index), "api_key": "private-test-value"} for index in range(300)
         ]
     }
-    write_report(report, tmp_path, html=True)
+    write_report(report, tmp_path)
     saved = json.loads((tmp_path / "report.json").read_text())
     assert len(saved["baseline"]["comparisons"]) == 300
     assert all(row["api_key"] == "[redacted]" for row in saved["baseline"]["comparisons"])
-    assert "private-test-value" not in (tmp_path / "report.html").read_text()
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(tmp_path)
+    assert "private-test-value" not in export_text(tmp_path)
 
 
 async def test_imported_snapshot_keeps_source_scope_and_original_collection_time(tmp_path):
@@ -426,21 +429,14 @@ def test_secret_exclusion_across_config_report_baseline_html_and_reproduction(tm
     )
     report = make_report()
     report.manifest["config"] = config.model_dump(mode="json")
-    write_report(report, tmp_path, html=True)
+    write_report(report, tmp_path)
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import export_text
+    write_report_html(tmp_path)
     exported = json.dumps(reproduction_export(report))
-    saved = (
-        (tmp_path / "report.json").read_text() + (tmp_path / "report.html").read_text() + exported
-    )
-    for secret in [
-        "metadata-secret",
-        "nested-secret",
-        "extension-secret",
-        "inline-secret",
-        "launch-secret",
-        "scope-secret",
-        "user:password",
-        "token=hidden",
-    ]:
+    saved = (tmp_path / "report.json").read_text() + export_text(tmp_path) + exported
+    for secret in ["metadata-secret", "nested-secret", "extension-secret", "inline-secret", "launch-secret",
+                   "scope-secret", "user:password", "token=hidden"]:
         assert secret not in saved
     assert "[redacted]" in saved
     assert "fcfs" in saved

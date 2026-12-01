@@ -10,7 +10,7 @@ from tests.test_ui_question_navigation import navigation_browser
 
 def test_live_run_transitions_preserve_terminal_and_stopping_states():
     run_browser_script(r"""
-const page=browser();
+const page=await browser();
 page.run(`
 const incoming=['queued','running','stopping','completed','interrupted','error'];
 const stopping=['stopping','stopping','stopping','completed','interrupted','error'];
@@ -35,7 +35,7 @@ assert.equal(nextLiveRunState('completed','unknown'),'completed');
 
 def test_current_discovery_requires_matching_key_and_pending_route():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 page.run(`
 nodes['#new-run-form']={elements:{url:{value:'http://localhost:8000/v1'},model:{value:'test-model'}}};
 assert.equal(currentDiscovery(),null);
@@ -54,7 +54,7 @@ assert.equal(currentDiscovery(),state.modelDiscovery);
 
 def test_settled_discovery_survives_navigation_and_stale_result_alone_does_not_block_launch():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 page.run(`
 nodes['#new-run-form']={elements:{url:{value:'http://localhost:8000/v1'},model:{value:'test-model'}}};
 const status=nodes['#model-discovery-status']={textContent:'',classList:{toggle(){}}};
@@ -86,7 +86,7 @@ assert.equal(canStartRun(),true);
 @pytest.mark.parametrize('outcome', ['resolve', 'reject'])
 def test_superseded_connection_fetch_blocks_launch_until_settled(change, outcome):
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
 currentRequestPlan=()=>({});currentSettingErrors=()=>[];currentResourceErrors=()=>[];tokenizerSetupReady=()=>true;
@@ -159,7 +159,7 @@ def test_new_performance_load_clears_error_but_dropped_load_keeps_it():
 @pytest.mark.parametrize('supersede', ['run', 'terminal', 'comparison'])
 def test_performance_invalidation_resets_pending_and_ignores_old_finally(supersede):
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   const transition='SUPERSEDE';
@@ -176,7 +176,7 @@ await page.run(`
     const button={disabled:false};
     nodes['#comparison-error']={};nodes['#comparison-dialog']={close(){}};
     FormData=class{get(){return 'baseline';}};
-    chooseReportTab=()=>{};renderDetail=()=>{};toast=()=>{};
+    renderDetail=()=>{};toast=()=>{};
     location.hash='#runs/saved';state.reportRouteActive=true;
     api=async path=>path.endsWith('/compare')?{}:{id:'saved',state:'completed'};
     await compareSavedRun({preventDefault(){},target:{dataset:{runId:'saved'},querySelector:()=>button}});

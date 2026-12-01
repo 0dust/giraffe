@@ -8,7 +8,7 @@ atomic write returns: the only real post-rename failure is the directory fsync, 
 is its own grid point. After the fault the sequence is retried without faults and the
 run directory must be consistent (``consistent``).
 
-Sequences: S1 ``giraffe run`` (+/- --html) with a real EvidenceWriter journal; S2
+Sequences: S1 ``giraffe run`` (report.html by default, or --no-html) with a real EvidenceWriter journal; S2
 ``giraffe report <dir> --html`` from a dead running row with a journal; S4 one server
 lifespan recovery pass over the same row. ci_output writers are not on these paths.
 """
@@ -26,7 +26,7 @@ import threading
 
 import pytest
 
-from giraffe import evidence, reporting, states, storage, web
+from giraffe import evidence, report_html, reporting, states, storage, web
 from giraffe.cli import main
 from giraffe.evidence import EvidenceWriter
 from tests.test_cli_metadata_reconcile import DEAD_PID, RUN, STALE, write_journal
@@ -67,11 +67,14 @@ class Spy:
     def install(self, patch):
         hit = self.hit
         write_metadata, chunks = storage._write_metadata, reporting._atomic_write_chunks
-        fsync_r, fsync_s, render = reporting.fsync_directory, storage.fsync_directory, reporting._render
+        fsync_r, fsync_s, render = reporting.fsync_directory, storage.fsync_directory, report_html.render_file
+        fsync_page = report_html.fsync_directory
         recover, unlink, replace = evidence.recover_evidence, Path.unlink, Path.replace
         spy = self
 
         def spied_replace(path, target):
+            if Path(target).name == "report.html":
+                hit("write:report.html")  # main's exporter publishes its page by this rename
             result = replace(path, target)
             if Path(target).name == "report.json":
                 spy.published = True
@@ -109,7 +112,8 @@ class Spy:
         patch.setattr(reporting, "_atomic_write_chunks", spied_chunks)
         patch.setattr(reporting, "fsync_directory", spied_fsync(fsync_r, "fsync:reporting"))
         patch.setattr(storage, "fsync_directory", spied_fsync(fsync_s, "fsync:storage"))
-        patch.setattr(reporting, "_render", spied_render)
+        patch.setattr(report_html, "fsync_directory", spied_fsync(fsync_page, "fsync:report_html"))
+        patch.setattr(report_html, "render_file", spied_render)
         patch.setattr(evidence, "recover_evidence", spied_recover)
         patch.setattr(web, "recover_evidence", spied_recover)
         patch.setattr(Path, "unlink", spied_unlink)
@@ -156,15 +160,24 @@ async def server_pass(root):
     return 0
 
 
+def serve(root):
+    # A KeyboardInterrupt in a server-owned folder-operation task (main's _FolderOperations)
+    # is re-raised by the event loop itself, out of asyncio.run.
+    try:
+        return asyncio.run(server_pass(root))
+    except KeyboardInterrupt:
+        return "raised:KeyboardInterrupt"
+
+
 SEQUENCES = {
     # name: (setup, first action, allowed first outcomes)
-    "s1_run": (None, lambda d: invoke([*RUN, "--output", str(d)]),
+    "s1_run": (None, lambda d: invoke([*RUN, "--no-html", "--output", str(d)]),
                {0, states.EXIT_CODE_USAGE, states.EXIT_CODE_CANCELLED}),
-    "s1_run_html": (None, lambda d: invoke([*RUN, "--html", "--output", str(d)]),
+    "s1_run_html": (None, lambda d: invoke([*RUN, "--output", str(d)]),
                     {0, states.EXIT_CODE_USAGE, states.EXIT_CODE_CANCELLED}),
     "s2_report": (dead_row, lambda d: invoke(["report", str(d), "--html"]),
                   {0, states.EXIT_CODE_USAGE, states.EXIT_CODE_CANCELLED}),
-    "s4_server": (dead_row, lambda d: asyncio.run(server_pass(d.parent)),
+    "s4_server": (dead_row, lambda d: serve(d.parent),
                   {0, "raised:KeyboardInterrupt", "raised:CancelledError"}),
 }
 
@@ -246,7 +259,7 @@ def no_undeclared(caplog):
 
 # Durable calls in a clean run of each sequence (asserted below, so a new durable step
 # fails loudly instead of silently escaping the grid).
-WIDTHS = {"s1_run": 11, "s1_run_html": 15, "s2_report": 12, "s4_server": 10}
+WIDTHS = {"s1_run": 11, "s1_run_html": 14, "s2_report": 11, "s4_server": 12}
 
 
 def cases():

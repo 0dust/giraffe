@@ -112,7 +112,7 @@ async def test_sweep_and_listing_parse_an_unchanged_report_once(tmp_path, monkey
     async with served(tmp_path) as (app, client):
         sweep = getclosurevars(app.router.lifespan_context.__wrapped__).nonlocals["recover_interrupted"]
         for _ in range(3):
-            assert not sweep()
+            assert not await sweep()
             response = await client.get("/api/runs")
             assert response.status_code == 200 and response.json()["runs"][0]["state"] == "completed"
             response = await client.get("/api/runs/large/events?after=0")
@@ -171,7 +171,7 @@ async def test_listing_detail_events_and_sweep_tolerate_the_run_vanishing(tmp_pa
                         response = await client.get(f"/api/runs/{kind}/events?after=0")
                         assert response.status_code in (200, 404), (kind, surface, at, response.text)
                     else:
-                        await asyncio.to_thread(sweep)
+                        await sweep()
                     fired = state["fired"]
                     state["armed"] = None
                     assert not fired or not directory.exists(), (kind, surface, at)  # never recreated

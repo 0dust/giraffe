@@ -12,7 +12,7 @@ from giraffe.capabilities import capabilities
 
 
 def run_render_checks(
-    assertions: str, *, dom: bool = False, timeout_seconds: int = 60, strict: bool = False
+    assertions: str, *, dom: bool = False, timeout_seconds: int = 60
 ) -> None:
     node = shutil.which("node")
     if not node:
@@ -22,16 +22,15 @@ def run_render_checks(
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {browserDOM} from DOM_PATH;
 const bootstrap=BOOTSTRAP;
 const nodes={'#main':{innerHTML:''},'#run-filter':{value:'all'}},listeners={},warnings=[];
-const context={assert,structuredClone,...appModules,bootstrap,nodes,listeners,warnings,console:{warn:(...args)=>warnings.push(args)},
+const context={assert,structuredClone,bootstrap,nodes,listeners,warnings,console:{warn:(...args)=>warnings.push(args)},
   document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},
   window:{addEventListener(kind,fn){listeners['window:'+kind]=fn;}}};
 if(USE_DOM){context.document=browserDOM(listeners);context.location={hash:'#runs/live'};context.setTimeout=()=>{};context.clearTimeout=()=>{};context.window.innerWidth=1280;context.window.innerHeight=800;context.window.matchMedia=()=>({matches:false});nodes['#main']=context.document.querySelector('#main');}
-const source=appSource();
-vm.runInNewContext((STRICT_MODE ? "'use strict';" : '')+source+`
+await (await loadApp(context)).run(`
 state.bootstrap=bootstrap;
 function requestCounts(values={}) {
   return {available:true,complete:true,sent:0,budget_counted:0,budget_counted_unsent:0,
@@ -51,8 +50,8 @@ function detail(value,extra={}) {
   state.detail={id:'saved-run',state:'completed',report:value,...extra};
   runViewState.tab='checks';runViewState.selectedCheck=null;renderDetail();return nodes['#main'].innerHTML;
 }
-`+ASSERTIONS,context);
-""".replace("DOM_PATH", json.dumps((Path(__file__).parent / "ui_dom.mjs").as_uri())).replace("USE_DOM", "true" if dom else "false").replace("STRICT_MODE", "true" if strict else "false").replace("APP_PATH", json.dumps(str(app))).replace(
+`+ASSERTIONS);
+""".replace("DOM_PATH", json.dumps((Path(__file__).parent / "ui_dom.mjs").as_uri())).replace("USE_DOM", "true" if dom else "false").replace("APP_PATH", json.dumps(str(app))).replace(
         "ASSERTIONS", json.dumps(assertions)
     ).replace("BOOTSTRAP", json.dumps(capabilities())).replace("FORM_PATH", json.dumps(app.with_name("form-config.mjs").as_uri()))
     result = subprocess.run(

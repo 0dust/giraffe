@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -724,12 +725,13 @@ async def test_job_lifecycle_reads_retained_artifacts(tmp_path, fake_runner):
         assert saved.json()["requests"][0] == evidence.json()
         assert {k: v for k, v in saved.json().items() if k != "requests"} == {
             k: v for k, v in detail["report"].items()
-            if k not in {"requests", "request_counts", "requests_compact", "comparison_summary"}}
+            if k not in {"requests", "request_counts", "requests_compact", "comparison_summary", "scenario_measurements"}}
         assert detail["report"]["comparison_summary"]["comparison_status"] == "absent"
         assert "comparison_summary" not in saved.json()
         html = await client.get(f"/api/runs/{identifier}/report.html")
         assert html.status_code == 200
-        assert "private successful answer" not in html.text
+        from tests.test_report_export import page_payload
+        assert "private successful answer" not in json.dumps(page_payload(html.text))
         assert (await client.get(f"/api/runs/{identifier}/report.exe")).status_code == 404
     async with browser(tmp_path) as client:
         assert (await client.get(f"/api/runs/{identifier}")).json()["state"] == "completed"
@@ -1093,7 +1095,7 @@ def saved_comparison_fixture(root, name, *, latency=100):
         'id': f'{name}-{index}', 'elapsed_ms': latency, 'first_output_ms': latency / 2,
         'input_chars': 20, 'requested_max_tokens': 32, 'stream': True,
     }) for index in range(8)]
-    write_report(saved, root / name, html=True)
+    write_report(saved, root / name)
     return saved
 
 
@@ -1130,8 +1132,10 @@ async def test_compare_completed_run_without_inference_preserves_evidence_and_ba
         assert next(item for item in listed if item['id'] == 'after')['baseline_id'] == baseline['id']
         exported = (await client.get('/api/runs/after/report.json')).json()
         assert exported['baseline']['run_id'] == 'before'
-        assert 'Baseline comparison' in (await client.get('/api/runs/after/report.html')).text
-        assert 'Baseline comparison' in (tmp_path / 'after/report.html').read_text()
+        from tests.test_report_export import page_payload
+        page = page_payload((await client.get('/api/runs/after/report.html')).text)
+        assert page['detail']['report']['baseline']['run_id'] == 'before'
+        assert page_payload((tmp_path / 'after/report.html').read_text())['detail']['baseline_id'] == baseline['id']
         # Replace only the comparison, not the measurements or a saved snapshot.
         response = await client.post('/api/runs/after/compare', json={'baseline_id': alternate['id']})
         assert response.status_code == 200
@@ -1219,18 +1223,25 @@ async def test_post_run_comparison_storage_limit_does_not_trim_existing_evidence
 
 
 async def test_post_run_comparison_html_failure_keeps_saved_json(tmp_path, monkeypatch):
-    import giraffe.reporting as reporting
-
     saved_comparison_fixture(tmp_path, 'before')
     saved_comparison_fixture(tmp_path, 'after')
+    replace = Path.replace
+
+    def fail_html(self, target):
+        if Path(target).name == 'report.html':
+            raise PermissionError(13, 'Cannot write HTML')
+        return replace(self, target)
+
     async with browser(tmp_path) as client:
         baseline = (await client.post('/api/baselines', json={'run_id': 'before', 'name': 'Before'})).json()
-        def fail_html(*args, **kwargs):
-            raise PermissionError('Cannot write HTML')
-        monkeypatch.setattr(reporting, '_atomic_write', fail_html)
+        monkeypatch.setattr(Path, 'replace', fail_html)
         response = await client.post('/api/runs/after/compare', json={'baseline_id': baseline['id']})
         assert response.status_code == 200
-        assert 'report.json is complete' in response.json()['warning']
+        warning = 'HTML report could not be saved: permission denied; report.json is complete'
+        assert response.json()['warning'] == warning
+        # Recorded with the run, like every other report.html writer's warning.
+        assert warning in json.loads((tmp_path / 'after/.web.json').read_text())['error']
+        assert json.loads((tmp_path / 'after/report.json').read_text())['baseline']['saved_baseline_id'] == baseline['id']
         assert not (tmp_path / 'after/report.html').exists()
         assert (await client.get('/api/runs/after')).json()['baseline_id'] == baseline['id']
 
@@ -1334,19 +1345,19 @@ def test_live_mosaic_requires_explicit_budget_slot():
 
 
 def test_web_progress_does_not_use_flat_or_unvalidated_request_counts():
-    from giraffe.web import _public_progress
+    from giraffe.run_wire import public_progress
     event = {"event": "request_completed", "budget_used": 4, "sent": 3,
              "budget_exempt": 1, "attempted": 4, "dropped_offers": 1,
              "request_counts": {"sent": 3}, "request": {"sent": False, "status": "failed"}}
-    assert _public_progress(event) == {
+    assert public_progress(event) == {
         "event": "request_completed", "request": {"sent": False, "status": "failed"}}
 
 
 def test_compact_api_report_keeps_explicit_unsent_record():
-    from giraffe.web import _api_report
+    from giraffe.run_wire import api_report
     saved = report(RunConfig.model_validate(config()))
     saved.requests[0].sent = False
-    assert _api_report(saved)["requests"][0]["sent"] is False
+    assert api_report(saved)["requests"][0]["sent"] is False
 
 
 async def test_older_saved_report_preserves_unknown_sent_across_api_detail_download_and_mosaic(tmp_path):
@@ -1393,11 +1404,13 @@ async def test_older_saved_report_preserves_unknown_sent_across_api_detail_downl
         assert by_id["explicit-sent"]["sent"] is True
         assert by_id["explicit-unsent"]["sent"] is False
 
-        html = (await client.get("/api/runs/older-run/report.html")).text
-        legacy_block = html.split("Request legacy-200", 1)[1].split("</details></details>", 1)[0]
-        unsent_block = html.split("Request explicit-unsent", 1)[1].split("</details></details>", 1)[0]
-        assert "&quot;sent&quot;" not in legacy_block and '"sent"' not in legacy_block
-        assert "sent" in unsent_block and "false" in unsent_block
+        # The downloaded page embeds the same compact rows: unknown stays absent, never false.
+        from tests.test_report_export import page_payload
+        page = page_payload((await client.get("/api/runs/older-run/report.html")).text)
+        embedded = {row["id"]: row for row in page["detail"]["report"]["requests"]}
+        assert "sent" not in embedded["legacy-200"]
+        assert embedded["explicit-unsent"]["sent"] is False
+
 
     run_render_checks(
         "state.detail=" + json.dumps(detail) + ";renderDetail();"
@@ -1445,10 +1458,10 @@ async def test_journal_replay_preserves_unknown_sent_without_fabricating_false(t
 
 
 async def test_web_counts_validate_once_at_ingest_and_not_on_polls(tmp_path, monkeypatch):
-    from giraffe import web
+    from giraffe import run_wire, web
     ready = threading.Event()
     calls = []
-    original = web.known_request_counts
+    original = run_wire.known_request_counts
     target = {"sent": 1, "budget_counted": 1, "budget_counted_unsent": 0,
               "budget_exempt": 0, "saved_observations": 0, "budget_exempt_by_reason": {}}
     counts = {**target, "available": True, "complete": True, "targets": {"local": target}}
@@ -1468,6 +1481,7 @@ async def test_web_counts_validate_once_at_ingest_and_not_on_polls(tmp_path, mon
         await stop_event.wait()
         return report(configuration, cancelled=True)
 
+    monkeypatch.setattr(run_wire, "known_request_counts", counting)
     monkeypatch.setattr(web, "known_request_counts", counting)
     monkeypatch.setattr(web, "run_suite", waiting)
     async with browser(tmp_path) as client:

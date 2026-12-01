@@ -104,7 +104,7 @@ async def test_sweep_keeps_the_cli_report_and_journal_through_one_eio(tmp_path, 
         assert (directory / "report.json").read_bytes() == before
         assert (directory / "evidence.jsonl").exists()
         assert meta_of(directory) == meta_before  # not a failed attempt, not downgraded
-        sweep_of(app)()
+        await sweep_of(app)()
         assert (directory / "report.json").read_bytes() == before
         assert (directory / "evidence.jsonl").exists()
         meta = meta_of(directory)
@@ -119,7 +119,7 @@ async def test_one_eio_never_leaves_a_complete_report_classified_interrupted(tmp
     async with served(tmp_path) as (app, client):
         assert armed["left"] == 0
         assert meta_of(directory)["state"] == states.RUN_RUNNING  # unchanged, retried later
-        sweep_of(app)()
+        await sweep_of(app)()
         assert meta_of(directory)["state"] == states.RUN_COMPLETED
 
 
@@ -142,7 +142,7 @@ async def test_foreign_schema_report_is_never_replaced_nor_recoverable(tmp_path)
     assert storage.publish_recovered_report(directory, other) is False
     assert storage.reconcile_run_metadata(directory, alive=False) is None
     async with served(tmp_path) as (app, client):
-        sweep_of(app)()
+        await sweep_of(app)()
         detail = (await client.get("/api/runs/old")).json()
         row = next(row for row in (await client.get("/api/runs")).json()["runs"] if row["id"] == "old")
         assert detail["recoverable"] is False and row["recoverable"] is False

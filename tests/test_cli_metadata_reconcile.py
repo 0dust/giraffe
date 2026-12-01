@@ -188,7 +188,7 @@ def make_dead(directory: Path) -> None:
         storage._write_metadata(directory, {**meta, "heartbeat_at": STALE, "owner_pid": DEAD_PID})
 
 
-# S1: giraffe run (with and without --html); interruption or ENOSPC after report.json is published.
+# S1: giraffe run (report.html by default, or --no-html); interruption or ENOSPC after report.json is published.
 @pytest.mark.parametrize("html", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_run_interrupt_after_publish_keeps_derived_state(tmp_path, monkeypatch, html, interrupted):
@@ -196,7 +196,7 @@ def test_run_interrupt_after_publish_keeps_derived_state(tmp_path, monkeypatch, 
     directory = tmp_path / "run"
     with monkeypatch.context() as patch:
         interrupt_after_write_report(patch, [])
-        assert main([*RUN, *(["--html"] if html else []), "--output", str(directory)]) == 130
+        assert main([*RUN, *([] if html else ["--no-html"]), "--output", str(directory)]) == 130
     meta = meta_of(directory)
     assert meta["state"] == (states.RUN_INTERRUPTED if interrupted else states.RUN_COMPLETED), meta
     assert meta["run_id"] == "finished-run" and meta["abort_reason"] is None, meta
@@ -215,7 +215,7 @@ def test_run_completed_metadata_enospc_then_report_repairs(tmp_path, monkeypatch
         original(target, values)
     with monkeypatch.context() as patch:
         patch.setattr(storage, "_write_metadata", failing)
-        assert main([*RUN, *(["--html"] if html else []), "--output", str(directory)]) == 0
+        assert main([*RUN, *([] if html else ["--no-html"]), "--output", str(directory)]) == 0
     assert "run metadata could not be saved" in capsys.readouterr().err
     assert meta_of(directory)["state"] == "running"
     make_dead(directory)
@@ -231,15 +231,16 @@ def test_run_completed_metadata_enospc_then_report_repairs(tmp_path, monkeypatch
 def test_html_warning_cleared_by_regenerated_html(tmp_path, monkeypatch, failed_file, kind):
     finished_run(monkeypatch)
     directory = tmp_path / "run"
-    original = reporting._atomic_write
+    original = Path.replace
 
-    def failing(path, contents):
-        if Path(path).name == failed_file:
+    def failing(path, target):
+        # report.html is published by renaming its rendered temporary file into place.
+        if Path(target).name == failed_file:
             raise OSError(errno.ENOSPC, "No space left on device")
-        original(path, contents)
+        return original(path, target)
     with monkeypatch.context() as patch:
-        patch.setattr(reporting, "_atomic_write", failing)
-        assert main([*RUN, "--html", "--output", str(directory)]) == 0
+        patch.setattr(Path, "replace", failing)
+        assert main([*RUN, "--output", str(directory)]) == 0
     meta = meta_of(directory)
     assert meta["state"] == states.RUN_COMPLETED and meta["error_kind"] == kind
     assert "HTML report could not be saved" in meta["error"]

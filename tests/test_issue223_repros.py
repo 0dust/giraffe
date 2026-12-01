@@ -235,26 +235,27 @@ async def test_r7_cli_completed_metadata_fails_server_running(tmp_path, mp, caps
     assert detail["state"] == "completed", detail
 
 
-# R8: CLI --html where HTML write fails; then giraffe report --html regenerates HTML.
+# R8: the run's report.html write fails; then giraffe report --html regenerates HTML.
 async def test_r8_html_warning_stale_after_regenerate(tmp_path, mp):
-    from giraffe import reporting
+    from pathlib import Path
     from giraffe.models import RunReport
     from giraffe.cli import main
     async def run(cfg, **kwargs):
         return RunReport(run_id="finished-run", started_at="now", finished_at="now", overall="pass",
                          manifest={"config": cfg.model_dump(mode="json")})
-    original = reporting._atomic_write
+    original = Path.replace
     fired = []
-    def failing(path, contents):
-        if path.name == "report.html" and not fired:
+    def failing(path, target):
+        # report.html is published by renaming its rendered temporary file into place.
+        if Path(target).name == "report.html" and not fired:
             fired.append(1)
             raise OSError(errno.ENOSPC, "No space left on device")
-        original(path, contents)
+        return original(path, target)
     mp.setattr("giraffe.cli._run", run)
-    mp.setattr(reporting, "_atomic_write", failing)
+    mp.setattr(Path, "replace", failing)
     import asyncio
     code = await asyncio.to_thread(main, ["run", "--url", "http://localhost", "--model", "tiny", "--checks", "correctness",
-                 "--skip-preflight", "--html", "--output", str(tmp_path / "run")])
+                 "--skip-preflight", "--output", str(tmp_path / "run")])
     mp.undo()
     assert fired and code == 0
     directory = tmp_path / "run"

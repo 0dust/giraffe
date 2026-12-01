@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -74,8 +75,8 @@ def test_cli_heartbeat_refreshes_during_traffic_and_export_then_stops(tmp_path, 
     calls = []
     monkeypatch.setattr(giraffe.cli, "_HEARTBEAT_SECONDS", 0.005)
 
-    def publish(directory, values):
-        original_publish(directory, values)
+    def publish(directory, values, **options):
+        original_publish(directory, values, **options)
         if "heartbeat_at" in values and values.get("state") == "running":
             calls.append(1)
             refreshed.set()
@@ -118,23 +119,20 @@ def test_cli_heartbeat_refreshes_during_traffic_and_export_then_stops(tmp_path, 
 
 @pytest.mark.parametrize("overall, expected_code", [("pass", 0), ("fail", 1), ("inconclusive", 2)])
 def test_cli_html_only_write_failure_keeps_json_and_original_verdict(tmp_path, monkeypatch, capsys, overall, expected_code, local_tokenizer):
-    import giraffe.reporting
-
     directory = tmp_path / "one"
-    original = giraffe.reporting._atomic_write
+    replace = Path.replace
 
     async def run(config, **kwargs):
         return report(overall)
 
-    def fail_html(path, contents):
-        if path.name == "report.html":
-            path.write_text("partial")
+    def fail_html(self, target):
+        if Path(target).name == "report.html":
             raise OSError(errno.ENOSPC, "No space left on device")
-        return original(path, contents)
+        return replace(self, target)
 
     monkeypatch.setattr("giraffe.cli._run", run)
-    monkeypatch.setattr(giraffe.reporting, "_atomic_write", fail_html)
-    assert main(run_arguments(directory) + ["--html"]) == expected_code
+    monkeypatch.setattr(Path, "replace", fail_html)
+    assert main(run_arguments(directory)) == expected_code
     output = json.loads(capsys.readouterr().out)
     assert output["outcome"] == overall and output["report_paths"]["html"] is None
     assert any("HTML report could not be saved: disk full; report.json is complete" in w for w in output["warnings"])
@@ -142,6 +140,7 @@ def test_cli_html_only_write_failure_keeps_json_and_original_verdict(tmp_path, m
     metadata = json.loads((directory / ".web.json").read_text())
     assert metadata["state"] == "completed" and "report.json is complete" in metadata["error"]
     assert not (directory / "report.html").exists() and not (directory / "summary.json").exists()
+    assert not list(directory.glob("*.tmp"))
     assert "export" in metadata["resources"]["sampled_peak_rss_bytes"]
 
 
@@ -178,7 +177,6 @@ def test_cli_heartbeat_does_not_touch_symlink_target(tmp_path, monkeypatch):
     with _heartbeat(marker):
         assert marker.is_symlink()
     assert target.stat().st_mtime == 1 and target.read_text() == "unchanged"
-
 
 
 def test_cli_run_failure_has_private_scoped_traceback(tmp_path, monkeypatch, capsys, local_tokenizer):

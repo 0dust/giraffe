@@ -334,6 +334,8 @@ async def test_manual_recovery_after_server_exhausts_retries(tmp_path, monkeypat
     assert saved["observations"]["interrupted"] is True
     assert len(saved["requests"]) == 1
     assert (directory / "report.html").is_file()
+    from giraffe.report_html import is_current
+    assert is_current(directory)  # Rendered from the recovered report.json.
     recovered = json.loads((directory / ".web.json").read_text())
     assert recovered["state"] == "interrupted"
     assert recovered["run_id"] == saved["run_id"]

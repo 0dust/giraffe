@@ -5,7 +5,7 @@ from tests.test_ui_navigation import run_browser_script
 
 def test_unauthorized_poll_shows_one_persistent_banner_and_stops_polling():
     run_browser_script(r"""
-const page=browser();await page.run('init()');page.nodes.nativeController=AbortController;
+const page=await browser();await page.run('init()');page.nodes.nativeController=AbortController;
 await page.run(`
 (async()=>{
   AbortController=nodes.nativeController;
@@ -36,7 +36,7 @@ await page.run(`
 
 def test_concurrent_bootstrap_401s_show_one_banner_without_reconnect():
     run_browser_script(r"""
-const page=browser();
+const page=await browser();
 await page.run(`
 (async()=>{
   const banner=nodes['#connection-error'];let text='',writes=0;

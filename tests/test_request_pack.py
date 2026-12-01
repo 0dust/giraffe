@@ -413,7 +413,7 @@ async def test_load_request_pack_structured_refusal_is_saved_and_counted_wrong(
         },
     )
     report = await run_suite(configured)
-    path, _ = write_report(report, tmp_path)
+    path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(path.read_text())
 
     response, = [record for record in saved.requests if "load" in record.check_ids]

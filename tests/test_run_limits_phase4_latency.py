@@ -91,7 +91,7 @@ def test_summary_write_failure_keeps_complete_report_and_saves_warning(tmp_path,
 
     monkeypatch.setattr(reporting, "update_metadata", fail_metadata)
     current = report()
-    json_path, _ = write_report(current, tmp_path)
+    json_path = write_report(current, tmp_path)
     expected = "Latency summary could not be saved: disk full"
     assert current.warnings == [expected]
     assert json.loads(json_path.read_text())["warnings"] == [expected]

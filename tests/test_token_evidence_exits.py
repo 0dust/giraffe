@@ -77,7 +77,7 @@ async def probe_exit(monkeypatch, tmp_path, exit_reason):
     if exit_reason != "cancel_before_dispatch":
         assert len(probes) == (1 if exit_reason == "request_budget" else 2), "probe and its retry dispatched"
     recovered = recover_evidence(directory, {"id": directory.name})
-    path, _ = write_report(report, directory, preserve_evidence=True)
+    path = write_report(report, directory, preserve_evidence=True)
     saved = json.loads(path.read_text())
     statuses = set(evidence_statuses(saved))
     assert states.TOKEN_EVIDENCE_PROBING not in statuses, statuses

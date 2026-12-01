@@ -281,7 +281,7 @@ async def test_execute_final_write_merges_download_samples_saved_during_cleanup(
 
     def cleanup(*args, **kwargs):
         entered.set()
-        assert release.wait(2)
+        assert release.wait(15)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(web, "run_suite", runner)
@@ -291,7 +291,8 @@ async def test_execute_final_write_merges_download_samples_saved_during_cleanup(
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
             identifier = (await client.post("/api/runs", json={"config": config()})).json()["id"]
             try:
-                assert await asyncio.to_thread(entered.wait, 1)
+                # Cleanup starts after report.html is rendered in a child process.
+                assert await asyncio.to_thread(entered.wait, 15)
                 for extension in ("html", "json"):
                     assert (await client.get(f"/api/runs/{identifier}/report.{extension}")).status_code == 200
                 marker = tmp_path / identifier / ".web.json"
@@ -302,7 +303,12 @@ async def test_execute_final_write_merges_download_samples_saved_during_cleanup(
             finally:
                 release.set()
                 await tasks[0]
-            saved = json.loads(marker.read_text())
+            # Cleanup follows report.html after the run; its result merges into the saved status.
+            for _ in range(500):
+                saved = json.loads(marker.read_text())
+                if "auto_cleanup" in saved:
+                    break
+                await asyncio.sleep(0.01)
             assert saved["resources"]["sampled_peak_rss_bytes"] == before
             assert "auto_cleanup" in saved
 

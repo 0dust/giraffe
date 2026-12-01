@@ -44,7 +44,8 @@ def test_compact_and_full_help(capsys):
     assert len(re.findall(r'^  -', short, re.M)) <= 30
     assert '--max-concurrency' in short and '--no-stream' in short
     assert '--nonstream' not in short and '--structured-output' not in short
-    assert '--latency-ms' not in short
+    # Advanced options have no entry of their own; --from names every flag that overrides a saved run.
+    assert not re.search(r'^  --latency-ms', short, re.M)
     with pytest.raises(SystemExit):
         main(['run', '--help-all'])
     full = capsys.readouterr().out
@@ -130,7 +131,7 @@ def test_never_does_not_remap_errors(failure, expected, tmp_path, monkeypatch, c
     if failure == 'model':
         def discover(*a):
             raise ModelSelectionError('Choose a model')
-        monkeypatch.setattr('giraffe.cli._discover_model', discover)
+        monkeypatch.setattr('giraffe.cli_parser.discover_model', discover)
     else:
         arguments += ['--model', 'tiny']
     if failure == 'preflight':
@@ -480,9 +481,11 @@ def test_report_saves_recovered_cli_journal_without_rewriting_evidence(interrupt
     junit, summary = directory / 'ci.xml', directory / 'ci.md'
     assert main(['report', str(directory), '--html', '--junit', str(junit),
                  '--summary-md', str(summary)]) == 0
-    assert 'Requests: 2 sent · 1 counted toward the limit · 1 exempt · 1 saved observation' in (directory / 'report.html').read_text()
-    assert '(recovered; may be incomplete)' in (directory / 'report.html').read_text()
-    assert 'sensitive answer' in (directory / 'report.html').read_text()
+    from tests.test_report_export import export_text
+    exported = export_text(directory)
+    payload_counts = json.loads(exported[exported.index('{"schema"'):])['detail']['report']['request_counts']
+    assert payload_counts['sent'] == 2 and payload_counts['complete'] is False
+    assert 'sensitive answer' in exported  # The recovered, retained answer is in the page.
     assert ET.parse(junit).findall('.//skipped')
     assert 'INCONCLUSIVE' in summary.read_text()
     output = capsys.readouterr()
@@ -549,6 +552,7 @@ def test_report_keeps_final_artifacts_authoritative(interrupted_cli_run, monkeyp
     code = main(['report', str(directory), '--html'])
     assert code == (0 if saved == 'complete' else 4)
     if saved == 'complete':
-        assert 'sensitive answer' not in (directory / 'report.html').read_text()
+        from tests.test_report_export import export_text
+        assert 'sensitive answer' not in export_text(directory)  # The page shows the final report, not the journal.
     else:
         assert not (directory / 'report.html').exists()

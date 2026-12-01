@@ -339,12 +339,12 @@ async def test_unsupported_gateway_dispatches_nothing(monkeypatch):
 
 @pytest.mark.usefixtures("local_tokenizer")
 def test_policy_reports_exports_ui_and_baseline(tmp_path, capsys, monkeypatch):
-    from giraffe.cli import _print_result
     from giraffe.reporting import write_report, reproduction_export, compare_baseline
     from tests.test_ux_catalogue import browser_logic
     check, report, _ = asyncio.run(exercise(monkeypatch, "priority_rpm", full=True))
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    assert "Gateway policy · observed" in html_path.read_text()
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, directory=tmp_path)
     saved_policy = next(item for item in json.loads(json_path.read_text())["checks"]
                         if item["id"] == "gateway_policy")
     assert saved_policy["metrics"]["gateway_policy"]["users"][0]["rejected"] == 3
@@ -353,7 +353,6 @@ def test_policy_reports_exports_ui_and_baseline(tmp_path, capsys, monkeypatch):
     assert exported["gateway_policy"]["proxy"]["settings"]["capability"] == "priority_rpm"
     assert exported["gateway_policy"]["proxy"]["settings"]["window_state"] == "isolated_fresh_single_counter"
     assert "limited-secret" not in json.dumps(exported)
-    _print_result(report, json_path, html_path, {})
     assert "limited: 2 admitted, 3 rejected" in capsys.readouterr().out
     matched = compare_baseline(report, report.model_copy(deep=True))
     assert matched.baseline["status"] == "pass", matched.baseline

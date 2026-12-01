@@ -3,7 +3,7 @@ import pytest
 
 from giraffe import runner
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
-from giraffe.web import _api_report
+from giraffe.run_wire import api_report
 from tests.test_reporting import make_report
 
 
@@ -38,7 +38,7 @@ def test_compact_report_keeps_pause_and_generation_measurements(reported_boundar
     report.requests = [record(first_read_output_tokens=5, last_read_output_tokens=10)
                        if reported_boundaries else record()]
     report.requests[0].max_stream_gap_ms = 6000
-    row = _api_report(report)['requests'][0]
+    row = api_report(report)['requests'][0]
     assert row['max_stream_gap_ms'] == 6000
     assert row['arrival_elapsed_ms'] == 300
     assert row['arrival_first_output_ms'] == 5

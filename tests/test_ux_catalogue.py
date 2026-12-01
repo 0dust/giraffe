@@ -27,15 +27,14 @@ def browser_logic(body, config=None):
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={},groups={},listeners={},storage=new Map();
-const context={assert,structuredClone,FormData,AbortController,...appModules,nodes,groups,listeners,console,
+const context={assert,structuredClone,FormData,AbortController,TextEncoder,nodes,groups,listeners,console,
   sessionStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
   document:{querySelector:q=>nodes[q],querySelectorAll:q=>groups[q] || [],addEventListener:(event,fn)=>listeners[event]=fn},
   window:{addEventListener(){}},location:{hash:'#new'},setTimeout(){},clearTimeout(){}};
 context.bootstrap=BOOTSTRAP;context.config=CONFIG;
-const source=appSource();
-await vm.runInNewContext(source+'\nstate.bootstrap=bootstrap;state.bootstrap.config=config;state.config=config;\n(async()=>{'+BODY+'\n})()',context);
+await (await loadApp(context)).run('\nstate.bootstrap=bootstrap;state.bootstrap.config=config;state.config=config;\n(async()=>{'+BODY+'\n})()');
 """
     substitutions = {
         "MODULE_PATH": json.dumps((STATIC / "form-config.mjs").as_uri()),
@@ -173,7 +172,7 @@ const form={elements:{sessions_profile:{value:'correctness'},profile_edits_sessi
 const selector={name:'profile_sessions_modes',id:'field-profile_sessions_modes',tagName:'SELECT',dataset:{},value:'fixed',
   matches:()=>false,closest:key=>({'[data-profile-settings]':profile,'[data-test-editor]':{},'#new-run-form':form})[key]||null};
 form.elements.profile_sessions_modes=selector;nodes['#new-run-form']=form;
-state.bootstrap.checks=[];syncPackControls=()=>{};configChanged=()=>{};scheduleRequestPlan=()=>{};updateBounds=()=>{};handlePerformanceChange=()=>false;
+state.bootstrap.checks=[];syncPackControls=()=>{};configChanged=()=>{};scheduleRequestPlan=()=>{};updateBounds=()=>{};
 for(const mode of ['fixed','live','fixed,live','fixed']){
   selector.value=mode;listeners.change({target:selector});
   assert.equal(hint.textContent,sessionHistoryDescription(mode));

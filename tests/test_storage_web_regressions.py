@@ -7,6 +7,7 @@ import os
 import socket
 import threading
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -82,7 +83,6 @@ def test_failed_new_baseline_save_removes_its_directory(tmp_path, monkeypatch, f
 
     monkeypatch.setattr(giraffe.web, "_write", full)
     if failed_file == "report.json":
-        from pathlib import Path
         original_replace = Path.replace
 
         def fail_publish(path, target):
@@ -100,31 +100,36 @@ def test_failed_new_baseline_save_removes_its_directory(tmp_path, monkeypatch, f
 
 
 def test_json_only_export_ignores_html_disk_failure_and_downloads_on_demand(tmp_path, monkeypatch, local_tokenizer):
-    import giraffe.reporting
-
     async def runner(configuration, **kwargs):
         return report(configuration)
 
-    original = giraffe.reporting._atomic_write
+    replace = Path.replace
 
-    def full_html(path, contents):
-        if path.name == "report.html":
-            path.write_text("partial")
+    def full_disk_in_run_folders(self, target):
+        if Path(target).name == "report.html" and Path(target).parent.parent == tmp_path:
             raise OSError(errno.ENOSPC, "Disk full")
-        return original(path, contents)
+        return replace(self, target)
 
     monkeypatch.setattr("giraffe.web.run_suite", runner)
-    monkeypatch.setattr(giraffe.reporting, "_atomic_write", full_html)
+    monkeypatch.setattr(Path, "replace", full_disk_in_run_folders)
     with TestClient(create_app(tmp_path, min_free_disk=0), base_url="http://127.0.0.1:8787") as client:
         identifier = client.post("/api/runs", json={"config": config()}).json()["id"]
         detail = completed(client, identifier)
         assert detail["state"] == "completed" and detail["report"]["overall"] == "pass"
         assert detail["summary"] is None
-        assert detail["error"] is None
         assert "export" in detail["resources"]["sampled_peak_rss_bytes"]
+        # The page is written after the run; its failure is one recorded warning, never a run error.
+        for _ in range(500):
+            detail = client.get(f"/api/runs/{identifier}").json()
+            if detail["error"]:
+                break
+            time.sleep(0.02)
+        assert detail["state"] == "completed"
+        assert detail["error"] == "HTML report could not be saved: disk full; report.json is complete"
         assert client.get(f"/api/runs/{identifier}/report.json").status_code == 200
         assert client.get(f"/api/runs/{identifier}/report.html").status_code == 200
         assert not (tmp_path / identifier / "report.html").exists()
+        assert not list((tmp_path / identifier).glob("*.tmp"))
         assert not (tmp_path / identifier / "summary.json").exists()
         assert client.post("/api/baselines", json={"run_id": identifier, "name": "JSON evidence"}).status_code == 201
 

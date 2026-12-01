@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from giraffe.models import CheckResult, RequestRecord, RunReport
-from giraffe.reporting import ReportWriteError, html_failure_warning, save_failure_summary, write_report
+from giraffe.report_html import FAILED, write_report_html
+from giraffe.reporting import ReportWriteError, report_write_warning, save_failure_summary, write_report
 
 
 def tiny_report():
@@ -19,11 +20,20 @@ def tiny_report():
             valid=True, score=True, output="Complete evidence", elapsed_ms=10)])
 
 
+def stale_page(root: Path) -> bytes:
+    """A Giraffe page of another report.json."""
+    other = root / "older"
+    write_report(tiny_report(), other)
+    assert write_report_html(other).path is not None
+    return (other / "report.html").read_bytes()
+
+
 @pytest.mark.parametrize("code,reason", [(errno.ENOSPC, "disk full"), (errno.EACCES, "permission denied")])
 def test_html_write_failure_preserves_complete_json_and_reports_phase(tmp_path, monkeypatch, code, reason):
     report = tiny_report()
     before = report.model_dump_json()
-    (tmp_path / "report.html").write_text("stale HTML")
+    page = stale_page(tmp_path / "elsewhere")
+    (tmp_path / "report.html").write_bytes(page)
     replace = Path.replace
 
     def fail_html_replace(self, target):
@@ -31,24 +41,41 @@ def test_html_write_failure_preserves_complete_json_and_reports_phase(tmp_path, 
             raise OSError(code, "write failed")
         return replace(self, target)
 
+    write_report(report, tmp_path)
+    assert not (tmp_path / "report.html").exists()  # A stale page never outlives a new report.json.
+    (tmp_path / "report.html").write_bytes(page)
     monkeypatch.setattr(Path, "replace", fail_html_replace)
-    with pytest.raises(ReportWriteError) as raised:
-        write_report(report, tmp_path, html=True)
-    error = raised.value
-    assert error.failed_file == "report.html" and error.json_complete is True
-    assert error.errno == code and error.__cause__.errno == code
+    result = write_report_html(tmp_path)
+    expected = f"HTML report could not be saved: {reason}; report.json is complete"
+    assert result.status == FAILED and result.path is None and result.warning == expected
     saved = json.loads((tmp_path / "report.json").read_text())
     assert saved["overall"] == "pass"
     assert saved["requests"][0]["output"] == "Complete evidence"
     assert saved["checks"][0]["status"] == "pass"
-    assert not (tmp_path / "report.html").exists()
+    assert not (tmp_path / "report.html").exists()  # The stale page describes another report.
     assert not list(tmp_path.glob("*.tmp"))
-    expected = f"HTML report could not be saved: {reason}; report.json is complete"
-    assert html_failure_warning(error) == expected
-    assert save_failure_summary(report, tmp_path, error) == expected
-    assert json.loads((tmp_path / "report.json").read_text()) == saved
     assert not (tmp_path / "summary.json").exists()
     assert report.model_dump_json() == before
+
+
+def test_cleanup_failure_after_complete_json_keeps_the_report(tmp_path, monkeypatch):
+    unlink = Path.unlink
+
+    def fail_journal_unlink(self, missing_ok=False):
+        if self.name == "evidence.jsonl":
+            raise OSError(errno.EACCES, "denied")
+        return unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_journal_unlink)
+    with pytest.raises(ReportWriteError) as raised:
+        write_report(tiny_report(), tmp_path)
+    error = raised.value
+    assert error.failed_file == "evidence.jsonl" and error.json_complete is True
+    expected = "Report cleanup could not finish: permission denied; report.json is complete"
+    assert report_write_warning(error) == expected
+    assert save_failure_summary(tiny_report(), tmp_path, error) == expected
+    assert json.loads((tmp_path / "report.json").read_text())["overall"] == "pass"
+    assert not (tmp_path / "summary.json").exists()
 
 
 def test_json_write_failure_still_saves_summary_with_error_state(tmp_path, monkeypatch):
@@ -62,7 +89,7 @@ def test_json_write_failure_still_saves_summary_with_error_state(tmp_path, monke
 
     monkeypatch.setattr(Path, "replace", fail_json_replace)
     with pytest.raises(ReportWriteError) as raised:
-        write_report(report, tmp_path, html=True)
+        write_report(report, tmp_path)
     error = raised.value
     assert error.failed_file == "report.json" and error.json_complete is False
     assert error.errno == errno.ENOSPC
@@ -71,5 +98,4 @@ def test_json_write_failure_still_saves_summary_with_error_state(tmp_path, monke
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["state"] == "error"
     assert not (tmp_path / "report.json").exists()
-    assert not (tmp_path / "report.html").exists()
     assert not list(tmp_path.glob("*.tmp"))

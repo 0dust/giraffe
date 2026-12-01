@@ -23,21 +23,25 @@ from typing import Any, Callable
 
 from pydantic import ValidationError
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX hosts keep the in-process lock only
-    fcntl = None
-
 from . import states
 from . import models
 from .stop_cause import cause_of, finished_fields
 
+try:
+    import fcntl
+except ImportError:  # Native Windows: the CLI and UI do not run there; reports are read and exported only.
+    fcntl = None
+
 
 DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3,
                   "max_run_storage": 256 * 1024 ** 2}
-# HTML remains recognized for legacy runs and explicit CLI exports.
+# The empty file `run_folder_lock` locks; it is not storage and goes with its run.
+RUN_LOCK_FILE = ".report.lock"
+# A report.html temporary file older than this was left by a writer that stopped.
+ABANDONED_PAGE_SECONDS = 3600
 _FILES = {"report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
-          ".scale-down-event.json", ".scale-down-status.json"}
+          ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE}
+_PAGE_TEMPORARY = re.compile(r"report\.html\.[A-Za-z0-9_-]+\.tmp")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 logger = logging.getLogger(__name__)
 _metadata_lock = threading.RLock()
@@ -234,7 +238,12 @@ def update_metadata_if(directory: Path | str, expected: dict, changes: dict,
         lock.__exit__(None, None, None)
 
 
-def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = ()) -> dict:
+def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, ...] = (),
+                    append_error: str | None = None) -> dict:
+    """Merge `changes` into an existing run's `.web.json`; `append_error` adds a sentence to the saved error.
+
+    Never creates the run folder: a missing one raises FileNotFoundError.
+    """
     directory = Path(directory)
     with _run_lock(directory):
         values = read_run_metadata(directory / ".web.json")
@@ -243,6 +252,8 @@ def update_metadata(directory: Path | str, changes: dict, *, remove: tuple[str, 
         values |= changes
         for key in remove:
             values.pop(key, None)
+        if append_error and append_error not in (values.get("error") or ""):
+            values["error"] = " ".join(filter(None, (values.get("error"), append_error)))
         _write_metadata(directory, values)
         return values
 
@@ -597,7 +608,10 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
         from .reporting import write_report as writer
 
     directory = Path(directory)
-    with run_lock(directory):
+    _refuse_baseline(directory)  # before run_folder_lock could create its lock file
+    # Lock order: the folder's report lock before the run's metadata lock (write_report
+    # takes both again, re-entrantly).
+    with run_folder_lock(directory), run_lock(directory):
         if report_facts(directory / "report.json") is not None:
             return False
         writer(report, directory, preserve_evidence=preserve_evidence, create_directory=False, **options)
@@ -627,7 +641,12 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
     summary_path = directory / "summary.json"
     summary = (_read(summary_path) or None) if summary_path.is_file() else None
     journal = journal_intact(directory)
-    html = (directory / "report.html").is_file()
+    # An html_export warning is resolved only by the run's own Giraffe page: any other file at
+    # report.html (kept, never replaced) leaves the warning true.
+    html = False
+    if meta.get("error_kind") == states.ERROR_KIND_HTML_EXPORT and report is not None:
+        from .report_html import html_run_id
+        html = html_run_id(directory / "report.html") == report.run_id
     if alive is None:
         # Only an in-progress row has a writer that may still own it.
         alive = meta.get("state") in states.RUN_IN_PROGRESS_STATES and run_alive(directory, meta)
@@ -690,6 +709,172 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
         if update_metadata_if(directory, meta, changes, remove):
             return {key: value for key, value in (meta | changes).items() if key not in remove}
     return None
+def read_metadata(directory: Path | str) -> dict:
+    """A run folder's `.web.json`, or {} when it is missing, unreadable or not an object."""
+    return _read(Path(directory) / ".web.json")
+
+
+_process_locks: dict[Path, threading.Lock] = {}
+_process_locks_guard = threading.Lock()
+
+
+class FolderBusy(BlockingIOError):
+    """Another holder has the run folder's lock and the caller asked not to wait for it."""
+
+
+class _Hold:
+    """One acquisition of a folder lock; `active` ends when it is released (a copied context may outlive it).
+    `error`: the lock could not be taken (see `FolderLock`)."""
+
+    def __init__(self, error: OSError | None = None):
+        self.active = True
+        self.error = error
+
+
+# The folder locks the current context holds. The UI server takes a lock on its event loop
+# (take_run_folder_lock, never waiting) and then runs the writer in a worker thread, which inherits this
+# context: the writer's own run_folder_lock sees the lock is already held and takes no second one, so no
+# worker thread ever waits for a folder lock in the UI server.
+_held_folder_locks: contextvars.ContextVar[dict] = contextvars.ContextVar("held_folder_locks", default={})
+
+
+def _lock_key(directory: Path | str) -> str:
+    return os.path.realpath(directory)
+
+
+def _open_lock_file(directory: Path | str) -> int:
+    path = Path(directory) / RUN_LOCK_FILE
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path, flags, 0o644)
+
+
+def _try_lock(descriptor: int, directory: Path | str, *, blocking: bool) -> bool:
+    """Take the lock on an open lock file; False when `blocking` is off and another holder has it."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            return False
+        return True
+    with _process_locks_guard:
+        lock = _process_locks.setdefault(Path(_lock_key(directory)), threading.Lock())
+    return lock.acquire(blocking=blocking)
+
+
+def _unlock(descriptor: int, directory: Path | str) -> None:
+    if fcntl is None:
+        _process_locks[Path(_lock_key(directory))].release()
+    os.close(descriptor)  # Closing the descriptor releases the flock.
+
+
+def _locked_descriptor(directory: Path | str, *, blocking: bool) -> int:
+    """An open lock file holding the folder's lock; FolderBusy when `blocking` is off and it is taken."""
+    descriptor = _open_lock_file(directory)
+    try:
+        locked = _try_lock(descriptor, directory, blocking=blocking)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    if not locked:
+        os.close(descriptor)
+        raise FolderBusy(f"{directory} is locked by another writer")
+    return descriptor
+
+
+@contextlib.contextmanager
+def _holding(key: str, error: OSError | None = None):
+    hold = _Hold(error)
+    token = _held_folder_locks.set({**_held_folder_locks.get(), key: hold})
+    try:
+        yield
+    finally:
+        hold.active = False
+        _held_folder_locks.reset(token)
+
+
+@contextlib.contextmanager
+def run_folder_lock(directory: Path | str, *, blocking: bool = True):
+    """Hold a run folder's report lock, shared by every Giraffe process and thread.
+
+    Every writer of report.json and report.html replaces its file while holding
+    it, so a page is published only for the report.json it was rendered from.
+    The lock is an `flock` on RUN_LOCK_FILE inside the folder; the folder itself
+    is never created, so a deleted run raises FileNotFoundError. Hold it only
+    briefly: never while rendering. Reading a page never takes it (pages are only
+    ever replaced by rename). Re-entrant within a context that already holds it
+    (see `FolderLock`); `blocking=False` raises FolderBusy instead of waiting for
+    another holder. In a context whose `FolderLock` could not be taken, it tries
+    once more without waiting and raises that failure: the writer's own failure.
+    """
+    key = _lock_key(directory)
+    hold = _held_folder_locks.get().get(key)
+    if hold is not None and hold.active:
+        if hold.error is None:
+            yield
+            return
+        blocking = False  # Never wait in a worker thread of the UI server.
+    descriptor = _locked_descriptor(directory, blocking=blocking)
+    try:
+        with _holding(key):
+            yield
+    finally:
+        _unlock(descriptor, directory)
+
+
+class FolderLock:
+    """A run folder's lock taken without waiting (`take_run_folder_lock`), or the OSError that kept it from
+    being taken. Entering it makes the current context hold it: a writer's `run_folder_lock` in that context
+    (or in a worker thread started from it, which inherits the context) takes no second lock. When the lock
+    could not be taken, that `run_folder_lock` raises the failure instead (after one more attempt that does
+    not wait), so the writer handles it exactly as a failed write. Leaving it releases the lock."""
+
+    def __init__(self, directory: Path | str, descriptor: int | None, error: OSError | None):
+        self.directory, self.descriptor, self.error = directory, descriptor, error
+        self._held = None
+
+    def __enter__(self):
+        self._held = _holding(_lock_key(self.directory), self.error)
+        self._held.__enter__()
+        return self
+
+    def __exit__(self, *exc_info):
+        try:
+            self._held.__exit__(*exc_info)
+        finally:
+            if self.descriptor is not None:
+                descriptor, self.descriptor = self.descriptor, None
+                _unlock(descriptor, self.directory)
+
+
+def take_run_folder_lock(directory: Path | str) -> FolderLock | None:
+    """The folder's lock now, never waiting: None when another holder has it; a FolderLock carrying the error
+    when the lock file cannot be opened or locked (an OSError such as ENOSPC, EACCES or a deleted folder)."""
+    try:
+        return FolderLock(directory, _locked_descriptor(directory, blocking=False), None)
+    except FolderBusy:
+        return None
+    except OSError as error:
+        return FolderLock(directory, None, error)
+
+
+def remove_abandoned_page_temporaries(directory: Path | str, *, now: float | None = None) -> None:
+    """Delete report.html temporary files a stopped writer left behind (older than ABANDONED_PAGE_SECONDS)."""
+    cutoff = (time.time() if now is None else now) - ABANDONED_PAGE_SECONDS
+    try:
+        children = list(Path(directory).iterdir())
+    except OSError:
+        return
+    for child in children:
+        if not _PAGE_TEMPORARY.fullmatch(child.name):
+            continue
+        try:
+            info = child.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                child.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning("Could not remove the abandoned %s", child, exc_info=True)
 
 
 class Heartbeat:
@@ -771,7 +956,8 @@ def _file_sizes(directory: Path) -> dict[tuple[int, int], int]:
         except (FileNotFoundError, NotADirectoryError):
             continue
         if stat.S_ISREG(info.st_mode):
-            sizes[(info.st_dev, info.st_ino)] = info.st_size
+            if child.name != RUN_LOCK_FILE:
+                sizes[(info.st_dev, info.st_ino)] = info.st_size
         elif stat.S_ISDIR(info.st_mode):
             sizes.update(_file_sizes(child))
     return sizes
@@ -1118,6 +1304,19 @@ def _disk_usage(root: Path):
     return shutil.disk_usage(root)
 
 
+def remove_abandoned_pages(root: Path | str) -> None:
+    """remove_abandoned_page_temporaries for every run folder listed under `root`."""
+    try:
+        directories = list(Path(root).iterdir())
+    except OSError:
+        return
+    for directory in directories:
+        # The folders `_run` lists: visible, real directories with a report or run status.
+        if (not directory.name.startswith(".") and not directory.is_symlink() and directory.is_dir()
+                and any((directory / name).exists() for name in ("report.json", ".web.json"))):
+            remove_abandoned_page_temporaries(directory)
+
+
 def storage_summary(root: Path | str, *, active_id: str | None = None, limits: dict,
                     auto_cleanup: dict | None = None) -> dict:
     root = Path(root).resolve()
@@ -1217,6 +1416,7 @@ def apply_cleanup(root: Path | str, ids: list[str], *,
     plan = cleanup_plan(root, **criteria)
     candidates = {run["id"]: run for run in plan["candidates"]}
     protected = {run["id"]: run for run in plan["protected"]}
+    remove_abandoned_pages(root)
     deleted, skipped = [], []
 
     def stored_bytes():

@@ -237,7 +237,7 @@ def test_friendly_configuration_messages(override, expected, location, output_fo
 def test_cli_strips_assertion_prefix_but_keeps_field_location(output_format, monkeypatch, capsys):
     from pydantic import ValidationError
 
-    def invalid(args):
+    def invalid(args, **loaded):
         raise ValidationError.from_exception_data("RunConfig", [{
             "type": "assertion_error", "loc": ("targets", 0, "url"), "input": "PRIVATE_INPUT",
             "ctx": {"error": AssertionError("target url rejected")},
@@ -554,17 +554,17 @@ def test_cli_prints_the_retained_check_summary(policy, retained, tmp_path, monke
     path.write_text(json.dumps(values(retention=policy)))
     monkeypatch.setattr("giraffe.cli._run", run)
     directory = tmp_path / "run"
-    assert main(["run", "--config", str(path), "--skip-preflight", "--output", str(directory), "--html"]) == 1
+    assert main(["run", "--config", str(path), "--skip-preflight", "--output", str(directory)]) == 1
     captured = capsys.readouterr()
     saved = json.loads((directory / "report.json").read_text())
     assert " ".join(saved["checks"][0]["summary"].split()) in " ".join(captured.out.split())
     assert captured.out.startswith("FAIL  Answer correctness failed\n")  # the separating blank line is on stderr
     assert "RAM" not in captured.out
+    from tests.test_report_export import export_text
     for secret in ["EXPECTED_SECRET", "RECEIVED_SECRET"]:
         assert (secret in captured.out) == retained
-        assert (secret in (directory / "report.html").read_text()) == retained
+        assert (secret in export_text(directory)) == retained
         assert secret not in captured.err
-
 
 
 def test_invalid_endpoint_port_blocks_before_traffic(tmp_path, monkeypatch, capsys):

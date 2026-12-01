@@ -24,8 +24,11 @@ export function browserDOM(listeners) {
     get nextSibling(){return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this)+1] || null;}
     get attributes(){return [...this.attrs].map(([name,value])=>({name,value}));}
     get id(){return this.getAttribute('id') || '';}
+    set id(value){this.setAttribute('id',String(value));}
     get dataset(){return Object.fromEntries([...this.attrs].filter(([name])=>name.startsWith('data-')).map(([name,value])=>[name.slice(5).replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase()),value]));}
     get classList(){const self=this;return {contains:name=>(self.getAttribute('class') || '').split(' ').includes(name),add(name){if(!this.contains(name))self.setAttribute('class',`${self.getAttribute('class') || ''} ${name}`.trim());},remove(name){self.setAttribute('class',(self.getAttribute('class') || '').split(' ').filter(item=>item!==name).join(' '));},toggle(name,on){if(on)this.add(name);else this.remove(name);}};}
+    get checked(){return this.hasAttribute('checked');}
+    set checked(value){if(value)this.setAttribute('checked','');else this.removeAttribute('checked');}
     get open(){return this.hasAttribute('open');}
     set open(value){if(value)this.setAttribute('open','');else this.removeAttribute('open');}
     get innerHTML(){return this.childNodes.map(node=>node.outerHTML).join('');}

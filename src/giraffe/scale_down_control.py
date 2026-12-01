@@ -37,6 +37,11 @@ def _read(path: Path, limit: int):
     return value
 
 
+def read_status(directory: Path) -> dict:
+    """The bounded `.scale-down-status.json` of a run folder (OSError or ValueError when unusable)."""
+    return _read(Path(directory) / STATUS_FILE, MAX_STATUS_BYTES)
+
+
 def _identity(path):
     info = path.lstat()
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size

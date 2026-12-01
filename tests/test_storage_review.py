@@ -27,7 +27,6 @@ def test_foreign_report_directories_are_never_cleanup_candidates(tmp_path, proof
     if proof == "missing-versions":
         value = {"run_id": "coverage", "started_at": "2020-01-01"}
     (foreign / "report.json").write_text(json.dumps(value))
-    (foreign / "report.html").write_text("pytest coverage")
     if proof == "foreign-state":
         (foreign / ".web.json").write_text('{"id":"different","state":"completed"}')
     os.utime(foreign, (1, 1))
@@ -77,7 +76,7 @@ def test_cleanup_maximum_scans_each_directory_constant_times(tmp_path, monkeypat
 
 @pytest.mark.parametrize("extension", ["html", "json"])
 def test_input_hash_tampering_fails_loaders_and_downloads(tmp_path, extension):
-    path, _ = write_report(synthetic_report(2, 10, "all"), tmp_path / "saved")
+    path = write_report(synthetic_report(2, 10, "all"), tmp_path / "saved")
     raw = json.loads(path.read_text())
     next(iter(raw["inputs"].values()))[0]["content"] = "changed evidence"
     path.write_text(json.dumps(raw))
@@ -140,14 +139,15 @@ def test_real_web_baseline_failure_removes_new_directory(tmp_path, monkeypatch, 
     assert load_report(source).requests
 
 
-@pytest.mark.parametrize("extensions", [("html", "html"), ("json", "html"), ("json", "json")])
+@pytest.mark.parametrize("extensions", [("html", "html"), ("json", "json")])
 async def test_downloads_are_single_flight_sampled_and_json_avoids_full_loader(tmp_path, monkeypatch, extensions):
     import giraffe.web as web
 
     write_report(synthetic_report(30, 1024, "all"), tmp_path / "saved")
     (tmp_path / "saved" / ".web.json").write_text('{"id":"saved","state":"completed"}')
     entered, release = threading.Event(), threading.Event()
-    original_html, original_json = web._render, web.expanded_report_chunks
+    import giraffe.report_html as report_html
+    original_html, original_json = report_html._render_in_child, web.expanded_report_chunks
     calls = []
     guard = threading.Lock()
 
@@ -159,15 +159,16 @@ async def test_downloads_are_single_flight_sampled_and_json_avoids_full_loader(t
             entered.set()
             assert release.wait(2)
 
-    def html(report):
+    def html(directory, temporary, *group):
         enter("html")
-        return original_html(report)
+        return original_html(directory, temporary, *group)
 
     def chunks(path):
         enter("json")
         yield from original_json(path)
 
-    monkeypatch.setattr(web, "_render", html)
+    # The UI renders a page in a child process; this is the server side of that call.
+    monkeypatch.setattr(report_html, "_render_in_child", html)
     monkeypatch.setattr(web, "expanded_report_chunks", chunks)
     expected = load_report(tmp_path / "saved").model_dump(mode="json")
     if extensions == ("json", "json"):
@@ -199,34 +200,44 @@ async def test_downloads_are_single_flight_sampled_and_json_avoids_full_loader(t
     assert all("download_" + extension in meta["resources"]["sampled_peak_rss_bytes"] for extension in extensions)
 
 
-async def test_download_cancellation_waits_for_worker_before_releasing_lock(tmp_path, monkeypatch):
-    import giraffe.web as web
+@pytest.mark.realtime(reason="a child-process render holds the render slot while worker threads wait")
+async def test_a_cancelled_download_holds_the_render_slot_until_its_render_ends(tmp_path, monkeypatch):
+    """Renders are bounded process-wide, so the second run's page waits for the first run's render.
 
-    write_report(synthetic_report(2, 10, "none"), tmp_path / "saved")
+    A cancelled download keeps its slot (and its temporary folder) until its render
+    finishes; it does not return while the render still writes.
+    """
+    import giraffe.report_html as report_html
+
+    for name in ("first", "second"):
+        write_report(synthetic_report(2, 10, "none"), tmp_path / name)
     entered, release = threading.Event(), threading.Event()
     renders = []
-    original = web._render
+    original = report_html._render_in_child
 
-    def render(report):
-        renders.append(1)
+    def render(source, temporary, *group):
+        renders.append(source.parent.name)
         if len(renders) == 1:
             entered.set()
-            assert release.wait(2)
-        return original(report)
+            assert release.wait(5)
+        return original(source, temporary, *group)
 
-    monkeypatch.setattr(web, "_render", render)
+    # The server side of the child-process render that a download falls back to.
+    monkeypatch.setattr(report_html, "_render_in_child", render)
     app = create_app(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
-        first = asyncio.create_task(client.get("/api/runs/saved/report.html"))
-        assert await asyncio.to_thread(entered.wait, 1)
+        first = asyncio.create_task(client.get("/api/runs/first/report.html"))
+        assert await asyncio.to_thread(entered.wait, 5)
         first.cancel()
-        second = asyncio.create_task(client.get("/api/runs/saved/report.html"))
-        await asyncio.sleep(.02)
-        assert len(renders) == 1
+        second = asyncio.create_task(client.get("/api/runs/second/report.html"))
+        await asyncio.sleep(.2)
+        assert not first.done()
+        assert renders == ["first"]
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await first
         assert (await second).status_code == 200
+        assert renders == ["first", "second"]
 
 
 async def test_cancelled_run_skips_cleanup_and_always_persists_final_state(tmp_path, monkeypatch, local_tokenizer):
@@ -261,21 +272,13 @@ async def test_cancelled_run_skips_cleanup_and_always_persists_final_state(tmp_p
     assert "auto_cleanup" not in meta
 
 
-async def test_cancellation_during_cleanup_waits_and_records_log_before_clearing_active(tmp_path, monkeypatch, local_tokenizer):
+@pytest.mark.realtime(reason="a child-process render holds the render slot while worker threads wait")
+async def test_cleanup_follows_report_html_after_the_slot_is_free_and_shutdown_waits_for_it(tmp_path, monkeypatch, local_tokenizer):
     import giraffe.web as web
 
     write_report(synthetic_report(2, 10, "none"), tmp_path / "old")
-    captured = []
     entered, release = threading.Event(), threading.Event()
     original = web.automatic_cleanup
-
-    original_start = web._RunThread.start
-
-    def capture_execution(worker):
-        captured.append(asyncio.current_task())
-        original_start(worker)
-
-    monkeypatch.setattr(web._RunThread, "start", capture_execution)
 
     async def runner(configuration, **kwargs):
         return web_report(configuration)
@@ -284,8 +287,9 @@ async def test_cancellation_during_cleanup_waits_and_records_log_before_clearing
         identifier = kwargs["active_id"]
         meta = json.loads((tmp_path / identifier / ".web.json").read_text())
         assert meta["state"] == "completed"  # Final result is durable before cleanup starts.
+        assert (tmp_path / identifier / "report.html").is_file()  # The page counts toward storage.
         entered.set()
-        assert release.wait(2)
+        assert release.wait(5)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(web, "run_suite", runner)
@@ -294,14 +298,10 @@ async def test_cancellation_during_cleanup_waits_and_records_log_before_clearing
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
             identifier = (await client.post("/api/runs", json={"config": config()})).json()["id"]
-            assert await asyncio.to_thread(entered.wait, 1)
-            captured[0].cancel()
-            await asyncio.sleep(.01)
-            assert (await client.get("/api/bootstrap")).json()["active_run_id"] == identifier
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await captured[0]
+            assert await asyncio.to_thread(entered.wait, 10)
+            # The next run can start while the finished one writes its page and cleans up.
             assert (await client.get("/api/bootstrap")).json()["active_run_id"] is None
+            release.set()
     meta = json.loads((tmp_path / identifier / ".web.json").read_text())
     assert meta["state"] == "completed"
     assert meta["auto_cleanup"]["deleted"] == ["old"]

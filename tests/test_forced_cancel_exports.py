@@ -346,6 +346,8 @@ async def test_real_web_run_journals_every_terminal_request(tmp_path, monkeypatc
     finally:
         await asyncio.to_thread(job["worker"].owner.close)
         await asyncio.gather(task, return_exceptions=True)
+        # report.html and cleanup finish after the run releases its slot.
+        await asyncio.gather(*inspect.getclosurevars(execute).nonlocals["html_tasks"])
     assert job["state"] == "completed"
     assert len(captured) == 1
     assert not (job["directory"] / "evidence.jsonl").exists()
@@ -436,7 +438,7 @@ def test_cli_forced_cancel_without_signal_handlers_saves_partial_report(tmp_path
         assert result["run_id"] == saved["run_id"]
         assert result["abort_reason"] == "run cancelled"
         assert result["summary"] == "Partial evidence saved."
-        assert result["report_paths"] == {"json": str(directory / "report.json"), "html": None}
+        assert result["report_paths"] == {"json": str(directory / "report.json"), "html": str(directory / "report.html")}
         assert result["auto_cleanup"] is None
     else:
         assert output.out.startswith("INCONCLUSIVE  Stopped\n")
