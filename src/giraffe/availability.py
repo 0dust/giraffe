@@ -643,7 +643,9 @@ RULES = {
     "tpot": pace, "tpot_estimate": pace, "tpot_direct": pace, "generation_pace": pace,
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
     "completion_tail": lambda k, r, f: Explanation("data_missing", "No matching last-answer and completion timestamps were recorded.", "Rerun with a current Giraffe version; fix request errors if replies stopped before answer text."),
-    "client_preparation": lambda k, r, f: Explanation("data_missing", "Client preparation timestamps were not recorded for these requests.", "Rerun with a current Giraffe version to record client preparation timing."),
+    "client_preparation": lambda k, r, f: Explanation(
+        "data_missing", f"Preparation time was not recorded for {sum(x.client_preparation_ms is None for x in f.population)}/{f.n} requests in this window.",
+        "Open the request results (see Outcomes) for the requests without it."),
     "configured_ceiling": lambda k, r, f: Explanation("not_configured", "No Simultaneous limit is set; Giraffe applied no cap on in-flight requests.", "Set Simultaneous limit (config key concurrency) to cap parallel requests."),
     "max_event_loop_delay": event_loop,
     "cached_tokens": cache, "cached_length": cache, "cached_share": cache,
@@ -671,7 +673,7 @@ for _key in ("kv_cache", "prefix_cache", "prefix_hit_rate", "preemptions", "thro
 # rates, collectors and baseline caches do not require successful replies.
 RATE_USAGE = {"input_throughput", "output_throughput", "completion_throughput", "total_throughput",
               "output_rate", "output_per_in_flight", "total_per_in_flight"}
-REPLY_KEYS = {"response_latency", "first_useful_output", "first_reasoning", "reasoning_tokens", "reasoning_length",
+REPLY_KEYS = {"client_preparation", "response_latency", "first_useful_output", "first_reasoning", "reasoning_tokens", "reasoning_length",
               "reasoning_read_gap", "client_ttft", "itl", "tpot", "tpot_estimate", "tpot_direct", "generation_pace",
               "answer_read_gap", "longest_stream_pause", "answer_streaming", "completion_tail", "cached_tokens",
               "cached_length", "cached_share", "input_tokens", "input_length", "answer_tokens", "answer_length",

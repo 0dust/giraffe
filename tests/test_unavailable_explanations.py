@@ -1202,3 +1202,15 @@ def test_unattributed_cancellation_does_not_prove_run_stop(termination):
     value = report([r], abort_reason=states.STOP_REQUEST_BUDGET, limits_reached=['max_requests'])
     row = summary(value)['metrics']['response_latency']
     assert 'request budget' not in row['reason']
+
+
+def test_unrecorded_client_preparation_names_failed_requests_not_giraffe_version():
+    failed = summary(issue_report(valid=False, status="failed"))["metrics"]["client_preparation"]
+    assert failed["value"] is None
+    assert "5 of 5 failed or invalid" in failed["reason"] and "Fix the failing requests" in failed["action"]
+    unrecorded = summary(issue_report())["metrics"]["client_preparation"]
+    assert unrecorded["reason"] == "Preparation time was not recorded for 5/5 requests in this window."
+    for row in (failed, unrecorded):
+        assert "Giraffe version" not in row["reason"] + row["action"]
+    measured = summary(issue_report(client_preparation_ms=2))["metrics"]["client_preparation"]
+    assert measured["value"] is not None

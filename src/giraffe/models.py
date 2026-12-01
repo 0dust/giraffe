@@ -2440,7 +2440,7 @@ class RequestRecord(PersistedModel):
     completed_ms: float | None = None
     timing_start_ms: float | None = None
     request_body_sent_ms: float | None = None
-    client_preparation_ms: float = 0
+    client_preparation_ms: float | None = None
     scheduled_ms: float | None = None
     client_wait_ms: float | None = None
     overlap: int = 1
