@@ -35,6 +35,8 @@ from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, l
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
 from .overlap import NEEDS_STREAM, max_evidenced_overlap, scheduling_delay_windows
+from .pack_results import (CACHE_NOTE, LOAD_PASS, describe_pack_passes, observed_pack_traffic,
+                           pack_overlap_missing, pack_schedule_note, pack_verdict_text, repeat_pass_label)
 from .request_pack import pack_identity, pack_preview, pack_specs
 from .timeout_warning import TimeoutWatch, format_timeout_warning
 from .request_outcome import count_outcomes, preparation_failure_reason, request_outcome
@@ -2409,6 +2411,7 @@ def _pack_results(run: _Run, target: Target) -> dict:
     limits = _check_config(run.config, "correctness").limits
     target_records = [r for r in run.records if r.target == target.name]
     delays = scheduling_delay_windows(run)
+    concurrency = run.config.effective_check("correctness")["concurrency"]
     for case, spec in zip(cases, run.pack_specs, strict=True):
         loaded = [r for r in run.records if r.target == target.name and r.fixture_id == spec.fixture_id
                   and (r.scenario == "pack_loaded" or bool(r.load_point))]
@@ -2417,7 +2420,6 @@ def _pack_results(run: _Run, target: Target) -> dict:
         failed = _cannot_meet_correctness(stats, limits.min_correctness)
         observed = bool(loaded) and all(request_outcome(r) == "ok" and r.score is not None for r in loaded)
         evidenced = max_evidenced_overlap((r for r in loaded if r.score is not None), target_records, delays)
-        concurrency = run.config.effective_check("correctness")["concurrency"]
         concurrent = concurrency == 1 or evidenced >= 2
         case["loaded"] = {**stats, "accuracy": accuracy, "evidenced_overlap": evidenced, "evidenced_overlap_capped_at": 2,
                           "configured_concurrency": concurrency,
@@ -2436,11 +2438,13 @@ def _pack_results(run: _Run, target: Target) -> dict:
     loaded_status = ("fail" if any(case["loaded"]["status"] == "fail" for case in cases)
                      else "pass" if cases and all(case["loaded"]["status"] == "pass" for case in cases)
                      else "inconclusive")
-    return {"control_status": control_status, "loaded_status": loaded_status, "coverage_complete": coverage,
+    pack = {"control_status": control_status, "loaded_status": loaded_status, "coverage_complete": coverage,
             "all_cases_scored": all_scored, "cases": cases,
-            "workload_note": "Repeated, warmed workload; quiet controls and traffic repeat requests and may benefit caches.",
+            "workload_note": CACHE_NOTE,
             "unique_effective_requests": preview["unique_effective_requests"],
             "repeated_requests_per_target": preview["repeated_requests_per_target"]}
+    describe_pack_passes(pack, target_records, use_load="load" in run.config.checks, concurrency=concurrency)
+    return pack
 
 
 def _checks(run: _Run, target: Target) -> list[CheckResult]:
@@ -2901,16 +2905,16 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             pack = _pack_results(run, target)
             metrics["request_pack"] = pack
             if pack["control_status"] == "fail" and status != "blocked":
-                status, summary = "fail", "Quiet request-pack checks failed; loaded-stage outcomes are reported separately."
+                status, summary = "fail", pack_verdict_text(pack, "control_fail")
             elif pack["control_status"] != "pass" and status == "pass":
-                status, summary = "inconclusive", "Quiet request-pack coverage is incomplete or includes unscored cases."
+                status, summary = "inconclusive", pack_verdict_text(pack, "control_incomplete")
             elif pack["loaded_status"] == "fail":
-                status, summary = "fail", "Loaded request-pack answers failed the per-case correctness limit."
+                status, summary = "fail", pack_verdict_text(pack, "repeat_fail")
             elif pack["loaded_status"] != "pass" and status == "pass":
-                status, summary = "inconclusive", "Request-pack cases lack complete scored concurrent evidence."
+                status, summary = "inconclusive", pack_verdict_text(pack, "repeat_incomplete")
             elif status == "pass":
-                summary = ("Every request-pack case passed quiet and loaded scoring."
-                           if config.concurrency > 1 else "Every request-pack case passed quiet and serial scoring.")
+                summary = pack_verdict_text(pack, "pass")
+            summary += observed_pack_traffic(pack)
         if status == "fail" and check_id in {"cancellation", "recovery"}:
             answer_failures = _answer_failures(records, warm)
             if check_id == "recovery" and metrics["accuracy"] is not None and metrics["accuracy"] >= limits.min_correctness:
@@ -3257,10 +3261,10 @@ def _verdict_summary(check, config, records, budget):
                              if name != "recovery_max_ratio" else f"limits.{name}" for name in options)
         remedy = f"set {option} to your service's acceptance target and rerun"
     elif reason == "scoring_disabled":
-        remedy = "configure an answer scorer for each unscored request-pack case, then complete its quiet and loaded passes; performance measurements remain available without answer scoring"
+        remedy = "configure an answer scorer for each unscored request-pack case, then complete both passes; performance measurements remain available without answer scoring"
     elif metrics.get("request_pack") and check.status == "inconclusive" and (
             not metrics["request_pack"]["coverage_complete"] or not metrics["request_pack"]["all_cases_scored"]):
-        remedy = ("finish quiet and loaded scoring for every request-pack case and inspect any AI judge errors or unfinished answers; "
+        remedy = ("finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; "
                   f"global samples does not select the case count. {budget}")
     elif check.status == "inconclusive" and any(_reasoning_budget(r) for r in records):
         remedy = _output_budget_guidance(config, records, check.id)
@@ -3285,7 +3289,8 @@ def _verdict_summary(check, config, records, budget):
     elif any(word in text for word in ("run budget", "run deadline", "no applicable")):
         remedy = budget + (" Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic"
                           if config.max_duration_seconds is not None else "")
-    elif any(word in text for word in ("overlap", "concurrent")) and check.status == "inconclusive":
+    elif check.status == "inconclusive" and (pack_overlap_missing(metrics["request_pack"])
+            if metrics.get("request_pack") else any(word in text for word in ("overlap", "concurrent"))):
         remedy = ("enable parallel serving on the server and streaming (stream: true, omit --nonstream), "
                   "disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel")
     elif check.id == "cancellation" and not config.stream:
@@ -3651,10 +3656,10 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         warnings.append("Legacy cancellation.cancel_after_ms does not schedule the disconnect; "
                         "cancel_after_chunks controls cancellation after useful answer chunks.")
     if run.pack_specs:
-        warnings.append("Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.")
-        warnings.append("Request-pack correctness covers every case; global samples does not select case count. "
-                        "With Load test, the selected traffic supplies the loaded pass. Otherwise one quiet pass and a concurrent pass of at least default concurrency run. "
-                        "Legacy request previews omit this extra concurrent pass.")
+        warnings.append(CACHE_NOTE)
+        if "correctness" in config.checks:
+            repeat = LOAD_PASS if "load" in config.checks else repeat_pass_label(config.effective_check("correctness")["concurrency"])
+            warnings.append(pack_schedule_note(repeat))
     observations = {"resources": {
                         "sampled_peak_rss_bytes": dict(sampler.peaks),
                         "rss_at_start_bytes": run.rss_at_start_bytes,

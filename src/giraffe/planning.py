@@ -24,6 +24,7 @@ from giraffe.identities import gateway_identities_only
 from giraffe.logprob_workload import corpus_width, sample_count
 from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, saved_shape_warnings
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
+from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
 from giraffe.workloads import fixed_session_turns, label_prompt, prefix_admitted
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
@@ -1271,13 +1272,15 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         count = len(config.request_pack.cases) if pack else None
         add("pack_control", count, "Sends each of your questions once. The answer and arrival checks reuse these results."
             if pack else "Add your questions to calculate their request count.",
-            source="your dataset", kind="exact" if pack else "bounded", title="Your questions (one each)")
+            source="your dataset", kind="exact" if pack else "bounded", title=SERIAL_PASS)
         if not pack:
             warnings.append("The selected dataset is empty; request counts and run readiness are incomplete.")
 
     if pack_selected and "correctness" in selected and "load" not in selected and pack:
-        count = max(len(config.request_pack.cases), config.effective_check("correctness")["concurrency"])
-        add("pack_loaded", count, "Concurrent answer pass over your questions.", source="your dataset")
+        concurrency = config.effective_check("correctness")["concurrency"]
+        count = max(len(config.request_pack.cases), concurrency)
+        add("pack_loaded", count, "Repeats your questions at the configured concurrency.",
+            source="your dataset", title=repeat_pass_label(concurrency))
 
     if "context" in selected:
         context_options = config.effective_check("context")

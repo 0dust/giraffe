@@ -147,6 +147,8 @@ async def test_pack_loaded_effective_one_with_unset_ceiling_passes(client):
                                                 max_duration_seconds=None))
     check = next(row for row in report.checks if row.id == "correctness")
     assert check.status == "pass"
+    assert check.metrics["request_pack"]["repeat_label"] == "One request at a time (repeat)"
+    assert "one request at a time (repeat)" in check.summary
     assert all(case["loaded"]["configured_concurrency"] == 1
                for case in check.metrics["request_pack"]["cases"])
     assert all(record.overlap == 1 for record in report.requests)

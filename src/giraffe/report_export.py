@@ -15,6 +15,7 @@ import argparse
 import base64
 import contextlib
 import gzip
+import hashlib
 import html
 import io
 import json
@@ -82,6 +83,16 @@ def _assets() -> tuple[str, str, str]:
     modules = tuple("data:text/javascript;base64," + base64.b64encode(
         (STATIC / name).read_bytes()).decode("ascii") for name in ("run-view.mjs", "report-view.mjs"))
     return css, *modules
+
+
+@lru_cache(maxsize=1)
+def _renderer_version() -> str:
+    """Identify the static content actually embedded in a cached standalone report."""
+    digest = hashlib.sha256()
+    for asset in _assets():
+        digest.update(asset.encode("utf-8"))
+        digest.update(b"\0")
+    return f"{EXPORT_FORMAT}-{digest.hexdigest()}"
 
 
 def performance_selections(report: RunReport) -> dict:
@@ -399,7 +410,7 @@ def unpacked_payload(value: dict) -> dict:
 def page_source(head: str) -> dict | None:
     """The report.json a saved page was rendered from, read from the start of the page."""
     match = _SOURCE_META.search(head)
-    if match is None or match.group(1) != EXPORT_FORMAT:
+    if match is None or match.group(1) != _renderer_version():
         return None
     return {"report_sha256": match.group(2), "run_dir": html.unescape(match.group(3))}
 
@@ -422,7 +433,7 @@ def render_report_html(report: RunReport, directory: Path, *, source_sha256: str
     imports = script_json({"imports": {"giraffe:run-view": run_view, "giraffe:report-view": report_view}})
     source = payload["meta"]["source"]
     return ("<!doctype html>\n<html lang=\"en\" data-theme=\"dark\" class=\"exported-report\"><head><meta charset=\"utf-8\">"
-            f'<meta name="giraffe-export" content="{EXPORT_FORMAT}" data-report-sha256="{source["report_sha256"]}" '
+            f'<meta name="giraffe-export" content="{_renderer_version()}" data-report-sha256="{source["report_sha256"]}" '
             f'data-run-dir="{html.escape(source["run_dir"], quote=True)}">'
             f'<meta name="{HTML_RUN_ID_META}" content="{html.escape(report.run_id, quote=True)}">'
             f'<meta http-equiv="Content-Security-Policy" content="{html.escape(CSP, quote=True)}">'
