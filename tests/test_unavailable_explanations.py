@@ -202,9 +202,9 @@ def _assert_named_windows_offered(metrics, distributions, facts):
             assert name in menu, (name, list(menu), key, row)
             window = menu[name]
             assert window['id'] != facts.window.get('id'), (name, key, row)
-            # 2. Strict: rebuilt with build_performance, it has a value or samples for this metric.
+            # 2. Strict: rebuilt with build_performance, it has a computed value for this metric (a measured 0 counts).
             other = build(facts.report, target=target, window=window['id'])['targets'][0]['summaries'][window['id']]['metrics'][key]
-            assert other['value'] is not None or other['sample_count'], (window['id'], key, other)
+            assert other['value'] is not None, (window['id'], key, other)
 
 
 @pytest.fixture(autouse=True)
@@ -1761,4 +1761,41 @@ def test_window_recommendation_cost_is_bounded(monkeypatch):
     monkeypatch.setattr(performance, 'window_metrics', lambda *a, **k: calls.append(1) or original(*a, **k))
     row = build_performance(value, target='t0', window=windows[3]['id'])['targets'][0]['summaries'][windows[3]['id']]['metrics']['client_preparation']
     assert row['value'] is None and 'choose' not in (row['action'] or '').lower()
-    assert len(calls) <= 2, len(calls)
+    # Candidates are the windows holding the requests the explanation is about (only this stage) plus the full run.
+    assert len(calls) <= 1, len(calls)
+
+
+# Round 9: a window is recommended only for its computed value; producer pace reasons win over truncation.
+@pytest.mark.usefixtures('local_tokenizer')
+@pytest.mark.parametrize('scenario,key,recommends', [
+    # 1 s stage at 2 requests/s, both replies in Drain, prompt_tokens=0: Drain has usage samples but no ratio.
+    ('nf_cache_zero_denominator', 'cached_share', None),
+    # Control: a measured 0% share is a value, so Drain is recommended.
+    ('nf_cache_measured_zero', 'cached_share', 'Drain'),
+    # Two rates: the full run pools two load points (no Goodput); no single stage holds both late replies.
+    ('nf_goodput_two_rates', 'goodput', None),
+])
+def test_recommended_window_has_a_computed_value(scenario, key, recommends):
+    from tests.explanation_corpus import new_findings
+    value = dict(new_findings())[scenario]
+    windows = build_performance(value)['targets'][0]['windows']
+    stage = next(w for w in windows if w['kind'] == 'stage' and w['dispatch_count'] and not w['completion_count'])
+    row = build_performance(value, window=stage['id'])['targets'][0]['summaries'][stage['id']]['metrics'][key]
+    assert row['value'] is None and 'none completed inside it' in row['reason'], row
+    if recommends is None:
+        assert 'Choose' not in row['action'], row
+    else:
+        assert row['action'].startswith(f'Choose {recommends} ('), row
+
+
+@pytest.mark.parametrize('scenario,cause,needle', [
+    ('nf_truncated_short_answer', 'too_few_samples', '1 token or fewer'),
+    ('nf_truncated_multi_token', 'data_missing', 'truncated'),
+])
+def test_short_answer_reason_wins_over_truncated_read_timing(scenario, cause, needle):
+    from tests.explanation_corpus import new_findings
+    value = dict(new_findings())[scenario]
+    metrics = summary(value)['metrics']
+    for key in ('generation_pace', 'tpot', 'tpot_direct'):
+        row = metrics[key]
+        assert row['value'] is None and row['cause'] == cause and needle in row['reason'], (key, row)

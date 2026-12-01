@@ -231,31 +231,32 @@ class WindowFacts:
                 and (window.get("end_inclusive") or record.completed_ms < window["end_ms"]))
 
     def measures(self, window, key):
-        """Whether the summary's own computation gives ``window`` a value or samples for ``key`` (computed once per window)."""
+        """Whether the summary's own computation gives ``window`` a value for ``key`` (computed once per window).
+
+        A measured 0 counts; samples that produced no value (e.g. a zero denominator) do not.
+        """
         from .performance import window_metrics
         cache = self.__dict__.setdefault("window_metric_cache", {})
         if window["id"] not in cache:
             cache[window["id"]] = window_metrics(self.report, window)
-        row = cache[window["id"]].get(key) or {}
-        return row.get("value") is not None or bool(row.get("sample_count"))
+        return (cache[window["id"]].get(key) or {}).get("value") is not None
 
-    def choose(self, matches, wording=None, fallback=None, key=None):
+    def choose(self, matches, wording=None, fallback=None, key=None, about=()):
         """Point to another offered window of THIS workload, the first that ``matches`` in menu order.
 
         Only the current cohort's windows are ever considered, so a label (which omits the workload) is unambiguous.
         ``matches(window, records)`` tests a window and the cohort's records. Without ``wording`` the match is named by
-        its exact menu label. With ``key`` a window qualifies only if its own computed metric has a value: the summary is
-        the only judge. The full run holds every sub-window's requests, so if it has no value nothing else is computed.
+        its exact menu label. With ``key`` a window qualifies only if its own computed metric value is not None: the
+        summary is the only judge. The candidates are then bounded by the explanation itself: the windows holding at
+        least one of the ``about`` requests, plus the workload's full run, each computed lazily and at most once.
         """
         from .performance import window_name
-        own = [w for w in self.offered if w.get("cohort_id") == self.cohort_id]
+        own = [w for w in self.offered if w.get("cohort_id") == self.cohort_id and w.get("id") != self.window.get("id")]
         if key is not None:
-            full = next((w for w in own if w.get("kind") == "full"), None)
-            if full is None or not self.measures(full, key):
-                return fallback
+            own = [w for w in own if w.get("kind") == "full" or any(self.holds(w, r) for r in about)]
         records = self.window_records.get(self.cohort_id, [])
         for w in own:
-            if w.get("id") != self.window.get("id") and matches(w, records) and (key is None or self.measures(w, key)):
+            if matches(w, records) and (key is None or self.measures(w, key)):
                 return f"Choose {wording or window_name(w)} in the Measurement menu."
         return fallback
 
@@ -317,6 +318,10 @@ PACE_KEYS = frozenset({"tpot", "tpot_estimate", "tpot_direct", "generation_pace"
 READ_KEYS = frozenset({"answer_read_gap", "longest_stream_pause", "answer_streaming"})
 ANSWER_TIMING_KEYS = PACE_KEYS | READ_KEYS | {"completion_tail"}
 FAILURES = frozenset({"timeout", "cancelled", "failed", "invalid", "in_flight"})
+# Pace reasons a truncated read log produces by itself (reads dropped, so no counted reads or no interval).
+TRUNCATION_REASONS = frozenset({"single_read", "no_timing"})
+# Pace reasons under which the answer has no read interval at all, whatever the timestamps kept.
+INTERVAL_FREE_REASONS = frozenset({"short_answer", "tool_call"})
 # code: (phrase after "n/m", action, cause kind). One phrase per recorded per-request cause.
 RECORD_CAUSES = {
     "timeout": ("timed out", ERRORS_ACTION, "data_missing"),
@@ -358,7 +363,12 @@ def record_cause(key, record):
         return "not_streamed"
     if key in REASONING_KEYS and not WindowFacts.has_reasoning(record):
         return "no_reasoning"
-    if key in ANSWER_TIMING_KEYS and record.read_timestamps_truncated:
+    # The producer's own pace reason. Truncation is the cause only when the answer needed a read interval that the
+    # truncated timestamps lost (the producer then saw too few reads or no interval); any other recorded reason,
+    # e.g. a one-token answer, holds whatever the timestamps kept.
+    code = (record.generation_pace_reason or ("",))[0]
+    if key in ANSWER_TIMING_KEYS and record.read_timestamps_truncated and (
+            key == "completion_tail" or code in TRUNCATION_REASONS or code == ""):
         return "truncated"
     no_text = not record.answer_chars and not record.output
     if key in ANSWER_TIMING_KEYS and no_text and record.tool_calls:
@@ -366,9 +376,12 @@ def record_cause(key, record):
     if key in PACE_KEYS:
         if key == "tpot_direct" and record.generation_tokens_per_second is not None:
             return "no_direct"
-        code = (record.generation_pace_reason or ("",))[0]
         if code in RECORD_CAUSES:
             return code
+    if key in READ_KEYS and code in INTERVAL_FREE_REASONS:
+        return code
+    if key in ANSWER_TIMING_KEYS and record.read_timestamps_truncated:
+        return "truncated"
     if key in ANSWER_TIMING_KEYS and no_text:
         return "no_answer"
     if key in PACE_KEYS | READ_KEYS and (record.answer_reads or 0) <= 1:
@@ -415,7 +428,7 @@ def missing_by_outcome(f, key, label):
         return Explanation("data_missing", f"{f.run_stop[1]} {missing}/{f.n} request(s) were cancelled by it before the client recorded {label}.",
                            run_stop_action(f.run_stop[0]))
     if causes and set(causes) <= FAILURES:
-        other = f.choose(lambda w, rs: True, key=key)
+        other = f.choose(lambda w, rs: True, key=key, about=[r for r in f.population if record_value(key, r) is None])
         return Explanation("data_missing", f"{missing}/{f.n} requests failed, timed out or were cancelled before the client recorded {label}.",
                            ERRORS_ACTION + (f" Or {other[0].lower()}{other[1:]}" if other else ""))
     if set(causes) == {"no_arrival"}:
@@ -505,13 +518,13 @@ def window_gap(rule, f):
     if len(reason) > budget:
         reason = prefix.removesuffix("; ") + "."
     holder = f.choose(lambda w, rs: w["kind"] == "stage" and bool(f.late)
-                      and all(f.holds(w, r) for r in f.late), key=rule.key) if rule.key else None
+                      and all(f.holds(w, r) for r in f.late), key=rule.key, about=f.late) if rule.key else None
     if holder:
         action = holder
     elif any(request_outcome(r) != "ok" for r in (*f.late, *f.in_flight)):
         action = "Open the request results (see Outcomes)."
     else:
-        action = (f.choose(lambda w, rs: w["kind"] == "full", key=rule.key) if rule.key else None
+        action = (f.choose(lambda w, rs: w["kind"] == "full", key=rule.key, about=f.late) if rule.key else None
                   ) or "Open the request timing evidence for this run."
     lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     if stage and f.ran("load") and len(action) + len(lengthen) + 4 <= LIMITS["action"]:
