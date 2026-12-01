@@ -179,12 +179,12 @@ assert.match(dialog.querySelector('[data-command-action="copy"]').textContent,/C
 assert.equal($('#command-announcement').textContent,'Command copied');
 await fire('click',dialog.querySelector('[data-command-action="close"]'));
 dialog=await open('baseline-dialog');
-assert.equal(dialog.querySelector('.dialog-body > p').textContent,'Saves this run as a baseline file. Saving again under another name is fine.');
-assert.equal(command(dialog),`giraffe baseline save ${DIR} <baseline-name>.json`);
+assert.equal(dialog.querySelector('.dialog-body > p').textContent,'Saves this report to the named baseline store.');
+assert.equal(command(dialog),`giraffe baseline save ${DIR} --name before-upgrade`);
 assert.equal(dialog.querySelector('[data-command-form]'),null);
 await fire('click',dialog.querySelector('[data-command-action="close"]'));
 dialog=await open('compare-saved');
-assert.equal(command(dialog),`giraffe run --from ${DIR} --baseline <baseline-file>`);
+assert.equal(command(dialog),`giraffe compare ${DIR} --baseline before-upgrade`);
 assert.equal(dialog.querySelector('[data-command-form]'),null);
 await fire('click',dialog.querySelector('[data-command-action="close"]'));
 // The export carries no keep state: the dialog offers keeping and releasing.
@@ -646,3 +646,34 @@ def test_recovery_never_replaces_a_file_at_report_html_that_is_not_a_giraffe_pag
     assert warning in json.loads((directory / ".web.json").read_text())["error"]
     assert _report_rows(out)["HTML"] == f"giraffe report {directory.resolve()} --html"
     assert out.splitlines()[0] == expected.out.splitlines()[0]
+
+
+@pytest.mark.realtime(reason="opens a standalone report in the Node export renderer")
+def test_export_of_incompatible_saved_runs_shows_what_blocked_measurements(tmp_path):
+    from giraffe.reporting import compare_baseline, write_report
+    from tests.test_reporting import make_report
+
+    before, after = make_report("before"), make_report("after")
+    after.manifest["config"]["targets"][0]["url"] += "?api-version=2024-02-01"
+    write_report(compare_baseline(after, before), tmp_path)
+    assert write_report_html(tmp_path).status == WRITTEN
+    page = tmp_path / "report.html"
+    fallback = page.read_text().partition("<noscript>")[2].partition("</noscript>")[0]
+    assert "Baseline comparison: Inconclusive" in fallback
+    assert "Current acceptance: Passed · Reference acceptance: Passed" in fallback
+    assert "The current run added ?api-version=2024-02-01." in fallback
+    mount(page, r"""
+const summary=$('.comparison-summary'),reason=summary.querySelector('.comparison-summary-reason');
+assert.equal($('#main h1').textContent,'Selected acceptance checks passed');
+assert.match(summary.textContent,/Baseline comparison: Inconclusive/);
+assert.match(summary.textContent,/Current acceptance: Passed/);
+assert.match(summary.textContent,/Reference acceptance: Passed/);
+assert.match(reason.textContent,/The current run added \?api-version=2024-02-01\./);
+assert.equal(reason.closest('details,[popover],[hidden]'),null);
+assert.equal(summary.querySelectorAll('a').length,1);
+assert.equal(summary.querySelector('.comparison-summary-values'),null);
+await fire('click',summary.querySelector('a'));
+assert($('#report-baseline-reference').open);
+assert.match($('#baseline-content').textContent,/No measurements were compared/);
+assert.doesNotMatch($('#baseline-content').textContent,/0 with warnings/);
+""")

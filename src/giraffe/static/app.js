@@ -3304,7 +3304,7 @@ async function copyCli() {
 document.addEventListener('click',async(event)=>{
   const heroAction=event.target.closest('[data-action]')?.dataset.action,guard=state.heroActionGuard;
   if(heroAction==='reconnect'){if(!state.accessExpired)location.reload();return;}
-  if(guard&&guard.id===state.detail?.id&&Date.now()<guard.until&&['rerun','choose-next-checks','baseline-dialog','compare-run','show-failing','show-inconclusive','show-comparison'].includes(heroAction)){event.preventDefault?.();return;}
+  if(guard&&guard.id===state.detail?.id&&Date.now()<guard.until&&['rerun','choose-next-checks','baseline-dialog','compare-run','show-failing','show-inconclusive'].includes(heroAction)){event.preventDefault?.();return;}
   if(event.target.closest('.skip-link')){event.preventDefault();const main=$('#main');main.setAttribute('tabindex','-1');main.focus({preventScroll:true});main.scrollIntoView({block:'start'});return;}
   if(handleConditionClick(event))return;
   if(handlePerformanceClick(event))return;

@@ -20,7 +20,7 @@ from fastapi import HTTPException
 from giraffe import states
 from giraffe.conditions import condition_aggregate
 from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
-from giraffe.reporting import comparison_summary, scenario_measurements
+from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.storage import (NO_RECOVERY, run_recovery as storage_run_recovery, ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
@@ -153,6 +153,8 @@ def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal
 def api_report(report: RunReport) -> dict:
     """The saved report as the wire shows it: dispatch/condition metadata, compact requests."""
     result = report.model_dump(mode="json", exclude={"requests"})
+    if (baseline := result.get("baseline")) and baseline.get("targets"):
+        baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
     result["comparison_summary"] = comparison_summary(report)
     result["scenario_measurements"] = scenario_measurements(report)
     counts = (known_request_counts(report.observations.get("request_counts"))

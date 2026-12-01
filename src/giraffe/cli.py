@@ -852,19 +852,55 @@ def _main(argv: list[str] | None = None) -> int:
                     "workload_selection": report.manifest.get("workload_selection", {})}
             print(json.dumps(value, indent=2, allow_nan=False))
             return 0
-        if args.command == "baseline":
-            from giraffe.reporting import save_baseline_report
-            report = load_report(args.report)
-            source = args.report / "report.json" if args.report.is_dir() else args.report
-            try:
-                save_baseline_report(source, args.destination, replace=args.replace, report=report, portable=True)
-            except FileExistsError:
-                raise ValueError(f"Baseline already exists: {args.destination}; use --replace to overwrite it") from None
+        if args.command == "compare":
+            from giraffe.baselines import resolve_reference
+            from giraffe.reporting import compare_baseline, comparison_summary
+
+            path, reference = resolve_reference(args.baseline, args.baseline_name, args.runs_dir)
+            current = load_report(args.report)
+            baseline = load_report(path, follow_symlinks=reference is None)
+            if current.observations.get("interrupted") or baseline.observations.get("interrupted"):
+                raise ValueError("Choose two completed runs to compare")
+            if current.run_id == baseline.run_id:
+                raise ValueError("Choose a baseline from a different run")
+            compared = compare_baseline(current, baseline)
+            if reference:
+                compared.baseline.update(saved_baseline_id=reference["id"], saved_baseline_name=reference["name"])
+            summary = comparison_summary(compared)
+            status = summary["comparison_status"]
+            exit_code = states.EXIT_CODES[status]
             if json_output:
-                emit("success", 0, run_id=report.run_id, destination=str(args.destination.resolve()))
+                emit(status, exit_code, run_id=current.run_id, comparison=summary)
             else:
-                print(f"Saved baseline {report.run_id} ({report.overall}): {args.destination.resolve()}")
+                print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
+                print(f"Current ({current.run_id}): {summary['current_acceptance']}")
+                print(f"Comparison: {status}. {summary['reason']}")
+            return exit_code
+        if args.command == "baseline":
+            source = report_file(args.report)
+            if args.name is not None:
+                from giraffe.baselines import save_named_baseline
+
+                saved = save_named_baseline(args.runs_dir, source, args.name, replace=args.replace,
+                                            follow_symlinks=True)
+                if json_output:
+                    emit("success", 0, baseline=saved)
+                else:
+                    print(f"Saved baseline {saved['name']} ({saved['overall']}) in {args.runs_dir}")
+            else:
+                from giraffe.reporting import save_baseline_report
+
+                report = load_report(source)
+                try:
+                    save_baseline_report(source, args.destination, replace=args.replace, report=report, portable=True)
+                except FileExistsError:
+                    raise ValueError(f"Baseline already exists: {args.destination}; use --replace to overwrite it") from None
+                if json_output:
+                    emit("success", 0, run_id=report.run_id, destination=str(args.destination.resolve()))
+                else:
+                    print(f"Saved baseline {report.run_id} ({report.overall}): {args.destination.resolve()}")
             return 0
+        reference = None
         if args.command == "try-example":
             from giraffe.dataset_import import try_example_config
 
@@ -879,9 +915,12 @@ def _main(argv: list[str] | None = None) -> int:
             opened: dict[str, Path] = {}
             config = configuration(args, opened=opened)
             baseline = None
-            if args.baseline:
-                opened["the --baseline report"] = baseline_file = report_file(args.baseline)
-                baseline = load_report(baseline_file)
+            if args.baseline is not None or args.baseline_name is not None:
+                from giraffe.baselines import resolve_reference
+
+                baseline_file, reference = resolve_reference(args.baseline, args.baseline_name, args.runs_dir or Path("runs"))
+                opened["the --baseline report"] = baseline_file
+                baseline = load_report(baseline_file, follow_symlinks=reference is None)
         runs_root = getattr(args, "runs_dir", None) or Path("runs")
         directory = args.output or runs_root / datetime.now(timezone.utc).strftime(
             "%Y%m%dT%H%M%S.%fZ"
@@ -1054,6 +1093,8 @@ def _main(argv: list[str] | None = None) -> int:
                         report.manifest["open_files"] = guard
                     if baseline:
                         report = compare_baseline(report, baseline)
+                        if reference:
+                            report.baseline.update(saved_baseline_id=reference["id"], saved_baseline_name=reference["name"])
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     return finish_interruption(stop_heartbeat)
                 except BaseException as error:

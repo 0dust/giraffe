@@ -18,13 +18,14 @@ import re
 import shutil
 import tempfile
 from typing import Any
+from urllib.parse import SplitResult
 
 from pydantic import ValidationError
 
 from . import states
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
-from .deployment import deployment_diff, safe_config, sanitize
+from .deployment import REDACTED, deployment_diff, safe_config, sanitize
 from .display_format import number as _format_number
 from .report_inputs import input_ref as _input_ref
 from .request_outcome import request_outcome
@@ -34,7 +35,7 @@ from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _to
 from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
                      GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
-                     is_supported_schema, CURRENT_SCHEMA)
+                     is_supported_schema, parse_target_url, CURRENT_SCHEMA)
 from .stats import median, percentile
 from .storage import (DEFAULT_LIMITS, fsync_directory, is_baseline_path, journal_intact, open_run_file,
                       run_folder_lock, update_metadata, write_metadata)
@@ -278,6 +279,41 @@ def _load_point_comparability(load_tests):
                 for row in (load_tests or {}).get("points", [])
                 if row.get("acceptance_change") == states.LOAD_ACCEPTANCE_WORK_CHANGED]
     return states.worst_baseline_comparability(verdicts)
+
+
+def _recorded_url(value: Any) -> SplitResult | None:
+    if isinstance(value, str) and REDACTED not in value:
+        try:
+            return parse_target_url(value)
+        except ValueError:
+            pass
+    return None
+
+
+def _target_url_reason(current: SplitResult | None, baseline: SplitResult | None) -> str:
+    if current is None or baseline is None:
+        if current is None and baseline is None:
+            return "Neither report recorded a usable target URL."
+        side = "current" if current is None else "baseline"
+        return f"The {side} report did not record a usable target URL."
+
+    # Only the validated API-version query can be quoted. Describe other URL
+    # components without copying arbitrary endpoint paths into the headline.
+    components = [label for label, before, after in (
+        ("scheme", baseline.scheme, current.scheme), ("host or port", baseline.netloc, current.netloc),
+        ("path", baseline.path, current.path)) if before != after]
+    if components:
+        if baseline.query != current.query:
+            components.append("query")
+        return "The target URL changed (" + ", ".join(components) + ")."
+    reason = "The target URL changed."
+    if current.query != baseline.query:
+        if not baseline.query:
+            return f"{reason} The current run added ?{current.query}."
+        if not current.query:
+            return f"{reason} The current run removed ?{baseline.query}."
+        return f"{reason} The current run changed ?{baseline.query} to ?{current.query}."
+    return reason
 
 
 def _comparison_reason_details(reasons, details, ordered_details=()):
@@ -2222,12 +2258,19 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                "target_absent", side="baseline")
         else:
             for key in ("model", "url", "route", "parent"):
-                if key not in target or key not in old_target or target[key] != old_target[key]:
-                    text = f"Target {key} differs or is unknown."
+                current, previous = target.get(key), old_target.get(key)
+                current_known, previous_known = key in target, key in old_target
+                text = f"Target {key} differs or is unknown."
+                if key == "url":
+                    current_url, previous_url = _recorded_url(current), _recorded_url(previous)
+                    current_known, previous_known = current_url is not None, previous_url is not None
+                    text = _target_url_reason(current_url, previous_url)
+                    current = current if current_known else None
+                    previous = previous if previous_known else None
+                if not (current_known and previous_known) or current != previous:
                     _comparison_reason(identity_reasons, target_details, text,
-                                       "target_unknown" if key not in target or key not in old_target else "target_differs", key,
-                                       target.get(key), old_target.get(key),
-                                       side=_missing_side(key in target, key in old_target))
+                                       "target_differs" if current_known and previous_known else "target_unknown",
+                                       key, current, previous, side=_missing_side(current_known, previous_known))
             for key in set(target.get("identity", {})) | set(old_target.get("identity", {})):
                 previous, current = old_target.get("identity", {}).get(key), target.get("identity", {}).get(key)
                 if previous != current:
@@ -2687,7 +2730,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             summary += " " + load_tests["reason"]
         if excluded:
             summary += f" {excluded} metric(s) not comparable (low samples, undefined values or uncertain attribution); see comparison details."
-        if status == "inconclusive" and set(missing_checks) - {"gateway_access", "gateway_attribution"}:
+        if (status == "inconclusive" and not identity_reasons
+                and set(missing_checks) - {"gateway_access", "gateway_attribution"}):
             summary += (f" To conclude, collect at least {minimum} measured samples per metric in both the current and baseline runs,"
                         " using the same workload and settings; rerun longer if variation remains uncertain.")
         entry = {"target": name, "status": status, "summary": summary, "reasons": verdict_reasons,
@@ -3125,10 +3169,6 @@ def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> 
         if not load.get("points"):
             rows.append(dict(load, metric="Tested load acceptance", baseline=None, current=None,
                              _evidence_id=f"comparison-load-{target_index}"))
-    if not rows:
-        rows.append(dict(metric="Comparison unavailable", status="inconclusive",
-                         _evidence_id=None,
-                         reason=" ".join(target.get("reasons", []))))
     return rows
 
 
@@ -3193,6 +3233,47 @@ def _summary_change(row: dict[str, Any]) -> str:
     return f"{_summary_signed(delta * 100 / before)}%"
 
 
+def comparison_target_for_display(target: dict) -> dict:
+    """Expand a historical URL reason when its structured evidence survived retention."""
+    old = "Target url differs or is unknown."
+    if old not in target.get("reasons", []):
+        return target
+    detail = next((item for item in target.get("reason_details", [])
+                   if item.get("key") == "url" and item.get("text") == old), None)
+    if not detail:
+        return target
+    current, baseline = (_recorded_url(detail.get(side)) for side in ("current", "baseline"))
+    if detail.get("code") == "target_differs" and (current is None or baseline is None):
+        # The recorded decision survives redaction, but the changed component may not.
+        reason = "The target URL changed."
+    else:
+        reason = _target_url_reason(current, baseline)
+    result = {**target, "reasons": [reason if text == old else text for text in target["reasons"]],
+              "reason_details": [{**item, "text": reason} if item is detail else item
+                                 for item in target["reason_details"]]}
+    if target.get("summary"):
+        result["summary"] = target["summary"].replace(old, reason)
+    return result
+
+
+def _comparison_blockers(targets: list[dict]) -> str:
+    blockers = []
+    for target in targets:
+        if target.get("status", "inconclusive") != "inconclusive":
+            continue
+        target = comparison_target_for_display(target)
+        reasons = target.get("reasons") or []
+        if reasons:
+            reason = next((item["text"] for item in target.get("reason_details", [])
+                           if item.get("key") == "url" and item.get("text") in reasons), reasons[0])
+        else:
+            reason = target.get("summary") or next((row["reason"] for row in target.get("comparisons", [])
+                                                    if row.get("status") == "inconclusive" and row.get("reason")), None)
+        if reason:
+            blockers.append(f"{target['target']}: {reason}" if len(targets) > 1 and target.get("target") else reason)
+    return " ".join(dict.fromkeys(blockers))
+
+
 def comparison_summary(report: RunReport) -> dict[str, Any]:
     """Project recorded comparison evidence for the app and portable report, without rescoring it."""
     baseline = report.baseline
@@ -3211,6 +3292,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
     reason = {"pass": "No material regression was recorded in the comparable evidence.",
               "fail": "A material regression was recorded in the compared evidence."}.get(
                   status, "The evidence cannot confirm or rule out a regression.")
+    if status == "inconclusive":
+        reason = _comparison_blockers(baseline.get("targets", [])) or reason
     result["reason"] = reason
     labels = {"correctness_rate": "Correct answers", "valid_completion_rate": "Completed valid responses",
               "error_rate": "Request errors", "latency_ms": "Full response time",
@@ -3249,8 +3332,6 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             row_status = row.get("status") or "inconclusive"
             row_reason = " ".join(dict.fromkeys(filter(None, [row.get("reason"), *(
                 warning.get("message") for warning in row.get("warnings", []))])))
-            if not row_reason and metric == "Comparison unavailable":
-                row_reason = target.get("summary") or "No comparable metric evidence was recorded."
             label = labels.get(metric, str(metric).replace("_", " ").capitalize())
             if row.get("aggregation") == "median" and "p95" not in label:
                 label += " · median"

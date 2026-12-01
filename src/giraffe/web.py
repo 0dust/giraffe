@@ -13,7 +13,6 @@ import os
 import queue
 import re
 import secrets
-import shutil
 import selectors
 import struct
 import subprocess
@@ -53,6 +52,7 @@ from giraffe import clock
 from . import states
 from giraffe import __version__
 
+from . import baselines
 from .caps import (
     MAX_BASELINE_NAME_CHARS, MAX_LIVE_CONDITIONS, MAX_LIVE_EVENTS,
     MAX_LIVE_PHASES, MAX_LIVE_REQUESTS, MAX_MIGRATION_NOTES,
@@ -71,7 +71,7 @@ from giraffe.open_files import open_file_guard
 from giraffe.preflight import APIKeyInput, ConnectionTest, ModelDiscovery, PreflightError, TokenizerSelection, attach_api_key
 from giraffe.preflight import check_connection as _check_connection, discover_models as _discover_models
 from giraffe.reporting import (refresh_saved_observations, compare_baseline, report_write_warning, reproduction_export,
-                               save_baseline_report, save_failure_summary, write_comparison_report, write_report)
+                               save_failure_summary, write_comparison_report, write_report)
 from giraffe.report_stream import expanded_report_chunks
 from giraffe.request_pack import pack_preview
 from giraffe.resources import PhaseSampler, SAMPLING
@@ -706,7 +706,6 @@ def _validated_plan(config: RunConfig | ConfigDraft, *, pack_details: dict | Non
     return plan
 
 
-_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0," + str(MAX_WEB_IDENTIFIER_CHARS - 1) + r"}\Z")
 _SHUTDOWN_SECONDS = 5
 # On shutdown, report.html renders still running after this are stopped, and from then on no folder
 # operation waits for a run folder's lock another holder has (see _FolderOperations).
@@ -835,7 +834,7 @@ def _read(path: Path) -> dict:
 
 
 def _directory(root: Path, identifier: str) -> Path:
-    if not _ID.fullmatch(identifier):
+    if not baselines.RUN_IDENTIFIER.fullmatch(identifier):
         raise HTTPException(404, "Unknown run or baseline")
     path = root / identifier
     if path.is_symlink() or path.resolve().parent != root.resolve():
@@ -1147,9 +1146,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         raise ValueError("Storage limits must be non-negative integers; 0 disables a limit")
     policy = CleanupCriteria.model_validate(auto_cleanup or {}).model_dump(exclude_none=True)
     root = Path(runs_dir).resolve()
-    baseline_root = root / ".baselines"
-    if baseline_root.is_symlink():
-        raise ValueError("Baseline directory cannot be a symlink")
+    baseline_root = baselines.baseline_directory(root)
     active: dict = {}
     run_loop = _RunLoop()
     report_process = _ReportProcess()
@@ -2281,7 +2278,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     # expanded retained request evidence. File identity invalidates saved values.
     performance_cache = OrderedDict()
     performance_lock = threading.Lock()
-    baseline_lock = threading.Lock()
 
     @_gone_as_404
     def selected_performance(identifier, target=None, window=None, snapshot=None):
@@ -2367,22 +2363,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             "run_id": report.get("run_id"), "overall": report.get("overall"),
             "targets": _targets(detail["config"]), "check_counts": counts,
             "request_counts": request_counts}
-
-    def saved_baselines() -> list[dict]:
-        if not baseline_root.exists():
-            return []
-        rows = []
-        for directory in baseline_root.iterdir():
-            if directory.is_symlink() or not directory.is_dir():
-                continue
-            try:
-                value = _read(directory / "baseline.json")
-                _directory(baseline_root, directory.name)
-                if (directory / "report.json").is_file():
-                    rows.append(value)
-            except (OSError, ValueError, HTTPException):
-                continue
-        return sorted(rows, key=lambda item: item.get("saved_at", ""), reverse=True)
 
     async def execute(job: dict, config: RunConfig, baseline: RunReport | None) -> None:
         nonlocal active
@@ -2755,13 +2735,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def setup_baseline_configs():
         # Setup drift uses the saved snapshot, even after its source run changes.
         configs = {}
-        with baseline_lock:
-            for item in saved_baselines():
-                try:
-                    path = _directory(baseline_root, item["id"]) / "report.json"
-                    configs[item["id"]] = safe_config(_report(path).manifest.get("config", {}))
-                except (OSError, ValueError, HTTPException):
-                    continue
+        for item in baselines.saved_baselines(root):
+            try:
+                path = _directory(baseline_root, item["id"]) / "report.json"
+                configs[item["id"]] = safe_config(_report(path).manifest.get("config", {}))
+            except (OSError, ValueError, HTTPException):
+                continue
         return configs
 
     @app.get("/api/bootstrap")
@@ -3226,7 +3205,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             detail = run_detail(identifier)
             if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
                 raise HTTPException(409, "Wait for a completed report before comparing")
-            reference = next((item for item in saved_baselines() if item["id"] == body.baseline_id), None)
+            reference = next((item for item in baselines.saved_baselines(root) if item["id"] == body.baseline_id), None)
             if reference is None:
                 raise HTTPException(404, "Unknown saved baseline")
             directory = _directory(root, identifier)
@@ -3368,7 +3347,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.get("/api/baselines")
     def list_baselines():
-        return {"baselines": saved_baselines()}
+        return {"baselines": baselines.saved_baselines(root)}
 
     @app.post("/api/baselines", status_code=201)
     async def save_baseline(body: SaveBaseline):
@@ -3376,42 +3355,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         return await run_in_threadpool(save_baseline_saved, body, snapshot)
 
     def save_baseline_saved(body: SaveBaseline, snapshot: dict):
-        with baseline_lock:
-            return save_baseline_locked(body, snapshot)
-
-    def save_baseline_locked(body: SaveBaseline, snapshot: dict):
         name = body.name.strip()
         if not name:
             raise HTTPException(422, "Choose a baseline name")
         detail = run_detail(body.run_id, snapshot=snapshot)
         if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
             raise HTTPException(409, "Wait for the run report before saving a baseline")
-        existing = next((item for item in saved_baselines() if item["name"] == name), None)
-        if existing and not body.replace:
-            raise HTTPException(409, "That baseline name exists; explicitly replace it or use another name")
-        identifier = existing["id"] if existing else uuid.uuid4().hex
-        directory = _directory(baseline_root, identifier)
-        created = not directory.exists()
-        directory.mkdir(parents=True, exist_ok=True)
-        summary = {"id": identifier, "name": name, "run_id": body.run_id,
-                   "saved_at": _now(), "overall": detail["report"]["overall"],
-                   "targets": _targets(detail["config"])}
         try:
-            save_baseline_report(_directory(root, body.run_id) / "report.json",
-                                 directory / "report.json", replace=True)
-            _write(directory / "baseline.json", summary)
-        except BaseException as error:
-            if created:
-                try:
-                    shutil.rmtree(directory)
-                except OSError:
-                    pass
-            if isinstance(error, ValueError):
-                raise HTTPException(422, "Baseline source is invalid or changed; reload the run and try again.") from None
-            if isinstance(error, OSError):
-                raise HTTPException(507, "Baseline could not be saved. Check disk space and write permissions.") from None
-            raise
-        return summary
+            return baselines.save_named_baseline(root, _directory(root, body.run_id) / "report.json",
+                                                 name, replace=body.replace)
+        except baselines.NamedBaselineExists as error:
+            raise HTTPException(409, str(error)) from None
+        except ValueError:
+            raise HTTPException(422, "Baseline source is invalid or changed; reload the run and try again.") from None
+        except OSError:
+            raise HTTPException(507, "Baseline could not be saved. Check disk space and write permissions.") from None
 
     static = Path(__file__).with_name("static")
 

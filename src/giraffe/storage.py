@@ -1205,6 +1205,24 @@ def _fields(path: Path) -> dict:
         return {}  # not cached: the next read retries
 
 
+# A named snapshot is a normal report JSON object. Its first field is on a bounded
+# line so History can read its metadata without decoding the report's request evidence.
+NAMED_REFERENCE_PREFIX = b'{"saved_reference":'
+
+
+def named_reference_summary(path: Path) -> dict | None:
+    with os.fdopen(open_run_file(path), "rb") as stream:
+        if stream.read(len(NAMED_REFERENCE_PREFIX)) != NAMED_REFERENCE_PREFIX:
+            return None
+        line = stream.readline(MAX_METADATA_BYTES + 1)
+    if len(line) > MAX_METADATA_BYTES or not line.endswith(b",\n"):
+        raise ValueError("Invalid saved reference metadata")
+    value = json.loads(line[:-2])
+    if not isinstance(value, dict):
+        raise ValueError("Invalid saved reference metadata")
+    return value
+
+
 def _baseline_sources(root: Path) -> tuple[set[str], bool]:
     directory = root / ".baselines"
     if directory.is_symlink():
@@ -1222,6 +1240,20 @@ def _baseline_sources(root: Path) -> tuple[set[str], bool]:
         if baseline.name.startswith("."):
             continue
         if baseline.is_dir():
+            try:
+                reference = named_reference_summary(baseline / "report.json")
+            except FileNotFoundError:
+                reference = None
+            except (ValueError, OSError):
+                unknown = True
+                continue
+            if reference is not None:
+                source = reference.get("run_id")
+                if isinstance(source, str) and source:
+                    sources.add(source)
+                else:
+                    unknown = True
+                continue
             paths = [baseline / name for name in ("baseline.json", "report.json")
                      if (baseline / name).exists() or (baseline / name).is_symlink()]
             if not paths:
