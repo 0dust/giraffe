@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -18,7 +19,7 @@ from pydantic import ValidationError
 
 from giraffe import __version__, states
 from giraffe.models import CHECK_NAMES, RunConfig, RunReport
-from giraffe.storage import DEFAULT_LIMITS, parse_size, read_metadata
+from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
 class UsageError(SystemExit):
@@ -319,7 +320,11 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
 def load_report(path: Path) -> RunReport:
     source = path / "report.json" if path.is_dir() else path
     try:
-        return RunReport.model_validate_json(source.read_text())
+        # A report file the user names may be a link; it is still never a FIFO or directory.
+        with os.fdopen(open_run_file(source, follow_symlinks=True), encoding="utf-8") as stream:
+            return RunReport.model_validate_json(stream.read())
+    except NotRegularFileError:
+        raise ValueError(f"Not a regular report file: {source}") from None
     except ValidationError as error:
         items = error.errors(include_input=False, include_url=False)
         if any(item["type"] == "json_invalid" for item in items):

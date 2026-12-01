@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -11,6 +12,7 @@ from .caps import MAX_REPORT_TOP_LEVEL_MEMBERS
 from .models import RequestRecord, RunReport
 from .report_inputs import verify_input
 from .scoring_facts import scoring_facts
+from .storage import open_run_file
 
 
 _STRING_SPECIAL = re.compile(r'["\\]')
@@ -177,7 +179,7 @@ def expanded_report_chunks(path: Path):
     """
     with tempfile.TemporaryDirectory(prefix="giraffe-download-") as temporary, \
             closing(sqlite3.connect(str(Path(temporary) / "inputs.sqlite"), check_same_thread=False)) as inputs, \
-            path.open(encoding="utf-8") as handle:
+            os.fdopen(open_run_file(path), encoding="utf-8") as handle:
         inputs.execute("PRAGMA cache_size=-1024")
         inputs.execute("CREATE TABLE inputs (ref TEXT PRIMARY KEY, messages TEXT)")
         reader = _Reader(handle)
@@ -249,7 +251,7 @@ def load_request(path: Path, request_id: str):
     """Find retained evidence with one request and disk-backed shared inputs in RAM."""
     with tempfile.TemporaryDirectory(prefix="giraffe-request-") as temporary, \
             closing(sqlite3.connect(str(Path(temporary) / "inputs.sqlite"))) as inputs, \
-            path.open(encoding="utf-8") as handle:
+            os.fdopen(open_run_file(path), encoding="utf-8") as handle:
         inputs.execute("PRAGMA cache_size=-1024")
         inputs.execute("CREATE TABLE inputs (ref TEXT PRIMARY KEY, messages TEXT)")
         reader = _Reader(handle)

@@ -316,7 +316,9 @@ async def test_retained_terminal_feed_and_restart_recover_last_journal_cause(tmp
     monkeypatch.setattr(web, "run_suite", interrupted)
     monkeypatch.setattr(web, "write_report", lambda *args, **kwargs: write(
         *args, **{**kwargs, "preserve_evidence": True}))
-    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
+    # The idle sweep runs for the server lifetime (#223); keep it from recovering
+    # before the restart this test exercises.
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 60.0)
     app = web.create_app(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
         async with app.router.lifespan_context(app):
@@ -330,6 +332,7 @@ async def test_retained_terminal_feed_and_restart_recover_last_journal_cause(tmp
             previous_event = dict(feed["events"][-1])
         # Restart this server instance to exercise recovery with its retained
         # feed, rather than testing only a fresh reset response.
+        monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
         async with app.router.lifespan_context(app):
             for _ in range(300):
                 if (tmp_path / identifier / "report.json").exists():
@@ -388,7 +391,6 @@ async def test_interrupted_run_never_reports_live_request_counts_as_complete(tmp
     monkeypatch.setattr(web, "run_suite", interrupted)
     monkeypatch.setattr(web, "write_report", lambda *args, **kwargs: write(*args, **{**kwargs, "preserve_evidence": True}))
     monkeypatch.setattr(EvidenceWriter, "request_counts_snapshot", lambda self, counts: None)  # No journal snapshot.
-    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
 
     def not_complete(counts):
         assert counts is not None and counts["available"] is True and counts["complete"] is False
@@ -404,6 +406,9 @@ async def test_interrupted_run_never_reports_live_request_counts_as_complete(tmp
             row = next(row for row in (await api.get("/api/runs")).json()["runs"] if row["id"] == identifier)
             not_complete(row["request_counts"])
             not_complete(row["progress"].get("request_counts"))
+        # The idle sweep runs for the server's lifetime (#223): only the restarted server
+        # sweeps quickly, so the first session observes the run as it was left.
+        monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
         async with app.router.lifespan_context(app):
             for _ in range(300):
                 if (tmp_path / identifier / "report.json").exists():
@@ -650,19 +655,28 @@ async def test_export_interrupted_after_complete_report_reconciles_state_and_cou
         raise asyncio.CancelledError
 
     monkeypatch.setattr(web, "write_report", interrupted_export)
-    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
     app = web.create_app(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as api:
         async with app.router.lifespan_context(app):
             identifier = await start(api, config(max_requests=None).model_dump(mode="json"))
             detail = await finished(api, identifier)
-            assert detail["state"] == "interrupted" and (tmp_path / identifier / "report.json").exists()
+            # #223: a valid complete report.json outranks the job's interrupted status on
+            # every surface at once (derivation, I1); counts follow the state shown.
+            assert (tmp_path / identifier / "report.json").exists()
+            for _ in range(500):
+                detail = (await api.get(f"/api/runs/{identifier}")).json()
+                before = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+                if detail["state"] == before["state"] == "completed":
+                    break
+                await asyncio.sleep(.01)
+            assert detail["state"] == before["state"] == "completed"
             for counts in (detail["progress"]["request_counts"], detail["report"]["request_counts"],
-                           detail["report"]["observations"]["request_counts"]):
-                assert counts["available"] is True and counts["complete"] is False
-            before = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
-            assert before["state"] == "interrupted"
+                           detail["report"]["observations"]["request_counts"], before["progress"]["request_counts"]):
+                assert counts["available"] is True and counts["complete"] is True
         monkeypatch.setattr(web, "write_report", write)
+        # The idle sweep runs for the server's lifetime (#223): only the restarted server
+        # sweeps quickly, so the first session observes the run as it was left.
+        monkeypatch.setattr(web, "_RECOVERY_SECONDS", .01)
         async with app.router.lifespan_context(app):  # startup recovery reconciles the saved run
             for _ in range(500):
                 listed = next(run for run in (await api.get("/api/runs")).json()["runs"] if run["id"] == identifier)
@@ -750,7 +764,6 @@ async def test_every_surface_derives_state_and_counts_from_disk_truth(tmp_path, 
     from giraffe.storage import write_metadata
 
     write = web.write_report
-    monkeypatch.setattr(web, "_RECOVERY_SECONDS", .001)
     if path in {"auto_recovered", "error_then_cli", "stale_running", "stale_stopping"}:
         monkeypatch.setattr(web, "run_suite", _interrupt_suite)
         monkeypatch.setattr(web, "write_report", lambda *a, **k: write(*a, **{**k, "preserve_evidence": True}))
@@ -770,6 +783,9 @@ async def test_every_surface_derives_state_and_counts_from_disk_truth(tmp_path, 
             if path == "normal":
                 seen = await _surfaces(api, tmp_path, identifier)
         directory = tmp_path / identifier
+        # The idle sweep runs for the server's lifetime (#223): only restarted servers sweep
+        # quickly, so the first session leaves the run exactly as each path describes.
+        monkeypatch.setattr(web, "_RECOVERY_SECONDS", .001)
         monkeypatch.setattr(web, "write_report", lambda *a, **k: write(*a, **{**k, "preserve_evidence": True}))
         if path.startswith("stale_"):
             meta = json.loads((directory / ".web.json").read_text())

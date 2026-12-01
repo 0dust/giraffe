@@ -28,7 +28,8 @@ def saved(root, identifier="saved"):
 @pytest.mark.parametrize("owner", ["self", "dead", "foreign", "legacy"])
 def test_stale_running_with_valid_report_recovers_complete_evidence(tmp_path, owner):
     directory = saved(tmp_path)
-    metadata = {"state": "running", "owner_pid": os.getpid(), "owner_host": socket.gethostname()}
+    # Reconciliation only adopts a run's own metadata (id == directory name).
+    metadata = {"id": "saved", "state": "running", "owner_pid": os.getpid(), "owner_host": socket.gethostname()}
     if owner == "dead":
         metadata["owner_pid"] = 123456789
     elif owner == "foreign":
