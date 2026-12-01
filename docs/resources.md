@@ -104,7 +104,8 @@ not journaled). The journal is deleted once `report.json` is saved, so a run tha
 finishes normally leaves only `report.json` and `.web.json`; scale-down runs keep it.
 If the process dies first (for example `kill -9`), `giraffe report RUN_DIR` rebuilds a
 report from an intact journal when no valid `report.json` exists (an intact journal outranks
-`summary.json`, and a corrupt or partial `report.json` is rebuilt), saves `report.json`
+`summary.json`; an existing `report.json` is never replaced, so move a corrupt or partial one
+aside first, as the error message says), saves `report.json`
 and `report.html` (within the default per-run storage limit) and prints the run summary.
 `report` exits 0 once it has printed a report, with or without `--html`, `--junit PATH` or
 `--summary-md PATH`, and 4 when the run folder or its report cannot be read.

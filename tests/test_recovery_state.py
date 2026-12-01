@@ -63,6 +63,7 @@ async def test_describe_lists_recovery_states():
     assert described["recovery_max_attempts"] == states.RECOVERY_MAX_ATTEMPTS == 5
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_sweep_backs_off_then_gives_up_after_max_attempts(tmp_path, monkeypatch, capsys):
     directory = interrupted(tmp_path)
     evidence = (directory / "evidence.jsonl").read_bytes()
@@ -94,6 +95,7 @@ async def test_sweep_backs_off_then_gives_up_after_max_attempts(tmp_path, monkey
 
 # 4750472990: a successful recovery clears the recovery failure's error (by error_kind,
 # even with a malformed attempt count) and keeps an unrelated error.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("kind,error,cleared", [
     (states.ERROR_KIND_RECOVERY_FAILED, "Recovery failed: OSError (attempt 4/5). [error old00004]", True),
     (None, "Some other problem. [error old00004]", False),
@@ -114,6 +116,7 @@ async def test_successful_recovery_clears_only_the_recovery_failure(tmp_path, mo
         assert meta["error_id"] == detail["error_id"] == "old00004"
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("field,value,expected_state,expected_attempts", [
     *[("recovery_attempts", value, "pending", 0) for value in (None, True, False, "3", 2.5, {}, [], -1)],
     *[("recovery_retry_at", value, "retrying", 1) for value in
@@ -132,6 +135,7 @@ async def test_malformed_recovery_metadata_reads_as_zero_or_null(
     assert runs_list(tmp_path, capsys)["recovery"] == expected
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("value", ["1700000000", None, [], 10 ** 1000, -1e100])
 @pytest.mark.parametrize("attempts", [1, None, True, "2"])
 async def test_sweep_tolerates_malformed_retry_metadata(tmp_path, monkeypatch, value, attempts):
@@ -144,6 +148,7 @@ async def test_sweep_tolerates_malformed_retry_metadata(tmp_path, monkeypatch, v
     assert detail["recovery"] == NONE and detail["report"] is not None
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_failed_attempt_with_malformed_count_counts_from_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     monkeypatch.setattr(web, "recover_evidence", lambda *a, **k: (_ for _ in ()).throw(OSError("nope")))
@@ -154,6 +159,7 @@ async def test_failed_attempt_with_malformed_count_counts_from_zero(tmp_path, mo
 
 
 # 4750472937: the sweep honors a journal release exactly as the API reports it.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("state", [states.RUN_INTERRUPTED, states.RUN_RUNNING])
 async def test_released_journal_is_never_recovered_automatically(tmp_path, monkeypatch, capsys, state):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
@@ -168,6 +174,7 @@ async def test_released_journal_is_never_recovered_automatically(tmp_path, monke
 
 # 4750472981: appending evidence to a released journal protects it again and keeps the
 # run's earlier retry outcome.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_append_to_released_journal_restores_protection_and_keeps_outcome(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     directory = given_up(tmp_path)
@@ -187,6 +194,7 @@ async def test_append_to_released_journal_restores_protection_and_keeps_outcome(
 
 
 # 4750472962: a release saved after the server cached a status it could not save wins.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_release_wins_over_cached_unsaved_metadata(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     async with served(tmp_path) as (app, client):
@@ -201,6 +209,7 @@ async def test_release_wins_over_cached_unsaved_metadata(tmp_path, monkeypatch, 
 
 
 # 4750472967: run state and recovery come from one metadata snapshot.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_detail_never_mixes_two_recovery_attempts(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     monkeypatch.setattr(web, "recover_evidence", lambda *a, **k: pytest.fail("not swept in this test"))
@@ -246,6 +255,7 @@ async def test_dead_writer_found_after_clean_start_is_recovered(tmp_path, monkey
 
 # 4750472954: a journal truncated before its first complete record is not recoverable,
 # so no surface waits on it.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("state", [states.RUN_RUNNING, states.RUN_INTERRUPTED])
 async def test_journal_truncated_before_first_record_is_settled(tmp_path, monkeypatch, state):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
@@ -260,7 +270,9 @@ async def test_journal_truncated_before_first_record_is_settled(tmp_path, monkey
 
 
 # 4750472972: given_up means the server will not retry, and its documented manual
-# recovery works even when report.json is corrupt.
+# recovery works when report.json is corrupt. The CLI never replaces an existing
+# report.json (test_report_keeps_final_artifacts_authoritative); its error names the step.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("setup", ["given_up", "completed"])
 async def test_corrupt_report_with_intact_journal_is_given_up_and_cli_recovers(
         tmp_path, monkeypatch, capsys, setup):
@@ -275,6 +287,11 @@ async def test_corrupt_report_with_intact_journal_is_given_up_and_cli_recovers(
         detail = await surfaces(client)
     assert detail["recovery"]["state"] == "given_up" and detail["recoverable"] is False
     summary = tmp_path / "summary.md"
+    capsys.readouterr()
+    assert main(["report", str(directory), "--summary-md", str(summary)]) == 4
+    assert "move report.json aside" in capsys.readouterr().err
+    assert (directory / "report.json").read_text() == '{"run_id": "trunc' and not summary.exists()
+    (directory / "report.json").rename(tmp_path / "corrupt-report.json")
     assert main(["report", str(directory), "--summary-md", str(summary)]) == 0
     assert summary.is_file()
     storage.report_facts.cache_clear()
@@ -286,6 +303,7 @@ async def test_corrupt_report_with_intact_journal_is_given_up_and_cli_recovers(
         assert detail["state"] == "interrupted" and detail["error_id"] is None
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_interrupted_run_with_corrupt_report_is_pending_and_swept(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     async with served(tmp_path) as (_, client):
@@ -297,6 +315,7 @@ async def test_interrupted_run_with_corrupt_report_is_pending_and_swept(tmp_path
     assert detail["recovery"] == NONE and detail["report"] is not None
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_cli_manual_recovery_of_given_up_run(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     directory = given_up(tmp_path)
@@ -341,6 +360,7 @@ def test_corrupt_report_keeps_journal_protected_and_releasable(tmp_path, capsys)
 
 # 4751070565: a release saved after the sweep selected the run wins: nothing is published,
 # no attempt is counted and the journal stays.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_release_after_sweep_selection_is_honored(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     directory = interrupted(tmp_path)
@@ -364,6 +384,7 @@ async def test_release_after_sweep_selection_is_honored(tmp_path, monkeypatch, c
 
 # 4751070572: failed rebuilds over a corrupt report count toward the same limit as over a
 # missing report, and end in given_up.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_failed_rebuilds_over_corrupt_report_give_up(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     directory = interrupted(tmp_path)

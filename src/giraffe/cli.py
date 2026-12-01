@@ -103,12 +103,14 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
     try:
         report = load_report(path)
-    except (FileNotFoundError, ValueError) as error:
-        # A corrupt or partial report.json (not one from another schema, not one that is
-        # unreadable right now) is rebuilt from an intact retained journal: running this
-        # command is the explicit recovery the server does not retry (recovery given_up).
-        if isinstance(error, ValueError) and not _corrupt_report_with_journal(path):
-            raise
+    except ValueError as error:
+        # An existing report.json is a final artifact and is never replaced here, even when
+        # corrupt. With an intact journal kept, name the manual step (recovery given_up).
+        if _corrupt_report_with_journal(path):
+            raise ValueError(f"{error}. Its evidence journal is intact: move report.json aside, then run "
+                             f"giraffe report {path} again to rebuild the report from the journal.") from None
+        raise
+    except FileNotFoundError as error:
         # An intact journal outranks summary.json: it is rebuilt into a report (F14).
         from giraffe.storage import is_baseline_path, journal_intact
 
