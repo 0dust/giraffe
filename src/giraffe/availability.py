@@ -324,7 +324,7 @@ def window_gap(rule, f):
         target = f.window.get("target") or f.cohort[0].target
         places = Counter(completion_stages(f.late, f.cohort, [r for r in f.report.requests if r.target == target and r.identity is None],
                                            f.report.observations.get("targets", {}).get(target, {})))
-        words = {None: "outside its recorded stages", "Drain": "during Drain"}
+        words = {None: "after it ended" if set(places) == {None} else "outside the recorded stages", "Drain": "during Drain"}
         parts = [f"{n} {words.get(label, f'in Stage {label}')}" for label, n in places.items()]
         outcome = (f"{len(f.late)} finished {parts[0].split(' ', 1)[1]}." if len(parts) == 1 else
                    f"{len(f.late)} finished after it ended ({', '.join(parts)}).")
