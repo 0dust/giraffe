@@ -27,13 +27,12 @@
 </p>
 
 <p align="center">
-  <img alt="A live Giraffe run in the browser UI: failing requests marked Correct but over the time limit, then the launch, the test conditions running and the load test failing" src="https://raw.githubusercontent.com/0dust/giraffe/a76f3ae3a526cb8e2c601ec6f93229e644c0acc2/docs/assets/readme/hero-load-test.gif" width="100%">
+  <img alt="A Giraffe run in the browser UI from start to finish: load a saved setup, connect to the server, choose answer correctness and a load test, review the 6-second limit, launch, watch the load stages run, read the failed verdict and inspect requests that were correct but too slow" src="https://raw.githubusercontent.com/0dust/giraffe/c5dc86354f7f66547617e9fef29260132fd4231f/docs/assets/readme/ui-walkthrough.gif" width="100%">
 </p>
 
 <p align="center"><sub>
-  Qwen2.5 32B on Ollama with one request slot, on an Apple M5 Pro. Every answer is correct,
-  yet at four requests in flight almost every response misses the 6-second limit.
-  The 2½-minute run is sped up.
+  A real run on Qwen2.5 32B (Ollama, one request slot, Apple M5 Pro), sped up.
+  Every answer is correct, yet at four requests in flight 33 of 35 miss the 6-second limit.
 </sub></p>
 
 ## What it checks
