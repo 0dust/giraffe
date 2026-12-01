@@ -33,16 +33,18 @@ Giraffe helps you answer questions like:
 - Which tested traffic rates meet our correctness and response-time limits?
 - After a server upgrade, which checks or measurements got worse?
 
+## See a run
+
 <p align="center">
-  <img alt="A Giraffe run in the browser UI from start to finish: load a saved setup, connect to the server, choose answer correctness and a load test, review the 6-second limit, launch, watch the load stages run, read the failed verdict and inspect requests that were correct but too slow" src="https://raw.githubusercontent.com/0dust/giraffe/c5dc86354f7f66547617e9fef29260132fd4231f/docs/assets/readme/ui-walkthrough.gif" width="100%">
+  <img alt="A Giraffe run in the browser UI from start to finish: load a saved setup, connect, choose response validity, first answer and a load test, review the 6-second limit, launch load stages from 1 to 8 requests in flight, see the failed stages turn red, read the verdict and inspect requests that were correct but too slow" src="https://raw.githubusercontent.com/0dust/giraffe/46dd9e4ff95efcfff1a5252d21ed97ad6d784932/docs/assets/readme/ui-walkthrough.gif" width="100%">
 </p>
 
 <p align="center"><sub>
-  A real run on Qwen2.5 32B (Ollama, one request slot, Apple M5 Pro), sped up.
-  Every answer is correct, yet at four requests in flight 33 of 35 miss the 6-second limit.
+  A real run on Qwen2.5 32B (Ollama, one request slot, Apple M5 Pro), fast-forwarded.
+  All 206 answers are correct, yet from 3 requests in flight, responses start missing the 6-second limit.
 </sub></p>
 
-### What it checks
+## What it checks
 
 Giraffe ships 20 checks in five areas. Pick any mix for a run and set your own limits.
 
