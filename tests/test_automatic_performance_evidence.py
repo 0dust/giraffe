@@ -18,9 +18,11 @@ def completion(*, tokens=True, usage=True):
     if tokens:
         choice["logprobs"] = {"content": [{"token": "1", "logprob": -0.1}]}
     body = {"choices": [choice]}
+    payloads = [body]
     if usage:
-        body["usage"] = {"completion_tokens": 1, "prompt_tokens": 8}
-    return httpx.Response(200, text=f"data: {json.dumps(body)}\n\ndata: [DONE]\n\n",
+        payloads.append({"choices": [], "usage": {"completion_tokens": 1, "prompt_tokens": 8} if usage is True else usage})
+    stream = "".join(f"data: {json.dumps(payload)}\n\n" for payload in payloads)
+    return httpx.Response(200, text=f"{stream}data: [DONE]\n\n",
                           headers={"content-type": "text/event-stream"})
 
 
@@ -183,7 +185,179 @@ async def test_runner_negotiation_is_budgeted_setup_and_optional_failure_does_no
     assert len(report.requests) <= config.max_requests
     assert next(check for check in report.checks if check.id == "serving").status != "fail"
     assert report.observations["targets"][target.name]["token_evidence"]["logprobs"] == "rejected"
+    probe = next(row for row in report.conditions if row["condition_id"] == "performance_evidence_probe")
+    assert probe["status"] == "inconclusive"
+    assert "rejected" in probe["reason"] and "logprobs" in probe["reason"]
     assert len([r for r in calls if r.method == "GET" and r.url.path == "/metrics"]) == 1
+
+
+async def test_saved_probe_is_unavailable_when_rejection_has_no_retry_budget(monkeypatch, tmp_path):
+    from giraffe import states
+    from giraffe.reporting import write_report
+    from giraffe.runner import run_suite
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        if json.loads(request.content).get("logprobs"):
+            return httpx.Response(400, json={"error": {"param": "logprobs"}})
+        return completion(tokens=False)
+
+    mock_http(monkeypatch, handler)
+    target = Target(name="test", url="http://runtime/v1", model="model")
+    config = RunConfig(targets=[target], checks=["serving"], samples=1, max_requests=3,
+                       max_duration_seconds=5, metrics=False)
+    report = await run_suite(config)
+    path = write_report(report, tmp_path)
+    saved = json.loads(path.read_text())
+    probes = [row for row in saved["requests"] if row["scenario"] == "performance_evidence_probe"]
+    assert len(probes) == 1
+    assert probes[0]["workload"]["rejected_evidence_field"] == "logprobs"
+    evidence = saved["observations"]["targets"][target.name]["token_evidence"]
+    assert evidence["status"] == states.TOKEN_EVIDENCE_UNAVAILABLE
+    assert evidence["logprobs"] == states.TOKEN_EVIDENCE_REJECTED
+    assert evidence["usage"] == states.TOKEN_EVIDENCE_UNVERIFIED
+    assert evidence["probe_requests"] == 1
+    assert "Endpoint rejected logprobs (HTTP 400)." in evidence["reason"]
+    assert "No request budget or preparation time remained" in evidence["reason"]
+    assert "retry" in evidence["reason"]
+    assert states.TOKEN_EVIDENCE_UNAVAILABLE in states.TOKEN_EVIDENCE_TRANSITIONS[states.TOKEN_EVIDENCE_PROBING]
+    measured_evidence = [row["workload"]["token_evidence"] for row in saved["requests"]
+                         if "token_evidence" in row["workload"]]
+    assert measured_evidence
+    assert all(row["status"] == states.TOKEN_EVIDENCE_UNAVAILABLE for row in measured_evidence)
+    assert all(row["reason"] == evidence["reason"] for row in measured_evidence)
+
+
+@pytest.mark.parametrize("exit_path", ["cancelled", "exception", "no_record", "stopped", "deadline", "stopped_response"])
+async def test_probe_finalizes_every_interrupted_request_exit(monkeypatch, exit_path):
+    from giraffe import states
+    from giraffe.runner import _Run, _target
+
+    def endpoint(request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        body = json.loads(request.content)
+        if body.get("logprobs"):
+            return httpx.Response(400, json={"error": {"param": "logprobs"}})
+        if exit_path == "stopped_response" and body.get("max_tokens") == 16:
+            return httpx.Response(500)
+        return completion()
+
+    mock_http(monkeypatch, endpoint)
+    target = Target(name="test", url="http://runtime/v1", model="model")
+    config = RunConfig(targets=[target], checks=["serving"], samples=1, max_requests=100,
+                       max_duration_seconds=10, metrics=False)
+    run = _Run(config, None, None)
+    original = run.request
+    cancellation = asyncio.CancelledError("probe cancellation")
+    clients = []
+
+    async def request(target, client, spec, **kwargs):
+        if spec.scenario == "performance_evidence_probe" and "logprobs" not in spec.options:
+            clients.append(client)
+            if exit_path == "stopped_response":
+                record = await original(target, client, spec, **kwargs)
+                run.stop.set()
+                return record
+            if exit_path == "cancelled":
+                raise cancellation
+            if exit_path == "exception":
+                raise RuntimeError("private exception details")
+            if exit_path == "stopped":
+                run.stop.set()
+            if exit_path == "deadline":
+                run.deadline = time.monotonic()
+            return None
+        return await original(target, client, spec, **kwargs)
+
+    monkeypatch.setattr(run, "request", request)
+    if exit_path == "cancelled":
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await _target(run, target, {})
+        assert caught.value is cancellation
+    else:
+        await _target(run, target, {})
+    evidence = run.observations[target.name]["token_evidence"]
+    assert evidence == clients[0].token_evidence
+    assert evidence["status"] == states.TOKEN_EVIDENCE_UNAVAILABLE
+    assert evidence["probe_requests"] == clients[0]._evidence_probe_attempts == (2 if exit_path == "stopped_response" else 1)
+    assert evidence["logprobs"] == states.TOKEN_EVIDENCE_REJECTED
+    assert evidence["usage"] == states.TOKEN_EVIDENCE_UNVERIFIED
+    assert "Endpoint rejected logprobs (HTTP 400)." in evidence["reason"]
+    assert "budget" not in evidence["reason"].lower()
+    expected = {"cancelled": states.STOP_RUN_CANCELLED, "exception": "RuntimeError",
+                "no_record": "did not complete", "stopped": states.STOP_CANCELLED_BY_USER,
+                "deadline": states.STOP_MAX_DURATION, "stopped_response": states.STOP_CANCELLED_BY_USER}[exit_path]
+    assert expected in evidence["reason"]
+    assert "private exception details" not in evidence["reason"]
+    condition = run.conditions[target.name, "performance_evidence_probe"]
+    assert condition["status"] == "finished" and condition["condition_verdict"] == "inconclusive"
+    assert condition["reason"] == evidence["reason"]
+    preparation = run.observations[target.name]["preparations"]["performance_evidence_probe"]
+    assert preparation["status"] == "unavailable" and preparation["reason"] == evidence["reason"]
+    assert clients[0].token_evidence_probe() is None
+
+
+def test_building_probe_does_not_count_an_unsent_request():
+    target = Target(name="test", url="http://runtime/v1", model="model")
+    client = LLMClient(target, RunConfig(targets=[target]))
+    assert client.token_evidence_probe() is not None
+    assert client._evidence_probe_attempts == 0
+    evidence = client.finish_token_evidence_probe("Stopped before dispatch.")
+    assert evidence["status"] == "unavailable" and evidence["probe_requests"] == 0
+
+
+@pytest.mark.parametrize(("tokens", "usage", "status", "diagnostic"), [
+    (False, False, "inconclusive", "usage.prompt_tokens and usage.completion_tokens"),
+    (True, {"prompt_tokens": 8}, "inconclusive", "usage.completion_tokens"),
+    (False, True, "inconclusive", "logprobs.content"),
+    (True, True, "passed", "Returned streamed token boundaries and both usage counts"),
+])
+async def test_saved_probe_condition_explains_streamed_evidence(monkeypatch, tmp_path, capsys, tokens, usage, status, diagnostic):
+    from giraffe.reporting import write_report
+    from giraffe.runner import run_suite
+
+    mock_http(monkeypatch, lambda request: httpx.Response(404) if request.method == "GET"
+              else completion(tokens=tokens, usage=usage))
+    target = Target(name="test", url="http://runtime/v1", model="model")
+    config = RunConfig(targets=[target], checks=["serving"], samples=1, max_requests=6,
+                       max_duration_seconds=5, metrics=False)
+    events = []
+    report = await run_suite(config, progress=events.append)
+    path = write_report(report, tmp_path)
+    saved = json.loads(path.read_text())
+    probe = next(row for row in saved["conditions"] if row["condition_id"] == "performance_evidence_probe")
+    warm = next(row for row in saved["conditions"] if row["condition_id"] == "warm")
+    assert probe["status"] == status
+    assert probe["reason"] and diagnostic in probe["reason"]
+    assert probe["reasons"] == [probe["reason"]]
+    assert "streamed" in probe["condition"]["purpose"]
+    assert warm["condition"]["purpose"] != probe["condition"]["purpose"]
+    assert probe["started"] == probe["completed"] == 1
+    assert probe["request_statuses"] == {"unscored": 1}
+
+    finished = next(event["condition_summary"] for event in events
+                    if event["event"] == "condition_finished" and event["scenario"] == "performance_evidence_probe")
+    assert finished["aggregate_status"] == status and finished["reason"] == probe["reason"]
+    preparation = saved["observations"]["targets"]["test"]["preparations"]["performance_evidence_probe"]
+    assert preparation["status"] == ("completed" if status == "passed" else "unavailable")
+    assert preparation["step"] == "Streamed token and usage support"
+    assert probe["condition"]["label"] == "Streamed token and usage support"
+    assert probe["condition"]["parameters"]["concurrency"] == 1
+    assert probe["condition"]["parameters"]["same_prompt"] is True
+    assert probe["concurrency_description"] == "1 at once"
+    running = next(event["preparation"] for event in events if event.get("preparation", {}).get("status") == "running"
+                   and event.get("scenario") == "performance_evidence_probe")
+    assert running["step"] == "Checking streamed token and usage support"
+    from giraffe.cli import _print_result
+    _print_result(report, path, None, {})
+    printed = " ".join(capsys.readouterr().out.split())
+    # The terminal shows the measurement only when it is unavailable, as the run page does.
+    assert ("Optional measurements unavailable" in printed) == (status != "passed")
+    assert (f'Streamed token and usage support: {probe["reason"]}' in printed) == (status != "passed")
+    _print_result(report, path, None, {}, quiet=True)
+    assert "streamed token and usage support" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("timeout", [.04, 8])
@@ -251,6 +425,8 @@ async def test_probe_rejection_retries_share_one_timeout_budget(monkeypatch):
     assert records[1].status == "timeout"
     evidence = report.observations["targets"][target.name]["token_evidence"]
     assert evidence["status"] == "unavailable" and evidence["usage"] == "unverified"
+    probe = next(row for row in report.conditions if row["condition_id"] == "performance_evidence_probe")
+    assert probe["status"] == "inconclusive" and "did not complete" in probe["reason"]
     assert all(r.valid for r in report.requests if r not in records)
 
 
@@ -356,7 +532,7 @@ async def test_optional_probes_preserve_exact_planned_workload_budget(monkeypatc
     config = RunConfig(targets=[target], checks=["first_output"], samples=6, max_requests=7)
     assert request_plan(config)["required_request_limit"] == 7
     report = await run_suite(config)
-    assert len(report.requests) == report.observations["request_budget_used"] == 7
+    assert len(report.requests) == report.observations["request_counts"]["budget_counted"] == 7
     assert [r.scenario for r in report.requests] == ["initial", *(["warm"] * 6)]
     assert all(r.valid for r in report.requests)
     assert len([r for r in calls if r.method == "POST"]) == 7
@@ -398,3 +574,37 @@ async def test_probe_reaches_reasoning_after_hidden_first_token_and_enables_logp
         assert client.token_evidence_probe() is None
         await client.execute(workload())
     assert len(calls) == 2 and calls[-1]["logprobs"] is True
+
+
+@pytest.mark.parametrize("usage", [{"prompt_tokens": 8}, {"completion_tokens": 1}])
+async def test_partial_usage_remains_requested_for_measured_traffic(monkeypatch, usage):
+    calls = []
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return completion(usage=usage)
+    mock_http(monkeypatch, handler)
+    target = Target(name="test", url="http://runtime/v1", model="model")
+    async with LLMClient(target, RunConfig(targets=[target])) as client:
+        evidence = client.observe_token_evidence_probe(await client.execute(client.token_evidence_probe()))
+        assert evidence["usage"] == "partial"
+        result = await client.execute(workload())
+    assert result.workload["token_evidence"]["usage"] == "partial"
+    assert calls[-1]["stream_options"] == {"include_usage": True}
+
+
+async def test_nonstreamed_run_has_no_probe_summary(monkeypatch, tmp_path, capsys):
+    from giraffe.cli import _print_result
+    from giraffe.reporting import write_report
+    from giraffe.runner import run_suite
+    mock_http(monkeypatch, lambda request: httpx.Response(404) if request.method == "GET" else httpx.Response(
+        200, json={"choices": [{"message": {"content": "1"}, "finish_reason": "stop"}]}))
+    target = Target(name="test", url="http://runtime/v1", model="model")
+    report = await run_suite(RunConfig(targets=[target], checks=["serving"], samples=1,
+                                      max_requests=6, max_duration_seconds=5, metrics=False, stream=False))
+    path = write_report(report, tmp_path)
+    _print_result(report, path, None, {})
+    output = capsys.readouterr().out
+    assert output.startswith(report.overall.upper())  # The block was printed.
+    assert "treamed token and usage support" not in output
+    saved = json.loads(path.read_text())
+    assert not [row for row in saved["conditions"] if row["condition_id"] == "performance_evidence_probe"]

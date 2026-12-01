@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -37,8 +38,10 @@ async def test_config_conflicts_include_fields_and_safe_values(tmp_path, endpoin
 
 @pytest.mark.parametrize("endpoint", ["preview", "validate"])
 async def test_config_time_policy_before_start(tmp_path, endpoint):
-    values = config(checks=["capacity"], max_duration_seconds=9,
-                    traffic={"rates": [1, 2], "duration_seconds": 5})
+    values = config(checks=["load"], max_duration_seconds=9,
+                    load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                               "patterns": {"concurrent": {"enabled": False}, "rates": [1, 2]},
+                               "schedule": {"duration_seconds": 5}})
     async with browser(tmp_path) as client:
         response = await client.post(f"/api/config/{endpoint}", json=values)
         assert response.status_code == 200, response.text
@@ -53,8 +56,10 @@ async def test_config_time_policy_before_start(tmp_path, endpoint):
 
 
 async def test_time_coverage_warnings_remain_editable_exportable_and_allow_dataset_changes(tmp_path, fake_runner):
-    values = config(checks=["capacity"], max_duration_seconds=120,
-                    traffic={"rates": [1, 2, 3], "duration_seconds": 60})
+    values = config(checks=["load"], max_duration_seconds=120,
+                    load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                               "patterns": {"concurrent": {"enabled": False}, "rates": [1, 2, 3]},
+                               "schedule": {"duration_seconds": 60}})
     async with browser(tmp_path) as client:
         for edit in (False, True):
             if edit:
@@ -178,8 +183,10 @@ async def test_nonfinite_validation_values_remain_serializable(tmp_path):
 
 
 async def test_short_time_budget_starts_partial_fixed_window_work(tmp_path, fake_runner):
-    values = config(checks=["capacity"], max_duration_seconds=1,
-                    traffic={"rates": [1], "duration_seconds": 2})
+    values = config(checks=["load"], max_duration_seconds=1,
+                    load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                               "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
+                               "schedule": {"duration_seconds": 2}})
     async with browser(tmp_path) as client:
         response = await client.post("/api/runs", json={"config": values})
         assert response.status_code == 202, response.text
@@ -196,6 +203,9 @@ def report(configuration, *, cancelled=False):
     return RunReport(run_id="suite-run-id", started_at="2026-10-04T10:00:00+00:00",
                      finished_at="2026-10-04T10:00:01+00:00",
                      overall="inconclusive" if cancelled else "pass",
+                     observations={"request_counts": {"sent": 1, "budget_counted": 1,
+                         "budget_counted_unsent": 0, "budget_exempt": 0, "saved_observations": 1,
+                         "budget_exempt_by_reason": {}, "available": True, "complete": True, "targets": {}}},
                      manifest={"config": configuration.model_dump(mode="json")},
                      abort_reason="cancelled by user" if cancelled else None,
                      checks=[CheckResult(id="serving", target="local", title="Serving success",
@@ -204,7 +214,7 @@ def report(configuration, *, cancelled=False):
                      requests=[RequestRecord(id="request-one", target="local", fixture_id="short",
                                              scenario="warm", check_ids=["serving"],
                                              started_at="2026-10-04T10:00:00+00:00",
-                                             status="completed", valid=True, score=True,
+                                             status="completed", valid=True, score=True, sent=True,
                                              output="private successful answer", output_chars=25)])
 
 
@@ -215,13 +225,13 @@ async def successful_runner(configuration, *, progress, stop_event):
     return report(configuration)
 
 
-@pytest.mark.parametrize("checks", [[], ["capacity"], ["correctness"]])
+@pytest.mark.parametrize("checks", [[], ["load"], ["correctness"]])
 async def test_pack_preview_matches_cli_and_preserves_blank_model_draft(tmp_path, monkeypatch, capsys, checks):
     import io
     from giraffe.cli import main
     from tests.test_cli import operator_pack
 
-    values = config(checks=["capacity"], request_source="request_pack", request_pack=operator_pack())
+    values = config(checks=["load"], request_source="request_pack", request_pack=operator_pack())
     values["targets"][0]["model"] = ""
     values["checks"] = checks
     monkeypatch.setattr("giraffe.web.run_suite", lambda *a, **k: pytest.fail("Preview sent traffic"))
@@ -332,6 +342,7 @@ def fake_runner(monkeypatch):
 
 @pytest.mark.parametrize("path", [
     "/", "/static/index.html", "/static/styles.css", "/static/app.js", "/static/form-config.mjs",
+    "/static/run-view.mjs",
 ])
 async def test_frontend_assets_require_revalidation_without_losing_validators(tmp_path, path):
     async with browser(tmp_path) as client:
@@ -358,6 +369,28 @@ async def test_frontend_assets_require_revalidation_without_losing_validators(tm
         assert head.headers.get("cache-control") == "no-cache"
 
 
+@pytest.mark.parametrize("path,expected_text", [
+    ("/", "<title>Giraffe · Endpoint checks</title>"),
+    ("/static/app.js", "Go to…"),
+    ("/static/run-view.mjs", "pass:'✓'"),
+])
+async def test_frontend_text_assets_use_utf8_with_a_non_utf8_locale(
+    tmp_path, monkeypatch, path, expected_text,
+):
+    from pathlib import Path
+
+    read_text = Path.read_text
+
+    def locale_read_text(file, encoding=None, errors=None):
+        return read_text(file, encoding=encoding or "cp1252", errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", locale_read_text)
+    async with browser(tmp_path) as client:
+        response = await client.get(path)
+    assert response.status_code == 200
+    assert expected_text in response.text
+
+
 async def test_frontend_entrypoints_and_module_dependency_have_versioned_content_hashes(tmp_path):
     async with browser(tmp_path) as client:
         index = await client.get("/")
@@ -371,13 +404,17 @@ async def test_frontend_entrypoints_and_module_dependency_have_versioned_content
         assert form_match
         form = await client.get(urljoin(str(app.url), form_match[1]))
         assert form.status_code == 200
+        view_match = re.search(r"from ['\"]([^'\"]+run-view\.mjs\?[^'\"]+)['\"];", app.text)
+        assert view_match
+        view = await client.get(urljoin(str(app.url), view_match[1]))
+        assert view.status_code == 200
         versions = [parse_qs(urlsplit(str(asset.url)).query).get("v", [None])[0]
-                    for asset in (app, style, form)]
+                    for asset in (app, style, form, view)]
         import hashlib
         from giraffe import __version__
         assert versions == [f"{__version__}-{hashlib.sha256(asset.content).hexdigest()[:16]}"
-                            for asset in (app, style, form)]
-        for asset in (app, style, form):
+                            for asset in (app, style, form, view)]
+        for asset in (app, style, form, view):
             assert asset.headers.get("cache-control") == "no-cache"
 
 
@@ -422,8 +459,6 @@ async def test_bootstrap_exposes_authoritative_configuration_fields(tmp_path):
             assert set(check["limit_fields"]) == CHECK_LIMIT_FIELDS.get(check["id"], set())
             assert set(check["option_fields"]) <= result["option_schema"]["properties"].keys()
             assert set(check["limit_fields"]) <= result["limits_schema"]["properties"].keys()
-        assert result["traffic_schema"]["properties"]["arrival"]["enum"] == ["steady", "poisson"]
-        assert result["config"]["traffic"]["rates"] == [1, 2, 4]
         assert result["config"]["checks"] == list(DEFAULT_CHECKS)
 
 
@@ -457,7 +492,7 @@ async def test_request_plan_is_additive_on_every_setup_endpoint(tmp_path, monkey
 
 
 async def test_launcher_defaults_preserve_explicit_checks(tmp_path):
-    values = config(checks=["access", "generation", "capacity"])
+    values = config(checks=["access", "generation", "load"])
     async with browser(tmp_path, defaults=values) as client:
         result = (await client.get("/api/bootstrap")).json()
         assert result["config"]["checks"] == values["checks"]
@@ -525,7 +560,7 @@ async def test_copy_cli_checks_selected_fixture_and_baseline_availability(tmp_pa
     async with browser(tmp_path) as client:
         values = config(checks=["correctness"], custom_fixtures="/missing-fixtures.json")
         assert (await client.post("/api/config/cli", json={"config": values})).status_code == 422
-        values["checks"] = ["capacity"]
+        values["checks"] = ["access"]
         assert (await client.post("/api/config/cli", json={"config": values})).status_code == 200
         for endpoint in ("/api/config/cli", "/api/runs"):
             assert (await client.post(endpoint, json={"config": values,
@@ -620,7 +655,7 @@ async def test_workload_and_deployment_drafts_survive_sync_and_remain_opt_in(tmp
     async with browser(tmp_path) as client:
         values = (await client.get("/api/bootstrap")).json()["config"]
         values.update(checks=["prefix"], prefix={"repeats": 7},
-                      arrivals={"requests_per_second": 3}, consistency={"repetitions": 8})
+                      consistency={"repetitions": 8})
         values["targets"][0].update(
             deployment={"runtime": {"version": "custom-runtime"}, "discovery": "vllm"},
             metrics_profile="vllm-v1", metrics_api_key_env="METRICS_TOKEN")
@@ -630,7 +665,6 @@ async def test_workload_and_deployment_drafts_survive_sync_and_remain_opt_in(tmp
         assert saved["checks"] == ["prefix"]
         assert saved["targets"][0]["model"] == ""
         assert saved["prefix"]["repeats"] == 7
-        assert saved["arrivals"]["requests_per_second"] == 3
         assert saved["targets"][0]["deployment"]["runtime"] == {"version": "custom-runtime"}
         assert saved["targets"][0]["metrics_api_key_env"] == "METRICS_TOKEN"
         assert (await client.post("/api/config/draft", json=saved)).json()["config"] == saved
@@ -683,17 +717,21 @@ async def test_job_lifecycle_reads_retained_artifacts(tmp_path, fake_runner):
         assert listing["active_run_id"] is None
         assert listing["runs"][0]["id"] == identifier
         assert listing["runs"][0]["overall"] == "pass"
-        assert listing["runs"][0]["request_count"] == 1
+        assert listing["runs"][0]["request_counts"]["sent"] == 1
         assert listing["runs"][0]["check_counts"]["pass"] == 1
         saved = await client.get(f"/api/runs/{identifier}/report.json")
         assert saved.status_code == 200
         assert "attachment" in saved.headers["content-disposition"]
         assert saved.json()["requests"][0] == evidence.json()
         assert {k: v for k, v in saved.json().items() if k != "requests"} == {
-            k: v for k, v in detail["report"].items() if k not in {"requests", "request_count", "requests_compact"}}
+            k: v for k, v in detail["report"].items()
+            if k not in {"requests", "request_counts", "requests_compact", "comparison_summary", "scenario_measurements"}}
+        assert detail["report"]["comparison_summary"]["comparison_status"] == "absent"
+        assert "comparison_summary" not in saved.json()
         html = await client.get(f"/api/runs/{identifier}/report.html")
         assert html.status_code == 200
-        assert "private successful answer" not in html.text
+        from tests.test_report_export import page_payload
+        assert "private successful answer" not in json.dumps(page_payload(html.text))
         assert (await client.get(f"/api/runs/{identifier}/report.exe")).status_code == 404
     async with browser(tmp_path) as client:
         assert (await client.get(f"/api/runs/{identifier}")).json()["state"] == "completed"
@@ -733,10 +771,10 @@ async def test_cancel_still_stops_traffic_when_status_write_fails(tmp_path, monk
         stopped.set()
         return report(configuration, cancelled=True)
 
-    def fail_stopping_write(path, value):
+    def fail_stopping_write(path, value, **options):
         if value.get("state") == "stopping":
             raise OSError("disk full")
-        return _write(path, value)
+        return _write(path, value, **options)
 
     monkeypatch.setattr("giraffe.web.run_suite", waiting)
     async with browser(tmp_path) as client:
@@ -869,7 +907,7 @@ async def test_invalid_configuration_and_custom_fixtures_preflight(tmp_path, fak
 
 async def test_disabled_correctness_does_not_load_custom_fixture_file(tmp_path, fake_runner):
     async with browser(tmp_path) as client:
-        identifier = await start(client, config(checks=["capacity"], custom_fixtures="/missing"))
+        identifier = await start(client, config(checks=["access"], custom_fixtures="/missing"))
         detail = await finished(client, identifier)
         assert detail["state"] == "completed"
         assert detail["config"]["custom_fixtures"] == "/missing"
@@ -959,10 +997,10 @@ async def test_live_requests_and_phases_survive_activity_feed_truncation(tmp_pat
         progress({"event": "scenario_started", "target": "local", "scenario": "warm",
                   "elapsed_seconds": 0})
         for slot in range(120):
-            progress({"event": "request_started", "request_slot": slot, "target": "local",
+            progress({"event": "request_started", "request_slot": slot, "budget_request_slot": slot, "target": "local",
                       "scenario": "warm", "fixture_id": f"fixture-{slot}"})
         for slot in reversed(range(120)):
-            progress({"event": "request_completed", "request_slot": slot,
+            progress({"event": "request_completed", "request_slot": slot, "budget_request_slot": slot,
                       "request": {"id": f"request-{slot}", "status": "completed", "score": None}})
         progress({"event": "scenario_finished", "target": "local", "scenario": "warm",
                   "elapsed_seconds": 12})
@@ -1017,12 +1055,15 @@ async def test_first_run_and_baseline_create_only_their_required_directories(tmp
 
 async def test_dropped_offer_count_in_live_judging_and_reopened_payload(tmp_path, monkeypatch):
     release = threading.Event()
+    target = {"sent": 2, "budget_counted": 4, "budget_counted_unsent": 2,
+              "budget_exempt": 0, "saved_observations": 2, "budget_exempt_by_reason": {}}
+    counts = {**target, "available": True, "complete": True, "targets": {"local": target}}
 
     async def waiting(configuration, *, progress, stop_event):
         progress({"event": "offer_dropped", "budget_used": 4, "attempted": 2,
-                  "completed": 2, "dropped_offers": 2})
+                  "completed": 2, "dropped_offers": 2, "request_counts": counts})
         progress({"event": "judging_started", "phase": "judging", "budget_used": 4,
-                  "attempted": 2, "completed": 2, "dropped_offers": 2})
+                  "attempted": 2, "completed": 2, "dropped_offers": 2, "request_counts": counts})
         await asyncio.to_thread(release.wait, 2)
         return report(configuration)
 
@@ -1033,15 +1074,18 @@ async def test_dropped_offer_count_in_live_judging_and_reopened_payload(tmp_path
                                   lambda value: value["progress"].get("phase") == "judging")
         assert detail["state"] == "running"
         assert detail["progress"]["phase"] == "judging"
-        assert detail["progress"]["dropped_offers"] == 2
-        assert detail["progress"]["budget_used"] > detail["progress"]["attempted"]
-        assert detail["events"][0]["dropped_offers"] == 2
+        assert detail["progress"]["request_counts"] == counts
+        assert all("request_counts" not in event for event in detail["events"])
+        for value in [detail["progress"], *detail["events"]]:
+            assert not {"budget_used", "sent", "budget_exempt", "attempted", "dropped_offers"} & value.keys()
         release.set()
         await finished(client, identifier)
     async with browser(tmp_path) as client:
         saved = (await client.get(f"/api/runs/{identifier}")).json()
         assert saved["state"] == "completed"
-        assert saved["progress"]["dropped_offers"] == 2
+        # Terminal progress publishes the finalized report's validated counts.
+        assert saved["progress"]["request_counts"] == saved["report"]["observations"]["request_counts"]
+        assert not {"budget_used", "sent", "budget_exempt", "attempted", "dropped_offers"} & saved["progress"].keys()
 
 
 def saved_comparison_fixture(root, name, *, latency=100):
@@ -1051,7 +1095,7 @@ def saved_comparison_fixture(root, name, *, latency=100):
         'id': f'{name}-{index}', 'elapsed_ms': latency, 'first_output_ms': latency / 2,
         'input_chars': 20, 'requested_max_tokens': 32, 'stream': True,
     }) for index in range(8)]
-    write_report(saved, root / name, html=True)
+    write_report(saved, root / name)
     return saved
 
 
@@ -1088,8 +1132,10 @@ async def test_compare_completed_run_without_inference_preserves_evidence_and_ba
         assert next(item for item in listed if item['id'] == 'after')['baseline_id'] == baseline['id']
         exported = (await client.get('/api/runs/after/report.json')).json()
         assert exported['baseline']['run_id'] == 'before'
-        assert 'Baseline comparison' in (await client.get('/api/runs/after/report.html')).text
-        assert 'Baseline comparison' in (tmp_path / 'after/report.html').read_text()
+        from tests.test_report_export import page_payload
+        page = page_payload((await client.get('/api/runs/after/report.html')).text)
+        assert page['detail']['report']['baseline']['run_id'] == 'before'
+        assert page_payload((tmp_path / 'after/report.html').read_text())['detail']['baseline_id'] == baseline['id']
         # Replace only the comparison, not the measurements or a saved snapshot.
         response = await client.post('/api/runs/after/compare', json={'baseline_id': alternate['id']})
         assert response.status_code == 200
@@ -1108,6 +1154,42 @@ async def test_compare_completed_run_without_inference_preserves_evidence_and_ba
         assert detail['report']['baseline']['saved_baseline_name'] == 'Other'
         listed = (await client.get('/api/runs')).json()['runs']
         assert next(item for item in listed if item['id'] == 'after')['baseline_id'] == alternate['id']
+
+
+@pytest.mark.parametrize('baseline_digest', ['match', 'missing', 'invalid', 'different'])
+async def test_saved_run_compare_reports_unknown_fixture_identity_for_missing_digest(tmp_path, baseline_digest):
+    saved_comparison_fixture(tmp_path, 'before')
+    saved_comparison_fixture(tmp_path, 'after')
+    for name in ('before', 'after'):
+        run_path = tmp_path / name / 'report.json'
+        run = json.loads(run_path.read_text())
+        run['manifest']['fixture_pack'] = {'version': '1', 'custom': None, 'workload_fixture_sha256': 'a' * 64}
+        run_path.write_text(json.dumps(run))
+    path = tmp_path / 'before/report.json'
+    saved = json.loads(path.read_text())
+    pack = saved['manifest']['fixture_pack']
+    if baseline_digest == 'missing':
+        del pack['workload_fixture_sha256']
+    elif baseline_digest == 'invalid':
+        pack['workload_fixture_sha256'] = 'not-a-digest'
+    elif baseline_digest == 'different':
+        pack['workload_fixture_sha256'] = 'f' * 64
+    path.write_text(json.dumps(saved))
+    async with browser(tmp_path) as client:
+        baseline = (await client.post('/api/baselines', json={'run_id': 'before', 'name': 'Before'})).json()
+        response = await client.post('/api/runs/after/compare', json={'baseline_id': baseline['id']})
+        assert response.status_code == 200, response.text
+        exported = (await client.get('/api/runs/after/report.json')).json()['baseline']
+    target, = exported['targets']
+    details = [detail for detail in target['reason_details'] if detail['code'].startswith('fixture_pack')]
+    if baseline_digest == 'match':
+        assert details == [] and 'Fixture pack identity differs.' not in target['reasons']
+        return
+    assert 'Fixture pack identity differs.' in target['reasons']
+    expected = ({'code': 'fixture_pack_differs', 'text': 'Fixture pack identity differs.'} if baseline_digest == 'different'
+                else {'code': 'fixture_pack_unknown', 'text': 'Fixture pack identity differs.', 'side': 'baseline'})
+    assert details == [expected]
+    assert exported['comparability'] == ('not_comparable' if baseline_digest == 'different' else target['comparability'])
 
 
 async def test_post_run_comparison_rejects_unavailable_runs_references_and_write_failures(tmp_path, monkeypatch):
@@ -1141,18 +1223,25 @@ async def test_post_run_comparison_storage_limit_does_not_trim_existing_evidence
 
 
 async def test_post_run_comparison_html_failure_keeps_saved_json(tmp_path, monkeypatch):
-    import giraffe.reporting as reporting
-
     saved_comparison_fixture(tmp_path, 'before')
     saved_comparison_fixture(tmp_path, 'after')
+    replace = Path.replace
+
+    def fail_html(self, target):
+        if Path(target).name == 'report.html':
+            raise PermissionError(13, 'Cannot write HTML')
+        return replace(self, target)
+
     async with browser(tmp_path) as client:
         baseline = (await client.post('/api/baselines', json={'run_id': 'before', 'name': 'Before'})).json()
-        def fail_html(*args, **kwargs):
-            raise PermissionError('Cannot write HTML')
-        monkeypatch.setattr(reporting, '_atomic_write', fail_html)
+        monkeypatch.setattr(Path, 'replace', fail_html)
         response = await client.post('/api/runs/after/compare', json={'baseline_id': baseline['id']})
         assert response.status_code == 200
-        assert 'report.json is complete' in response.json()['warning']
+        warning = 'HTML report could not be saved: permission denied; report.json is complete'
+        assert response.json()['warning'] == warning
+        # Recorded with the run, like every other report.html writer's warning.
+        assert warning in json.loads((tmp_path / 'after/.web.json').read_text())['error']
+        assert json.loads((tmp_path / 'after/report.json').read_text())['baseline']['saved_baseline_id'] == baseline['id']
         assert not (tmp_path / 'after/report.html').exists()
         assert (await client.get('/api/runs/after')).json()['baseline_id'] == baseline['id']
 
@@ -1175,31 +1264,273 @@ async def test_bootstrap_round_trip_keeps_serial_correctness_intent(tmp_path, mo
             assert result['status'] == ('inconclusive' if explicit else 'pass')
             assert detail['report']['overall'] == ('inconclusive' if explicit else 'pass')
             assert result['metrics']['evidenced_overlap'] < 2
-            assert 'server answered one at a time' in result['summary'].lower()
+            assert 'server concurrency is unverified' in result['summary'].lower()
             values = detail['report']['manifest']['config']
 
 
 @pytest.mark.parametrize('entry', ['draft', 'launcher'])
-@pytest.mark.parametrize('explicit', [False, True])
-async def test_legacy_ui_config_keeps_concurrency_intent(tmp_path, monkeypatch, entry, explicit):
+async def test_ui_config_without_parallelism_keeps_correctness_serial(tmp_path, monkeypatch, entry):
     from giraffe.cli import migrated_configuration
     from tests.test_check_intent_overlap import StreamEndpoint
 
     StreamEndpoint(monkeypatch, serial=True)
     values = {'targets': [{'name': 'local', 'url': 'http://stream.test/v1', 'model': 'fake-model'}],
               'checks': ['correctness']}
-    if explicit:
-        values['concurrency'] = 4
     defaults = migrated_configuration(values).model_dump(mode='json') if entry == 'launcher' else None
     async with browser(tmp_path, defaults=defaults) as client:
         response = (await client.get('/api/bootstrap') if entry == 'launcher' else
                     await client.post('/api/config/draft', json=values))
         assert response.status_code == 200, response.text
         normalized = response.json()['config']
-        assert RunConfig.model_validate(normalized).parallelism_requested('correctness') == explicit
+        assert not RunConfig.model_validate(normalized).parallelism_requested('correctness')
         response = await client.post('/api/runs', json={'config': normalized})
         assert response.status_code == 202, response.text
         detail = await finished(client, response.json()['id'])
         result = next(check for check in detail['report']['checks'] if check['id'] == 'correctness')
-        assert result['status'] == ('inconclusive' if explicit else 'pass')
+        assert result['status'] == 'pass'
         assert result['metrics']['evidenced_overlap'] < 2
+
+
+def test_live_budget_slots_exclude_exempt_requests():
+    from collections import OrderedDict
+    from giraffe.web import _track_live_request
+
+    job = {"requests": OrderedDict(), "live_request_count": 0,
+           "live_request_summary": {"through_slot": None, "evicted": 0, "statuses": {}},
+           "evicted_running": set()}
+    _track_live_request(job, {"event": "request_started", "request_slot": 0, "budget_request_slot": 0,
+                             "request_budget_exempt": True, "scenario": "readiness"}, 2)
+    for slot in (1, 2):
+        _track_live_request(job, {"event": "request_started", "request_slot": slot, "budget_request_slot": slot - 1,
+                                 "request_budget_exempt": False, "budget_exempt": 1}, 2)
+    _track_live_request(job, {"event": "request_completed", "request_slot": 0, "budget_request_slot": 0,
+                             "request_budget_exempt": True,
+                             "request": {"id": "probe", "status": "completed"}}, 2)
+    for slot in (2, 1):
+        _track_live_request(job, {"event": "request_completed", "request_slot": slot, "budget_request_slot": slot - 1,
+                                 "request_budget_exempt": False, "budget_exempt": 1,
+                                 "request": {"id": str(slot), "status": "completed"}}, 2)
+    assert list(job["requests"]) == [0, 1]
+    assert [request["id"] for request in job["requests"].values()] == ["1", "2"]
+    assert job["live_request_count"] == 2
+
+
+def test_live_budget_slots_survive_out_of_order_exempt_journal_completion():
+    from collections import OrderedDict
+    from giraffe.web import _track_live_request
+
+    job = {"requests": OrderedDict(), "live_request_count": 0,
+           "live_request_summary": {"through_slot": None, "evicted": 0, "statuses": {}},
+           "evicted_running": set()}
+    for raw_slot, budget_slot, exempt in [(2, 1, False), (1, 0, False), (0, None, True)]:
+        _track_live_request(job, {"event": "request_completed", "request_slot": raw_slot,
+                                 "budget_request_slot": budget_slot,
+                                 "request_budget_exempt": exempt, "budget_exempt": 1,
+                                 "request": {"id": str(raw_slot), "status": "completed"}}, 2)
+    assert list(job["requests"]) == [0, 1]
+    assert [request["id"] for request in job["requests"].values()] == ["1", "2"]
+    assert job["live_request_count"] == 2
+
+
+def test_live_mosaic_requires_explicit_budget_slot():
+    from collections import OrderedDict
+    from giraffe.web import _track_live_request
+
+    job = {"requests": OrderedDict(), "live_request_count": 0,
+           "live_request_summary": {"through_slot": None, "evicted": 0, "statuses": {}},
+           "evicted_running": set()}
+    _track_live_request(job, {"event": "request_started", "request_slot": 0}, 1)
+    assert not job["requests"]
+    assert job["live_request_count"] == 0
+
+
+def test_web_progress_does_not_use_flat_or_unvalidated_request_counts():
+    from giraffe.run_wire import public_progress
+    event = {"event": "request_completed", "budget_used": 4, "sent": 3,
+             "budget_exempt": 1, "attempted": 4, "dropped_offers": 1,
+             "request_counts": {"sent": 3}, "request": {"sent": False, "status": "failed"}}
+    assert public_progress(event) == {
+        "event": "request_completed", "request": {"sent": False, "status": "failed"}}
+
+
+def test_compact_api_report_keeps_explicit_unsent_record():
+    from giraffe.run_wire import api_report
+    saved = report(RunConfig.model_validate(config()))
+    saved.requests[0].sent = False
+    assert api_report(saved)["requests"][0]["sent"] is False
+
+
+async def test_older_saved_report_preserves_unknown_sent_across_api_detail_download_and_mosaic(tmp_path):
+    from giraffe.storage import write_metadata
+    from tests.test_ux_results import run_render_checks
+
+    configuration = RunConfig.model_validate(config())
+    saved = report(configuration)
+    base = saved.requests[0].model_dump(mode="json")
+    base.pop("sent", None)
+    legacy_row = {**base, "id": "legacy-200", "status": "completed", "valid": True, "http_status": 200}
+    sent_row = {**base, "id": "explicit-sent", "status": "completed", "valid": True, "http_status": 200, "sent": True}
+    unsent_row = {**base, "id": "explicit-unsent", "status": "failed", "valid": False, "http_status": None, "sent": False}
+
+    run_dir = tmp_path / "older-run"
+    run_dir.mkdir()
+    payload = saved.model_dump(mode="json")
+    payload["requests"] = [legacy_row, sent_row, unsent_row]
+    payload["observations"].pop("request_counts", None)
+    (run_dir / "report.json").write_text(json.dumps(payload))
+    write_metadata(run_dir, {
+        "id": "older-run", "state": "completed", "started_at": saved.started_at,
+        "finished_at": saved.finished_at, "config": configuration.model_dump(mode="json"),
+        "targets": [{"name": "local", "model": "tiny", "url": "http://localhost/v1"}],
+    })
+
+    async with browser(tmp_path) as client:
+        detail = (await client.get("/api/runs/older-run")).json()
+        compact = {row["id"]: row for row in detail["report"]["requests"]}
+        assert "sent" not in compact["legacy-200"]
+        assert "sent" not in compact["explicit-sent"]
+        assert compact["explicit-unsent"]["sent"] is False
+
+        legacy_detail = (await client.get("/api/runs/older-run/requests/legacy-200")).json()
+        sent_detail = (await client.get("/api/runs/older-run/requests/explicit-sent")).json()
+        unsent_detail = (await client.get("/api/runs/older-run/requests/explicit-unsent")).json()
+        assert "sent" not in legacy_detail
+        assert sent_detail["sent"] is True
+        assert unsent_detail["sent"] is False
+
+        downloaded = (await client.get("/api/runs/older-run/report.json")).json()
+        by_id = {row["id"]: row for row in downloaded["requests"]}
+        assert "sent" not in by_id["legacy-200"]
+        assert by_id["explicit-sent"]["sent"] is True
+        assert by_id["explicit-unsent"]["sent"] is False
+
+        # The downloaded page embeds the same compact rows: unknown stays absent, never false.
+        from tests.test_report_export import page_payload
+        page = page_payload((await client.get("/api/runs/older-run/report.html")).text)
+        embedded = {row["id"]: row for row in page["detail"]["report"]["requests"]}
+        assert "sent" not in embedded["legacy-200"]
+        assert embedded["explicit-unsent"]["sent"] is False
+
+
+    run_render_checks(
+        "state.detail=" + json.dumps(detail) + ";renderDetail();"
+        "const legacy=$('.request-mosaic [data-request=\"legacy-200\"]');"
+        "const sent=$('.request-mosaic [data-request=\"explicit-sent\"]');"
+        "const unsent=$('.request-mosaic [data-request=\"explicit-unsent\"]');"
+        "assert(legacy&&sent&&unsent);"
+        "assert.doesNotMatch(legacy.getAttribute('aria-label'),/not sent/);"
+        "assert.doesNotMatch(sent.getAttribute('aria-label'),/not sent/);"
+        "assert.match(unsent.getAttribute('aria-label'),/not sent/);",
+        dom=True,
+    )
+
+
+async def test_journal_replay_preserves_unknown_sent_without_fabricating_false(tmp_path):
+    from datetime import datetime, timezone
+    import socket
+    from giraffe.storage import write_metadata
+
+    configuration = RunConfig.model_validate(config(max_requests=4))
+    saved = report(configuration)
+    base = saved.requests[0].model_dump(mode="json")
+    base.pop("sent", None)
+    run_dir = tmp_path / "replay-unknown-sent"
+    now = datetime.now(timezone.utc).isoformat()
+    write_metadata(run_dir, {
+        "id": "replay-unknown-sent", "state": "running", "started_at": now,
+        "heartbeat_at": now, "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+        "config": configuration.model_dump(mode="json"),
+        "targets": [{"name": "local", "model": "tiny", "url": "http://localhost/v1"}],
+    })
+    lines = [
+        {"type": "header", "manifest": {"config": configuration.model_dump(mode="json")}},
+        {"type": "record", "budget_request_slot": 0, "record": {**base, "id": "legacy-journal"}},
+        {"type": "record", "budget_request_slot": 1, "sent": None, "record": {**base, "id": "null-journal", "sent": None}},
+        {"type": "record", "budget_request_slot": 2, "sent": False, "record": {**base, "id": "unsent-journal", "status": "failed", "valid": False, "sent": False}},
+    ]
+    (run_dir / "evidence.jsonl").write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    async with browser(tmp_path) as client:
+        detail = (await client.get("/api/runs/replay-unknown-sent")).json()
+    by_id = {row["id"]: row for row in detail["live_requests"]}
+    assert "sent" not in by_id["legacy-journal"]
+    assert "sent" not in by_id["null-journal"]
+    assert by_id["unsent-journal"]["sent"] is False
+
+
+async def test_web_counts_validate_once_at_ingest_and_not_on_polls(tmp_path, monkeypatch):
+    from giraffe import run_wire, web
+    ready = threading.Event()
+    calls = []
+    original = run_wire.known_request_counts
+    target = {"sent": 1, "budget_counted": 1, "budget_counted_unsent": 0,
+              "budget_exempt": 0, "saved_observations": 0, "budget_exempt_by_reason": {}}
+    counts = {**target, "available": True, "complete": True, "targets": {"local": target}}
+
+    def counting(value):
+        calls.append(value)
+        return original(value)
+
+    async def waiting(configuration, *, progress, stop_event):
+        progress({"event": "request_started", "budget_request_slot": 0, "request_counts": counts})
+        progress({"event": "progress", "elapsed_seconds": 1})
+        progress({"event": "scenario_started", "scenario": "next"})
+        progress({"event": "progress", "request_counts": {"available": False}})
+        progress({"event": "progress", "request_counts": {
+            "available": False, "complete": False, "saved_observations": 0}})
+        ready.set()
+        await stop_event.wait()
+        return report(configuration, cancelled=True)
+
+    monkeypatch.setattr(run_wire, "known_request_counts", counting)
+    monkeypatch.setattr(web, "known_request_counts", counting)
+    monkeypatch.setattr(web, "run_suite", waiting)
+    async with browser(tmp_path) as client:
+        identifier = await start(client)
+        assert await asyncio.to_thread(ready.wait, 2)
+        for _ in range(3):
+            detail = (await client.get(f"/api/runs/{identifier}")).json()
+            assert detail["progress"]["request_counts"] == counts
+            assert all("request_counts" not in event for event in detail["events"])
+        delta = (await client.get(f"/api/runs/{identifier}/events?after=0")).json()
+        assert delta["progress"]["request_counts"] == counts
+        assert all("request_counts" not in event for event in delta["events"])
+        assert sum(value is counts for value in calls) == 1
+        # The stored normalised copy is not validated again either.
+        assert sum(value == counts for value in calls) == 1
+        from tests.test_ux_results import run_render_checks
+
+        detail["request_plan"] = {"planned_total": 2}
+        run_render_checks("state.detail=" + json.dumps(detail) + ";renderDetail();"
+                          "assert.match($('.live-progress').textContent,/1 of ~2 planned requests/);"
+                          "assert.doesNotMatch($('.live-progress').textContent,/counts unavailable/);", dom=True)
+        await client.post(f"/api/runs/{identifier}/cancel", json={})
+        stopped = (await client.get(f"/api/runs/{identifier}/events?after=0")).json()
+        assert stopped["progress"]["request_counts"] == counts
+
+
+async def test_out_of_range_slot_is_rejected_and_logged_once_in_live_and_delta(tmp_path, monkeypatch, caplog):
+    from giraffe import web
+    ready = threading.Event()
+
+    async def waiting(configuration, *, progress, stop_event):
+        for _ in range(2):
+            progress({"event": "request_completed", "budget_request_slot": 2,
+                      "request": {"id": "invalid", "status": "failed", "sent": False}})
+        ready.set()
+        await stop_event.wait()
+        return report(configuration, cancelled=True)
+
+    monkeypatch.setattr(web, "run_suite", waiting)
+    async with browser(tmp_path) as client:
+        response = await client.post('/api/runs', json={"config": config(max_requests=2)})
+        identifier = response.json()["id"]
+        assert await asyncio.to_thread(ready.wait, 2)
+        detail = (await client.get(f"/api/runs/{identifier}")).json()
+        assert detail["live_requests"] == []
+        for _ in range(2):
+            delta = (await client.get(f"/api/runs/{identifier}/events?after=0")).json()
+            assert delta["records"] == []
+        messages = [record.message for record in caplog.records if "slot invariant" in record.message]
+        assert sum("(live)" in message for message in messages) == 1
+        assert sum("(delta)" in message for message in messages) == 1
+        await client.post(f"/api/runs/{identifier}/cancel", json={})

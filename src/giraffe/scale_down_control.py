@@ -6,11 +6,12 @@ import json
 import math
 import os
 from pathlib import Path
-import stat
 import tempfile
-import time
 
+from giraffe import clock
+from . import states
 from .models import ScaleDownMarker
+from .storage import MAX_RUN_METADATA_BYTES, NotRegularFileError, open_run_file
 
 EVENT_FILE = ".scale-down-event.json"
 STATUS_FILE = ".scale-down-status.json"
@@ -20,11 +21,14 @@ POLL_SECONDS = .1
 
 
 def _read(path: Path, limit: int):
-    # O_NONBLOCK prevents a manually supplied FIFO from hanging measurement.
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    # Non-blocking: a manually supplied FIFO never hangs measurement (storage.open_run_file).
+    try:
+        descriptor = open_run_file(path)
+    except NotRegularFileError:
+        raise ValueError("Control input must be a bounded regular JSON file") from None
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        if info.st_size > limit:
             raise ValueError("Control input must be a bounded regular JSON file")
         data = stream.read(limit + 1)
         if len(data) > limit:
@@ -33,6 +37,11 @@ def _read(path: Path, limit: int):
     if not isinstance(value, dict):
         raise ValueError("Control input must be a JSON object")
     return value
+
+
+def read_status(directory: Path) -> dict:
+    """The bounded `.scale-down-status.json` of a run folder (OSError or ValueError when unusable)."""
+    return _read(Path(directory) / STATUS_FILE, MAX_STATUS_BYTES)
 
 
 def _identity(path):
@@ -168,8 +177,8 @@ def submit_marker(directory: Path, *, event_id: str, replica_id: str | None = No
         return result
     if (status.get("acknowledgment") or {}).get("accepted"):
         raise ValueError("A different marker has already been accepted")
-    meta = _read(directory / ".web.json", 1024 * 1024)
-    if (status.get("phase") in {"finalizing", "finished"}
+    meta = _read(directory / ".web.json", MAX_RUN_METADATA_BYTES)
+    if (status.get("phase") in states.SCALE_DOWN_CLOSING_PHASES
             or meta.get("state") != "running" or not run_alive(directory, meta)):
         raise ValueError("The scale-down run is not active")
     try:
@@ -181,13 +190,13 @@ def submit_marker(directory: Path, *, event_id: str, replica_id: str | None = No
         submission_identity, existing, _ = incoming
         if existing != marker:
             raise ValueError("A different marker is pending; inspect its acknowledgment before retrying") from None
-    deadline = time.monotonic() + wait_seconds
+    deadline = clock.monotonic() + wait_seconds
     while True:
         status = _read(directory / STATUS_FILE, MAX_STATUS_BYTES)
         if status.get("nonce") != marker["nonce"]:
             raise ValueError("The active scenario changed before acknowledgment")
         if result := _existing_ack(status, marker, submission_identity):
             return result
-        if time.monotonic() >= deadline:
+        if clock.monotonic() >= deadline:
             return {"outcome": "submitted_without_acknowledgment", "acknowledgment": None}
-        time.sleep(min(POLL_SECONDS, max(0, deadline - time.monotonic())))
+        clock.thread_sleep(min(POLL_SECONDS, max(0, deadline - clock.monotonic())))

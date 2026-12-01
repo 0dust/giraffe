@@ -215,18 +215,16 @@ async def test_retention_covers_dynamic_history_results_and_assertions(policy, m
     with FakeEndpoint(mode=mode) as endpoint:
         report = await run_suite(config(endpoint, retention=policy))
     marker = workload_records(report.requests)[0].tool_conversation['calls'][0]['result']['observation_id']
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = RunReport.model_validate_json(json_path.read_text())
     keep = policy == 'all' or (policy == 'failures' and mode == 'conversation_repeat')
     assert (marker in json_path.read_text()) is keep
-    assert (marker in html_path.read_text()) is keep
     assert marker in report.model_dump_json()  # Export must not mutate the working report.
     for record in workload_records(saved.requests):
         assert bool(record.evaluation.messages) is keep
         assert bool(record.assistant_message) is keep
         assert record.tool_conversation['session_id']
     assert workload_records(saved.requests)[0].tool_conversation['calls'][0]['fingerprint']
-    assert 'Tool-result conversation' in html_path.read_text()
 
 
 async def test_parallel_calls_link_results_by_actual_ids_after_stream_reconstruction():

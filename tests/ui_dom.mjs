@@ -24,8 +24,11 @@ export function browserDOM(listeners) {
     get nextSibling(){return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this)+1] || null;}
     get attributes(){return [...this.attrs].map(([name,value])=>({name,value}));}
     get id(){return this.getAttribute('id') || '';}
+    set id(value){this.setAttribute('id',String(value));}
     get dataset(){return Object.fromEntries([...this.attrs].filter(([name])=>name.startsWith('data-')).map(([name,value])=>[name.slice(5).replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase()),value]));}
     get classList(){const self=this;return {contains:name=>(self.getAttribute('class') || '').split(' ').includes(name),add(name){if(!this.contains(name))self.setAttribute('class',`${self.getAttribute('class') || ''} ${name}`.trim());},remove(name){self.setAttribute('class',(self.getAttribute('class') || '').split(' ').filter(item=>item!==name).join(' '));},toggle(name,on){if(on)this.add(name);else this.remove(name);}};}
+    get checked(){return this.hasAttribute('checked');}
+    set checked(value){if(value)this.setAttribute('checked','');else this.removeAttribute('checked');}
     get open(){return this.hasAttribute('open');}
     set open(value){if(value)this.setAttribute('open','');else this.removeAttribute('open');}
     get innerHTML(){return this.childNodes.map(node=>node.outerHTML).join('');}
@@ -42,6 +45,7 @@ export function browserDOM(listeners) {
     removeChild(child){if(child.isConnected&&child.contains(document.activeElement))document.activeElement=document.body;const index=this.childNodes.indexOf(child);if(index<0)throw Error('Not a child');this.childNodes.splice(index,1);child.parentNode=null;return child;}
     matches(selector){
       if(this.nodeType!==1)return false;
+      if(selector.includes(':popover-open')&&!this.popoverOpen)return false;
       let parsed=PARSED_SELECTORS.get(selector);
       if(!parsed){
         if(selector.includes(','))parsed={any:selector.split(',').map(part=>part.trim())};
@@ -67,6 +71,8 @@ export function browserDOM(listeners) {
     querySelector(selector){return this.querySelectorAll(selector)[0] || null;}
     focus(options){if(options?.preventScroll!==true)throw Error('Focus must preserve scroll');document.activeElement=this;}
     showModal(){this.open=true;}
+    showPopover(){this.popoverOpen=true;}
+    hidePopover(){this.popoverOpen=false;}
     close(){this.open=false;}
   }
   function parse(html,parent){
@@ -83,7 +89,7 @@ export function browserDOM(listeners) {
     }
   }
   const body=new Node('body');
-  document={body,activeElement:null,createElement(tag){const node=new Node(tag);if(tag==='template')node.content=new Node('fragment');return node;},querySelector:selector=>body.querySelector(selector),querySelectorAll:selector=>body.querySelectorAll(selector),addEventListener:(kind,fn)=>listeners[kind]=fn};
+  document={body,documentElement:{clientWidth:1280},activeElement:null,getElementById:id=>body.querySelector('#'+id),createElement(tag){const node=new Node(tag);if(tag==='template')node.content=new Node('fragment');return node;},querySelector:selector=>body.querySelector(selector),querySelectorAll:selector=>body.querySelectorAll(selector),addEventListener:(kind,fn)=>listeners[kind]=fn};
   body.innerHTML='<main id="main"></main><a id="active-run-link"></a><ol id="rail-runs"></ol><section id="rail-recent"></section><div id="connection-error"></div><section id="report-sections" hidden></section><dialog id="test-dialog"></dialog><dialog id="request-dialog"></dialog><div id="performance-chart-tooltip" class="performance-chart-tooltip" role="tooltip" hidden></div><div id="spot-tip"></div>';
   return document;
 }

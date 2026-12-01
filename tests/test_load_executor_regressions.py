@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import httpx
@@ -10,6 +11,7 @@ from giraffe.models import RequestRecord
 from giraffe.planning import request_plan
 from giraffe.runner import _Run
 from tests.test_concurrent_load import Client, configuration, perform, point, short_windows
+from tests.clock_helpers import seam_time
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -46,12 +48,36 @@ async def test_blank_calibration_output_uses_received_prompt_usage():
             if spec.scenario.startswith('load_calibration_'):
                 r.status, r.valid, r.output, r.error, r.http_status = 'failed', False, '', 'response contained no useful answer output', 200
             return r
-    run, check, _, _ = await perform(configuration(checks=["access", "serving", "concurrency"], stop_after_errors=1), Blank())
+    run, check, _, _ = await perform(configuration(checks=["access", "serving", "load"], stop_after_errors=1), Blank())
     assert run.errors == 0
     assert all(r.check_ids == ["load"] for r in run.records)
     assert check.metrics['calibrations'][0]['status'] == 'calibrated'
     assert point(check)['dispatched'] > 0
     assert check.status == 'pass'
+
+
+async def test_closed_loop_permanent_preparation_failure_stops_at_error_threshold(monkeypatch):
+    from giraffe.client import LLMClient
+
+    def create_client(self):
+        client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: pytest.fail("an unpreparable request must not reach transport")))
+
+        def build_request(*args, **kwargs):
+            raise ValueError("request cannot be prepared")
+
+        client.build_request = build_request
+        return client
+
+    monkeypatch.setattr(LLMClient, '_create_client', create_client)
+    c = configuration(max_requests=None, stop_after_errors=3)
+    async with LLMClient(c.targets[0], c) as client:
+        run, check, _, _ = await asyncio.wait_for(perform(c, client), 1)
+    assert run.errors == len(run.records) == 3
+    assert run.reason == 'error threshold reached'
+    assert all(record.outcome == 'not_dispatched' for record in run.records)
+    assert check.status == 'inconclusive'
+    assert check.metrics['points'][0]['groups'][0]['error_denominator'] == 0
 
 
 async def test_below_minimum_prompt_length_calibrates_short_and_warns_in_plan():
@@ -72,9 +98,11 @@ async def test_below_minimum_prompt_length_calibrates_short_and_warns_in_plan():
     assert not any(point(check)['input_class_floors'].values())
     assert point(check)['dispatched'] > 0
     assert calibration['method'] == 'local_tokenizer'
-    from giraffe.reporting import _load_test_html
-    from html import unescape
-    assert calibration['reason'] in unescape(_load_test_html(check.metrics))
+    from tests.test_ux_results import run_render_checks
+    run_render_checks('const loadCheck=' + check.model_dump_json() + ';const reason=' + json.dumps(calibration['reason']) + ';' + r"""
+const html=renderCheck(loadCheck,{manifest:{config:{}},requests:[]});
+assert(html.includes(escape(reason)),html);
+""")
     warnings = request_plan(configuration(load={'profile': c.load_test.profile.model_dump()}))['load_warnings']
     assert any('minimum prompt length' in w['msg'] and w['fields'] == ['load_test.profile.short.input_tokens'] for w in warnings)
 
@@ -120,7 +148,9 @@ def test_failed_reasoning_exhaustion_is_not_an_error():
     r = record(status='failed',valid=False,score=None,output='',reasoning='thinking',finish_reason='length',error='response contained no useful answer output')
     load.assess_point(run,c.targets[0],c.load_test,p,[r])
     g = p['groups'][0]
-    assert g['reasoning_budget_exhausted'] == 1 and g['failed'] == g['error_percent'] == g['valid'] == 0
+    assert r.outcome == 'budget_exhausted'
+    assert g['reasoning_budget_exhausted'] == 1 and g['failed'] == g['valid'] == 0
+    assert g['error_denominator'] == 0 and g['error_percent'] is None
     assert g['status'] == 'inconclusive'
 
 
@@ -179,13 +209,14 @@ def test_waiting_for_shared_slots_ends_with_point_window(monkeypatch):
     from tests.virtual_clock import run_virtual
 
     async def scenario():
-        monkeypatch.setattr("tests.test_concurrent_load.time", load.time)
+        monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
         clock = asyncio.get_running_loop().time
         c = short_windows(configuration(load={'schedule': {'levels': [2]}}), .03)
+        c.load_test.pass_criteria.min_valid_responses = 1
         run = _Run(c, None, None)
         admitted = 0
         @asynccontextmanager
-        async def shared_slot(reserved, deadline=None, *, gateway_probe=False):
+        async def shared_slot(reserved, deadline=None, cooldown_target=None, *, gateway_probe=False):
             nonlocal admitted
             assert not gateway_probe
             if reserved:
@@ -269,7 +300,6 @@ async def test_endpoint_failures_are_measured_requests_after_local_preparation(s
 
 @pytest.mark.parametrize('buffered,expected', [(1, 'pass'), (4, 'inconclusive')])
 def test_interference_buffering_scoring_uses_majority(buffered, expected, monkeypatch):
-    from giraffe import runner
     from tests.virtual_clock import run_virtual
 
     class Buffered(Client):
@@ -280,7 +310,7 @@ def test_interference_buffering_scoring_uses_majority(buffered, expected, monkey
             return r
     async def scenario():
         # Buffering classification must not depend on wall-clock scheduling jitter.
-        monkeypatch.setattr("tests.test_concurrent_load.time", runner.time)
+        monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
         _, check, _, _ = await perform(configuration(load={
             'combinations': {'enabled': False}, 'interference': {'enabled': True},
             'schedule': {'levels': [2]}}), Buffered())
@@ -331,7 +361,7 @@ async def test_real_client_blank_answer_counts_as_error_without_inference_calibr
         return httpx.Response(200, headers={'content-type': 'text/event-stream'},
             stream=Stream(json.loads(request.content), calls == 1))
     monkeypatch.setattr(LLMClient, '_create_client', lambda self: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
-    c = short_windows(configuration(checks=['access', 'serving', 'concurrency'], max_output_tokens=1, max_requests=12,
+    c = short_windows(configuration(checks=['access', 'serving', 'load'], max_output_tokens=1, max_requests=12,
         stop_after_errors=1, load={'profile': {s: {'input_tokens': n, 'output_tokens': o}
             for s, n, o in [('short', 64, 1), ('medium', 96, 2), ('long', 128, 3)]}}))
     run = _Run(c, None, None)
@@ -431,3 +461,59 @@ def test_finite_arrival_corrections_revalidate_or_explain_impossible_minimum(rat
 
 
 # Fake inference clients in this module use the matching local tokenizer.
+
+
+def test_shared_slots_never_free_extension_ends_at_finite_cap(monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    async def scenario():
+        c = short_windows(configuration(load={'schedule': {'levels': [2]}}), .03)
+        c.max_duration_seconds = None
+        c.load_test.pass_criteria.min_valid_responses = 5
+        c.load_test.request_timeout_seconds = .2
+        run = _Run(c, None, None)
+        deadlines, finished = [], []
+        clock = asyncio.get_running_loop().time
+
+        @asynccontextmanager
+        async def unavailable_slot(reserved, deadline=None, cooldown_target=None, *, gateway_probe=False):
+            assert not reserved
+            deadlines.append(deadline)
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await asyncio.Event().wait()
+            except TimeoutError:
+                finished.append(clock())
+                yield False
+
+        monkeypatch.setattr(run, 'slot', unavailable_slot)
+        p = load.test_points(c.load_test)[0]
+        before = clock()
+        # Five remaining requests / two workers need three timeout rounds.
+        extension_cap = before + .03 + 3 * .2
+        try:
+            records, window = await asyncio.wait_for(
+                load.concurrent_window(run, c.targets[0], Client(), c.load_test, p, {}),
+                extension_cap - before + .1,
+            )
+        except TimeoutError:
+            pytest.fail('shared slot waits outlived the finite extension cap')
+        assert records == []
+        assert clock() == pytest.approx(extension_cap)
+        assert max(deadlines) == pytest.approx(extension_cap)
+        assert max(finished) <= extension_cap
+        assert p['window_extension'] == {
+            'configured_seconds': .03, 'sending_seconds': pytest.approx(.63),
+            'reason': 'min_valid_responses',
+        }
+        assert window['window_reason'] == 'extension limit reached'
+        assert window['cut_short']
+        assert p['window_extension_note'] == (
+            'Sending continued 0.6 s past the 0.03 s window so 5 requests could start.'
+            ' It stopped early: extension limit reached.'
+        )
+        sending, drain = run.observations['local']['schedule_transitions']
+        assert sending['end_ms'] == pytest.approx(extension_cap * 1000)
+        assert drain['end_ms'] == pytest.approx(extension_cap * 1000)
+
+    run_virtual(monkeypatch, scenario())

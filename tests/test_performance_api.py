@@ -8,21 +8,25 @@ import pytest
 from giraffe.reporting import write_report
 from giraffe.web import create_app
 from tests.performance_fixture import synthetic_report_1000
+from tests.clock_helpers import patch_clock
 
 
 @pytest.mark.asyncio
 async def test_default_payload_and_selected_window_are_bounded(tmp_path):
     report = synthetic_report_1000()
-    path, _ = write_report(report, tmp_path / 'saved')
+    report.requests[0].sent = False  # Unsent compact records still carry the marker.
+    path = write_report(report, tmp_path / 'saved')
     raw = json.loads(path.read_text())
     assert raw['performance']
     assert all('request_series' not in target for target in raw['performance']['targets'])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url='http://localhost') as client:
         response = await client.get('/api/runs/saved')
         assert response.status_code == 200
-        assert len(response.content) < 1_500_000
+        # Cause/detail fields and specific guidance repeat in the existing metric
+        # sections; keep a tight bound around the expanded availability contract.
+        assert len(response.content) < 1_520_000
         data = response.json()['report']
-        assert data['requests_compact'] and data['request_count'] == 1000
+        assert data['requests_compact'] and data['request_counts'] is None
         assert len(data['requests']) == 1000
         target = data['performance']['targets'][0]
         assert len(target['summaries']) == 1
@@ -42,6 +46,9 @@ async def test_default_payload_and_selected_window_are_bounded(tmp_path):
         assert evidence.status_code == 200
         assert evidence.json()['output_events']
         assert 'output_events' not in data['requests'][0]
+        assert data['requests'][0]['generation_tokens_per_second'] is None
+        assert data['requests'][0]['sent'] is False
+        assert 'sent' not in data['requests'][1]
         assert (await client.get('/api/runs/saved/performance', params={'window':'missing'})).status_code == 422
         assert (await client.get('/api/runs/saved/performance', params={'target':'missing'})).status_code == 422
 
@@ -51,7 +58,7 @@ async def test_saved_selection_cache_is_small_and_invalidated_by_file_revision(t
     from giraffe import web
 
     report = synthetic_report_1000()
-    path, _ = write_report(report, tmp_path / 'saved')
+    path = write_report(report, tmp_path / 'saved')
     calls = []
     original = web._ReportProcess.read
 
@@ -87,7 +94,6 @@ async def test_saved_selection_cache_is_small_and_invalidated_by_file_revision(t
 @pytest.mark.asyncio
 async def test_live_performance_is_on_demand_debounced_and_discloses_bounded_coverage(tmp_path, monkeypatch):
     import asyncio
-    from types import SimpleNamespace
     from giraffe import web
 
     fixture = synthetic_report_1000()
@@ -95,14 +101,14 @@ async def test_live_performance_is_on_demand_debounced_and_discloses_bounded_cov
     dispatched = threading.Event()
     updated = threading.Event()
     now = [1.0]
-    monkeypatch.setattr(web, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    patch_clock(monkeypatch, monotonic=lambda: now[0])
     monkeypatch.setattr(web, 'MAX_LIVE_REQUESTS', 1)
 
     async def runner(config, *, progress, stop_event):
         def emit(slot):
             row = fixture.requests[slot].model_copy(update={'target': 'local'})
             progress({'event':'request_completed', 'target':'local', 'scenario':row.scenario,
-                      'request_slot':slot, 'request':row.model_dump(mode='json'),
+                      'request_slot':slot, 'budget_request_slot': slot, 'request':row.model_dump(mode='json'),
                       'performance':{'must_not_leak':True}})
         emit(0)
         dispatched.set()
@@ -144,7 +150,7 @@ def test_embedded_performance_is_preserved_on_load(tmp_path):
     from giraffe.report_stream import expanded_report_chunks
 
     report = synthetic_report_1000()
-    path, _ = write_report(report, tmp_path)
+    path = write_report(report, tmp_path)
     raw = json.loads(path.read_text())
     raw['performance'] = {'performance_schema':0, 'obsolete':True}
     path.write_text(json.dumps(raw))
@@ -157,7 +163,7 @@ def test_embedded_performance_is_preserved_on_load(tmp_path):
 
 
 def test_compact_request_rows_preserve_false_and_zero_measurements():
-    from giraffe.web import _api_report
+    from giraffe.run_wire import api_report
 
     report = synthetic_report_1000()
     report.requests[0] = report.requests[0].model_copy(update={
@@ -165,7 +171,7 @@ def test_compact_request_rows_preserve_false_and_zero_measurements():
         'elapsed_ms': 0, 'dispatch_ms': 0, 'output_chars': 0,
         'evaluation_error': 'Evaluator unavailable',
     })
-    row = _api_report(report)['requests'][0]
+    row = api_report(report)['requests'][0]
     assert row['valid'] is False
     assert row['elapsed_ms'] == 0
     assert row['dispatch_ms'] == 0

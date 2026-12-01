@@ -1,6 +1,7 @@
 """Round-two evidence regressions; transport tests use no local sockets."""
 
 import asyncio
+import contextlib
 import json
 import random
 import time
@@ -75,7 +76,7 @@ def test_v3_recovery_budget_is_inconclusive_not_error(scenario):
     r.valid, r.error, r.finish_reason, r.output, r.reasoning = False, REASONING_BUDGET_ERROR, "length", "", "thinking"
     result = next(c for c in runner._checks(run, run.config.targets[0]) if c.id == "recovery")
     assert result.status == "inconclusive" and "reasoning exhausted the output budget" in result.summary.lower()
-    assert result.metrics["sustained_error_rate"] == 0
+    assert result.metrics["sustained_error_rate"] == (None if scenario == "sustained" else 0)
     assert result.metrics["baseline_non_timeout_error_rate"] in (None, 0)
 
 
@@ -186,7 +187,9 @@ async def test_v5_generation_distinguishes_split_delimiters_and_literal_text(
 
 @pytest.mark.parametrize("shape", ["completed", "failed"])
 @pytest.mark.parametrize("evidence", ["none", "separate", "inline", "tokens"])
-def test_v6_budget_classifier_requires_reasoning(shape, evidence):
+def test_v6_budget_classifier_evidence(shape, evidence):
+    # The client writes the completed budget diagnostic only after seeing reasoning,
+    # so that diagnostic is the evidence (retention may have cleared the reasoning).
     r = record(valid=False, status=shape, finish_reason="length", output=" \n",
         error=REASONING_BUDGET_ERROR if shape == "completed" else "response contained no useful answer output")
     if evidence == "separate":
@@ -195,10 +198,11 @@ def test_v6_budget_classifier_requires_reasoning(shape, evidence):
         r.output = "<think>thinking"
     elif evidence == "tokens":
         r.reasoning_tokens = 1
-    assert reasoning_budget(r) == (evidence != "none")
+    expected = shape == "completed" or evidence != "none"
+    assert reasoning_budget(r) == expected
     stats = runner._stats([r])
-    assert stats["reasoning_budget_exhausted"] == int(evidence != "none")
-    assert stats["failed"] == int(evidence == "none")
+    assert stats["reasoning_budget_exhausted"] == int(expected)
+    assert stats["failed"] == int(not expected)
 
 
 @pytest.mark.parametrize("text", ["", " \n", "\t"])
@@ -366,15 +370,26 @@ async def test_v2_socket_free_server_release_precedes_client_cleanup(monkeypatch
     from giraffe.client import LLMClient
     from tests.test_check_intent_core import _HTTPX_CLIENT
     slot = asyncio.Semaphore(1 if serial else 4)
+    # Concurrent streams finish only 4 ms after all 4 have emitted output (bounded wait so a
+    # client that caps concurrency below 4 fails the peak assertion instead of hanging).
+    opened, all_open = 0, asyncio.Event()
     class Stream(httpx.AsyncByteStream):
         async def __aiter__(self):
+            nonlocal opened
             yield ev("answer")
-            await asyncio.sleep(0 if serial else .004)
+            if not serial:
+                opened += 1
+                if opened == 4:
+                    all_open.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(all_open.wait(), 1)
+                await asyncio.sleep(.004)
             yield ev(finish="stop")
             slot.release()
             yield DONE
         async def aclose(self):
-            await asyncio.sleep(.006)
+            # Cleanup far slower than the margin below: timing that waited for it lands >= 60 ms late.
+            await asyncio.sleep(.06)
     async def handler(request):
         await slot.acquire()
         return httpx.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"})
@@ -385,7 +400,7 @@ async def test_v2_socket_free_server_release_precedes_client_cleanup(monkeypatch
         rows = await asyncio.gather(*(client.execute(spec) for _ in range(4)))
     for r in rows:
         r.timing_start_ms = r._timing_started_monotonic * 1000
-        assert r.valid and 0 <= r.elapsed_ms-r.stream_end_ms < 4
+        assert r.valid and 0 <= r.elapsed_ms-r.stream_end_ms < 30
     assert peak_evidenced_concurrency(rows) <= 1 if serial else peak_evidenced_concurrency(rows) == 4
     assert max_evidenced_overlap(rows, rows) == (1 if serial else 2)
 

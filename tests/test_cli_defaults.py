@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import os
 import signal
 from pathlib import Path
@@ -10,7 +11,6 @@ import sys
 
 import httpx
 import pytest
-import yaml
 
 from giraffe.cli import _print_result, _run, configuration, main, parser
 from giraffe.models import CheckResult, RunConfig, RunReport
@@ -80,84 +80,6 @@ LEGACY_CHECKS = ["access", "serving", "first_output", "generation", "load",
                  "context", "correctness", "cancellation", "recovery"]
 
 
-@pytest.mark.parametrize("format", ["json", "yaml"])
-@pytest.mark.parametrize("concurrency", [None, 4])
-def test_saved_legacy_config_preserves_omitted_check_selection(tmp_path, format, concurrency):
-    values = {"targets": [{"name": "test", "url": "http://server", "model": "chosen"}]}
-    if concurrency is not None:
-        values["concurrency"] = concurrency
-    path = tmp_path / f"config.{format}"
-    path.write_text(json.dumps(values) if format == "json" else yaml.safe_dump(values))
-
-    config = configuration(parser().parse_args(["run", "--config", str(path)]))
-
-    assert config.checks == LEGACY_CHECKS
-    assert config.config_version == 2
-    path.write_text(config.model_dump_json())
-    assert configuration(parser().parse_args(["run", "--config", str(path)])).checks == LEGACY_CHECKS
-
-
-@pytest.mark.parametrize("field,value,check", [
-    ("structured_json", True, "json"), ("metrics", True, "gpu"),
-    ("prefix", {}, "prefix"), ("sessions", {}, "sessions"),
-    ("consistency", {}, "consistency"), ("tool_calling", True, "tools"),
-    ("tool_checks", {}, "tools"), ("arrivals", {}, "load"),
-])
-def test_saved_legacy_config_preserves_implicit_optional_checks(tmp_path, field, value, check):
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump({"targets": [{"name": "test", "url": "http://server", "model": "chosen"}],
-                                    field: value}))
-
-    config = configuration(parser().parse_args(["run", "--config", str(path)]))
-
-    assert config.checks == list(dict.fromkeys([*LEGACY_CHECKS, check]))
-    if field == "arrivals":
-        assert config.load_test.legacy_source == "arrivals"
-        assert config.load_test.schedule.duration_seconds == 8
-
-
-@pytest.mark.parametrize("disabled", [False, "false", 0])
-def test_saved_legacy_config_does_not_select_disabled_optional_checks(tmp_path, disabled):
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps({"targets": [{"name": "test", "url": "http://server", "model": "chosen"}],
-        "structured_json": disabled, "metrics": disabled, "tool_calling": disabled,
-        "prefix": None, "sessions": None, "consistency": None, "tool_checks": None, "arrivals": None}))
-    assert configuration(parser().parse_args(["run", "--config", str(path)])).checks == LEGACY_CHECKS
-
-
-@pytest.mark.parametrize("field", ["buckets", "concurrent_workloads"])
-def test_saved_legacy_implicit_load_block_keeps_its_workloads(tmp_path, field):
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump({"targets": [{"name": "test", "url": "http://server", "model": "chosen"}],
-                                    field: {}, "sessions": {}, "tool_calling": True}))
-    config = configuration(parser().parse_args(["run", "--config", str(path)]))
-    assert config.checks == [*LEGACY_CHECKS, "sessions", "tools"]
-    assert config.load_test.legacy_source == "concurrency"
-    assert config.load_test.workloads.stress.enabled
-    assert len(config.load_test.workloads.combinations.selected) == 9
-
-
-@pytest.mark.parametrize("format", ["json", "yaml"])
-@pytest.mark.parametrize("null_fields", [
-    {"buckets": None}, {"concurrent_workloads": None},
-    {"buckets": None, "concurrent_workloads": None},
-])
-def test_saved_legacy_null_load_blocks_are_absent(tmp_path, format, null_fields):
-    values = {"targets": [{"name": "test", "url": "http://server", "model": "chosen"}]}
-    serialize = json.dumps if format == "json" else yaml.safe_dump
-    baseline = tmp_path / f"baseline.{format}"
-    baseline.write_text(serialize(values))
-    saved = tmp_path / f"with-null.{format}"
-    saved.write_text(serialize({**values, **null_fields}))
-
-    expected = configuration(parser().parse_args(["run", "--config", str(baseline)]))
-    actual = configuration(parser().parse_args(["run", "--config", str(saved)]))
-
-    assert actual.checks == LEGACY_CHECKS
-    assert actual.model_dump() == expected.model_dump()
-    assert actual._migration_notes == expected._migration_notes
-
-
 @pytest.mark.parametrize("version,selection", [(None, ["serving"]), (2, None)])
 def test_saved_check_selection_remains_explicit_or_uses_v2_defaults(tmp_path, version, selection):
     values = {"targets": [{"name": "test", "url": "http://server", "model": "chosen"}]}
@@ -186,7 +108,7 @@ def test_json_alias_changes_output_only(flags, format):
 
 def test_json_alias_emits_machine_report(tmp_path, monkeypatch, capsys):
     async def run(config, **kwargs):
-        assert kwargs == {"json_progress": True}
+        assert kwargs == {"json_progress": True, "directory": tmp_path / "run"}
         assert "json" not in config.checks
         return report()
 
@@ -207,22 +129,51 @@ def test_final_block_starts_with_verdict_collapses_unselected_and_gates_ram(outc
         for check in ("json", "cancellation"):
             checks.append(CheckResult(id=check, target=target, title=check, status="skipped", summary="Not selected." if target == "local" else "Not selected for this run."))
     value = report(checks=checks)
+    value.manifest = {"config": {"checks": ["access", "first_output"]}}
     value.overall = outcome
-    _print_result(value, Path("runs/run/report.json"), Path("runs/run/report.html"), Path("runs/run"), {}, verbose=verbose)
+    _print_result(value, Path("runs/run/report.json"), Path("runs/run/report.html"), {}, verbose=verbose)
     output = capsys.readouterr().out
-    assert output.splitlines()[0] == f"{outcome.upper()}  1 checks passed · 0 requests · report: runs/run/report.html"
-    assert output.count("Not selected: json, cancellation") == 1
+    lines = output.splitlines()
+    assert lines[0] == {"pass": "PASS  Selected acceptance checks passed", "fail": "FAIL  First answer failed",
+                        "inconclusive": "INCONCLUSIVE  First answer is inconclusive"}[outcome]
+    assert lines[1].endswith("2 targets") and lines[2].endswith("Requests: not recorded for this report")
+    assert output.count("\nNot selected\n") == 1
+    assert "JSON correctness (json), Cancellation & timeouts (cancellation)" in output
     assert "skipped — Not selected" not in output
+    assert "--checks access,first_output,<check id>" in output
     assert ("Peak memory (RAM)" in output) == verbose
     if outcome != "pass":
-        assert output.splitlines()[1] == f"  local / first_output: {outcome} — First output exceeded its limit."
+        glyph, label = {"fail": ("✗", ""), "inconclusive": ("!", "Inconclusive · ")}[outcome]
+        assert "Checks · local · 1 need attention" in lines
+        # Problems come first, then passes.
+        assert lines.index(f"  {glyph} First answer        {label}First output exceeded its limit.") < lines.index("  ✓ Endpoint response   Connected.")
+
+
+@pytest.mark.parametrize("with_baseline", [False, True])
+def test_final_block_prints_compact_baseline_comparison(with_baseline, tmp_path, capsys):
+    value = report(checks=[CheckResult(id="access", target="local", title="Connection",
+                                      status="pass", summary="Connected.")])
+    if with_baseline:
+        value.baseline = {"run_id": "reference", "saved_baseline_name": "Before upgrade", "status": "fail",
+            "targets": [{"target": "local", "configuration_diff": {"fields": [], "confounded": False},
+                "comparisons": [{"metric": "latency_ms", "check": "correctness", "scenario": scope,
+                    "baseline": 200, "current": 260, "status": "fail"} for scope in ("warm", "cold", "other")]}]}
+    _print_result(value, tmp_path / "report.json", None, {})
+    output = capsys.readouterr().out
+    if with_baseline:
+        assert "\nBaseline comparison vs Before upgrade\n  Regression detected; current acceptance: pass\n" in output
+        text = " ".join(output.split())
+        assert "Full response time (Answer correctness · Warm-up · same result in 2 other scopes): 200.0 ms -> 260.0 ms (+30%); Regression detected" in text
+        assert "2 more comparisons in the full report." in text
+    else:
+        assert "Baseline comparison vs" not in output
 
 
 @pytest.mark.parametrize("verbose", [False, True])
 async def test_progress_uses_human_names_and_hides_unknown_stages(verbose, monkeypatch, capsys):
     async def run(config, *, progress, stop_event):
         for stage in ("runtime_metrics_discovery", "initial", "warm", "correctness_c1"):
-            progress({"target": "local", "scenario": stage})
+            progress({"event": "request_started", "target": "local", "scenario": stage})
         return report()
 
     monkeypatch.setattr("giraffe.runner.run_suite", run)
@@ -311,12 +262,12 @@ sys.exit(cli.main(['run', '--url', 'http://server', '--model', 'tiny', '--skip-p
                                       'tool_calling', 'traffic_stage_1'])
 async def test_long_phases_have_human_progress_without_unset_budget_noise(scenario, monkeypatch, capsys):
     async def run(config, *, progress, stop_event):
-        progress({'target': 'local', 'scenario': scenario, 'completed': 3})
+        progress({'event': 'request_started', 'target': 'local', 'scenario': scenario, 'completed': 3})
         return report()
     monkeypatch.setattr('giraffe.runner.run_suite', run)
     await _run(RunConfig(targets=[{'name': 'local', 'url': 'http://server', 'model': 'tiny'}]))
     output = capsys.readouterr().err
-    assert 'local:' in output
+    assert re.search(r'^ +[0-9.]+s  \S', output, re.M)
     assert scenario not in output and 'no request limit set' not in output
 
 
@@ -348,9 +299,9 @@ def test_config_model_discovery_uses_saved_transport_and_auth(tmp_path, monkeypa
 def test_performance_headers_hide_internal_window_ids(scenario, verbose, capsys):
     from tests.test_check_intent_round2_core import record
     value = report(requests=[record(target='local', scenario=scenario)])
-    _print_result(value, Path('runs/report.json'), None, Path('runs'), {}, verbose=verbose)
+    _print_result(value, Path('runs/report.json'), None, {}, verbose=verbose)
     output = capsys.readouterr().out
-    assert 'Performance · local ·' in output
+    assert '\nPerformance · ' in output
     assert ('full:' in output) == verbose
     if not verbose:
         assert scenario not in output
@@ -364,3 +315,73 @@ def test_malformed_config_target_returns_configuration_error(tmp_path, capsys, t
     message = capsys.readouterr().err
     assert 'targets' in message
     assert 'Traceback' not in message
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires SIGKILL")
+def test_sigkilled_cli_run_is_recovered_from_its_evidence_journal(tmp_path, capsys):
+    import re
+    import time
+    from tests.fake_endpoint import FakeEndpoint
+
+    started = []
+
+    def delay(payload):
+        # The first requests finish at once and get journaled; later ones hang,
+        # so the run cannot complete before the kill.
+        started.append(payload)
+        return 0 if len(started) <= 3 else 300
+
+    directory, journal = tmp_path / "run", tmp_path / "run" / "evidence.jsonl"
+    with FakeEndpoint(response_delay=delay) as fake:
+        command = [sys.executable, "-c", "from giraffe.cli import main; raise SystemExit(main())",
+                   "run", "--url", fake.url, "--model", "fake-model",
+                   "--checks", "correctness", "--output", str(directory), "--quiet"]
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline and process.poll() is None:
+                if journal.is_file():
+                    rows = []
+                    for line in journal.read_text(errors="replace").splitlines():
+                        try:
+                            rows.append(json.loads(line))
+                        except ValueError:
+                            pass
+                    snapshots = [row for row in rows if row.get("type") == "request_counts"]
+                    finished = sum(row.get("type") == "record" for row in rows)
+                    if snapshots and finished and snapshots[-1]["sent"] > finished + 1:
+                        break
+                time.sleep(0.05)
+            assert process.poll() is None, "run ended before it could be killed"
+            assert journal.is_file(), "no evidence journal appeared"
+            process.send_signal(signal.SIGKILL)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=20)
+    assert process.returncode == -signal.SIGKILL
+    assert not (directory / "report.json").exists()
+
+    assert main(["report", str(directory), "--html"]) == 0
+    output = capsys.readouterr()
+    recovered = int(re.search(r"Recovered (\d+) recorded requests", output.err).group(1))
+    assert recovered >= 1
+    saved = json.loads((directory / "report.json").read_text())
+    counts = saved["observations"]["request_counts"]
+    assert counts["complete"] is False and counts["available"] is True
+    from tests.test_report_export import page_payload
+    assert page_payload((directory / "report.html").read_text())["detail"]["report"]["request_counts"] == counts
+    assert counts["sent"] > 1 + sum(record["sent"] for record in saved["requests"])
+    assert counts["budget_exempt"] == 1
+    assert counts["budget_exempt_by_reason"] == {"preflight": 1}
+    # A single snapshot preserves in-flight dispatches without mixing counter times.
+    assert counts["sent"] == counts["budget_counted"] - counts["budget_counted_unsent"] + counts["budget_exempt"]
+    for field in ("sent", "budget_counted", "budget_counted_unsent", "budget_exempt", "saved_observations"):
+        assert counts[field] == sum(row[field] for row in counts["targets"].values())
+    assert 0 <= counts["budget_counted_unsent"] <= counts["budget_counted"]
+    from giraffe.states import SETUP_PROBE_SCENARIOS
+    assert counts["saved_observations"] == sum(record["scenario"] not in SETUP_PROBE_SCENARIOS
+                                               for record in saved["requests"])
+    assert "Requests:" in output.out
+    assert " (recovered; may be incomplete)" in output.out
+    assert journal.is_file()

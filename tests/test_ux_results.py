@@ -11,7 +11,9 @@ import pytest
 from giraffe.capabilities import capabilities
 
 
-def run_render_checks(assertions: str, *, dom: bool = False, timeout_seconds: int = 60) -> None:
+def run_render_checks(
+    assertions: str, *, dom: bool = False, timeout_seconds: int = 60
+) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser result rendering")
@@ -20,18 +22,20 @@ def run_render_checks(assertions: str, *, dom: bool = False, timeout_seconds: in
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import * as formConfig from FORM_PATH;
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 import {browserDOM} from DOM_PATH;
 const bootstrap=BOOTSTRAP;
 const nodes={'#main':{innerHTML:''},'#run-filter':{value:'all'}},listeners={},warnings=[];
-const context={assert,structuredClone,...formConfig,bootstrap,nodes,listeners,warnings,console:{warn:(...args)=>warnings.push(args)},
+const context={assert,structuredClone,bootstrap,nodes,listeners,warnings,console:{warn:(...args)=>warnings.push(args)},
   document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener:(kind,fn)=>listeners[kind]=fn},
   window:{addEventListener(kind,fn){listeners['window:'+kind]=fn;}}};
 if(USE_DOM){context.document=browserDOM(listeners);context.location={hash:'#runs/live'};context.setTimeout=()=>{};context.clearTimeout=()=>{};context.window.innerWidth=1280;context.window.innerHeight=800;context.window.matchMedia=()=>({matches:false});nodes['#main']=context.document.querySelector('#main');}
-const source=fs.readFileSync(APP_PATH,'utf8')
-  .replace(/^import .*?;\n/,'').replace(/\ninit\(\);\s*$/,'');
-vm.runInNewContext(source+`
+await (await loadApp(context)).run(`
 state.bootstrap=bootstrap;
+function requestCounts(values={}) {
+  return {available:true,complete:true,sent:0,budget_counted:0,budget_counted_unsent:0,
+    budget_exempt:0,saved_observations:0,budget_exempt_by_reason:{},targets:{},...values};
+}
 function check(id,status,extra={}) {
   return {id,target:'local',title:id+' check',status,required:true,
     summary:'Recorded '+status+' reason',metrics:{},evidence_ids:[],...extra};
@@ -44,9 +48,9 @@ function report(checks,extra={}) {
 }
 function detail(value,extra={}) {
   state.detail={id:'saved-run',state:'completed',report:value,...extra};
-  state.tab='checks';state.selectedCheck=null;renderDetail();return nodes['#main'].innerHTML;
+  runViewState.tab='checks';runViewState.selectedCheck=null;renderDetail();return nodes['#main'].innerHTML;
 }
-`+ASSERTIONS,context);
+`+ASSERTIONS);
 """.replace("DOM_PATH", json.dumps((Path(__file__).parent / "ui_dom.mjs").as_uri())).replace("USE_DOM", "true" if dom else "false").replace("APP_PATH", json.dumps(str(app))).replace(
         "ASSERTIONS", json.dumps(assertions)
     ).replace("BOOTSTRAP", json.dumps(capabilities())).replace("FORM_PATH", json.dumps(app.with_name("form-config.mjs").as_uri()))
@@ -104,6 +108,7 @@ def test_saved_comparison_preserves_findings_and_grouped_comparison_results():
     overall:'fail',requests:[{id:'bad',target:'local',scenario:'question',status:'completed',valid:true,
       score:false,output:'Lyon',evaluation:{expected:'Paris',expected_provided:true}}]
   });
+  location.hash='#runs/saved-run';
   detail(failed);
   const heading=()=>document.querySelector('.page-heading');
   assert.equal(heading().querySelector('.button.primary').dataset.action,'show-failing');
@@ -220,7 +225,7 @@ def test_saved_comparison_failure_releases_pending_and_respects_navigation(phase
 
 
 @pytest.mark.parametrize("phase", ["post", "detail"])
-def test_saved_comparison_ignores_success_after_navigation(phase):
+def test_saved_comparison_only_finishes_started_read_after_navigation(phase):
     run_render_checks(r"""
 (async()=>{
   const phase=PHASE;
@@ -238,7 +243,9 @@ def test_saved_comparison_ignores_success_after_navigation(phase):
   const saving=compareSavedRun({preventDefault(){},target:dialog.querySelector('form')});
   await Promise.resolve();await Promise.resolve();
   state.routeVersion++;state.detail={...initial,id:'another-run'};
-  resolve({...initial,baseline_id:'reference'});await saving;
+  const finish=resolve;
+  if(phase==='post')api=async()=>{detailReads++;return {...initial,baseline_id:'reference'};};
+  finish({...initial,baseline_id:'reference'});await saving;
   assert.equal(state.detail.id,'another-run');
   assert.equal(detailReads,phase==='post'?0:1);
   dialog.close();state.routeVersion++;state.detail=initial;
@@ -366,15 +373,15 @@ assert.match(disclosure,/Not selected: JSON correctness/);
 assert.doesNotMatch(html,/data-check="local:json"/);
 assert.match(html,/Server did not expose &lt;tools&gt;/);
 assert.doesNotMatch(disclosure,/data-check="local:access"|data-check="local:correctness"/);
-state.selectedCheck='local:tools';html=renderChecks(value);
+runViewState.selectedCheck='local:tools';html=renderChecks(value);
 assert.match(html,/This check was skipped/);
-state.selectedCheck='local:json';html=renderChecks(value);
+runViewState.selectedCheck='local:json';html=renderChecks(value);
 assert.doesNotMatch(html,/data-check="local:json"/);
 const allSkipped=report([check('json','skipped',{summary:'Not selected for this run.'})],{overall:'skipped'});
 html=detail(allSkipped);
 assert.match(html,/<h1>No checks ran<\/h1>/);
 assert.match(html,/<details class="checks-not-selected">/);
-assert.equal(state.selectedCheck,null);
+assert.equal(runViewState.selectedCheck,null);
 const selectedSkipped=report([check('access','pass'),check('tools','skipped',{
   summary:'The server did not expose <tools>.'})]);
 selectedSkipped.manifest.config.checks.push('tools');
@@ -390,12 +397,12 @@ def test_live_counters_distinguish_started_requests_from_budget_and_completion()
     run_render_checks(r"""
 state.detail={id:'live',state:'running',config:{targets:[{name:'local',model:'test'}],
   max_requests:100,concurrency:4,max_duration_seconds:60,request_timeout_seconds:10,max_output_tokens:32},
-  progress:{attempted:12,completed:9,elapsed_seconds:5},events:[]};
+  progress:{attempted:12,completed:9,request_counts:requestCounts({sent:12,budget_counted:12}),elapsed_seconds:5},events:[]};
 renderLive();let html=nodes['#main'].innerHTML;
 assert.match(html,/<h1>Running<\/h1>/);
-assert.match(html,/9 requests finished · 5s · limit 100/);
+assert.match(html,/12 requests counted · 5s · limit 100/);
 assert.doesNotMatch(html,/Requests started ·|Active requests<\/dt>/);
-assert.match(html,/Scheduled requests can also use budget without reaching the server/);
+assert.match(html,/Scheduled requests can also use budget without being sent to the endpoint/);
 assert.doesNotMatch(html,/Request budget used/);
 state.detail.state='stopping';renderLive();html=nodes['#main'].innerHTML;
 assert.match(html,/data-action="stop"[^>]* disabled/);
@@ -427,10 +434,10 @@ assert.match(html,/data-comparison-group="context"/);assert.match(html,/Context 
 assert.match(html,/Regression detected/);assert.match(html,/Change/);assert.match(html,/125 ms/);assert.match(html,/n=6/);
 assert.match(html,/Question &lt;one&gt;/);assert.doesNotMatch(html,/<one>|<upgrade>|<gpu>/);
 assert.doesNotMatch(html,/<details class="comparison-check-group"[^>]* open/);
-state.comparisonFilter='all';html=renderComparison(value);
+runViewState.comparisonFilter='all';html=renderComparison(value);
 assert.equal((html.match(/data-comparison-group=/g)||[]).length,2);
 assert.equal((html.match(/data-metric=/g)||[]).length,3); // All measured differences are visible by default.
-state.comparisonFilter='with_warnings';state.comparisonCheck='correctness';html=renderComparison(value);
+runViewState.comparisonFilter='with_warnings';runViewState.comparisonCheck='correctness';html=renderComparison(value);
 assert.match(html,/No measurements match/);
 assert.equal(JSON.stringify(value),original);
 """)
@@ -461,7 +468,7 @@ assert.equal((html.match(/data-comparison-group="load"/g)||[]).length,3,'same te
 assert(resultsSections().some(([id,label,parent])=>id==='load-acceptance'&&label==='Tested load acceptance'&&parent==='comparison'));
 assert.match(renderResultsJump(),/value="load-acceptance"/);
 assert.match(html,/class="metric-table load-acceptance-table" tabindex="0" role="region"/);
-state.comparisonFilter='without_warnings';html=renderComparison(value);
+runViewState.comparisonFilter='without_warnings';html=renderComparison(value);
 assert.match(html,/Newly accepted/);assert.doesNotMatch(html,/data-metric="latency_ms"/);
 assert.equal(JSON.stringify(value),original);
 const fallback=comparisonOutputs({comparisons:[{...rows[0],output_work:{baseline:{reported_output_tokens_p50:10,reported_token_samples:6},current:{reported_output_tokens_p50:12,reported_token_samples:8}}}]});
@@ -526,12 +533,12 @@ for(const [id,bad,failed,good] of [['correctness','correct-bad','correct-timeout
 def test_checks_without_request_evidence_show_explanation_and_measurements():
     run_render_checks(r"""
 const value=report([check('first_output','blocked',{summary:'Endpoint &lt;local&gt; did not become ready.',metrics:{attempted:3,completed:0,failed:2,timed_out:1,first_output_p95_ms:321}}),check('generation','inconclusive',{summary:'No measurable generation samples.',metrics:{attempted:2,completed:0,generation_rate_samples:0}})],{overall:'inconclusive'});
-state.selectedCheck='local:first_output';state.detail={report:value};
+runViewState.selectedCheck='local:first_output';state.detail={report:value};
 let html=renderChecks(value);
 assert.match(html,/Endpoint &amp;lt;local&amp;gt; did not become ready/);
 assert.match(html,/321 ms/);assert.match(html,/2 failed · 1 timed out/);
 assert.match(html,/No request evidence was recorded for this check/);
-state.selectedCheck='local:generation';html=renderChecks(value);
+runViewState.selectedCheck='local:generation';html=renderChecks(value);
 assert.match(html,/No measurable generation samples/);assert.match(html,/0 measured samples/);
 assert.match(html,/No request evidence was recorded for this check/);
 """)
@@ -546,11 +553,11 @@ assert.equal($('#tab-performance').getAttribute('tabindex'),'-1');
 let prevented=0;
 const key=key=>listeners.keydown({target:document.activeElement,key,preventDefault(){prevented++;}});
 $('#tab-performance').focus({preventScroll:true});key('ArrowRight');
-assert.equal(reportView.tab,'results');assert.equal(document.activeElement,$('#tab-results'));
+assert.equal(runViewState.reportView.tab,'results');assert.equal(document.activeElement,$('#tab-results'));
 assert.equal($('#tab-results').getAttribute('aria-selected'),'true');
 assert.equal($('#tab-performance').getAttribute('tabindex'),'-1');
-key('Home');assert.equal(reportView.tab,'results');
-key('ArrowLeft');assert.equal(reportView.tab,'performance');
+key('Home');assert.equal(runViewState.reportView.tab,'results');
+key('ArrowLeft');assert.equal(runViewState.reportView.tab,'performance');
 assert.equal(prevented,3);assert.equal($$('[role="tab"][tabindex="0"]').length,1);
 """, dom=True)
 
@@ -677,15 +684,15 @@ const row=(metric,status,warnings=[])=>({check:'load',scenario:'same',metric,sta
 const value=report([],{baseline:{targets:[{target:'local',comparisons:[
   row('latency_ms','fail'),row('first_output_ms','pass',[{message:'Partial timing evidence'}]),
   row('correctness_rate','inconclusive')],observed_outputs:[{...row('output_tokens',null),descriptive:true}]}]}});
-state.detail={report:value};state.comparisonFilter='with_warnings';
+state.detail={report:value};runViewState.comparisonFilter='with_warnings';
 let html=renderComparison(value);
 assert.match(html,/data-metric="first_output_ms"/);assert.match(html,/data-metric="correctness_rate"/);
 assert.doesNotMatch(html,/data-metric="latency_ms"|data-metric="output_tokens"/);
-state.comparisonFilter='without_warnings';html=renderComparison(value);
+runViewState.comparisonFilter='without_warnings';html=renderComparison(value);
 assert.match(html,/data-metric="latency_ms"/);assert.match(html,/Regression detected/);
 assert.match(html,/data-metric="output_tokens"/);
 assert.doesNotMatch(html,/data-metric="first_output_ms"|data-metric="correctness_rate"/);
-state.comparisonFilter='all';html=renderComparison(value);
+runViewState.comparisonFilter='all';html=renderComparison(value);
 assert.equal((html.match(/data-metric=/g)||[]).length,4);
 """)
 
@@ -714,7 +721,7 @@ const target={target:'GPU <blue>',comparisons:[{check:'serving',scenario:'warm',
   telemetry:{baseline:{kind:'before-telemetry'},current:{kind:'after-telemetry'}}};
 const value=report([],{baseline:{targets:[target]}});
 for(const filter of ['all','with_warnings','without_warnings']){
-  state.comparisonFilter=filter;state.comparisonCheck='correctness';
+  runViewState.comparisonFilter=filter;runViewState.comparisonCheck='correctness';
   const html=renderComparison(value);
   assert.match(html,/Deployment and comparison details/);
   assert.match(html,/GPU &lt;blue&gt;/);assert.doesNotMatch(html,/<blue>/);
@@ -723,32 +730,6 @@ for(const filter of ['all','with_warnings','without_warnings']){
 }
 target.configuration_diff={unknown_baseline:true,unknown_fields:['runtime.version']};
 assert.match(renderComparison(value),/Causality unverified/);
-""")
-
-
-def test_traffic_only_comparison_preserves_accepted_rate_goodput_and_stage_loss():
-    run_render_checks(r"""
-const value=report([],{baseline:{targets:[{target:'arrival <gpu>',comparisons:[],traffic_capacity:{
-  status:'fail',reason:'Previously accepted arrival rate was lost.',
-  baseline_highest_acceptable_rate_rps:50,current_highest_acceptable_rate_rps:10,
-  delta_rps:-40,change_percent:-80,stages:[{rate_rps:50,status:'fail',
-    baseline:{goodput_rps:49},current:{goodput_rps:8},
-    reason:'This previously acceptable arrival stage now fails its configured criteria.'}]
-}}]}});
-state.detail={report:value};
-for(const filter of ['all','with_warnings','without_warnings']){
-  state.comparisonFilter=filter;
-  const html=renderComparison(value);
-  assert.match(html,/arrival &lt;gpu&gt;/);
-  assert.match(html,/Tested arrival capacity/);
-  assert.match(html,/Baseline accepted rate<\/dt><dd>50 req\/s/);
-  assert.match(html,/Current accepted rate<\/dt><dd>10 req\/s/);
-  assert.match(html,/-40 req\/s/);assert.match(html,/-80%/);
-  assert.match(html,/Baseline goodput/);assert.match(html,/49 req\/s/);
-  assert.match(html,/Current goodput/);assert.match(html,/8 req\/s/);
-  assert.match(html,/Previously accepted arrival rate was lost\./);
-  assert.match(html,/This previously acceptable arrival stage now fails its configured criteria\./);
-}
 """)
 
 
@@ -803,3 +784,686 @@ def test_failed_checks_keep_applied_default_limits_and_qualified_evidence(check_
  assert.equal(JSON.stringify(value),original);
 })()
 """.replace('CHECK_ID', json.dumps(check_id)), dom=True)
+
+
+REPORT_REPLY_SETUP = r"""
+location.hash='#runs/saved-run';
+clearPoll=()=>{};schedulePoll=()=>{};updateNav=()=>{};
+const messages=[];toast=message=>messages.push(message);
+for(const id of ['baseline-dialog','comparison-dialog']){
+ const dialog=document.createElement('dialog');dialog.setAttribute('id',id);document.body.insertBefore(dialog,null);
+}
+globalThis.FormData=class{
+ constructor(form){this.form=form;}
+ get(name){return this.form.values?.[name]??'reference';}
+ has(name){return Boolean(this.form.values?.[name]);}
+};
+detail(report([check('serving','pass')]));
+const initial=structuredClone(state.detail);
+let reportRenders=0;const originalReportRender=renderDetail;renderDetail=(...args)=>{reportRenders++;return originalReportRender(...args);};
+function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};}
+async function navigate(mode){
+ if(mode==='C')return;
+ location.hash=mode==='T'?'#runs/saved-run/performance':mode==='O'?'#runs/other':'#runs';
+ if(mode!=='P')await route();
+ if(mode==='L'){location.hash='#runs/saved-run';await route();}
+}
+function navigationReply(path){
+ if(path==='/api/runs')return {runs:[]};
+ if(path==='/api/storage')return {};
+ if(path==='/api/runs/other')return {...initial,id:'other'};
+ if(path==='/api/runs/saved-run')return structuredClone(initial);
+ throw Error(path);
+}
+"""
+
+
+@pytest.mark.parametrize('mode', ['C', 'T', 'P', 'R', 'O', 'L'])
+@pytest.mark.parametrize('action', ['new', 'replace', 'save-again'])
+def test_baseline_reply_respects_report_navigation(mode, action):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const mode=MODE,action=ACTION,pending=deferred();
+ if(action==='save-again')state.baselines=[{id:'old',run_id:'saved-run',name:'Old'}];
+ openBaselineDialog();const dialog=$('#baseline-dialog'),form=dialog.querySelector('form');
+ form.values={baseline_name:' Reference ',replace:action==='replace'};
+ api=async(path,options)=>{
+  if(path==='/api/baselines'){
+   if(options){assert.equal(JSON.parse(options.body).run_id,'saved-run');assert.equal(JSON.parse(options.body).replace,action==='replace');return pending.promise;}
+   return {baselines:[{id:'reference',run_id:'saved-run',name:'Reference'}]};
+  }
+  return navigationReply(path);
+ };
+ const saving=saveBaseline({preventDefault(){},target:form});
+ await navigate(mode);const before=$('#main').innerHTML,hash=location.hash;
+ pending.resolve({id:'reference',run_id:'saved-run',name:'Reference'});await saving;
+ assert(state.baselines.some(b=>b.id==='reference'));
+ assert.equal(location.hash,hash);
+ assert.equal(messages.length,['C','T'].includes(mode)?1:0);
+ if(['C','T','L'].includes(mode))assert.match($('#main').textContent,/Saved as baseline/);
+ else assert.equal($('#main').innerHTML,before);
+ assert.equal(dialog.open,mode==='P');
+ if(mode==='R')assert.equal(state.reportRouteActive,false);
+ if(mode==='O')assert.equal(state.detail.id,'other');
+ if(mode==='T')assert.equal(runViewState.reportView.tab,'performance');
+})()
+""".replace('MODE', json.dumps(mode)).replace('ACTION', json.dumps(action)), dom=True)
+
+
+@pytest.mark.parametrize('mode', ['C', 'T', 'P', 'R', 'O', 'L'])
+@pytest.mark.parametrize('status', [409, 500])
+def test_baseline_error_only_reaches_own_visit(mode, status):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const pending=deferred();openBaselineDialog();
+ const form=$('#baseline-dialog').querySelector('form');form.values={baseline_name:'Reference'};
+ api=(path,options)=>options?pending.promise:Promise.resolve(navigationReply(path));
+ const saving=saveBaseline({preventDefault(){},target:form});await navigate(MODE);
+ const before=$('#main').innerHTML;
+ pending.reject(Object.assign(Error('Save failed'),{status:STATUS}));await saving;
+ const visible=['C','T'].includes(MODE);
+ assert.equal(form.querySelector('#baseline-error').hidden,!visible);
+ assert.equal(form.querySelector('#replace-row').hidden,!(visible&&STATUS===409));
+ assert.equal(messages.length,0);assert.equal($('#main').innerHTML,before);
+ assert.equal(form.querySelector('#save-baseline').disabled,false);
+})()
+""".replace('MODE', json.dumps(mode)).replace('STATUS', str(status)), dom=True)
+
+
+@pytest.mark.parametrize('outcome', ['success', '409', 'closed', 'refresh-fails'])
+def test_baseline_reply_owns_form_and_preserves_success(outcome):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const outcome=OUTCOME,pending=[deferred(),deferred()];let posts=0;
+ api=async(path,options)=>{
+  if(options)return pending[posts++].promise;
+  if(outcome==='refresh-fails')throw Error('Refresh failed');
+  return {baselines:[{id:'a',run_id:'saved-run',name:'A'}]};
+ };
+ openBaselineDialog();const dialog=$('#baseline-dialog'),a=dialog.querySelector('form');a.values={baseline_name:'A'};
+ const saving=saveBaseline({preventDefault(){},target:a});dialog.close();
+ if(['success','409'].includes(outcome)){
+  openBaselineDialog();const b=dialog.querySelector('form');b.values={baseline_name:'B'};
+  const second=saveBaseline({preventDefault(){},target:b});
+  if(outcome==='409')pending[0].reject(Object.assign(Error('Exists'),{status:409}));
+  else pending[0].resolve({id:'a',run_id:'saved-run',name:'A'});
+  await saving;assert(dialog.open);assert(b.querySelector('#replace-row').hidden);
+  assert(b.querySelector('#baseline-error').hidden);assert(b.querySelector('#save-baseline').disabled);
+  assert.match(messages[0],outcome==='409'?/Baseline “A” was not saved: Exists/:/Saved as baseline “A”/);
+  pending[1].resolve({id:'b',run_id:'saved-run',name:'B'});await second;
+ }else{
+  if(outcome==='closed')pending[0].reject(Error('Save failed'));
+  else pending[0].resolve({id:'a',run_id:'saved-run',name:'A'});
+  await saving;
+  assert.match(messages[0],outcome==='closed'?/Baseline “A” was not saved: Save failed/:/Saved as baseline “A”/);
+  if(outcome==='refresh-fails')assert(state.baselines.some(b=>b.id==='a'));
+ }
+})()
+""".replace('OUTCOME', json.dumps(outcome)), dom=True)
+
+
+@pytest.mark.parametrize('mode', ['C', 'T', 'P', 'R', 'O', 'L'])
+@pytest.mark.parametrize('fails', [False, True])
+def test_comparison_chooser_reply_respects_visit(mode, fails):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const pending=deferred();api=path=>path==='/api/baselines'?pending.promise:Promise.resolve(navigationReply(path));
+ const opening=openComparisonDialog();await navigate(MODE);
+ if(FAILS)pending.reject(Error('Choices failed'));else pending.resolve({baselines:[{id:'reference',name:'Reference'}]});
+ await opening;
+ assert.equal($('#comparison-dialog').open,!FAILS&&['C','T'].includes(MODE));
+ assert.equal(messages.length,FAILS&&['C','T'].includes(MODE)?1:0);
+ if(!FAILS)assert.equal(state.baselines[0].id,'reference');
+})()
+""".replace('MODE', json.dumps(mode)).replace('FAILS', json.dumps(fails)), dom=True)
+
+
+def test_comparison_chooser_and_baseline_cache_newest_request_wins():
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const pending=[deferred(),deferred()];let reads=0;api=()=>pending[reads++].promise;
+ const a=openComparisonDialog(),b=openComparisonDialog();
+ pending[1].resolve({baselines:[{id:'b',name:'Newest choice'}]});await b;
+ const markup=$('#comparison-dialog').innerHTML;
+ pending[0].resolve({baselines:[{id:'a',name:'Old choice'}]});await a;
+ assert.equal($('#comparison-dialog').innerHTML,markup);assert.match(markup,/Newest choice/);
+ assert.equal(state.baselines[0].id,'b');
+ mergeBaseline({id:'b',name:'Updated'});mergeBaseline({id:'c'});mergeBaseline({});
+ assert.equal(state.baselines.length,2);assert.equal(state.baselines[0].name,'Updated');
+})()
+""", dom=True)
+
+
+@pytest.mark.parametrize('mode', ['C', 'T', 'P', 'R', 'O', 'L'])
+@pytest.mark.parametrize('phase', ['post', 'detail'])
+def test_saved_comparison_reply_respects_report_and_dialog(mode, phase):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const pending=deferred();let reading=false;
+ api=async(path,options)=>{
+  if(path==='/api/baselines')return {baselines:[{id:'reference',name:'Reference'}]};
+  if(path.endsWith('/compare')){reading=true;return PHASE==='post'?pending.promise:{};}
+  if(reading&&path==='/api/runs/saved-run'&&PHASE==='detail'){reading=false;return pending.promise;}
+  // A return GET issued after the POST confirmation reads the saved server state.
+  if(path==='/api/runs/saved-run'&&PHASE==='detail')return {...initial,baseline_id:'reference'};
+  return navigationReply(path);
+ };
+ await openComparisonDialog();const dialog=$('#comparison-dialog');
+ const saving=compareSavedRun({preventDefault(){},target:dialog.querySelector('form')});
+ await Promise.resolve();await Promise.resolve();
+ if(MODE==='T')dialog.close();
+ await navigate(MODE);const before=$('#main').innerHTML,hash=location.hash;
+ // The refetch after a successful POST returns the saved comparison.
+ if(PHASE==='post')api=async path=>path==='/api/runs/saved-run'?{...initial,baseline_id:'reference'}:navigationReply(path);
+ pending.resolve(PHASE==='post'?{}:{...initial,baseline_id:'reference'});await saving;
+ assert.equal(messages.length,['C','T'].includes(MODE)?1:0);
+ if(['C','T','L'].includes(MODE))assert.equal(state.detail.baseline_id,'reference');
+ else assert.equal($('#main').innerHTML,before);
+ if(MODE!=='C')assert.equal(location.hash,hash);
+ if(MODE==='T')assert.equal(runViewState.reportView.tab,'performance');
+ if(MODE==='P')assert(dialog.open);
+})()
+""".replace('MODE', json.dumps(mode)).replace('PHASE', json.dumps(phase)), dom=True)
+
+
+@pytest.mark.parametrize('mode', ['C', 'T', 'P'])
+@pytest.mark.parametrize('flow', ['stop', 'poll', 'performance', 'evidence', 'plan'])
+def test_report_background_reply_cannot_repaint_after_hash_leave(mode, flow):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const mode=MODE,flow=FLOW,pending=deferred();let replaces=0;
+ globalThis.history={replaceState(_a,_b,hash){replaces++;location.hash=hash;}};
+ if(['stop','poll','plan'].includes(flow)){
+  state.detail={id:'saved-run',state:'running',config:{targets:[],checks:['access'],max_requests:10},seq:0};
+  runViewState.reportView.id=null;renderDetail();
+ }
+ if(flow==='evidence'){
+  state.detail.report=report([check('correctness','fail',{evidence_ids:['bad']})],{overall:'fail',requests_compact:true,requests:[{id:'bad',target:'local',score:false,status:'completed'}]});
+ }
+ api=async path=>{
+  if(flow==='stop'&&path.endsWith('/cancel')||flow==='poll'&&path.includes('/events?')||flow==='performance'&&path.endsWith('/performance')||flow==='evidence'&&path.includes('/requests/')||flow==='plan'&&path==='/api/config/plan')return pending.promise;
+  return navigationReply(path);
+ };
+ if(['performance','evidence','plan'].includes(flow))globalThis.fetch=()=>{};
+ const saving=flow==='stop'?stopRun():flow==='poll'?pollDetail(state.routeVersion):flow==='performance'?loadPerformance({force:true}):flow==='evidence'?loadFindingEvidence():loadDetailPlan();
+ await navigate(mode);
+ const main=$('#main'),writes=reportRenders,hash=location.hash;replaces=0;
+ pending.resolve(flow==='stop'?{state:'stopping'}:flow==='poll'?{state:'completed',seq:1,reset:true}:flow==='plan'?{request_plan:{planned_total:12}}:flow==='evidence'?{id:'bad',output:'Answer'}:{targets:[],available_targets:[]});
+ await saving;for(let i=0;i<8;i++)await Promise.resolve();
+ if(mode==='P'){assert.equal(reportRenders,writes);assert.equal(replaces,0);assert.equal(location.hash,'#runs');}
+ else assert(reportRenders>writes,flow+' should render');
+ if(flow==='stop')assert.equal(state.stopPending,null);
+ if(flow==='performance')assert.equal(runViewState.reportView.pending,false);
+ if(mode==='T')assert.equal(location.hash,hash);
+})()
+""".replace('MODE', json.dumps(mode)).replace('FLOW', json.dumps(flow)), dom=True)
+
+
+def test_replace_report_anchor_requires_current_run_route():
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+let writes=0;globalThis.history={replaceState(){writes++;}};
+for(const hash of ['#runs','#runs/other','#new']){location.hash=hash;replaceReportAnchor();}
+assert.equal(writes,0);
+location.hash='#runs/saved-run/requests/one';replaceReportAnchor();assert.equal(writes,1);
+""", dom=True)
+
+
+@pytest.mark.parametrize('mode', ['closed', 'leave-return'])
+def test_comparison_refreshes_visible_performance_after_chooser_loses_ownership(mode):
+    from tests.test_ui_report_tabs import PERFORMANCE
+
+    run_render_checks(REPORT_REPLY_SETUP + PERFORMANCE + r"""
+(async()=>{
+ const post=deferred(),loads=[];
+ api=async(path,options)=>{
+  if(path==='/api/baselines')return {baselines:[{id:'reference',name:'Reference'}]};
+  if(path.endsWith('/compare'))return post.promise;
+  if(path.endsWith('/performance')){const p=deferred();loads.push(p);return p.promise;}
+  return navigationReply(path);
+ };
+ globalThis.fetch=()=>{};
+ if(MODE==='closed'){
+  location.hash='#runs/saved-run/performance';await route();
+  loads[0].resolve(performanceFixture());for(let i=0;i<12;i++)await Promise.resolve();
+  assert.match($('#report-performance').textContent,/12.5 tok\/s/);
+ }
+ await openComparisonDialog();const dialog=$('#comparison-dialog');
+ const saving=compareSavedRun({preventDefault(){},target:dialog.querySelector('form')});
+ dialog.close();
+ if(MODE==='leave-return'){
+  location.hash='#runs';await route();
+  location.hash='#runs/saved-run/performance';await route();
+ }
+ assert(loads.length);const hash=location.hash;
+ post.resolve({});await saving;
+ assert(loads.length>=2,'comparison must start a fresh performance load');
+ // The superseded performance request must not overwrite the refreshed selection.
+ loads.at(-1).resolve(performanceFixture());
+ for(let i=0;i<12;i++)await Promise.resolve();
+ loads[0].resolve({targets:[],available_targets:[]});
+ for(let i=0;i<12;i++)await Promise.resolve();
+ assert.equal(runViewState.reportView.pending,false);assert.equal(runViewState.reportView.tab,'performance');
+ assert.equal(location.hash,hash);assert.equal($('#report-performance').hidden,false);
+ assert.match($('#report-performance').textContent,/12.5 tok\/s/);
+ assert.equal(messages.length,MODE==='closed'?1:0);
+})()
+""".replace('MODE', json.dumps(mode)), dom=True)
+
+
+@pytest.mark.parametrize('noop', ['missing', 'active', 'pending'])
+def test_comparison_noop_open_does_not_cancel_legitimate_fetch(noop):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const pending=deferred();api=()=>pending.promise;
+ const opening=openComparisonDialog();
+ if(NOOP==='missing')state.detail=null;
+ else if(NOOP==='active')state.detail.state='running';
+ else pendingComparisons.add('saved-run');
+ await openComparisonDialog();state.detail=structuredClone(initial);pendingComparisons.clear();
+ pending.resolve({baselines:[{id:'reference',name:'Reference'}]});await opening;
+ assert($('#comparison-dialog').open);assert.match($('#comparison-dialog').textContent,/Reference/);
+})()
+""".replace('NOOP', json.dumps(noop)), dom=True)
+
+
+@pytest.mark.parametrize('refresh', [False, True])
+def test_comparison_chooser_includes_baseline_saved_during_fetch(refresh):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ const old=deferred();let reads=0;
+ api=async()=>++reads===1?old.promise:{baselines:[{id:'new',name:'Saved during fetch'}]};
+ const opening=openComparisonDialog();mergeBaseline({id:'new',name:'Saved during fetch'});
+ if(REFRESH)await refreshBaselines();
+ old.resolve({baselines:[{id:'old',name:'Previous baseline'}]});await opening;
+ assert($('#comparison-dialog').open);
+ assert.match($('#comparison-dialog').textContent,/Saved during fetch/);
+ assert(state.baselines.some(b=>b.id==='new'));
+})()
+""".replace('REFRESH', json.dumps(refresh)), dom=True)
+
+
+@pytest.mark.parametrize('mode', ['R', 'O', 'L'])
+@pytest.mark.parametrize('fails', [False, True])
+def test_stop_reply_after_route_leave_drops_state_and_clears_pending(mode, fails):
+    run_render_checks(REPORT_REPLY_SETUP + r"""
+(async()=>{
+ state.detail={id:'saved-run',state:'running',config:{targets:[],checks:['access']}};renderDetail();
+ const post=deferred();api=async path=>path.endsWith('/cancel')?post.promise:path==='/api/runs/saved-run'?{id:'saved-run',state:'running',config:{targets:[],checks:['access']}}:navigationReply(path);
+ const stopping=stopRun();await navigate(MODE);
+ const before=$('#main').innerHTML,renders=reportRenders;
+ if(FAILS)post.reject(Error('Stop failed'));else post.resolve({state:'stopping'});
+ await stopping;
+ assert.equal(state.stopPending,null);assert.equal(reportRenders,renders);
+ assert.equal($('#main').innerHTML,before);assert.equal(messages.length,0);assert.equal(state.liveError,null);
+ if(MODE==='L')assert.equal(state.detail.state,'running');
+ if(MODE==='O')assert.equal(state.detail.id,'other');
+})()
+""".replace('MODE', json.dumps(mode)).replace('FAILS', json.dumps(fails)), dom=True)
+
+
+def test_live_timeout_warning_notice_and_event_updates():
+    run_render_checks(r"""
+const warning={key:'local|30|run',target:'local <server>',deadline_seconds:30,deadline_source:'run',setting:'request_timeout_seconds',finished:10,timed_out:3,answer_started:1,reasoning_only:1,no_output:1,checks:['serving']};
+state.detail={id:'live',state:'running',config:{targets:[{name:'local',model:'m'}],request_timeout_seconds:30,max_output_tokens:32},progress:{},live_requests:[{status:'timeout'}],events:[{event:'timeout_warning'}],timeout_warnings:[warning]};
+renderLive();let html=nodes['#main'].innerHTML;
+assert.match(html,/notice warning live-timeout-warning/);assert.match(html,/<strong>Requests are timing out<\/strong>/);assert.match(html,/role="status" aria-live="polite"/);
+assert.match(html,/local &lt;server&gt; · 3 of 10 requests hit the 30s request timeout/);
+assert.match(html,/1 had started answering · 1 produced reasoning only · 1 received no output/);
+assert.match(html,/data-action="show-timeouts"/);assert.match(html,/data-action="timeout-setting"/);
+assert.match(html,/Each request may take up to 30s\. Giraffe will not change this during the run\./);
+assert.match(html,/Intentional timeout tests are not counted here\./);assert.match(html,/Requests timing out/);
+state.detail.timeout_warnings=[{...warning,deadline_source:'load',setting:'load_test.request_timeout_seconds'}];renderLive();html=nodes['#main'].innerHTML;
+assert.match(html,/30s load request timeout/);assert.match(html,/higher Load request timeout/);
+state.detail.timeout_warnings=[{...warning,deadline_source:'check',setting:'test_options.serving.request_timeout_seconds'}];renderLive();html=nodes['#main'].innerHTML;
+assert(html.includes(`${catalogTitle('serving').toLowerCase()} request timeout`));
+state.detail.timeout_warnings=[{...warning,settings:['test_options.serving.request_timeout_seconds','test_options.generation.request_timeout_seconds']}];renderLive();html=nodes['#main'].innerHTML;
+assert(html.includes(`${catalogTitle('serving').toLowerCase()} request timeout and ${catalogTitle('generation').toLowerCase()} request timeout`));
+state.detail.timeout_warnings=[{...warning,setting:'custom_fixtures (cases.json, fixture slow).request_timeout_seconds',fixture_settings:[{setting:'custom_fixtures (cases.json, fixture slow).request_timeout_seconds',file:'cases.json',fixture_id:'slow',field:'request_timeout_seconds'}]}];renderLive();html=nodes['#main'].innerHTML;
+assert.match(html,/30s fixture request timeout/);
+state.detail.timeout_warnings=Array.from({length:6},(_,i)=>({...warning,key:String(i)}));renderLive();html=nodes['#main'].innerHTML;
+assert.match(html,/Show 2 more targets\/settings/);
+state.detail.timeout_warnings=[];renderLive();assert.doesNotMatch(nodes['#main'].innerHTML,/live-timeout-warning/);
+mergeRunEvents(state.detail,{seq:1,events:[],timeout_warnings:[warning]});assert.equal(state.detail.timeout_warnings[0].timed_out,3);
+""")
+
+
+
+def test_live_timeout_actions_filter_all_run_requests_and_rerun_settings():
+    run_render_checks(r"""
+(async()=>{
+const dialog=document.querySelector('#test-dialog');
+const warning={key:'local|30|run',target:'local',deadline_seconds:30,deadline_source:'run',setting:'request_timeout_seconds',finished:10,timed_out:3,no_output:3,checks:['serving']};
+state.detail={id:'live',state:'running',config:{...structuredClone(bootstrap.config),targets:[{name:'local',model:'m'}]},progress:{},events:[],timeout_warnings:[warning],live_conditions:[{target:'local',condition:{id:'other',check:'serving',label:'Other'},started:1,completed:1,failed:1,request_statuses:{failed:1}},{target:'local',condition:{id:'answer',check:'serving',label:'Answer'},started:3,completed:3,failed:3,request_statuses:{timed_out:3}}]};
+api=async path=>({rows:[],totals:{timed_out:3},page:1,pages:1,total:3});
+state.detail.timeout_warnings.push({...warning,key:'other|30|run',target:'other'});
+state.detail.live_requests=Array.from({length:10},(_,i)=>({id:'timeout-'+i,slot:i*30,target:i<5?'local':'other',scenario:i===0?'initial':'warm',condition_id:i===0?'other':'answer',status:'timeout',valid:false,elapsed_ms:2000,check_ids:['serving']}));
+state.detail.live_requests.push({id:'good',slot:301,target:'local',scenario:'warm',status:'completed',valid:true,score:true,check_ids:['serving']});
+renderLive();runViewState.mosaicPage=2;showTimedOutRequests();await Promise.resolve();await Promise.resolve();
+assert.equal(runViewState.reportView.tab,'results');assert.equal(runViewState.requestStatusFilter,'timed_out');assert.equal(runViewState.mosaicPage,0);
+assert.equal(runViewState.conditionDialog,null);assert.equal(dialog.open,false);assert.equal(document.querySelector('#all-requests-filter').value,'timed_out');
+const requests=document.querySelector('.all-requests');assert.equal(requests.open,true);
+assert.equal(requests.querySelectorAll('.request-spot').length,10);
+for(let i=0;i<10;i++)assert(requests.querySelector('[data-request-id="timeout-'+i+'"]'));
+assert.equal(requests.querySelector('[data-request-id="good"]'),null);
+renderLive();assert.equal(runViewState.requestStatusFilter,'timed_out');assert.equal(document.querySelector('.all-requests').querySelectorAll('.request-spot').length,10);
+const filter=document.querySelector('#all-requests-filter');filter.value='passed';await listeners.change({target:filter});
+assert.equal(runViewState.requestStatusFilter,'passed');assert.equal(runViewState.mosaicPage,0);
+assert.equal(document.querySelector('.all-requests').querySelectorAll('.request-spot').length,1);
+let passed;
+rerun=async options=>{passed=options;};
+for(const setting of ['request_timeout_seconds','load_test.request_timeout_seconds','test_options.serving.request_timeout_seconds']){
+  state.detail.timeout_warnings=[{...warning,setting}];renderLive();
+  const button=document.querySelector('[data-action="timeout-setting"]');
+  await listeners.click({target:button,preventDefault(){}});
+  assert.equal(passed.focusPath,setting);
+}
+state.detail.timeout_warnings=[{...warning,setting:'custom_fixtures (cases.json, fixture slow).request_timeout_seconds',fixture_settings:[{setting:'custom_fixtures (cases.json, fixture slow).request_timeout_seconds',file:'cases.json',fixture_id:'slow',field:'request_timeout_seconds'}]}];renderLive();
+assert.equal(document.querySelector('[data-action="timeout-setting"]'),null);
+})();
+""", dom=True)
+
+
+@pytest.mark.parametrize("setting,field", [
+    ("request_timeout_seconds", "request_timeout_seconds"),
+    ("load_test.request_timeout_seconds", "load_request_timeout_seconds"),
+    ("test_options.serving.request_timeout_seconds", "test_serving_request_timeout_seconds"),
+])
+def test_timeout_rerun_opens_and_focuses_actual_setting(setting, field):
+    run_render_checks(r"""
+(async()=>{
+state.config={...structuredClone(bootstrap.defaults),targets:[{name:'local',url:'http://localhost:8000/v1',model:'m'}]};state.bootstrap.config=structuredClone(state.config);
+state.config.checks=['serving','load'];
+state.detail={id:'live',state:'running',config:structuredClone(state.config)};
+api=async(path,options)=>path==='/api/config/draft'?{config:JSON.parse(options.body),migration_notes:[]}:{};
+updateNav=()=>{};
+Object.defineProperty(Object.getPrototypeOf(document.body),'parentElement',{get(){return this.parentNode;}});
+let revealedStep,revealedCheck;
+revealSetupStep=step=>{revealedStep=step;};revealCatalogueCheck=check=>{revealedCheck=check;};
+renderNew=()=>{document.querySelector('#main').innerHTML='<form id="new-run-form"><details id="timeout-details"><input id="field-'+FIELD+'" name="'+FIELD+'"></details></form>';};
+await rerun({focusPath:SETTING});await route();
+assert.equal(location.hash,'#new');
+assert.equal(document.activeElement.getAttribute('name'),FIELD,nodes['#main'].innerHTML);
+assert.equal(state.detail.state,'running');
+assert.equal(revealedStep,2);assert.equal(document.querySelector('#timeout-details').open,true);
+assert.equal(revealedCheck,SETTING.startsWith('load_test.')?'load':SETTING.startsWith('test_options.')?'serving':undefined);
+})();
+""".replace("SETTING", json.dumps(setting)).replace("FIELD", json.dumps(field)), dom=True)
+
+
+def test_timeout_setting_buttons_select_their_warning_group():
+    run_render_checks(r"""
+(async()=>{
+const warnings=[{key:'first|30|run',target:'first',deadline_seconds:30,deadline_source:'run',setting:'request_timeout_seconds',finished:10,timed_out:3,no_output:3},{key:'second|45|load',target:'second',deadline_seconds:45,deadline_source:'load',setting:'load_test.request_timeout_seconds',finished:8,timed_out:3,no_output:3}];
+state.detail={id:'live',state:'running',config:{targets:[{name:'local',model:'m'}]},events:[],progress:{},timeout_warnings:warnings};
+renderLive();
+const buttons=document.querySelectorAll('[data-action="timeout-setting"]');
+assert.equal(buttons.length,2);
+let passed;rerun=async options=>{passed=options;};
+for(let i=0;i<buttons.length;i++){
+  assert.equal(buttons[i].dataset.timeoutKey,warnings[i].key);
+  await listeners.click({target:buttons[i],preventDefault(){}});
+  assert.equal(passed.focusPath,warnings[i].setting);
+}
+})();
+""", dom=True)
+
+
+def test_finished_timeout_notice_and_actions_use_saved_target_warnings():
+    run_render_checks(r"""
+(async()=>{
+const warning={key:'local|30|run',target:'local',deadline_seconds:30,deadline_source:'run',setting:'request_timeout_seconds',finished:10,timed_out:3,answer_started:1,reasoning_only:1,no_output:1};
+const other={...warning,key:'other|45|load',target:'other',deadline_seconds:45,deadline_source:'load',setting:'load_test.request_timeout_seconds'};
+const value=report([check('serving','fail')],{requests:[
+ {id:'first-timeout',target:'local',scenario:'initial',status:'timeout',valid:false,elapsed_ms:30000,check_ids:['serving']},
+ {id:'other-timeout',target:'other',scenario:'warm',status:'timeout',valid:false,elapsed_ms:45000,check_ids:['serving']},
+ {id:'good',target:'local',scenario:'warm',status:'completed',valid:true,score:true,elapsed_ms:1,check_ids:['serving']}
+],observations:{targets:{local:{timeout_warnings:[warning]},other:{timeout_warnings:[other]}}}});
+detail(value);chooseReportTab('results');
+const panel=document.querySelector('#report-results'),notice=document.querySelector('.report-timeout-warning');assert(notice);
+assert.equal(notice.querySelector('strong').textContent,'Requests timed out');
+assert.equal(notice.getAttribute('role'),'status');assert.equal(notice.getAttribute('aria-live'),null);
+assert.equal(panel.querySelector('.live-timeout-warning'),null);
+assert.match(notice.textContent,/local · 3 of 10 requests hit the 30s request timeout/);
+assert.match(notice.innerHTML,/Each request could take up to 30s\. To give the server more time, run again with a higher Request timeout\. Keep it if responses slower than 30s should count as failures\. Intentional timeout tests are not counted here\./);
+assert.equal(panel.querySelector('.report-timeout-warning'),null);assert.equal(document.querySelector('#report-performance').querySelector('.report-timeout-warning'),null);
+const siblings=notice.parentNode.childNodes.filter(node=>node.nodeType===1);assert.equal(siblings[siblings.indexOf(notice)+1],document.querySelector('.report-toolbar'));
+assert.equal(document.querySelectorAll('.report-timeout-warning').length,1);chooseReportTab('performance');assert.equal(document.querySelectorAll('.report-timeout-warning').length,1);
+assert(nodes['#main'].innerHTML.indexOf('report-timeout-warning')<nodes['#main'].innerHTML.indexOf('condition-mosaic'));
+const buttons=notice.querySelectorAll('[data-action="timeout-setting"]');assert.equal(buttons.length,2);
+let options;rerun=async value=>{options=value;};await listeners.click({target:buttons[1],preventDefault(){}});assert.equal(options.focusPath,'load_test.request_timeout_seconds');
+runViewState.mosaicPage=2;await listeners.click({target:notice.querySelector('[data-action="show-timeouts"]'),preventDefault(){}});
+assert.equal(runViewState.requestStatusFilter,'timed_out');assert.equal(runViewState.mosaicPage,0);assert.equal(runViewState.conditionDialog,null);assert.equal(document.querySelector('#test-dialog').open,false);
+const requests=document.querySelector('.all-requests');assert(requests.open);assert.equal(requests.querySelectorAll('.request-spot').length,2);assert.equal(requests.querySelector('[data-request-id="good"]'),null);
+})();
+""", dom=True)
+
+
+def test_old_reports_without_timeout_warning_observations_render_no_notice():
+    run_render_checks(r"""
+for(const observations of [undefined,{}, {targets:{local:{}}}, {targets:{local:{timeout_warnings:[]}}}]){
+  detail(report([check('serving','pass')],{observations}));
+  assert.doesNotMatch(nodes['#main'].innerHTML,/report-timeout-warning|live-timeout-warning/);
+}
+""")
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_run_timeout_filter_paginates_all_conditions_and_keeps_request_links(live):
+    run_render_checks(r"""
+(async()=>{
+const live=LIVE;
+const records=Array.from({length:241},(_,i)=>({id:'timeout-'+i,slot:i*2,target:'local',scenario:i%2?'warm':'initial',status:'timeout',valid:false,elapsed_ms:2000,check_ids:['serving']}));
+records.push({id:'good',slot:999,target:'local',scenario:'warm',status:'completed',valid:true,score:true,elapsed_ms:1,check_ids:['serving']});
+const config={targets:[{name:'local',model:'m'}],max_requests:1000};
+state.detail=live?{id:'live',state:'running',config,events:[],progress:{},live_requests:records}:{id:'saved',state:'completed',report:report([check('serving','fail')],{requests:records})};
+renderDetail();showTimedOutRequests();
+let requests=document.querySelector('.all-requests');
+assert.equal(requests.querySelectorAll('.request-spot').length,240);assert.equal(runViewState.mosaicPage,0);
+await listeners.click({target:requests.querySelector('[data-action="mosaic-next"]'),preventDefault(){}});
+requests=document.querySelector('.all-requests');assert.equal(runViewState.mosaicPage,1);assert.equal(requests.querySelectorAll('.request-spot').length,1);
+const last=requests.querySelector('[data-request-id="timeout-240"]');assert(last);assert.equal(last.getAttribute(live?'data-live-slot':'data-request'),live?'480':'timeout-240');
+assert.equal(requests.querySelector('[data-request-id="good"]'),null);assert.equal(document.querySelector('#test-dialog').open,false);
+renderDetail();assert.equal(runViewState.mosaicPage,1);assert.equal(document.querySelector('#all-requests-filter').value,'timed_out');
+showTimedOutRequests();assert.equal(runViewState.mosaicPage,0);
+})();
+""".replace("LIVE", "true" if live else "false"), dom=True)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_timeout_notice_shared_above_tabs_and_grouped_setting_actions(live):
+    run_render_checks(r"""
+(async()=>{
+const settings=['test_options.serving.request_timeout_seconds','test_options.generation.request_timeout_seconds'];
+const warning={key:'local|2|check',target:'local',deadline_seconds:2,setting:settings[0],settings,finished:10,timed_out:3,no_output:3};
+if(LIVE){state.detail={id:'live',state:'running',config:{targets:[{name:'local',model:'m'}]},events:[],progress:{},timeout_warnings:[warning],live_requests:[]};renderLive();}
+else detail(report([check('serving','fail')],{requests:[],observations:{targets:{local:{timeout_warnings:[warning]}}}}));
+const selector=LIVE?'.live-timeout-warning':'.report-timeout-warning';
+let notice=document.querySelector(selector);assert(notice);
+assert.equal(notice.querySelector('strong').textContent,LIVE?'Requests are timing out':'Requests timed out');
+assert.equal(notice.querySelector('[data-action="show-timeouts"]'),null);
+assert(notice.textContent.includes(LIVE?'Timed-out requests have left the live request list. The saved report lists all of them.':'Timed-out request details were not kept in this report.'));
+assert(!notice.textContent.includes('Timed-out requests appear here when the report is saved.'));
+assert(notice.textContent.includes(`${catalogTitle('serving').toLowerCase()} request timeout and ${catalogTitle('generation').toLowerCase()} request timeout`));
+let passed;rerun=async options=>{passed=options;};
+const buttons=notice.querySelectorAll('[data-action="timeout-setting"]');assert.equal(buttons.length,2);
+for(let i=0;i<2;i++){
+ assert.equal(buttons[i].dataset.timeoutKey,warning.key);assert.equal(buttons[i].dataset.timeoutSetting,settings[i]);
+ assert.equal(buttons[i].textContent,`Change ${catalogTitle(settings[i].split('.')[1])} request timeout`);
+ await listeners.click({target:buttons[i],preventDefault(){}});assert.equal(passed.focusPath,settings[i]);
+}
+chooseReportTab('performance');
+notice=document.querySelector(selector);assert.equal(document.querySelectorAll(selector).length,1);
+assert.equal(document.querySelector('#report-results').querySelector(selector),null);
+assert.equal(document.querySelector('#report-performance').querySelector(selector),null);
+const siblings=notice.parentNode.childNodes.filter(node=>node.nodeType===1);
+assert.equal(siblings[siblings.indexOf(notice)+1],document.querySelector('.report-toolbar'));
+if(LIVE){state.detail.live_requests=[{id:'timeout',slot:0,target:'local',scenario:'warm',status:'timeout',valid:false}];renderLive();}
+else {state.detail.report.requests=[{id:'timeout',target:'local',scenario:'warm',status:'timeout',valid:false}];renderDetail();}
+const show=document.querySelector(selector).querySelector('[data-action="show-timeouts"]');assert(show);
+await listeners.click({target:show,preventDefault(){}});assert.equal(runViewState.reportView.tab,'results');assert.equal(runViewState.requestStatusFilter,'timed_out');
+})();
+""".replace('LIVE', 'true' if live else 'false'), dom=True)
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("rows", [0, 4096])
+def test_timeout_notice_without_available_timeouts_uses_one_view_specific_hint(live, rows):
+    run_render_checks(r"""
+{
+const warning={key:'local|2|run',target:'local',deadline_seconds:2,setting:'request_timeout_seconds',finished:4099,timed_out:3,no_output:3};
+const records=Array.from({length:ROWS},(_,i)=>({id:'success-'+i,slot:i+3,target:'local',scenario:'warm',status:'completed',valid:true,score:true}));
+state.detail=LIVE?{id:'live',state:'running',config:{targets:[{name:'local',model:'m'}]},events:[],progress:{},timeout_warnings:[warning],live_requests:records}:{id:'saved',state:'completed',report:report([check('serving','fail')],{requests:records,observations:{targets:{local:{timeout_warnings:[warning]}}}})};
+renderDetail();
+const notice=document.querySelector(LIVE?'.live-timeout-warning':'.report-timeout-warning');assert(notice);
+assert.equal(notice.querySelector('[data-action="show-timeouts"]'),null);
+const hints=notice.querySelectorAll('p.hint');assert.equal(hints.length,1);
+assert.equal(hints[0].textContent,LIVE?'Timed-out requests have left the live request list. The saved report lists all of them.':'Timed-out request details were not kept in this report.');
+assert(!notice.textContent.includes('Timed-out requests appear here when the report is saved.'));
+(LIVE?state.detail.live_requests:state.detail.report.requests).push({id:'timeout',slot:5000,target:'local',scenario:'warm',status:'timeout',valid:false});renderDetail();
+const updated=document.querySelector(LIVE?'.live-timeout-warning':'.report-timeout-warning');
+assert(updated.querySelector('[data-action="show-timeouts"]'));assert.equal(updated.querySelectorAll('p.hint').length,0);
+}
+""".replace('LIVE', 'true' if live else 'false').replace('ROWS', str(rows)), dom=True)
+
+
+def test_cli_live_request_deltas_keep_cursor_and_merge_existing_rows():
+    run_render_checks(r"""
+{
+const original={id:'first',slot:0,target:'local',status:'timeout'};
+const detail={id:'cli',state:'running',stoppable:false,seq:100,live_requests:[original]};
+mergeRunEvents(detail,{seq:102,records:[{id:'second',slot:1,target:'local',status:'completed'},{id:'third',slot:2,target:'local',status:'completed'}],live_request_count:3});
+assert.equal(detail.seq,102);assert.deepEqual(detail.live_requests.map(row=>row.id),['first','second','third']);
+mergeRunEvents(detail,{seq:102,idle:true,records:[]});
+assert.equal(detail.seq,102);assert.equal(detail.live_requests.length,3);
+mergeRunEvents(detail,{seq:103,records:[{id:'third',slot:2,target:'local',status:'timeout'}]});
+assert.equal(detail.live_requests.length,3);assert.equal(detail.live_requests[2].status,'timeout');
+}
+""")
+
+
+def test_timeout_setting_shortcuts_are_hidden_without_run_config():
+    run_render_checks(r"""
+{
+const warning={key:'local|2|run',target:'local',deadline_seconds:2,setting:'request_timeout_seconds',settings:['request_timeout_seconds','load_test.request_timeout_seconds'],finished:3,timed_out:3,no_output:3};
+state.detail={id:'cli',state:'running',stoppable:false,config:{},events:[],progress:{},live_requests:[],timeout_warnings:[warning]};
+renderLive();
+assert(document.querySelector('.live-timeout-warning'));
+assert.equal(document.querySelectorAll('[data-action="timeout-setting"]').length,0);
+state.detail.config={targets:[{name:'local',model:'m'}]};renderLive();
+assert.equal(document.querySelectorAll('[data-action="timeout-setting"]').length,2);
+}
+""", dom=True)
+
+
+@pytest.mark.parametrize("seconds,label", [(.025, "25 ms"), (1.04, "1.04s"), (2.5, "2.5s"), (60.5, "60.5s")])
+def test_timeout_notice_precision_fixture_remedy_and_more_groups(seconds, label):
+    run_render_checks(r"""
+{
+const setting='custom_fixtures (cases.json, fixture slow).request_timeout_seconds';
+const warning={key:'fixture',target:'local',deadline_seconds:SECONDS,setting,settings:[setting],finished:3,timed_out:3,no_output:3,fixture_settings:[{setting,file:'cases.json',fixture_id:'slow',field:'request_timeout_seconds'}]};
+state.detail={id:'live',state:'running',config:{targets:[{name:'local',model:'m'}]},events:[],progress:{},timeout_warnings:[warning,...Array.from({length:4},(_,i)=>({...warning,key:'group-'+i,setting:'request_timeout_seconds',settings:['request_timeout_seconds'],fixture_settings:[]}))]};
+renderLive();
+const notice=document.querySelector('.live-timeout-warning');
+assert(notice.textContent.includes(LABEL));assert(notice.innerHTML.includes('Each request may take up to '+LABEL));
+assert(notice.textContent.includes('Edit request_timeout_seconds on fixture slow in cases.json'));
+assert.equal(notice.querySelector('[data-timeout-key="fixture"]'),null);
+let more=notice.querySelector('[data-timeout-more]');assert(more);assert.equal(more.querySelectorAll('[data-action="timeout-setting"]').length,1);
+more.open=true;listeners.toggle({target:more});renderLive();
+more=document.querySelector('[data-timeout-more]');assert.equal(more.open,true);
+assert(document.querySelector('[data-timeout-key="group-3"]'));
+}
+""".replace('SECONDS', str(seconds)).replace('LABEL', json.dumps(label)), dom=True)
+
+
+def test_timeout_filter_preserves_full_condition_request_numbers():
+    run_render_checks(r"""
+{
+const records=Array.from({length:3},(_,i)=>({id:'request-'+i,slot:i,target:'local',scenario:'warm',condition_id:'warm',status:i===1?'timeout':'completed',valid:i!==1,score:i!==1,elapsed_ms:20,check_ids:['serving']}));
+state.detail={id:'saved',state:'completed',report:report([check('serving','fail')],{requests:records})};
+renderDetail();
+const before=document.querySelector('[data-request-id="request-1"]').getAttribute('aria-label');
+assert(before.includes('Request 2 of 3'));
+showTimedOutRequests();
+assert.equal(document.querySelector('[data-request-id="request-1"]').getAttribute('aria-label'),before);
+const dot=document.querySelector('.swarm-dot');assert(dot.getAttribute('aria-label').includes('Request 2 of 3'));
+}
+""", dom=True)
+
+
+@pytest.mark.parametrize("ids", [["slow"], ["slow", "slow-2", "slow-3"]])
+def test_timeout_fixture_remedy_groups_labels_paths_and_escapes(ids):
+    run_render_checks(r"""
+{
+const ids=IDS,file='/long/path/cases.json';
+const fixtures=ids.map(id=>({setting:'fixture:'+id,file,field:'request_timeout_seconds',fixture_id:id}));
+const warning={key:'group',target:'local',deadline_seconds:.3,setting:fixtures[0].setting,settings:fixtures.map(item=>item.setting),fixture_settings:fixtures,finished:3,timed_out:3,no_output:3};
+const before=JSON.stringify(warning);
+state.detail={id:'live',state:'running',config:{targets:[{name:'local',model:'m'}]},events:[],progress:{},timeout_warnings:[warning]};renderLive();
+const notice=document.querySelector('.live-timeout-warning'),row=notice.querySelector('li'),noun=ids.length===1?'fixture':'fixtures';
+assert.equal(timeoutSettingLabel(warning),'Fixture request timeout');
+assert.equal(timeoutSettingLabel({...warning,settings:[...warning.settings,'request_timeout_seconds']}),'Fixture request timeout and Request timeout');
+assert(row.textContent.includes('300 ms fixture request timeout · 3 received no output · Edit request_timeout_seconds on '+noun+' '+ids.join(', ')+' in cases.json'));
+assert(!row.textContent.includes('/long/path'));
+assert.equal(row.querySelector('[title]').getAttribute('title'),file);
+assert.equal(row.querySelector('[title]').textContent,'cases.json');
+const help=notice.querySelector('.field-help').textContent;
+assert(help.includes('edit request_timeout_seconds on '+noun+' '+ids.join(', ')+' in '+file));
+assert.equal(help.split(file).length-1,1);
+assert.equal(JSON.stringify(warning),before);
+const hostile={setting:'hostile',file:'/long/"<bad>/cases&.json',field:'timeout<field>',fixture_id:'slow<script>'};
+state.detail.timeout_warnings=[{...warning,setting:'hostile',settings:['hostile'],fixture_settings:[hostile]}];renderLive();
+const escaped=document.querySelector('.live-timeout-warning'),escapedRow=escaped.querySelector('li');
+assert.equal(escapedRow.querySelector('[title]').getAttribute('title'),hostile.file);
+assert.equal(escapedRow.querySelector('[title]').textContent,'cases&.json');
+assert.equal(escaped.querySelector('script'),null);
+assert.equal(escapedRow.querySelector('code').textContent,hostile.field);
+assert(escapedRow.textContent.includes(hostile.fixture_id));assert.equal(escapedRow.querySelector('field'),null);
+}
+""".replace('IDS', json.dumps(ids)), dom=True)
+
+
+@pytest.mark.parametrize("extra", [1, 2])
+def test_timeout_disclosure_reuses_chevrons_and_open_closed_copy(extra):
+    css = (Path(__file__).parents[1] / "src/giraffe/static/styles.css").read_text()
+    assert re.search(r":is\([^)]*\.timeout-warning-more[^)]*\) > summary::before", css)
+    assert re.search(r":is\([^)]*\.timeout-warning-more[^)]*\)\[open\] > summary::before", css)
+    run_render_checks(r"""
+{
+const warning={key:'group',target:'local',deadline_seconds:2,setting:'request_timeout_seconds',finished:3,timed_out:3,no_output:3};
+state.detail={id:'live',state:'running',config:{targets:[{name:'local',model:'m'}]},events:[],progress:{},timeout_warnings:Array.from({length:4+EXTRA},(_,i)=>({...warning,key:'group-'+i}))};
+renderLive();
+let more=document.querySelector('.timeout-warning-more');assert(more);
+assert.equal(more.querySelector('.when-closed').textContent,'Show '+EXTRA+' more '+(EXTRA===1?'target/setting':'targets/settings'));
+assert.equal(more.querySelector('.when-open').textContent,'Show fewer');
+assert.equal(more.querySelector('ul').getAttribute('class'),document.querySelector('.live-timeout-warning').querySelector('ul').getAttribute('class'));
+assert.equal(more.querySelectorAll('li').length,EXTRA);
+assert.equal(more.querySelectorAll('[data-action="timeout-setting"]').length,EXTRA);
+more.open=true;listeners.toggle({target:more});renderLive();
+assert.equal(document.querySelector('.timeout-warning-more').open,true);
+}
+""".replace('EXTRA', str(extra)), dom=True)
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_mixed_timeout_help_names_fixture_and_run_setting(live):
+    run_render_checks(r"""
+{
+const setting='fixture:slow',fixture={setting,file:'/path/cases.json',field:'request_timeout_seconds',fixture_id:'slow'};
+const warning={key:'mixed',target:'local',deadline_seconds:.04,setting,settings:[setting,'request_timeout_seconds'],fixture_settings:[fixture],finished:26,timed_out:26,no_output:26};
+state.detail=LIVE?{id:'live',state:'running',config:{targets:[{name:'local',model:'m'}]},events:[],progress:{},timeout_warnings:[warning]}:{id:'saved',state:'completed',report:report([check('serving','fail')],{observations:{targets:{local:{timeout_warnings:[warning]}}}})};
+renderDetail();
+const notice=document.querySelector(LIVE?'.live-timeout-warning':'.report-timeout-warning');
+const help=notice.querySelector('.field-help').textContent;
+assert(help.includes('edit request_timeout_seconds on fixture slow in /path/cases.json and raise Request timeout, then '+(LIVE?'stop and rerun':'run again')));
+if(!LIVE)assert(!help.includes('stop and rerun'));
+assert.equal(notice.querySelector('[data-action="timeout-setting"]').dataset.timeoutSetting,'request_timeout_seconds');
+}
+""".replace('LIVE', 'true' if live else 'false'), dom=True)
+
+
+def test_timeout_deadline_precision_matches_python_general_format():
+    run_render_checks(r"""
+{
+for(const [value,expected] of [[.025,'25 ms'],[1.04,'1.04s'],[2.5,'2.5s'],[60.5,'60.5s'],[1.039999999999,'1.04s'],[1234567,'1.23457e+06s'],[.0000000001,'1e-07 ms']])assert.equal(timeoutDeadline(value),expected);
+}
+""")

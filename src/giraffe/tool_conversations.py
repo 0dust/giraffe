@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
-from pathlib import Path
 
 from jsonschema import ValidationError
 
-from giraffe.fixtures import _normalized, _parsed_tool_arguments, final_answer, matched_calls, reasoning_budget
+from giraffe.fixtures import _normalized, _parsed_tool_arguments, final_answer, matched_calls
+from giraffe.request_outcome import request_outcome
 from giraffe.models import ExpectedToolCall, RequestSpec, ToolChoiceRule, ToolExpectation
 from giraffe.tool_schema import tool_call_fingerprint
 
-SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 MARKER = "{{observation_id}}"
 
 
@@ -112,11 +110,14 @@ async def run_conversation(run, target, client, fixture, mode):
                 if evidence["repetition_count"]:
                     finish("fail", "repeated_satisfied_call", "An already-satisfied operation was requested again.")
                     return
-                if reasoning_budget(record):
+                outcome = request_outcome(record)
+                if outcome == "budget_exhausted":
                     finish("inconclusive", "truncated", "Reasoning exhausted the output budget before a conversation answer.")
                     return
-                if not record.valid or record.status != "completed":
-                    reason = record.status if record.status in {"timeout", "cancelled"} else "protocol_or_api_failure"
+                if outcome != "ok":
+                    # Excluded outcomes are unverified; a timeout stays inconclusive as before.
+                    reason = ("protocol_or_api_failure" if outcome in {"failed", "invalid"} else
+                              "not_dispatched" if outcome == "not_dispatched" else record.status)
                     finish("fail" if reason == "protocol_or_api_failure" else "inconclusive", reason,
                            "Conversation response did not complete validly.")
                     return

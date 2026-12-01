@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import random
-import time
 import uuid
 from collections import Counter
-from pathlib import Path
 
+from giraffe import clock
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import corpus_width, refill, sample_count
+from giraffe.request_outcome import request_outcome
+from giraffe.states import REQUEST_OUTCOME_ERRORS
 from giraffe.overlap import NEEDS_STREAM, evidenced_overlap, scheduling_delay_windows
 from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, CheckResult, RequestSpec, ToolExpectation
 from giraffe.tool_checks import default_tool_fixture, is_discovery_rejection, resolved_tool_fixtures, resolved_tool_modes
@@ -31,8 +31,6 @@ WORKLOAD_CHECKS = {
 }
 
 
-# Capture the loaded generator's identity, including deterministic fixture construction.
-FIXTURE_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 def spec(prompt, scenario, check, *, expected=None, max_tokens=24,
@@ -102,24 +100,66 @@ def fixed_session_turns(settings, index, context_limit):
 LABEL_INSTRUCTION = "\nThe box label is K7P4. Reply with the box label only."
 
 
-def label_context(chars, prefix=""):
-    return (" The box is gray." * (chars // 17 + 1))[: max(0, chars - len(prefix + LABEL_INSTRUCTION))]
+# Preserve the context budget independently of Prefix's mutable instruction.
+CONTEXT_TEMPLATE_RESERVE = len("\nThe box label is K7P4. Reply with the box label only.")
+
+
+def label_context(chars, prefix="", *, instruction_chars=CONTEXT_TEMPLATE_RESERVE):
+    return (" The box is gray." * (chars // 17 + 1))[: max(0, chars - len(prefix) - instruction_chars)]
 
 
 def label_prompt(chars, prefix=""):
-    return prefix + label_context(chars, prefix) + LABEL_INSTRUCTION
+    return prefix + label_context(chars, prefix, instruction_chars=len(LABEL_INSTRUCTION)) + LABEL_INSTRUCTION
 
-
-
-async def arrivals(run, target, client, fixtures=None):
-    """Compatibility import; legacy configs are migrated to the unified check."""
-    from giraffe.load_test import execute
-    return await execute(run, target, client)
 
 
 def prefix_admitted(input_chars, max_tokens, context_limit):
     # Filler can use ~3.6 chars/token; reserve extra for the hex nonce and template.
     return (input_chars + 2) // 3 + 20 + max_tokens + 32 <= context_limit
+
+
+def prefix_requests(config, *, nonce=lambda: uuid.uuid4().hex):
+    """Build the ordered controls and complete fixed history sent by Prefix."""
+    settings = config.prefix
+    shared_nonce = nonce() + "\n"
+    prefix = shared_nonce + (" The rock is gray." * (settings.prefix_chars // len(" The rock is gray.") + 1))[: settings.prefix_chars]
+    for kind in ("shared", "independent"):
+        for index in range(settings.repeats):
+            # Unique initial nonces keep warm-cache controls independent across runs and targets.
+            rng = random.Random(index)
+            matched = f"Control {index:04d}: " + "".join(
+                f" The {rng.choice(('tree', 'bird', 'boat', 'rock'))} is "
+                f"{rng.choice(('blue', 'gray', 'pink', 'gold'))}."
+                for _ in range(len(prefix) // 18 + 1)
+            )
+            matched = (nonce() + "\n" + matched)[:len(prefix)]
+            prompt = label_prompt(len(prefix) + 80, prefix if kind == "shared" else matched)
+            prompt += f"\nTrial {index:04d}."
+            request = spec(
+                prompt,
+                f"prefix_{kind}",
+                "prefix",
+                expected="K7P4", max_tokens=config.max_output_tokens,
+                request_timeout_seconds=config.request_timeout_seconds,
+                prefix_group=kind,
+                shared_prefix_chars=len(prefix),
+                order=index,
+                cache_state="first unique use is not proof of empty server cache",
+            )
+            request.options = deterministic_options(config, request.options)
+            yield request
+    history = []
+    for turn in range(settings.history_turns):
+        prompt = label_prompt(96)
+        messages = [*history, {"role": "user", "content": prompt}]
+        request = spec(prompt, "prefix_history", "prefix", expected="K7P4",
+                       max_tokens=config.max_output_tokens,
+                       request_timeout_seconds=config.request_timeout_seconds, turn=turn, mode="fixed")
+        request.messages = messages
+        request.input_chars = sum(len(m["content"]) for m in messages)
+        request.options = deterministic_options(config, request.options)
+        yield request
+        history = [*messages, {"role": "assistant", "content": "K7P4"}]
 
 
 async def prefixes(run, target, client):
@@ -145,60 +185,80 @@ async def prefixes(run, target, client):
     for scenario, count in plans.items():
         run.plan_condition(target.name, scenario, planned=count)
     try:
-        nonce = uuid.uuid4().hex + "\n"
-        prefix = nonce + (" The rock is gray." * (settings.prefix_chars // len(" The rock is gray.") + 1))[: settings.prefix_chars]
-        for kind in ("shared", "independent"):
-            for index in range(settings.repeats):
-                # Unique initial nonces keep warm-cache controls independent across runs and targets.
-                rng = random.Random(index)
-                matched = f"Control {index:04d}: " + "".join(
-                    f" The {rng.choice(('tree', 'bird', 'boat', 'rock'))} is "
-                    f"{rng.choice(('blue', 'gray', 'pink', 'gold'))}."
-                    for _ in range(len(prefix) // 18 + 1)
-                )
-                matched = (uuid.uuid4().hex + "\n" + matched)[:len(prefix)]
-                prompt = label_prompt(len(prefix) + 80, prefix if kind == "shared" else matched)
-                prompt += f"\nTrial {index:04d}."
-                request = spec(
-                    prompt,
-                    f"prefix_{kind}",
-                    "prefix",
-                    expected="K7P4", max_tokens=config.max_output_tokens,
-                    request_timeout_seconds=config.request_timeout_seconds,
-                    prefix_group=kind,
-                    shared_prefix_chars=len(prefix),
-                    order=index,
-                    cache_state="first unique use is not proof of empty server cache",
-                )
-                if not prefix_admitted(request.input_chars, request.max_tokens, config.context_limit):
-                    run.unfinished[target.name].add("prefix")
-                    run.observations[target.name]["prefix_stop"] = "Estimated token admission ceiling reached."
-                    return
-                request.options = deterministic_options(config, request.options)
-                if not await send(request):
-                    return
-        history = []
-        for turn in range(settings.history_turns):
-            prompt = label_prompt(96)
-            messages = [*history, {"role": "user", "content": prompt}]
-            request = spec(prompt, "prefix_history", "prefix", expected="K7P4",
-                           max_tokens=config.max_output_tokens,
-                           request_timeout_seconds=config.request_timeout_seconds, turn=turn, mode="fixed")
-            request.messages = messages
-            request.input_chars = sum(len(m["content"]) for m in messages)
+        for request in prefix_requests(config):
+            history = request.scenario == "prefix_history"
             if not prefix_admitted(request.input_chars, request.max_tokens, config.context_limit):
                 run.unfinished[target.name].add("prefix")
-                run.observations[target.name]["prefix_history_stop"] = (
-                    "Estimated token admission ceiling reached; no history cropped."
-                )
-                break
-            request.options = deterministic_options(config, request.options)
+                if history:
+                    run.observations[target.name]["prefix_history_stop"] = (
+                        "Estimated token admission ceiling reached; no history cropped."
+                    )
+                    break
+                run.observations[target.name]["prefix_stop"] = "Estimated token admission ceiling reached."
+                return
             if not await send(request):
-                break
-            history = [*messages, {"role": "assistant", "content": "K7P4"}]
+                if history:
+                    break
+                return
     finally:
         for scenario in plans:
             run.finish_condition(target.name, scenario)
+
+
+def session_turn_request(config, settings, mode, index, turn, prompt, history, *,
+                         sampled=None, preparation=None, session_id=None,
+                         task_type="exact_repeat", workload=None, scheduled_ms=0,
+                         check="sessions"):
+    """Build the final outgoing turn, including prepared input and prior history."""
+    value = f"Session_{index:04d}_{mode}"
+    sampled = sampled if sampled is not None else {
+        "think_time_seconds": settings.delay_seconds if turn else 0,
+        "input_tokens": None, "output_tokens": settings.max_tokens,
+    }
+    if not workload:
+        prompt = session_prompt(prompt, turn, value)
+    if preparation is not None:
+        prompt = preparation["messages"][0]["content"]
+    messages = [*history, {"role": "user", "content": prompt}]
+    request = spec(
+        prompt, f"session_{mode}_turn{turn}", check,
+        max_tokens=sampled["output_tokens"],
+        request_timeout_seconds=config.request_timeout_seconds,
+        session_id=session_id, task_type=task_type, turn_id=turn, mode=mode,
+        history_messages=len(history),
+        configured_delay_seconds=sampled["think_time_seconds"],
+        sampled_input_tokens=sampled["input_tokens"],
+        sampled_output_tokens=sampled["output_tokens"],
+        sampling_seed=settings.sampling.seed if settings.sampling else None,
+        scheduled_ms=scheduled_ms,
+    )
+    if preparation is not None:
+        request.workload["input_preparation"] = {
+            key: value for key, value in preparation.items()
+            if key not in {"messages", "request_ids"}
+        }
+    request.messages = messages
+    request.input_chars = sum(len(message["content"]) for message in messages)
+    if not workload:
+        request.scorer, request.expected = "exact", value
+        request.options = deterministic_options(config, request.options)
+    return request
+
+
+def session_history(request, mode, value, output):
+    """Append the same assistant history used for the following outgoing turn."""
+    answer = final_answer(output)[0] if mode == "live" else value
+    return [*request.messages, {"role": "assistant", "content": answer}]
+
+
+def fixed_session_requests(config, settings, mode, index):
+    """Yield fixed session turns with the executor's synthetic assistant history."""
+    history = []
+    value = f"Session_{index:04d}_{mode}"
+    for turn, prompt in enumerate(settings.turns):
+        request = session_turn_request(config, settings, mode, index, turn, prompt, history)
+        yield request
+        history = session_history(request, mode, value, value)
 
 
 async def execute_conversation(run, target, client, config, settings, mode, index, *,
@@ -232,7 +292,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
             "input_tokens": None, "output_tokens": settings.max_tokens}
         budget = sampled["output_tokens"]
         delay = sampled["think_time_seconds"]
-        due = time.monotonic() + delay
+        due = clock.monotonic() + delay
         if not run.allowed(target.name):
             item["stop_reason"] = run.reason or "target request budget reached"
             run.unfinished[target.name].add(check)
@@ -243,54 +303,32 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
                 break
         else:
             await asyncio.sleep(
-                max(0, min(due - time.monotonic(), run.deadline - time.monotonic()))
+                max(0, min(due - clock.monotonic(), run.deadline - clock.monotonic()))
             )
         if not run.allowed(target.name):
             item["stop_reason"] = run.reason or "request budget reached during turn pause"
             run.unfinished[target.name].add(check)
             break
-        if not workload:
-            prompt = session_prompt(prompt, turn, value)
         preparation = None
         if sampled["input_tokens"] is not None:
-            preparation = prepared_inputs[(prompt, sampled["input_tokens"])]
+            prepared_prompt = prompt if workload else session_prompt(prompt, turn, value)
+            preparation = prepared_inputs[(prepared_prompt, sampled["input_tokens"])]
             if preparation["status"] != "calibrated" or preparation.get("reason_code") == "minimum_prompt_length":
                 item["stop_reason"] = preparation.get("reason") or "requested input length could not be prepared"
                 run.unfinished[target.name].add(check)
                 break
-            prompt = preparation["messages"][0]["content"]
-        messages = [*history, {"role": "user", "content": prompt}]
-        input_chars = sum(len(m["content"]) for m in messages)
-        if input_chars + budget + 32 > config.context_limit:
+        request = session_turn_request(
+            config, settings, mode, index, turn, prompt, history,
+            sampled=sampled, preparation=preparation, session_id=session_id,
+            task_type=item["task_type"], workload=workload,
+            scheduled_ms=(due - run.start) * 1000, check=check,
+        )
+        if request.input_chars + budget + 32 > config.context_limit:
             item["stop_reason"] = (
                 "history admission ceiling reached; required history not cropped"
             )
             run.unfinished[target.name].add(check)
             break
-        request = spec(
-            prompt,
-            f"session_{mode}_turn{turn}",
-            check,
-            max_tokens=budget,
-            request_timeout_seconds=config.request_timeout_seconds,
-            session_id=session_id,
-            task_type=item["task_type"],
-            turn_id=turn,
-            mode=mode,
-            history_messages=len(history),
-            configured_delay_seconds=delay,
-            sampled_input_tokens=sampled["input_tokens"],
-            sampled_output_tokens=budget,
-            sampling_seed=settings.sampling.seed if settings.sampling else None,
-            scheduled_ms=(due - run.start) * 1000,
-        )
-        if preparation:
-            request.workload["input_preparation"] = {key: value for key, value in preparation.items()
-                                                    if key not in {"messages", "request_ids"}}
-        request.messages, request.input_chars = messages, input_chars
-        if not workload:
-            request.scorer, request.expected = "exact", value
-            request.options = deterministic_options(config, request.options)
         record = (await send(request, finalize_pause) if send is not None else
                   await run.request(target, client, request, finalize_record=finalize_pause))
         if record is None:
@@ -321,8 +359,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
             item["stop_reason"] = "observed context budget reached"
             run.unfinished[target.name].add(check)
             break
-        answer = final_answer(record.output)[0] if mode == "live" else value
-        history = [*messages, {"role": "assistant", "content": answer}]
+        history = session_history(request, mode, value, record.output)
     item["completed_turns"] = len(item["turns"])
     return item
 
@@ -415,6 +452,26 @@ def consistency_output_cap(config):
     return min(192, config.max_output_tokens)
 
 
+def consistency_requests(config):
+    """Build each Answer consistency base request before per-level repetition."""
+    settings = config.consistency
+    for shape in settings.shapes:
+        for prompt_index in range(settings.prompts_per_shape):
+            answer = COPY_PASSAGES[prompt_index % len(COPY_PASSAGES)]
+            if prompt_index >= len(COPY_PASSAGES):
+                answer += f" The parcel tag reads R{prompt_index:04d}."
+            context = ""
+            if shape == "long":
+                context = label_context(max(64, (config.context_limit - 256) * 2))
+                context += "\nThe background above is context only.\n"
+            prompt = context + f"Copy the following text exactly, with no extra text:\n{answer}"
+            base = spec(prompt, "consistency", "consistency", expected=answer,
+                        max_tokens=consistency_output_cap(config),
+                        request_timeout_seconds=config.request_timeout_seconds,
+                        options=consistency_options(config))
+            yield shape, prompt_index, base
+
+
 async def consistency(run, target, client, fixtures):
     from giraffe.runner import _check_config
 
@@ -430,27 +487,14 @@ async def consistency(run, target, client, fixtures):
             run.plan_condition(target.name, f"consistency_c{level}_{shape}",
                 planned=settings.prompts_per_shape * sample_count(settings.repetitions, level))
     try:
-        for shape in settings.shapes:
-            for prompt_index in range(settings.prompts_per_shape):
-                answer = COPY_PASSAGES[prompt_index % len(COPY_PASSAGES)]
-                if prompt_index >= len(COPY_PASSAGES):
-                    answer += f" The parcel tag reads R{prompt_index:04d}."
-                context = ""
-                if shape == "long":
-                    context = label_context(max(64, (config.context_limit - 256) * 2))
-                    context += "\nThe background above is context only.\n"
-                prompt = context + f"Copy the following text exactly, with no extra text:\n{answer}"
-                base = spec(prompt, "consistency", "consistency", expected=answer,
-                            max_tokens=consistency_output_cap(config),
-                            request_timeout_seconds=config.request_timeout_seconds,
-                            options=consistency_options(config))
-                for level in dict.fromkeys([1, *settings.levels]):
-                    base.scenario = f"consistency_c{level}_{shape}_p{prompt_index}"
-                    base.check_ids = ["consistency"]
-                    base.workload = {"level": level, "input_bucket": shape, "prompt_index": prompt_index,
-                                     "equality": settings.equality, "temperature": (config.request_options | base.options).get("temperature"),
-                                     "seed": settings.seed, "option_support": "requested; runtime enforcement unverified"}
-                    await refill(run, target, client, [base], sample_count(settings.repetitions, level), level, condition_plan=False)
+        for shape, prompt_index, base in consistency_requests(config):
+            for level in dict.fromkeys([1, *settings.levels]):
+                base.scenario = f"consistency_c{level}_{shape}_p{prompt_index}"
+                base.check_ids = ["consistency"]
+                base.workload = {"level": level, "input_bucket": shape, "prompt_index": prompt_index,
+                                 "equality": settings.equality, "temperature": (config.request_options | base.options).get("temperature"),
+                                 "seed": settings.seed, "option_support": "requested; runtime enforcement unverified"}
+                await refill(run, target, client, [base], sample_count(settings.repetitions, level), level, condition_plan=False)
     finally:
         for shape in settings.shapes:
             for level in levels:
@@ -460,23 +504,44 @@ async def consistency(run, target, client, fixtures):
 TOOL = default_tool_fixture().tools[0]
 
 
+def tool_request(config, fixture, mode, *, forced=False):
+    """Build the tool request sent in one selected mode."""
+    custom = bool(config.tool_checks and config.tool_checks.fixtures)
+    selection = "forced diagnostic" if forced else "contract" if fixture.choice else "automatic"
+    prefix = f"tools_{fixture.fixture_id}" if custom else "tools"
+    choice_mode = "forced" if forced else fixture.choice.mode if fixture.choice else "auto"
+    scenario = f"{prefix}_{choice_mode}_{mode}"
+    messages = [message.model_dump() for message in fixture.messages]
+    request = RequestSpec(
+        fixture_id=f"{scenario}.v1", scenario=scenario, check_ids=["tools"],
+        messages=messages, scorer="tool", stream=mode == "stream",
+        input_chars=sum(len(message["content"]) for message in messages),
+        max_tokens=config.max_output_tokens,
+        request_timeout_seconds=config.request_timeout_seconds,
+        options={**fixture.options, "tools": fixture.tools,
+                 **({} if fixture.choice else {
+                     "tool_choice": {"type": "function", "function": {
+                         "name": fixture.expected_calls[0].name}} if forced else "auto"})},
+        tool_expectation=ToolExpectation(
+            tools=fixture.tools, expected_calls=fixture.expected_calls,
+            expected_content=fixture.expected_content, choice=fixture.choice),
+        workload={"selection": selection, "capability": "required when selected",
+                  "tool_fixture_id": fixture.fixture_id, "mode": mode},
+    )
+    request.options = deterministic_options(config, request.options)
+    return request
+
+
 async def tools(run, target, client):
     from giraffe.runner import _check_config
 
     config = _check_config(run.config, "tools")
     fixtures = resolved_tool_fixtures(config)
     modes = resolved_tool_modes(config)
-    custom = bool(config.tool_checks and config.tool_checks.fixtures)
     from giraffe.tool_conversations import run_conversation
     for fixture in config.tool_checks.conversations if config.tool_checks else []:
         for mode in modes:
             await run_conversation(run, target, client, fixture, mode)
-    expectations = {
-        fixture.fixture_id: ToolExpectation(
-            tools=fixture.tools, expected_calls=fixture.expected_calls,
-            expected_content=fixture.expected_content, choice=fixture.choice)
-        for fixture in fixtures
-    }
     for forced in [False, True] if config.forced_tool_diagnostic else [False]:
         for fixture in fixtures:
             if forced and fixture.choice:
@@ -485,26 +550,8 @@ async def tools(run, target, client):
                 if not run.allowed(target.name):
                     run.unfinished[target.name].add("tools")
                     return
-                selection = "forced diagnostic" if forced else "contract" if fixture.choice else "automatic"
-                prefix = f"tools_{fixture.fixture_id}" if custom else "tools"
-                choice_mode = "forced" if forced else fixture.choice.mode if fixture.choice else "auto"
-                scenario = f"{prefix}_{choice_mode}_{mode}"
-                messages = [message.model_dump() for message in fixture.messages]
-                request = RequestSpec(
-                    fixture_id=f"{scenario}.v1", scenario=scenario, check_ids=["tools"],
-                    messages=messages, scorer="tool", stream=mode == "stream",
-                    input_chars=sum(len(message["content"]) for message in messages),
-                    max_tokens=config.max_output_tokens,
-                    request_timeout_seconds=config.request_timeout_seconds,
-                    options={**fixture.options, "tools": fixture.tools,
-                             **({} if fixture.choice else {
-                                 "tool_choice": {"type": "function", "function": {
-                                     "name": fixture.expected_calls[0].name}} if forced else "auto"})},
-                    tool_expectation=expectations[fixture.fixture_id],
-                    workload={"selection": selection, "capability": "required when selected",
-                              "tool_fixture_id": fixture.fixture_id, "mode": mode},
-                )
-                request.options = deterministic_options(config, request.options)
+                request = tool_request(config, fixture, mode, forced=forced)
+                scenario = request.scenario
                 run.start_condition(target.name, scenario, request.workload, planned=1)
                 reason = None
                 try:
@@ -540,7 +587,7 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
                              "gateway_policy"} and not run.allowed(target.name):
                 run.unfinished[target.name].update(selected)
                 continue
-            if field in {"arrivals", "consistency"}:
+            if field == "consistency":
                 await callback(run, target, client, fixtures)
             else:
                 await callback(run, target, client)
@@ -572,8 +619,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             from giraffe.multi_user import result as user_result
             result_value = user_result(run, target)
             result.append(result_value)
-            continue
-        if check in {"concurrency", "token_stress"}:
             continue
         if check not in selected:
             continue
@@ -687,17 +732,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 ),
                 "interpretation": "First observed use is not proof of an empty cache; timing alone does not establish reuse.",
             }
-        if check == "arrivals":
-            metrics["schedule"] = run.observations[target.name].get("arrivals", {})
-            if (metrics["schedule"].get("unissued") or metrics["schedule"].get("delayed")
-                    or metrics["schedule"].get("incomplete")):
-                status, summary = (
-                    "inconclusive",
-                    "Scheduled traffic was delayed, unissued or cancelled before completion; "
-                    "configured arrival rate is not established.",
-                )
-            elif not configured_metrics(config.limits, check):
-                status, summary = "inconclusive", "Arrivals observed; no acceptance limit configured."
         if check == "sessions":
             metrics["sessions"] = run.observations[target.name].get("sessions")
             from .session_metrics import performance
@@ -773,7 +807,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 else "rejected or unverified; see request outcomes"
             )
             if any(not is_discovery_rejection(r) and
-                   (r.score is False or (not r.valid or r.status != "completed") and not reasoning_budget(r)) for r in auto) or any(
+                   (r.score is False or request_outcome(r) in REQUEST_OUTCOME_ERRORS) for r in auto) or any(
                        session["status"] == "fail" for session in conversations):
                 status, summary = (
                     "fail",
@@ -832,7 +866,8 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
         prefix_rejected_ids = {r.id for r in prefix_rejected}
         if check == "prefix":
             metrics["context_rejections"] = len(prefix_rejected)
-        budget_records = [r for r in assessed if check in {"prefix", "sessions", "tools"} and reasoning_budget(r)]
+        budget_records = [r for r in assessed if check in {"prefix", "sessions", "tools"}
+                          and request_outcome(r) == "budget_exhausted"]
         if check in {"prefix", "sessions", "tools"}:
             metrics["reasoning_budget_unscored"] = len(budget_records)
         successful = assessed_stats["completed"] + (len(budget_records) if check == "prefix" else 0)
@@ -843,7 +878,6 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
              r.logprob_evidence.status == "rejected" and config.consistency.logprobs and
              config.consistency.logprobs.support == "discover")
             or (r.tool_conversation and r.tool_conversation["status"] == "inconclusive")
-            or (check in {"prefix", "sessions", "tools"} and reasoning_budget(r))
             or r.id in prefix_rejected_ids
         )])["error_rate"]
         if budget_records or prefix_rejected:

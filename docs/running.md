@@ -10,8 +10,24 @@ OpenAI-compatible text endpoint; it does not start the inference engine.
 This example assumes Ollama already serves a model. Change the URL for your deployment:
 
 ```sh
-giraffe run --url http://127.0.0.1:11434/v1 --html
+giraffe run --url http://127.0.0.1:11434/v1
 ```
+
+Inference and judge URLs accept an `api-version` query in `YYYY-MM-DD` or
+`YYYY-MM-DD-preview` form, as required by the
+[versioned Azure OpenAI API](https://learn.microsoft.com/en-us/azure/foundry/openai/reference#rest-api-versioning).
+Use an API base or a complete `/chat/completions` URL; Giraffe preserves the
+version when building completion and model-list requests. For example:
+
+```sh
+giraffe run --url "https://RESOURCE.openai.azure.com/openai/deployments/DEPLOYMENT?api-version=2024-02-01" --model DEPLOYMENT
+```
+
+Other query parameters, embedded credentials and fragments remain rejected.
+Keep authentication in `api_key_env` (Bearer authentication) or `headers_env`
+(custom headers), referring to environment variables. For Azure's `api-key`
+header, set `headers_env: {api-key: AZURE_OPENAI_API_KEY}` on the target in your
+configuration and define that environment variable before running Giraffe.
 
 The model is auto-detected when only one is served. If several are served, add
 `--model MODEL_ID`; if discovery is unsupported, supply the model explicitly.
@@ -22,9 +38,14 @@ useful answer. The default p95 first-output limit is 10,000 ms; override it with
 Results appear in the terminal and in `runs/<timestamp>/report.json` and
 `report.html`. The command exits when done.
 
+An unavailable performance value states why and what to change.
+
 Standard built-in answer fixtures, including `short.copy`, use `max_output_tokens` as their
 output allowance. For a reasoning model that exhausts its budget before answering,
 raise it with `--max-output-tokens 2048` or YAML `max_output_tokens: 2048`.
+Unmatched exact-answer text cut at the token cap remains unscored because the final
+answer may be unfinished, including when reasoning has no tags. A completed mismatch
+still fails; a complete matching exact answer can still be scored at the cap.
 Supported `test_options.<check>.max_output_tokens` values override that default;
 `access` has no separate output setting and shares the initial request's resolved
 serving/first-output allowance. Custom fixtures, request-pack cases, session turns
@@ -35,6 +56,28 @@ its follow-up (`limits.backend_cancel`, `limits.backend_cancel.followup`, former
 128 and 8 tokens) now use the resolved cancellation allowance, so a raised
 `max_output_tokens` lets a reasoning model stream before the probe is cancelled. A larger allowance does not force a longer answer
 and still needs room alongside the prompt in the model's context window.
+
+### Reasoning models
+
+YAML `request_options` are defaults for ordinary requests: a fixture or request-pack
+case can override a matching key. Gateway access probes use their own options.
+Use them for the reasoning settings your server documents, such as
+`reasoning_effort` or `chat_template_kwargs`:
+
+```yaml
+max_output_tokens: 2048
+request_options:
+  reasoning_effort: low            # or, for templates such as Qwen3 on vLLM/SGLang:
+  # chat_template_kwargs: {enable_thinking: false}
+```
+
+Models and servers differ: GPT-OSS takes `low`, `medium` or `high`; on Ollama,
+`none` falls back to `low` and still reasons. For models with on/off thinking, such
+as Qwen3, Ollama's `none` turns reasoning off. Ollama ignores `chat_template_kwargs`.
+A server may ignore a field it does not support, so check the reasoning output in
+the request evidence. When a server rejects a field, the preflight warning can point
+to `request_options` and the serving check reports the HTTP error. See
+[`examples/reasoning.yaml`](https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml).
 
 The optional context check verifies recall at 80% of the full declared window.
 Its output allowance must leave at least that much input space; reserving more
@@ -70,12 +113,11 @@ Generate a saved configuration, then review its endpoint, model and limits:
 giraffe init --engine ollama --url http://127.0.0.1:11434/v1
 giraffe validate --config giraffe.yaml
 giraffe preview --config giraffe.yaml
-giraffe run --config giraffe.yaml --html
+giraffe run --config giraffe.yaml
 ```
 
 Validate and preview send no test traffic. Preview shows effective settings,
-request estimates and limit warnings. Current examples use the current schema;
-older configurations can also show migration notes.
+request estimates and limit warnings.
 
 Use `--simultaneous-limit` to set the suite's simultaneous-request ceiling and
 `--default-concurrency` for default check parallelism. Check-specific settings
@@ -160,10 +202,18 @@ and evaluator endpoints use their own credentials. Open local endpoints need no 
 
 By default, `giraffe run` sends a bounded preflight completion request per target
 before printing its request, simultaneous, duration, timeout and output settings.
+`--skip-preflight` skips the connection check and context-window probe.
 Those settings appear before suite traffic. **Ctrl+C** stops new requests and
 saves partial results after the suite starts. A blocking preflight failure does
 not produce a run report. Ordinary runs do not restart the service; cold-start
 checks require the explicit cold-start command.
+
+Ctrl+C during preflight stops before suite traffic. During report export, it lets
+the report and terminal output finish before exiting 130; JSON output remains complete.
+A second stop forces interruption and can leave final output incomplete; the evidence
+journal remains available if report export did not finish.
+Responses reporting a different model name produce a warning. Aliases can differ,
+so this warning does not fail an otherwise successful run.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -175,14 +225,45 @@ checks require the explicit cold-start command.
 
 Existing CLI reports under the UI's runs directory appear in run history. A
 completed run can still have failed acceptance checks. Inspect the per-check and
-request evidence, or generate HTML from saved results without sending traffic:
+request evidence, print the saved text summary, or generate HTML without sending
+traffic. `giraffe report RUN` prints the verdict headline, request counts, exemption
+reasons and per-check results; no export flag is required. If the run was
+interrupted, it recovers the evidence journal and prints the same summary with
+counts marked as possibly incomplete:
 
 ```sh
+giraffe report runs/before
 giraffe report runs/before --html
 giraffe inspect runs/before/report.json
 ```
 
+## Run a saved run again
+
+`giraffe run --from RUN_DIR` (or `--from REPORT.json`, a saved report file) reruns the
+configuration a saved run recorded, the same
+one the UI's **Run again** uses. The targets (endpoint, model and key) come from the saved
+run, so `--url`, `--model` and `--api-key-env` are refused. These flags override the rest;
+`--checks` replaces the checks:
+
+`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
+
+```sh
+giraffe run --from runs/before
+giraffe run --from runs/before --checks access,serving,correctness,json
+giraffe run --from backups/before.json
+```
+
+`--from` reads a run folder's `report.json` (or `.web.json` for a run that stopped before
+its report was saved), or the report file it is given, and validates it like `--config`. It cannot be combined with `--config` or
+`--manifest`.
+Saved configurations keep API keys as environment-variable names, so define those
+variables first. The new run always gets its own output directory. In `report.html`,
+**Choose checks for next run** builds this command for the checks you pick, and offers
+a portable command for people without the run folder.
+
 ## Compare with a baseline
+
+For machine-readable comparison verdicts and reason codes, see [Baseline comparability](states.md#baseline-comparability).
 
 In the UI, open a completed run. Fully passing runs offer **Save baseline**; other
 completed runs offer **Save as reference baseline**. Give it a name and choose
@@ -222,7 +303,7 @@ giraffe baseline save runs/before baselines/local.json
 
 # After changing your deployment:
 giraffe run --config examples/local.yaml --baseline baselines/local.json \
-  --output runs/after --html
+  --output runs/after
 ```
 
 Saving is explicit. Later runs do not replace the baseline; replacement requires
@@ -230,6 +311,11 @@ Saving is explicit. Later runs do not replace the baseline; replacement requires
 evaluate the current run while comparison reports changes against the reference.
 Incompatible workloads leave metric comparison inconclusive. See
 [deployment and comparison evidence](workloads.md#deployment-metadata).
+
+For runs containing only access, serving, correctness, JSON, first-output and
+generation checks, changing grading limits does not invalidate measured baseline
+comparisons. Sampling requirements must still match. Other workloads retain their
+limit identity checks because limits can change executed traffic or capacity acceptance.
 
 ### Read a before/after comparison
 
@@ -287,6 +373,45 @@ request settings, workload, duration, client limits and arrival pattern/rate. Ru
 continuity remains unverified. Different rates, custom fixture files, old reports
 without these summaries, absent metadata and stale history remain unknown. Summaries
 contain counts and workload hashes, not prompts or answers.
+
+### Which requests count
+
+`max_requests` limits inference requests charged across all targets. Reports expose
+`observations.request_counts` with totals and the same counts under `targets`:
+
+- `sent`: inference requests sent to the endpoint (including attempts that failed
+  to connect), after local preparation succeeds; includes charged and exempt traffic.
+- `budget_counted`: requests charged toward the limit, net of refunds; scheduled
+  offers can use budget without being sent to the endpoint.
+- `budget_counted_unsent`: charged offers not sent to the endpoint, including
+  pending reservations and dropped offers without a refund; the report adds
+  “counted but not sent” when this count is nonzero.
+- `budget_exempt`: sent inference requests outside the limit, grouped in
+  `budget_exempt_by_reason` as `preflight` (the connection preflight) or
+  `restart_readiness` (the readiness probe after a cold-start restart).
+- `saved_observations`: measurement records present in the written report.json
+  `requests` list, excluding the `readiness` and `performance_evidence_probe` setup
+  probes. `evidence_dropped_count` covers journal drops; a record dropped from
+  evidence.jsonl still counts here if retained in report.json.
+- `complete`: true for a normally finalized run; false for a recovered run whose
+  counts may be incomplete.
+- `available`: true when request counters are available; false for a recovered
+  journal without a request-count snapshot.
+
+GET-only model discovery and health polls are not inference requests. Judge
+(AI evaluation) traffic and the web UI’s separate **Test connection** action are
+not part of a run’s counts, even when they use the same endpoint. The optional
+performance-evidence probe is charged, but is not a saved observation.
+
+Available counts reconcile as `sent = budget_counted - budget_counted_unsent +
+budget_exempt`. Recovery uses one consistent snapshot, including in-flight requests,
+and labels the counts “recovered; may be incomplete”. If no snapshot was journaled,
+the report says “counts unavailable for this recovered run” and shows only the saved
+observation count.
+
+The planner's `known_total` is the number of known planned requests: charged
+requests it can count in advance across all targets. It excludes exempt probes,
+the optional performance-evidence reserve and adaptive traffic.
 
 ## Run provenance
 
@@ -425,7 +550,7 @@ and fixture requirements.
 ```sh
 giraffe validate --config examples/scale-down.yaml
 giraffe preview --config examples/scale-down.yaml
-giraffe run --config examples/scale-down.yaml --html
+giraffe run --config examples/scale-down.yaml
 ```
 
 Preview reports the scenario's worst-case request/time allowance and any tighter

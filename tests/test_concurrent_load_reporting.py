@@ -1,8 +1,7 @@
 """Final Load test groups, baseline clocks and retained historical rendering."""
 
 import pytest
-from giraffe.models import CheckResult
-from giraffe.reporting import _groups, _metric_values, _render, compare_baseline, write_report
+from giraffe.reporting import _groups, _metric_values, compare_baseline
 from tests.test_concurrent_load import configuration, perform
 from tests.test_web import report as empty_report
 
@@ -19,24 +18,34 @@ async def saved_report(interference=False):
     report = empty_report(config)
     report.requests, report.checks = run.records, [check]
     report.manifest.update(timing_measurement_version=2,
-        fixture_pack={'version': '1', 'builtin_sha256': 'fixed', 'workload_fixture_sha256': 'fixed'},
+        fixture_pack={'version': '1', 'builtin_sha256': 'fixed', 'workload_fixture_sha256': 'a' * 64},
         effective_checks={'load': config.load_test.model_dump()}, effective_traffic=None, load_shape={}, run_location={})
     return report
 
 
 async def test_final_load_columns_and_old_scenario_renderer(tmp_path):
+    from giraffe.models import CheckResult
+    from giraffe.report_html import write_report_html
+    from giraffe.reporting import write_report
+    from tests.test_report_export import rendered_text
+
     report = await saved_report()
-    _, html_path = write_report(report, tmp_path, html=True)
-    html = html_path.read_text()
-    for text in ['Timing clock:', 'Observed concurrency:', 'Actual input tokens',
-                 'Observed request shares', 'Correct work meeting limits', 'highest tested']:
-        assert text in html
+    write_report(report, tmp_path)
+    assert write_report_html(tmp_path).status == "written"
+    text = rendered_text(tmp_path)
+    for phrase in ("Requested vs observed mix", "Actual input median", "Client peak inflight",
+                   "% errors; OK responses plus invalid completions, failures and timeouts",
+                   "highest tested, not an absolute capacity limit"):
+        assert phrase in text, phrase
     old = report.model_copy(deep=True)
     old.checks = [CheckResult(id='concurrency', title='Concurrent workloads', target='local', status='pass',
         summary='Saved report', metrics={'scenarios': {'size_matrix': {'title': 'Old size matrix',
         'status': 'pass', 'summary': 'Saved legacy results', 'metrics': {}}}})]
-    old_html = _render(old)
-    assert 'Old size matrix' in old_html and 'Saved legacy results' in old_html
+    legacy = tmp_path / "legacy"
+    write_report(old, legacy)
+    assert write_report_html(legacy).status == "written"
+    text = rendered_text(legacy)
+    assert 'Old size matrix' in text and 'Saved legacy results' in text
 
 
 async def test_changed_load_settings_block_baseline_comparison():
@@ -66,7 +75,6 @@ async def test_final_interference_baseline_compares_each_role_independently():
     assert {'short_stream', 'probe'} == roles
     compared = compare_baseline(report, report.model_copy(deep=True))
     assert {row['scenario'] for row in compared.baseline['targets'][0]['comparisons']} == {s for c, s in groups}
-    assert 'Short-only vs long-request comparison' in _render(report)
 
 
 def test_arrival_baseline_uses_planned_arrival_clock_and_preserves_missing_evidence():

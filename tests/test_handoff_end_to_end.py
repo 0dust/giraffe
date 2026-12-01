@@ -63,7 +63,7 @@ def assert_handoff_outcome(returncode, envelope, replay, original, *, compare):
                 if "worsening" not in row:
                     assert row["status"] == "inconclusive"
                     minimum = max(baseline["min_samples"], 20) if row["aggregation"] == "p95" else baseline["min_samples"]
-                    assert max(row["current_samples"], row["baseline_samples"]) < minimum
+                    assert min(row["current_samples"], row["baseline_samples"]) < minimum
                     assert f"Needs at least {minimum} measured samples" in row["reason"]
                     continue
                 affected = False
@@ -118,7 +118,6 @@ async def test_copied_command_replays_ui_configuration_and_baseline(
             targets=[{"name": "local", "url": endpoint.url, "model": "fake-model"}],
             checks=["correctness"], samples=6, max_requests=20,
             limits={"regression_percent": 1_000_000},
-            test_options={"capacity": {"limits": {"latency_ms": None}}},
         ).model_dump(mode="json")
         if request_source == "request_pack":
             from giraffe.cli import configuration, parser

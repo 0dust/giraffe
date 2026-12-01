@@ -16,7 +16,7 @@ def static_copy(tmp_path, monkeypatch):
     source = Path(web.__file__).with_name('static')
     static = tmp_path / 'static'
     static.mkdir()
-    for name in ('index.html', 'app.js', 'boot.js', 'styles.css', 'form-config.mjs'):
+    for name in ('index.html', 'app.js', 'boot.js', 'styles.css', 'form-config.mjs', 'run-view.mjs'):
         (static / name).write_bytes((source / name).read_bytes())
     monkeypatch.setattr(web, '__file__', str(tmp_path / 'web.py'))
     return static
@@ -44,18 +44,19 @@ async def test_index_versions_each_asset_by_package_and_content(static_copy, tmp
         assert all(before[name] == after[name] for name in before if name != filename)
 
 
-async def test_module_dependency_change_updates_import_and_entry_url(static_copy, tmp_path):
+@pytest.mark.parametrize('module', ['form-config.mjs', 'run-view.mjs'])
+async def test_module_dependency_change_updates_import_and_entry_url(static_copy, tmp_path, module):
     app = web.create_app(tmp_path / 'runs')
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost') as client:
         before = asset_urls((await client.get('/')).text)['app.js']
         before_script = (await client.get(before)).text
-        dependency = static_copy / 'form-config.mjs'
+        dependency = static_copy / module
         dependency.write_text(dependency.read_text() + '\n// dependency change\n')
         after = asset_urls((await client.get('/')).text)['app.js']
         after_script = (await client.get(after)).text
         assert after != before
         assert after_script != before_script
-        imported = re.search(r"from '(\./form-config\.mjs\?[^']+)'", after_script).group(1)
+        imported = re.search(rf"from '(\./{re.escape(module)}\?[^']+)'", after_script).group(1)
         expected = f'{__version__}-{hashlib.sha256(dependency.read_bytes()).hexdigest()[:16]}'
         assert parse_qs(urlsplit(imported).query)['v'] == [expected]
         assert (await client.get('/static/' + imported[2:])).content == dependency.read_bytes()

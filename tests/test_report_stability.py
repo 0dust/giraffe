@@ -1,5 +1,6 @@
 """Stored default summaries survive upgrades; alternate selections use evidence."""
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from pydantic import ValidationError
 
 from giraffe import __version__
 from giraffe.capabilities import capabilities
-from giraffe.models import (CURRENT_SCHEMA, REPORT_MIGRATIONS, RunConfig, RunReport,
+from giraffe.models import (CURRENT_SCHEMA, RunConfig, RunReport,
                             is_supported_schema)
 from giraffe.performance import build_performance, refresh_performance
 from giraffe.reporting import _portable_json_chunks, _report_json_chunks, compare_baseline
@@ -20,51 +21,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def without_series(performance):
     return {**performance, "targets": [{key: value for key, value in target.items() if key != "request_series"}
                                        for target in performance.get("targets", [])]}
-
-
-def test_main_schema_three_fixture_preserves_checks_outcome_and_conditions():
-    # Captured using main's unmodified serializer and loader before this patch.
-    saved = RunReport.model_validate_json((FIXTURES / "main_schema3_report.json").read_text())
-    expected = json.loads((FIXTURES / "main_schema3_expected.json").read_text())
-    assert saved.schema_version == "4"
-    assert saved.overall == expected["overall"]
-    assert [check.model_dump(mode="json") for check in saved.checks] == expected["checks"]
-    assert saved.conditions == expected["conditions"]
-    # Main gained seven speculative-decoding rows after this fixture was
-    # frozen. Project those additive rows out. The only changed historical
-    # measurements are character-derived pace estimates: these requests lack
-    # cumulative counts at the first/last read, so they now lack rate evidence.
-    # All other measurements, sections, verdicts and conditions stay unchanged.
-    from giraffe.performance import SPEC_DECODE_ROWS
-    actual = without_series(saved.performance)
-    for target, frozen_target in zip(actual["targets"], expected["performance"]["targets"], strict=True):
-        for window, summary in target["summaries"].items():
-            frozen = frozen_target["summaries"][window]
-            added = set(summary["metrics"]) - set(frozen["metrics"])
-            assert added == {key for key, _, _ in SPEC_DECODE_ROWS}
-            assert all(summary["metrics"][key]["value"] is None for key in added)
-            original_server_rows = len(frozen["sections"]["server"])
-            assert summary["sections"]["server"][original_server_rows:] == [
-                summary["metrics"][key] for key, _, _ in SPEC_DECODE_ROWS]
-            summary["sections"]["server"] = summary["sections"]["server"][:original_server_rows]
-            summary["metrics"] = {key: value for key, value in summary["metrics"].items() if key not in added}
-            sources = {
-                "generation_pace": "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads",
-                "tpot_estimate": "1000 / generation_tokens_per_second",
-                "tpot": "1000 / generation_tokens_per_second",
-            }
-            for key, source in sources.items():
-                row = frozen["metrics"][key]
-                assert row["counts"] == {"sample": 5, "eligible": 5, "missing": 0}
-                row.update(value=None, p95=None, sample_count=0, state="insufficient_evidence",
-                    counts={"sample": 0, "eligible": 5, "missing": 5}, source=source,
-                    reason="No eligible observations in this scope.", action="Collect eligible observations for this scope.")
-                if key in frozen["distributions"]:
-                    frozen["distributions"][key].update(value=None, sample_count=0, state="insufficient_evidence",
-                        counts={"sample": 0, "eligible": 5, "missing": 5}, source=source,
-                        reason="No eligible observations in this scope.", action="Collect eligible observations for this scope.")
-    assert actual == expected["performance"]
-    assert saved.observations["derived_recomputed"] is True
 
 
 @pytest.mark.parametrize("chunks", [_report_json_chunks, _portable_json_chunks])
@@ -91,16 +47,42 @@ def test_saved_default_derived_values_are_used_without_recomputation(chunks, mon
     assert build_performance(saved, target="local")["targets"][0]["summaries"][target["default_window"]]["metrics"]["response_latency"]["value"] != 987654
 
 
-@pytest.mark.parametrize("version", [2, 3, 4, "2", "3", "4"])
-def test_supported_saved_schema_forms_migrate_to_current_string(version):
+@pytest.mark.parametrize("version", [6, "6"])
+def test_supported_saved_schema_forms_load_as_current_string(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
     assert is_supported_schema(version)
-    assert RunReport.model_validate(raw).schema_version == "4"
-    assert set(REPORT_MIGRATIONS) == {"2", "3"}
+    assert RunReport.model_validate(raw).schema_version == "6"
 
 
-@pytest.mark.parametrize("version", [True, None, "unknown", "5", 5])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, "5"])
+def test_older_saved_schemas_ask_for_a_rerun(version):
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    raw["schema_version"] = version
+    assert not is_supported_schema(version)
+    with pytest.raises(ValidationError, match=rf"saved by an older Giraffe \(report schema {version}\); rerun it"):
+        RunReport.model_validate(raw)
+
+
+def test_older_saved_schema_is_rejected_by_cli_and_listed_unsupported_by_web(tmp_path):
+    from fastapi.testclient import TestClient
+    from giraffe.cli import load_report
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    raw["schema_version"] = "5"
+    directory = tmp_path / "old-run"
+    directory.mkdir()
+    (directory / "report.json").write_text(json.dumps(raw))
+    message = "This run was saved by an older Giraffe (report schema 5); rerun it."
+    with pytest.raises(Exception, match=re.escape(message)):
+        load_report(directory / "report.json")
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        rows = client.get("/api/runs").json()["runs"]
+    row = next(row for row in rows if row["id"] == "old-run")
+    assert message in json.dumps(row)
+
+
+@pytest.mark.parametrize("version", [True, None, "unknown", "7", 7])
 def test_unsupported_saved_schemas_are_rejected(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
@@ -166,7 +148,7 @@ def test_streamed_export_preserves_stored_default_summary(tmp_path):
     assert "derived_recomputed" not in exported["observations"]
 
 
-@pytest.mark.parametrize("source_schema", [4, None])
+@pytest.mark.parametrize("source_schema", [6, None])
 def test_baseline_save_canonicalizes_integer_and_unversioned_sources(tmp_path, source_schema):
     from giraffe.reporting import save_baseline_report
     raw = json.loads("".join(_report_json_chunks(make_report(count=5))))
@@ -178,7 +160,7 @@ def test_baseline_save_canonicalizes_integer_and_unversioned_sources(tmp_path, s
     source.write_text(json.dumps(raw))
     destination = tmp_path / "baseline.json"
     save_baseline_report(source, destination)
-    assert json.loads(destination.read_text())["schema_version"] == "4"
+    assert json.loads(destination.read_text())["schema_version"] == "6"
     assert destination.stat().st_ino != source.stat().st_ino
 
 
@@ -199,44 +181,6 @@ def test_scenario_coverage_is_per_selected_check(matched, regression, expected):
     assert any(row["metric"] == "request_shapes" and row["status"] == "inconclusive" for row in rows)
     if expected == "inconclusive":
         assert "correctness" in check.summary
-
-
-@pytest.mark.parametrize("schema", ["2", "3"])
-def test_phase_a_performance_cache_is_migrated_for_model_cli_and_export(tmp_path, schema):
-    from giraffe.cli import load_report
-    from giraffe.report_stream import expanded_report_chunks
-    raw = json.loads((FIXTURES / "phase_a_schema3_report.json").read_text())
-    raw["schema_version"] = schema
-    path = tmp_path / "report.json"
-    path.write_text(json.dumps(raw))
-    for loaded in (RunReport.model_validate(raw), load_report(path)):
-        assert loaded.schema_version == "4"
-        assert loaded.performance["performance_schema"] == 1
-        assert loaded.observations["derived_recomputed"] is True
-        assert loaded.conditions == raw["conditions"]
-        assert loaded.performance["targets"][0]["request_series"]
-    exported = json.loads("".join(expanded_report_chunks(path)))
-    assert exported["performance"]["performance_schema"] == 1
-    assert exported["observations"]["derived_recomputed"] is True
-    assert exported["performance"]["targets"][0]["summaries"]
-
-
-@pytest.mark.asyncio
-async def test_phase_a_performance_cache_loads_through_saved_run_api(tmp_path):
-    import httpx
-    from giraffe.web import create_app
-    directory = tmp_path / "phase-a-schema3"
-    directory.mkdir()
-    (directory / "report.json").write_bytes((FIXTURES / "phase_a_schema3_report.json").read_bytes())
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url="http://localhost") as client:
-        response = await client.get("/api/runs/phase-a-schema3")
-        assert response.status_code == 200
-        saved = response.json()["report"]
-        assert saved["performance"]["performance_schema"] == 1
-        assert saved["observations"]["derived_recomputed"] is True
-        download = await client.get("/api/runs/phase-a-schema3/report.json")
-        assert download.status_code == 200
-        assert download.json()["performance"]["performance_schema"] == 1
 
 
 @pytest.mark.parametrize("identifier", ["gpu", "restart", "cold_start", "telemetry", "custom_telemetry"])
@@ -281,20 +225,17 @@ def test_unknown_required_check_with_requests_retains_comparison_path():
     assert baseline_check(compare_baseline(current, previous)).status == "pass"
 
 
-@pytest.mark.parametrize("kind", ["load", "capacity"])
-def test_optional_acceptance_points_do_not_create_a_baseline_regression(kind):
+def test_optional_acceptance_points_do_not_create_a_baseline_regression():
     from tests.test_load_test_baseline import arrival_report
-    from tests.test_traffic_reporting import traffic_report
-    previous = arrival_report() if kind == "load" else traffic_report("baseline")
+    previous = arrival_report()
     current = previous.model_copy(deep=True)
     for report in (current, previous):
         report.checks[0].required = False
-    field = "points" if kind == "load" else "traffic_stages"
-    current.checks[0].metrics[field][-1]["status"] = "fail"
+    current.checks[0].metrics["points"][-1]["status"] = "fail"
     result = compare_baseline(current, previous)
     assert baseline_check(result).status == "inconclusive"
     assert baseline_check(result).summary == "Nothing comparable between the runs."
-    assert ("load_test" if kind == "load" else "traffic_capacity") not in result.baseline["targets"][0]
+    assert "load_test" not in result.baseline["targets"][0]
     assert "collect at least" not in baseline_check(result).summary
 
 
@@ -357,3 +298,133 @@ def test_empty_comparison_summary_separates_excluded_metrics_with_a_period():
     assert check.summary.startswith("Nothing comparable between the runs. ")
     assert "metric(s) not comparable" in check.summary
     assert result.baseline["targets"][0]["comparisons"]
+
+
+
+
+@pytest.mark.parametrize(("version", "older"), [
+    (5, True), ("5", True), (1, True), ("1", True), (6, None), ("6", None),
+    ("0", False), ("05", False), (" 5", False), ("5 ", False), pytest.param("9" * 5000, False, id="5000-digit-str"), pytest.param(10 ** 5000, False, id="5000-digit-int"),
+    ("²", False), ("٣", False), ("-1", False), (-1, False), ("7", False), (7, False), ("", False),
+    (True, False), (False, False), (None, False), (5.0, False), ("5.0", False), (["5"], False), ({}, False),
+])
+def test_report_schema_error_is_total(version, older):
+    from giraffe.models import report_schema_error
+    error = report_schema_error(version)
+    if older is None:
+        assert error is None
+    elif older:
+        assert error == f"This run was saved by an older Giraffe (report schema {version}); rerun it."
+    else:
+        assert error.startswith("Unsupported report schema version")
+        assert len(error) < 100
+
+
+def _write_run(directory, raw):
+    directory.mkdir()
+    (directory / "report.json").write_text(json.dumps(raw))
+
+
+@pytest.mark.parametrize("bad", [
+    {"schema_version": "²"}, pytest.param({"schema_version": "9" * 5000}, id="5000-digit-schema"),
+    {"schema_version": [[[]]]}, "{not json", "[1, 2]", pytest.param("[" * 100000 + "]" * 100000, id="deep-nesting"),
+])
+def test_one_bad_report_does_not_break_listings_or_run_start(tmp_path, bad):
+    from fastapi.testclient import TestClient
+    from giraffe import storage
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    _write_run(tmp_path / "good-run", raw)
+    if isinstance(bad, dict):
+        _write_run(tmp_path / "bad-run", {**raw, "run_id": "bad", **bad})
+    else:
+        (tmp_path / "bad-run").mkdir()
+        (tmp_path / "bad-run" / "report.json").write_text(bad)
+    storage.check_start(tmp_path, {"max_total_storage": 10 ** 12})
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        runs = client.get("/api/runs")
+        disk = client.get("/api/storage")
+    assert runs.status_code == 200 and disk.status_code == 200
+    rows = {row["id"]: row for row in runs.json()["runs"]}
+    assert rows["bad-run"]["state"] == "error" and len(rows["bad-run"]["error"]) < 100
+    if bad == {"schema_version": "²"}:
+        assert rows["bad-run"]["error"] == "Unsupported report schema version: ²"
+    assert rows["good-run"]["state"] != "error"
+    assert {"good-run", "bad-run"} <= {row["id"] for row in disk.json()["runs"]}
+
+
+def test_one_run_failing_to_read_does_not_break_listings_or_run_start(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from giraffe import storage
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    _write_run(tmp_path / "good-run", raw)
+    _write_run(tmp_path / "bad-run", {**raw, "run_id": "bad"})
+    real_run, real_open = storage._run, Path.open
+
+    def failing_run(directory, *args):
+        if directory.name == "bad-run":
+            raise RecursionError("nested")
+        return real_run(directory, *args)
+
+    def failing_open(self, *args, **kwargs):
+        if self.parent.name == "bad-run" and self.name == "report.json":
+            raise RecursionError("unreadable")
+        return real_open(self, *args, **kwargs)
+
+    from giraffe import web
+    real_open_run_file = web.open_run_file  # the one opener of run-folder files
+
+    def failing_open_run_file(path, *args, **kwargs):
+        if Path(path).parent.name == "bad-run" and Path(path).name == "report.json":
+            raise RecursionError("unreadable")
+        return real_open_run_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "_run", failing_run)
+    storage.check_start(tmp_path, {"max_total_storage": 10 ** 12})
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        monkeypatch.setattr(Path, "open", failing_open)
+        monkeypatch.setattr(web, "open_run_file", failing_open_run_file)
+        runs = client.get("/api/runs")
+        disk = client.get("/api/storage")
+    assert runs.status_code == 200 and disk.status_code == 200
+    rows = {row["id"]: row for row in runs.json()["runs"]}
+    assert rows["bad-run"]["error"] == "Saved run files are unreadable."
+    assert rows["good-run"]["state"] != "error"
+    disk_rows = {row["id"]: row for row in disk.json()["runs"]}
+    assert disk_rows["bad-run"]["protected_reason"] == "run files are unreadable"
+    assert "good-run" in disk_rows
+
+
+def test_complete_older_schema_report_is_never_recovered_by_web_startup(tmp_path):
+    from fastapi.testclient import TestClient
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    raw["schema_version"] = "5"
+    directory = tmp_path / "old-run"
+    _write_run(directory, raw)
+    (directory / "evidence.jsonl").write_text(json.dumps({"type": "header", "run_id": raw["run_id"], "started_at": raw["started_at"]}) + "\n")
+    (directory / ".web.json").write_text(json.dumps({"id": "old-run", "state": "running", "run_id": raw["run_id"],
+                                                     "started_at": raw["started_at"],
+                                                     "heartbeat_at": "2000-01-01T00:00:00+00:00"}))
+    before = {name: (directory / name).read_bytes() for name in ("report.json", "evidence.jsonl")}
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        row = next(row for row in client.get("/api/runs").json()["runs"] if row["id"] == "old-run")
+    assert {name: (directory / name).read_bytes() for name in before} == before
+    assert "This run was saved by an older Giraffe (report schema 5); rerun it." in json.dumps(row)
+    assert not row.get("recoverable")
+
+
+def test_interrupted_older_schema_report_is_not_offered_for_recovery(tmp_path):
+    from fastapi.testclient import TestClient
+    from giraffe.web import create_app
+    raw = json.loads("".join(_report_json_chunks(make_report())))
+    raw["schema_version"] = "5"
+    directory = tmp_path / "old-run"
+    _write_run(directory, raw)
+    (directory / "evidence.jsonl").write_text("{}\n")
+    (directory / ".web.json").write_text(json.dumps({"id": "old-run", "state": "interrupted", "run_id": raw["run_id"],
+                                                     "started_at": raw["started_at"]}))
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        detail = client.get("/api/runs/old-run").json()
+    assert detail["recoverable"] is False

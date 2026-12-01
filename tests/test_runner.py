@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 
 import pytest
 
-from giraffe import runner
+from giraffe import clock, runner, states
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
+from tests.virtual_clock import run_virtual
 
 
 class FakeClient:
@@ -42,7 +43,7 @@ class FakeClient:
         cls.active += 1
         cls.peak = max(cls.peak, cls.active)
         cls.scenarios.append((self.target.name, spec.scenario))
-        started = time.monotonic()
+        started = clock.monotonic()
         status = "completed"
         termination_reason = None
         try:
@@ -68,7 +69,7 @@ class FakeClient:
                       else "blue" if spec.fixture_id.startswith("limits.stop.") else "1 2")
         if cls.bad_target == self.target.name and spec.scorer != "none":
             output = "wrong"
-        elapsed = (time.monotonic()-started)*1000
+        elapsed = (clock.monotonic()-started)*1000
         if cls.bad_sustained and spec.scenario == "sustained":
             elapsed = 500
         first_output = 500 if cls.initial_slow and spec.scenario == "initial" else 2
@@ -121,7 +122,6 @@ def config(**kwargs):
                   checks=["serving"], samples=2, concurrency=2, max_requests=100,
                   max_duration_seconds=5, request_timeout_seconds=2,
                   context_limit=512, sustained_seconds=.015,
-                  traffic={"rates": [20, 40], "duration_seconds": .2},
                   limits=Limits(min_samples=2))
     return RunConfig(**(values | kwargs))
 
@@ -165,9 +165,9 @@ async def test_serialized_server_overlap_remedy_preserves_sequential_scope(clien
     original, lock = client.execute, asyncio.Lock()
 
     async def serialized(self, spec, **kwargs):
-        queued = time.monotonic()
+        queued = clock.monotonic()
         async with lock:
-            waited = (time.monotonic() - queued) * 1000
+            waited = (clock.monotonic() - queued) * 1000
             record = await original(self, spec, **kwargs)
             return record.model_copy(update={field: getattr(record, field) + waited
                 for field in ("elapsed_ms", "first_output_ms", "last_output_ms", "stream_end_ms")})
@@ -179,7 +179,7 @@ async def test_serialized_server_overlap_remedy_preserves_sequential_scope(clien
     assert all(r.score is True for r in report.requests)
     if concurrency > 1:
         assert "could not be checked under concurrent load" in check.summary
-        assert "one request at a time" in check.summary
+        assert "server concurrency is unverified" in check.summary
         assert "OLLAMA_NUM_PARALLEL" in check.summary
         assert "--concurrency 1" in check.summary and "sequentially" in check.summary
         assert "--concurrency 2" not in check.summary and "--samples" not in check.summary
@@ -201,6 +201,175 @@ async def test_serial_timing_sample_remedy_changes_the_serial_sample_count(clien
     enough = await runner.run_suite(config(checks=[check_id], samples=5,
         limits=Limits(min_samples=5, first_output_ms=1000, latency_ms=1000)))
     assert next(c for c in enough.checks if c.id == check_id).status == "pass"
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("maximum run duration reached", "Run deadline reached"),
+    ("maximum request budget reached", "Request budget reached"),
+])
+def test_timing_sampling_stopped_by_budget_names_the_budget(reason, expected):
+    from tests.test_timing import request
+
+    settings = config(checks=["first_output"], samples=5,
+                      limits=Limits(min_samples=5, first_output_ms=1000))
+    state = runner._Run(settings, None, None)
+    state.records = [request(str(i), start=i * 1000).model_copy(update={
+        "target": "service", "scenario": "warm", "check_ids": ["first_output"],
+    }) for i in range(2)]
+    state.reason = reason
+    state.unfinished["service"].add("first_output")
+    result = next(c for c in runner._checks(state, settings.targets[0]) if c.id == "first_output")
+    assert expected in result.summary
+    assert "set samples" not in result.summary
+
+
+def test_unscored_measurement_at_token_cap_keeps_timing_sample_remedy():
+    from giraffe.models import CheckResult
+    from tests.test_timing import request
+
+    settings = config(checks=["generation"], samples=2, limits=Limits(min_samples=5))
+    result = CheckResult(id="generation", title="Generation", target="service", status="inconclusive",
+                         summary="Too few timing samples.", metrics={"reason_code": "insufficient_timing_samples"})
+    record = request().model_copy(update={"score": None, "finish_reason": "length", "requested_max_tokens": 128})
+    summary = runner._verdict_summary(result, settings, [record], "")
+    assert "--samples" in summary and "at least 5" in summary
+    assert "max_output_tokens" not in summary
+
+
+def test_uncapped_budget_remediation_is_never_blank():
+    from giraffe.models import CheckResult
+
+    settings = config(checks=["correctness"], max_requests=None, max_duration_seconds=None)
+    result = CheckResult(id="correctness", title="Correctness", target="service", status="inconclusive",
+                         summary="No applicable requests completed within the run budget.")
+    assert "To conclude, ." not in runner._verdict_summary(result, settings, [], "")
+
+
+async def test_different_observed_model_warns_without_failing_answers(client, monkeypatch):
+    original = client.execute
+
+    async def aliased(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        record.observed_model = "actual-backend-model"
+        return record
+
+    monkeypatch.setattr(client, "execute", aliased)
+    report = await runner.run_suite(config(checks=["serving"]))
+    assert check(report, "serving").status == "pass"
+    warnings = [warning for warning in report.warnings if "requested model" in warning]
+    assert len(warnings) == 1
+    assert "actual-backend-model" in warnings[0] and "verify the served model" in warnings[0]
+
+
+async def test_core_runs_compare_measurements_after_grading_limit_change(client):
+    from giraffe.reporting import compare_baseline
+
+    reports = []
+    for threshold in (1000, .001):
+        reports.append(await runner.run_suite(config(checks=["first_output"], samples=6,
+            limits=Limits(min_samples=2, first_output_ms=threshold, regression_percent=1000000))))
+    previous, current = reports
+    assert check(previous, "first_output").status == "pass"
+    assert check(current, "first_output").status == "fail"
+    compared = compare_baseline(current, previous)
+    assert check(compared, "baseline").status == "pass"
+    assert compared.overall == "fail"
+    assert any(target["comparisons"] for target in compared.baseline["targets"])
+
+
+def test_saved_version_three_timing_baseline_requires_rerun(client, monkeypatch, tmp_path):
+    from giraffe.models import RunReport
+    from giraffe.reporting import compare_baseline, save_baseline_report
+    from tests.test_reporting import baseline_check
+
+    original = client.execute
+    first_output_ms = 12
+
+    async def timed(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        record.first_output_ms = first_output_ms
+        record.last_output_ms = record.elapsed_ms = first_output_ms + 10
+        return record
+
+    monkeypatch.setattr(client, "execute", timed)
+    settings = config(checks=["first_output"], samples=6)
+    # Virtual time: the 5 s run cap and 2 s request timeout can't cut a run short under load.
+    baseline = run_virtual(monkeypatch, runner.run_suite(settings))
+    historical = baseline.model_copy(deep=True)
+    historical.manifest["timing_measurement_version"] = 3
+    # The previous timer included time spent waiting for a connection.
+    for record in historical.requests:
+        record.first_output_ms += 66
+        record.last_output_ms += 66
+        record.elapsed_ms += 66
+    source = tmp_path / "historical.json"
+    source.write_text(historical.model_dump_json())
+    saved = tmp_path / "baseline.json"
+    save_baseline_report(source, saved)
+
+    first_output_ms = 45
+    current = run_virtual(monkeypatch, runner.run_suite(settings))
+    result = compare_baseline(current, RunReport.model_validate_json(saved.read_bytes()))
+    assert baseline_check(result).status == "inconclusive"
+    assert "rerun the baseline" in baseline_check(result).summary
+    assert current.manifest["timing_measurement_version"] == 4
+
+    result = compare_baseline(current, baseline)
+    assert baseline_check(result).status == "fail"
+    assert any(row["metric"] == "first_output_ms" and row["status"] == "fail"
+               for row in result.baseline["targets"][0]["comparisons"])
+
+
+async def test_error_threshold_stop_has_actionable_remediation_without_run_caps(client, monkeypatch):
+    original = client.execute
+
+    async def failed(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        record.status, record.valid, record.http_status = "failed", False, 500
+        return record
+
+    monkeypatch.setattr(client, "execute", failed)
+    report = await runner.run_suite(config(checks=["serving", "correctness"],
+        max_requests=None, max_duration_seconds=None, stop_after_errors=1))
+    assert report.abort_reason == "error threshold reached"
+    result = check(report, "correctness")
+    assert result.status == "inconclusive"
+    assert "request errors" in result.summary and "fix the error cause" in result.summary
+    assert "To conclude, ." not in result.summary
+
+
+async def test_error_threshold_stop_preserves_connection_cause_for_unfinished_checks(client, monkeypatch):
+    async def disconnected(self, spec, **kwargs):
+        return RequestRecord(id=uuid.uuid4().hex, target=self.target.name,
+            fixture_id=spec.fixture_id, scenario=spec.scenario, check_ids=spec.check_ids,
+            started_at="2026-10-19T00:00:00Z", status="failed", error="request failed (ConnectError)")
+
+    monkeypatch.setattr(client, "execute", disconnected)
+    report = await runner.run_suite(config(checks=["serving", "correctness"], stop_after_errors=1))
+    assert report.abort_reason == "error threshold reached"
+    result = check(report, "correctness")
+    assert result.status == "inconclusive"
+    assert result.summary.startswith("Could not connect to http://localhost:1234 (ConnectError); no checks could run")
+    assert "request errors" in result.summary and "fix the error cause" in result.summary
+    assert result.remediation["code"] == "endpoint_unavailable"
+
+
+async def test_capped_answer_summary_does_not_claim_inference_failed(client, monkeypatch):
+    original = client.execute
+
+    async def capped(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        return record.model_copy(update={"output": "Let me reason through the answer",
+                                         "finish_reason": "length"})
+
+    monkeypatch.setattr(client, "execute", capped)
+    report = await runner.run_suite(config(checks=["correctness"], concurrency=1, default_concurrency=1))
+    result = check(report, "correctness")
+    assert result.status == "inconclusive"
+    assert all(record.status == "completed" for record in report.requests)
+    assert "no complete, locally scored answer" in result.summary
+    assert "inference or answer evaluation did not complete" not in result.summary
+    assert "max_output_tokens" in result.summary
 
 
 def test_serial_generation_measurement_remedy_does_not_raise_concurrency():
@@ -273,8 +442,6 @@ async def test_missing_cap_usage_remedy_does_not_raise_output_budget(client, mon
     assert "raise max_output_tokens" not in check.summary
 
 
-
-
 async def test_budget_verdict_has_real_plan_minimum(client):
     from giraffe.planning import request_plan
 
@@ -285,8 +452,6 @@ async def test_budget_verdict_has_real_plan_minimum(client):
     assert check.status == "inconclusive"
     assert f"max_requests (or --max-requests) to at least {minimum}" in check.summary
     assert "select fewer checks" in check.summary
-
-
 
 
 async def test_sustained_verdict_names_required_duration(client):
@@ -306,7 +471,7 @@ async def test_dead_endpoint_keeps_verdicts_and_reports_connection_cause(client,
             started_at="2026-10-19T00:00:00Z", status="failed", error="request failed (ConnectError)")
 
     monkeypatch.setattr(client, "execute", disconnected)
-    report = await runner.run_suite(config(checks=["access", "serving", "capacity"]))
+    report = await runner.run_suite(config(checks=["access", "serving", "load"]))
     assert report.overall == "fail"
     expected = "Could not connect to http://localhost:1234 (ConnectError); no checks could run"
     assert report.observations["summary"] == expected
@@ -356,8 +521,6 @@ async def test_all_unfinished_default_verdicts_offer_a_remedy(client):
     assert all("To conclude," in check.summary or "--max-duration" in check.summary for check in unfinished), [(check.id, check.summary) for check in unfinished]
 
 
-
-
 async def test_load_minimum_valid_gate_preserves_duration_window(client):
     report = await runner.run_suite(load_config(criteria={"min_valid_responses": 5}))
     group = load_group(report)
@@ -367,12 +530,10 @@ async def test_load_minimum_valid_gate_preserves_duration_window(client):
     assert not load_point(report)["cut_short"]
 
 
-
-
 async def test_versioned_recovery_prompt_has_stable_builtin_fingerprint(client):
     report = await runner.run_suite(config())
     assert report.manifest["fixture_pack"]["builtin_sha256"] == (
-        "d23bf06ae324964c23c19b2ffed1327d752cb7f45f47ee93d38c14d9de74e515")
+        "42fd0ea0c99a673a5e6b38e09045c08ccd281268214eabdb328c9a5ecce30989")
 
 
 @pytest.mark.parametrize("selected", [False, True])
@@ -413,10 +574,6 @@ def check(report, id, target="service"):
         merged = next(c for c in report.checks if c.id == "concurrency" and c.target == target)
         return CheckResult.model_validate(merged.metrics["scenarios"]["streaming_fairness"])
     return next(c for c in report.checks if c.id == id and c.target == target)
-
-
-
-
 
 
 @pytest.mark.parametrize("selected,allowed", [
@@ -486,7 +643,7 @@ async def test_load_local_drops_consume_budget_and_admitted_requests_drain(clien
                                                request_source="request_pack", request_pack={"version": 1, "cases": [
         {"fixture_id": "one", "messages": [{"role": "user", "content": "A"}], "scorer": "exact", "expected": "A"}]}))
     group = load_group(report)
-    assert report.observations["request_budget_used"] == 3
+    assert report.observations["request_counts"]["budget_counted"] == 3
     assert group["scheduled"] == 10 and group["dispatched"] == group["valid"] == 1
     assert group["local_drops"] == 2 and group["not_offered"] == 7
     assert group["status"] == "inconclusive"
@@ -573,15 +730,18 @@ async def test_shared_request_concurrency_budget_and_replica_separation(client):
     assert {r.target for r in report.requests} == {"service", "replica"}
     assert report.overall == "inconclusive" and "request budget" in report.abort_reason
     assert all(check(report, "serving", name).status == "inconclusive" for name in ("service", "replica"))
-    assert max(e["attempted"] for e in events) == 5
+    assert max(e["request_counts"]["budget_counted"] for e in events) == 5
+    assert events[-1]["request_counts"]["sent"] == 5
+    assert events[-1]["request_counts"]["budget_counted_unsent"] == 0
     assert len(report.checks) == 22
     assert all(row["other_replicas"] == "unverified" for row in report.observations["replica_coverage"])
 
 
-async def test_global_duration_closes_active_client_and_preserves_attempt(client):
+def test_global_duration_closes_active_client_and_preserves_attempt(client, monkeypatch):
     client.delay = 1
-    report = await runner.run_suite(config(max_duration_seconds=.035))
-    assert report.observations["inference_duration_seconds"] < .2
+    report = run_virtual(monkeypatch, runner.run_suite(config(max_duration_seconds=.035)))
+    # Exact on virtual time: the cap, not the 1 s request, ends inference.
+    assert report.observations["inference_duration_seconds"] == pytest.approx(.035)
     assert "duration" in report.abort_reason
     assert len(report.requests) == 1
     assert report.requests[0].status in {"timeout", "cancelled"}
@@ -606,6 +766,35 @@ async def test_user_stop_stops_submissions_and_saves_partial(client):
     assert summary.startswith("Stopped by you after 1 of ")
     assert summary.endswith(" planned requests.")
     assert "--max-requests" not in summary and "--max-duration" not in summary
+
+
+@pytest.mark.parametrize("reason", ["maximum run duration reached", "error threshold reached",
+                                   "memory limit reached: RAM grew by 2 MiB",
+                                   "Endpoint service unresponsive: no output"])
+@pytest.mark.parametrize("user_stop", [False, True])
+async def test_outer_cancellation_preserves_recorded_stop_reason(monkeypatch, reason, user_stop):
+    started = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def waiting(run, *args, **kwargs):
+        kind = states.STOP_REASON_KIND.get(reason)
+        if kind is None:
+            kind = states.STOP_KIND_MEMORY if reason.startswith("memory") else states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
+        run._latch_stop(kind, reason)
+        if kind == states.STOP_KIND_MEMORY:
+            run.memory_interrupted_checks.update(run.pending_checks)
+        if user_stop:
+            stop.set()
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(runner, "_target", waiting)
+    task = asyncio.create_task(runner.run_suite(config(checks=["serving"]), stop_event=stop))
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as cancelled:
+        await asyncio.wait_for(task, 2)
+    assert cancelled.value.giraffe_report.abort_reason == reason
 
 
 async def test_missing_optional_telemetry_does_not_block_api():
@@ -671,10 +860,6 @@ async def test_observational_timing_and_separate_initial_samples(client):
     assert check(unbounded, "first_output").status == "inconclusive"
 
 
-
-
-
-
 async def test_deliberate_deadline_and_cancellation_not_serving_failures():
     report = await runner.run_suite(config(checks=["serving", "cancellation"], stop_after_errors=1))
     assert report.abort_reason is None
@@ -687,7 +872,7 @@ async def test_deliberate_deadline_and_cancellation_not_serving_failures():
     assert deadline.id in result.evidence_ids
 
 
-@pytest.mark.parametrize("checks", [["context"], ["capacity", "context"]])
+@pytest.mark.parametrize("checks", [["context"], ["load", "context"]])
 async def test_context_sizing_is_local_and_records_reproduction(checks):
     report = await runner.run_suite(config(checks=checks, max_output_tokens=24))
     result = check(report, "context")
@@ -805,9 +990,7 @@ async def test_context_uses_one_locally_sized_batch_even_when_server_usage_diffe
         return result
 
     monkeypatch.setattr(client, "execute", with_template_overhead)
-    report = await runner.run_suite(config(checks=["capacity", "context"], context_limit=1024,
-                                          traffic={"rates": [20, 40], "duration_seconds": .2,
-                                                   "long_input_chars": 1024}))
+    report = await runner.run_suite(config(checks=["load", "context"], context_limit=1024))
     result = check(report, "context")
     context = [r for r in report.requests if r.scenario == "context"]
     assert result.status == "pass"
@@ -877,7 +1060,7 @@ async def test_answer_failure_summary_identifies_fixture_and_warmup_failure(
 
     monkeypatch.setattr(client, "execute", refused_copy)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        latency_ms=100, fairness_max_ratio=10, min_samples=2,
+        latency_ms=100, min_samples=2,
     )))
     result = check(report, check_id)
     assert result.status == "fail"
@@ -1024,8 +1207,6 @@ async def test_one_sample_still_exercises_both_output_and_stop_limits():
     assert check(report, "cancellation").status == "pass"
 
 
-
-
 def test_sustained_semantic_corruption_fails_recovery(client, monkeypatch):
     from tests.virtual_clock import run_virtual
 
@@ -1120,9 +1301,10 @@ async def test_operator_stop_is_missing_evidence_not_endpoint_failure(client, mo
     assert result.metrics["failed"] == result.metrics["timed_out"] == 0
 
 
-async def test_run_duration_cutoff_is_not_a_request_timeout_failure(client):
+def test_run_duration_cutoff_is_not_a_request_timeout_failure(client, monkeypatch):
     client.delay = .5
-    report = await runner.run_suite(config(max_duration_seconds=.02))
+    # Virtual time: cold-start setup (first test in a process) no longer eats the 20 ms cap.
+    report = run_virtual(monkeypatch, runner.run_suite(config(max_duration_seconds=.02)))
     assert report.overall == "inconclusive"
     assert report.requests[0].status == "cancelled"
     assert check(report, "serving").metrics["timed_out"] == 0
@@ -1193,8 +1375,6 @@ async def test_nonstreaming_recovery_cannot_pass_configured_gap_limit():
     assert result.metrics["missing_timing_metrics"] == ["stream_gap_ms"]
 
 
-
-
 async def test_load_semantic_failures_are_not_acceptable(client, monkeypatch):
     original = client.execute
     async def wrong_answer(self, spec, **kwargs):
@@ -1251,7 +1431,7 @@ async def test_generator_saturation_makes_timing_violation_inconclusive(monkeypa
 
     monkeypatch.setattr(runner._Run, "monitor", saturated)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        first_output_ms=1, latency_ms=1, stream_gap_ms=1, fairness_max_ratio=1.01, min_samples=2)))
+        first_output_ms=1, latency_ms=1, stream_gap_ms=1, min_samples=2)))
     result = check(report, check_id)
     assert result.status == report.overall == "inconclusive"
     if check_id == "capacity":
@@ -1369,7 +1549,7 @@ async def test_generator_saturation_does_not_hide_known_answer_failure(client, m
 
     monkeypatch.setattr(runner._Run, "monitor", saturated)
     report = await runner.run_suite(config(checks=[check_id], limits=Limits(
-        latency_ms=1, fairness_max_ratio=1.01, min_samples=2)))
+        latency_ms=1, min_samples=2)))
     assert check(report, check_id).status == report.overall == "fail"
 
 
@@ -1399,10 +1579,10 @@ def test_metrics_trickle_has_a_total_deadline(monkeypatch):
         target = Target(name="service", model="local", url="http://localhost:1234",
                         metrics_url="http://localhost:1234/metrics")
         state = runner._Run(config(targets=[target], max_duration_seconds=.03), None, None)
-        started = time.monotonic()
+        started = clock.monotonic()
         await metrics(state, target, "before")
         snapshot = state.observations["service"]["metrics"][0]
-        assert time.monotonic()-started < .1
+        assert clock.monotonic()-started < .1
         assert 0 < len(chunks) < 20
         assert snapshot["status"] == "connection_failure"
         assert "TimeoutError" in snapshot["reason"]
@@ -1426,10 +1606,14 @@ async def test_metrics_skips_when_stop_already_requested(monkeypatch):
     assert "stopped" in state.observations["service"]["metrics"][0]["reason"]
 
 
-async def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch):
+def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch):
     import httpx
 
+    from tests.virtual_clock import run_virtual
+
     actual_client = httpx.AsyncClient
+    # Staleness is judged on wall time (time.time(), outside the clock seam), so the
+    # samples stay 30 s old under the virtual run, which spends no real seconds.
     timestamp = int((time.time() - 30) * 1000)
     metrics = "\n".join(f"{name} 1 {timestamp}" for name in [
         "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_TEMP",
@@ -1439,25 +1623,20 @@ async def test_gpu_freshness_override_survives_shared_telemetry_collection(monke
         **kwargs, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=metrics))))
     target = Target(name="service", model="local", url="http://localhost:1234",
                     metrics_url="http://localhost:1234/metrics")
-    baseline = await runner.run_suite(config(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0))
-    strict = await runner.run_suite(config(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0,
-        test_options={"gpu": {"metrics_max_age_seconds": 5}}))
+
+    async def both():
+        baseline = await runner.run_suite(config(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0))
+        strict = await runner.run_suite(config(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0,
+            test_options={"gpu": {"metrics_max_age_seconds": 5}}))
+        return baseline, strict
+
+    baseline, strict = run_virtual(monkeypatch, both(), exporter=True)
     assert not baseline.requests and not strict.requests
     assert check(baseline, "gpu").status == "inconclusive"
     assert check(baseline, "gpu").metrics["warnings"][0]["historical_xid"] == 1
     assert check(strict, "gpu").status == "inconclusive"
     assert len(check(strict, "gpu").metrics["unavailable_families"]) == 5
     assert strict.observations["targets"]["service"]["serving_telemetry"]["snapshots"]
-
-
-async def test_legacy_capacity_and_arrivals_migrate_to_separate_load_points():
-    report = await runner.run_suite(config(checks=["capacity", "arrivals"], max_duration_seconds=.15,
-        traffic={"rates": [20], "duration_seconds": .1}, arrivals={"requests": 2, "requests_per_second": 100}))
-    points = check(report, "load").metrics["points"]
-    assert len({point["source"] for point in points}) == 2
-    assert {point["rate"] for point in points} == {20, 100}
-    assert report.manifest["config"]["checks"] == ["load"]
-    assert report.observations["request_budget_used"] == len(report.requests)
 
 
 async def test_saved_inactive_drafts_do_not_change_load_fixture_identity():
@@ -1548,7 +1727,7 @@ async def test_pack_correctness_ignores_scheduled_multi_user_answers(client, mon
         "arrivals": {"requests_per_second": 5}}))
     arrivals = [row for row in report.requests if "multi_user" in row.check_ids]
     assert len(arrivals) == 2
-    assert all(row.score is False and row.traffic_stage is None for row in arrivals)
+    assert all(row.score is False and row.traffic_rate_rps is None for row in arrivals)
     correctness = check(report, "correctness")
     assert correctness.status == "pass"
     assert correctness.metrics["attempted"] == correctness.metrics["correct"] == 4
@@ -1679,7 +1858,7 @@ async def test_judging_waits_for_every_target_telemetry_and_monitor(client, monk
     report = await runner.run_suite(judged_pack_config(targets=targets, concurrency=8, overlap_models=True),
                                     progress=events.append)
     assert snapshots == [(r.id, r.dispatch_ms, r.completed_ms, r.elapsed_ms) for r in report.requests]
-    assert len(report.requests) == report.observations["request_budget_used"] == 10
+    assert len(report.requests) == report.observations["request_counts"]["budget_counted"] == 10
     assert report.observations["judging"]["duration_seconds"] == .12
     assert report.observations["generator_max_lag_ms"] < 100
     for target in ("one", "two"):
@@ -1855,7 +2034,10 @@ async def test_live_request_events_keep_identity_and_exclude_response_bodies(cli
         record = event["request"]
         assert record["elapsed_ms"] == by_id[record["id"]].elapsed_ms
         assert record["score"] == by_id[record["id"]].score
-        assert set(record) == {"id", "target", "fixture_id", "scenario", "condition_id", "intentional", "status", "valid", "score",
+        assert record["sent"] is by_id[record["id"]].sent is True
+        assert record["outcome"] == by_id[record["id"]].outcome
+        assert not {"budget_used", "sent", "budget_exempt", "attempted", "dropped_offers"} & event.keys()
+        assert set(record) == {"id", "target", "fixture_id", "scenario", "condition_id", "intentional", "status", "valid", "score", "sent", "outcome", "not_dispatched",
                 "request_timeout_seconds", "termination_reason", "termination_limit_seconds",
                 "elapsed_ms", "first_output_ms", "check_ids", "http_status", "started_at", "dispatch_ms",
                 "completed_ms", "timing_start_ms", "timing_schema", "first_token_ms", "first_reasoning_ms",
@@ -1869,9 +2051,10 @@ async def test_live_request_events_keep_identity_and_exclude_response_bodies(cli
         assert all(not isinstance(value, (dict, list)) for key, value in record.items() if key != "check_ids")
         for field in ["dispatch_ms", "completed_ms", "timing_schema", "output_tokens", "first_token_ms"]:
             assert record[field] == getattr(by_id[record["id"]], field)
-        assert event["budget_used"] >= event["attempted"]
-
-
+        assert event["request_counts"]["available"] is True
+        counts = event["request_counts"]
+        assert counts["budget_counted"] >= counts["sent"]
+        assert counts["sent"] == counts["budget_counted"] - counts["budget_counted_unsent"]
 
 
 @pytest.mark.parametrize("check_id,summary,options", [
@@ -1880,16 +2063,13 @@ async def test_live_request_events_keep_identity_and_exclude_response_bodies(cli
      ["latency_ms", "stream_gap_ms", "min_output_tokens_per_second"]),
     ("recovery", "Recovery observed; no acceptance limit configured.",
      ["recovery_max_ratio", "first_output_ms", "latency_ms", "stream_gap_ms", "min_output_tokens_per_second"]),
-    ("arrivals", "Arrivals observed; no acceptance limit configured.",
-     ["latency_ms", "first_output_ms", "stream_gap_ms", "min_output_tokens_per_second"]),
 ])
 def test_no_acceptance_limit_remedy_only_names_limits_the_check_reads(check_id, summary, options):
     import re
     from giraffe.models import CheckResult
 
     result = CheckResult(id=check_id, target="service", title=check_id,
-                         status="inconclusive", summary=summary, metrics={} if check_id in {"arrivals", "mixed"}
-                         else {"reason_code": "missing_acceptance_limit"})
+                         status="inconclusive", summary=summary, metrics={"reason_code": "missing_acceptance_limit"})
     summary = runner._verdict_summary(result, config(), [], "Raise max_requests")
     assert set(re.findall(r"limits\.([a-z_]+)", summary)) == set(options)
 
@@ -1960,7 +2140,7 @@ async def test_disconnected_sustained_endpoint_aborts_and_keeps_partial_evidence
 async def test_run_deadline_during_readiness_is_reported_before_monitor_tick(client, monkeypatch):
     async def restart(run, target):
         run.observations[target.name]["restart"] = {
-            "status": "hook_completed", "started_monotonic": time.monotonic()}
+            "status": "hook_completed", "started_monotonic": clock.monotonic()}
         return True
 
     async def not_ready(self, deadline):
@@ -1993,6 +2173,43 @@ def endpoint_answer(request):
     answer = FakeEndpoint._answer("\n".join(m.get("content") or "" for m in payload["messages"]))
     return httpx.Response(200, json={"choices": [{"message": {"content": answer},
         "finish_reason": "stop"}], "usage": {"prompt_tokens": 8, "completion_tokens": 2}})
+
+
+def test_sustained_rate_limits_keep_cooldown_and_allow_recovery_probes(monkeypatch):
+    import httpx
+    from tests.virtual_clock import run_virtual
+
+    phase = None
+    sustained_dispatches = []
+
+    def progress(event):
+        nonlocal phase
+        if event["event"] == "scenario_started":
+            phase = event["scenario"]
+
+    async def handler(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        if phase == "sustained":
+            sustained_dispatches.append(asyncio.get_running_loop().time())
+            if len(sustained_dispatches) <= 2:
+                return httpx.Response(429, headers={"Retry-After": "0.01"})
+            await asyncio.sleep(.01)
+        return endpoint_answer(request)
+
+    mock_inference_transport(monkeypatch, handler)
+
+    async def scenario():
+        report = await runner.run_suite(config(checks=["recovery"], concurrency=1, stream=False,
+            sustained_seconds=.05, stop_after_errors=2), progress=progress)
+
+        assert report.abort_reason is None
+        assert [r.http_status for r in report.requests if r.scenario == "sustained"][:2] == [429, 429]
+        assert sustained_dispatches[1] - sustained_dispatches[0] == pytest.approx(.01)
+        assert sustained_dispatches[2] - sustained_dispatches[1] == pytest.approx(.01)
+        assert [r.status for r in report.requests if r.scenario == "recovery"] == ["completed", "completed"]
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("fault", ["refused", "reset", "silent"])
@@ -2030,12 +2247,11 @@ async def test_endpoint_outage_through_transport_stops_and_saves_records(monkeyp
     failures = [r for r in report.requests if r.status in {"timeout", "failed"}]
     assert len(failures) >= 3 and all(r.score is None and r.error for r in failures)
     assert any(e["event"] == "run_stopping" and e["abort_reason"] == report.abort_reason for e in events)
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     saved = json.loads(json_path.read_text())
     assert saved["abort_reason"] == report.abort_reason
     assert len(saved["requests"]) == len(report.requests)
     assert saved["observations"]["targets"]["service"]["endpoint_health"]["consecutive_failures"] >= 3
-    assert report.abort_reason in html_path.read_text()
 
 
 @pytest.mark.parametrize("failures,quiet_seconds,slow", [(1, .005, 0), (2, .005, 0), (3, 1, 0), (0, .005, .03)])
@@ -2127,7 +2343,7 @@ async def test_intentional_no_response_timeouts_do_not_trigger_watchdog(client, 
         **({"cancel_after_ms": 1} if intent == "cancel_ms" else
            {"cancel_after_chunks": 2} if intent == "cancel_chunks" else {}))
     arguments = ({"timeout_override": .02} if intent == "deadline_probe" else
-                 {"deadline_override": time.monotonic() + .02} if intent == "phase_deadline" else {})
+                 {"deadline_override": clock.monotonic() + .02} if intent == "phase_deadline" else {})
     if intent == "user_stop":
         async def stopped(self, spec, **kwargs):
             state.stop.set()
@@ -2165,9 +2381,11 @@ async def test_endpoint_health_is_per_target_and_starts_at_first_attempt():
         "patterns": {"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [100]},
         "schedule": {"duration_seconds": 1, "finish_seconds": 1}}}),
 ])
-async def test_run_deadline_bounds_each_target_traffic_phase(
+def test_run_deadline_bounds_each_target_traffic_phase(
     client, monkeypatch, phase, settings, scoring_delay, preparation_delay,
 ):
+    from tests.virtual_clock import run_virtual
+
     original = client.execute
     entered, cancelled, observed = [], [], {}
     original_init, original_emit = runner._Run.__init__, runner._Run.emit
@@ -2178,11 +2396,12 @@ async def test_run_deadline_bounds_each_target_traffic_phase(
         # Phase cancellation needs a live phase, independently of preparation speed.
         # Global deadline expiry before traffic is covered separately below.
         self.deadline = float("inf")
-        time.sleep(preparation_delay)
+        # Synchronous preparation work: the loop is blocked while virtual time passes.
+        asyncio.get_running_loop().now += preparation_delay
 
     def arm_phase_deadline(self, event, target="", scenario="", **extra):
         if event == "request_started" and scenario.startswith(phase) and "armed_at" not in observed:
-            observed["armed_at"] = time.monotonic()
+            observed["armed_at"] = clock.monotonic()
             self.deadline = observed["armed_at"] + self.config.max_duration_seconds
         return original_emit(self, event, target, scenario, **extra)
 
@@ -2203,19 +2422,23 @@ async def test_run_deadline_bounds_each_target_traffic_phase(
 
     def delayed_scoring(state, target):
         assert not any(state.active.values())
-        time.sleep(scoring_delay)
+        asyncio.get_running_loop().now += scoring_delay  # Synchronous scoring work.
         return original_checks(state, target)
 
     monkeypatch.setattr(runner, "_checks", delayed_scoring)
     monkeypatch.setattr(client, "execute", slow_phase)
-    report = await asyncio.wait_for(runner.run_suite(config(max_duration_seconds=.045, **settings)), 2)
+    report = run_virtual(monkeypatch, asyncio.wait_for(
+        runner.run_suite(config(max_duration_seconds=.045, **settings)), 2))
     assert entered, [r.scenario for r in report.requests]
     assert sorted(cancelled) == sorted(entered)
     state = observed["run"]
     assert state.deadline - observed["armed_at"] == pytest.approx(.045)
     # Keep the phase's original bound, excluding preparation and later scoring.
     inference_finished_at = state.start + report.observations["inference_duration_seconds"]
-    assert inference_finished_at - observed["armed_at"] < .25
+    # Virtual time: inference ends exactly at the phase deadline; the load phase
+    # notices it on its next 50 ms poll.
+    expected = .05 if phase == "load_primary_" else .045
+    assert inference_finished_at - observed["armed_at"] == pytest.approx(expected)
     assert not any(state.active.values()) and client.active == 0
     assert all(task.done() for task in state.target_tasks.values())
     assert client.closed == ["service"]
@@ -2269,7 +2492,7 @@ async def test_slow_cold_start_does_not_consume_watchdog_window(monkeypatch):
 
     async def restart(run, target):
         run.observations[target.name]["restart"] = {
-            "status": "hook_completed", "started_monotonic": time.monotonic()}
+            "status": "hook_completed", "started_monotonic": clock.monotonic()}
         return True
 
     async def handler(request):
@@ -2338,10 +2561,11 @@ async def test_repeated_sse_headers_without_body_abort_hung_engine(monkeypatch):
 
 
 @pytest.mark.parametrize("overlap", [False, True])
-async def test_silent_target_stops_independently_and_healthy_target_finishes(monkeypatch, tmp_path, overlap):
+def test_silent_target_stops_independently_and_healthy_target_finishes(monkeypatch, tmp_path, overlap):
     import httpx
     from giraffe.reporting import write_report
     from tests.test_client import Chunks
+    from tests.virtual_clock import run_virtual
 
     streams = []
 
@@ -2356,26 +2580,29 @@ async def test_silent_target_stops_independently_and_healthy_target_finishes(mon
     mock_inference_transport(monkeypatch, handler)
     targets = [Target(name=name, model="test", url="http://" + name) for name in ("silent", "healthy")]
     events = []
-    report = await runner.run_suite(config(targets=targets, overlap_models=overlap, stream=False,
-        checks=["serving"], samples=8, stop_after_errors=100, request_timeout_seconds=.025,
-        unresponsive_after_failures=2, unresponsive_for_seconds=.03), progress=events.append)
-    assert report.abort_reason is None
-    assert report.overall != "pass"
-    assert check(report, "serving", "silent").status != "pass"
-    assert check(report, "serving", "healthy").status == "pass"
-    assert len([r for r in report.requests if r.target == "healthy"]) == 9
-    assert all(stream.closed for stream in streams)
-    reasons = report.observations["target_abort_reasons"]
-    assert list(reasons) == ["silent"] and "unresponsive" in reasons["silent"]
-    assert any(e["event"] == "target_stopping" and e["target"] == "silent"
-               and e["abort_reason"] == reasons["silent"] for e in events)
-    assert not any(e["event"] == "run_stopping" for e in events)
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    assert json.loads(json_path.read_text())["observations"]["target_abort_reasons"] == reasons
-    assert reasons["silent"] in html_path.read_text()
+
+    async def scenario():
+        report = await runner.run_suite(config(targets=targets, overlap_models=overlap, stream=False,
+            checks=["serving"], samples=8, stop_after_errors=100, request_timeout_seconds=.025,
+            unresponsive_after_failures=2, unresponsive_for_seconds=.03), progress=events.append)
+        assert report.abort_reason is None
+        assert report.overall != "pass"
+        assert check(report, "serving", "silent").status != "pass"
+        assert check(report, "serving", "healthy").status == "pass"
+        assert len([r for r in report.requests if r.target == "healthy"]) == 9
+        assert all(stream.closed for stream in streams)
+        reasons = report.observations["target_abort_reasons"]
+        assert list(reasons) == ["silent"] and "unresponsive" in reasons["silent"]
+        assert any(e["event"] == "target_stopping" and e["target"] == "silent"
+                   and e["abort_reason"] == reasons["silent"] for e in events)
+        assert not any(e["event"] == "run_stopping" for e in events)
+        json_path = write_report(report, tmp_path)
+        assert json.loads(json_path.read_text())["observations"]["target_abort_reasons"] == reasons
+
+    run_virtual(monkeypatch, scenario())
 
 
-@pytest.mark.parametrize("scenario", ["traffic_stage_0", "sustained", "context", "context_calibration"])
+@pytest.mark.parametrize("scenario", ["load_primary_combinations_short_short_constant_r1", "sustained", "context", "context_calibration"])
 @pytest.mark.parametrize("fault", ["timeout", "connect"])
 async def test_stress_watchdog_counts_connection_failures_but_not_overload_timeouts(client, monkeypatch, scenario, fault):
     from giraffe.models import RequestSpec
@@ -2492,12 +2719,12 @@ async def test_serving_transport_diagnostics_do_not_classify_requests_as_workloa
 
     mock_inference_transport(monkeypatch, handler)
     report = await runner.run_suite(config(checks=["serving"], stream=stream,
-        arrivals={}, prefix={}, concurrent_load={}, sessions={}, consistency={}, tool_calling=True))
+        prefix={}, load_test={}, sessions={}, consistency={}, tool_calling=True))
     assert {r.scenario for r in report.requests} == {"initial", "warm"}
     assert all(r.valid for r in report.requests)
     assert not any(r.workload for r in report.requests)
     assert all(r.response_body_bytes > 0 for r in report.requests)
-    json_path, _ = write_report(report, tmp_path)
+    json_path = write_report(report, tmp_path)
     saved = json.loads(json_path.read_text())["requests"]
     assert all(not r["workload"] and r["response_body_bytes"] > 0 for r in saved)
 
@@ -2524,7 +2751,8 @@ async def test_dropped_offer_progress_survives_traffic_into_judging(client, monk
     stage = load_group(result)
     assert stage["local_drops"] == 2
     dropped = [event for event in events if event["event"] == "offer_dropped"]
-    assert [event["dropped_offers"] for event in dropped] == [1, 2]
+    assert len(dropped) == 2
+    assert [event["request_counts"]["budget_counted_unsent"] for event in dropped] == [1, 2]
     assert all(event["target"] == "service" and event["scenario"] == load_point(result)["id"]
                for event in dropped)
     after_traffic = [event for event in events if event["event"] in {
@@ -2532,9 +2760,12 @@ async def test_dropped_offer_progress_survives_traffic_into_judging(client, monk
     }]
     assert len(after_traffic) == 3
     for event in after_traffic:
-        assert event["dropped_offers"] == 2
-        assert event["budget_used"] - event["attempted"] == 2
-        assert event["attempted"] == event["completed"] == len(result.requests)
+        counts = event["request_counts"]
+        assert counts["available"] is True
+        assert counts["budget_counted_unsent"] == 2
+        assert counts["budget_counted"] - counts["sent"] == 2
+        assert counts["sent"] == event["completed"] == len(result.requests)
+        assert not {"attempted", "dropped_offers"} & event.keys()
 
 
 @pytest.mark.parametrize('wrong_answer,expected', [(False, 'inconclusive'), (True, 'fail')])

@@ -14,6 +14,7 @@ from giraffe.models import Consistency, Limits, Prefix, Sessions
 from giraffe.planning import request_plan
 from giraffe.runner import run_suite
 from tests.test_workloads import check, config
+from tests.clock_helpers import patch_clock
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -210,22 +211,6 @@ async def test_w7_history_mixup_fails_each_sessions_seeded_value(monkeypatch):
     assert all(r.score is False for r in report.requests if 'turn1' in r.scenario)
 
 
-async def test_w9_pending_queue_does_not_cap_inflight(monkeypatch):
-    endpoint=MemoryEndpoint(monkeypatch,delay=.03)
-    settings=config(endpoint,checks=['arrivals'],stream=False,concurrency=4,arrivals={'mode':'burst','requests':8,'burst_size':8,'max_pending':1})
-    report=await run_suite(settings)
-    p=next(c for c in report.checks if c.id == 'load').metrics['points'][0]
-    assert endpoint.peak == 4
-    # Final load admits immediately; the old pending queue no longer exists.
-    assert p['scheduled'] == 8 and p['dispatched'] == 4 and p['local_drops'] == 4
-    assert p['not_sent'] == 4 and p['status'] == 'inconclusive'
-    assert any('max_pending' in n for n in settings._migration_notes)
-
-
-
-
-
-
 async def test_w5_session_turns_do_not_substitute_for_independent_samples(monkeypatch):
     endpoint = MemoryEndpoint(monkeypatch)
     settings = config(endpoint, checks=['sessions'], sessions={
@@ -338,21 +323,22 @@ async def test_round2_nonstrict_variation_preserves_coverage_reason(monkeypatch)
     assert 'coverage' in result.summary.lower() or 'Too few' in result.summary
 
 
-@pytest.mark.parametrize('workload', ['arrivals', 'prefix', 'sessions', 'consistency', 'logprobs'])
+@pytest.mark.parametrize('workload', ['load', 'prefix', 'sessions', 'consistency', 'logprobs'])
 async def test_round2_workload_plan_matches_healthy_execution(monkeypatch, workload):
     endpoint = MemoryEndpoint(monkeypatch)
     selected = 'consistency' if workload == 'logprobs' else workload
     settings = config(endpoint, checks=[selected], context_limit=16384 if selected == 'prefix' else 2048, stream=False, sessions={'modes': ['fixed'], 'sessions': 3},
-        arrivals={'requests': 3, 'requests_per_second': 100},
+        load_test={'workloads': {'combinations': {'selected': ['short_short']}},
+                   'patterns': {'concurrent': {'enabled': False}, 'rates': [100]}},
         prefix={'repeats': 3}, consistency={'shapes': ['short'], 'repetitions': 2,
             **({'logprobs': {'top_logprobs': 0}} if workload == 'logprobs' else {})})
-    if workload == 'arrivals':
+    if workload == 'load':
         from tests.test_concurrent_load import short_windows
         short_windows(settings,.03)
     report = await run_suite(settings)
     planned = request_plan(settings)
     assert planned['count_kind'] == 'exact'
-    if workload == 'arrivals':
+    if workload == 'load':
         p=next(c for c in report.checks if c.id == 'load').metrics['points'][0]
         assert not any((r.load_point or {}).get('type') == 'calibration' for r in report.requests)
         assert planned['load_test']['expected_scheduled_requests'] == p['scheduled'] == p['dispatched']
@@ -377,7 +363,7 @@ async def test_round2_overlap_is_time_weighted_over_each_request_lifetime(monkey
         return SimpleNamespace(id=str(index), target=target.name, timing_start_ms=0,
                                first_output_ms=.1, last_output_ms=now, elapsed_ms=now, stream_end_ms=now, workload={})
 
-    monkeypatch.setattr(workload, 'time', SimpleNamespace(monotonic=lambda: now))
+    patch_clock(monkeypatch, monotonic=lambda: now)
     run = SimpleNamespace(allowed=lambda _: True, request=request)
     task = asyncio.create_task(workload.refill(run, SimpleNamespace(name='local'), None,
         [spec('p', 's', 'buckets')], 3, 3, condition_plan=False))

@@ -1,9 +1,7 @@
 """Sampled session traffic through the real runner and local HTTP endpoint."""
 
 import asyncio
-import hashlib
 import json
-from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -235,18 +233,22 @@ async def test_sampled_live_history_lengths_pauses_planning_and_report_roundtrip
     measured = check(report, "sessions").metrics["conversation_performance"]
     assert measured["planned_turns"] == expected_count
     assert measured["completed_conversations"] == 4
-    from giraffe import session_sampling, workloads
+    from giraffe.workload_versions import WORKLOAD_VERSIONS
     from giraffe.deployment import fixture_hash
 
     assert report.manifest["fixture_pack"]["workload_fixture_sha256"] == fixture_hash({
-        "generator_source_sha256": workloads.FIXTURE_SOURCE_SHA256,
+        "workload_versions": {name: WORKLOAD_VERSIONS[name] for name in ("session_plan",)},
         "settings": {"sessions": value.sessions.model_dump(mode="json")},
-        "session_sampling_source_sha256": hashlib.sha256(Path(session_sampling.__file__).read_bytes()).hexdigest(),
     })
-    write_report(report, tmp_path, html=True)
+    write_report(report, tmp_path)
+    # The run view lists each sampled request's requested and actual pause and its lengths.
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    assert write_report_html(tmp_path).status == "written"
+    text = rendered_text(tmp_path)
+    assert "Pause requested / actual (s)" in text and "Input target / local new message" in text
     saved = json.loads((tmp_path / "report.json").read_text())
     assert saved["manifest"]["config"]["sessions"]["sampling"]["seed"] == 42
-    assert "Sampled pauses and lengths" in (tmp_path / "report.html").read_text()
     # A different seed changes the workload identity, even with the same prompts.
     changed = report.model_copy(deep=True)
     changed.manifest["config"]["sessions"]["sampling"]["seed"] = 99

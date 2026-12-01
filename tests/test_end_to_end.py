@@ -17,7 +17,7 @@ from tests.fake_endpoint import FakeEndpoint
 def run_config(endpoint, **overrides):
     values = {
         "targets": [Target(name="test-service", url=endpoint.url, model="fake-model")],
-        "checks": ["serving", "first_output", "generation", "capacity", "correctness"],
+        "checks": ["serving", "first_output", "generation", "load", "correctness"],
         "samples": 6,
         "concurrency": 2,
         "context_limit": 512,
@@ -131,11 +131,10 @@ def test_cli_detects_latency_regression_and_preserves_baseline(tmp_path):
     assert next(check for check in current["checks"] if check["id"] == "first_output")["status"] == "pass"
     from giraffe.cli import main
 
-    assert not (output / "report.html").exists()
     assert main(["report", str(output), "--html"]) == 0
     html = (output / "report.html").read_text()
     assert current["run_id"] in html and "baseline" in html.lower()
-    assert "Maximum requests: 100" in result.stderr
+    assert "Requests 100 ·" in result.stderr
 
 
 def test_cli_detects_semantic_regression_with_valid_http_completions(tmp_path):

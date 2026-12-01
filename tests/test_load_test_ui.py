@@ -76,7 +76,7 @@ async def test_worked_plan_examples_use_preview_numbers(tmp_path,constant,poisso
     assert plan['load_test']['expected_scheduled_requests']==expected
     assert plan['load_test']['scheduled_tests']==tests
     browser_logic('const plan='+json.dumps(plan)+',label='+json.dumps(label)+r''';
-const html=renderLoadPlan(config,plan);assert(html.includes(label));assert(html.includes(loadElapsed(plan.load_test.configured_load_seconds)));assert(html.includes(loadElapsed(plan.load_test.time_with_allowances_seconds)));
+const html=renderLoadPlan(config,plan);assert(html.includes(label.replace(/^≈ /,'About ')));assert(html.includes(loadElapsed(plan.load_test.configured_load_seconds)));assert(html.includes(loadElapsed(plan.load_test.time_with_allowances_seconds)));
 for(const text of plan.load_test.execution_summary)assert(html.includes(escape(text)));
 state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,plan,config};nodes['#load-burst-preview']={};syncLoadDisplay(config);
 const text=nodes['#load-burst-preview'].textContent;assert.match(text,/5 bursts per test: at 10, 20, 30, 40, 50 seconds. 160/);
@@ -89,9 +89,9 @@ def test_cached_backend_plan_validates_limit_changes_without_recounting():
     browser_logic('const backend='+json.dumps(request_plan(config))+r''';
 state.requestPreview={plan:backend,config:structuredClone(config)};
 const draft=structuredClone(config);draft.max_requests=1;draft.max_duration_seconds=1;
-const issues=runLimitIssues(draft);assert(issues.some(issue=>issue.msg.includes('initial concurrent groups')));assert(issues.some(issue=>issue.msg.includes('Expected scheduled requests')));assert(issues.some(issue=>issue.fields.includes('max_duration_seconds')));
-backend.load_test.expected_scheduled_requests=0;backend.load_test.minimum_initial_requests_per_target=0;backend.load_test.time_with_allowances_seconds=0;
-assert.equal(runLimitIssues(draft).length,0); // All three numbers are server owned.
+const issues=runLimitIssues(draft);assert(issues.some(issue=>issue.msg.includes('initial concurrent groups')));assert(issues.some(issue=>issue.msg.includes('Expected scheduled requests')));assert(!issues.some(issue=>issue.fields.includes('max_duration_seconds')));
+backend.load_test.expected_scheduled_requests=0;backend.load_test.minimum_initial_requests_per_target=0;
+assert.equal(runLimitIssues(draft).length,0); // Request-budget counts are server owned; timing waits for the current preview.
 ''',config)
 
 
@@ -166,7 +166,7 @@ for(const text of ['Highest accepted request rate (tested): 10','Long input → 
 assert.match(renderLoadTestResults({points:[rate],highest_accepted:[]}),/Highest accepted request rate \(tested\): Unconfirmed/);
 const conditions=[{target:'local',condition:{id:'load_primary_combinations_long_short_poisson_bursts_r10',check:'load'}},{target:'local',condition:{id:'load_primary_combinations_long_short_constant_r10',check:'load'}}];
 html=renderTests([],{conditions,live:true});
-const views=[...conditionViews.values()];assert.equal(views.length,2);
+const views=[...runViewState.conditionViews.values()];assert.equal(views.length,2);
 assert(views.every(view=>view.name==='Long input / short output'));
 assert.equal(views[0].description,'Poisson arrivals · 10 requests/s · with bursts');
 assert.equal(views[1].description,'Constant arrivals · 10 requests/s');
@@ -230,7 +230,7 @@ def test_mixed_unknown_count_keeps_scheduled_requests_in_headline_and_footer(poi
     browser_logic('const plan='+json.dumps(plan)+',label='+json.dumps(label)+r''';
 nodes['#request-plan']={};nodes['#dock-summary']={};state.jsonDraft=state.jsonBase='synced';state.setupStep=2;
 state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config,plan};renderRequestPlan();
-const headline=label.startsWith('Unknown + ≈')?'≈ 20 expected requests + adaptive checks':'20 known requests + adaptive checks';
+const headline=label.startsWith('Unknown + ≈')?'≈ 20 expected requests + adaptive checks':'20 known planned requests + adaptive checks';
 assert(nodes['#request-plan'].innerHTML.includes(headline));assert(nodes['#dock-summary'].innerHTML.includes(headline));
 ''',config)
 
@@ -241,13 +241,6 @@ form.elements.load_patterns_bursts_enabled.checked=true;
 form.elements.load_patterns_bursts_gap_seconds.value='0.000000001';
 assert(!localSettingErrors().some(issue=>issue.fields.includes('load_test.patterns.bursts.gap_seconds')));
 """)
-
-
-def test_historical_condition_labels_remain_readable_without_active_legacy_traffic():
-    from giraffe.conditions import condition_for
-    config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'])
-    assert condition_for('arrival',{'requests_per_second':2},config)['label']=='Arrivals · 2 per second'
-    assert condition_for('traffic_stage_0',{'rate_rps':3},config)['label']=='3 requests/s'
 
 
 @pytest.mark.parametrize('poisson,label,headline',[(False,'20','20 requests planned'),(True,'≈ 20','≈ 20 requests')])
@@ -288,7 +281,6 @@ assert(preserved.includes('>Use suggested rates</button>'));assert(preserved.inc
 
 
 def test_load_results_disclose_saved_budgets_and_input_qualification_without_hiding_metrics():
-    from giraffe.reporting import _load_test_html
 
     budget = 'Saved question budget 256 tokens used instead of profile Short output cap 64'
     reason = 'Long input not exercised: actual median 2 tokens, target 2048 (Long ≥ 1024)'
@@ -305,12 +297,6 @@ def test_load_results_disclose_saved_budgets_and_input_qualification_without_hid
     point = {'id': 'shape', 'type': 'combinations', 'workload': 'long_short', 'shape': 'long_short',
              'pattern': 'concurrent', 'level': 1, 'rate': None, 'bursts': None, 'groups': [group], 'status': 'inconclusive', 'reason': reason}
     metrics = {'workload_source': 'saved questions', 'points': [point], 'highest_accepted': []}
-    html = _load_test_html(metrics)
-    assert budget in html
-    assert 'Input shape qualification' in html
-    assert '0 / 5 known-length valid responses' in html
-    assert reason in html
-    assert '12' in html and '34' in html and 'Scored 5 · correct 5' in html
     run_render_checks('const metrics='+json.dumps(metrics)+',budget='+json.dumps(budget)+r''';
 const html=renderLoadTestResults(metrics);
 assert(html.includes(budget));assert(html.includes('Input shape qualification'));

@@ -10,13 +10,14 @@ from giraffe.models import RequestRecord, RunConfig
 from giraffe.runner import _Run, run_suite
 from giraffe.workloads import sessions, spec
 from tests.test_web import browser, start, finished, report
+from tests.clock_helpers import patch_clock
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
 
 def configuration(**updates):
     return RunConfig(targets=[{"name": "local", "url": "http://localhost:11434/v1", "model": "fake"}],
-        checks=["concurrency"], concurrent_load={"schedule": {"levels": [1, 2]}}, concurrency=2, max_requests=100, **updates)
+        checks=["load"], load_test={"patterns": {"concurrent": {"levels": [1, 2]}}}, concurrency=2, max_requests=100, **updates)
 
 
 class Client:
@@ -36,10 +37,9 @@ async def test_condition_matrix_partial_window_and_live_identity(monkeypatch):
     run = _Run(config, events.append, None)
     request = spec("label", "bucket_c2_short_short", "buckets", level=2, input_bucket="short", output_bucket="short")
     from types import SimpleNamespace
-    from giraffe import logprob_workload
     clock = SimpleNamespace(now=asyncio.get_running_loop().time())
     end = clock.now + 1
-    monkeypatch.setattr(logprob_workload, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    patch_clock(monkeypatch, monotonic=lambda: clock.now)
 
     class WindowClient(Client):
         async def execute(self, request, first_output_event=None):

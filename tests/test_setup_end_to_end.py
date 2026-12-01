@@ -10,7 +10,7 @@ import subprocess
 import httpx
 import pytest
 
-from giraffe.models import LoadTest, RunConfig
+from giraffe.models import LoadTestSettings, RunConfig
 from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
 from giraffe.runner import run_suite
@@ -47,7 +47,7 @@ async def test_concurrent_setup_plan_matches_requests_with_saved_dataset_and_low
         script = f"""
 import {{applySetupPreset,configureLoadTest,configureSetupLoad}} from {json.dumps(module)};
 const source={json.dumps(source)};
-const defaults={json.dumps(LoadTest().model_dump(mode='json'))};
+const defaults={json.dumps(LoadTestSettings().model_dump(mode='json'))};
 const values=new FormData();
 values.set('load_rendered','1');
 values.set('load_workloads_combinations_enabled','on');

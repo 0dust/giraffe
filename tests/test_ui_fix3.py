@@ -4,7 +4,7 @@ from tests.test_ui_navigation import run_browser_script
 
 def test_cli_notice_leaves_start_enabled_and_live_detail_has_no_stop():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   api=async()=>({active_run_id:null,disk_active_id:'cli',runs:[{id:'cli',state:'running'}]});
@@ -23,6 +23,6 @@ await page.run(`
 
 def test_memory_panel_discloses_separate_helper_memory():
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 page.run(`assert.match(renderResources({},{}),/helper.*separate process.*not included/);`);
 """)

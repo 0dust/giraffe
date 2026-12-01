@@ -45,10 +45,12 @@ Start your inference server separately and have a model ready to use.
 
 Install [`giraffe-llm` from PyPI](https://pypi.org/project/giraffe-llm/) in a virtual environment. The command is `giraffe`:
 
+Giraffe runs on macOS and Linux with Python 3.11 or newer. Windows is not supported.
+
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install "giraffe-llm==0.1.0a2"
+python -m pip install "giraffe-llm==0.1.0a3"
 ```
 
 ### 2. Start your run
@@ -56,7 +58,7 @@ python -m pip install "giraffe-llm==0.1.0a2"
 This example uses Ollama with a model already installed. Replace the URL for your server.
 
 ```sh
-giraffe run --url http://127.0.0.1:11434/v1 --html
+giraffe run --url http://127.0.0.1:11434/v1
 ```
 
 The model is auto-detected when only one is served; otherwise add `--model MODEL_ID`.
@@ -97,7 +99,7 @@ Generate a starter configuration from your installed package:
 ```sh
 giraffe init --engine vllm --url http://127.0.0.1:8000/v1
 giraffe validate --config giraffe.yaml
-giraffe run --config giraffe.yaml --html
+giraffe run --config giraffe.yaml
 ```
 
 `init` discovers the model when exactly one is served; otherwise edit the model
@@ -119,10 +121,14 @@ Edit the generated `giraffe.yaml` for your endpoint, model, checks and limits:
 
 ```sh
 giraffe run --config giraffe.yaml \
-  --output runs/before --html
+  --output runs/before
 ```
 
-Giraffe reads the run settings from YAML; `--output` chooses where to save the results, and `--html` adds an HTML report.
+Giraffe reads the run settings from YAML; `--output` chooses where to save the results. Every run also saves `report.html`, a standalone copy of the results page; add `--no-html` to skip it.
+
+**Reasoning models:** set options such as `reasoning_effort` and
+`chat_template_kwargs` under YAML `request_options`; see
+[`examples/reasoning.yaml`](https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml).
 
 **Measuring generation pace:** Giraffe needs token counts at streamed answer
 boundaries, not just a final token total. When your server streams logprobs, as
@@ -192,7 +198,7 @@ for traffic patterns, answer checks and configuration examples.
 
 ## Test multi-turn conversations
 
-Select **Multi-turn sessions** in the UI to test recall or conversation performance.
+Select **Concurrent conversations** in the UI to test recall or conversation performance.
 Choose fixed or dynamic pauses; performance runs can also vary new-message token
 lengths, output caps and turns per conversation with a reproducible seed.
 
@@ -200,13 +206,13 @@ To run the same settings from the CLI, choose **Copy terminal command** in the U
 or **Save setup** and run the downloaded file:
 
 ```sh
-giraffe run --config giraffe-config.json --html
+giraffe run --config giraffe-config.json
 ```
 
 Run this from the folder containing the downloaded file, or pass its full path.
 For a YAML starting point, download [session-distributions.yaml](https://github.com/0dust/giraffe/blob/main/examples/session-distributions.yaml)
 from GitHub, update its endpoint and model, then run
-`giraffe run --config session-distributions.yaml --html` from that folder.
+`giraffe run --config session-distributions.yaml` from that folder.
 Repository examples are not installed into your working directory by pip.
 See [conversation settings](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#sampled-conversation-traffic) for
 weights, seeds and token-length limits.
@@ -222,7 +228,7 @@ giraffe baseline save runs/before baselines/before.json
 
 # After changing your deployment:
 giraffe run --config giraffe.yaml \
-  --baseline baselines/before.json --output runs/after --html
+  --baseline baselines/before.json --output runs/after
 ```
 
 The new report shows acceptance results and changes against the saved baseline. Keep the workload comparable; incompatible measurements stay inconclusive.
@@ -235,32 +241,32 @@ The four defaults are `access, serving, correctness, first_output`; select addit
 
 | Check · CLI ID | What it checks |
 | --- | --- |
-| Endpoint access · `access` | Connection, authentication and ordinary inference |
+| Endpoint response · `access` | Connection, authentication and ordinary inference |
 | Response validity · `serving` | Complete, valid, nonempty responses |
-| Time to first answer · `first_output` | Time to the first useful answer |
-| Generation speed · `generation` | Answer rate, response time and stream pauses |
+| First answer · `first_output` | Time to the first useful answer |
+| Generation · `generation` | Answer rate, response time and stream pauses |
 | Load test · `load` | Correctness and timing under selected traffic patterns |
-| Long-context recall · `context` | Recall of known facts across long inputs |
+| Context recall · `context` | Recall of known facts across long inputs |
 | Answer correctness · `correctness` | Answers against expected values |
 | JSON correctness · `json` | Expected fields, types and values |
-| Cancellation & limits · `cancellation` | Caps, stop behavior, client cancellation and follow-up requests |
+| Cancellation & timeouts · `cancellation` | Caps, stop behavior, client cancellation and follow-up requests |
 | Recovery after load · `recovery` | Heavy traffic followed by matched light probes |
 | Scale-down continuity · `scale_down` | Active responses, backend draining and survivor capacity during one external replica removal |
 | GPU metrics · `gpu` | Available GPU telemetry |
-| Prefix cache · `prefix` | Reported cache reuse against independent controls |
-| Multi-turn sessions · `sessions` | Recall and timing across concurrent conversations |
+| Prompt cache evidence · `prefix` | Reported cache reuse against independent controls |
+| Concurrent conversations · `sessions` | Recall and timing across concurrent conversations |
 | Multi-user · `multi_user` | Persistent users sharing request slots, with individual delivery and timing outcomes |
 | Gateway quotas & priorities · `gateway_policy` | [Opt-in LiteLLM policy observations](https://github.com/0dust/giraffe/blob/main/docs/gateway-policy.md) with separate identities, bounded traffic and continued peer service |
 | Gateway usage attribution · `gateway_attribution` | Marked requests and final token counts matched to existing LiteLLM spend logs |
 | Gateway access policy · `gateway_access` | Declared allow/deny cases using existing test identity references |
 | Answer consistency · `consistency` | Answer agreement across repeated requests |
-| Tool calling · `tools` | Tool-call structure, names and expected arguments |
+| Tool-call correctness · `tools` | Tool-call structure, names and expected arguments |
 
 The catalog includes verdict checks and two server observations: **GPU metrics** and
-**Prefix cache**. Both remain in the selected checks and baseline configuration.
+**Prompt cache evidence**. Both remain in the selected checks and baseline configuration.
 Missing GPU telemetry and missing or inactive prefix caching do not change the
 verdict. GPU hardware faults and an exceeded configured temperature limit can
-still fail the run. Prefix cache never fails the run.
+still fail the run. Prompt cache evidence never fails the run.
 
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)

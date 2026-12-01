@@ -22,6 +22,58 @@ from tests.test_storage_web import completed
 from tests.test_web import config, report as web_report
 
 
+@pytest.mark.parametrize("summary", [False, True])
+def test_cleanup_preserves_unrecovered_crash_evidence(tmp_path, summary):
+    directory = tmp_path / "crashed"
+    directory.mkdir()
+    (directory / ".web.json").write_text(json.dumps({
+        "id": directory.name, "run_id": directory.name, "state": "running",
+        "started_at": "2020-01-01T00:00:00Z", "heartbeat_at": "2020-01-01T00:00:00Z",
+        "owner_host": socket.gethostname(), "owner_pid": 2147483647}))
+    (directory / "evidence.jsonl").write_text('{"type":"header"}\n')
+    if summary:
+        (directory / "summary.json").write_text('{}')
+    assert not cleanup_plan(tmp_path, keep_latest=0)["candidates"]
+    assert not automatic_cleanup(tmp_path, {"keep_latest": 0}, active_id="new")["deleted"]
+    assert not apply_cleanup(tmp_path, [directory.name], keep_latest=0)["deleted"]
+    write_report(synthetic_report(2, 10, "all"), directory)
+    assert automatic_cleanup(tmp_path, {"keep_latest": 0}, active_id="new")["deleted"] == [directory.name]
+
+
+def test_cleanup_rechecks_journal_protection_after_preview(tmp_path):
+    directory = tmp_path / "crashed"
+    write_report(synthetic_report(2, 10, "all"), directory)
+    plan = cleanup_plan(tmp_path, keep_latest=0)
+    assert [row["id"] for row in plan["candidates"]] == [directory.name]
+    (directory / "report.json").unlink()
+    (directory / ".web.json").write_text(json.dumps({
+        "id": directory.name, "run_id": directory.name, "state": "interrupted",
+        "started_at": "2020-01-01T00:00:00Z"}))
+    (directory / "evidence.jsonl").write_text('{"type":"header"}\n')
+    assert not apply_cleanup(tmp_path, [directory.name], keep_latest=0)["deleted"]
+
+
+def test_automatic_cleanup_stops_between_runs_after_cancellation(tmp_path, monkeypatch):
+    for name in ("first", "second"):
+        write_report(synthetic_report(2, 10, "all"), tmp_path / name)
+    stopped = False
+    deleted = []
+    from giraffe import storage
+    original = storage.shutil.rmtree
+
+    def remove(path, *args, **kwargs):
+        nonlocal stopped
+        deleted.append(path.name)
+        original(path, *args, **kwargs)
+        stopped = True
+
+    monkeypatch.setattr(storage.shutil, "rmtree", remove)
+    result = automatic_cleanup(tmp_path, {"keep_latest": 0}, active_id="new",
+                               stop_requested=lambda: stopped)
+    assert len(deleted) == len(result["deleted"]) == 1
+    assert len(result["skipped"]) == 1 and result["skipped"][0]["reason"] == "cleanup cancelled"
+
+
 @pytest.mark.parametrize("meta_id", [None, "stale-other-id"])
 def test_crashed_cli_baseline_source_uses_saved_report_identity(tmp_path, monkeypatch, meta_id):
     source = tmp_path / "custom-output"
@@ -68,12 +120,12 @@ def test_successful_final_metadata_retry_clears_only_its_warning_and_cache(tmp_p
 
     original, attempts = web._write, []
 
-    def write(path, value):
+    def write(path, value, **options):
         if path.name == ".web.json" and value.get("state") in {"completed", "error"}:
             attempts.append(1)
             if len(attempts) == 1:
                 raise OSError(errno.ENOSPC, "disk full")
-        return original(path, value)
+        return original(path, value, **options)
 
     monkeypatch.setattr(web, "run_suite", runner)
     monkeypatch.setattr(web, "_write", write)
@@ -229,7 +281,7 @@ async def test_execute_final_write_merges_download_samples_saved_during_cleanup(
 
     def cleanup(*args, **kwargs):
         entered.set()
-        assert release.wait(2)
+        assert release.wait(15)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(web, "run_suite", runner)
@@ -239,7 +291,8 @@ async def test_execute_final_write_merges_download_samples_saved_during_cleanup(
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
             identifier = (await client.post("/api/runs", json={"config": config()})).json()["id"]
             try:
-                assert await asyncio.to_thread(entered.wait, 1)
+                # Cleanup starts after report.html is rendered in a child process.
+                assert await asyncio.to_thread(entered.wait, 15)
                 for extension in ("html", "json"):
                     assert (await client.get(f"/api/runs/{identifier}/report.{extension}")).status_code == 200
                 marker = tmp_path / identifier / ".web.json"
@@ -250,7 +303,12 @@ async def test_execute_final_write_merges_download_samples_saved_during_cleanup(
             finally:
                 release.set()
                 await tasks[0]
-            saved = json.loads(marker.read_text())
+            # Cleanup follows report.html after the run; its result merges into the saved status.
+            for _ in range(500):
+                saved = json.loads(marker.read_text())
+                if "auto_cleanup" in saved:
+                    break
+                await asyncio.sleep(0.01)
             assert saved["resources"]["sampled_peak_rss_bytes"] == before
             assert "auto_cleanup" in saved
 

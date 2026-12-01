@@ -8,7 +8,6 @@ from giraffe.capabilities import capabilities
 from giraffe.load_test import result
 from giraffe.models import RunConfig
 from giraffe.planning import request_plan
-from giraffe.reporting import _load_test_html
 from giraffe.web import _configuration_errors
 from tests.test_concurrent_load import TARGET, configuration, perform
 
@@ -78,7 +77,6 @@ async def test_final_summary_counts_sequential_tests_without_duplicate_status():
         'pass_criteria': {'max_completion_ms': 1000}}))
     assert check.summary == '2 of 2 load conditions passed.'
     assert check.summary.count('passed') == 1
-    assert 'pass · pass' not in _load_test_html(check.metrics)
 
 
 async def test_truncated_window_never_claims_highest_accepted():
@@ -87,8 +85,6 @@ async def test_truncated_window_never_claims_highest_accepted():
     assert any(p['cut_short'] for p in check.metrics['points'])
     assert check.status == 'inconclusive'
     assert check.metrics['highest_accepted'] == []
-    html = _load_test_html(check.metrics)
-    assert 'absolute capacity limits' in html
 
 
 def test_cli_preview_preserves_final_plan_and_warnings(tmp_path, capsys):
@@ -101,15 +97,6 @@ def test_cli_preview_preserves_final_plan_and_warnings(tmp_path, capsys):
     assert row['requests_per_target'] is None
     assert output['request_plan']['load_test']['unknown_requests']
     assert output['request_plan']['time_warnings']
-
-
-async def test_final_html_reports_per_response_clock_and_finish_denominator():
-    _, check, _, _ = await perform(configuration(load={'pass_criteria': {'max_completion_ms': 1000}}))
-    html = _load_test_html(check.metrics)
-    for text in ['Timing clock:', 'Actual input tokens', 'unknown input/output',
-                 'Error denominator:', 'completions after sending stopped',
-                 'Correct work meeting limits', 'highest tested']:
-        assert text in html
 
 
 @pytest.mark.parametrize('status', ['fail', 'inconclusive', 'blocked'])
@@ -147,6 +134,7 @@ assert.match(renderLoadEditor(config),/At least 1 generated token/);
 ''', config=configured)
 
 
+@pytest.mark.realtime(reason='Launches a real Playwright Chromium browser to measure layout')
 @pytest.mark.parametrize('width', [375, 1440])
 def test_final_profile_grids_and_result_tables_fit_viewport(width):
     from pathlib import Path

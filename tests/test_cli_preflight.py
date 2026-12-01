@@ -1,11 +1,76 @@
 import json
+import asyncio
 
 import httpx
 import pytest
 
 from giraffe.cli import main
+from tests.clock_helpers import patch_clock
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
+
+
+def test_cancelled_preflight_stops_without_running_suite(tmp_path, monkeypatch, capsys):
+    from tests.test_connection import endpoint
+
+    async def cancelled(request):
+        asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+        await asyncio.Future()
+
+    endpoint(monkeypatch, cancelled)
+    monkeypatch.setattr("giraffe.cli._run", lambda *a, **k: pytest.fail("Suite ran after cancellation"))
+    directory = tmp_path / "run"
+    assert main(["run", "--url", "http://server", "--model", "tiny", "--json",
+                 "--output", str(directory)]) == 130
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["outcome"] == "interrupted"
+    assert "timed out" not in captured.err and "continuing" not in captured.err
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("directory_input", [False, True])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_truncated_report_error_names_source_without_echoing_body(tmp_path, capsys, directory_input, json_output):
+    path = tmp_path / "report.json"
+    path.write_text('{"PRIVATE_BAD_INPUT":')
+    source = tmp_path if directory_input else path
+    args = (["baseline", "save", str(source), str(tmp_path / "baseline.json"), "--output-format", "json"]
+            if json_output else ["inspect", str(source)])
+    assert main(args) == 4
+    captured = capsys.readouterr()
+    message = json.loads(captured.out)["errors"][0]["message"] if json_output else captured.err
+    assert str(path) in message and "Invalid JSON" in message
+    assert "PRIVATE_BAD_INPUT" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+@pytest.mark.parametrize("observed_model", ["tiny", "actual"])
+def test_run_only_surfaces_actionable_model_warning(tmp_path, monkeypatch, capsys, json_output, observed_model):
+    from giraffe.models import RequestRecord, RunReport
+
+    caveat = "Other traffic on the target is unknown; results cover only the recorded workload."
+    warning = ("Target local requested model 'tiny', but responses reported 'actual'. "
+               "Model aliases may differ; verify the served model.")
+
+    async def run(config, **kwargs):
+        return RunReport(run_id="alias", started_at="now", finished_at="now", overall="pass",
+                         manifest={"config": config.model_dump(mode="json")},
+                         warnings=[caveat, *([warning] if observed_model == "actual" else [])],
+                         requests=[RequestRecord(id="one", target="local", fixture_id="answer", scenario="serving",
+                             check_ids=["serving"], started_at="now", status="completed", valid=True,
+                             observed_model=observed_model)])
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    assert main(["run", "--url", "http://server", "--model", "tiny", "--skip-preflight",
+                 "--output", str(tmp_path / "run"), *(["--json"] if json_output else [])]) == 0
+    captured = capsys.readouterr()
+    assert (warning in " ".join(captured.err.split())) == (observed_model == "actual")
+    assert caveat not in captured.err
+    if observed_model == "tiny":
+        assert "Warning:" not in captured.err
+    if json_output:
+        assert json.loads(captured.out)["warnings"] == ([warning] if observed_model == "actual" else [])
+    assert caveat in json.loads((tmp_path / "run" / "report.json").read_text())["warnings"]
 
 
 @pytest.mark.parametrize("output_format", ["text", "json"])
@@ -172,7 +237,7 @@ def test_friendly_configuration_messages(override, expected, location, output_fo
 def test_cli_strips_assertion_prefix_but_keeps_field_location(output_format, monkeypatch, capsys):
     from pydantic import ValidationError
 
-    def invalid(args):
+    def invalid(args, **loaded):
         raise ValidationError.from_exception_data("RunConfig", [{
             "type": "assertion_error", "loc": ("targets", 0, "url"), "input": "PRIVATE_INPUT",
             "ctx": {"error": AssertionError("target url rejected")},
@@ -210,7 +275,10 @@ def test_run_help_has_all_flags_examples_and_exit_codes(capsys):
     assert "(default: 300)" not in output
     help_text = " ".join(output.split())  # Argparse wraps the longer field labels.
     assert help_text.count("(default: Not set)") == 3
-    for label in ["Simultaneous limit across the suite", "Maximum requests across all targets",
+    assert ("Maximum inference requests charged across all targets. Not charged: the connection preflight "
+            "and the readiness probe after a cold-start restart; the report lists them as exempt "
+            "(default: Not set)") in help_text
+    for label in ["Simultaneous limit across the suite",
                   "Maximum duration in seconds"]:
         assert label + " (default: Not set)" in help_text
     assert "--checks CHECKS" in output and "first_output" in output
@@ -263,14 +331,14 @@ async def test_progress_throttles_text_and_preserves_json_events(json_progress, 
     from giraffe.models import RunConfig, RunReport
 
     now = [10.0]
-    monkeypatch.setattr("giraffe.cli.time.monotonic", lambda: now[0])
+    patch_clock(monkeypatch, monotonic=lambda: now[0])
     events = []
 
     async def run(config, *, progress, stop_event):
         for stage, instant in [("warm", 10), ("warm", 11), ("warm", 14.9), ("warm", 15),
-                               ("generation", 15.1), ("generation", 16)]:
+                               ("generation", 15.1), ("generation", 16), ("generation", 45.2), ("generation", 46)]:
             now[0] = instant
-            event = {"target": "local", "scenario": stage, "completed": len(events),
+            event = {"event": "request_started", "target": "local", "scenario": stage, "completed": len(events),
                      "elapsed_seconds": instant}
             events.append(event)
             progress(event)
@@ -282,8 +350,10 @@ async def test_progress_throttles_text_and_preserves_json_events(json_progress, 
     if json_progress:
         assert [json.loads(line) for line in output] == events
     else:
-        assert len(output) == 3
-        assert "Warm-up" in output[0] and "Warm-up" in output[1] and "Generation" in output[2]
+        # A line per stage change, one heartbeat after 30 s, and never the stage title again.
+        assert len(output) == 3  # no header was printed here, so no blank line either
+        assert "Warm-up" in output[0] and "Generation" in output[1]
+        assert output[2] == "     45.2s    still running"
 
 
 @pytest.mark.parametrize("command", ["inspect", "export", "baseline", "manifest", "compare"])
@@ -305,7 +375,8 @@ def test_report_inputs_accept_run_directories(command, tmp_path, monkeypatch, ca
         assert "use --replace" in capsys.readouterr().err
         assert main([*args, "--replace"]) == 0
     else:
-        async def run(config):
+        async def run(config, *, directory):
+            assert directory == tmp_path / "new-run"
             return report
 
         monkeypatch.setattr("giraffe.cli._run", run)
@@ -337,11 +408,11 @@ def test_run_surfaces_optional_overall_summary(summary, output_format, tmp_path,
         if summary is None:
             assert "summary" not in result
     else:
-        lines = output.splitlines()
-        assert lines[0].startswith("BLOCKED  0 checks passed · 0 requests · report: ")
-        assert lines[1] == "Stopped: stopped"
+        lines = [line.strip() for line in output.splitlines()]
+        assert lines[0].startswith("BLOCKED  ")  # the blank line after the header is on stderr
+        assert lines[1:4] == ["tiny · http://server", "Requests: not recorded for this report", "Stopped: stopped"]
         if summary:
-            assert lines[2] == summary
+            assert summary in lines[0] or lines[4] == summary
         assert "RAM" not in output
 
 
@@ -376,7 +447,11 @@ def test_request_pack_replay_keeps_exact_traffic_after_unrecorded_probe(source, 
                  "stream": False, "n": 1} for case in pack["cases"]]
     assert [json.loads(request.content) for request in requests[1:]] == expected * 2
     assert saved["manifest"]["config"] == config.model_dump(mode="json")
-    assert envelope["request_count"] == 12
+    assert envelope["request_counts"] == saved["observations"]["request_counts"]
+    assert envelope["request_counts"]["sent"] == 13
+    assert envelope["request_counts"]["budget_counted"] == 12
+    assert envelope["request_counts"]["saved_observations"] == 12
+    assert "request_count" not in envelope
     assert {record["fixture_id"] for record in saved["requests"]} == {
         f"pack:question-{index}" for index in range(6)}
     assert {record["scenario"] for record in saved["requests"]} == {"pack_control", "pack_loaded"}
@@ -420,6 +495,7 @@ def test_advisory_preflight_proceeds_and_keeps_warnings(status, output_format, t
     for target in ["local", "other"]:
         assert f"Warning: preflight for {target}: " in captured.err
     assert captured.err.count("; continuing.") == 2
+    assert ".; continuing" not in captured.err + captured.out
     assert (directory / "report.json").exists()
     if output_format == "json":
         warnings = json.loads(captured.out)["warnings"]
@@ -467,7 +543,8 @@ def test_cli_prints_the_retained_check_summary(policy, retained, tmp_path, monke
     from giraffe.fixtures import answer_difference
     from giraffe.models import CheckResult, RunReport
 
-    async def run(config):
+    async def run(config, *, directory):
+        assert directory == tmp_path / "run"
         return RunReport(run_id="mismatch", started_at="now", finished_at="now", overall="fail",
                          manifest={"config": config.model_dump(mode="json")}, checks=[CheckResult(
                              id="correctness", target="local", title="Correctness", status="fail",
@@ -477,18 +554,17 @@ def test_cli_prints_the_retained_check_summary(policy, retained, tmp_path, monke
     path.write_text(json.dumps(values(retention=policy)))
     monkeypatch.setattr("giraffe.cli._run", run)
     directory = tmp_path / "run"
-    assert main(["run", "--config", str(path), "--skip-preflight", "--output", str(directory), "--html"]) == 1
+    assert main(["run", "--config", str(path), "--skip-preflight", "--output", str(directory)]) == 1
     captured = capsys.readouterr()
     saved = json.loads((directory / "report.json").read_text())
-    assert saved["checks"][0]["summary"] in captured.out
-    lines = captured.out.splitlines()
-    assert lines[0].startswith("FAIL  0 checks passed · 0 requests · report: ")
+    assert " ".join(saved["checks"][0]["summary"].split()) in " ".join(captured.out.split())
+    assert captured.out.startswith("FAIL  Answer correctness failed\n")  # the separating blank line is on stderr
     assert "RAM" not in captured.out
+    from tests.test_report_export import export_text
     for secret in ["EXPECTED_SECRET", "RECEIVED_SECRET"]:
         assert (secret in captured.out) == retained
-        assert (secret in (directory / "report.html").read_text()) == retained
+        assert (secret in export_text(directory)) == retained
         assert secret not in captured.err
-
 
 
 def test_invalid_endpoint_port_blocks_before_traffic(tmp_path, monkeypatch, capsys):
@@ -510,7 +586,7 @@ def test_invalid_endpoint_port_blocks_before_traffic(tmp_path, monkeypatch, caps
 def test_probe_exception_policy_before_a_request_record(error, blocking, tmp_path, monkeypatch, capsys):
     from giraffe.models import RunReport
 
-    async def execute(self, spec):
+    async def execute(self, spec, **kwargs):
         raise error("private probe error")
 
     async def run(config, **kwargs):
@@ -531,3 +607,102 @@ def test_probe_exception_policy_before_a_request_record(error, blocking, tmp_pat
         assert result["message"].endswith("Use --skip-preflight to run anyway.")
     else:
         assert any(warning.startswith("preflight for local:") for warning in result["warnings"])
+
+
+@pytest.mark.parametrize("checks,skip,expected_probes", [("load", False, 1), ("load", True, 0), ("access", False, 0)])
+def test_run_probes_context_after_preflight_only_for_load(tmp_path, monkeypatch, capsys, checks, skip, expected_probes):
+    from giraffe.models import RunReport
+    from giraffe.planning import request_plan as original_plan
+    from tests.test_connection import answer, endpoint
+
+    loaded = False
+
+    def respond(request):
+        nonlocal loaded
+        if request.method == "POST":
+            loaded = True
+            return httpx.Response(200, json=answer())
+        assert loaded, "Context probe ran before preflight loaded the model"
+        return httpx.Response(200, json={"data": [
+            {"id": "tiny", "max_model_len": 16, "root": "/private/model"}]})
+
+    requests, _ = endpoint(monkeypatch, respond)
+    planned = []
+
+    def plan(config, **kwargs):
+        if "context_windows" in kwargs:
+            planned.append(kwargs["context_windows"])
+            assert len([r for r in requests if r.method == "GET"]) == expected_probes
+        return original_plan(config, **kwargs)
+
+    async def run(config, **kwargs):
+        assert bool(config._preflight_context_windows) == bool(expected_probes)
+        assert "_preflight_context_windows" not in config.model_dump()
+        return RunReport(run_id="context", started_at="now", finished_at="now", overall="pass",
+                         manifest={"config": config.model_dump(mode="json")})
+
+    monkeypatch.setattr("giraffe.planning.request_plan", plan)
+    monkeypatch.setattr("giraffe.cli._run", run)
+    assert main(["run", "--url", "http://server/proxy/v1", "--model", "tiny", "--checks", checks,
+                 "--output", str(tmp_path / "run"), "--json", *(["--skip-preflight"] if skip else [])]) == 0
+    assert len(planned) == expected_probes
+    assert len([r for r in requests if r.url.path == "/proxy/v1/models"]) == expected_probes
+    captured = capsys.readouterr()
+    if expected_probes:
+        messages = [w for w in json.loads(captured.out)["warnings"] if "16-token context window" in w]
+        assert messages and "Context window unknown" not in captured.err
+        for message in messages:
+            assert " ".join(captured.err.split()).count("Warning: " + message) == 1
+    assert "/private/model" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("command", ["validate", "preview"])
+def test_offline_load_commands_do_not_probe_context(command, tmp_path, monkeypatch, capsys):
+    from giraffe.models import RunConfig
+
+    async def probe(config):
+        pytest.fail("Offline command probed context window")
+
+    monkeypatch.setattr("giraffe.deployment.probe_context_windows", probe)
+    path = tmp_path / "config.json"
+    path.write_text(RunConfig(targets=[{"name": "local", "url": "http://server/v1", "model": "tiny"}],
+                              checks=["load"]).model_dump_json())
+    assert main([command, "--config", str(path)]) == 0
+
+
+@pytest.mark.parametrize('engine,path,body', [
+    ('ollama', '/api/ps', {'models': [{'model': 'test-model', 'context_length': 4096}]}),
+    ('llamacpp', '/props', {'total_slots': 1, 'default_generation_settings': {'n_ctx': 4096}}),
+    ('tgi', '/info', {'router': 'text-generation-router', 'model_id': 'test-model', 'max_total_tokens': 4096}),
+])
+def test_cli_engine_context_is_probed_after_loading(tmp_path, monkeypatch, capsys, engine, path, body):
+    from giraffe.models import RunReport
+    from tests.test_connection import answer, endpoint
+    from tests.test_context_window_probe import context_fit_values
+
+    def respond(request):
+        if request.method == 'POST':
+            return httpx.Response(200, json=answer())
+        assert request.url.path == path
+        return httpx.Response(200, json=body)
+
+    requests, _ = endpoint(monkeypatch, respond)
+    payload = context_fit_values()
+    payload['targets'][0]['deployment']['discovery'] = engine
+    config_path = tmp_path / 'config.json'
+    config_path.write_text(json.dumps(payload))
+
+    async def run(config, **kwargs):
+        assert config._preflight_context_windows['local']['value'] == 4096
+        assert config._preflight_context_windows['local']['source'] == engine + ' ' + path
+        return RunReport(run_id='context', started_at='now', finished_at='now', overall='pass',
+                         manifest={'config': config.model_dump(mode='json')})
+
+    monkeypatch.setattr('giraffe.cli._run', run)
+    assert main(['run', '--config', str(config_path), '--output', str(tmp_path / 'run'), '--json']) == 0
+    # Ollama also checks residency before the connection request.
+    assert [(r.method, r.url.path) for r in requests] == [
+        *([('GET', path)] if engine == 'ollama' else []),
+        ('POST', '/v1/chat/completions'), ('GET', path)]
+    captured = capsys.readouterr()
+    assert 'needs 5,000 tokens' in captured.err

@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import math
-import time
 from bisect import bisect_right
 from dataclasses import dataclass
 
+from giraffe import clock
+from . import states
 from .caps import MAX_SANITIZE_ITEMS
-from .client import REASONING_BUDGET_ERROR
 from .deployment import scale_down_enabled
-from .fixtures import reasoning_budget
 from .models import (
     MAX_PLANNED_ARRIVALS, MAX_SCALE_DOWN_SNAPSHOTS, MAX_SIMULTANEOUS_REQUESTS,
     CheckResult, Limits, RequestRecord, ScaleDownConfig, ScaleDownEvidence,
     ScaleDownInventory, ScaleDownLifecycleFact, ScaleDownSnapshot, ScaleDownSubresult,
 )
+from .request_outcome import preparation_failure_reason, request_outcome
 from .timing import configured_metrics, qualify, qualified_violations, threshold
 from .traffic import _timing
 
@@ -151,23 +151,19 @@ def _answer_started(record: RequestRecord, evidence: ScaleDownEvidence) -> float
     return max(observed, record.timing_start_ms + record.answer_read_timestamps_ms[0])
 
 
-def _budget_exhausted(record: RequestRecord) -> bool:
-    return reasoning_budget(record) or (record.status == "completed" and not record.valid
-        and record.finish_reason == "length" and record.error == REASONING_BUDGET_ERROR)
-
-
 def _request_outcome(records: list[RequestRecord], limits: Limits, evidence: ScaleDownEvidence,
                      minimum: int, *, strict_errors: bool) -> tuple[list[str], list[str], dict]:
     violations, missing = [], []
-    interrupted = [r for r in records if r.status == "cancelled"]
-    measured = [r for r in records if r.status != "cancelled" and not _budget_exhausted(r)]
-    errors = [r for r in measured if (r.status != "completed" or not r.valid
+    interrupted = [r for r in records if request_outcome(r) in {"cancelled", "intentional_stop"}]
+    measured = [r for r in records if request_outcome(r) == "ok" or request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
+    # Scale-down also requires proof that an otherwise valid stream ended cleanly.
+    errors = [r for r in measured if (request_outcome(r) in states.REQUEST_OUTCOME_ERRORS
               or r.error or not r.stream_terminated or r.finish_reason not in {"stop", "length", "end_turn", "eos_token"})]
     if errors and (strict_errors or len(errors) / max(1, len(measured)) > limits.max_error_rate):
         violations.append("Original requests failed or did not end with a valid terminal response.")
     if interrupted:
         missing.append("Giraffe cancelled requests; those outcomes do not establish endpoint interruption.")
-    if any(_budget_exhausted(r) for r in records):
+    if any(request_outcome(r) == "budget_exhausted" for r in records):
         missing.append("Some responses exhausted Giraffe's output budget before an answer; they are not endpoint failures.")
     valid = [r for r in measured if r not in errors]
     if len(valid) < minimum:
@@ -231,6 +227,8 @@ def evaluate_scale_down(settings: ScaleDownConfig, evidence: ScaleDownEvidence,
     history = _history(settings, evidence)
     shared = list(evidence.limitations)
     shared.extend(history.conflicts)
+    local_failure = preparation_failure_reason(
+        r for r in records if r.target == settings.target and "scale_down" in r.check_ids)
     marker = evidence.marker
     accepted_marker = (marker is not None and marker.target == settings.target and evidence.marker_accepted_ms is not None
                        and evidence.armed_ms is not None and evidence.marker_accepted_ms >= evidence.armed_ms)
@@ -328,7 +326,9 @@ def evaluate_scale_down(settings: ScaleDownConfig, evidence: ScaleDownEvidence,
                 continue
             if record.completed_ms >= transition[1]:
                 cohort.append(record)
-            elif record.completed_ms >= transition[0] and record.status in {"failed", "timeout"} and source_proves_overlap(record):
+            elif (record.completed_ms >= transition[0]
+                  and request_outcome(record) in {*states.REQUEST_OUTCOME_ERRORS, "budget_exhausted"}
+                  and source_proves_overlap(record)):
                 cohort.append(record)
     continuity_bad, continuity_missing, continuity_timing = _request_outcome(cohort, limits, evidence, settings.min_overlap_samples, strict_errors=True)
     continuity_missing = [*shared, *continuity_missing]
@@ -435,6 +435,17 @@ def evaluate_scale_down(settings: ScaleDownConfig, evidence: ScaleDownEvidence,
     capacity.summary = (f"Drain-window requests: {drain_window.status}; post-exit requests: {post_window.status}. "
                         + capacity.summary)
     results = {"continuity": continuity, "drain": backend, "capacity": capacity}
+    if local_failure:
+        for result in results.values():
+            if result.status == "pass":
+                result.status, result.summary = "inconclusive", local_failure
+            if result.status != "fail":
+                result.limitations.append(local_failure)
+        for window in capacity.metrics["windows"].values():
+            if window["status"] == "pass":
+                window.update(status="inconclusive", summary=local_failure)
+            if window["status"] != "fail":
+                window["limitations"].append(local_failure)
     status = "fail" if any(r.status == "fail" for r in results.values()) else "inconclusive" if any(r.status == "inconclusive" for r in results.values()) else "pass"
     return CheckResult(id="scale_down", target=settings.target, title="Scale-down continuity", status=status,
                        summary=f"Continuity: {continuity.status}; drain: {backend.status}; capacity: {capacity.status}.",
@@ -459,8 +470,9 @@ class ScaleDownController:
                              phase=self.phase, acknowledgment=self._ack))
 
     def set_phase(self, phase):
-        if phase not in {"baseline", "waiting_for_output", "armed", "observing", "post_removal", "finalizing", "finished"}:
+        if phase not in states.SCALE_DOWN_PHASES:
             raise ValueError("Unknown scale-down phase")
+        states.check_scale_down_transition(self.phase, phase)
         self.phase = phase
         if self.on_change:
             self.on_change(self.status())
@@ -469,7 +481,7 @@ class ScaleDownController:
         from copy import deepcopy
         from pydantic import ValidationError
         from .models import ScaleDownMarker
-        received = max(0, (time.monotonic() - self.run_start) * 1000)
+        received = max(0, (clock.monotonic() - self.run_start) * 1000)
         ack = dict(accepted=False, event_id=None, reason=None, received_ms=received,
                    accepted_ms=None, marker=None)
         try:
@@ -477,7 +489,7 @@ class ScaleDownController:
         except (ValidationError, TypeError, ValueError):
             return {**ack, "reason": "Invalid scale-down marker."}
         ack.update(event_id=marker["event_id"], marker=marker)
-        if self.stop.is_set() or self.phase in {"finalizing", "finished"}:
+        if self.stop.is_set() or self.phase in states.SCALE_DOWN_CLOSING_PHASES:
             ack["reason"] = "The scenario is stopping or finished."
         elif marker["nonce"] != self.nonce or marker["target"] != self.target:
             ack["reason"] = "Marker does not identify this active scenario."
@@ -488,7 +500,7 @@ class ScaleDownController:
         elif self.phase != "armed":
             ack["reason"] = "The scenario is not armed."
         else:
-            ack.update(accepted=True, accepted_ms=max(received, (time.monotonic()-self.run_start)*1000))
+            ack.update(accepted=True, accepted_ms=max(received, (clock.monotonic()-self.run_start)*1000))
             self._ack = deepcopy(ack)
             self.set_phase("observing")
         return deepcopy(ack)
@@ -497,10 +509,10 @@ class ScaleDownController:
 def ingest_deployment(run, target, evidence):
     """Consume append-only collector histories once, without another poller."""
     observation = run.observations[target]
-    states = getattr(run, "scale_down_ingestion", None)
-    if states is None:
-        states = run.scale_down_ingestion = {}
-    state = states.setdefault(target, {"payloads": set(), "deployment_history": 0,
+    ingestion = getattr(run, "scale_down_ingestion", None)
+    if ingestion is None:
+        ingestion = run.scale_down_ingestion = {}
+    state = ingestion.setdefault(target, {"payloads": set(), "deployment_history": 0,
                                       "scale_down_deployment_history": 0})
     rows = [observation.get("deployment")]
     for name in ("deployment_history", "scale_down_deployment_history"):
@@ -576,7 +588,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
     stage = None
     sending_done = False
     published_snapshots = 0
-    begin = time.monotonic()
+    begin = clock.monotonic()
     deadline = min(run.deadline, begin + settings.max_duration_seconds)
     arm_deadline = min(deadline, begin + settings.baseline_timeout_seconds)
 
@@ -586,7 +598,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         health = getattr(run, "timing_health", None)
         if health is not None:
             if status["phase"] == "finished":
-                health.sample(time.monotonic())
+                health.sample(clock.monotonic())
             evidence.timing_health = health.snapshot()
             evidence.timing_threshold_ms = threshold([record for record in run.records if record.target == target.name])
         ack = status["acknowledgment"]
@@ -643,7 +655,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         publish()
         baseline = []
         for _ in range(settings.min_baseline_samples):
-            if reason() or time.monotonic() >= arm_deadline:
+            if reason() or clock.monotonic() >= arm_deadline:
                 break
             record = await run.request(target, client, request_spec(followup_fixture, "baseline"),
                                        deadline_override=arm_deadline, lifecycle_observer=observer("baseline"))
@@ -658,7 +670,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         for _ in range(settings.long_cohort_size):
             tasks.append(asyncio.create_task(run.request(target, client, request_spec(long_fixture, "long"),
                 lifecycle_observer=observer("long"))))
-        traffic = TrafficConfig(duration_seconds=max(.001, begin + settings.max_sending_seconds-time.monotonic()),
+        traffic = TrafficConfig(duration_seconds=max(.001, begin + settings.max_sending_seconds-clock.monotonic()),
             rates=[settings.requests_per_second], max_in_flight=min(settings.concurrency, run.slots.maxsize)-settings.long_cohort_size,
             drain_timeout_seconds=settings.completion_seconds)
 
@@ -672,18 +684,18 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
                 evidence.dropped_post_requests += 1
 
         stage = asyncio.create_task(run_stage(traffic=traffic, rate_rps=settings.requests_per_second,
-            stage_index=0, fixtures={}, execute=send,
+            stage_index=0, execute=send,
             reserve_offer=lambda: not sending_done and run.reserve_offer(target.name),
             try_acquire=run.try_acquire_slot, release=run.release_slot,
-            stop_reason=lambda: None if reason() == "maximum request budget reached" else reason(),
-            deadline=deadline, limits=run.config.limits,
+            stop_reason=lambda: None if reason() == states.STOP_REQUEST_BUDGET else reason(),
+            deadline=deadline,
             spec_factory=lambda index: request_spec(followup_fixture, "followup"),
             check_id="scale_down", scenario="scale_down_followup", run_start=run.start,
-            return_evidence=True, on_drop=dropped,
+            on_drop=dropped,
             schedule_observations=observation.setdefault("schedule_transitions", [])))
-        while time.monotonic() < arm_deadline and not reason():
+        while clock.monotonic() < arm_deadline and not reason():
             if len(active_answers) >= settings.min_overlap_samples:
-                evidence.armed_ms = (time.monotonic()-run.start)*1000
+                evidence.armed_ms = (clock.monotonic()-run.start)*1000
                 control.set_phase("armed")
                 break
             if all(task.done() for task in tasks):
@@ -692,15 +704,15 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         if control.phase != "armed" and control.phase != "observing":
             evidence.limitations.append("No sufficient active long-answer cohort before the arming deadline.")
             return
-        event_deadline = min(deadline, time.monotonic()+settings.event_timeout_seconds)
-        while time.monotonic() < event_deadline and not reason() and evidence.marker is None:
+        event_deadline = min(deadline, clock.monotonic()+settings.event_timeout_seconds)
+        while clock.monotonic() < event_deadline and not reason() and evidence.marker is None:
             await pause()
         if evidence.marker is None:
             evidence.limitations.append("No accepted external removal marker before the event deadline.")
             return
-        removal_deadline = min(deadline, time.monotonic()+settings.grace_seconds)
+        removal_deadline = min(deadline, clock.monotonic()+settings.grace_seconds)
         checked_snapshots = -1
-        while time.monotonic() < removal_deadline and not reason():
+        while clock.monotonic() < removal_deadline and not reason():
             await pause()
             if len(evidence.snapshots) == checked_snapshots:
                 continue
@@ -711,12 +723,12 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
                        and event.sequence > initial and (evidence.marker.replica_id is None
                        or event.replica_id == evidence.marker.replica_id)]
             if len(removed) == 1 and not history.conflicts and _bracket(removed[0], history):
-                evidence.post_started_ms = (time.monotonic()-run.start)*1000
+                evidence.post_started_ms = (clock.monotonic()-run.start)*1000
                 control.set_phase("post_removal")
-                post_deadline = min(deadline, time.monotonic()+settings.post_seconds)
-                while time.monotonic() < post_deadline and not reason():
+                post_deadline = min(deadline, clock.monotonic()+settings.post_seconds)
+                while clock.monotonic() < post_deadline and not reason():
                     await pause()
-                evidence.post_ended_ms = (time.monotonic()-run.start)*1000
+                evidence.post_ended_ms = (clock.monotonic()-run.start)*1000
                 break
         if evidence.post_started_ms is None:
             evidence.limitations.append("Replica termination was not confirmed within the observation allowance.")
@@ -726,10 +738,10 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         control.set_phase("finalizing")
         pending = [*tasks, *([stage] if stage else [])]
         try:
-            finish = min(deadline, time.monotonic()+settings.completion_seconds)
-            while any(not task.done() for task in pending) and time.monotonic() < finish:
+            finish = min(deadline, clock.monotonic()+settings.completion_seconds)
+            while any(not task.done() for task in pending) and clock.monotonic() < finish:
                 stop_reason = reason()
-                if stop_reason and stop_reason != "maximum request budget reached":
+                if stop_reason and stop_reason != states.STOP_REQUEST_BUDGET:
                     break
                 await pause()
         finally:
@@ -738,21 +750,25 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
                     task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-            # Completion can fall between collector polls. Give the same live
-            # sampler one final observation within the existing cleanup window.
+            # A response arriving after client completion may have been captured
+            # earlier. Wait for this sampler to start a new collection after the
+            # client join, within the same cleanup window.
+            clients_completed_ms = (clock.monotonic()-run.start)*1000
             history = observation.get("scale_down_deployment_history", [])
             collected = len(history)
             while (target.deployment.collector_url and collector_task is not None
-                   and not collector_task.done() and time.monotonic() < finish
+                   and not collector_task.done() and clock.monotonic() < finish
                    and not observation["serving_telemetry"].get("sample_limit_reached")
-                   and collected < min(run.config.metrics_max_samples, MAX_SCALE_DOWN_SNAPSHOTS)
-                   and len(observation.get("scale_down_deployment_history", [])) == collected):
+                   and len(history) < min(run.config.metrics_max_samples, MAX_SCALE_DOWN_SNAPSHOTS)
+                   and not any((row.get("scale_down_lifecycle") or {}).get("collected_start_ms", -math.inf)
+                               >= clients_completed_ms for row in history[collected:])):
                 stop_reason = reason()
-                if stop_reason and stop_reason != "maximum request budget reached":
+                if stop_reason and stop_reason != states.STOP_REQUEST_BUDGET:
                     break
                 await pause()
             ingest_deployment(run, target.name, evidence)
-            if any(record.status == "cancelled" and record.id in evidence.long_request_ids for record in run.records):
+            if any(request_outcome(record) in {"cancelled", "intentional_stop"}
+                   and record.id in evidence.long_request_ids for record in run.records):
                 evidence.limitations.append("The client completion allowance or a run limit interrupted active work.")
             control.set_phase("finished")
 

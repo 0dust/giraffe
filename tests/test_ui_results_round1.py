@@ -15,8 +15,8 @@ def test_hashchange_after_tab_navigation_does_not_steal_focus():
 def test_user_stop_uses_exact_reason_and_authoritative_finished_count():
     run_render_checks(r"""
 const value=report([check('generation','inconclusive')],{overall:'inconclusive',abort_reason:'cancelled by user',requests:[{status:'completed'}]});
-const html=detail(value,{progress:{completed:16},request_plan:{planned_total:20}});
-assert.match(html,/16 of 20 planned requests finished/);
+const html=detail(value,{progress:{completed:16,request_counts:requestCounts({sent:16,budget_counted:16})},request_plan:{planned_total:20}});
+assert.match(html,/16 of 20 planned requests counted/);
 for(const reason of ['User queue exhausted','Not cancelled by user','cancelled by user: memory limit'])assert.equal(userStopped({...value,abort_reason:reason}),false);
 assert.equal(userStopped({...value,abort_reason:'Cancelled by user'}),true);
 state.detail={id:'old',state:'cancelled'};assert.equal(userStopped({...value,abort_reason:null}),false);
@@ -34,8 +34,8 @@ assert.match(html,/\. Set limits.latency_ms/);assert.doesNotMatch(html,/\. set l
 
 def test_live_progress_falls_back_without_unknown_and_uses_bootstrap_plan():
     run_render_checks(r"""
-state.detail={id:'live',state:'running',config:{targets:[],max_requests:50},progress:{completed:3,elapsed_seconds:2},events:[]};
-renderLive();assert.match($('#main').textContent,/3 requests finished · 2s · limit 50/);assert.doesNotMatch($('#main').textContent,/of unknown/);
+state.detail={id:'live',state:'running',config:{targets:[],max_requests:50},progress:{completed:3,request_counts:requestCounts({sent:3,budget_counted:3}),elapsed_seconds:2},events:[]};
+renderLive();assert.match($('#main').textContent,/3 requests counted · 2s · limit 50/);assert.doesNotMatch($('#main').textContent,/of unknown/);
 state.bootstrap.config=state.detail.config;state.bootstrap.request_plan={planned_total:12};renderLive();assert.match($('#main').textContent,/3 of ~12 planned requests/);
 """, dom=True)
 
@@ -101,8 +101,8 @@ def test_baseline_groups_condition_rows_discloses_noise_and_links_to_section():
 def test_live_plan_fetch_retries_after_returning_to_same_run():
     run_render_checks(r"""
 (async()=>{
- fetch=()=>{};clearPoll=schedulePoll=updateNav=loadPerformance=()=>{};const pending=[];
- const live={id:'A',state:'running',config:{checks:['access'],targets:[],max_requests:100},progress:{completed:3},events:[]};
+ fetch=()=>{};clearPoll=schedulePoll=updateNav=()=>{};const pending=[];
+ const live={id:'A',state:'running',config:{checks:['access'],targets:[],max_requests:100},progress:{completed:4,request_counts:requestCounts({sent:3,budget_counted:3})},events:[]};
  api=async(path,options)=>{
   if(path==='/api/config/plan'){assert.equal(options.method,'POST');assert.equal(JSON.parse(options.body).max_requests,100);return new Promise(resolve=>pending.push(resolve));}
   return path==='/api/runs/A'?structuredClone(live):{id:'B',state:'completed',report:report([check('access','pass')])};
@@ -123,6 +123,6 @@ const value=report([check('access','pass')],{baseline:{run_id:'before-upgrade',t
 const hero=detail(value);assert.match(hero,/vs baseline before-upgrade: 94 measurements · 30 with warnings/);
 const html=renderComparison(value);assert.equal((html.match(/data-comparison-group=/g)||[]).length,1);assert.equal((html.match(/data-metric=/g)||[]).length,94);
 assert.equal((html.match(/Median · No material regression/g)||[]).length,64);assert.equal((html.match(/Median · Warning/g)||[]).length,30);assert.match(html,/No eligible samples/);
-state.comparisonFilter='with_warnings';const filtered=renderComparison(value);assert.equal((filtered.match(/data-metric=/g)||[]).length,30);
+runViewState.comparisonFilter='with_warnings';const filtered=renderComparison(value);assert.equal((filtered.match(/data-metric=/g)||[]).length,30);
 assert.equal((html.match(/Why this warning\?/g)||[]).length,30);assert.doesNotMatch(html,/No material worsening detected in these samples\.|Entry \d/);
 """)

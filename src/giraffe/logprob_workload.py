@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from itertools import combinations
 
+from giraffe import clock
 from giraffe.logprobs import compare_samples, comparison_status
 from giraffe.overlap import NEEDS_STREAM, evidenced_overlap, peak_evidenced_concurrency, scheduling_delay_windows
 
@@ -25,7 +25,7 @@ async def refill(run, target, client, specs, count, level, *, end=None, conditio
 
     def tick():
         nonlocal area, last, begin
-        now = time.monotonic()
+        now = clock.monotonic()
         if last is not None:
             area += len(active) * (now - last)
         else:
@@ -34,7 +34,7 @@ async def refill(run, target, client, specs, count, level, *, end=None, conditio
 
     async def worker():
         nonlocal issued
-        while issued < count and run.allowed(target.name) and (end is None or time.monotonic() < end):
+        while issued < count and run.allowed(target.name) and (end is None or clock.monotonic() < end):
             index = issued
             issued += 1
             request = specs[index % len(specs)].model_copy(deep=True)
@@ -53,7 +53,7 @@ async def refill(run, target, client, specs, count, level, *, end=None, conditio
                     record = await run.request(target, client, request, on_start=started)
                 else:
                     async with run.slot(False, end) as admitted:
-                        if not admitted or time.monotonic() >= end:
+                        if not admitted or clock.monotonic() >= end:
                             break
                         record = await run.request(target, client, request, on_start=started,
                                                    slot_reserved=True)
@@ -79,7 +79,7 @@ async def refill(run, target, client, specs, count, level, *, end=None, conditio
         if condition_plan and specs:
             run.finish_condition(target.name, specs[0].scenario, specs[0].workload,
                 run.condition_reason(target.name, "sending window ended")
-                if end is not None and time.monotonic() >= end and len(records) < count else None)
+                if end is not None and clock.monotonic() >= end and len(records) < count else None)
     average = area / (last - begin) if begin is not None and last > begin else 0
     delays = scheduling_delay_windows(run)
     peak = peak_evidenced_concurrency(records, delays)
@@ -115,11 +115,35 @@ def logprob_fixtures(config, fixtures):
     return result
 
 
+def logprob_requests(config, templates, shape, level, phase, repeat):
+    """Build the final request batch sent for one logprob round."""
+    from giraffe.workloads import consistency_options
+
+    settings = config.consistency
+    options = settings.logprobs
+    width = corpus_width(settings)
+    requests = []
+    for slot in range(width):
+        request = templates[shape].model_copy(deep=True)
+        request.fixture_id = f'logprob_{shape}_{slot}'
+        request.scenario = f'consistency_c{level}_{shape}'
+        request.check_ids = ['consistency']
+        request.stream = options.response_mode == 'stream'
+        request.options = consistency_options(config, request.options)
+        request.options.update(logprobs=True, top_logprobs=options.top_logprobs)
+        request.workload = {'level': level, 'input_bucket': shape, 'equality': settings.equality,
+                           'temperature': (config.request_options | request.options).get('temperature'),
+                           'seed': settings.seed, 'logprobs': True, 'top_logprobs': options.top_logprobs,
+                           'phase': phase, 'round': repeat, 'corpus_index': slot,
+                           'corpus_size': width, 'response_mode': options.response_mode,
+                           'option_support': 'requested; runtime enforcement unverified'}
+        requests.append(request)
+    return requests
+
+
 async def run_logprob_consistency(run, target, client, fixtures):
     from giraffe.fixtures import builtin_fixtures
     from giraffe.runner import _check_config
-    from giraffe.workloads import consistency_options
-
     config = _check_config(run.config, "consistency")
     settings = config.consistency
     options = settings.logprobs
@@ -133,26 +157,12 @@ async def run_logprob_consistency(run, target, client, fixtures):
     try:
         for shape in settings.shapes:
             for level in dict.fromkeys([1, *settings.levels]):
-                scenario = f'consistency_c{level}_{shape}'
                 for phase, rounds in [('priming', options.priming_rounds), ('measured', settings.repetitions)]:
                     for repeat in range(rounds):
                         if not run.allowed(target.name):
                             run.unfinished[target.name].add('consistency')
                             return
-                        specs = []
-                        for slot in range(width):
-                            spec = templates[shape].model_copy(deep=True)
-                            spec.fixture_id = f'logprob_{shape}_{slot}'
-                            spec.scenario, spec.check_ids, spec.stream = scenario, ['consistency'], options.response_mode == 'stream'
-                            spec.options = consistency_options(config, spec.options)
-                            spec.options.update(logprobs=True, top_logprobs=options.top_logprobs)
-                            spec.workload = {'level': level, 'input_bucket': shape, 'equality': settings.equality,
-                                             'temperature': (config.request_options | spec.options).get('temperature'), 'seed': settings.seed,
-                                             'logprobs': True, 'top_logprobs': options.top_logprobs,
-                                             'phase': phase, 'round': repeat, 'corpus_index': slot,
-                                             'corpus_size': width, 'response_mode': options.response_mode,
-                                             'option_support': 'requested; runtime enforcement unverified'}
-                            specs.append(spec)
+                        specs = logprob_requests(config, templates, shape, level, phase, repeat)
                         await refill(run, target, client, specs, width, level, condition_plan=False)
     finally:
         for shape in settings.shapes:

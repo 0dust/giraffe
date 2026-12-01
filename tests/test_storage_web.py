@@ -107,7 +107,9 @@ def test_disk_full_export_sets_error_and_saves_summary(tmp_path, monkeypatch, su
         assert response.status_code == 202
         identifier = response.json()["id"]
         detail = completed(client, identifier)
-        assert detail["state"] == "error"
+        # F14: the journal survives the failed export, so the run stays recoverable.
+        assert detail["state"] == "interrupted" and detail["recoverable"] is True
+        assert (tmp_path / identifier / "evidence.jsonl").is_file()
         assert detail["report"] is None
         assert "disk full" in detail["error"]
         assert "1 requests" in detail["error"]
@@ -117,7 +119,7 @@ def test_disk_full_export_sets_error_and_saves_summary(tmp_path, monkeypatch, su
     else:
         summary = json.loads((tmp_path / identifier / "summary.json").read_text())
         assert summary["overall"] == "pass"  # Recorded result survives, run state stays error.
-        assert summary["request_count"] == 1
+        assert summary["request_counts"]["sent"] == 1
         (tmp_path / identifier / ".web.json").unlink()
         with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
             detail = client.get(f"/api/runs/{identifier}").json()
@@ -148,9 +150,12 @@ def test_export_error_takes_priority_over_partial_report_that_cannot_be_removed(
     with TestClient(create_app(tmp_path, min_free_disk=0), base_url="http://127.0.0.1:8787") as client:
         identifier = client.post("/api/runs", json={"config": config()}).json()["id"]
         detail = completed(client, identifier)
-        assert detail["state"] == "error"
-        assert detail["report"] is None
-        assert detail["summary"]["overall"] == "pass"
+        # A valid report.json outranks the stale summary.json (#3), as derivation does;
+        # the export error stays visible and every surface agrees (I1).
+        assert detail["state"] == "error" and "could not be saved" in detail["error"]
+        assert detail["report"] is not None and detail["summary"] is None
+        row = next(row for row in client.get("/api/runs").json()["runs"] if row["id"] == identifier)
+        assert (row["state"], row["error"]) == (detail["state"], detail["error"])
 
 
 def test_web_startup_preserves_cleanup_protection_of_live_cli_writer(tmp_path):
@@ -171,7 +176,7 @@ def test_web_startup_preserves_cleanup_protection_of_live_cli_writer(tmp_path):
 def test_restart_recovers_complete_report_even_if_metadata_disk_is_readonly(tmp_path, monkeypatch):
     saved(tmp_path, "partial")
     marker = tmp_path / "partial" / ".web.json"
-    marker.write_text(json.dumps({"state": "running", "owner_pid": 123456789}))
+    marker.write_text(json.dumps({"id": "partial", "state": "running", "owner_pid": 123456789}))
     os.utime(marker, (1, 1))
 
     def readonly(*args, **kwargs):

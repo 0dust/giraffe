@@ -7,7 +7,7 @@ import pytest
 
 from giraffe.load_test import test_points as load_points
 from giraffe.models import CheckResult, RequestRecord
-from giraffe.reporting import _render, compare_baseline
+from giraffe.reporting import compare_baseline
 from tests.test_concurrent_load import configuration
 from tests.test_web import report as empty_report
 
@@ -26,7 +26,6 @@ def test_correctness_baseline_ignores_unselected_load_without_cohorts(request_so
     values = {
         "targets": current.manifest["config"]["targets"], "checks": ["correctness"],
         "request_source": request_source, "limits": {"regression_percent": 1_000_000},
-        "test_options": {"capacity": {"limits": {"latency_ms": None}}},
     }
     if request_source == "request_pack":
         values["request_pack"] = {"version": 1, "cases": [{
@@ -68,7 +67,7 @@ def arrival_report(shapes=("short_short",), *, concurrent=False, count=None):
     })
     report = empty_report(config)
     report.manifest.update(timing_measurement_version=2,
-        fixture_pack={"version": "1", "builtin_sha256": "fixed", "workload_fixture_sha256": "fixed"},
+        fixture_pack={"version": "1", "builtin_sha256": "fixed", "workload_fixture_sha256": "a" * 64},
         effective_checks={"load": config.load_test.model_dump()}, effective_traffic=None,
         load_shape={}, run_location={})
     report.requests = []
@@ -119,7 +118,6 @@ def test_losing_accepted_rate_fails_baseline_without_bootstrap_sample_minimum():
     assert comparison["current_highest_accepted"][0]["value"] == 10
     assert [row["status"] for row in comparison["points"]] == ["pass", "fail"]
     assert next(check for check in compared.checks if check.id == "baseline").evidence_ids == point["request_ids"]
-    assert "previously acceptable tested load now fails" in _render(compared)
 
 
 def test_load_acceptance_qualifies_only_the_point_with_changed_stream_options():
@@ -135,9 +133,13 @@ def test_load_acceptance_qualifies_only_the_point_with_changed_stream_options():
             record.requested_stream_logprobs = False
             record.arrival_elapsed_ms = 130
 
-    target = compare_baseline(current, baseline).baseline["targets"][0]
+    compared = compare_baseline(current, baseline).baseline
+    target = compared["targets"][0]
     assert not target["reasons"] and target["status"] == "inconclusive"
     assert [row["acceptance_change"] for row in target["load_test"]["points"]] == ["unchanged_accepted", "work_changed"]
+    # The changed 50 req/s work carries no reason prose but still bounds the verdict.
+    assert target["reason_details"] == []
+    assert target["comparability"] == compared["comparability"] == "not_comparable"
     latency_rows = {row["load_point"]["rate"]: row for row in target["comparisons"] if row["metric"] == "latency_ms"}
     assert latency_rows[10]["status"] == "pass"
     assert latency_rows[50]["status"] == "inconclusive"
@@ -164,7 +166,7 @@ def test_browser_load_acceptance_preserves_loss_or_missing_evidence_under_filter
 const value=VALUE,missing=MISSING;
 state.detail={report:value};
 for(const filter of ['all','with_warnings','without_warnings']){
-  state.comparisonFilter=filter;state.comparisonCheck='correctness';
+  runViewState.comparisonFilter=filter;runViewState.comparisonCheck='correctness';
   const html=renderComparison(value);
   assert.match(html,/id="results-load-acceptance"/);
   assert.match(html,/Tested load acceptance/);
@@ -767,9 +769,8 @@ def test_arrival_false_concurrency_flag_does_not_qualify_delivered_timing():
     assert not any(warning['code'] == 'load_not_delivered' for row in rows for warning in row['warnings'])
 
 
-@pytest.mark.parametrize('renderer', ['export', 'browser'])
-def test_preserved_metric_failure_displays_verdict_and_delivery_warning(renderer):
-    from giraffe.reporting import _baseline_table_html
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_preserved_metric_failure_displays_verdict_and_delivery_warning():
     from tests.test_ux_results import run_render_checks
 
     old, current = concurrent_report(), concurrent_report()
@@ -780,12 +781,7 @@ def test_preserved_metric_failure_displays_verdict_and_delivery_warning(renderer
     target = compare_baseline(current, old).baseline['targets'][0]
     row = next(row for row in target['comparisons'] if row['metric'] == 'latency_ms' and row['load_point']['level'] == 4)
     assert row['status'] == 'fail' and row['observed_change'] == 900
-    if renderer == 'export':
-        html = _baseline_table_html({'targets': [{'comparisons': [row], 'observed_outputs': []}]})
-        assert '>Worse</strong>' in html
-        assert row['warnings'][0]['message'] in html
-    else:
-        run_render_checks('const row=' + json.dumps(row) + ";" + r'''
+    run_render_checks('const row=' + json.dumps(row) + ";" + r'''
 const html=comparisonTable([row]);
 assert.match(html,/Regression detected/);
 assert(html.includes(row.warnings[0].message));
@@ -833,11 +829,10 @@ def test_native_stream_evidence_qualification_controls_gain_or_loss(mode, peak, 
     assert 'at most' not in row['reason']
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 @pytest.mark.parametrize('status', ['fail', 'pass', 'inconclusive'])
-@pytest.mark.parametrize('renderer', ['export', 'browser'])
-def test_historical_load_comparison_renders_recorded_status(status, renderer):
+def test_historical_load_comparison_renders_recorded_status(status):
     from giraffe.models import RunReport
-    from giraffe.reporting import _load_baseline_html
     from tests.test_ux_results import run_render_checks
 
     old, current = arrival_report(), arrival_report()
@@ -851,12 +846,7 @@ def test_historical_load_comparison_renders_recorded_status(status, renderer):
     row = target['load_test']['points'][1]
     assert row['status'] == status
     expected = 'Recorded: ' + status.capitalize()
-    if renderer == 'export':
-        html = _load_baseline_html(target)
-        assert expected in html and row['reason'] in html
-        assert 'Newly accepted' not in html and 'Still accepted' not in html
-    else:
-        run_render_checks('const target=' + json.dumps(target) + ';const expected=' + json.dumps(expected) + ';' + r'''
+    run_render_checks('const target=' + json.dumps(target) + ';const expected=' + json.dumps(expected) + ';' + r'''
 const html=renderLoadAcceptance([target]);
 assert(html.includes(expected));
 assert(html.includes(target.load_test.points[1].reason));
@@ -924,8 +914,9 @@ def test_missing_calibration_metadata_differs_from_present_null(field):
 @pytest.mark.parametrize("limited_side, before, after, verdict", [
     ("baseline", "Fail", "Pass", "Better"), ("current", "Pass", "Fail", "Worse"),
 ])
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_html_load_acceptance_uses_qualified_outcomes_not_raw_point_status(limited_side, before, after, verdict):
-    from giraffe.reporting import _baseline_table_html
+    from tests.test_ux_results import run_render_checks
 
     old, current = concurrent_report(), concurrent_report()
     run = old if limited_side == "baseline" else current
@@ -935,7 +926,11 @@ def test_html_load_acceptance_uses_qualified_outcomes_not_raw_point_status(limit
     row = target['load_test']['points'][1]
     assert row[limited_side]['status'] == 'inconclusive'
     assert row[limited_side + '_acceptance'] == 'fail'
-    html = _baseline_table_html({'targets': [{'target': 'local', 'load_test': {'points': [row]}}]})
-    assert f'<td>{before}</td><td>{after}</td>' in html
-    assert f'>{verdict}</strong>' in html
-    assert 'streamed output evidenced peak overlap of 1 against 4' in html
+    # The change follows the qualified acceptance (fail), not the raw point status (inconclusive).
+    change = {'Better': 'Newly accepted', 'Worse': 'Lost'}[verdict]
+    run_render_checks('const target=' + json.dumps({'target': 'local', 'load_test': {'points': [row]}}) + ';const change='
+                      + json.dumps(change) + ';' + r'''
+const html=renderLoadAcceptance([target]);
+assert(html.includes(`>${change}<`),html);
+assert(html.includes('streamed output evidenced peak overlap of 1 against 4'),html);
+''')

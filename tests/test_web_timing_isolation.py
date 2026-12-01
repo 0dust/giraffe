@@ -121,7 +121,7 @@ async def test_two_polling_clients_do_not_delay_real_run_loop(tmp_path, monkeypa
             "output_tokens": 32, "completion_tokens": 32,
             "output": "answer " * 128, "output_chars": 896,
         }) for index in range(1024 if large_report == "band" else 4096)]
-        path, _ = write_report(saved, tmp_path / saved.run_id)
+        path = write_report(saved, tmp_path / saved.run_id)
         if large_report == "band":
             assert 1024**2 < path.stat().st_size < 4 * 1024**2
         performance_threads.clear()  # Fixture construction is outside the web app.

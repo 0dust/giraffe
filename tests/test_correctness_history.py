@@ -225,9 +225,11 @@ assert.equal(state.datasetTry.fixture_id,'question');
 def test_failed_answer_deep_link_opens_request_after_run_load_and_same_run_navigation():
     from tests.test_ui_navigation import run_browser_script
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`(async()=>{
-let opened=[];openRequest=async id=>opened.push(id);
+let opened=[];runViewData.loadRequest=id=>{opened.push(id);return Promise.reject(Error('not loaded in this test'));};
+nodes['#request-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},close(){this.open=false;}};
+const loadDetail=api;api=async(...args)=>{const value=await loadDetail(...args);if(value?.report)Object.assign(value.report,{requests_compact:true,requests:[{id:'bad/id'},{id:'second'}]});return value;};
 assert.equal(reportRoute('#runs/previous/results/load-acceptance').section,'load-acceptance');
 assert.equal(reportRoute('#runs/previous/results/unknown-section'),null);
 assert.equal(reportRoute('#runs/previous/requests/%ZZ'),null);
@@ -354,11 +356,16 @@ state.jsonDraft='unapplied';configChanged();cleared();current();visible();
 state.requestPreview.plan={...plan,arrival_history:[],correctness_history:[{status:'unknown'}]};renderRequestPreview();cleared();
 current();visible();assert.equal(JSON.stringify(state.config),original);
 const dialog=document.createElement('dialog');dialog.setAttribute('id','dataset-dialog');document.body.insertBefore(dialog,null);
+const form=$('#new-run-form'),endpoint=form.elements.url;
+endpoint.value='http://latest-endpoint/v1';form.elements.name.value='latest-local';form.elements.model.value='latest-model';form.elements.request_timeout_seconds.value='77';
 const beforeTry=JSON.stringify(readForm().config);
 (async()=>{
 await listeners.click({target:$('#setup-history .notice button')});
 assert(dialog.open);assert.equal($('#dataset-try-form').elements.try_target.value,'second');
 assert.equal(state.datasetTry.fixture_id,'question');assert.equal(JSON.stringify(state.config),beforeTry);
+assert.equal(state.config.targets[0].name,'latest-local');assert.equal(state.config.targets[0].url,'http://latest-endpoint/v1');assert.equal(state.config.request_timeout_seconds,77);
+assert($('#dataset-try-form').querySelector('option[value="latest-local"]'));assert.equal($('#dataset-try-form').querySelector('option[value="local"]'),null);
+assert($('#dataset-try-form').textContent.includes('latest-model'));assert.equal($('#new-run-form').elements.url,endpoint);
 })()
 ''', dom=True, timeout_seconds=60)
 
@@ -367,11 +374,14 @@ def test_failed_answer_deep_link_survives_initial_app_routing():
     from tests.test_ui_navigation import run_browser_script
 
     run_browser_script(r"""
-const page=browser(undefined,'#runs/previous%2Frun/requests/bad%2Fid');
-await page.run(`let opened=[];openRequest=async id=>opened.push(id);init()`);
+const page=await browser(undefined,'#runs/previous%2Frun/requests/bad%2Fid');
+await page.run(`globalThis.opened=[];runViewData.loadRequest=id=>{opened.push(id);return Promise.reject(Error('not loaded in this test'));};
+nodes['#request-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},close(){this.open=false;}};
+const loadDetail=api;api=async(...args)=>{const value=await loadDetail(...args);if(value?.report)Object.assign(value.report,{requests_compact:true,requests:[{id:'bad/id'}]});return value;};
+init()`);
 await page.run(`
 assert.equal(location.hash,'#runs/previous%2Frun/requests/bad%2Fid');
 assert.equal(state.detail.id,'previous/run');assert.equal(opened[0],'bad/id');
-assert.equal(reportView.tab,'results');
+assert.equal(runViewState.reportView.tab,'results');
 `);
 """)

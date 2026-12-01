@@ -1,0 +1,38 @@
+"""Number, duration and text-width rules shared by every text surface.
+
+``number`` and ``elapsed`` port ``number`` and ``elapsed`` in ``static/app.js``; a parity test keeps them in
+step. ``display_width`` and ``pad`` measure terminal columns rather than code points.
+"""
+from __future__ import annotations
+
+import unicodedata
+from decimal import ROUND_HALF_UP, Decimal
+
+
+def number(value: float | int | None, digits: int = 0) -> str:
+    """Grouped digits with at most ``digits`` decimals, as ``Number.toLocaleString`` renders them."""
+    if value is None:
+        return "—"
+    rounded = Decimal(str(value)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+    text = f"{rounded:,.{digits}f}"
+    return text.rstrip("0").rstrip(".") if digits else text
+
+
+def elapsed(seconds: float | None) -> str:
+    """``5.5s`` below a minute, then ``3m 1s``."""
+    if seconds is None:
+        return "—"
+    if seconds < 60:
+        return f"{number(seconds, 1)}s"
+    return f"{int(seconds // 60)}m {int(seconds % 60)}s"
+
+
+def display_width(text: str) -> int:
+    """Columns the text occupies: wide and fullwidth characters take two, combining marks none."""
+    return sum(0 if unicodedata.combining(char) or unicodedata.category(char) in {"Mn", "Me", "Cf"} else
+               2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1 for char in text)
+
+
+def pad(text: str, width: int) -> str:
+    """Left-align ``text`` in ``width`` columns."""
+    return text + " " * max(0, width - display_width(text))

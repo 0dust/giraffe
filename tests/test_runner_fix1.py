@@ -139,7 +139,7 @@ async def test_enclosing_timeout_raises_and_preserves_partial_report_for_existin
     assert events[-1]["event"] == "run_finished"
     # The existing report writer/loader works on the partial report carried by
     # the cancellation; timeout conversion must not throw that evidence away.
-    path, _ = write_report(partial, tmp_path)
+    path = write_report(partial, tmp_path)
     saved = RunReport.model_validate_json(path.read_text())
     assert saved.run_id == partial.run_id and saved.abort_reason == partial.abort_reason
     assert [record.status for record in saved.requests] == ["cancelled"]

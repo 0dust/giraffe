@@ -19,6 +19,34 @@ def config(**changes):
             {"name": "invalid", "identity": "denied", "expected": "deny"}]}, **changes)
 
 
+async def test_local_preparation_failure_is_retained_and_stops_access_probes(monkeypatch):
+    from giraffe.gateway_access import execute, result
+
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    monkeypatch.setenv("DENY_KEY", "deny-secret")
+    cfg = config(stop_after_errors=1)
+    state = _Run(cfg, None, None)
+    async with LLMClient(cfg.targets[0], cfg) as client:
+        def invalid_request(*args, **kwargs):
+            raise ValueError("invalid request inputs")
+
+        monkeypatch.setattr(client._client, "build_request", invalid_request)
+        await execute(state, cfg.targets[0], client)
+    assert state.errors == 1
+    assert state.stop_reason() == "error threshold reached"
+    assert len(state.records) == 1
+    record, = state.records
+    assert record.outcome == "not_dispatched"
+    assert state.attempted == state.budget_used == 0
+    check = result(state, cfg.targets[0])
+    assert check.status == "inconclusive"
+    assert check.summary.startswith("Access policy unverified:")
+    first, second = check.metrics["gateway_access"]["cases"]
+    assert first["reason"] == "request_not_dispatched"
+    assert first["request_id"] == record.id
+    assert second["reason"] == "run_stopped"
+
+
 @pytest.mark.parametrize("status,error_type,body,expected", [
     (401, "token_not_found_in_db", None, "pass"),
     (403, "key_model_access_denied", None, "pass"),
@@ -92,7 +120,6 @@ async def test_full_runner_keeps_policy_separate_and_preserves_exports(monkeypat
     from giraffe.runner import run_suite
     from giraffe.planning import request_plan
     from giraffe.reporting import reproduction_export, write_report, compare_baseline
-    from giraffe.cli import _print_result
     from giraffe.performance import build_performance
 
     monkeypatch.setenv("ALLOW_KEY", "sensitive-allow-value")
@@ -126,11 +153,11 @@ async def test_full_runner_keeps_policy_separate_and_preserves_exports(monkeypat
     assert exported["config"]["targets"][0]["test_identities"]["allowed"]["api_key_env"] == "ALLOW_KEY"
     assert exported["gateway_access"]["proxy"]["cases"][1]["observed"] == "deny"
     assert RunConfig.model_validate(exported["config"]).gateway_access == cfg.gateway_access
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    _print_result(report, json_path, html_path, tmp_path, {})
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, directory=tmp_path)
     cli = capsys.readouterr().out
     assert "expected deny, observed deny" in cli
-    assert "Declared access cases" in html_path.read_text()
     assert "sensitive-allow-value" not in cli and "sensitive-deny-value" not in cli
     for path in tmp_path.rglob("*"):
         if path.is_file():
@@ -162,8 +189,8 @@ async def test_full_runner_keeps_policy_separate_and_preserves_exports(monkeypat
     ("old_baseline", "inconclusive"),
     ("previous_denial_rules", "inconclusive"),
     ("previous_usage_rules", "inconclusive"),
-    ("legacy_source", "pass"),
-    ("changed_source", "inconclusive"),
+    ("missing_version", "inconclusive"),
+    ("changed_version", "inconclusive"),
     ("changed_endpoint", "inconclusive"),
     ("changed_proxy", "inconclusive"),
     ("irrelevant_fixture_change", "pass"),
@@ -197,10 +224,10 @@ async def test_baseline_compares_qualified_access_cases(monkeypatch, mode, expec
     elif mode == "previous_usage_rules":
         check = next(check for check in baseline.checks if check.id == "gateway_access")
         check.metrics["gateway_access"]["evidence_version"] = 3
-    elif mode == "legacy_source":
-        del baseline.manifest["gateway_access_source_sha256"]
-    elif mode == "changed_source":
-        baseline.manifest["gateway_access_source_sha256"] = "different-source"
+    elif mode == "missing_version":
+        del baseline.manifest["gateway_access_workload_version"]
+    elif mode == "changed_version":
+        baseline.manifest["gateway_access_workload_version"] = 2
     elif mode == "changed_endpoint":
         baseline.manifest["config"]["targets"][0]["url"] = "http://another-proxy/v1"
     elif mode == "changed_proxy":
@@ -225,8 +252,8 @@ async def test_baseline_compares_qualified_access_cases(monkeypatch, mode, expec
     if mode in {"old_baseline", "previous_denial_rules", "previous_usage_rules"}:
         assert all(row["status"] == "inconclusive" for row in rows.values())
         assert all("credential evidence is missing" in row["reason"] for row in rows.values())
-    if mode == "changed_source":
-        assert all(row["status"] == "inconclusive" and "source identity" in row["reason"] for row in rows.values())
+    if mode in {"missing_version", "changed_version"}:
+        assert all(row["status"] == "inconclusive" and "workload version" in row["reason"] for row in rows.values())
     if mode == "unexpected_access":
         failure = next(check for check in compared.checks if check.id == "baseline")
         assert failure.evidence_ids == rows["invalid"]["evidence_ids"]
@@ -298,3 +325,36 @@ def test_limits_and_example_are_valid():
             GatewayAccess.model_validate(changes)
     values = yaml.safe_load((Path(__file__).parents[1] / "examples/gateway-access.yaml").read_text())
     assert RunConfig.model_validate(values).checks == ["gateway_access"]
+
+
+@pytest.mark.parametrize("version", [True, 1.0, "1", None, 1], ids=["bool", "float", "string", "missing", "int"])
+@pytest.mark.parametrize("side", ["current", "baseline"])
+async def test_access_baseline_requires_integer_workload_versions_on_both_sides(monkeypatch, version, side):
+    from giraffe.reporting import compare_baseline
+    from giraffe.runner import run_suite
+
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    monkeypatch.setenv("DENY_KEY", "deny-secret")
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        if request.headers["authorization"] == "Bearer deny-secret":
+            return httpx.Response(401, json={"error": {"type": "token_not_found_in_db"}})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+    current = await run_suite(config())
+    baseline = current.model_copy(deep=True)
+    changed = current if side == "current" else baseline
+    if version is None:
+        changed.manifest.pop("gateway_access_workload_version")
+    else:
+        changed.manifest["gateway_access_workload_version"] = version
+    rows = compare_baseline(current, baseline).baseline["targets"][0]["comparisons"]
+    assert rows and all(row["check"] == "gateway_access" for row in rows)
+    expected = "pass" if type(version) is int else "inconclusive"
+    assert all(row["status"] == expected for row in rows)
+    if expected == "inconclusive":
+        assert all("workload version differs or is missing" in row["reason"] for row in rows)

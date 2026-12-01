@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from giraffe.cli import main
 from giraffe.models import RunConfig, RunReport
 from giraffe.reporting import (
-    _run_limits_workload_identity, _settings_reasons, compare_baseline, write_report,
+    _settings_reasons, compare_baseline, write_report,
 )
 from tests.test_reporting import baseline_check, make_report
 from tests.test_web import browser, finished
@@ -16,7 +16,7 @@ from tests.test_web import browser, finished
 
 VERSION_REASON = (
     "Baseline recorded configuration has an unsupported config_version; comparison requires "
-    "version 2 or an unversioned legacy configuration. Rerun the baseline run with a supported configuration."
+    "config_version 2. Rerun the baseline run with a supported configuration."
 )
 INVALID_REASON = (
     "Baseline recorded configuration is invalid; comparability is unknown. "
@@ -74,21 +74,13 @@ def test_supported_historical_configuration_remains_comparable(version):
     assert (current.model_dump_json(), baseline.model_dump_json()) == before
 
 
-@pytest.mark.parametrize("change", ["unsupported_version", "malformed_checks"])
-def test_invalid_saved_configuration_cannot_attest_a_workload_identity(change):
-    baseline = historical_report(1 if change == "unsupported_version" else 2)
-    if change == "malformed_checks":
-        baseline.manifest["config"]["checks"] = [{}]
-    before = baseline.model_dump_json()
-    assert _run_limits_workload_identity(baseline.manifest, revision="phase3") is None
-    assert baseline.model_dump_json() == before
 
 
 @pytest.mark.parametrize("version", [1, 3])
 def test_new_configuration_still_rejects_historical_unsupported_versions(version):
     with pytest.raises(ValidationError) as raised:
         RunConfig.model_validate(historical_report(version).manifest["config"])
-    assert any(error["loc"] == ("config_version",) for error in raised.value.errors())
+    assert any(error["ctx"]["fields"] == ["config_version"] for error in raised.value.errors())
 
 
 @pytest.mark.parametrize("version", [1, 3, 2, "unversioned"])
@@ -117,7 +109,7 @@ def test_cli_baseline_comparison_persists_completed_run(version, tmp_path, monke
     outcome = json.loads(captured.out)
     assert len(calls) == 1
     assert outcome["exit_code"] == expected
-    assert outcome["request_count"] == 8
+    assert outcome["request_counts"] is None
     assert outcome["report_paths"]["json"] == str((output / "report.json").resolve())
     persisted = RunReport.model_validate_json((output / "report.json").read_text())
     if expected:

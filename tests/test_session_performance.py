@@ -7,7 +7,8 @@ from giraffe.models import RequestRecord, SessionWorkload, Sessions, session_wor
 from giraffe.runner import _stats, run_suite
 from giraffe.reporting import write_report
 from giraffe.session_metrics import performance, workload_plan
-from tests.fake_endpoint import FakeEndpoint
+from tests.sim_endpoint import SimEndpoint
+from tests.virtual_clock import run_virtual
 from tests.test_workloads import config, check
 
 
@@ -38,22 +39,25 @@ def test_invalid_performance_profiles_are_rejected(updates):
                                  "workloads": workloads(), **updates})
 
 
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 @pytest.mark.parametrize("retention", ["all", "none"])
-async def test_mixed_live_conversations_overlap_and_keep_actual_history_isolated(retention, tmp_path):
-    with FakeEndpoint(first_token_delay=.03, chunk_delay=.03) as endpoint:
-        report = await run_suite(config(endpoint, checks=["sessions"], retention=retention,
-            request_options={"stream_options": {"continuous_usage_stats": True}},
-            sessions={"profile": "performance", "modes": ["live"], "sessions": 4,
-                      "concurrency": 2, "workloads": workloads(), "max_tokens": 64}))
-        assert endpoint.peak_active == 2
-        for payload in endpoint.requests:
-            messages = payload["messages"]
-            if len(messages) == 3:
-                expected = messages[0]["content"].split("\n", 1)[1]
-                assert messages[1] == {"role": "assistant", "content": expected}
-                name = "coding" if "coding" in messages[0]["content"] else "essay"
-                assert name in messages[-1]["content"]
-                assert ("essay" if name == "coding" else "coding") not in str(messages)
+def test_mixed_live_conversations_overlap_and_keep_actual_history_isolated(retention, tmp_path, monkeypatch):
+    async def scenario():
+        with SimEndpoint(first_token_delay=.03, chunk_delay=.03) as endpoint:
+            return endpoint, await run_suite(config(endpoint, checks=["sessions"], retention=retention,
+                request_options={"stream_options": {"continuous_usage_stats": True}},
+                sessions={"profile": "performance", "modes": ["live"], "sessions": 4,
+                          "concurrency": 2, "workloads": workloads(), "max_tokens": 64}))
+    endpoint, report = run_virtual(monkeypatch, scenario())
+    assert endpoint.peak_active == 2
+    for payload in endpoint.requests:
+        messages = payload["messages"]
+        if len(messages) == 3:
+            expected = messages[0]["content"].split("\n", 1)[1]
+            assert messages[1] == {"role": "assistant", "content": expected}
+            name = "coding" if "coding" in messages[0]["content"] else "essay"
+            assert name in messages[-1]["content"]
+            assert ("essay" if name == "coding" else "coding") not in str(messages)
     result = check(report, "sessions")
     assert result.status == "pass"
     measured = result.metrics["conversation_performance"]
@@ -66,32 +70,42 @@ async def test_mixed_live_conversations_overlap_and_keep_actual_history_isolated
     if retention == "none":
         import json
 
-        write_report(report, tmp_path, html=True)
+        write_report(report, tmp_path)
         saved = json.loads((tmp_path / "report.json").read_text())
         assert all(not row["output"] for row in saved["requests"])
         assert next(row for row in saved["checks"] if row["id"] == "sessions")["metrics"]["conversation_performance"] == measured
-        html = (tmp_path / "report.html").read_text()
-        assert "Average generation speed per user:" in html
-        assert "Conversation performance by task and turn" in html
+    # The run view shows conversation performance; the per-task and per-turn breakdown stays in
+    # report.json (the UI never showed it; owner decision 2026-11-29).
+    from giraffe.report_html import write_report_html
+    from tests.test_report_export import rendered_text
+    write_report(report, tmp_path / "page")
+    assert write_report_html(tmp_path / "page").status == "written"
+    text = rendered_text(tmp_path / "page")
+    for phrase in ("Conversation performance", "Average generation speed per user", "Conversation completion4 / 4"):
+        assert phrase in text, phrase
 
 
 @pytest.mark.parametrize("sessions,expected", [(1, "inconclusive"), (2, "inconclusive")])
-async def test_performance_caps_are_reported_without_stopping_remaining_turns(sessions, expected):
-    with FakeEndpoint() as endpoint:
-        report = await run_suite(config(endpoint, checks=["sessions"],
-            sessions={"profile": "performance", "modes": ["live"], "sessions": sessions,
-                      "concurrency": 1, "workloads": [workloads()[0]], "max_tokens": 5}))
+def test_performance_caps_are_reported_without_stopping_remaining_turns(sessions, expected, monkeypatch):
+    async def scenario():
+        with SimEndpoint() as endpoint:
+            return await run_suite(config(endpoint, checks=["sessions"],
+                sessions={"profile": "performance", "modes": ["live"], "sessions": sessions,
+                          "concurrency": 1, "workloads": [workloads()[0]], "max_tokens": 5}))
+    report = run_virtual(monkeypatch, scenario())
     result = check(report, "sessions")
     assert result.status == expected
     assert result.metrics["conversation_performance"]["capped_responses"] == 2 * sessions
     assert result.metrics["conversation_performance"]["completed_conversations"] == sessions
 
 
-async def test_failed_mixed_conversation_remains_visible_and_does_not_block_other_users():
-    with FakeEndpoint(mode="http_error", fault_contains="essay") as endpoint:
-        report = await run_suite(config(endpoint, checks=["sessions"],
-            sessions={"profile": "performance", "modes": ["live"], "sessions": 2,
-                      "concurrency": 2, "workloads": workloads(), "max_tokens": 64}))
+def test_failed_mixed_conversation_remains_visible_and_does_not_block_other_users(monkeypatch):
+    async def scenario():
+        with SimEndpoint(mode="http_error", fault_contains="essay") as endpoint:
+            return await run_suite(config(endpoint, checks=["sessions"],
+                sessions={"profile": "performance", "modes": ["live"], "sessions": 2,
+                          "concurrency": 2, "workloads": workloads(), "max_tokens": 64}))
+    report = run_virtual(monkeypatch, scenario())
     result = check(report, "sessions")
     assert result.status == "fail"
     measured = result.metrics["conversation_performance"]
@@ -127,12 +141,14 @@ def test_user_average_does_not_overweight_users_with_more_responses_or_invent_mi
 
 
 @pytest.mark.parametrize("continuous_usage", [True, False])
-async def test_recovery_uses_long_streamed_known_answers_for_every_phase(continuous_usage):
-    with FakeEndpoint() as endpoint:
-        settings = config(endpoint, checks=["recovery"], sustained_seconds=.75,
-            request_options={"stream_options": {"continuous_usage_stats": True}} if continuous_usage else {},
-            limits={"min_output_tokens_per_second": 1, "min_samples": 2})
-        report = await run_suite(settings)
+def test_recovery_uses_long_streamed_known_answers_for_every_phase(continuous_usage, monkeypatch):
+    async def scenario():
+        with SimEndpoint() as endpoint:
+            settings = config(endpoint, checks=["recovery"], sustained_seconds=.75,
+                request_options={"stream_options": {"continuous_usage_stats": True}} if continuous_usage else {},
+                limits={"min_output_tokens_per_second": 1, "min_samples": 2})
+            return settings, await run_suite(settings)
+    settings, report = run_virtual(monkeypatch, scenario())
     result = check(report, "recovery")
     assert result.status == ("pass" if continuous_usage else "inconclusive")
     completion = result.metrics["sustained_completion"]

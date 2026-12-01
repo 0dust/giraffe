@@ -12,9 +12,13 @@ retain all observations, including failures. Rendering/decimation belongs to UI.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 import math
 import re
 
+from . import states
+from .availability import action_commands, window_check_ids
+from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
 
 PERFORMANCE_SCHEMA = 1
@@ -37,7 +41,7 @@ def _number(value):
 
 
 def metric(value=None, *, label, unit, source, target, window, state=None, reason=None,
-           action=None, sample_count=0, eligible_count=0, **details):
+           action=None, cause=None, detail=None, sample_count=0, eligible_count=0, **details):
     """One envelope for scalar, structured and distribution-valued metrics."""
     if isinstance(value, float) and not math.isfinite(value):
         value = None
@@ -45,12 +49,7 @@ def metric(value=None, *, label, unit, source, target, window, state=None, reaso
     if value is None and state in {"measured", "estimated"}:
         state = "insufficient_evidence"
     return dict(value=value, label=label, unit=unit, source=source, state=state,
-                reason=reason or (None if value is not None else "No eligible observations in this scope."),
-                action=action or (None if value is not None else {
-                    "no_baseline": "Attach a baseline with comparable workload and measurement coverage.",
-                    "not_applicable": "Select the corresponding workload or transport to collect this measure.",
-                    "not_collected": "Enable the corresponding collector and rerun the workload.",
-                }.get(state, "Collect eligible observations for this scope.")),
+                reason=reason, action=action, cause=cause, detail=detail,
                 sample_count=sample_count, eligible_count=eligible_count,
                 counts={"sample": sample_count, "eligible": eligible_count,
                         "missing": max(0, eligible_count - sample_count)},
@@ -108,7 +107,7 @@ def completion_buckets(records, start_ms, end_ms):
             continue
         index = min(len(buckets) - 1, int((record.completed_ms-start_ms) / 1000 / width))
         buckets[index]["count"] += 1
-        buckets[index]["valid_completions"] += int(record.status == "completed" and record.valid)
+        buckets[index]["valid_completions"] += int(request_outcome(record) == "ok")
     return {"unit": "requests", "width_s": width, "buckets": buckets,
             "rule": "Aim for 10–20 buckets; choose first 1/2/5/10/15/30/60/120/300/600/900/1800/3600-second width giving at most 20 (whole hours thereafter).",
             "boundary_rule": "Half-open [start,end), final endpoint inclusive; every terminal request assigned once.",
@@ -116,7 +115,62 @@ def completion_buckets(records, start_ms, end_ms):
             "partial_bucket_disclosure": "Final bucket uses its actual duration; counts are not requests/s."}
 
 
-_PERFORMANCE_CHECKS = {"load", "concurrency", "capacity", "arrivals", "sessions", "multi_user", "buckets"}
+_PERFORMANCE_CHECKS = {"load", "sessions", "multi_user"}
+
+_FORMER_CHECK_NAMES = {
+    "access": ("Endpoint access",), "serving": ("Invalid responses",),
+    "first_output": ("Time to first answer",), "generation": ("Generation speed",),
+    "context": ("Long-context recall",), "cancellation": ("Cancellation & limits",),
+    "prefix": ("Prefix cache",), "sessions": ("Multi-turn sessions",), "tools": ("Tool calling",),
+}
+
+
+def _display_performance_names(value):
+    """Refresh generated names in a display payload without changing saved data."""
+    from .conditions import condition_for
+    from .models import CHECK_NAMES
+
+    for target in value.get("targets", []):
+        renamed = {}
+        for cohort in target.get("cohorts", []):
+            check, label, scenarios = cohort.get("check"), cohort.get("label"), cohort.get("scenarios")
+            if check not in CHECK_NAMES or not isinstance(label, str) or not isinstance(scenarios, list) or not scenarios:
+                continue
+            current = CHECK_NAMES[check]
+            names = (current, *_FORMER_CHECK_NAMES.get(check, ()))
+            display = label
+            if all(scenario == check for scenario in scenarios):
+                default = condition_for(check, {})["label"]
+                if label in (*names, default, *(name + " · " + default for name in names)):
+                    display = current + (" · Recovery check" if check == "recovery" else "")
+            elif check == "json" and all(isinstance(scenario, str) and re.fullmatch(r"json_c\d+", scenario) for scenario in scenarios):
+                if label in (*names, "Structured JSON"):
+                    display = current
+            elif check == "sessions" and all(isinstance(scenario, str) and re.fullmatch(r"session_.+", scenario) for scenario in scenarios):
+                for name in names:
+                    if label.startswith(name + " · "):
+                        display = current + label[len(name):]
+                        break
+            if display != label:
+                cohort["label"] = display
+                renamed[cohort["id"]] = label, display
+        windows = [*target.get("windows", []), *(summary.get("window", {}) for summary in target.get("summaries", {}).values())]
+        for window in windows:
+            old, new = renamed.get(window.get("cohort_id"), (None, None))
+            if old is None or window.get("workload_label") != old:
+                continue
+            window["workload_label"] = new
+            selection = window.get("selection_label")
+            scope = "full run" if window.get("kind") == "full" else ("Drain" if window.get("includes_drain") else f"Stage {window.get('label')}")
+            count = window.get("request_count")
+            if not isinstance(selection, str) or not isinstance(count, int) or window.get("kind") not in {"full", "stage"}:
+                continue
+            generated = (re.escape(old + " · " + scope + " (")
+                         + r"(?:-?[\d,]+(?:\.\d+)?–-?[\d,]+(?:\.\d+)? s|timing not measured)"
+                         + re.escape(f", {count:,} requests)"))
+            if re.fullmatch(generated, selection):
+                window["selection_label"] = new + selection[len(old):]
+    return value
 
 
 def _cohort(record):
@@ -135,10 +189,7 @@ def _cohort(record):
     if _preparation(record):
         return identity
     if point or _PERFORMANCE_CHECKS.intersection(record.check_ids):
-        if record.traffic_stage is not None and re.fullmatch(r"traffic(?:_stage_|-)\d+", identity):
-            identity = "traffic"
         identity = re.sub(r"_stage_\d+$", "", identity)
-        identity = re.sub(r"^bucket_c\d+_(?=(?:short|medium|long)_(?:short|medium|long)$)", "bucket_", identity)
         identity = re.sub(r"_c\d+(?=\.|$)", "", identity)
         identity = re.sub(r"_r[0-9.e+-]+(?=\.|$)", "", identity)
         # Concurrent, fixed-rate, Poisson and burst delivery alter the schedule,
@@ -146,10 +197,10 @@ def _cohort(record):
         if identity.startswith("load_"):
             identity = re.sub(r"_(?:concurrent|constant|poisson|bursts)(?:_bursts)?(?:_only)?$", "", identity)
         parts = [identity]
-        parts.extend(f"{key}={point[key]}" for key in ("source", "type", "workload", "shape", "phase", "role")
+        parts.extend(f"{key}={point[key]}" for key in ("type", "workload", "shape", "phase", "role")
                      if point.get(key) is not None and not (key == "role" and point[key] == "request"))
         parts.append("check=" + ",".join(sorted(record.check_ids)))
-        parts.extend(f"{key}={record.workload[key]}" for key in ("source", "request_source", "input_shape", "output_shape", "role", "phase")
+        parts.extend(f"{key}={record.workload[key]}" for key in ("request_source", "input_shape", "output_shape", "role", "phase")
                      if record.workload.get(key) is not None)
         return ":".join(parts)
     return identity
@@ -182,13 +233,11 @@ def _cohort_label(group, observation):
         if role:
             label += " · " + str(role).replace("_", " ").capitalize()
         return check, label
-    if first.traffic_stage is not None or first.scenario.startswith("traffic_stage_"):
-        return check, check_label
     saved = next((row.get("condition", {}).get("label") for row in observation.get("conditions", [])
                   if row.get("condition", {}).get("id") == first.condition_id), None)
     label = saved or condition_for(first.scenario, first.workload)["label"]
     label = re.sub(r"(?: · | at )\d+(?: concurrent requests?| at once| per second).*?$", "", label)
-    if re.fullmatch(r"(?:synthetic|traffic)_stage_\d+", first.scenario):
+    if re.fullmatch(r"synthetic_stage_\d+", first.scenario):
         label = saved.split(" · ")[0] if saved else "Comparable request workload"
     return check, f"{check_label} · {label}" if check in _PERFORMANCE_CHECKS and label != check_label else label
 
@@ -297,7 +346,7 @@ def _request_series(records):
 
 
 def _window_summary(report, target, window, records, series, observation):
-    from .runner import _stats
+    from .runner import _ordinary_rate_limit_scope, _stats
     from .timing import qualify, threshold
 
     wid = window["id"]
@@ -308,8 +357,8 @@ def _window_summary(report, target, window, records, series, observation):
     finished = [r for r in records if r.completed_ms is not None and start is not None and end is not None
                 and start <= r.completed_ms <= end and (window.get("end_inclusive") or window["kind"] == "full" or r.completed_ms < end)]
     population = records if window["kind"] == "full" else finished
-    good = [r for r in population if r.status == "completed" and r.valid]
-    rate_good = [r for r in finished if r.status == "completed" and r.valid]
+    good = [r for r in population if request_outcome(r) == "ok"]
+    rate_good = [r for r in finished if request_outcome(r) == "ok"]
     n = len(population)
     base = dict(target=target, window=wid, eligible_count=n)
     metrics, distributions = {}, {}
@@ -335,7 +384,8 @@ def _window_summary(report, target, window, records, series, observation):
 
     ids = {r.id for r in population}
     selected_series = [row for row in series if row["request_id"] in ids]
-    valid_series = [row for row in selected_series if row["valid"] and row["status"] == "completed"]
+    valid_ids = {r.id for r in good}
+    valid_series = [row for row in selected_series if row["request_id"] in valid_ids]
     for key, field, label in (
         ("response_latency", "response_latency_ms", "Response latency"),
         ("first_useful_output", "first_useful_output_ms", "First useful output"),
@@ -343,9 +393,9 @@ def _window_summary(report, target, window, records, series, observation):
         ("completion_tail", "completion_tail_ms", "Completion time (tail)"),
         ("client_ttft", "client_ttft_ms", "TTFT (client)"),
         ("first_reasoning", "first_reasoning_ms", "First reasoning latency")):
+        # Receipt timing remains observable on partial responses and designed stops.
         observed_series = selected_series if key in {"client_ttft", "first_reasoning", "first_useful_output"} else valid_series
-        dist(key, [row["values"][field] for row in observed_series], label,
-             reason=("Versioned streamed generated-content receipt timing was not collected." if key == "client_ttft" else None))
+        row = dist(key, [row["values"][field] for row in observed_series], label)
     modern = [r for r in good if getattr(r, "timing_schema", 0) >= 1]
     event_records = [r for r in population if getattr(r, "timing_schema", 0) >= 1]
     gaps = [gap for r in event_records for gap in (getattr(r, "read_gaps_ms", None) or [])]
@@ -358,40 +408,19 @@ def _window_summary(report, target, window, records, series, observation):
     # Generation pace requires cumulative usage at both answer-read boundaries.
     # Direct/token-event metrics additionally require the newer timing schema.
     generation_rates = [r.generation_tokens_per_second for r in good]
-    legacy_rates = [r.generation_tokens_per_second for r in good if getattr(r, "timing_schema", 0) < 1]
-    legacy_source = "; from saved generation-rate estimate; older run" if any(rate is not None for rate in legacy_rates) else ""
     estimates = [1000 / rate if rate else None for rate in generation_rates]
     direct = [getattr(r, "tpot_direct_ms", None) for r in modern]
-    dist("tpot_estimate", estimates, "TPOT estimate", "ms/token", "1000 / generation_tokens_per_second" + legacy_source, state="estimated")
+    dist("tpot_estimate", estimates, "TPOT estimate", "ms/token", "1000 / generation_tokens_per_second", state="estimated")
     dist("tpot_direct", direct, "Direct TPOT", "ms/token", "(last answer receipt − first answer receipt) / (answer tokens − 1); proven first event token boundary")
     selected_tpot = metrics["tpot_direct"] if metrics["tpot_direct"]["value"] is not None else metrics["tpot_estimate"]
     metrics["tpot"] = {**selected_tpot, "id": "tpot", "label": "Time per output token (TPOT)"}
     metrics["tpot_direct"]["exclusion_reasons"] = dict(Counter(r.tpot_direct_reason for r in good if r.tpot_direct_reason))
     dist("generation_pace", generation_rates, "Generation pace", "tok/s",
-         "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads" + legacy_source, state="estimated")
+         "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads", state="estimated")
     itl = [gap for r in modern for gap in (getattr(r, "itl_ms", None) or [])]
     evidence_states = Counter(r.workload.get("token_evidence", {}).get("logprobs", "not_recorded") for r in good)
-    if good and not any(r.stream for r in good):
-        itl_state, itl_reason = "not_applicable", "Non-streamed replies provide no individual token arrival timestamps."
-    elif evidence_states.get("supported"):
-        itl_state, itl_reason = "insufficient_evidence", "Streamed logprobs were requested automatically, but these responses lack separate single-token reads with matching answer usage."
-    elif evidence_states.get("rejected"):
-        itl_state, itl_reason = "not_supported", "The endpoint rejected logprobs during the compatibility probe; chunk receipt gaps cannot establish individual token arrival times."
-    elif evidence_states.get("not_returned"):
-        itl_state, itl_reason = "insufficient_evidence", "The endpoint accepted the compatibility probe but did not return matching streamed logprob token boundaries."
-    elif evidence_states.get("shape_unverified"):
-        itl_state, itl_reason = "not_collected", "Plain-text probe did not establish logprobs compatibility with this tool or structured-output request shape; automatic fields were not added."
-    elif evidence_states.get("disabled_by_request"):
-        itl_state, itl_reason = "not_collected", "Explicit request options disabled logprobs; automatic collection preserves those options."
-    else:
-        itl_state, itl_reason = "not_collected", "No successful streamed token-evidence compatibility probe was recorded for these requests."
-    dist("itl", itl, "Inter-token latency (ITL)", "ms/token", "Proven single-token events in separate reads; usage reconciled",
-         state="measured" if itl else itl_state, reason=None if itl else itl_reason,
-         action=None if itl or evidence_states.get("supported") or evidence_states.get("rejected") else
-                "A new run probes token-evidence compatibility automatically; exact ITL still requires unbuffered single-token events and matching usage.")
+    dist("itl", itl, "Inter-token latency (ITL)", "ms/token", "Proven single-token events in separate reads; usage reconciled")
     metrics["itl"]["capability_evidence"] = dict(evidence_states)
-    if itl or itl_state == "not_applicable" or any(evidence_states.get(state) for state in ("supported", "rejected", "shape_unverified", "disabled_by_request")):
-        metrics["itl"]["action"] = distributions["itl"]["action"] = None
     metrics["itl"]["exclusion_reasons"] = dict(Counter(getattr(r, "itl_reason", "Missing timing evidence") for r in good if getattr(r, "itl_reason", None)))
     for key, prop in (("answer_read_gap", "read_gaps_ms"), ("reasoning_read_gap", "reasoning_read_gaps_ms"), ("itl", "itl_ms")):
         eligible_records = modern if key == "itl" else event_records
@@ -400,23 +429,32 @@ def _window_summary(report, target, window, records, series, observation):
         for row in (metrics[key], distributions[key]):
             row["request_coverage"] = {"sample": covered, "eligible": eligible_count, "missing": eligible_count-covered}
             row["sample_unit"] = "gaps"
-    if not event_records:
-        for key in ("tpot_direct", "client_ttft", "answer_read_gap", "reasoning_read_gap"):
-            metrics[key].update(value=None, state="not_collected", reason="No versioned timing evidence; old records remain unavailable.", action="Rerun with timing schema 1 instrumentation.")
-    stats = _stats(population)
-    for key, label in (("attempted", "Requests started"), ("completed", "Valid completions"),
+    outcome_records = [
+        r for r in population
+        if not (r.http_status == 429 and not r.intentional and not r.load_point and r.traffic_rate_rps is None
+                and "load" not in r.check_ids and _ordinary_rate_limit_scope(r.scenario))
+    ]
+    stats = _stats(outcome_records)
+    put("attempted", n, "Requests started", "requests")
+    for key, label in (("completed", "Valid completions"),
                        ("failed", "Failed / invalid"), ("timed_out", "Timeouts"),
-                       ("cancelled", "Cancelled"), ("reasoning_budget_exhausted", "Reasoning budget exhausted")):
+                       ("cancelled", "Cancelled"), ("reasoning_budget_exhausted", "Reasoning budget exhausted"),
+                       ("intentional_stop", "Deliberately stopped"),
+                       ("not_dispatched", "Not sent (local preparation failed)")):
         put(key, stats[key], label, "requests")
-    put("error_rate", stats["error_rate"], "Error rate", "ratio", "Existing outcome accounting; failures + timeouts / non-cancelled, non-reasoning-budget requests",
-        samples=n-stats["cancelled"]-stats["reasoning_budget_exhausted"], eligible=n-stats["cancelled"]-stats["reasoning_budget_exhausted"])
+    put("rate_limited", n - len(outcome_records), "Rate-limited ordinary requests", "requests",
+        "HTTP 429 responses during ordinary traffic")
+    put("error_rate", stats["error_rate"], "Error rate", "ratio",
+        "Invalid + failed + timeout outcomes / evaluated outcomes (ok + errors), excluding ordinary HTTP 429s",
+        samples=stats["evaluated"], eligible=stats["evaluated"])
     scored = [r for r in population if r.score is not None]
     put("scored", len(scored), "Scored", "requests")
     put("unscored", n-len(scored), "Unscored", "requests")
     put("correctness", sum(r.score is True for r in scored)/len(scored) if scored else None,
         "Answer correctness", "ratio", "Correct / scored; unscored answers are not correct", samples=len(scored))
+    # These describe response evidence/termination shape, including designed stops, rather than server errors.
     for key, label, predicate in (
-        ("partial_failed", "Partial failed responses", lambda r: r.status != "completed" and (r.first_output_ms is not None or r.first_reasoning_ms is not None)),
+        ("partial_failed", "Partial failed responses", lambda r: r.status != states.REQUEST_COMPLETED and (r.first_output_ms is not None or r.first_reasoning_ms is not None)),
         ("length_capped", "Length-capped replies", lambda r: r.finish_reason == "length"),
         ("normal_finish", "Normally stopped replies", lambda r: r.finish_reason == "stop")):
         put(key, sum(map(predicate, population)), label, "requests")
@@ -428,7 +466,7 @@ def _window_summary(report, target, window, records, series, observation):
     judgements = [r.load_point.get("response_criteria") for r in population if r.load_point and r.load_point.get("response_criteria")]
     put("latency_attainment", judgements or None, "Latency-limit attainment", "responses",
         "Existing per-response load criteria; no new acceptance decision", samples=len(judgements))
-    put("request_throughput", len([r for r in finished if r.status == "completed" and r.valid])/duration if duration else None,
+    put("request_throughput", len(rate_good)/duration if duration else None,
         "Request throughput", "req/s", "Valid completions with observed completion timestamps in window / window seconds", samples=len(finished),
         partial=window["kind"] == "full" and len(finished) < n)
 
@@ -509,16 +547,21 @@ def _window_summary(report, target, window, records, series, observation):
     _baseline_rows(report, target, window, population, put)
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
-        "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
+        "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
         "token_accounting": ("input_tokens", "answer_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cached_share", "reasoning_tokens", "missing_usage"),
         "throughput_capacity": ("input_throughput", "completion_throughput", "total_throughput", "output_rate", "output_per_in_flight", "total_per_in_flight", "goodput", "knee", "highest_acceptable_rate"),
         "conversations": ("turn_latency", "turn_generation", "conversation_completion", "user_fairness", "workload_occupancy", "decode_interference", "response_interference", "recovery_ratios", "cancel_followup"),
         "server": ("gpu_utilization", "gpu_memory", "gpu_temperature", "gpu_errors", "throttling", "server_running", "server_waiting", "kv_cache", "prefix_cache", "prefix_hit_rate", "preemptions", "server_retractions_per_second", "server_queue", "server_inference", "server_prompt_tokens_per_second", "server_tokens", "host_cpu", "host_ram", "websocket_rtt")
                   + tuple(key for key, _, _ in SPEC_DECODE_ROWS)
-                  + (("spec_decode_accepted_by_position",) if "spec_decode_accepted_by_position" in metrics else ()),
+                  + (("spec_decode_accepted_by_position",) if "spec_decode_accepted_by_position" in metrics else ())
+                  + tuple(key for key in metrics if key.startswith("mtplx_latest_")),
         "baseline": ("baseline_throughput", "baseline_timing", "baseline_generation", "baseline_quality", "baseline_capacity"),
     }
-    return {"metrics": metrics, "kpis": list(KPI_IDS), "distributions": distributions,
+    from .availability import WindowFacts, explain_window
+    facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
+                        cohort=records, dispatched=dispatched)
+    availability = explain_window(metrics, distributions, facts)
+    return {"availability": availability, "metrics": metrics, "kpis": list(KPI_IDS), "distributions": distributions,
             "sections": {name: [metrics[key] for key in keys] for name, keys in sections.items()},
             "request_row_indices": [row["number"] - 1 for row in selected_series],
             "window": window,
@@ -546,7 +589,6 @@ def _bind_existing(report, target, window, records, observation, put):
     """Expose existing qualification, never infer capacity from observed rates."""
     checks = [c for c in report.checks if c.target == target]
     by_id = {c.id: c.metrics for c in checks}
-    ids = {r.id for r in records}
     cohort = window["cohort_id"]
     user_summary = by_id.get("multi_user", {}).get("multi_user", observation.get("multi_user", {}).get("summary", {}))
     user_window = next((value for value in user_summary.get("windows", [])
@@ -554,18 +596,9 @@ def _bind_existing(report, target, window, records, observation, put):
     load = by_id.get("load", observation.get("load_test", {}))
     point_ids = {(row.load_point or {}).get("point_id") for row in records}
     points = [p for p in load.get("points", []) if str(p.get("id")) in point_ids]
-    capacity_records = [row for row in records if "capacity" in row.check_ids and row.traffic_stage is not None]
-    stage_ids = {row.traffic_stage for row in capacity_records}
-    stage_entries = [(s.get("stage_index", index), s) for index, s in enumerate(
-        by_id.get("capacity", {}).get("traffic_stages", observation.get("capacity", [])))
-        if isinstance(s, dict) and s.get("stage_index", index) in stage_ids]
-    stages = [stage for _, stage in stage_entries]
     if points:
         delivery = [{key: p.get(key) for key in ("id", "scheduled", "dispatched", "not_sent", "local_drops", "late_drops", "not_offered", "window_reason", "reason", "reason_code")}
                     for p in points]
-    elif stages:
-        delivery = [{key: s.get(key) for key in ("stage_index", "scheduled", "started", "dispatched", "dropped_local", "dropped_late", "local_drops", "late_drops", "not_offered", "reasons")}
-                    for s in stages]
     elif user_window.get("offer_accounting") and (window["kind"] == "full" or not window.get("includes_drain")):
         offers = user_window.get("offers")
         if window["kind"] == "stage" and offers is not None:
@@ -582,45 +615,20 @@ def _bind_existing(report, target, window, records, observation, put):
         samples=len(delivery or ()), state="measured" if delivery else "not_applicable")
     accepted = [p for p in points if p.get("status") == "pass"]
     rate_findings = [p.get("rate") for p in accepted if p.get("rate") is not None and p.get("pattern") in {"constant", "poisson"} and not p.get("bursts")]
-    rate_findings += [s.get("rate_rps") for s in stages if s.get("accepted") and s.get("rate_rps") is not None]
     put("highest_acceptable_rate", max(rate_findings, default=None), "Highest acceptable arrival rate", "req/s",
         "Existing qualified acceptance at tested rates for this cohort; not maximum deployment capacity",
         samples=len(rate_findings), state="measured" if rate_findings else "insufficient_evidence",
         reason=None if rate_findings else "No accepted arrival-rate evidence for this cohort.")
-    goodput, legacy_coverage = [], []
+    goodput = []
     missing_goodput = set()
-    capacity_config = (report.manifest.get("effective_checks", {}).get("capacity")
-                       or report.manifest.get("config", {}))
-    capacity_limits = capacity_config.get("limits", {})
-    limited = any(capacity_limits.get(key) is not None for key in ("first_output_ms", "latency_ms"))
-    valid_counts, scored_counts = Counter(), Counter()
-    if stage_entries:
-        for record in capacity_records:
-            if record.valid and record.status == "completed":
-                valid_counts[record.traffic_stage] += 1
-                scored_counts[record.traffic_stage] += record.score is not None
-    for stage_index, stage in stage_entries:
-        stage_valid, stage_scored = valid_counts[stage_index], scored_counts[stage_index]
-        legacy_coverage.append({"scored": stage_scored, "valid": stage_valid, "unscored": stage_valid-stage_scored})
-        if not limited:
-            missing_goodput.add("No first-answer or completion latency limit is established.")
-        if not stage_scored:
-            missing_goodput.add("Answers are unscored; answer correctness is unknown.")
-        if stage.get("goodput_rps") is not None and not stage.get("generator_limited") and limited and stage_scored:
-            goodput.append(stage["goodput_rps"])
-        elif limited and stage_scored:
-            missing_goodput.add("No client-qualified goodput rate was recorded for this load point.")
     shapes = {(row.load_point or {}).get("shape") for row in records} - {None}
     point_groups = [group for point in points for group in point.get("groups", [])
                     if not shapes or group.get("shape") in shapes]
     load_config = report.manifest.get("config", {}).get("load_test")
-    settings = {"primary": load_config} if isinstance(load_config, dict) else {}
-    for index, migrated in enumerate(settings.get("primary", {}).get("migrated_tests", [])):
-        settings[f"legacy_{index}_{migrated['source']}"] = migrated["settings"]
+    criteria = load_config.get("pass_criteria") if isinstance(load_config, dict) else None
     for point in points:
         groups = [group for group in point.get("groups", []) if not shapes or group.get("shape") in shapes]
         seconds = point.get("observation_seconds")
-        criteria = (settings.get(point.get("source", "primary")) or {}).get("pass_criteria")
         limited = (any(criteria.get(key) is not None for key in ("max_first_answer_ms", "max_completion_ms"))
                    if criteria is not None else False)
         scored = any((_number(group.get("scored")) and group["scored"] > 0)
@@ -635,7 +643,7 @@ def _bind_existing(report, target, window, records, observation, put):
             goodput.append(sum(g["correct_work_meeting_limits"] for g in groups)/seconds)
         elif not missing_goodput:
             missing_goodput.add("Complete observation duration and qualified client timing are required.")
-    coverage_groups = point_groups + legacy_coverage
+    coverage_groups = point_groups
     partial_scoring = any(group.get("unscored", 0) > 0 for group in coverage_groups)
     reason = (" ".join(sorted(missing_goodput)) if missing_goodput else
               "Separate load-point rates are not pooled; select one load-point window." if len(goodput) > 1 else
@@ -646,13 +654,13 @@ def _bind_existing(report, target, window, records, observation, put):
         scored_count = sum(group["scored"] for group in coverage_groups)
         valid_count = sum(group["valid"] for group in coverage_groups)
         request_coverage = {"sample": scored_count, "eligible": valid_count, "missing": valid_count-scored_count}
-    coverage_note = (f"{len(goodput)} / {len(points)+len(stages)} eligible load points"
+    coverage_note = (f"{len(goodput)} / {len(points)} eligible load points"
                      + (f" · {request_coverage['sample']} / {request_coverage['eligible']} scored valid requests"
                         if request_coverage is not None else ""))
     put("goodput", goodput[0] if available_goodput else None,
         "Scored-subset correct goodput" if partial_scoring and goodput else "Goodput", "req/s",
         "Valid, correct answers meeting configured latency limits per observation second; unscored answers are excluded",
-        samples=len(goodput), eligible=len(points)+len(stages), sample_unit="load points", request_coverage=request_coverage,
+        samples=len(goodput), eligible=len(points), sample_unit="load points", request_coverage=request_coverage,
         scored_subset=partial_scoring, display_note=coverage_note,
         state="measured" if available_goodput else "insufficient_evidence",
         reason=None if available_goodput else reason,
@@ -693,8 +701,7 @@ def _bind_existing(report, target, window, records, observation, put):
             reason=None if complete else "Not every planned user has a known shared-window output rate.",
             window_policy=user_summary.get("window_policy"))
     matched = [p for p in points if p.get("interference")]
-    legacy = by_id.get("concurrency", {}).get("load_types", {}).get("interference", {}).get("points", [])
-    interference = [p.get("interference") for p in matched] or [p.get("interference", p) for p in legacy if ids.intersection(p.get("request_ids", []))]
+    interference = [p.get("interference") for p in matched]
     for key, field, label in (("decode_interference", "slowdown", "Decode interference slowdown"),
                               ("response_interference", "response_time_ratio", "Response-time interference ratio")):
         values = []
@@ -741,6 +748,12 @@ def _server_rows(report, target, window, observation, put, metrics):
     telemetry = observation.get("serving_telemetry", {})
     target_config = next((t for t in report.manifest.get("config", {}).get("targets", []) if t.get("name") == target), {})
     derived = telemetry.get("derived") or derive_server_metrics(telemetry, host_configured=bool(target_config.get("host_metrics_url")))
+    # Older stored derivations lack classification; rebuild unavailable rows from
+    # their saved scrape evidence while retaining every measured value.
+    missing_causes = {key for key, row in derived.items() if row.get("value") is None and not row.get("cause")}
+    if missing_causes:
+        fresh = derive_server_metrics(telemetry, host_configured=bool(target_config.get("host_metrics_url")))
+        derived = {key: fresh.get(key, row) if key in missing_causes else row for key, row in derived.items()}
     if any(key not in derived for key, _, _ in SPEC_DECODE_ROWS):
         fresh = derive_server_metrics(telemetry)
         derived = {**derived, **{key: fresh[key] for key, _, _ in SPEC_DECODE_ROWS
@@ -767,11 +780,11 @@ def _server_rows(report, target, window, observation, put, metrics):
     for key, derived_key, label, unit in mapping:
         row = derived.get(derived_key, {})
         if row.get("value") is None and key not in {"host_cpu", "host_ram"} and not key.startswith("spec_decode_") and not telemetry.get("snapshots"):
-            row = {**row, "state": "not_collected", "reason": "This saved run has no runtime telemetry collection evidence.",
+            row = {**row, "state": "not_collected", "cause": "collector_unavailable", "reason": "This saved run has no runtime telemetry collection evidence.",
                    "action": "New runs discover same-origin /metrics automatically; an exporter at another route requires targets[].metrics_url."}
         put(key, row.get("value"), label, row.get("unit", unit), row.get("source", "Server telemetry"),
             samples=row.get("sample_count", 0), state=row.get("state", "not_collected"),
-            reason=row.get("reason"), action=row.get("action"), scope="server-wide",
+            reason=row.get("reason"), action=row.get("action"), cause=row.get("cause"), detail=row.get("detail"), scope="server-wide",
             collection_window="telemetry sample interval; may extend beyond selected request window",
             details={**row.get("details", {}), "selected_window_attribution": "not established"})
         metrics[key]["action"] = row.get("action")
@@ -797,9 +810,14 @@ def _server_rows(report, target, window, observation, put, metrics):
     for key, row in derived.items():
         if key in {derived_key for _, derived_key, _, _ in mapping}:
             continue
-        put(key, row.get("value"), key.replace('_', ' ').capitalize(), row.get("unit", ""), row.get("source", "Server telemetry"),
+        mtplx = key.startswith("mtplx_latest_")
+        label = row.get("label", key.replace('_', ' ').capitalize()) if mtplx else key.replace('_', ' ').capitalize()
+        put(key, row.get("value"), label, row.get("unit", ""), row.get("source", "Server telemetry"),
             samples=row.get("sample_count", 0), state=row.get("state", "not_collected"), reason=row.get("reason"), action=row.get("action"),
-            scope="server-wide", collection_window="telemetry sample interval", details=row.get("details", {}))
+            cause=row.get("cause"), detail=row.get("detail"),
+            scope=row.get("scope", "server-wide") if mtplx else "server-wide",
+            collection_window="telemetry sample interval", details=row.get("details", {}),
+            **({"eligible": row.get("eligible_count", 0)} if mtplx else {}))
         metrics[key]["action"] = row.get("action")
     accepted = derived.get("spec_decode_accepted_tokens", {})
     positions = accepted.get("details", {}).get("accepted_tokens_by_position", [])
@@ -844,7 +862,7 @@ def _baseline_rows(report, target, window, records, put):
             scenario = row.get("scenario")
             return (check, scenario) in check_scenarios or (check in checks and scenario == cohort)
         point = row.get("load_point") or {}
-        fields = ("source", "type", "workload", "shape", "pattern", "level", "rate", "bursts")
+        fields = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
         return bool(point) and any(
             (point["point_id"] == other.get("point_id") if point.get("point_id")
              else all(point.get(key) == other.get(key) for key in fields))
@@ -855,9 +873,6 @@ def _baseline_rows(report, target, window, records, put):
 
     # Existing comparisons already carry sample/shape/timing qualifications.
     comparisons = [r for r in entry.get("comparisons", []) if matches(r)]
-    capacity_stage_ids = {record.traffic_stage for record in records if "capacity" in record.check_ids}
-    traffic = [row for index, row in enumerate(entry.get("traffic_capacity", {}).get("stages", []))
-               if index in capacity_stage_ids and row.get("status") in {"pass", "fail"}]
     mapping = (("baseline_throughput", "Throughput change",
                 {"output_tokens_per_second", "shared_window_output_tokens_per_second"}),
                ("baseline_timing", "Latency / first-output change", {"latency_ms", "first_output_ms", "max_stream_gap_ms",
@@ -867,10 +882,6 @@ def _baseline_rows(report, target, window, records, put):
     for key, label, names in mapping:
         rows = [r for r in comparisons if r.get("metric") in names]
         qualified = [r for r in rows if r.get("status") in {"pass", "fail"} and "worsening" in r]
-        if key == "baseline_throughput":
-            qualified += [{"goodput_delta_rps": row.get("goodput_delta_rps"), "rate_rps": row.get("rate_rps"),
-                           "kind": "qualified arrival goodput change", "status": row["status"]} for row in traffic
-                          if row.get("goodput_delta_rps") is not None]
         qualification = ("Shared-window delivery compares completed output per user in the common measurement interval."
                          if key == "baseline_throughput" and window["kind"] == "full" and user_cohorts else
                          "Output-token rates in existing comparisons are per-request end-to-end rates; goodput deltas use requests/s. No aggregate throughput delta is invented.")
@@ -883,7 +894,6 @@ def _baseline_rows(report, target, window, records, put):
                 if (r.get("current") or {}).get("id") in point_ids
                 and (r.get("acceptance_change") in {"gained", "lost", "unchanged_accepted", "unchanged_not_accepted"}
                      or ("acceptance_change" not in r and r.get("status") in {"pass", "fail"}))]
-    capacity += traffic
     put("baseline_capacity", capacity or None, "Accepted capacity change", "tested load", "Existing qualified tested-load baseline; not inferred saturation",
         samples=len(capacity), state="measured" if capacity else ("no_baseline" if baseline is None else "insufficient_evidence"))
 
@@ -907,7 +917,7 @@ def build_performance(report, *, target=None, window=None):
             records = sorted((r for r in report.requests if r.target == entry["target"] and r.identity is None),
                              key=lambda r: (r.dispatch_ms is None, r.dispatch_ms or 0, r.started_at, r.id))
             entry["request_series"] = _request_series(records)
-        return stored
+        return _display_performance_names(stored)
     requested_window = window
     config_targets = report.manifest.get("config", {}).get("targets", [])
     names = list(dict.fromkeys([t["name"] for t in config_targets if t.get("name")] + [r.target for r in report.requests]))
@@ -930,11 +940,13 @@ def build_performance(report, *, target=None, window=None):
         for key, group in groups.items():
             check, label = _cohort_label(group, observation)
             cohorts.append(dict(id=key, label=label, check=check, request_count=len(group),
-                valid_completions=sum(row.status == "completed" and row.valid for row in group),
+                valid_completions=sum(request_outcome(row) == "ok" for row in group),
                 preparation=all(_preparation(row) for row in group),
+                measurement_scope=any(row.scenario != "performance_evidence_probe" for row in group),
                 performance_workload=bool(_PERFORMANCE_CHECKS.intersection(group[0].check_ids)),
                 scenarios=list(dict.fromkeys(row.scenario for row in group))))
-        candidates = [row for row in cohorts if not row["preparation"]] or cohorts
+        measurement_cohorts = [row for row in cohorts if row["measurement_scope"]] or cohorts
+        candidates = [row for row in measurement_cohorts if not row["preparation"]] or measurement_cohorts
         representative = max(candidates, key=lambda row: (row["performance_workload"], row["valid_completions"])) if candidates else None
         default = representative["id"] if representative else None
         windows, summaries = [], {}
@@ -948,12 +960,14 @@ def build_performance(report, *, target=None, window=None):
             kinds = {row.get("kind") for row in sending}
             changes = (f"{count_words.get(len(sending), str(len(sending)))} changing " +
                        ("concurrency" if kinds == {"concurrency"} else "arrival-rate" if kinds == {"arrival_rate"} else "load") + " stages") if len(sending) > 1 else None
-            window = dict(id=f"full:{cohort}", kind="full", label="Full request window", cohort_id=cohort,
-                          workload_label=descriptor["label"], stage_count=len(sending),
+            window = dict(id=f"full:{cohort}", target=name, kind="full", label="Full request window", cohort_id=cohort,
+                          workload_label=descriptor["label"], cohort_check=descriptor["check"],
+                          check_ids=sorted(window_check_ids({}, group)), stage_count=len(sending),
                           stage_labels=[_stage_label(row) for row in sending], stages_description=changes,
                           schedule_indices=indices,
                           start_ms=start, end_ms=end, duration_s=(end-start)/1000 if start is not None and end is not None else None,
-                          request_count=len(group), includes_startup=True, includes_drain=True,
+                          request_count=len(group), dispatch_count=sum(r.dispatch_ms is not None for r in group),
+                          completion_count=sum(r.completed_ms is not None for r in group), includes_startup=True, includes_drain=True,
                           population="One comparable workload across its recorded load stages; preparation, shapes, sources and control/probe roles remain separate.")
             _window_labels(window, start)
             windows.append(window)
@@ -971,8 +985,9 @@ def build_performance(report, *, target=None, window=None):
                     continue
                 if drain and not completed and not any(row.dispatch_ms is not None and row.dispatch_ms < right and (row.completed_ms is None or row.completed_ms > left) for row in group):
                     continue
-                item = dict(id=f"stage:{index}:{cohort}", kind="stage", label=_stage_label(stage),
+                item = dict(id=f"stage:{index}:{cohort}", target=name, kind="stage", label=_stage_label(stage),
                     workload_label=descriptor["label"], cohort_id=cohort, stage_id=stage["stage_id"],
+                    cohort_check=descriptor["check"], check_ids=sorted(window_check_ids({}, group)),
                     schedule_indices=[index], start_ms=left, end_ms=right, end_inclusive=inclusive,
                     duration_s=(right-left)/1000, request_count=completed if drain else dispatched,
                     dispatch_count=dispatched, completion_count=completed, includes_startup=False,
@@ -981,8 +996,9 @@ def build_performance(report, *, target=None, window=None):
                 _window_labels(item, start)
                 windows.append(item)
         if not windows:
-            window = dict(id="full", kind="full", label="Full request window", cohort_id="empty", start_ms=None,
-                          end_ms=None, duration_s=None, request_count=0, includes_startup=True, includes_drain=True,
+            window = dict(id="full", target=name, kind="full", label="Full request window", cohort_id="empty", start_ms=None,
+                          end_ms=None, duration_s=None, request_count=0, dispatch_count=0, completion_count=0,
+                          check_ids=[], cohort_check=None, includes_startup=True, includes_drain=True,
                           population="No request lifetime evidence.", workload_label="No requests",
                           stage_count=0, stage_labels=[], schedule_indices=[])
             _window_labels(window, None)
@@ -1005,9 +1021,9 @@ def build_performance(report, *, target=None, window=None):
             full_series_summary_window=selected_window if descriptor["kind"] == "full" and len(group) == len(records) else None,
             schedule_transitions=observation.get("schedule_transitions", []),
             scope_note="Headlines use one comparable workload across its recorded load stages; shapes, sources and control/probe roles remain separate. Every request remains in the dispatch-ordered series; observed throughput does not establish capacity."))
-    return dict(performance_schema=PERFORMANCE_SCHEMA, timing_schema=1,
+    return _display_performance_names(dict(performance_schema=PERFORMANCE_SCHEMA, timing_schema=1,
                 percentile_convention=PERCENTILES, default_target=names[0] if names else None,
-                selected_target=selected, available_targets=available, targets=targets)
+                selected_target=selected, available_targets=available, targets=targets))
 
 
 def refresh_performance(report, *, force=False):
@@ -1020,25 +1036,75 @@ def refresh_performance(report, *, force=False):
     return report
 
 
-def cli_summary(report):
+@dataclass(frozen=True)
+class UnavailableKpis:
+    """KPIs without a value that share one state and one explanation."""
+    state: str  # display state, e.g. "not measured"; "unavailable" when a shared precondition spans states
+    metrics: list[str]  # KPI labels
+    reason: str | None  # why they have no value
+    action: str | None  # what to try next
+    shared: bool = False
+    commands: tuple[str, ...] = ()  # commands inside ``action``, each to be shown whole  # the window-level precondition explains every one of them
+
+
+@dataclass(frozen=True)
+class DefaultWindowSummary:
+    """One target's default measurement window as the terminal and CI summaries show it."""
+    target: str
+    window: str
+    workload_label: str | None
+    rows: list[tuple[str, str]]  # KPI label, "value unit"
+    unavailable: list[UnavailableKpis]  # shared precondition first, then one group per state and explanation
+
+
+def _state_text(state):
+    return (state or "unavailable").replace("_", " ")
+
+
+# The only command shape the availability producers build at run time (``checks_flag``): ``--checks a,b,c``.
+_CHECKS_COMMAND = re.compile(r"--checks [a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*")
+
+
+def _saved_commands(row) -> tuple[str, ...]:
+    """A saved hint's commands; reports saved before ``action_commands`` existed get them back from the action text,
+    matching only the shapes current producers emit, so prose is never marked as a command."""
+    if "action_commands" in row:
+        return tuple(row["action_commands"] or ())
+    from .models import CHECK_NAMES
+    known = {*CHECK_NAMES}
+    action = row.get("action")
+    issued = [found for found in _CHECKS_COMMAND.findall(action or "")
+              if set(found.removeprefix("--checks ").split(",")) <= known]
+    return tuple(action_commands(action, issued))
+
+
+def default_window_summaries(report) -> list[DefaultWindowSummary]:
     performance = report.performance or build_performance(report)
-    lines = []
+    entries = []
     for entry in performance["available_targets"]:
         target = (performance if entry["target"] == performance["selected_target"] else
                   build_performance(report, target=entry["target"]))["targets"][0]
         wid = target["default_window"]
         summary = target["summaries"][wid]
-        rows = summary["metrics"]
-        available, unavailable = [], []
+        availability = summary.get("availability")
+        window = next((item for item in target["windows"] if item["id"] == wid), {})
+        rows, shared, groups = [], [], {}
         for key in KPI_IDS:
-            row = rows[key]
+            row = summary["metrics"][key]
             if row["value"] is not None:
-                available.append(f"{row['label']}: {row['value']:.3g} {row['unit']}" + (" (estimate)" if row["state"] == "estimated" else ""))
+                rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (" (estimate)" if row["state"] == "estimated" else "")))
+            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
+                shared.append(row)
             else:
-                unavailable.append(f"{row['label']}: {row['state'].replace('_', ' ')}")
-        lines.append(f"Performance · {target['target']} · {wid}")
-        if available:
-            lines.append("  " + " · ".join(available))
-        if unavailable:
-            lines.append("  Availability: " + "; ".join(unavailable))
-    return lines
+                group = (_state_text(row["state"]), row.get("reason"), row.get("action"), _saved_commands(row))
+                groups.setdefault(group, []).append(row["label"])
+        unavailable = [UnavailableKpis(state, labels, reason, action, commands=commands)
+                       for (state, reason, action, commands), labels in groups.items()]
+        if shared:
+            row_states = {row["state"] for row in shared}
+            state = _state_text(next(iter(row_states))) if len(row_states) == 1 else "unavailable"
+            unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared], availability.get("reason"),
+                                                  availability.get("action"), shared=True,
+                                                  commands=_saved_commands(availability)))
+        entries.append(DefaultWindowSummary(target["target"], wid, window.get("workload_label"), rows, unavailable))
+    return entries

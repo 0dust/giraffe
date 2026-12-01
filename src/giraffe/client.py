@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import codecs
 import json
 import hashlib
@@ -13,14 +14,16 @@ from http.cookiejar import CookieJar
 import os
 import re
 import ssl
-import time
 import uuid
-from time import monotonic
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable, Literal
+from email.utils import parsedate_to_datetime
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
+from urllib.parse import urlsplit
 
 import httpx
 
+from giraffe import clock, outbound
+from . import states
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
@@ -93,12 +96,18 @@ class _IntentionalCancellation(Exception):
 
 def completion_url(url: str) -> str:
     """Accept a server origin, API base, or complete chat-completions endpoint."""
-    url = url.rstrip("/")
-    if url.endswith("/chat/completions"):
-        return url
-    if httpx.URL(url).path in {"", "/"}:
-        url += "/v1"
-    return url + "/chat/completions"
+    parsed = urlsplit(url)
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path = (path or "/v1") + "/chat/completions"
+    return parsed._replace(path=path).geturl()
+
+
+def models_url(url: str) -> str:
+    """Use the inference API base and preserve its query when listing models."""
+    parsed = urlsplit(completion_url(url))
+    path = parsed.path.removesuffix("/chat/completions") + "/models"
+    return parsed._replace(path=path).geturl()
 
 
 def _headers(target: Target) -> dict[str, str]:
@@ -125,7 +134,7 @@ async def _limited_body(response: httpx.Response, *, on_read=None, on_body=None)
             if chunk and on_body is not None:
                 on_body(len(chunk))
             if on_read is not None:
-                on_read(time.perf_counter())
+                on_read(clock.perf_counter())
             if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
                 raise _ProtocolError("response exceeded the 4 MiB safety limit")
             body.extend(chunk)
@@ -153,7 +162,7 @@ async def _sse_events(
 
     async with aclosing(chunks_with_eof()) as chunks:
         async for chunk, final in chunks:
-            observed_at = time.perf_counter()
+            observed_at = clock.perf_counter()
             consumed += len(chunk)
             if consumed > _MAX_RESPONSE_BYTES:
                 raise _ProtocolError("response exceeded the 4 MiB safety limit")
@@ -181,7 +190,12 @@ async def _sse_events(
                         event_type = value
             if mark_read_end and not final:
                 yield None, "", observed_at
-    if buffer or data:
+    # Some compatible endpoints omit only the terminal sentinel's blank line.
+    # Never dispatch arbitrary partial JSON at EOF.
+    if event_type == "message" and ((not buffer and data == ["[DONE]"])
+            or (not data and buffer in {"data: [DONE]", "data:[DONE]"})):
+        yield "message", "[DONE]", observed_at
+    elif buffer or data:
         raise _ProtocolError("unterminated SSE event at end of response")
 
 
@@ -281,6 +295,28 @@ def _rejected_evidence_field(body: bytes) -> str | None:
     return None
 
 
+def _rejected_request_option(body: bytes, keys: Iterable[str]) -> tuple[str | None, bool]:
+    """Retain a configured key or an other-field flag only from structured fields."""
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None, False
+    if not isinstance(data, dict):
+        return None, False
+    error = data.get("error")
+    detail = data.get("detail")
+    keys = set(keys)
+    if isinstance(error, dict) and isinstance(error.get("param"), str) and error["param"]:
+        return (error["param"], False) if error["param"] in keys else (None, True)
+    if isinstance(detail, list) and any(
+            isinstance(item, dict) and isinstance(item.get("loc"), list) for item in detail):
+        matches = {key for key in keys if any(
+            isinstance(item, dict) and isinstance(item.get("loc"), list) and key in item["loc"]
+            for item in detail)}
+        return (next(iter(matches)) if len(matches) == 1 else None), not matches
+    return None, False
+
+
 def _answer_spans(
     output: str, *, stream_stack: list[str] | None = None,
 ) -> tuple[list[tuple[int, int]] | None, bool]:
@@ -375,9 +411,29 @@ class _StreamGeneration:
         return count, answers, token_at, answer_reset
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    if value is None:
+        return None
+    value = value.strip()
+    # HTTP specifies whole seconds. Some gateways also send fractional seconds.
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) else None
+    try:
+        date = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # RFC 850 and asctime date formats are accepted for legacy servers.
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=timezone.utc)
+    return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
+
+
 class LLMClient:
+    _supports_rate_limit_control = True
     reports_response_activity = True
     _supports_dispatch_guard = True
+    _supports_sent_observer = True
 
     def __init__(self, target: Target, config: RunConfig, *, max_connections: int | None = None,
                  _tls_context: ssl.SSLContext | None = None):
@@ -394,10 +450,13 @@ class LLMClient:
         self._tls_context = _tls_context
         self._stream_drains: set[asyncio.Task[None]] = set()
         self.on_response = None
+        self.on_sent: Callable[[], None] | None = None
         self._evidence_fields = {"logprobs", "stream_options"}
         self._evidence_probe_attempts = 0
         self._evidence_probe_finished = False
-        self.token_evidence = {"status": "not_probed", "logprobs": "unverified", "usage": "unverified"}
+        self.token_evidence = {"status": states.TOKEN_EVIDENCE_NOT_PROBED,
+                               "logprobs": states.TOKEN_EVIDENCE_UNVERIFIED,
+                               "usage": states.TOKEN_EVIDENCE_UNVERIFIED}
 
     def token_evidence_probe(self) -> RequestSpec | None:
         """Return bounded setup traffic; callers account for it outside timed workloads.
@@ -408,7 +467,6 @@ class LLMClient:
         if (self._evidence_probe_finished or self._evidence_probe_attempts >= MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
                 or not self.config.stream):
             return None
-        self._evidence_probe_attempts += 1
         options = {}
         if "logprobs" in self._evidence_fields:
             options.update(logprobs=True, top_logprobs=0)
@@ -416,35 +474,75 @@ class LLMClient:
             options["stream_options"] = {"include_usage": True}
         # A single token can be a hidden reasoning delimiter. Give the bounded
         # probe room to observe visible output, without waiting for a full answer.
-        return RequestSpec(fixture_id="performance-evidence", scenario="performance_evidence_probe",
+        return RequestSpec(fixture_id="performance-evidence", scenario=states.SETUP_PROBE_PERFORMANCE_EVIDENCE,
             check_ids=[], messages=[{"role": "user", "content": "Reply with 1."}], max_tokens=16,
             request_timeout_seconds=self.config.request_timeout_seconds, options=options,
             workload={"performance_evidence_probe": True, "role": "setup", "phase": "preparation",
                       "evidence_fields": sorted(self._evidence_fields)})
 
     def observe_token_evidence_probe(self, record: RequestRecord) -> dict:
+        previous = self.token_evidence["status"]
         rejected = record.workload.get("rejected_evidence_field")
         if rejected in {"logprobs", "top_logprobs", "stream_options"}:
             field = "logprobs" if rejected == "top_logprobs" else rejected
             self._evidence_fields.discard(field)
-            self.token_evidence["logprobs" if field == "logprobs" else "usage"] = "rejected"
-            self.token_evidence.update(status="probing", reason=f"Endpoint rejected {rejected} (HTTP {record.http_status}).")
+            self.token_evidence["logprobs" if field == "logprobs" else "usage"] = states.TOKEN_EVIDENCE_REJECTED
+            self.token_evidence.update(status=states.TOKEN_EVIDENCE_PROBING,
+                reason=f"Endpoint rejected {rejected} (HTTP {record.http_status}).")
             self._evidence_probe_finished = (not self._evidence_fields
                                             or self._evidence_probe_attempts >= MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS)
         else:
             self._evidence_probe_finished = True
             completed = record.http_status == 200 and record.stream_terminated
             returned_tokens = any(event.get("token_count") is not None for event in record.output_events)
-            returned_usage = record.input_tokens is not None or record.completion_tokens is not None
+            returned_usage = record.input_tokens is not None and record.completion_tokens is not None
             for key, available in (("logprobs", returned_tokens), ("usage", returned_usage)):
-                if self.token_evidence[key] != "rejected":
-                    self.token_evidence[key] = "supported" if available else "not_returned" if completed else "unverified"
-            self.token_evidence.update(status="observed" if completed else "unavailable",
-                reason=("Compatibility probe inspected streamed token boundaries and usage; request-specific coverage is checked separately."
-                        if completed else f"Compatibility probe did not complete ({record.error or record.status})."))
+                if self.token_evidence[key] != states.TOKEN_EVIDENCE_REJECTED:
+                    self.token_evidence[key] = (states.TOKEN_EVIDENCE_SUPPORTED if available else
+                        states.TOKEN_EVIDENCE_NOT_RETURNED if completed else states.TOKEN_EVIDENCE_UNVERIFIED)
+            if (completed and self.token_evidence["usage"] != states.TOKEN_EVIDENCE_REJECTED
+                    and (record.input_tokens is not None) != (record.completion_tokens is not None)):
+                self.token_evidence["usage"] = states.TOKEN_EVIDENCE_PARTIAL
+            if completed:
+                notes = []
+                if self.token_evidence["logprobs"] == states.TOKEN_EVIDENCE_REJECTED:
+                    notes.append("Endpoint rejected the logprobs options.")
+                elif not returned_tokens:
+                    notes.append("The stream did not provide token boundaries (logprobs.content).")
+                missing_usage_fields = []
+                if self.token_evidence["usage"] == states.TOKEN_EVIDENCE_REJECTED:
+                    notes.append("Endpoint rejected stream_options for requesting usage counts.")
+                else:
+                    missing_usage_fields = [field for field, count in (
+                        ("usage.prompt_tokens", record.input_tokens),
+                        ("usage.completion_tokens", record.completion_tokens),
+                    ) if count is None]
+                    if missing_usage_fields:
+                        notes.append(f"The stream did not provide usable {' and '.join(missing_usage_fields)}.")
+                self.token_evidence.update(status=states.TOKEN_EVIDENCE_OBSERVED, missing_usage_fields=missing_usage_fields,
+                    reason=" ".join(notes) or "Returned streamed token boundaries and both usage counts.")
+            else:
+                reason = f"Compatibility probe did not complete ({record.error or record.status})."
+                if previous == states.TOKEN_EVIDENCE_PROBING:
+                    reason = f"{self.token_evidence['reason']} {reason}"
+                self.token_evidence.update(status=states.TOKEN_EVIDENCE_UNAVAILABLE,
+                    reason=reason)
         self.token_evidence["probe_requests"] = self._evidence_probe_attempts
-        if self._evidence_probe_finished and self.token_evidence["status"] == "probing":
-            self.token_evidence["status"] = "unavailable"
+        if self._evidence_probe_finished and self.token_evidence["status"] == states.TOKEN_EVIDENCE_PROBING:
+            self.token_evidence["status"] = states.TOKEN_EVIDENCE_UNAVAILABLE
+        states.check_token_evidence_transition(previous, self.token_evidence["status"])
+        return dict(self.token_evidence)
+
+    def finish_token_evidence_probe(self, reason: str, *, interrupted: bool = False) -> dict:
+        previous = self.token_evidence["status"]
+        if (previous in {states.TOKEN_EVIDENCE_NOT_PROBED, states.TOKEN_EVIDENCE_PROBING}
+                or interrupted and previous == states.TOKEN_EVIDENCE_UNAVAILABLE):
+            states.check_token_evidence_transition(previous, states.TOKEN_EVIDENCE_UNAVAILABLE)
+            original = self.token_evidence.get("reason")
+            self.token_evidence.update(status=states.TOKEN_EVIDENCE_UNAVAILABLE,
+                                       reason=f"{original} {reason}" if original else reason)
+        self.token_evidence["probe_requests"] = self._evidence_probe_attempts
+        self._evidence_probe_finished = True
         return dict(self.token_evidence)
 
     def _request_headers(self) -> dict[str, str]:
@@ -473,13 +571,13 @@ class LLMClient:
             cookies = CookieJar()
 
         def factory():
-            return httpx.AsyncClient(
+            return outbound.attach(httpx.AsyncClient(
                 headers=headers, cookies=cookies,
                 timeout=httpx.Timeout(None, connect=min(self.config.request_timeout_seconds * .9, 10)),
                 verify=verify, proxy=self.config.proxy,
                 trust_env=True, follow_redirects=False,
                 limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-            )
+            ))
 
         return HTTPClientPool(factory, self.max_connections)
 
@@ -505,7 +603,11 @@ class LLMClient:
     async def __aexit__(self, *_: Any) -> None:
         try:
             if self._stream_drains:
-                await asyncio.gather(*self._stream_drains, return_exceptions=True)
+                async def join_drains():
+                    await asyncio.gather(*self._stream_drains, return_exceptions=True)
+
+                # A drain cancelled before its first step cannot close its response.
+                await _finish_cleanup(asyncio.create_task(join_drains()))
         finally:
             if self._client is not None:
                 await self._client.aclose()
@@ -534,12 +636,12 @@ class LLMClient:
         """Poll the advertised model route without spending an inference request."""
         if self._client is None:
             raise RuntimeError("Use LLMClient as an async context manager")
-        remaining = deadline - time.monotonic()
+        remaining = deadline - clock.monotonic()
         if remaining <= 0:
             return False
         try:
             async with asyncio.timeout(remaining):
-                url = completion_url(self.target.url).removesuffix("/chat/completions") + "/models"
+                url = models_url(self.target.url)
                 async with self._client.stream("GET", url, timeout=min(5, remaining)) as response:
                     status = response.status_code
                 if status == 404:
@@ -554,27 +656,32 @@ class LLMClient:
         self, spec: RequestSpec, *, first_output_event: asyncio.Event | None = None,
         lifecycle_observer: Callable[[RequestLifecycleEvent], None] | None = None,
         _before_send: Callable[[], None] | None = None,
+        _wait_to_send: Callable[[], Awaitable[None]] | None = None,
+        _on_http_status: Callable[[int, float | None], None] | None = None,
     ) -> RequestRecord:
         from .identities import identity_scope
         with identity_scope(spec.identity is not None):
             return await self._execute(spec, first_output_event=first_output_event,
-                                       lifecycle_observer=lifecycle_observer, _before_send=_before_send)
+                                       lifecycle_observer=lifecycle_observer, _before_send=_before_send,
+                                       _wait_to_send=_wait_to_send, _on_http_status=_on_http_status)
 
     async def _execute(
         self, spec: RequestSpec, *, first_output_event: asyncio.Event | None = None,
         _before_send: Callable[[], None] | None = None,
+        _wait_to_send: Callable[[], Awaitable[None]] | None = None,
+        _on_http_status: Callable[[int, float | None], None] | None = None,
         lifecycle_observer: Callable[[RequestLifecycleEvent], None] | None = None,
     ) -> RequestRecord:
         if self._client is None:
             raise RuntimeError("Use LLMClient as an async context manager")
-        preparation_start = time.perf_counter()
+        preparation_start = clock.perf_counter()
         stream = spec.stream if spec.workload.get("logprobs") else self.config.stream and spec.stream
         budget = spec.max_tokens if spec.max_tokens is not None else self.config.max_output_tokens
         record = RequestRecord(
             identity=spec.identity,
             id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
             scenario=spec.scenario, check_ids=spec.check_ids,
-            started_at=datetime.now(timezone.utc).isoformat(), status="failed",
+            started_at=datetime.now(timezone.utc).isoformat(), status="failed", sent=False,
             input_chars=spec.input_chars, requested_max_tokens=budget, stream=stream, answer_reads=0,
             timing_schema=1, first_token_reason=(
                 "No qualifying streamed generated-content event was observed." if stream else
@@ -591,13 +698,13 @@ class LLMClient:
             try:
                 selected_headers = identity_headers(self.target, spec.identity)
             except ValueError:
-                record.error = "Test identity credentials are unavailable."
+                record.error, record.not_dispatched = "Test identity credentials are unavailable.", True
                 return record
             if access_probe:
                 from .gateway_access import IDENTITY_CHANGED, credential_digest, denial_kind, routing_issue
 
                 if credential_digest(selected_headers) != spec._gateway_access_credential_digest:
-                    record.error = IDENTITY_CHANGED
+                    record.error, record.not_dispatched = IDENTITY_CHANGED, True
                     return record
             if attribution:
                 from .identities import litellm_key_fingerprint
@@ -627,6 +734,10 @@ class LLMClient:
                 payload.update(spec.tool_expectation.choice.request_options())
             record.tool_request_options = {key: payload[key] for key in
                 ("tools", "tool_choice", "parallel_tool_calls") if key in payload}
+        request_option_keys = sorted(
+            key for key, value in self.config.request_options.items()
+            if key in payload and key not in _RESERVED_OPTIONS and value is not None
+        ) if spec.scenario == "connection" and not access_probe else []
         # Continuous usage is a server-specific, explicit opt-in. It requires
         # include_usage on compatible endpoints, unless the caller disables it.
         options = payload.get("stream_options")
@@ -635,7 +746,7 @@ class LLMClient:
         probing = spec.workload.get("performance_evidence_probe")
         # The shared key may route to a different backend from marked identities.
         if stream and not probing and not attribution:
-            if self.token_evidence["usage"] == "supported":
+            if self.token_evidence["usage"] in {states.TOKEN_EVIDENCE_SUPPORTED, states.TOKEN_EVIDENCE_PARTIAL}:
                 options = payload.setdefault("stream_options", {})
                 if isinstance(options, dict):
                     payload["stream_options"] = {"include_usage": True, **options}
@@ -644,7 +755,8 @@ class LLMClient:
                 # A plain-text probe does not certify combinations with tools or
                 # constrained output. Explicit workload options remain authoritative.
                 compatible_shape = spec.scorer != "tool" and not payload.get("tools") and not payload.get("response_format")
-                if self.token_evidence["logprobs"] == "supported" and "logprobs" not in payload and compatible_shape:
+                if (self.token_evidence["logprobs"] == states.TOKEN_EVIDENCE_SUPPORTED
+                        and "logprobs" not in payload and compatible_shape):
                     payload["logprobs"] = True
                     payload.setdefault("top_logprobs", 0)
         record.workload = dict(spec.workload)
@@ -661,7 +773,7 @@ class LLMClient:
             evidence["requested_usage"] = requested_usage
             if not stream:
                 evidence["logprobs"] = "non_streamed"
-            if stream and not evidence["requested_logprobs"] and evidence["logprobs"] == "supported":
+            if stream and not evidence["requested_logprobs"] and evidence["logprobs"] == states.TOKEN_EVIDENCE_SUPPORTED:
                 evidence["logprobs"] = "disabled_by_request" if "logprobs" in payload else "shape_unverified"
                 evidence["reason"] = ("Explicit request options disabled logprobs." if "logprobs" in payload else
                     "Plain-text probe does not establish logprobs compatibility with tools or structured-output options; no automatic logprobs were added.")
@@ -674,9 +786,7 @@ class LLMClient:
             "messages": spec.messages, "options": {k: v for k, v in payload.items() if k not in {"model", "messages"}},
         }, sort_keys=True).encode()).hexdigest()
         record.history_hash = hashlib.sha256(json.dumps(spec.messages[:-1], sort_keys=True).encode()).hexdigest()
-        start = time.perf_counter()
-        record._timing_started_monotonic = monotonic()
-        record.client_preparation_ms = (start - preparation_start) * 1000
+        start = preparation_start
         tool_parts: dict[int, dict] = {}
         last_answer: float | None = None
         tool_output: float | None = None
@@ -708,7 +818,7 @@ class LLMClient:
                 terminal = kind == "terminal"
                 lifecycle_observer(RequestLifecycleEvent(
                     kind=kind, request_id=record.id, target=record.target,
-                    monotonic_seconds=monotonic(), stream=stream,
+                    monotonic_seconds=clock.monotonic(), stream=stream,
                     backend_id=record.backend_id, server_request_id=record.server_request_id,
                     status=record.status if terminal else None,
                     valid=record.valid if terminal else None,
@@ -904,7 +1014,7 @@ class LLMClient:
             elif usage is not None:
                 usage_consistent = False
             choices = data.get("choices")
-            if not isinstance(choices, list) or (not choices and not isinstance(usage, dict)):
+            if not isinstance(choices, list) or (not choices and not streaming):
                 raise _ProtocolError("response is missing completion choices")
             if not choices:
                 return
@@ -948,8 +1058,15 @@ class LLMClient:
                 answer, reasoning, record._gateway_access_refusal, record._gateway_access_metered_reasoning = (
                     assistant_reply(content, choice.get("finish_reason"), usage, record)
                 )
+                if record._gateway_access_refusal:
+                    record.refused = True
             else:
                 answer = _text(content.get("content"))
+                refusal = content.get("refusal")
+                if isinstance(refusal, str) and refusal.strip():
+                    record.refused = True
+                    if not answer.strip():
+                        answer = _text(refusal)
             if logprob_collector is not None:
                 logprob_collector.add(choice.get("logprobs"))
             if spec.workload.get("logprobs") and not streaming:
@@ -1057,6 +1174,8 @@ class LLMClient:
             if streaming:
                 record.chunks += 1
             finish = choice.get("finish_reason")
+            if streaming and finish == "":
+                finish = None
             if finish is not None:
                 if not isinstance(finish, str) or not finish:
                     raise _ProtocolError("invalid completion finish reason")
@@ -1074,7 +1193,7 @@ class LLMClient:
         )
         timeout = min(request_timeout,
                       spec.cancel_after_ms / 1000 if spec.cancel_after_ms else float("inf"))
-        transport_started = _before_send is None
+        transport_started = prepared = False
         try:
             observe("started")
             async with asyncio.timeout(None if _before_send is not None else timeout) as request_deadline:
@@ -1100,31 +1219,46 @@ class LLMClient:
                             # can be buffered by a forwarding proxy before the origin sees it.
                             sending_post = traced.method == b"POST" and traced.url.target.startswith(b"/")
                         elif name == "send_request_body.complete" and sending_post:
-                            record._request_body_sent_monotonic = monotonic()
+                            record._request_body_sent_monotonic = clock.monotonic()
                             sending_post = False
 
                     request.extensions["trace"] = observe_send
-                if _before_send is not None:
-                    def begin_transport():
-                        nonlocal start, transport_started
-                        _before_send()
-                        transport_started = True
-                        start = time.perf_counter()
-                        record._timing_started_monotonic = monotonic()
-                        record.started_at = datetime.now(timezone.utc).isoformat()
-                        record.client_preparation_ms = (start - preparation_start) * 1000
-                        request_deadline.reschedule(asyncio.get_running_loop().time() + timeout)
+                # Only a failure before this point is a local preparation failure;
+                # waits for a pool lane or 429 cooldown keep a prepared request.
+                prepared = True
 
-                    if isinstance(self._client, HTTPClientPool):
-                        response = await self._client.send(request, stream=True, _before_send=begin_transport)
-                    else:
-                        begin_transport()
-                        response = await self._client.send(request, stream=True)
+                async def begin_transport():
+                    nonlocal start, transport_started
+                    if _wait_to_send is not None:
+                        await _wait_to_send()
+                    if _before_send is not None:
+                        _before_send()
+                        request_deadline.reschedule(asyncio.get_running_loop().time() + timeout)
+                    # The pool calls this after leasing a connection lane.
+                    start = clock.perf_counter()
+                    record._timing_started_monotonic = clock.monotonic()
+                    record.started_at = datetime.now(timezone.utc).isoformat()
+                    record.client_preparation_ms = (start - preparation_start) * 1000
+                    transport_started = True
+                    record.sent = True
+                    if self.on_sent is not None:
+                        self.on_sent()
+                    if probing:
+                        self._evidence_probe_attempts += 1
+                        self.token_evidence["probe_requests"] = self._evidence_probe_attempts
+
+                if isinstance(self._client, HTTPClientPool):
+                    response = await self._client.send(request, stream=True, _before_send=begin_transport)
                 else:
+                    await begin_transport()
                     response = await self._client.send(request, stream=True)
                 events = None
                 try:
                     record.http_status = response.status_code
+                    if response.status_code == 429:
+                        record.retry_after_seconds = _retry_after_seconds(response.headers.get("Retry-After"))
+                    if _on_http_status is not None:
+                        _on_http_status(response.status_code, record.retry_after_seconds)
                     if access_probe:
                         record._gateway_access_routing_issue = routing_issue(response.headers, payload["model"])
                     if spec.identity is not None:
@@ -1156,6 +1290,13 @@ class LLMClient:
                             record.gateway_evidence = response_evidence(response.status_code, error_body, response.headers,
                                 declared_priority=spec.workload.get("declared_priority"), expected_key_hash=expected_key_hash)
                         if spec.scenario == "connection" and response.status_code in {400, 404, 422}:
+                            if response.status_code in {400, 422} and request_option_keys:
+                                record.workload["request_option_keys"] = request_option_keys
+                                rejected_option, other_field_named = _rejected_request_option(error_body, request_option_keys)
+                                if rejected_option:
+                                    record.workload["rejected_request_option"] = rejected_option
+                                if other_field_named:
+                                    record.workload["rejected_other_field"] = True
                             # Keep only the classification, never arbitrary server error text.
                             body = error_body.decode("utf-8", errors="replace").lower()
                             try:
@@ -1215,13 +1356,15 @@ class LLMClient:
                                 # Finish and [DONE] may already have arrived in this read.
                                 if (chunk_limit is not None and record.generation_chunks >= chunk_limit
                                         and record.finish_reason is None):
-                                    record.client_cancelled_ms = (time.perf_counter() - start) * 1000
-                                    record.client_cancelled_at_ns = time.time_ns()
-                                    record.client_cancelled_monotonic_ns = time.monotonic_ns()
+                                    record.client_cancelled_ms = (clock.perf_counter() - start) * 1000
+                                    record.client_cancelled_at_ns = clock.time_ns()
+                                    record.client_cancelled_monotonic_ns = clock.monotonic_ns()
                                     raise _IntentionalCancellation
                                 continue
                             if event_type == "error":
                                 raise _ProtocolError("endpoint returned an SSE error event")
+                            if event_type == "ping" and not event.strip():
+                                continue
                             if event.strip() == "[DONE]":
                                 if record.finish_reason is None:
                                     finish_progress(observed_at)
@@ -1229,6 +1372,8 @@ class LLMClient:
                                 record.stream_terminated = True
                                 break
                             data = _object(event, strict_gateway_json=True) if attribution else _object(event)
+                            if event_type == "ping" and not data:
+                                continue
                             receive(data, streaming=True, observed_at=observed_at)
                             usage = data.get("usage")
                             if attribution and record.finish_reason is not None and isinstance(usage, dict):
@@ -1247,7 +1392,7 @@ class LLMClient:
                         def body_read(at):
                             record.stream_end_ms = (at - start) * 1000
                         body = await _limited_body(response, on_read=body_read, on_body=body_received)
-                        observed_at = start + record.stream_end_ms / 1000 if record.stream_end_ms is not None else time.perf_counter()
+                        observed_at = start + record.stream_end_ms / 1000 if record.stream_end_ms is not None else clock.perf_counter()
                         data = (_object(body, strict_gateway_json=True)
                                 if attribution or policy_probe or access_probe else _object(body))
                         receive(data, streaming=False, observed_at=observed_at)
@@ -1257,8 +1402,14 @@ class LLMClient:
                         record.stream_terminated = True
                     if record.finish_reason is None:
                         raise _ProtocolError("response ended without a completion finish reason")
-                    if record.finish_reason in {"error", "content_filter"}:
-                        raise _ProtocolError("endpoint did not finish a usable answer")
+                    if record.finish_reason not in {"stop", "length", "tool_calls", "function_call"}:
+                        message = "endpoint did not finish a usable answer"
+                        if spec.identity is None:
+                            reason = ascii(record.finish_reason[:80])
+                            if len(record.finish_reason) > 80:
+                                reason += "..."
+                            message += f" (finish_reason={reason})"
+                        raise _ProtocolError(message)
                     record.tool_calls = [tool_parts[index] for index in sorted(tool_parts)]
                     if spec.scorer == "tool" and record.tool_calls:
                         ids = [call["id"] for call in record.tool_calls]
@@ -1298,9 +1449,11 @@ class LLMClient:
                         finally:
                             await response.aclose()
         except _IntentionalCancellation:
+            record.intentional = True
             record.status, record.error = "cancelled", "intentional cancellation after generation chunks"
             record.termination_reason = "generation_chunk_limit"
         except TimeoutError:
+            record.intentional = intentional
             record.status = "cancelled" if intentional else "timeout"
             record.error = "intentional cancellation" if intentional else "request deadline exceeded"
             record.termination_reason = "intentional_cancellation_deadline" if intentional else "request_deadline"
@@ -1328,13 +1481,20 @@ class LLMClient:
                 logger.debug("Endpoint request failed", exc_info=True)
             record.error = f"request failed ({type(exc).__name__})"
         finally:
+            if not prepared and record.status == "failed":
+                record.not_dispatched = True
+            if record.status != "completed":
+                record.valid = False
             if transport_started and logprob_collector is not None and record.logprob_evidence is None:
                 evidence = logprob_collector.finish(record.output)
                 if not record.valid and evidence.status == "available":
                     evidence = evidence.model_copy(update={"status": "incomplete", "reason": "Response did not complete validly."})
                 record.logprob_evidence = self.logprob_budget.retain(evidence)
-            now = time.perf_counter()
-            record.elapsed_ms = (now - start) * 1000
+            now = clock.perf_counter()
+            if transport_started:
+                record.elapsed_ms = (now - start) * 1000
+            else:
+                record.client_preparation_ms = (now - preparation_start) * 1000
             record.output_chars = len(record.output)
             record.tool_calls = [tool_parts[index] for index in sorted(tool_parts)]
             # Answer timing excludes inline reasoning and counts network reads,

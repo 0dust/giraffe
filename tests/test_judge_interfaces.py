@@ -92,7 +92,7 @@ def test_missing_judgements_prevent_upgrade_claims(incomplete_run, loaded):
         for record in report.requests:
             record.fixture_id = "pack:refund"
         if loaded:
-            report.requests[-1].traffic_stage = 0
+            report.requests[-1].traffic_rate_rps = 1
     incomplete = current if incomplete_run == "Current" else old
     incomplete.requests[-1].score = None
     result = compare_baseline(current, old)

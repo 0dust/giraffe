@@ -34,9 +34,7 @@ def test_per_check_request_settings_can_exceed_suite_defaults(check):
     assert RunConfig.model_validate(configured.model_dump()).effective_check(check) == effective
 
 
-@pytest.mark.parametrize("check,field", [("sessions", "concurrency"), ("sessions", "max_output_tokens"),
-                                         ("arrivals", "concurrency"), ("capacity", "concurrency"),
-                                         ("concurrency", "max_output_tokens")])
+@pytest.mark.parametrize("check,field", [("sessions", "concurrency"), ("sessions", "max_output_tokens")])
 def test_dedicated_request_fields_have_no_second_override(check, field):
     assert field not in CHECK_OPTION_FIELDS[check]
     with pytest.raises(ValidationError, match="unsupported options"):
@@ -175,20 +173,6 @@ def test_old_effective_check_manifest_acquires_only_new_request_defaults():
     assert "samples" not in _comparison_manifest(old)["effective_checks"]["generation"]
 
 
-def test_phase2_workload_source_bridge_requires_exact_attested_generator():
-    from giraffe.deployment import fixture_hash
-    from giraffe.reporting import _run_limits_workload_identity, _same_run_limits_workload
-
-    configured = config(checks=["arrivals"], arrivals={"requests": 10})
-    current = {"config": configured.model_dump()}
-    old = {"config": configured.model_dump()}
-    for manifest, revision in ((current, "phase3"), (old, "phase2")):
-        identity = _run_limits_workload_identity(manifest, revision=revision)
-        manifest["fixture_pack"] = {"workload_fixture_sha256": fixture_hash(identity)}
-    assert _same_run_limits_workload(current, old)
-    identity["generator_source_sha256"] = "unknown-generator"
-    old["fixture_pack"]["workload_fixture_sha256"] = fixture_hash(identity)
-    assert not _same_run_limits_workload(current, old)
 
 
 def test_prefix_plan_reserves_the_configured_output_budget_within_its_context_window():
@@ -230,23 +214,6 @@ def test_masked_first_answer_request_override_does_not_change_baseline_workload(
         report.manifest["config"] = configured.model_dump()
         report.manifest["effective_checks"] = {check: configured.effective_check(check) for check in configured.checks}
     assert _settings_reasons(current, old) == []
-
-
-@pytest.mark.parametrize("legacy", [False, True])
-def test_load_migration_preserves_current_timeout_while_noting_only_legacy_overrides(legacy):
-    from giraffe.models import migrate_concurrent_load
-
-    values = {"config_version": 2, "targets": config().model_dump()["targets"],
-              "checks": ["buckets"] if legacy else ["concurrency"],
-              "test_options": {"concurrency": {"request_timeout_seconds": 90, "samples": 9}}}
-    if legacy:
-        values["buckets"] = {"levels": [1, 2]}
-    migrated, notes = migrate_concurrent_load(values)
-    assert migrated["test_options"]["concurrency"] == {"request_timeout_seconds": 90}
-    assert values["test_options"]["concurrency"] == {"request_timeout_seconds": 90, "samples": 9}
-    assert any("test_options.concurrency.samples=9 dropped" in note for note in notes)
-    assert not any("test_options.concurrency.request_timeout_seconds" in note for note in notes)
-    assert RunConfig.model_validate(migrated).load_test.request_timeout_seconds == 90
 
 
 def test_load_timeout_above_suite_default_survives_cli_save_and_reload(tmp_path, monkeypatch, capsys, local_tokenizer):

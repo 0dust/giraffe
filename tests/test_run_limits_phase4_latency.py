@@ -64,16 +64,19 @@ def test_cold_start_excludes_entire_run():
 
 
 def test_write_report_persists_summary_without_replacing_web_metadata(tmp_path):
-    (tmp_path / ".web.json").write_text(json.dumps({"state": "running", "resources": {"rss": 123}}))
+    (tmp_path / ".web.json").write_text(json.dumps({"id": tmp_path.name, "state": "running", "resources": {"rss": 123}}))
     current = report()
     write_report(current, tmp_path)
     metadata = json.loads((tmp_path / ".web.json").read_text())
     assert metadata["state"] == "running"
     assert metadata["resources"] == {"rss": 123}
     assert metadata["latency_summary"] == latency_summary(current)
-    # A CLI run has no existing web metadata.
+    # A CLI run has no existing web metadata; history readers still need its summary.
     write_report(current, tmp_path / "cli")
     assert json.loads((tmp_path / "cli/.web.json").read_text())["latency_summary"] == latency_summary(current)
+    # A saved baseline never gains .web.json.
+    write_report(current, tmp_path / ".baselines" / "b")
+    assert not (tmp_path / ".baselines/b/.web.json").exists()
 
 
 def test_summary_write_failure_keeps_complete_report_and_saves_warning(tmp_path, monkeypatch):
@@ -88,7 +91,7 @@ def test_summary_write_failure_keeps_complete_report_and_saves_warning(tmp_path,
 
     monkeypatch.setattr(reporting, "update_metadata", fail_metadata)
     current = report()
-    json_path, _ = write_report(current, tmp_path)
+    json_path = write_report(current, tmp_path)
     expected = "Latency summary could not be saved: disk full"
     assert current.warnings == [expected]
     assert json.loads(json_path.read_text())["warnings"] == [expected]
@@ -200,12 +203,14 @@ def test_summary_separates_actual_spec_dimensions_and_condition_level():
     current = report([
         record(0), record(1, stream=False), record(2, requested_max_tokens=256),
         record(3, input_chars=1000),
-        record(4, condition_id="load_combo_short_short_c8", scenario="load_combo_short_short_c8"),
+        record(4, condition_id="load_combo_short_short_c8", scenario="load_combo_short_short_c8",
+               load_point={"point_id": "load_combo_short_short_c8", "type": "combinations",
+                           "pattern": "concurrent", "level": 8}),
     ])
     measurements = latency_summary(current)["targets"][0]["measurements"]
     assert len(measurements) == 5
     assert sum(entry["n"] for entry in measurements) == 5
-    assert next(entry for entry in measurements if entry["family"] == "concurrency")["concurrency"] == 8
+    assert next(entry for entry in measurements if entry["family"] == "load.combinations.concurrent")["concurrency"] == 8
     assert next(entry for entry in measurements if entry["output_cap"] == 256)["p50_ms"] == 300
     assert next(entry for entry in measurements if entry["input_bucket"] == input_bucket(1000))["p50_ms"] == 400
     assert next(entry for entry in measurements if not entry["stream"])["p50_ms"] == 200

@@ -11,6 +11,7 @@ import pytest
 from giraffe import runner
 from giraffe.models import Limits, RequestRecord
 from tests.test_runner import check, config
+from tests.clock_helpers import seam_time
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -111,7 +112,7 @@ def test_recovery_refills_workers_while_slow_peer_is_still_running(endpoint, mon
     from tests.virtual_clock import run_virtual
 
     async def scenario():
-        monkeypatch.setattr("tests.test_load_reliability.time", runner.time)
+        monkeypatch.setattr("tests.test_load_reliability.time", seam_time())
         def delay(spec, index):
             return .07 if spec.scenario == "sustained" and index == 0 else .008
         monkeypatch.setattr(endpoint, "delay", staticmethod(delay))
@@ -149,7 +150,7 @@ def test_recovery_tiny_load_allowance_cannot_claim_configured_concurrency(endpoi
     from tests.virtual_clock import run_virtual
 
     async def scenario():
-        monkeypatch.setattr("tests.test_load_reliability.time", runner.time)
+        monkeypatch.setattr("tests.test_load_reliability.time", seam_time())
         monkeypatch.setattr(endpoint, "delay", staticmethod(
             lambda spec, index: .06 if spec.scenario == "sustained" else .004))
         report = await runner.run_suite(config(checks=["recovery"], concurrency=3, max_requests=5,
@@ -214,9 +215,7 @@ async def test_matched_ratio_qualifies_client_delay_in_both_controls_and_probes(
         return original(run, target)
 
     monkeypatch.setattr(runner, '_checks', delayed)
-    limits = Limits(min_samples=2, **{
-        'recovery_max_ratio' if check_id == 'recovery' else 'fairness_max_ratio': 100,
-    })
+    limits = Limits(min_samples=2, recovery_max_ratio=100)
     report = await runner.run_suite(config(checks=[check_id], sustained_seconds=.25, limits=limits))
     outcome = check(report, check_id)
     assert outcome.status == expected
@@ -225,3 +224,36 @@ async def test_matched_ratio_qualifies_client_delay_in_both_controls_and_probes(
 
 
 # Fake inference clients in this module use the matching local tokenizer.
+
+
+def test_runner_built_failure_records_leave_client_preparation_unrecorded(endpoint, monkeypatch):
+    from giraffe.performance import build_performance
+    from tests.virtual_clock import run_virtual
+
+    original = endpoint.execute
+    async def flaky(self, spec, **kwargs):
+        if spec.scenario == 'sustained' and sum(item[0].scenario == 'sustained' for item in endpoint.calls) % 3 == 0:
+            endpoint.calls.append([spec, time.monotonic(), None])
+            raise OSError('connection reset')
+        result = await original(self, spec, **kwargs)
+        result.client_preparation_ms = .5
+        return result
+
+    async def scenario():
+        monkeypatch.setattr("tests.test_load_reliability.time", seam_time())
+        monkeypatch.setattr(endpoint, 'execute', flaky)
+        report = await runner.run_suite(config(checks=['recovery'], max_requests=40,
+            sustained_seconds=10, stop_after_errors=100, limits=Limits(recovery_max_ratio=10, min_samples=2)))
+        failed = [r for r in report.requests if r.error and r.error.startswith('client failure')]
+        measured = [r for r in report.requests if r.client_preparation_ms is not None]
+        # Runner-built failure records were never timed by the client: unrecorded, not 0 ms.
+        assert failed and all(r.client_preparation_ms is None for r in failed)
+        assert measured and all(r.client_preparation_ms == .5 for r in measured)
+        window = 'full:sustained'
+        sustained = [r for r in report.requests if r.scenario == 'sustained']
+        summary = build_performance(report, window=window)['targets'][0]['summaries'][window]
+        assert summary['window']['request_count'] == len(sustained)
+        prepared = summary['metrics']['client_preparation']
+        assert prepared['sample_count'] == sum(r.client_preparation_ms is not None for r in sustained) < len(sustained)
+
+    run_virtual(monkeypatch, scenario())

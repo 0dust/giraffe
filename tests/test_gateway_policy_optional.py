@@ -8,6 +8,7 @@ import pytest
 from giraffe.models import RunConfig
 from giraffe.planning import request_plan
 from giraffe.runner import run_suite
+from tests.virtual_clock import run_virtual
 
 
 def configuration():
@@ -16,7 +17,6 @@ def configuration():
 
 
 async def test_unconfigured_policy_is_unavailable_without_traffic(tmp_path, capsys):
-    from giraffe.cli import _print_result
     from giraffe.reporting import write_report, reproduction_export, compare_baseline
 
     config = configuration()
@@ -27,10 +27,10 @@ async def test_unconfigured_policy_is_unavailable_without_traffic(tmp_path, caps
     assert not report.requests
     row = next(row for row in request_plan(config)["rows"] if row["id"] == "gateway_policy")
     assert row["requests_per_target"] == 0 and "unavailable" in json.dumps(row)
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    assert "unavailable" in html_path.read_text()
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, directory=tmp_path)
     assert reproduction_export(report)["gateway_policy"]["proxy"]["qualification"] == "unavailable"
-    _print_result(report, json_path, html_path, tmp_path, {})
     assert "unavailable" in capsys.readouterr().out
     assert compare_baseline(report, report.model_copy(deep=True)).baseline["status"] == "inconclusive"
 
@@ -142,7 +142,7 @@ async def test_shared_token_evidence_has_precedence_over_policy_probes(monkeypat
         ordinary.append("performance_evidence_probe")
     ordinary.extend(["generation", "generation"])
     identity_count = max(0, cap - len(ordinary)) if policy == "available" else 0
-    assert report.observations["request_budget_used"] == len(sent) == len(ordinary) + identity_count
+    assert report.observations["request_counts"]["budget_counted"] == len(sent) == len(ordinary) + identity_count
     assert sent[:len(ordinary)] == ["Bearer shared-secret"] * len(ordinary)
     assert all(auth in {"Bearer limited-secret", "Bearer peer-secret"} for auth in sent[len(ordinary):])
     assert [record.scenario for record in report.requests] == ordinary + ["gateway_policy"] * identity_count
@@ -188,53 +188,57 @@ def test_attribution_budget_plan_keeps_policy_and_shared_compatibility_work():
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("policy", ["absent", "unconfigured", "missing", "available"])
-async def test_recovery_reserves_only_usable_policy_work(monkeypatch, policy):
-    from tests.test_gateway_policy import configuration as configured_policy
+def test_recovery_reserves_only_usable_policy_work(monkeypatch, policy):
+    async def scenario():
+        from tests.test_gateway_policy import configuration as configured_policy
 
-    raw = configured_policy(users=[dict(identity="limited", requests=4, rpm=2),
-                                   dict(identity="peer", requests=3, rpm=3)]).model_dump(mode="json")
-    raw.update(checks=["recovery"], stream=False, samples=2, concurrency=3, max_requests=10,
-               sustained_seconds=2, max_memory_mb=0, retention="all", limits={"min_samples": 2})
-    if policy != "absent":
-        raw["checks"].append("gateway_policy")
-    if policy in {"absent", "unconfigured"}:
-        raw["gateway_policy"] = None
-    raw["targets"][0]["api_key_env"] = "SHARED"
-    monkeypatch.setenv("SHARED", "shared-secret")
-    monkeypatch.delenv("LIMITED", raising=False)
-    monkeypatch.delenv("PEER", raising=False)
-    if policy == "available":
-        monkeypatch.setenv("LIMITED", "limited-secret")
-        monkeypatch.setenv("PEER", "peer-secret")
-    config = RunConfig.model_validate(raw)
-    sent = []
+        raw = configured_policy(users=[dict(identity="limited", requests=4, rpm=2),
+                                       dict(identity="peer", requests=3, rpm=3)]).model_dump(mode="json")
+        raw.update(checks=["recovery"], stream=False, samples=2, concurrency=3, max_requests=10,
+                   sustained_seconds=2, max_memory_mb=0, retention="all", limits={"min_samples": 2})
+        if policy != "absent":
+            raw["checks"].append("gateway_policy")
+        if policy in {"absent", "unconfigured"}:
+            raw["gateway_policy"] = None
+        raw["targets"][0]["api_key_env"] = "SHARED"
+        monkeypatch.setenv("SHARED", "shared-secret")
+        monkeypatch.delenv("LIMITED", raising=False)
+        monkeypatch.delenv("PEER", raising=False)
+        if policy == "available":
+            monkeypatch.setenv("LIMITED", "limited-secret")
+            monkeypatch.setenv("PEER", "peer-secret")
+        config = RunConfig.model_validate(raw)
+        sent = []
 
-    async def handler(request):
-        if request.method != "POST":
-            return httpx.Response(404)
-        sent.append(request.headers["authorization"])
-        prompt = json.loads(request.content)["messages"][0]["content"]
-        prefix = "Copy exactly, with no extra text:\n"
-        answer = prompt.removeprefix(prefix) if prompt.startswith(prefix) else "L8N2"
-        await asyncio.sleep(.025)
-        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": answer},
-            "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": max(1, len(answer.split()))}})
+        async def handler(request):
+            if request.method != "POST":
+                return httpx.Response(404)
+            sent.append(request.headers["authorization"])
+            prompt = json.loads(request.content)["messages"][0]["content"]
+            prefix = "Copy exactly, with no extra text:\n"
+            answer = prompt.removeprefix(prefix) if prompt.startswith(prefix) else "L8N2"
+            await asyncio.sleep(.025)
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": answer},
+                "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": max(1, len(answer.split()))}})
 
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
-    report = await run_suite(config)
-    recovery = next(check for check in report.checks if check.id == "recovery")
-    budget = recovery.metrics["sustained_budget"]
-    assert report.observations["request_budget_used"] == len(sent) == 10
-    if policy == "available":
-        assert budget["allowance"] == 0 and budget["reserved_later"] == 9
-        assert sent[:4] == ["Bearer shared-secret"] * 4
-        assert len([record for record in report.requests if record.identity]) == 6
-    else:
-        assert recovery.status == "pass", recovery.summary
-        assert budget["allowance"] == 6 and budget["reserved_later"] == 2
-        assert sent == ["Bearer shared-secret"] * 10
-        assert [record.scenario for record in report.requests] == ["recovery_baseline"] * 2 + ["sustained"] * 6 + ["recovery"] * 2
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+        report = await run_suite(config)
+        recovery = next(check for check in report.checks if check.id == "recovery")
+        budget = recovery.metrics["sustained_budget"]
+        assert report.observations["request_counts"]["budget_counted"] == len(sent) == 10
+        if policy == "available":
+            assert budget["allowance"] == 0 and budget["reserved_later"] == 9
+            assert sent[:4] == ["Bearer shared-secret"] * 4
+            assert len([record for record in report.requests if record.identity]) == 6
+        else:
+            assert recovery.status == "pass", recovery.summary
+            assert budget["allowance"] == 6 and budget["reserved_later"] == 2
+            assert sent == ["Bearer shared-secret"] * 10
+            assert [record.scenario for record in report.requests] == ["recovery_baseline"] * 2 + ["sustained"] * 6 + ["recovery"] * 2
+
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -333,7 +337,7 @@ async def test_unavailable_policy_credentials_do_not_consume_requests(monkeypatc
     assert [user["dispatched"] for user in policy["users"]] == [0, 0]
     assert not sent
     assert not report.requests
-    assert report.observations["request_budget_used"] == 0
+    assert report.observations["request_counts"]["budget_counted"] == 0
     assert report.abort_reason is None
 
 
@@ -429,7 +433,7 @@ async def test_optional_policy_preserves_shared_traffic_at_run_limits(monkeypatc
             assert report.abort_reason is None
             assert report.limits_reached == ["max_requests"]
             assert report.observations["request_limit_scopes"] == ["gateway"]
-            assert report.observations["request_budget_used"] == len(sent) == 7
+            assert report.observations["request_counts"]["budget_counted"] == len(sent) == 7
             summary = policy.metrics["gateway_policy"]
             assert sum(user["dispatched"] for user in summary["users"]) == 1
             assert summary["qualification"] == "unverified"
@@ -501,8 +505,8 @@ async def test_inline_policy_limit_preserves_saved_serving_comparison(monkeypatc
     raw[limit] = 1
     current = await run_suite(RunConfig.model_validate(raw))
 
-    baseline_path, _ = write_report(baseline, tmp_path / "baseline")
-    current_path, _ = write_report(current, tmp_path / "current")
+    baseline_path = write_report(baseline, tmp_path / "baseline")
+    current_path = write_report(current, tmp_path / "current")
     baseline, current = [RunReport.model_validate_json(path.read_bytes()) for path in (baseline_path, current_path)]
     assert sent[:3] == ["Bearer shared-secret"] * 3
     assert sent[3:] and all(auth != "Bearer shared-secret" for auth in sent[3:])
@@ -531,10 +535,15 @@ async def test_inline_policy_limit_preserves_saved_serving_comparison(monkeypatc
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("cap,overlap,counts,reasons", [
     (13, False, [2, 1], [
+        {"The target request limit interrupted the configured gateway policy probes."},
+        {"maximum request budget reached"},
+    ]),
+    # With overlapping targets, the second target can hit its own quota before
+    # the first target exhausts the global budget. Both budget reasons are valid.
+    (17, True, [4, 3], [{None}, {
         "The target request limit interrupted the configured gateway policy probes.",
         "maximum request budget reached",
-    ]),
-    (17, True, [4, 3], [None, "maximum request budget reached"]),
+    }]),
 ])
 async def test_policy_budget_stop_reason_belongs_to_the_target(monkeypatch, cap, overlap, counts, reasons):
     from tests.test_gateway_policy import configuration as configured_policy
@@ -580,18 +589,19 @@ async def test_policy_budget_stop_reason_belongs_to_the_target(monkeypatch, cap,
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handle), **kw))
     report = await run_suite(config, progress=progress)
     assert [offered["proxy"], offered["second"]] == counts
-    assert report.observations["request_budget_used"] == cap
+    assert report.observations["request_counts"]["budget_counted"] == cap
     assert report.observations["request_limit_scopes"] == ["gateway"]
     assert report.limits_reached == ["max_requests"] and report.abort_reason is None
     assert all(check.status == "pass" for check in report.checks if check.id == "serving")
 
     policies = [check for check in report.checks if check.id == "gateway_policy"]
-    for check, dispatched, reason in zip(policies, counts, reasons, strict=True):
+    for check, dispatched, allowed_reasons in zip(policies, counts, reasons, strict=True):
         summary = check.metrics["gateway_policy"]
         observation = report.observations["targets"][check.target]["gateway_policy"]
         assert summary["complete"] == (dispatched == 4)
         assert sum(user["dispatched"] for user in summary["users"]) == dispatched
-        assert summary["stop_reason"] == reason
+        reason = summary["stop_reason"]
+        assert reason in allowed_reasons
         assert bool(observation.get("budget_limited")) == (reason is not None)
         if reason is not None:
             assert reason in check.summary
@@ -603,7 +613,7 @@ async def test_isolated_policy_completed_at_exact_cap_keeps_verdict(monkeypatch)
 
     check, report, sent = await exercise(monkeypatch, full=True, max_requests=13)
     summary = check.metrics["gateway_policy"]
-    assert len(sent) == report.observations["request_budget_used"] == 13
+    assert len(sent) == report.observations["request_counts"]["budget_counted"] == 13
     assert check.status == "pass" and summary["qualification"] == "observed"
     assert summary["complete"] and summary["stop_reason"] is None
     assert report.abort_reason is None

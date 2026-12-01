@@ -18,7 +18,7 @@ pytestmark = pytest.mark.usefixtures('local_tokenizer')
 def save_report(root, count=1):
     value = report(RunConfig.model_validate(config()))
     value.requests = [value.requests[0].model_copy(update={'id': str(index)}) for index in range(count)]
-    path, _ = write_report(value, root / 'saved')
+    path = write_report(value, root / 'saved')
     return path
 
 
@@ -108,7 +108,7 @@ def test_import_stdout_cannot_corrupt_helper_protocol(tmp_path, monkeypatch):
     status, size = struct.unpack('!II', result.stdout[:8])
     assert status == 200
     assert len(result.stdout[8:]) == size
-    assert json.loads(result.stdout[8:])['report']['request_count'] == 1
+    assert json.loads(result.stdout[8:])['report']['request_counts']['sent'] == 1
     assert b'python import noise' in result.stderr and b'fd import noise' in result.stderr
 
 
@@ -140,6 +140,8 @@ async def test_run_start_does_not_wait_for_recovery_parse(tmp_path, monkeypatch)
             'owner_pid': owner.pid, 'owner_host': socket.gethostname(),
             'heartbeat_at': web._now()}
     write_metadata(directory, meta)
+    # Recovery parses only a run with an intact journal (a header line; empty is not, #8).
+    (directory / 'evidence.jsonl').write_text('{"type":"header"}\n')
     assert run_alive(directory, meta)  # Fresh heartbeat defers startup recovery.
     entered, release, exited = threading.Event(), threading.Event(), threading.Event()
     original_recover = web.recover_evidence

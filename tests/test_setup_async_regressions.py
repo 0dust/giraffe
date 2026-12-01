@@ -1,7 +1,5 @@
 """Restored setup DOM fixture and the backend baseline migration contract."""
 
-import httpx
-from giraffe.web import create_app
 
 
 # Give the existing renderer DOM fixture normal form-control behavior. Application
@@ -32,14 +30,3 @@ state.baselines=[{id:'base',name:'Baseline'}];state.prefillBaseline='base';
 syncTestControls=updateBounds=updateRestart=syncConfigView=syncPackControls=renderRequestPreview=watchPlanViewport=scheduleTokenizerSelection=renderTokenizerSelection=()=>{};
 renderNew();
 '''
-
-
-async def test_matching_legacy_baseline_preserves_load_at_launch(tmp_path):
-    archived = {"targets": [{"name": "old", "url": "http://old/v1", "model": "old-model"}],
-                "checks": ["access", "capacity"], "request_timeout_seconds": 15}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)),
-                                 base_url="http://localhost") as client:
-        response = await client.post("/api/config/draft", json=archived)
-    assert response.status_code == 200
-    normalized = response.json()
-    assert "load" in normalized["config"]["checks"]
