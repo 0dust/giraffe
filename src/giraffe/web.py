@@ -2232,7 +2232,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 if reader.peek() or not result.get("run_id") or "overall" not in result:
                     raise ValueError("Invalid report summary")
             return result
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             return None
 
     @lru_cache(maxsize=64)
@@ -3095,7 +3095,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining > 0 and detail["journal_idle"]:
                         await asyncio.sleep(remaining)
-                        detail = await run_in_threadpool(run_detail, identifier, journal_after=after)
+                        detail = await run_in_threadpool(partial(run_detail, identifier, journal_after=after,
+                                                                 report_content=False))
                     if detail["state"] in states.RUN_IN_PROGRESS_STATES:
                         return {"seq": detail["seq"], "reset": detail["journal_reset"], "idle": detail["journal_idle"],
                                 "events": [], "records": detail["live_requests"], "checks": [], "state": detail["state"],
@@ -3117,15 +3118,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             pair = None
             if feed.get("terminal"):
                 # Every terminal poll re-derives (state, recovery) from the files, as detail
-                # does: listing mode reads only per-revision caches (report_facts, listing
-                # fields, journal probes), never a full parse of an unchanged report (C2).
+                # does. Requesting detail without its report body uses the schema validation
+                # and compact fields cached for this revision, including validation failures.
                 # Nothing derived is kept between polls. The response pair and the feed's
                 # reconcile come from one run_detail snapshot; it reconciles the feed only
                 # when the files and metadata did not change during the read. If no read is
                 # stable, the last read's pair is answered and nothing is stored.
                 for _ in range(3):
                     read_from = (await run_in_threadpool(run_files_revision, identifier), metadata_revision(identifier))
-                    detail = await run_in_threadpool(partial(run_detail, identifier, listing=True))
+                    detail = await run_in_threadpool(partial(run_detail, identifier, report_content=False))
                     read_to = (await run_in_threadpool(run_files_revision, identifier), metadata_revision(identifier))
                     if read_from == read_to:
                         break
