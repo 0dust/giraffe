@@ -103,6 +103,13 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
     try:
         report = load_report(path)
+    except ValueError as error:
+        # An existing report.json is a final artifact and is never replaced here, even when
+        # corrupt. With an intact journal kept, name the manual step (recovery given_up).
+        if _corrupt_report_with_journal(path):
+            raise ValueError(f"{error}. Its evidence journal is intact: move report.json aside, then run "
+                             f"giraffe report {path} again to rebuild the report from the journal.") from None
+        raise
     except FileNotFoundError as error:
         # An intact journal outranks summary.json: it is rebuilt into a report (F14).
         from giraffe.storage import is_baseline_path, journal_intact
@@ -168,6 +175,17 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
         return recovered
     _defer(deferred, _reconcile, path, report)
     return report
+
+
+def _corrupt_report_with_journal(path: Path) -> bool:
+    from giraffe.storage import REPORT_NOT_OWNS, is_baseline_path, journal_intact, report_ownership
+
+    if not path.is_dir() or is_baseline_path(path):
+        return False
+    try:
+        return report_ownership(path) == REPORT_NOT_OWNS and journal_intact(path)
+    except OSError:
+        return False  # the journal is unreadable now
 
 
 def _defer(deferred: list[OSError] | None, function, *args, **kwargs) -> None:
@@ -676,7 +694,11 @@ def _main(argv: list[str] | None = None) -> int:
                     print(f"{name}: {_disk_size(value) if value else 'disabled'}")
                 for row in result["runs"]:
                     protection = f"; protected: {row['protected_reason']}" if row["protected"] else ""
-                    print(f"  {row['id']}: {_disk_size(row['bytes'])} on disk{protection}")
+                    recovery = row["recovery"]
+                    recovery = ("" if recovery["state"] == states.RECOVERY_NONE else
+                                f"; recovery: {recovery['state']} ({recovery['attempts']}/{recovery['max_attempts']}"
+                                " failed attempts)")
+                    print(f"  {row['id']}: {_disk_size(row['bytes'])} on disk{protection}{recovery}")
             return 0
         if args.command == "cleanup":
             from giraffe.storage import apply_cleanup, cleanup_plan
@@ -1094,12 +1116,16 @@ def _main(argv: list[str] | None = None) -> int:
             export_resources()
             if interrupted["requested"]:
                 cancelled = asyncio.CancelledError()
-            from giraffe.storage import automatic_cleanup, update_metadata
+            from giraffe.storage import automatic_cleanup, report_identity, update_metadata
 
             policy = _auto_cleanup_policy(args)
             metadata_saved = True
+            # In the same write as the final state: listings, storage and cleanup trust this
+            # unchanged report.json without parsing it (storage.report_ownership).
+            identity = report_identity(directory / "report.json")
             try:
                 save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
+                           **({"report_identity": identity} if identity is not None else {}),
                            **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}), resources={
                     "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
                     "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})

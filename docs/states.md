@@ -248,7 +248,7 @@ CLI-owned runs write `running`, `completed`, `interrupted` or `error`. They neve
 | `completed` | `error` |
 | `error` | `interrupted` |
 
-An interrupted run can recover on the next server start to `completed` or `error`.
+An interrupted run can recover on the next server start, or on a later pass of the server's recovery sweep, to `completed` or `error`.
 After the server gives up recovering a run, `giraffe report <run-dir> --html` can manually recover its retained evidence and move `error` to `interrupted`.
 The API reports `error` for a completed run whose saved report is unreadable. This does not rewrite `.web.json`.
 Repeated writes of the same run state are allowed.
@@ -270,6 +270,37 @@ Every writer of `.web.json` `error` also sets `error_kind`, so reconciliation ne
 | `finalization_failed` | Server finalization raised |
 
 Reconciliation derives state from the files on disk. A valid `report.json` clears the recovery keys `recovery_attempts` and `recovery_retry_at`, and clears `error`, `error_id` and `error_kind` for `recovery_failed`, `writer_stopped`, `server_stopped`, `status_unsaved` and `report_unsaved`, and for `html_export` once `report.html` exists. Error keys are cleared only when the row leaves `error`; an `error` row always keeps its explanation. A valid `report.json` also sets `stop_kind` and `abort_reason` from the report and outranks `summary.json` everywhere: reconciliation (and server recovery) removes a superseded `summary.json`, and a leftover one is ignored. An intact `evidence.jsonl` (its first line is a complete header or record; an empty or truncated journal is not intact) keeps the run recoverable even when `summary.json` exists; any other `error` row (for example a given-up recovery) stays `error` until recovered explicitly. Only an in-progress row (`queued`, `running`, `stopping`) with a live owner is left alone. Reconciliation and recovery never write, lock or remove anything under `.baselines`, and read run metadata files (`.web.json`, `summary.json`) only up to 1 MiB.
+
+## Evidence recovery
+
+Evidence recovery has one state per run directory, separate from the run lifecycle. The server's recovery sweep and every surface below use the same decision:
+
+| State | Meaning | What to do |
+| --- | --- | --- |
+| `none` | Nothing needs recovery: there is no intact `evidence.jsonl` (missing, empty, or truncated before its first complete line), a valid `report.json` (or one from another schema) owns the outcome, the journal was released, or a live writer owns the run. | Read the report or summary when available. |
+| `pending` | An intact, unreleased journal the server will rebuild into a report, with no failed attempt yet. A journal that cannot be read right now also reads `pending`: each failed read counts as a failed attempt. A dead writer still labeled `queued`, `running` or `stopping` reads `pending` before the sweep updates its run state. | Wait for the server's recovery sweep (it runs at start and periodically for the server's lifetime), or run `giraffe report RUN_DIR` with an export option. |
+| `retrying` | As `pending`, after at least one failed attempt. | The server retries at `retry_at`; `giraffe report RUN_DIR` can also try. |
+| `given_up` | An intact, unreleased journal the server will not rebuild: the maximum attempts failed, the folder is not one the server adopts (its `.web.json` `id` does not name the folder, for example a renamed or copied run), or the run is in a state recovery never starts from (for example a `completed` run whose `report.json` is corrupt). The journal stays protected from cleanup. | Run `giraffe report RUN_DIR` with an export option (no attempt limit; it never replaces an existing `report.json`, so move a corrupt one aside first, as its error says), or release the journal with `giraffe runs keep RUN_DIR --off`, then [preview and apply cleanup](resources.md#recovering-an-interrupted-run). A folder the server does not adopt cannot record a release: the release fails with an error, and `giraffe report RUN_DIR` is the manual step. |
+
+Run detail, history, events, `/api/storage` and `giraffe runs list` include a `recovery` object:
+
+| Field | Meaning |
+| --- | --- |
+| `state` | One of `none`, `pending`, `retrying`, `given_up`. |
+| `attempts` | Failed automatic recovery attempts; 0 for `none`. Invalid stored counts (booleans, negative numbers, non-integers) read as 0. |
+| `max_attempts` | The automatic attempt limit, 5. |
+| `retry_at` | ISO-8601 UTC time of the next automatic attempt for `retrying`, else null. An invalid or out-of-range stored time reads as null, and the server retries on its next pass. |
+
+Rules that affect what you see:
+
+- **Report validity.** `report.json` owns the evidence when it is a valid report (or one from another schema). A missing, corrupt or truncated report does not. One that exists but cannot be read right now is unknown: it is never replaced, no attempt is counted, and recovery reads `none` until it can be read again.
+- **Cleanup protection.** Cleanup removes a run that has an `evidence.jsonl` only when `report.json` owns it or that exact journal version was released. Otherwise the journal stays protected.
+- **Release.** `giraffe runs keep RUN_DIR --off` and `POST /api/runs/{id}/keep` with `{"keep": false}` release the current journal version whenever `report.json` does not own it. The server then never rebuilds that journal automatically. When no release can be recorded (a folder the server does not adopt), they fail with an error (HTTP 409).
+- **Journal check before saving.** Immediately before saving a rebuilt report, the server checks under the run's lock that the journal version, the release and the recovery state are unchanged. If not, it saves nothing and counts no attempt. A request appended while the report is being saved is not covered yet ([#261](https://github.com/0dust/giraffe/issues/261)).
+
+Successful recovery clears `recovery_attempts` and `recovery_retry_at`, and the failed attempt's `error`, `error_id` and `error_kind` (by `error_kind` `recovery_failed`); other errors stay.
+
+Retry attempts belong to the run, not to a journal version: appending to or replacing a released journal protects it from cleanup again and restores the earlier outcome. A run that had given up reads `given_up` with its attempts again; a run that was still retrying reads `pending` or `retrying` and the server recovers it. `giraffe report RUN_DIR` is a manual rebuild: it ignores the release and the attempt count, and never replaces an existing `report.json`.
 
 ## Stop reasons
 
@@ -510,13 +541,13 @@ Aggregation compares these fixed values exactly. For reason text emitted by sour
 
 ## Reading states from a program
 
-`giraffe describe` and GET `/api/capabilities` include a `states` block with vocabularies, transitions, stop reasons and exit codes.
+`giraffe describe` and GET `/api/capabilities` include a `states` block with vocabularies, transitions, stop reasons and exit codes, plus `recovery_states` and `recovery_max_attempts`.
 Its `exit_codes` maps verdicts to codes and includes `cancelled`, `usage_error` and `default` keys. Stop reasons are open to free text.
 
 Run detail, history, events, start and cancel responses include `terminal`.
 It is true for `completed`, `interrupted` and `error`: no process is working on the run.
 
-Run detail, history and events also include `recoverable`. It is true only for an `interrupted` run that still has its `evidence.jsonl` and has no valid saved report; such a run can still become `completed` or `error`. A valid report finishes recovery even if journal cleanup failed or a crash left the journal behind. To wait for a final state, poll until `terminal` is true and `recoverable` is false, with your own time limit: recovery runs when the server starts or when you run the recovery command.
+Run detail, history and events also include `recoverable`: true exactly when `recovery.state` is `pending` or `retrying` (see [Evidence recovery](#evidence-recovery)); such a run can still become `completed` or `error`. A valid report finishes recovery even if journal cleanup failed or a crash left the journal behind. To wait for a final state, poll until `terminal` is true and `recovery.state` is `none` or `given_up`, with your own time limit. `given_up` ends automatic recovery; manual recovery can still move the run to `interrupted` with recovery `none`.
 
 The web metadata helper, CLI run writer, and storage metadata updater check run-state writes against the transition table above. A write the table does not declare is still saved, and logged as a warning; the test suite fails on it.
 

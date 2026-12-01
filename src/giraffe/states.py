@@ -219,6 +219,15 @@ ERROR_WRITER_STOPPED: Final = "The writer stopped before a complete report was s
 RUN_ERROR_KEYS: Final = ("error", "error_id", "error_kind")
 RUN_RECOVERY_KEYS: Final = ("recovery_attempts", "recovery_retry_at")
 
+# Evidence recovery is independent of the run lifecycle, one state per run directory.
+RECOVERY_NONE: Final = "none"
+RECOVERY_PENDING: Final = "pending"
+RECOVERY_RETRYING: Final = "retrying"
+RECOVERY_GIVEN_UP: Final = "given_up"
+RECOVERY_STATES: Final = (RECOVERY_NONE, RECOVERY_PENDING, RECOVERY_RETRYING, RECOVERY_GIVEN_UP)
+RECOVERY_ACTIVE_STATES: Final = frozenset({RECOVERY_PENDING, RECOVERY_RETRYING})
+RECOVERY_MAX_ATTEMPTS: Final = 5
+
 # Run stop reasons: RunState.reason and report.json abort_reason (fixed text only).
 STOP_CANCELLED_BY_USER: Final = "cancelled by user"
 STOP_RUN_CANCELLED: Final = "run cancelled"
@@ -475,9 +484,33 @@ def baseline_comparability(codes: Collection[str]) -> str:
         BASELINE_REASON_CODES.get(code, BASELINE_UNKNOWN) for code in codes])
 
 
-def run_recoverable(state: str | None, journal_present: bool, report_available: bool) -> bool:
-    """An interrupted journal needs recovery until a valid report owns its evidence."""
-    return state == RUN_INTERRUPTED and journal_present and not report_available
+def recovery_state(state: str | None, *, error_kind: str | None, journal_intact: bool, report_complete: bool,
+                   released: bool, attempts: int, adoptable: bool) -> str:
+    """The one evidence-recovery decision, for the server's recovery sweep and every reader.
+
+    ``state`` is the run's derived metadata state (``storage.derive_run_metadata``
+    applied), so a dead writer still labelled running already reads ``interrupted``
+    and an in-progress state means a live writer owns the run. ``journal_intact``:
+    an intact journal, or one that cannot be read now (each failed read of it is a
+    failed attempt). ``report_complete``: report.json owns the evidence or cannot be
+    read now. ``released``: the current journal version was released with
+    ``set_kept(False)``. ``attempts``: normalized failed attempts. ``adoptable``: the
+    server reconciles this folder (``storage.is_giraffe_run``).
+
+    - none: no intact unreleased journal needs a report, or a live writer owns it.
+    - pending / retrying: the sweep will rebuild the report (retrying after a failure).
+    - given_up: an intact, unreleased journal the sweep will not rebuild: the maximum
+      attempts failed, the folder is not one the server adopts, or the run is in a
+      state recovery never starts from (for example a completed run whose report.json
+      is corrupt). Manual recovery still works.
+    """
+    if (not journal_intact or report_complete or released or state is None
+            or state in RUN_IN_PROGRESS_STATES):
+        return RECOVERY_NONE
+    if adoptable and attempts < RECOVERY_MAX_ATTEMPTS and (
+            state == RUN_INTERRUPTED or (state == RUN_ERROR and error_kind == ERROR_KIND_REPORT_UNSAVED)):
+        return RECOVERY_RETRYING if attempts else RECOVERY_PENDING
+    return RECOVERY_GIVEN_UP
 
 
 def describe() -> dict:
@@ -487,6 +520,7 @@ def describe() -> dict:
                        "usage_error": EXIT_CODE_USAGE, "default": EXIT_CODE_DEFAULT},
         "metric_states": list(METRIC_STATES), "unavailable_causes": list(UNAVAILABLE_CAUSES),
         "request_statuses": list(REQUEST_STATUSES), "run_states": list(RUN_STATES),
+        "recovery_states": list(RECOVERY_STATES), "recovery_max_attempts": RECOVERY_MAX_ATTEMPTS,
         "request_budget_exemptions": list(REQUEST_BUDGET_EXEMPTIONS),
         "setup_probe_scenarios": list(SETUP_PROBE_SCENARIOS),
         "request_outcomes": list(REQUEST_OUTCOMES),

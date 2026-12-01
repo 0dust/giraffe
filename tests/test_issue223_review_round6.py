@@ -88,12 +88,23 @@ async def test_sweep_recovers_after_a_journal_probe_eio(tmp_path, monkeypatch):
         assert not set(states.RUN_RECOVERY_KEYS) & meta_of(directory).keys()
 
 
-# P2-a recover_evidence: a warmed probe, then one EIO opening the journal to rebuild it.
+# P2-a recover_evidence: one EIO opening the journal to rebuild it (the probe, which
+# opens the journal on every call, read it fine).
 async def test_recover_evidence_eio_is_retried_not_terminal_even_after_restart(tmp_path, monkeypatch):
+    from giraffe import web
+
     directory = tmp_path / "run"
     interrupted_run(directory)
-    assert storage.journal_intact(directory) is True  # warmed: the probe does not open it again
-    armed = eio_once(monkeypatch, "evidence.jsonl")
+    real_recover = web.recover_evidence
+    armed = {"left": 1}
+
+    def recover(*args, **kwargs):
+        if armed["left"]:
+            armed["left"] = 0
+            raise OSError(errno.EIO, "Input/output error")  # opening the journal to rebuild it
+        return real_recover(*args, **kwargs)
+
+    monkeypatch.setattr(web, "recover_evidence", recover)
     async with served(tmp_path):
         assert armed["left"] == 0
         meta = meta_of(directory)

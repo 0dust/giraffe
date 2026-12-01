@@ -19,11 +19,12 @@ The per-run limit measures the compact, deduplicated JSON, including its storage
 To export replies from a replay, see
 [Replay saved prompts against vLLM](workloads.md#replay-saved-prompts-against-vllm).
 
-Runs with an `evidence.jsonl` journal and no `report.json` are protected from manual
-and automatic cleanup, including crashed runs and export failures with only a summary.
-Cleanup becomes available after a report is saved.
+Runs with an `evidence.jsonl` journal are protected from manual and automatic cleanup,
+including crashed runs and export failures with only a summary, until a valid `report.json`
+owns the evidence or that journal version is released with `giraffe runs keep RUN_DIR --off`.
+See [Evidence recovery](states.md#evidence-recovery).
 
-Use `giraffe storage --runs-dir runs` or the Runs page to inspect saved runs on disk, saved baselines, available disk space, and limits. `giraffe cleanup --runs-dir runs --older-than 30 --keep-latest 10 --max-total 2GiB` previews cleanup; add `--yes` to delete the preview's eligible runs. The criteria combine with OR: old runs, runs beyond the newest count, and oldest eligible runs needed to meet the size target. The newest count includes protected runs. A cleanup maximum must be positive; `--max-total 0` is rejected. To remove all unprotected runs, explicitly use `--older-than 0` and confirm with `--yes`. Protected runs are never deleted. Use `giraffe keep RUN_DIR` to protect a run, or `--off` to remove that marker. The active run, live running or stopping runs, saved baseline source runs, and directories containing files Giraffe did not write are also protected. Filenames alone never prove ownership: cleanup requires a `.web.json` whose `id` matches the directory name, or a bounded Giraffe report header with nonempty `run_id`, `started_at`, `finished_at` and `suite_version`, a supported schema (`2`, `3` or `4`), a Giraffe `overall` verdict and an object-valued `manifest`. Four generic string fields alone are insufficient proof. Other report-like directories (including pytest coverage reports) appear as protected with reason **not a Giraffe run**. The same proof is rechecked immediately before manual or automatic deletion. Empty or temporary-only baseline directories left by failed saves do not protect other runs; malformed actual baseline files still trigger conservative protection. Legacy `tmpXXXXXXXX` files from Giraffe's old atomic writer are recognized. Baselines are never cleaned. The UI requires a preview followed by a separate delete confirmation. Apply builds one fresh plan and revalidates each confirmed directory and its protections before deletion; it never adds unconfirmed IDs. Both the UI and CLI report the actual deleted count and bytes freed on disk, followed by each skipped ID and its reason. The Runs page keeps this result visible after the dialog closes and history refreshes, including when no runs were deleted. Storage reads prefer web metadata or cached report identity/time fields, rather than repeatedly decoding retained bodies. Storage, cleanup, keep and pre-start filesystem work use the web threadpool. A storage lookup failure leaves run history usable with an unavailable-storage notice.
+Use `giraffe storage --runs-dir runs` or the Runs page to inspect saved runs on disk, saved baselines, available disk space, and limits. `giraffe cleanup --runs-dir runs --older-than 30 --keep-latest 10 --max-total 2GiB` previews cleanup; add `--yes` to delete the preview's eligible runs. The criteria combine with OR: old runs, runs beyond the newest count, and oldest eligible runs needed to meet the size target. The newest count includes protected runs. A cleanup maximum must be positive; `--max-total 0` is rejected. To remove all unprotected runs, explicitly use `--older-than 0` and confirm with `--yes`. Protected runs are never deleted. Use `giraffe keep RUN_DIR` to protect a run, or `--off` to remove that marker. The active run, live running or stopping runs, saved baseline source runs, and directories containing files Giraffe did not write are also protected. Filenames alone never prove ownership: cleanup requires a `.web.json` whose `id` matches the directory name, or a bounded Giraffe report header with nonempty `run_id`, `started_at`, `finished_at` and `suite_version`, a supported schema (`2`, `3` or `4`), a Giraffe `overall` verdict and an object-valued `manifest`. Four generic string fields alone are insufficient proof. Other report-like directories (including pytest coverage reports) appear as protected with reason **not a Giraffe run**. The same proof is rechecked immediately before manual or automatic deletion. Empty or temporary-only baseline directories left by failed saves do not protect other runs; malformed actual baseline files still trigger conservative protection. Legacy `tmpXXXXXXXX` files from Giraffe's old atomic writer are recognized. Baselines are never cleaned. The UI requires a preview followed by a separate delete confirmation. Apply builds one fresh plan and revalidates each confirmed directory and its protections before deletion; it never adds unconfirmed IDs. Both the UI and CLI report the actual deleted count and bytes freed on disk, followed by each skipped ID and its reason. The Runs page keeps this result visible after the dialog closes and history refreshes, including when no runs were deleted. Storage reads prefer web metadata or cached report identity/time fields, rather than repeatedly decoding retained bodies: a `report.json` the server validated, unchanged since (the sweep records its identity in `.web.json`), is not parsed again by listing, storage or cleanup in any later process. Storage, cleanup, keep and pre-start filesystem work use the web threadpool. A storage lookup failure leaves run history usable with an unavailable-storage notice.
 
 Limits are checked before starting, without reserving space. Concurrent writers can consume free disk while a run executes. If JSON export fails, Giraffe marks the run as an error and tries to save a small `summary.json` with the measured overall result, per-check summaries, and request count. Check summaries are capped at 2,048 characters and visibly marked when truncated; titles are capped at 256 characters. The error message states whether that summary was saved and how many requests lost their evidence. If JSON is complete but `report.html` cannot be saved, or would exceed `--max-run-storage` (the limit covers `report.json` and `report.html` together), Giraffe keeps `report.json`, marks the run completed and shows one warning; it does not claim request evidence was lost. A failure to save final status metadata also stays a warning when the complete report exists.
 
@@ -102,7 +103,9 @@ Every CLI `giraffe run` with an output directory also journals finished requests
 not journaled). The journal is deleted once `report.json` is saved, so a run that
 finishes normally leaves only `report.json` and `.web.json`; scale-down runs keep it.
 If the process dies first (for example `kill -9`), `giraffe report RUN_DIR` rebuilds a
-report from the journal when no `report.json` or `summary.json` exists, saves `report.json`
+report from an intact journal when no valid `report.json` exists (an intact journal outranks
+`summary.json`; an existing `report.json` is never replaced, so move a corrupt or partial one
+aside first, as the error message says), saves `report.json`
 and `report.html` (within the default per-run storage limit) and prints the run summary.
 `report` exits 0 once it has printed a report, with or without `--html`, `--junit PATH` or
 `--summary-md PATH`, and 4 when the run folder or its report cannot be read.
@@ -113,8 +116,9 @@ Recovery:
   or this process's own PID counts as alive). When `.web.json` has no usable PID for this
   host, a recent heartbeat also refuses. If a PID was recycled, delete the stale
   `.web.json` and rerun the command;
-- leaves final artifacts authoritative: an existing or corrupt `report.json`, or a
-  `summary.json`, is never replaced from the journal;
+- leaves a valid `report.json`, or one from another schema, authoritative: it is never
+  replaced from the journal. A `report.json` that cannot be read right now is left alone
+  (exit 4); rerun the command once it can be read;
 - marks every check inconclusive and the report incomplete, with judge scores missing,
   except `scale_down`: its confirmed failures stay `fail` (so the overall result is `fail`),
   while its passing results become inconclusive;
@@ -123,9 +127,11 @@ Recovery:
 
 Recovery saves `report.json`, marks the run interrupted in `.web.json`, and leaves
 `evidence.jsonl` unchanged. Once JSON is saved, the recovered run is eligible for
-normal cleanup. To explicitly release an unrecoverable journal, use
-`giraffe runs keep RUN_DIR --off`, then preview and apply cleanup. This releases only
-the current journal: appending or replacing evidence protects it again. Active runs,
+normal cleanup. To explicitly release a journal the server will not recover (recovery
+state `given_up`, see [Evidence recovery](states.md#evidence-recovery)), use
+`giraffe runs keep RUN_DIR --off`, then preview and apply cleanup. A released journal is
+never recovered automatically. This releases only the current journal: appending or
+replacing evidence protects it again. Active runs,
 saved baseline sources and directories containing unrelated files remain protected.
 
 All newly serialized report, baseline, summary and web-state JSON is compact.

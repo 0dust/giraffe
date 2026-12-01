@@ -154,6 +154,7 @@ def test_describe():
                        "usage_error": states.EXIT_CODE_USAGE, "default": states.EXIT_CODE_DEFAULT},
         "metric_states": list(states.METRIC_STATES), "unavailable_causes": list(states.UNAVAILABLE_CAUSES),
         "request_statuses": list(states.REQUEST_STATUSES), "run_states": list(states.RUN_STATES),
+        "recovery_states": ["none", "pending", "retrying", "given_up"], "recovery_max_attempts": 5,
         "request_budget_exemptions": list(states.REQUEST_BUDGET_EXEMPTIONS),
         "setup_probe_scenarios": list(states.SETUP_PROBE_SCENARIOS),
         "request_outcomes": list(states.REQUEST_OUTCOMES),
@@ -285,10 +286,30 @@ def test_undeclared_scale_down_transition_fails_in_tests_and_warns_in_production
 
 
 @pytest.mark.parametrize("state", states.RUN_STATES)
-@pytest.mark.parametrize("report_available", [False, True])
-def test_only_interrupted_runs_with_pending_evidence_are_recoverable(state, report_available):
-    assert states.run_recoverable(state, False, report_available) is False
-    assert states.run_recoverable(state, True, report_available) is (state == "interrupted" and not report_available)
+@pytest.mark.parametrize("report_complete", [False, True])
+def test_recovery_state_follows_what_the_sweep_will_do(state, report_complete):
+    def decide(**overrides):
+        facts = {"error_kind": None, "journal_intact": True, "report_complete": report_complete,
+                 "released": False, "attempts": 0, "adoptable": True} | overrides
+        return states.recovery_state(state, **facts)
+
+    assert decide(journal_intact=False) == "none"
+    assert decide(released=True) == "none"
+    if report_complete or state in states.RUN_IN_PROGRESS_STATES:
+        expected = "none"
+    elif state == "interrupted":
+        expected = "pending"
+    else:
+        expected = "given_up"  # completed with a corrupt report, or an error the sweep never retries
+    assert decide() == expected
+    if expected == "pending":
+        assert decide(attempts=2) == "retrying"
+        assert decide(attempts=states.RECOVERY_MAX_ATTEMPTS) == "given_up"  # capped in the projection
+        assert decide(attempts=7) == "given_up"
+        assert decide(adoptable=False) == "given_up"  # the server never adopts it
+    if state == "error" and not report_complete:
+        assert decide(error_kind=states.ERROR_KIND_REPORT_UNSAVED) == "pending"
+        assert decide(error_kind=states.ERROR_KIND_RECOVERY_FAILED, attempts=5) == "given_up"
 
 
 def test_metric_availability_vocabulary_is_shared_and_described():
