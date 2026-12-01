@@ -50,7 +50,7 @@ Giraffe runs on macOS and Linux with Python 3.11 or newer. Windows is not suppor
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install "giraffe-llm==0.1.0a2"
+python -m pip install "giraffe-llm==0.1.0a3"
 ```
 
 ### 2. Start your run
