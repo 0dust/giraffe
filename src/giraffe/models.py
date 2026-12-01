@@ -2374,11 +2374,11 @@ class RequestRecord(PersistedModel):
     client_cancelled_ms: float | None = None
     elapsed_ms: float = 0
     stream_end_ms: float | None = None
-    # Version 0 denotes runner-built records without receipt-event evidence. All times
+    # Version 0 denotes saved records without receipt-event evidence. All times
     # below are monotonic milliseconds relative to the same request timer.
     timing_schema: int = 0
     first_token_ms: float | None = None
-    first_token_reason: str | None = "The request ended before the client recorded content events."
+    first_token_reason: str | None = "Timing schema predates client content-event collection."
     output_events: list[dict[str, Any]] = Field(default_factory=list)
     output_events_truncated: bool = False
     # The second useful answer SSE event may arrive in the first answer read.
@@ -2498,7 +2498,7 @@ class RequestRecord(PersistedModel):
     @property
     def tpot_direct_reason(self) -> str | None:
         if not self.timing_schema:
-            return "The request ended before the client recorded content events."
+            return "Timing schema predates client content-event collection."
         if not self.stream:
             return "Non-streamed replies do not provide token arrival timing."
         if not self.valid or self.status != "completed":

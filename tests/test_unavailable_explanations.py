@@ -11,7 +11,7 @@ import re
 
 import pytest
 
-from giraffe.availability import CAUSES, FORBIDDEN_TEXT, LIMITS, NO_ACTION_OK, RECORD_CAUSES, WindowFacts, explain_window
+from giraffe.availability import CAUSES, FORBIDDEN_TEXT, LIMITS, NO_ACTION_OK, WindowFacts, explain_window
 from giraffe.models import CHECK_NAMES, RequestRecord
 from giraffe.performance import KPI_IDS, build_performance, metric
 from giraffe.states import METRIC_STATES
@@ -163,68 +163,6 @@ def _coverage_reports():
     yield build_performance(default, window="full:correctness_c1")
 
 
-def _offered_names(windows, cohort=None):
-    from giraffe.performance import window_name
-    return {window_name(w) for w in windows if cohort is None or w.get('cohort_id') == cohort}
-
-
-# Text produced by the window-gap and per-request-cause explanations of this change.
-PR_REASON_MARKERS = ('none completed inside', 'before the client recorded', 'was not recorded for', 'other causes',
-                     *(f' {phrase}' for phrase, _, _ in RECORD_CAUSES.values()))
-
-
-def _assert_named_windows_offered(metrics, distributions, facts):
-    """Explanations name only offered windows, by their exact menu label, and a recommended window measures the metric."""
-    from giraffe.performance import _stage_label, _window_scope, build_performance as build
-    target = facts.window.get('target') or (facts.cohort[0].target if facts.cohort else None)
-    stages = facts.report.observations.get('targets', {}).get(target, {}).get('schedule_transitions', [])
-    hidden = {'Drain'} | {f"Stage {_stage_label(s)}" for s in stages if s.get('kind') != 'drain'}
-    scopes = {_window_scope(w) for w in facts.offered}
-    menu = {name: w for w in facts.offered if w.get('cohort_id') == facts.cohort_id
-            for name in _offered_names([w])}
-    for key, row in {**metrics, **distributions}.items():
-        if row.get('value') is not None:
-            continue
-        text = f"{row.get('reason') or ''} {row.get('action') or ''}"
-        # 4. No explanation this PR produces is clipped: a reason cut by the limit would be exactly the limit long.
-        if any(marker in (row.get('reason') or '') for marker in PR_REASON_MARKERS):
-            assert len(row['reason']) < LIMITS['reason'], (key, row)
-        # 1. A stage or Drain the menu does not offer is never named.
-        for name in hidden:
-            if re.search(rf'\b{re.escape(name)}(?![\w/])', text):
-                assert name in scopes, (name, scopes, key, row)
-        for place in re.findall(r'in the window (.+?\))', row.get('reason') or ''):
-            assert place in menu, (place, list(menu), key, row)
-        for name in re.findall(r'Choose (.+?) in the Measurement menu', row.get('action') or ''):
-            if name.startswith(('a ', 'an ', 'the ')):
-                continue
-            # 3. A recommended window is named by its exact, unique menu label.
-            assert name in menu, (name, list(menu), key, row)
-            window = menu[name]
-            assert window['id'] != facts.window.get('id'), (name, key, row)
-            # 2. Strict: rebuilt with build_performance, it has a computed value for this metric (a measured 0 counts).
-            other = build(facts.report, target=target, window=window['id'])['targets'][0]['summaries'][window['id']]['metrics'][key]
-            assert other['value'] is not None, (window['id'], key, other)
-
-
-@pytest.fixture(autouse=True)
-def named_windows_are_offered(monkeypatch):
-    """Applies the offered-window invariant to every explanation any test in this file builds."""
-    import giraffe.availability as availability
-    original, active = availability.explain_window, []
-
-    def checked(metrics, distributions, facts):
-        result = original(metrics, distributions, facts)
-        if not active:
-            active.append(True)
-            try:
-                _assert_named_windows_offered(metrics, distributions, facts)
-            finally:
-                active.pop()
-        return result
-    monkeypatch.setattr(availability, 'explain_window', checked)
-
-
 def test_no_generic_text_anywhere():
     for fixture in _coverage_reports():
         performance = fixture if isinstance(fixture, dict) else fixture.performance
@@ -300,6 +238,15 @@ def test_unknown_measure_degrades_with_observation_and_next_step():
 REPLY_ROWS = ('response_latency', 'first_useful_output', 'tpot', 'generation_pace',
               'client_ttft', 'itl', 'cached_tokens', 'answer_read_gap', 'reasoning_read_gap',
               'first_reasoning', 'input_tokens', 'output_throughput', 'arrival_first_output', 'arrival_completion')
+
+
+def test_legacy_timing_precedes_buffering_diagnosis():
+    rows = summary(issue_report(timing_schema=0, answer_reads=0, completion_tokens=10, output_tokens=10))['metrics']
+    for key in ('tpot', 'generation_pace', 'client_ttft', 'itl', 'answer_read_gap', 'first_reasoning'):
+        assert rows[key]['cause'] == 'data_missing'
+        assert 'older Giraffe' in rows[key]['reason']
+        assert rows[key]['action'] == 'Rerun with the current Giraffe.'
+        assert 'proxy' not in rows[key]['reason']
 
 
 @pytest.mark.parametrize('empty', [False, True])
@@ -453,23 +400,15 @@ def test_all_fixture_actions_respect_recorded_checks_and_stream_setting():
                         assert 'omit --no-stream' not in action, row
 
 
-def test_runner_built_failures_explain_missing_client_preparation_by_request_errors():
-    value = issue_report(status='failed', valid=False, first_output_ms=None, client_preparation_ms=None)
-    row = summary(value)['metrics']['client_preparation']
-    assert row['sample_count'] == 0 and row['cause'] == 'data_missing'
-    assert 'failed, timed out or were cancelled' in row['reason'] and '5/5' in row['reason']
-    assert 'request errors' in row['action']
-    assert 'Giraffe' not in row['reason'] + row['action']
-
-
 def test_missing_request_timestamps_are_not_missing_usage():
     row = summary(issue_report(dispatch_ms=None, completed_ms=None))['metrics']['request_throughput']
     assert row['cause'] == 'data_missing'
+    assert 'timestamps' in row['reason']
     assert row['state'] == 'insufficient_evidence'
-    assert 'Giraffe' not in row['action'] and 'dispatched' in row['reason']
+    assert 'current Giraffe' in row['action']
     output = summary(issue_report(dispatch_ms=None, completed_ms=None))['metrics']['output_throughput']
     assert output['cause'] == 'data_missing' and output['state'] == 'insufficient_evidence'
-    assert 'dispatched' in output['reason']
+    assert 'timestamps' in output['reason']
 
 
 @pytest.mark.parametrize('missing', ['usage.prompt_tokens', 'usage.completion_tokens'])
@@ -509,8 +448,7 @@ def test_mixed_pace_reasons_always_keep_dominant_counts(dominant):
     records = [record(str(i), **{**PACE_BASE, **updates}) for i in range(3)]
     records.append(record('short', **{**PACE_BASE, 'output_tokens': 1}))
     row = summary(report(records))['metrics']['generation_pace']
-    # Not applicable only when every lacking reply is; the short answer is an applicable cause.
-    assert row['cause'] == ('too_few_samples' if dominant == 'tool_call' else 'data_missing')
+    assert row['cause'] == ('not_applicable' if dominant == 'tool_call' else 'data_missing')
     assert '3/4' in row['reason']
 
 
@@ -690,97 +628,9 @@ def test_stage_dispatch_identity_survives_completion_in_drain():
     row = rows['goodput']
     assert row['cause'] == 'too_few_samples'
     assert 'dispatched 1 request' in row['reason']
-    assert '1 ended later in the run (1: completed).' in row['reason']
+    assert 'finished after it ended (during drain)' in row['reason']
     assert 'load_test.schedule.duration_seconds' in row['action']
     assert len(row['reason']) <= 200 and len(row['action']) <= 170
-
-
-@pytest.mark.parametrize('landing,reason,choice', [
-    ('drain', '2 ended later in the run (2: completed).', 'Choose Drain (1.00–2.00 s, 2 requests) in'),
-    ('next_stage', '2 ended later in the run (2: completed).',
-     'Choose Stage 4 requests/s (1.00–2.00 s, 1 requests) in'),
-    ('split', '2 ended later in the run (2: completed).',
-     'Choose full run (0.00–2.50 s, 3 requests) in'),
-    # Multi-user arrivals: a second user raises the rate, but the 2 requests/s stage dispatches nothing,
-    # so the menu hides it and the explanation must not name it.
-    ('hidden_stage', '2 ended later in the run (2: completed).', 'Choose full run (0.00–1.40 s, 2 requests) in'),
-])
-def test_stage_gap_names_the_recorded_window_holding_its_late_completions(landing, reason, choice):
-    # 1 s Load stage at 2 requests/s; both its replies complete after it ends.
-    ends = {'drain': (1200, 1400), 'next_stage': (1200, 1400), 'split': (1200, 2200), 'hidden_stage': (1200, 1400)}[landing]
-    timing = dict(check_ids=['load'], scenario='load_c1', stream=True, timing_schema=1, first_output_ms=10,
-                  client_preparation_ms=1, client_wait_ms=2, dispatch_lag_ms=3,
-                  load_point={'point_id': 'load_c1', 'source': 'primary', 'pattern': 'constant'},
-                  workload={'pattern': 'constant'})
-    records = [record(str(i), start=i * 500, end=end, scheduled_ms=i * 500, **timing) for i, end in enumerate(ends)]
-    if landing == 'drain':
-        transitions = [dict(stage_id='send', kind='arrival_rate', start_ms=0, end_ms=1000, check_id='load', intended_rate_rps=2),
-                       dict(stage_id='drain', kind='drain', start_ms=1000, end_ms=2000, check_id='load')]
-    elif landing == 'hidden_stage':
-        transitions = [dict(stage_id='send', kind='arrival_rate', start_ms=0, end_ms=1000, check_id='load', intended_rate_rps=1),
-                       # The second user's stage is recorded under this workload's point id.
-                       dict(stage_id='load_c1', kind='arrival_rate', start_ms=1000, end_ms=2000, check_id='load', intended_rate_rps=2)]
-    else:
-        # A 4 requests/s stage follows; Drain holds a different request's completion.
-        records.append(record('2', start=1500, end=2500, scheduled_ms=1500, **timing))
-        transitions = [dict(stage_id='send', kind='arrival_rate', start_ms=0, end_ms=1000, check_id='load', intended_rate_rps=2),
-                       dict(stage_id='send2', kind='arrival_rate', start_ms=1000, end_ms=2000, check_id='load', intended_rate_rps=4),
-                       dict(stage_id='drain', kind='drain', start_ms=2000, end_ms=3000, check_id='load')]
-    value = report(records, config={'targets': [{'name': 't'}], 'checks': list(CHECK_NAMES)},
-                   observations={'targets': {'t': {'schedule_transitions': transitions}}})
-    value.manifest['effective_checks'] = {name: {} for name in CHECK_NAMES}
-    value.performance = build_performance(value)
-    windows = value.performance['targets'][0]['windows']
-    stage = next(w for w in windows if w['id'].startswith('stage:0:'))
-    named = {'drain': lambda w: w.get('includes_drain') and w['kind'] == 'stage',
-             'next_stage': lambda w: w['kind'] == 'stage' and w['label'] == '4 requests/s',
-             'split': lambda w: w['kind'] == 'full', 'hidden_stage': lambda w: w['kind'] == 'full'}[landing]
-    target_window = next(w for w in windows if named(w))
-    keys = ('client_preparation', 'client_wait', 'dispatch_delay')
-    rows = summary(value, window=stage['id'])['metrics']
-    for key in keys:
-        row = rows[key]
-        assert row['value'] is None, key
-        text = f"{row['reason']} {row['action']}"
-        assert reason in row['reason'], (key, row)
-        assert row['action'].startswith(choice), (key, row)
-        if landing != 'drain':
-            assert 'drain)' not in text and 'Drain window' not in text, (key, row)
-            # The reason states where replies ended without naming windows; only the action names one.
-            assert 'Drain' not in row['reason'], (key, row)
-            assert 'Stage 2 requests/s' not in text, (key, row)
-        for forbidden in ('failed or invalid', '0 of 0', 'Fix the failing requests'):
-            assert forbidden not in text, (key, row)
-    # The named window really holds those completions.
-    assert all(target_window['start_ms'] <= r.completed_ms <= target_window['end_ms'] for r in records[:2])
-    named_rows = summary(value, window=target_window['id'])['metrics']
-    for key in keys:
-        assert named_rows[key]['value'] is not None, (key, named_rows[key])
-
-
-@pytest.mark.parametrize('completion', ['late', 'never'])
-def test_non_stage_window_with_dispatches_but_no_completions_names_where_they_went(completion):
-    value = identity_report('load', 'constant', 'late')
-    # The reply carries every measure named below, so the window holding it can fill them.
-    value.requests = [value.requests[0].model_copy(update={'client_preparation_ms': 1, 'client_wait_ms': 2,
-                                                           'dispatch_lag_ms': 3, 'first_token_ms': 5})]
-    r = value.requests[0]
-    if completion == 'never':
-        r = r.model_copy(update={'completed_ms': None, 'elapsed_ms': None})
-    window = {'id': 'w', 'kind': 'interval', 'start_ms': 0, 'end_ms': 1000}
-    facts = WindowFacts(value, window, [], [], [], [], 1.0, [], cohort=[r], dispatched=[r])
-    stage = next(w for w in value.performance['targets'][0]['windows'] if w['id'].startswith('stage:0:'))
-    rows = summary(value, window=stage['id'])['metrics']
-    metrics = {key: {**rows[key], 'cause': None, 'reason': None, 'action': None}
-               for key in ('client_preparation', 'client_wait', 'dispatch_delay', 'client_ttft')}
-    explain_window(metrics, {}, facts)
-    for key, row in metrics.items():
-        text = f"{row['reason']} {row['action']}"
-        assert 'This 1 s window dispatched 1 request(s)' in row['reason'], (key, row)
-        assert ('1 ended later in the run (1: completed).' if completion == 'late'
-                else '1 had no completion time (1: marked completed).') in row['reason'], (key, row)
-        assert row['action'].startswith('Choose Drain (1.00–2.00 s, 1 requests) in') == (completion == 'late'), (key, row)
-        assert 'failed or invalid' not in text and 'Fix the failing requests' not in text, (key, row)
 
 
 @pytest.mark.parametrize('check,pattern', [('load', 'concurrent'), ('load', 'constant'),
@@ -798,7 +648,7 @@ def test_window_identity_is_cohort_scoped_and_never_vacuous(check, pattern, comp
         facts = WindowFacts(value, window, population, population, population, [], window['duration_s'],
                             population, cohort=records, dispatched=dispatched)
         assert facts.owned_checks == frozenset({check})
-        assert facts.streamed
+        assert facts.streamed and facts.timing_versioned
         assert len(facts.nonstreaming_by_design) == len(records)
         assert not any(facts.nonstreaming_by_design)
         assert facts.scheduled == (pattern == 'constant')
@@ -1153,7 +1003,7 @@ def test_missing_saved_window_identity_keys_fall_back_to_cohort():
     for window in value.performance['targets'][0]['windows']:
         old_window = {key: item for key, item in window.items() if key not in {'check_ids', 'cohort_check', 'target'}}
         f = WindowFacts(value, old_window, [], [], [], [], 1, [], cohort=value.requests, dispatched=[])
-        assert f.owns('load') and f.streamed
+        assert f.owns('load') and f.streamed and f.timing_versioned
 
 
 def test_stage_schedule_pattern_wins_over_other_patterns_in_the_cohort():
@@ -1354,448 +1204,13 @@ def test_unattributed_cancellation_does_not_prove_run_stop(termination):
     assert 'request budget' not in row['reason']
 
 
-# Fault-injection matrix: each (explanation branch, reachable schema-6 state) names the
-# recorded cause and never a cause that is false in that state.
-FALSE_FAILURE = ('request errors', 'failed, timed out', 'no answer text', 'not dispatched')
-
-
-def _sessions_run(monkeypatch):
-    from giraffe.models import SessionWorkload
-    from giraffe.runner import run_suite
-    from tests.sim_endpoint import SimEndpoint
-    from tests.test_workloads import config
-    from tests.virtual_clock import run_virtual
-    turns = [f"Copy exactly, with no extra text:\nword {i}." for i in range(4)]
-
-    async def scenario():
-        with SimEndpoint(first_token_delay=.01, chunk_delay=.01) as endpoint:
-            return await run_suite(config(endpoint, checks=["sessions"], sessions={
-                "profile": "performance", "modes": ["live"], "sessions": 2, "concurrency": 2, "max_tokens": 32,
-                "workloads": [SessionWorkload(name=name, turns=turns) for name in ("coding", "essay")]}))
-    return run_virtual(monkeypatch, scenario())
-
-
-def _recovered(tmp_path, records, config=None):
-    from giraffe.evidence import EvidenceWriter, recover_evidence
-    config = config or {"targets": [{"name": "t"}], "checks": ["generation"], "stream": True}
-    writer = EvidenceWriter(tmp_path, {"config": config}, run_id="pending")
-    for r in records:
-        writer.record_finished(r.model_copy(update={"sent": True}))
-    writer.close()
-    return recover_evidence(tmp_path, {"run_id": "pending"})
-
-
-def _truncated():
-    return [record(str(i), start=i * 1000, end=i * 1000 + 900, stream=True, timing_schema=1, first_output_ms=10,
-                   last_output_ms=None, answer_reads=0, read_timestamps_truncated=True, answer_chars=70000,
-                   output='x', output_tokens=70000, completion_tokens=70000) for i in range(3)]
-
-
-def _matrix_report(state, tmp_path, monkeypatch):
-    if state == 'sessions':
-        return _sessions_run(monkeypatch)
-    if state == 'truncated':
-        return report(_truncated(), config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True})
-    if state == 'recovered':
-        return _recovered(tmp_path, [record(str(i), start=i * 1000, end=i * 1000 + 100, stream=True, timing_schema=1,
-                                            first_output_ms=10, last_output_ms=50, answer_reads=3, answer_chars=4,
-                                            output='abcd') for i in range(3)])
-    if state == 'recovered_truncated':
-        return _recovered(tmp_path, _truncated())
-    if state == 'failed':
-        return report([record(str(i), status='failed', valid=False, client_preparation_ms=None, first_output_ms=None)
-                       for i in range(3)])
-    if state == 'completed_unprepared':
-        return report([record(str(i), client_preparation_ms=None) for i in range(3)])
-    if state == 'no_answer':
-        return report([record(str(i), stream=True, timing_schema=1, first_output_ms=None, last_output_ms=None,
-                              answer_chars=0, tool_calls=[{'id': 'c', 'function': {'name': 'f', 'arguments': '{}'}}])
-                       for i in range(3)])
-    raise AssertionError(state)
-
-
-@pytest.mark.parametrize('state,key,cause,needles,forbidden', [
-    # (a) passing Concurrent conversations run: turn schedule, no arrival rate.
-    ('sessions', 'dispatch_delay', 'not_applicable', ('turn or user schedule',), FALSE_FAILURE),
-    ('sessions', 'arrival_first_output', 'not_applicable', ('turn or user schedule',), FALSE_FAILURE),
-    ('sessions', 'arrival_completion', 'not_applicable', ('turn or user schedule',), FALSE_FAILURE),
-    # (b) streamed reply whose read timestamps hit the client cap.
-    ('truncated', 'completion_tail', 'data_missing', ('last-answer timestamp', 'truncated'), FALSE_FAILURE),
-    ('truncated', 'answer_read_gap', 'data_missing', ('truncated',), FALSE_FAILURE + ('separate network reads',)),
-    ('truncated', 'tpot', 'data_missing', ('truncated',), FALSE_FAILURE + ('buffered',)),
-    ('recovered_truncated', 'completion_tail', 'data_missing', ('last-answer timestamp', 'truncated'), FALSE_FAILURE),
-    # (c) report recovered from an interrupted run's journal.
-    ('recovered', 'delayed_intervals', 'data_missing', ('interrupted run', 'scheduling-health'),
-     FALSE_FAILURE + ('inspect', 'endpoint')),
-    ('recovered', 'max_event_loop_delay', 'data_missing', ('interrupted run', 'scheduling-health'), ('kept up',)),
-    # Client preparation: request errors only when every unrecorded request failed.
-    ('failed', 'client_preparation', 'data_missing', ('3/3 requests failed',), ()),
-    ('completed_unprepared', 'client_preparation', 'data_missing', ('not recorded for 3/3',), FALSE_FAILURE),
-    # Completion tail without answer text names the replies, not request errors.
-    ('no_answer', 'completion_tail', 'data_missing', ('no answer text',), ('request errors', 'truncated')),
-])
-def test_unavailable_explanation_matrix(state, key, cause, needles, forbidden, tmp_path, monkeypatch):
-    row = summary(_matrix_report(state, tmp_path, monkeypatch))['metrics'][key]
-    assert row['value'] is None, row
-    text = f"{row['reason']} {row['action'] or ''}"
-    assert row['cause'] == cause, row
-    for needle in needles:
-        assert needle in text, (needle, row)
-    for wrong in forbidden:
-        assert wrong not in text, (wrong, row)
-
-
-@pytest.mark.parametrize('key', ['sampled_concurrency', 'drops', 'offered_rate'])
-def test_recovered_load_schedule_is_named_as_not_journaled(key, tmp_path):
-    rows = [record(str(i), start=i * 100, end=i * 100 + 50, check_ids=['load'], scenario='load',
-                   load_point={'pattern': 'concurrent' if key == 'sampled_concurrency' else 'constant'}) for i in range(3)]
-    value = _recovered(tmp_path, rows, {'targets': [{'name': 't'}], 'checks': ['load'], 'stream': True})
-    row = summary(value)['metrics'][key]
-    assert row['value'] is None and 'interrupted run' in row['reason'], row
-
-
-def test_completed_without_completion_timestamp_is_not_called_undispatched():
-    a, b = record('a'), record('b', start=10, end=20, completed_ms=None)
-    value = report([a, b])
-    f = WindowFacts(value, {'target': 't', 'kind': 'full', 'start_ms': 0, 'end_ms': 1000}, [a], [a], [a], [], 1, [a, b],
-                    dispatched=[a, b])
-    from giraffe.availability import request_rate
-    reason = request_rate('request_throughput', {}, f).reason
-    assert 'Completion timestamps were not recorded on 1' in reason and 'dispatched' not in reason
-
-
-# Round 6: every cause is attributed per request, and a recommended window holds the metric's samples.
-def _buffered(i):
-    return record(f"b{i}", start=i * 1000, end=i * 1000 + 500, stream=True, timing_schema=1, first_output_ms=400,
-                  last_output_ms=400, answer_reads=1, answer_read_timestamps_ms=[400], answer_chars=80, output='x' * 80,
-                  output_tokens=20, completion_tokens=20)
-
-
-def _tool_only(i):
-    return record(f"t{i}", start=i * 1000, end=i * 1000 + 500, stream=True, timing_schema=1, first_output_ms=None,
-                  last_output_ms=None, answer_chars=0, output_tokens=5, completion_tokens=5,
-                  tool_calls=[{'id': 'c', 'function': {'name': 'f', 'arguments': '{}'}}])
-
-
-def _one_truncated():
-    return _truncated()[0].model_copy(update={"id": "trunc", "dispatch_ms": 20000, "completed_ms": 20900})
-
-
-def _mixed_load_report(arrival_fields=True, timeouts=False):
-    """A Load cohort holding concurrency, then sending constant arrivals; held replies finish in the next Drain."""
-    base = dict(check_ids=['load'], scenario='load_c1', stream=True, timing_schema=1, first_output_ms=10, client_preparation_ms=1)
-    held = record('h1', start=100, end=1500, load_point={'point_id': 'load_c1', 'source': 'primary', 'pattern': 'concurrent'},
-                  workload={'pattern': 'concurrent'}, **base)
-    arrived = record('a1', start=2100, end=3200, scheduled_ms=2100,
-                     load_point={'point_id': 'load_constant', 'source': 'primary', 'pattern': 'constant'}, workload={'pattern': 'constant'},
-                     **({'client_wait_ms': 2, 'dispatch_lag_ms': 3, 'arrival_first_output_ms': 5, 'arrival_elapsed_ms': 400}
-                        if arrival_fields else {}), **base)
-    records = [held, arrived]
-    transitions = [dict(stage_id='load_c1', kind='concurrency', start_ms=0, end_ms=1000, check_id='load', intended_concurrency=1),
-                   dict(stage_id='load_c1.drain', kind='drain', start_ms=1000, end_ms=2000, check_id='load'),
-                   dict(stage_id='load_constant', kind='arrival_rate', start_ms=2000, end_ms=3000, check_id='load', intended_rate_rps=10),
-                   dict(stage_id='load_constant.drain', kind='drain', start_ms=3000, end_ms=4000, check_id='load')]
-    if timeouts:
-        records = [record(f'x{i}', start=2100 + i * 100, end=3500, scheduled_ms=2100 + i * 100, status='timeout', valid=False,
-                          load_point={'point_id': 'load_constant', 'source': 'primary', 'pattern': 'constant'},
-                          workload={'pattern': 'constant'}, **base) for i in range(2)]
-        transitions = transitions[2:]
-    value = report(records, config={'targets': [{'name': 't'}], 'checks': list(CHECK_NAMES)},
-                   observations={'targets': {'t': {'schedule_transitions': transitions}}})
-    value.manifest['effective_checks'] = {name: {} for name in CHECK_NAMES}
-    value.performance = build_performance(value)
-    return value
-
-
-def _window(value, predicate):
-    return next(w for w in value.performance['targets'][0]['windows'] if predicate(w))
-
-
-@pytest.mark.parametrize('kind', ['buffered', 'tool_only'])
-def test_one_truncated_reply_does_not_explain_the_others(kind):
-    rows = [(_buffered if kind == 'buffered' else _tool_only)(i) for i in range(9)] + [_one_truncated()]
-    metrics = summary(report(rows, config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True}))['metrics']
-    other = '9/10 arrived in a single read' if kind == 'buffered' else '9/10 were tool-only replies'
-    keys = ('tpot', 'generation_pace', 'answer_read_gap', 'tpot_direct') + (('completion_tail',) if kind == 'tool_only' else ())
-    for key in keys:
-        row = metrics[key]
-        assert row['value'] is None, key
-        assert '1/10 had truncated read timing' in row['reason'], (key, row)
-        assert (other if kind == 'buffered' or key != 'tpot_direct' else '9/10 were tool-only') in row['reason'], (key, row)
-        assert 'truncated on 1/10' not in row['reason'], (key, row)
-
-
-def test_held_concurrency_requests_are_never_called_unrecorded_arrival_timing():
-    value = _mixed_load_report()
-    drain = _window(value, lambda w: w['kind'] == 'stage' and w['includes_drain'] and w['start_ms'] == 1000)
-    rows = summary(value, window=drain['id'])['metrics']
-    for key in ('client_wait', 'dispatch_delay', 'arrival_first_output', 'arrival_completion'):
-        assert rows[key]['cause'] == 'not_applicable', (key, rows[key])
-        assert 'fixed concurrency' in rows[key]['reason'] and 'not recorded' not in rows[key]['reason'], (key, rows[key])
-
-
-def test_late_held_replies_do_not_point_to_a_window_without_arrival_measures():
-    value = _mixed_load_report()
-    stage = _window(value, lambda w: w['kind'] == 'stage' and w['label'] == 'C1')
-    rows = summary(value, window=stage['id'])['metrics']
-    for key in ('arrival_first_output', 'arrival_completion'):
-        text = f"{rows[key]['reason']} {rows[key]['action']}"
-        # Drain holds the held reply but has no arrival measures, so it is never recommended.
-        assert '1 ended later in the run (1: completed).' in rows[key]['reason'], (key, rows[key])
-        assert 'Choose Drain' not in text and 'finished' not in text, (key, rows[key])
-    # The reply that can fill response latency still points to the Drain that holds it.
-    assert rows['response_latency']['action'].startswith('Choose Drain (0.90–1.90 s, 1 requests) in'), rows['response_latency']
-
-
-def test_timed_out_late_replies_are_named_as_timeouts_not_as_finished():
-    value = _mixed_load_report(timeouts=True)
-    stage = _window(value, lambda w: w['kind'] == 'stage' and not w['includes_drain'])
-    rows = summary(value, window=stage['id'])['metrics']
-    for key in ('response_latency', 'client_preparation', 'client_wait', 'arrival_first_output'):
-        text = f"{rows[key]['reason']} {rows[key]['action']}"
-        assert '2 ended later in the run (2: Timed out).' in rows[key]['reason'], (key, rows[key])
-        # Timed-out requests still carry client timing; only a window whose own summary has it is recommended.
-        if key == 'response_latency':
-            assert rows[key]['action'].startswith('Open the request results (see Outcomes).'), (key, rows[key])
-        assert 'finished' not in text and 'Fix the request errors' not in text, (key, rows[key])
-
-
-def test_recommended_window_uses_its_unique_menu_label():
-    value = _mixed_load_report()
-    stage = _window(value, lambda w: w['kind'] == 'stage' and w['label'] == 'C1')
-    drains = [w for w in value.performance['targets'][0]['windows'] if w['includes_drain'] and w['kind'] == 'stage']
-    assert len(drains) == 2
-    action = summary(value, window=stage['id'])['metrics']['response_latency']['action']
-    assert 'Choose Drain in' not in action and 'Choose Drain (0.90–1.90 s, 1 requests) in' in action
-
-
-CAUSE_PHRASES = {'single_read': 'arrived in a single read', 'truncated': 'had truncated read timing',
-                 'tool_call': 'were tool-only replies with no answer text', 'timeout': 'timed out',
-                 'no_arrival': 'were held-concurrency requests with no arrival time', 'not_recorded': 'had no recorded value'}
-
-
-@pytest.mark.parametrize('case,key,expected', [
-    ('single_read+truncated', 'tpot', {'single_read': 9, 'truncated': 1}),
-    ('single_read+truncated', 'answer_read_gap', {'single_read': 9, 'truncated': 1}),
-    ('tool+truncated', 'completion_tail', {'tool_call': 9, 'truncated': 1}),
-    ('held+arrival', 'client_wait', {'no_arrival': 1, 'not_recorded': 1}),
-])
-def test_mixed_cause_matrix_counts_each_cause_on_its_own_records(case, key, expected):
-    if case in {'single_read+truncated', 'tool+truncated'}:
-        rows = [(_buffered if case == 'single_read+truncated' else _tool_only)(i) for i in range(9)] + [_one_truncated()]
-        row = summary(report(rows, config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True}))['metrics'][key]
-    elif case == 'held+arrival':
-        value = _mixed_load_report(arrival_fields=False)
-        row = summary(value, window=_window(value, lambda w: w['kind'] == 'full')['id'])['metrics'][key]
-    else:
-        value = _mixed_load_report(timeouts=True)
-        row = summary(value, window=_window(value, lambda w: w['kind'] == 'stage' and not w['includes_drain'])['id'])['metrics'][key]
-    total = sum(expected.values())
-    for code, phrase in CAUSE_PHRASES.items():
-        named = re.search(rf'(\d+)/{total} {re.escape(phrase)}', row['reason'])
-        if code in expected:
-            assert named and int(named.group(1)) == expected[code], (code, row['reason'])
-        else:
-            assert phrase not in row['reason'], (code, row['reason'])
-
-
-# Round 7: window gaps state facts only; recommendations come from the summary's own metric values.
-def _audit_every_window(value):
-    for target in [t['name'] for t in value.manifest['config']['targets']]:
-        for window in build_performance(value, target=target)['targets'][0]['windows']:
-            rows = build_performance(value, target=target, window=window['id'])['targets'][0]['summaries'][window['id']]['metrics']
-            for key, row in rows.items():
-                if row['value'] is not None or not row['reason']:
-                    continue
-                text = f"{row['reason']} {row['action'] or ''}"
-                if 'none completed inside' in row['reason']:
-                    gap = row['reason'][row['reason'].index('This '):]
-                    assert 'Fix the request errors' not in text and 'finished' not in gap, (window['id'], key, row)
-                    assert 'had no recorded value' not in gap, (window['id'], key, row)
-                if 'maximum duration' in row['reason']:
-                    assert 'request errors' not in text and 'failed, timed out' not in text, (window['id'], key, row)
-
-
-def _stop_run(monkeypatch):
-    from giraffe import runner
-    from tests.test_multi_user import settings
-    from tests.test_multi_user_scenarios import PROFILE
-    from tests.test_review26_phase4_accuracy import run_virtual
-    from tests.test_runner import FakeClient
-
-    class Slow(FakeClient):
-        delay = .35
-    monkeypatch.setattr(runner, 'LLMClient', Slow)
-
-    async def run():
-        cfg = settings(levels=[2], scenarios=['arrivals'], duration_seconds=.2, profile=PROFILE,
-                       arrivals={'requests_per_second': 20, 'activations': {'user-02': .1}})
-        return await runner.run_suite(cfg.model_copy(update={'concurrency': 8, 'max_duration_seconds': .25}))
-    return run_virtual(monkeypatch, run())
-
-
-def _sim_run(monkeypatch, kind):
-    from giraffe import runner
-    from giraffe.models import Target
-    from tests.sim_endpoint import SimEndpoint
-    from tests.test_concurrent_load import TARGET, configuration, short_windows
-    from tests.test_multi_user import settings
-    from tests.test_multi_user_scenarios import PROFILE
-    from tests.test_review26_phase4_accuracy import run_virtual
-
-    async def run():
-        if kind == 'load_timeout':
-            with SimEndpoint(first_token_delay=.5, chunk_delay=.005) as endpoint:
-                c = configuration(targets=[{**TARGET, 'url': endpoint.url, 'model': 'fake-model'}],
-                                  load={'patterns': {'concurrent': {'enabled': False}, 'constant': {'enabled': True}, 'rates': [10, 20]}},
-                                  request_timeout_seconds=.3, stream=True, max_duration_seconds=10)
-                c.load_test.request_timeout_seconds = .3
-                return await runner.run_suite(short_windows(c, .2))
-        delay, stream = (.35, False) if kind == 'mu_nonstream' else (.02, True)
-        with SimEndpoint(first_token_delay=delay, chunk_delay=.08 if kind == 'mu_maxduration' else .005) as endpoint:
-            cfg = settings(levels=[2], scenarios=['arrivals'], duration_seconds=.2, profile=PROFILE,
-                           arrivals={'requests_per_second': 20, 'activations': {'user-02': .1}})
-            cfg = cfg.model_copy(update={'concurrency': 8, 'max_duration_seconds': .25, 'request_timeout_seconds': 2, 'stream': stream,
-                                         'targets': [Target(name='service', model='fake-model', url=endpoint.url)]})
-            return await runner.run_suite(cfg)
-    return run_virtual(monkeypatch, run())
-
-
-@pytest.mark.usefixtures('local_tokenizer')
-@pytest.mark.parametrize('kind', ['stop', 'mu_nonstream', 'load_timeout', 'mu_maxduration'])
-def test_real_runs_state_window_gaps_as_facts(monkeypatch, kind):
-    value = _stop_run(monkeypatch) if kind == 'stop' else _sim_run(monkeypatch, kind)
-    _audit_every_window(value)
-
-
-def test_by_cause_never_clips_many_causes():
-    variants = [{"completion_tokens": None, "output_tokens": None}, {"output_tokens": 1, "completion_tokens": 1}, {"answer_reads": 1},
-                {"first_read_output_tokens": None}, {"output_tokens": None}, {"last_output_ms": 10}, {"stream": False}]
-    rows = [record(f"{i}-{j}", start=i * 1000 + j * 100, end=i * 1000 + j * 100 + 90, **{**PACE_BASE, **v})
-            for i, v in enumerate(variants) for j in range(2 + (i == 0))]
-    metrics = summary(report(rows, config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True}))['metrics']
-    for key in ('tpot', 'generation_pace', 'tpot_direct'):
-        reason = metrics[key]['reason']
-        assert 'other causes (see the request timing evidence)' in reason and reason.endswith('.'), (key, reason)
-        assert len(reason) < LIMITS['reason'], (key, reason)
-
-
-@pytest.mark.parametrize('stream', [True, False])
-def test_absent_by_design_values_are_never_called_unrecorded(stream):
-    r = record(check_ids=['load'], scenario='load_c1', stream=stream, timing_schema=1, end=1500, first_output_ms=10,
-               first_token_ms=10 if stream else None, client_preparation_ms=1,
-               load_point={'point_id': 'load_c1', 'source': 'primary', 'pattern': 'concurrent'}, workload={'pattern': 'concurrent'})
-    transitions = [dict(stage_id='send', kind='concurrency', start_ms=0, end_ms=1000, check_id='load', intended_concurrency=1),
-                   dict(stage_id='drain', kind='drain', start_ms=1000, end_ms=2000, check_id='load')]
-    value = report([r], config={'targets': [{'name': 't'}], 'checks': list(CHECK_NAMES), 'stream': stream},
-                   observations={'targets': {'t': {'schedule_transitions': transitions}}})
-    value.manifest['effective_checks'] = {n: {} for n in CHECK_NAMES}
-    stage = _window(value, lambda w: w['kind'] == 'stage' and not w['includes_drain'])
-    rows = summary(build_performance_report(value), window=stage['id'])['metrics']
-    for key in ('first_reasoning', 'client_ttft', 'reasoning_tokens', 'itl'):
-        assert 'no recorded value' not in rows[key]['reason'], (key, rows[key])
-        assert 'Choose' not in (rows[key]['action'] or '') or key == 'client_ttft' and stream, (key, rows[key])
-
-
-def build_performance_report(value):
-    value.performance = build_performance(value)
-    return value
-
-
-# Round 8: choose() stays in the current workload, kinds never hide applicable requests, and cost is bounded.
-def _load_rows(target, shape, offset, spans, **updates):
-    timing = dict(check_ids=['load'], scenario=f'load_{shape}', stream=True, timing_schema=1, first_output_ms=10,
-                  client_preparation_ms=1, client_wait_ms=2, dispatch_lag_ms=3, traffic_class=shape,
-                  load_point={'point_id': f'load_{shape}', 'source': 'primary', 'pattern': 'constant', 'shape': shape},
-                  workload={'pattern': 'constant'})
-    return [record(f"{target}-{shape}-{offset}-{i}", target=target, start=offset + s, end=offset + e, scheduled_ms=offset + s,
-                   **{**timing, **updates}) for i, (s, e) in enumerate(spans)]
-
-
-def test_recommendations_never_cross_into_another_workload():
-    failed = dict(status='failed', valid=False, client_preparation_ms=None, error='client failure (OSError)')
-    spans = [(0, 300), (500, 800), (1100, 1900)]
-    records = _load_rows('a', 'short_short', 0, spans, **failed) + _load_rows('a', 'long_long', 2000, spans)
-    transitions = [dict(stage_id='load_short_short', kind='arrival_rate', start_ms=0, end_ms=2000, check_id='load', intended_rate_rps=2),
-                   dict(stage_id='load_long_long', kind='arrival_rate', start_ms=2000, end_ms=4000, check_id='load', intended_rate_rps=2)]
-    value = report(records, config={'targets': [{'name': 'a'}], 'checks': list(CHECK_NAMES)},
-                   observations={'targets': {'a': {'schedule_transitions': transitions}}})
-    value.manifest['effective_checks'] = {c: {} for c in CHECK_NAMES}
-    for window in build_performance(value)['targets'][0]['windows']:
-        if window['cohort_id'].startswith('load_short'):
-            row = build_performance(value, window=window['id'])['targets'][0]['summaries'][window['id']]['metrics']['client_preparation']
-            assert row['value'] is None and 'choose' not in (row['action'] or '').lower(), (window['id'], row)
-
-
-@pytest.mark.parametrize('mix,kind', [({'ns': 6, 'trunc': 4}, 'data_missing'), ({'ns': 4, 'trunc': 6}, 'data_missing'),
-                                      ({'ns': 5, 'trunc': 5}, 'data_missing'), ({'ns': 10}, 'not_applicable')])
-def test_not_applicable_kind_needs_every_lacking_request(mix, kind):
-    variants = {'ns': {'stream': False},
-                'trunc': dict(last_output_ms=None, answer_reads=0, read_timestamps_truncated=True, answer_chars=70000, output='x')}
-    rows = [record(f'{k}{i}', start=n * 1000, end=n * 1000 + 900, **{**PACE_BASE, **variants[k]})
-            for n, (k, i) in enumerate((k, i) for k, c in mix.items() for i in range(c))]
-    metrics = summary(report(rows, config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True}))['metrics']
-    for key in ('tpot', 'answer_read_gap'):
-        row = metrics[key]
-        if len(mix) > 1:
-            assert row['cause'] == kind and row['state'] != 'not_applicable', (key, row)
-            assert f"{mix['ns']}/10 were not streamed" in row['reason'] and f"{mix['trunc']}/10 had truncated" in row['reason'], (key, row)
-        else:
-            assert row['cause'] == kind, (key, row)
-
-
-def test_window_recommendation_cost_is_bounded(monkeypatch):
-    import giraffe.performance as performance
-    failed = dict(status='failed', valid=False, client_preparation_ms=None, error='client failure (OSError)')
-    records = [r for s in range(20) for i in range(20)
-               for r in _load_rows('t0', 'short_short', s * 1000 + i * 50, [(0, 20)], **failed)]
-    transitions = [dict(stage_id=f'load_short_short_r{s + 1}', kind='arrival_rate', start_ms=s * 1000, end_ms=(s + 1) * 1000,
-                        check_id='load', intended_rate_rps=s + 1) for s in range(20)]
-    value = report(records, config={'targets': [{'name': 't0'}], 'checks': list(CHECK_NAMES)},
-                   observations={'targets': {'t0': {'schedule_transitions': transitions}}})
-    value.manifest['effective_checks'] = {c: {} for c in CHECK_NAMES}
-    windows = build_performance(value, target='t0')['targets'][0]['windows']
-    assert len(windows) == 21
-    calls = []
-    original = performance.window_metrics
-    monkeypatch.setattr(performance, 'window_metrics', lambda *a, **k: calls.append(1) or original(*a, **k))
-    row = build_performance(value, target='t0', window=windows[3]['id'])['targets'][0]['summaries'][windows[3]['id']]['metrics']['client_preparation']
-    assert row['value'] is None and 'choose' not in (row['action'] or '').lower()
-    # Candidates are the windows holding the requests the explanation is about (only this stage) plus the full run.
-    assert len(calls) <= 1, len(calls)
-
-
-# Round 9: a window is recommended only for its computed value; producer pace reasons win over truncation.
-@pytest.mark.usefixtures('local_tokenizer')
-@pytest.mark.parametrize('scenario,key,recommends', [
-    # 1 s stage at 2 requests/s, both replies in Drain, prompt_tokens=0: Drain has usage samples but no ratio.
-    ('nf_cache_zero_denominator', 'cached_share', None),
-    # Control: a measured 0% share is a value, so Drain is recommended.
-    ('nf_cache_measured_zero', 'cached_share', 'Drain'),
-    # Two rates: the full run pools two load points (no Goodput); no single stage holds both late replies.
-    ('nf_goodput_two_rates', 'goodput', None),
-])
-def test_recommended_window_has_a_computed_value(scenario, key, recommends):
-    from tests.explanation_corpus import new_findings
-    value = dict(new_findings())[scenario]
-    windows = build_performance(value)['targets'][0]['windows']
-    stage = next(w for w in windows if w['kind'] == 'stage' and w['dispatch_count'] and not w['completion_count'])
-    row = build_performance(value, window=stage['id'])['targets'][0]['summaries'][stage['id']]['metrics'][key]
-    assert row['value'] is None and 'none completed inside it' in row['reason'], row
-    if recommends is None:
-        assert 'Choose' not in row['action'], row
-    else:
-        assert row['action'].startswith(f'Choose {recommends} ('), row
-
-
-@pytest.mark.parametrize('scenario,cause,needle', [
-    ('nf_truncated_short_answer', 'too_few_samples', '1 token or fewer'),
-    ('nf_truncated_multi_token', 'data_missing', 'truncated'),
-])
-def test_short_answer_reason_wins_over_truncated_read_timing(scenario, cause, needle):
-    from tests.explanation_corpus import new_findings
-    value = dict(new_findings())[scenario]
-    metrics = summary(value)['metrics']
-    for key in ('generation_pace', 'tpot', 'tpot_direct'):
-        row = metrics[key]
-        assert row['value'] is None and row['cause'] == cause and needle in row['reason'], (key, row)
+def test_unrecorded_client_preparation_names_failed_requests_not_giraffe_version():
+    failed = summary(issue_report(valid=False, status="failed"))["metrics"]["client_preparation"]
+    assert failed["value"] is None
+    assert "5 of 5 failed or invalid" in failed["reason"] and "Fix the failing requests" in failed["action"]
+    unrecorded = summary(issue_report())["metrics"]["client_preparation"]
+    assert unrecorded["reason"] == "Preparation time was not recorded for 5/5 requests in this window."
+    for row in (failed, unrecorded):
+        assert "Giraffe version" not in row["reason"] + row["action"]
+    measured = summary(issue_report(client_preparation_ms=2))["metrics"]["client_preparation"]
+    assert measured["value"] is not None

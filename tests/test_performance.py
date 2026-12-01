@@ -5,7 +5,6 @@ import json
 import pytest
 
 from giraffe.models import RequestRecord, RunReport
-from giraffe.timing import TimingHealth
 from giraffe.performance import build_performance, completion_buckets, concurrency_series
 from tests.performance_fixture import synthetic_report_1000
 
@@ -17,8 +16,6 @@ def record(identifier="a", start=0, end=1000, **values):
 
 
 def report(records, *, config=None, **extra):
-    # Every run records client scheduling health; tests may override it.
-    extra["observations"] = {"client_timing_health": TimingHealth(0).snapshot(), **extra.get("observations", {})}
     return RunReport(run_id="test", started_at="2026-01-01T00:00:00Z", finished_at="2026-01-01T00:00:05Z",
         overall="inconclusive", manifest={"config": config or {"targets": [{"name": "t"}]}}, requests=records, **extra)
 
@@ -65,7 +62,7 @@ def test_distributions_timing_origins_dispatch_order_and_no_decimation():
 
 @pytest.mark.parametrize(("first_token_ms", "state", "sample_count", "reason"), [
     (0, "measured", 1, None),
-    (None, "insufficient_evidence", 0, "No timed streamed content event on 1/1 requests (request ended before reply timing)."),
+    (None, "insufficient_evidence", 0, "No timed streamed content event on 1/1 requests (legacy content-event evidence)."),
 ])
 def test_client_ttft_explains_missing_samples_only(first_token_ms, state, sample_count, reason):
     result = summary(report([record(timing_schema=1, first_token_ms=first_token_ms)]))
