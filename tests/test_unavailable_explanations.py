@@ -240,15 +240,6 @@ REPLY_ROWS = ('response_latency', 'first_useful_output', 'tpot', 'generation_pac
               'first_reasoning', 'input_tokens', 'output_throughput', 'arrival_first_output', 'arrival_completion')
 
 
-def test_legacy_timing_precedes_buffering_diagnosis():
-    rows = summary(issue_report(timing_schema=0, answer_reads=0, completion_tokens=10, output_tokens=10))['metrics']
-    for key in ('tpot', 'generation_pace', 'client_ttft', 'itl', 'answer_read_gap', 'first_reasoning'):
-        assert rows[key]['cause'] == 'data_missing'
-        assert 'older Giraffe' in rows[key]['reason']
-        assert rows[key]['action'] == 'Rerun with the current Giraffe.'
-        assert 'proxy' not in rows[key]['reason']
-
-
 @pytest.mark.parametrize('empty', [False, True])
 def test_reply_preconditions_override_every_endpoint_diagnosis(empty):
     value = report([]) if empty else issue_report(valid=False, status='failed', first_output_ms=None)
@@ -400,15 +391,23 @@ def test_all_fixture_actions_respect_recorded_checks_and_stream_setting():
                         assert 'omit --no-stream' not in action, row
 
 
+def test_runner_built_failures_explain_missing_client_preparation_by_request_errors():
+    value = issue_report(status='failed', valid=False, first_output_ms=None, client_preparation_ms=None)
+    row = summary(value)['metrics']['client_preparation']
+    assert row['sample_count'] == 0 and row['cause'] == 'data_missing'
+    assert 'failed, timed out or were cancelled' in row['reason'] and '5/5' in row['reason']
+    assert 'request errors' in row['action']
+    assert 'Giraffe' not in row['reason'] + row['action']
+
+
 def test_missing_request_timestamps_are_not_missing_usage():
     row = summary(issue_report(dispatch_ms=None, completed_ms=None))['metrics']['request_throughput']
     assert row['cause'] == 'data_missing'
-    assert 'timestamps' in row['reason']
     assert row['state'] == 'insufficient_evidence'
-    assert 'current Giraffe' in row['action']
+    assert 'Giraffe' not in row['action'] and 'dispatched' in row['reason']
     output = summary(issue_report(dispatch_ms=None, completed_ms=None))['metrics']['output_throughput']
     assert output['cause'] == 'data_missing' and output['state'] == 'insufficient_evidence'
-    assert 'timestamps' in output['reason']
+    assert 'dispatched' in output['reason']
 
 
 @pytest.mark.parametrize('missing', ['usage.prompt_tokens', 'usage.completion_tokens'])
@@ -648,7 +647,7 @@ def test_window_identity_is_cohort_scoped_and_never_vacuous(check, pattern, comp
         facts = WindowFacts(value, window, population, population, population, [], window['duration_s'],
                             population, cohort=records, dispatched=dispatched)
         assert facts.owned_checks == frozenset({check})
-        assert facts.streamed and facts.timing_versioned
+        assert facts.streamed
         assert len(facts.nonstreaming_by_design) == len(records)
         assert not any(facts.nonstreaming_by_design)
         assert facts.scheduled == (pattern == 'constant')
@@ -1003,7 +1002,7 @@ def test_missing_saved_window_identity_keys_fall_back_to_cohort():
     for window in value.performance['targets'][0]['windows']:
         old_window = {key: item for key, item in window.items() if key not in {'check_ids', 'cohort_check', 'target'}}
         f = WindowFacts(value, old_window, [], [], [], [], 1, [], cohort=value.requests, dispatched=[])
-        assert f.owns('load') and f.streamed and f.timing_versioned
+        assert f.owns('load') and f.streamed
 
 
 def test_stage_schedule_pattern_wins_over_other_patterns_in_the_cohort():

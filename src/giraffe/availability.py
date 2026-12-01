@@ -120,7 +120,6 @@ class WindowFacts:
                                            r.scenario in {"judging", "preflight"} for r in self.cohort)
         self.stream_intended = tuple(self.configured_stream and not designed for designed in self.nonstreaming_by_design)
         self.streamed = any(r.stream for r in self.dispatched or self.cohort)
-        self.timing_versioned = any(r.timing_schema >= 1 for r in self.cohort)
         self.nonstreaming_check = next((CHECK_NAMES[c] for r, intended in zip(self.cohort, self.stream_intended)
                                        for c in r.check_ids if c in CHECK_NAMES and not intended), "This workload")
         self.token_evidence = {key: Counter(r.workload.get("token_evidence", {}).get(key, "not_recorded")
@@ -236,10 +235,6 @@ class Rule:
     stop_sensitive: bool = False
 
 
-LEGACY_TIMING = Explanation("data_missing", "These requests were recorded without streamed timing evidence (older Giraffe).",
-                            "Rerun with the current Giraffe.")
-
-
 def nonstreamed(f):
     if not f.configured_stream and not all(f.nonstreaming_by_design):
         return Explanation("not_applicable", "Replies were not streamed, so token timing cannot be observed.",
@@ -315,8 +310,6 @@ def precondition(rule, f):
                                run_stop_action(f.run_stop[0]))
         return Explanation("data_missing", f"No valid completed replies in this window ({f.n_failed} of {f.n} failed or invalid{failed_reply_summary(f)}).",
                            "Fix the failing requests first (see the check results); this measure uses valid replies only.")
-    if "timing" in rule.dependencies and not f.timing_versioned:
-        return LEGACY_TIMING
     if "streaming" in rule.dependencies and not f.streamed:
         return nonstreamed(f)
     return None
@@ -328,8 +321,8 @@ def request_rate(key, row, f):
                                run_stop_action(f.run_stop[0]))
         return precondition(Rule(None, frozenset({"replies"})), f)
     if f.missing_timestamps:
-        return Explanation("data_missing", "Request start/completion timestamps were not recorded for this window, so requests per second cannot be computed.",
-                           "Rerun with a current Giraffe version; saved requests without timing cannot be recovered.")
+        return Explanation("data_missing", f"None of the {f.n} request(s) in this window was dispatched, so requests per second cannot be computed.",
+                           "Fix the request errors first (see Outcomes).")
     span = (f.window.get("end_ms") or 0) - (f.window.get("start_ms") or 0)
     action = (f"Add Load test: {f.add_check('load')}. Or raise Maximum requests (--max-requests)."
               if not f.ran("load") else "Raise Maximum requests (--max-requests) or the load duration.")
@@ -399,7 +392,8 @@ def pace(key, row, f):
         return Explanation("endpoint_unsupported", f"{count}/{m} answers arrived in a single network read (streaming is buffered by the server or a proxy), leaving no first-to-last interval.",
                            "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
     if code == "no_timing":
-        return Explanation("data_missing", f"First/last answer times were not recorded on {count}/{m} replies.", "Rerun with a current Giraffe version.")
+        return Explanation("data_missing", f"First/last answer reads gave no positive time interval on {count}/{m} replies.",
+                           "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
     if code == "tool_call":
         return Explanation("not_applicable", f"Tool-call replies ({count}/{m}) have no answer-token stream to time.")
     if code == "final_only_usage":
@@ -414,9 +408,6 @@ def pace(key, row, f):
 
 
 def response_latency(key, row, f):
-    missing = sum(r.elapsed_ms is None or r.completed_ms is None for r in f.good)
-    if missing:
-        return Explanation("data_missing", f"Elapsed time or completion timestamps are missing on {missing}/{f.n_good} valid replies.", "Rerun with a current Giraffe version.")
     return Explanation("unknown", "Reply timestamps were recorded, but Giraffe produced no response-latency value.", "Open the request timing evidence for this workload.")
 
 
@@ -433,7 +424,7 @@ def client_ttft(key, row, f):
     reason, count = f.dominant(f.first_token_reasons)
     labels = {"No qualifying streamed generated-content event was observed.": "no qualifying generated-content event",
               "Non-streamed replies do not provide first-token arrival timing.": "non-streamed response",
-              "Timing schema predates client content-event collection.": "legacy content-event evidence"}
+              "The request ended before the client recorded content events.": "request ended before reply timing"}
     if reason in labels:
         return Explanation("data_missing", f"No timed streamed content event on {count}/{f.n} requests ({labels[reason]}).",
                            "Open the streamed content-event evidence for these requests.")
@@ -524,7 +515,7 @@ def load_owned(key, row, f):
             return Explanation("not_applicable", "This Load test window schedules arrivals rather than holding sampled concurrency levels.",
                                "Enable Maintain concurrent requests (load_test.patterns.concurrent.enabled) to test held concurrency.")
         return Explanation("data_missing", "No intended-concurrency transitions were recorded for this Load test window.",
-                           "Rerun with the current Giraffe to record the concurrency schedule.")
+                           "Open the Load test results and check whether the held-concurrency stages started.")
     if key == "workload_occupancy":
         return Explanation("data_missing", "Per-workload occupancy and share accounting was not recorded for this Load test window.",
                            "Open the load-point results and check workload delivery and occupancy accounting.")
@@ -539,9 +530,9 @@ def load_owned(key, row, f):
                            "Open the arrival-rate load-point results and resolve their failed acceptance criteria.")
     if key == "drops":
         return Explanation("data_missing", "The scheduled-arrival ledger was not recorded for this Load test window; local drops cannot be distinguished from unsent work.",
-                           "Rerun with the current Giraffe to record scheduled, dispatched and unsent requests.")
+                           "Open the Load test results and check whether the arrival-rate stages started.")
     return Explanation("data_missing", "No intended arrival-rate transitions were recorded for this Load test window.",
-                       "Rerun with the current Giraffe to record the arrival schedule.")
+                       "Open the Load test results and check whether the arrival-rate stages started.")
 
 
 def owner(check):
@@ -563,10 +554,11 @@ def arrival(key, row, f):
     if f.held_concurrency:
         return fixed_concurrency()
     if f.scheduled:
-        return Explanation("data_missing", "Arrival timestamps were not recorded for these requests.", "Rerun with a current Giraffe version to record scheduled arrival and dispatch timing.")
+        return Explanation("data_missing", "Scheduled requests in this window were not dispatched or did not finish, so arrival-relative timing is unknown.",
+                           "Fix the request errors first (see Outcomes).")
     if f.load_window and f.arrival_pattern:
         return Explanation("data_missing", "This Load test window enabled scheduled arrivals but recorded no scheduled arrival timestamps.",
-                           "Rerun with the current Giraffe and check the recorded arrival schedule.")
+                           "Choose a window that sent scheduled requests in the Measurement menu.")
     if f.ran("load"):
         return Explanation("not_applicable", "This window has no scheduled arrival time, so arrival-relative delays do not exist.",
                            "Choose a Load test arrival-pattern window in the Measurement menu.")
@@ -635,15 +627,15 @@ RULES = {
     "request_throughput": request_rate, "dispatch_rate": request_rate,
     "error_rate": lambda k, r, f: Explanation("too_few_samples", "No requests eligible for error accounting fell in this window.", "Pick a window with completed or failed requests, or rerun with more requests."),
     "peak_concurrency": request_rate, "average_concurrency": request_rate,
-    "delayed_intervals": lambda k, r, f: Explanation("data_missing", "No client scheduling-health samples were recorded in this run.", "Rerun with a current Giraffe version to record client scheduling health."),
     "timing_quality": request_rate,
     "response_latency": response_latency, "first_useful_output": first_output,
     "client_ttft": client_ttft, "itl": itl,
     "first_reasoning": reasoning, "reasoning_tokens": reasoning, "reasoning_length": reasoning, "reasoning_read_gap": reasoning,
     "tpot": pace, "tpot_estimate": pace, "tpot_direct": pace, "generation_pace": pace,
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
-    "completion_tail": lambda k, r, f: Explanation("data_missing", "No matching last-answer and completion timestamps were recorded.", "Rerun with a current Giraffe version; fix request errors if replies stopped before answer text."),
-    "client_preparation": lambda k, r, f: Explanation("data_missing", "Client preparation timestamps were not recorded for these requests.", "Rerun with a current Giraffe version to record client preparation timing."),
+    "completion_tail": lambda k, r, f: Explanation("data_missing", "No reply in this window returned answer text before it completed.", "Fix the request errors first (see Outcomes); this measure needs replies with answer text."),
+    "client_preparation": lambda k, r, f: Explanation("data_missing", f"{sum(x.client_preparation_ms is None for x in f.population)}/{f.n} requests failed, timed out or were cancelled before the client recorded preparation time.",
+                                                      "Fix the request errors first (see Outcomes), or pick a window with completed requests."),
     "configured_ceiling": lambda k, r, f: Explanation("not_configured", "No Simultaneous limit is set; Giraffe applied no cap on in-flight requests.", "Set Simultaneous limit (config key concurrency) to cap parallel requests."),
     "max_event_loop_delay": event_loop,
     "cached_tokens": cache, "cached_length": cache, "cached_share": cache,
