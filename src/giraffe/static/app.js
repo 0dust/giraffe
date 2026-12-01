@@ -1382,14 +1382,15 @@ function loadFieldLabel(path) {
 function selectedStandardWorkloads(workloads) {
   return (workloads.combinations.enabled?workloads.combinations.selected.length:0)+(workloads.mixed.enabled?1:0)+(workloads.stress.enabled?workloads.stress.cases.length:0);
 }
+function renderLoadContextNotice(config,warning) {
+  const unknown=warning.kind==='context_window_unknown',fields=warning.fields||[];
+  const prefix=unknown&&config.targets.length>1&&warning.target?`${escape(warning.target)} · `:'';
+  return `<div class="notice${unknown?'':' warning'} setting-issue" role="status"><p>${prefix}${escape(warning.msg)}</p>${fields.length?`<div class="actions">${settingActions(fields)}</div>`:''}</div>`;
+}
 function renderLoadContextWarning(config,plan=currentRequestPlan()) {
   if(!config.checks.includes('load'))return '';
   const warnings=(plan?.load_warnings||[]).filter(warning=>['context_window_unknown','context_window_exceeded','context_window_conflict'].includes(warning.kind)&&!warning.blocking);
-  return warnings.map(warning=>{
-    const unknown=warning.kind==='context_window_unknown',fields=warning.fields||[];
-    const prefix=unknown&&config.targets.length>1&&warning.target?`${escape(warning.target)} · `:'';
-    return `<div class="notice${unknown?'':' warning'} setting-issue" role="status"><p>${prefix}${escape(warning.msg)}</p>${fields.length?`<div class="actions">${settingActions(fields)}</div>`:''}</div>`;
-  }).join('')+
+  return warnings.map(warning=>renderLoadContextNotice(config,warning)).join('')+
     config.targets.filter(target=>plan?.context_windows?.[target.name]&&!warnings.some(warning=>warning.target===target.name)).map(target=>{
       const {value,source}=plan.context_windows[target.name];
       return `<p class="hint">${config.targets.length>1?`${escape(target.name)} · `:''}Context window: ${value.toLocaleString()} tokens (${source==='configuration'?'configured':'reported by server'})</p>`;
@@ -2283,6 +2284,7 @@ function renderRequestPlan(config=null) {
     const status=hasJsonChanges()?'Apply or discard JSON changes to confirm the request plan.':saved?.status==='error'?`Request plan unavailable: ${saved.error}`:saved?.status==='pending'?'Updating request plan…':'Request plan stale · updating current settings…';
     element.innerHTML=`<div class="plan-hero">${heading}<p class="hint plan-status">${escape(status)}</p>${limits}${renderMigrationNotes()}${renderSettingIssues()}${saved?.status==='error'&&!hasJsonChanges()?'<button type="button" class="button small" data-action="preview-pack">Retry request plan</button>':''}</div>`;return;
   }
+  const unknownWindows=(plan.load_warnings||[]).filter(warning=>warning.kind==='context_window_unknown'&&!warning.blocking);
   const count=setupPlanCount(plan);
   const evaluator=plan.evaluator || {},needed=plan.required_request_limit;
   const raise=plan.request_limit!=null&&Number.isInteger(needed)&&needed>plan.request_limit;
@@ -2295,7 +2297,7 @@ function renderRequestPlan(config=null) {
     :plan.known_target_counts?`Known planned requests by endpoint: ${escape(planTargetCounts(plan.known_target_counts))}, plus adaptive work`
     :plan.planned_per_target==null?`${number(plan.known_per_target)} known planned requests per endpoint, plus adaptive work`
     :`${plan.count_kind==='estimate'?'About ':''}${number(plan.planned_per_target)} requests per endpoint`;
-  element.innerHTML=`<div class="plan-hero${raise?' is-over':''}">${heading}<p class="plan-total">${escape(count)}</p>${plan.request_limit==null?'':`<div class="plan-ceiling${plan.count_kind==='exact'||plan.count_kind==='estimate'?'':' adaptive'}" aria-hidden="true"><span style="width:${raise?100:filled.toFixed(1)}%"></span></div>`}${limits}${renderSettingIssues([...localSettingWarnings(),...(plan?.load_warnings||[])],'warning')}${renderMigrationNotes()}${renderPlanTime(plan)}${renderSettingIssues()}${warnings.map(warning=>notice(warning,'warning')).join('')}</div><div class="plan-flight">${evaluator.active?`<div class="review-evaluator"><p>Up to ${number(evaluator.call_upper_bound)} evaluator calls after target traffic · ${number(evaluator.judge_count)} ${evaluator.judge_count===1?'evaluator':'evaluators'}.</p><p class="hint">Questions, expected answers and model answers go to every configured evaluator. These calls have separate limits.</p>${config?.judging?.judges?.length?`<ul class="review-evaluator-targets">${config.judging.judges.map(judge=>`<li><strong>${escape(judge.model || 'Model needed')}</strong> · ${escape(judge.url || 'Endpoint URL needed')}</li>`).join('')}</ul>`:''}</div>`:''}<details class="request-planning workload-breakdown"><summary>Request breakdown</summary><p class="hint">${breakdown}. Time and request limits can leave checks unfinished.</p>${Object.keys(plan.target_quotas || {}).length?`<h4>Endpoint request budgets</h4><ul class="review-quotas">${Object.entries(plan.target_quotas).map(([name,quota])=>`<li>${escape(name)}: up to ${number(quota)} requests</li>`).join('')}</ul>`:''}${renderCheckPlan(config,plan)}</details></div>${renderReviewPassCriteria(config)}`;
+  element.innerHTML=`<div class="plan-hero${raise?' is-over':''}">${heading}<p class="plan-total">${escape(count)}</p>${plan.request_limit==null?'':`<div class="plan-ceiling${plan.count_kind==='exact'||plan.count_kind==='estimate'?'':' adaptive'}" aria-hidden="true"><span style="width:${raise?100:filled.toFixed(1)}%"></span></div>`}${limits}${unknownWindows.map(warning=>renderLoadContextNotice(config,warning)).join('')}${renderSettingIssues([...localSettingWarnings(),...(plan?.load_warnings||[])],'warning')}${renderMigrationNotes()}${renderPlanTime(plan)}${renderSettingIssues()}${warnings.map(warning=>notice(warning,'warning')).join('')}</div><div class="plan-flight">${evaluator.active?`<div class="review-evaluator"><p>Up to ${number(evaluator.call_upper_bound)} evaluator calls after target traffic · ${number(evaluator.judge_count)} ${evaluator.judge_count===1?'evaluator':'evaluators'}.</p><p class="hint">Questions, expected answers and model answers go to every configured evaluator. These calls have separate limits.</p>${config?.judging?.judges?.length?`<ul class="review-evaluator-targets">${config.judging.judges.map(judge=>`<li><strong>${escape(judge.model || 'Model needed')}</strong> · ${escape(judge.url || 'Endpoint URL needed')}</li>`).join('')}</ul>`:''}</div>`:''}<details class="request-planning workload-breakdown"><summary>Request breakdown</summary><p class="hint">${breakdown}. Time and request limits can leave checks unfinished.</p>${Object.keys(plan.target_quotas || {}).length?`<h4>Endpoint request budgets</h4><ul class="review-quotas">${Object.entries(plan.target_quotas).map(([name,quota])=>`<li>${escape(name)}: up to ${number(quota)} requests</li>`).join('')}</ul>`:''}${renderCheckPlan(config,plan)}</details></div>${renderReviewPassCriteria(config)}`;
   const timingDetails=element.querySelector?.('.timing-warning-details');
   if(timingDetails)timingDetails.open=requestPlanTimingDetails.open;
   else requestPlanTimingDetails.open=false;

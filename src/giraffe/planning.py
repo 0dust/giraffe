@@ -1399,7 +1399,8 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             entry = (context_windows or {}).get(target.name)
             if window is None:
                 load_warnings.append({"kind": "context_window_unknown", "target": target.name, "fields": fields,
-                    "msg": "Context window unknown. Set the server's context window, or connect to a server that reports it."})
+                    "msg": "Context window unknown. Giraffe cannot verify that the planned inputs and output caps fit together. "
+                           "You can still start the run, or set the server's context window to check first."})
             if entry:
                 configured, _ = observed_context_window(target)
                 if configured is not None and configured != entry["value"]:
