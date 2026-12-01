@@ -240,19 +240,24 @@ class WindowFacts:
         return row.get("value") is not None or bool(row.get("sample_count"))
 
     def choose(self, matches, wording=None, fallback=None, key=None):
-        """Point to Measurement-menu windows only when this target offers one other than this window.
+        """Point to another offered window of THIS workload, the first that ``matches`` in menu order.
 
-        ``matches(window, records)`` tests an offered window and its cohort's records. Without ``wording`` the
-        single match is named by its exact menu label; the explanation never names or implies a window it cannot open.
-        With ``key`` a window qualifies only if its own computed metric has a value: the summary is the only judge.
+        Only the current cohort's windows are ever considered, so a label (which omits the workload) is unambiguous.
+        ``matches(window, records)`` tests a window and the cohort's records. Without ``wording`` the match is named by
+        its exact menu label. With ``key`` a window qualifies only if its own computed metric has a value: the summary is
+        the only judge. The full run holds every sub-window's requests, so if it has no value nothing else is computed.
         """
         from .performance import window_name
-        found = [w for w in self.offered if w.get("id") != self.window.get("id")
-                 and matches(w, self.window_records.get(w.get("cohort_id"), []))
-                 and (key is None or self.measures(w, key))]
-        if not found:
-            return fallback
-        return f"Choose {wording or window_name(found[0])} in the Measurement menu."
+        own = [w for w in self.offered if w.get("cohort_id") == self.cohort_id]
+        if key is not None:
+            full = next((w for w in own if w.get("kind") == "full"), None)
+            if full is None or not self.measures(full, key):
+                return fallback
+        records = self.window_records.get(self.cohort_id, [])
+        for w in own:
+            if w.get("id") != self.window.get("id") and matches(w, records) and (key is None or self.measures(w, key)):
+                return f"Choose {wording or window_name(w)} in the Measurement menu."
+        return fallback
 
     def window_patterns(self, window, records):
         observation = self.report.observations.get("targets", {}).get(window.get("target"), {})
@@ -379,7 +384,8 @@ def lacking(key, records):
 
 def by_cause(causes, total, what, prefix=""):
     """One explanation naming every cause that occurs, with its count; actions for the causes that need one."""
-    ordered = causes.most_common()
+    rank = list(RECORD_CAUSES)
+    ordered = sorted(causes.items(), key=lambda item: (-item[1], rank.index(item[0])))
     # At most the two largest causes are spelled out, so the text always fits whole.
     parts = [f"{n}/{total} {RECORD_CAUSES[code][0]}" for code, n in ordered[:2]]
     if len(ordered) > 2:
@@ -387,8 +393,9 @@ def by_cause(causes, total, what, prefix=""):
     reason = prefix + "; ".join(parts) + (f", so {what} is unknown." if what else ".")
     actions = list(dict.fromkeys(RECORD_CAUSES[code][1] for code, _ in ordered if RECORD_CAUSES[code][1]))
     action = " ".join(actions) if len(ordered) <= 2 and len(" ".join(actions)) <= LIMITS["action"] else (actions[0] if actions else None)
-    # The dominant cause sets the kind; the reason still counts every cause on its own records.
-    return Explanation(RECORD_CAUSES[ordered[0][0]][2], reason, action)
+    # Not applicable only when it is so for every lacking request; otherwise the largest applicable cause decides.
+    applicable = [code for code, _ in ordered if RECORD_CAUSES[code][2] != "not_applicable"]
+    return Explanation(RECORD_CAUSES[applicable[0]][2] if applicable else "not_applicable", reason, action)
 
 
 def no_arrival(f, records):
@@ -497,14 +504,14 @@ def window_gap(rule, f):
                                                  f"{len(f.in_flight)} had no completion time." if f.in_flight else "")))
     if len(reason) > budget:
         reason = prefix.removesuffix("; ") + "."
-    holder = f.choose(lambda w, rs: w["kind"] == "stage" and w.get("cohort_id") == f.cohort_id and bool(f.late)
+    holder = f.choose(lambda w, rs: w["kind"] == "stage" and bool(f.late)
                       and all(f.holds(w, r) for r in f.late), key=rule.key) if rule.key else None
     if holder:
         action = holder
     elif any(request_outcome(r) != "ok" for r in (*f.late, *f.in_flight)):
         action = "Open the request results (see Outcomes)."
     else:
-        action = (f.choose(lambda w, rs: w["kind"] == "full" and w.get("cohort_id") == f.cohort_id, key=rule.key) if rule.key else None
+        action = (f.choose(lambda w, rs: w["kind"] == "full", key=rule.key) if rule.key else None
                   ) or "Open the request timing evidence for this run."
     lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     if stage and f.ran("load") and len(action) + len(lengthen) + 4 <= LIMITS["action"]:

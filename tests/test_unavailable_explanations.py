@@ -509,7 +509,8 @@ def test_mixed_pace_reasons_always_keep_dominant_counts(dominant):
     records = [record(str(i), **{**PACE_BASE, **updates}) for i in range(3)]
     records.append(record('short', **{**PACE_BASE, 'output_tokens': 1}))
     row = summary(report(records))['metrics']['generation_pace']
-    assert row['cause'] == ('not_applicable' if dominant == 'tool_call' else 'data_missing')
+    # Not applicable only when every lacking reply is; the short answer is an applicable cause.
+    assert row['cause'] == ('too_few_samples' if dominant == 'tool_call' else 'data_missing')
     assert '3/4' in row['reason']
 
 
@@ -1699,3 +1700,65 @@ def test_absent_by_design_values_are_never_called_unrecorded(stream):
 def build_performance_report(value):
     value.performance = build_performance(value)
     return value
+
+
+# Round 8: choose() stays in the current workload, kinds never hide applicable requests, and cost is bounded.
+def _load_rows(target, shape, offset, spans, **updates):
+    timing = dict(check_ids=['load'], scenario=f'load_{shape}', stream=True, timing_schema=1, first_output_ms=10,
+                  client_preparation_ms=1, client_wait_ms=2, dispatch_lag_ms=3, traffic_class=shape,
+                  load_point={'point_id': f'load_{shape}', 'source': 'primary', 'pattern': 'constant', 'shape': shape},
+                  workload={'pattern': 'constant'})
+    return [record(f"{target}-{shape}-{offset}-{i}", target=target, start=offset + s, end=offset + e, scheduled_ms=offset + s,
+                   **{**timing, **updates}) for i, (s, e) in enumerate(spans)]
+
+
+def test_recommendations_never_cross_into_another_workload():
+    failed = dict(status='failed', valid=False, client_preparation_ms=None, error='client failure (OSError)')
+    spans = [(0, 300), (500, 800), (1100, 1900)]
+    records = _load_rows('a', 'short_short', 0, spans, **failed) + _load_rows('a', 'long_long', 2000, spans)
+    transitions = [dict(stage_id='load_short_short', kind='arrival_rate', start_ms=0, end_ms=2000, check_id='load', intended_rate_rps=2),
+                   dict(stage_id='load_long_long', kind='arrival_rate', start_ms=2000, end_ms=4000, check_id='load', intended_rate_rps=2)]
+    value = report(records, config={'targets': [{'name': 'a'}], 'checks': list(CHECK_NAMES)},
+                   observations={'targets': {'a': {'schedule_transitions': transitions}}})
+    value.manifest['effective_checks'] = {c: {} for c in CHECK_NAMES}
+    for window in build_performance(value)['targets'][0]['windows']:
+        if window['cohort_id'].startswith('load_short'):
+            row = build_performance(value, window=window['id'])['targets'][0]['summaries'][window['id']]['metrics']['client_preparation']
+            assert row['value'] is None and 'choose' not in (row['action'] or '').lower(), (window['id'], row)
+
+
+@pytest.mark.parametrize('mix,kind', [({'ns': 6, 'trunc': 4}, 'data_missing'), ({'ns': 4, 'trunc': 6}, 'data_missing'),
+                                      ({'ns': 5, 'trunc': 5}, 'data_missing'), ({'ns': 10}, 'not_applicable')])
+def test_not_applicable_kind_needs_every_lacking_request(mix, kind):
+    variants = {'ns': {'stream': False},
+                'trunc': dict(last_output_ms=None, answer_reads=0, read_timestamps_truncated=True, answer_chars=70000, output='x')}
+    rows = [record(f'{k}{i}', start=n * 1000, end=n * 1000 + 900, **{**PACE_BASE, **variants[k]})
+            for n, (k, i) in enumerate((k, i) for k, c in mix.items() for i in range(c))]
+    metrics = summary(report(rows, config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True}))['metrics']
+    for key in ('tpot', 'answer_read_gap'):
+        row = metrics[key]
+        if len(mix) > 1:
+            assert row['cause'] == kind and row['state'] != 'not_applicable', (key, row)
+            assert f"{mix['ns']}/10 were not streamed" in row['reason'] and f"{mix['trunc']}/10 had truncated" in row['reason'], (key, row)
+        else:
+            assert row['cause'] == kind, (key, row)
+
+
+def test_window_recommendation_cost_is_bounded(monkeypatch):
+    import giraffe.performance as performance
+    failed = dict(status='failed', valid=False, client_preparation_ms=None, error='client failure (OSError)')
+    records = [r for s in range(20) for i in range(20)
+               for r in _load_rows('t0', 'short_short', s * 1000 + i * 50, [(0, 20)], **failed)]
+    transitions = [dict(stage_id=f'load_short_short_r{s + 1}', kind='arrival_rate', start_ms=s * 1000, end_ms=(s + 1) * 1000,
+                        check_id='load', intended_rate_rps=s + 1) for s in range(20)]
+    value = report(records, config={'targets': [{'name': 't0'}], 'checks': list(CHECK_NAMES)},
+                   observations={'targets': {'t0': {'schedule_transitions': transitions}}})
+    value.manifest['effective_checks'] = {c: {} for c in CHECK_NAMES}
+    windows = build_performance(value, target='t0')['targets'][0]['windows']
+    assert len(windows) == 21
+    calls = []
+    original = performance.window_metrics
+    monkeypatch.setattr(performance, 'window_metrics', lambda *a, **k: calls.append(1) or original(*a, **k))
+    row = build_performance(value, target='t0', window=windows[3]['id'])['targets'][0]['summaries'][windows[3]['id']]['metrics']['client_preparation']
+    assert row['value'] is None and 'choose' not in (row['action'] or '').lower()
+    assert len(calls) <= 2, len(calls)
