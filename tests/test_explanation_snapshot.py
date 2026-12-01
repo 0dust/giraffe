@@ -29,6 +29,20 @@ def _grouped(flat):
                        for place, groups in sorted(windows.items())} for scenario, windows in out.items()}
 
 
+def _dumps(grouped):
+    """One line per shared row, so a review diff shows each changed explanation on its own line."""
+    def line(value):
+        return json.dumps(value, ensure_ascii=False)
+    scenarios = []
+    for scenario, windows in sorted(grouped.items()):
+        places = []
+        for place, groups in sorted(windows.items()):
+            rows = ",\n".join(f"   {line(group)}" for group in groups)
+            places.append(f"  {line(place)}: [\n{rows}\n  ]")
+        scenarios.append(f" {line(scenario)}: {{\n" + ",\n".join(places) + "\n }")
+    return "{\n" + ",\n".join(scenarios) + "\n}\n"
+
+
 def _flat(grouped):
     return {scenario: {f"{place}|{metric}": row for place, groups in windows.items() for row, metrics in groups for metric in metrics}
             for scenario, windows in grouped.items()}
@@ -64,7 +78,7 @@ def test_explanations_match_snapshot():
     actual = snapshot()
     if os.environ.get("GIRAFFE_UPDATE_SNAPSHOT") == "1":
         GOLDEN.parent.mkdir(parents=True, exist_ok=True)
-        GOLDEN.write_text(json.dumps(_grouped(actual), indent=1, sort_keys=True, ensure_ascii=False) + "\n")
+        GOLDEN.write_text(_dumps(_grouped(actual)))
     expected = _flat(json.loads(GOLDEN.read_text()))
     diff = _diff(expected, actual)
     assert not diff, "Explanation snapshot changed (GIRAFFE_UPDATE_SNAPSHOT=1 regenerates):\n" + diff
