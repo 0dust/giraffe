@@ -1555,10 +1555,11 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
         reason = "unrecovered request evidence"
     if not directory.is_dir():
         return None
-    return {"id": directory.name, "bytes": run_size(directory),
-            "recovery": run_recovery(directory, meta, active_id=active_id),
-            "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat(),
-            "protected": reason is not None, "protected_reason": reason, "kept": kept}
+    return _storage_row(directory, size=run_size(directory), started=started, reason=reason, kept=kept,
+                        recovery=run_recovery(directory, meta, active_id=active_id))
+
+
+UNREADABLE_RUN_REASON = "run files are unreadable"
 
 
 def _unreadable_run(directory: Path) -> dict | None:
@@ -1570,9 +1571,19 @@ def _unreadable_run(directory: Path) -> dict | None:
         size = run_size(directory)
     except OSError:
         return None
-    return {"id": directory.name, "bytes": size,
+    # Unreadable files: nothing can be decided about recovery, so it reads `none` exactly
+    # as History's row for the same run does; protection keeps any evidence.
+    return _storage_row(directory, size=size, started=started, reason=UNREADABLE_RUN_REASON, kept=kept,
+                        recovery=dict(NO_RECOVERY))
+
+
+def _storage_row(directory: Path, *, size: int, started: float, reason: str | None, kept: bool,
+                 recovery: dict) -> dict:
+    """The one storage row shape (`/api/storage`, `giraffe runs list`/`storage`, cleanup),
+    for readable and unreadable runs alike, so every reader can rely on every key."""
+    return {"id": directory.name, "bytes": size, "recovery": recovery,
             "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat(),
-            "protected": True, "protected_reason": "run files are unreadable", "kept": kept}
+            "protected": reason is not None, "protected_reason": reason, "kept": kept}
 
 
 def _runs(root: Path, active_id: str | None) -> list[dict]:

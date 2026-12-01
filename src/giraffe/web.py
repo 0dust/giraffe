@@ -89,7 +89,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
                              RecoverySelection, committing, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
-                             recovery_retry_at, run_recovery,
+                             recovery_retry_at, run_recovery, UNREADABLE_RUN_REASON,
                              _read as read_saved_metadata)
 from giraffe import storage as _storage
 
@@ -1862,10 +1862,13 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # Tied to the rebuild: only while report.json is still the valid report read right
         # after publishing. Same metadata as `giraffe report` recovery: no error once the
         # report is saved (R-d); report_unsaved is resolved by the report.
+        # The run ID and stop fields come from on_disk, the report the token (and its
+        # report_identity) names, so a report another publisher put in place meanwhile
+        # is never recorded under this rebuild's run ID.
         if isinstance(on_disk, ReportFacts):
-            commit_report(selection.after_publish(on_disk), lambda current, _: derived(current, recovered),
-                          extra={"run_id": recovered.run_id,
-                                 **finished_fields(cause_of(recovered), recovered.abort_reason)})
+            commit_report(selection.after_publish(on_disk), lambda current, _: derived(current, on_disk),
+                          extra={"run_id": on_disk.run_id,
+                                 **finished_fields(cause_of(on_disk), on_disk.abort_reason)})
         return False, True
 
     # Recovery's blocking work runs in worker threads and returns to the event loop; the report write is
@@ -2861,10 +2864,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             for row in result["runs"]:
                 with metadata_lock:
                     cached = row["id"] in unsaved_metadata
-                if cached:
+                if cached and row["protected_reason"] != UNREADABLE_RUN_REASON:
                     # A status this server could not save drives its recovery, as on run detail.
-                    row["recovery"] = run_recovery(root / row["id"], metadata(root / row["id"]),
-                                                   active_id=active.get("id"))
+                    # One run whose files fail now keeps the row storage built; the rest still list.
+                    with contextlib.suppress(OSError, ValueError, TypeError, RecursionError):
+                        row["recovery"] = run_recovery(root / row["id"], metadata(root / row["id"]),
+                                                       active_id=active.get("id"))
             return result
 
         result = await run_in_threadpool(read_storage)

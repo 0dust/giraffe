@@ -1183,3 +1183,70 @@ async def test_events_poll_under_constant_churn_answers_the_last_read(tmp_path, 
         events = (await client.get(f"/api/runs/{identifier}/events")).json()
         assert counter["n"] >= 6  # three unstable reads
     assert (events["state"], events["recovery"]) == (detail["state"], detail["recovery"])
+
+
+# One storage row shape: a run whose files cannot be read gets the same keys as every
+# other row (recovery included), so `giraffe runs list`/`storage`/`cleanup` and
+# /api/storage still list the remaining runs instead of failing on that row.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("error", [OSError(errno.EIO, "I/O error"), ValueError("bad"), TypeError("bad"),
+                                   RecursionError("deep")])
+async def test_unreadable_run_row_has_the_same_shape_and_the_rest_still_list(tmp_path, monkeypatch, capsys, error):
+    good, bad = tmp_path / "good-run", tmp_path / "bad-run"
+    journal(good, {"state": states.RUN_INTERRUPTED, "finished_at": "2000-01-01T00:00:01Z"})
+    journal(bad, {"state": states.RUN_INTERRUPTED, "finished_at": "2000-01-01T00:00:01Z"})
+    real_run = storage._run
+
+    def failing_run(directory, *args, **kwargs):
+        if directory.name == "bad-run":
+            raise error
+        return real_run(directory, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "_run", failing_run)
+    rows = {row["id"]: row for row in storage.storage_summary(tmp_path, limits={})["runs"]}
+    assert rows.keys() == {"good-run", "bad-run"} and rows["bad-run"].keys() == rows["good-run"].keys()
+    assert rows["bad-run"]["recovery"] == storage.NO_RECOVERY and rows["bad-run"]["protected"] is True
+    assert rows["good-run"]["recovery"]["state"] == states.RECOVERY_PENDING
+    for command in (["runs", "list"], ["runs", "list", "--output-format", "json"], ["storage"],
+                    ["storage", "--output-format", "json"], ["cleanup", "--older-than", "0"]):
+        capsys.readouterr()
+        assert main([*command, "--runs-dir", str(tmp_path)]) == 0, command
+        out = capsys.readouterr().out
+        assert "good-run" in out and "bad-run" in out, (command, out)
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    for directory in (good, bad):  # a valid report owns each journal: the startup sweep has nothing to do
+        (directory / "report.json").write_bytes(_report_bytes("valid"))
+    async with served(tmp_path) as (app, client):
+        # A status the server could not save for that run: the recompute never fails the listing.
+        closure_value(app, "unsaved_metadata")["bad-run"] = meta_of(bad)
+        disk = {row["id"]: row for row in (await client.get("/api/storage")).json()["runs"]}
+        history = {row["id"]: row for row in (await client.get("/api/runs")).json()["runs"]}
+    assert disk["bad-run"].keys() == disk["good-run"].keys() and disk["bad-run"]["recovery"] == storage.NO_RECOVERY
+    assert disk["good-run"]["recovery"] == history["good-run"]["recovery"]
+
+
+# The metadata committed after a rebuild is published comes from the report the commit's
+# token names (report_identity), never from the rebuilt object: a report another
+# publisher put in place meanwhile is not recorded under the rebuild's run ID.
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_post_publish_metadata_matches_the_report_on_disk(tmp_path, monkeypatch):
+    directory = interrupted(tmp_path)
+    replacement = json.loads(_report_bytes("valid"))
+    replacement["run_id"] = "replacement-run"
+    real_publish = web.publish_recovered_report
+
+    def publish_then_replaced(path, *args, **kwargs):
+        published = real_publish(path, *args, **kwargs)
+        (Path(path) / "report.json").write_text(json.dumps(replacement))  # another publisher wins
+        return published
+
+    monkeypatch.setattr(web, "publish_recovered_report", publish_then_replaced)
+    async with served(tmp_path):
+        pass
+    meta = meta_of(directory)
+    on_disk = json.loads((directory / "report.json").read_text())
+    assert on_disk["run_id"] == "replacement-run"
+    assert meta.get("run_id") in (None, "replacement-run"), meta
+    if "report_identity" in meta:
+        assert meta["report_identity"] == storage.report_identity(directory / "report.json")
+        assert meta["run_id"] == "replacement-run", meta
