@@ -3567,11 +3567,16 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
         kept = True  # unreadable now, not gone: recovery retries it
     prefix = (f"Report could not be saved ({reason}). Request evidence for "
               f"{len(report.requests)} requests was {'kept for recovery' if kept else 'lost'}; ")
-    for name in ("report.json", "report.html"):
-        try:
-            (directory / name).unlink(missing_ok=True)
-        except OSError:
-            pass
+    # A failed atomic replacement never changes the destination. Only an orphaned
+    # Giraffe page needs cleanup; an existing report and its companion stay together.
+    try:
+        with run_folder_lock(directory, blocking=False):
+            try:
+                (directory / "report.json").lstat()
+            except FileNotFoundError:
+                _remove_previous_page(directory)
+    except OSError:
+        logger.debug("Could not check for an orphaned report page in %s", directory, exc_info=True)
     message = prefix + "a summary was saved."
     summary = {**finished_fields(cause_of(report), report.abort_reason), "run_id": report.run_id, "overall": report.overall, "state": states.RUN_ERROR,
                "started_at": report.started_at, "finished_at": report.finished_at,

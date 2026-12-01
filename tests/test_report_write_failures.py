@@ -7,6 +7,7 @@ import pytest
 from giraffe.models import CheckResult, RequestRecord, RunReport
 from giraffe.report_html import FAILED, write_report_html
 from giraffe.reporting import ReportWriteError, report_write_warning, save_failure_summary, write_report
+from giraffe.storage import RUN_LOCK_FILE
 
 
 def tiny_report():
@@ -78,9 +79,28 @@ def test_cleanup_failure_after_complete_json_keeps_the_report(tmp_path, monkeypa
     assert not (tmp_path / "summary.json").exists()
 
 
-def test_json_write_failure_still_saves_summary_with_error_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing", ["none", "previous report", "stale page", "unrelated page", "symlinks"])
+def test_json_write_failure_still_saves_summary_with_error_state(tmp_path, monkeypatch, existing):
     report = tiny_report()
     replace = Path.replace
+
+    json_path = tmp_path / "report.json"
+    page = tmp_path / "report.html"
+    previous = tiny_report()
+    previous.run_id = "previous"
+    if existing == "previous report":
+        write_report(previous, tmp_path)
+        assert write_report_html(tmp_path).path == page
+    elif existing == "stale page":
+        page.write_bytes(stale_page(tmp_path / "elsewhere"))
+    elif existing == "unrelated page":
+        page.write_bytes(b"<!doctype html><title>My own page</title>")
+    elif existing == "symlinks":
+        source = write_report(previous, tmp_path / "elsewhere")
+        json_path.symlink_to(source)
+        page.symlink_to(write_report_html(source.parent).path)
+    before_json = json_path.read_bytes() if json_path.exists() else None
+    before_html = page.read_bytes() if page.exists() else None
 
     def fail_json_replace(self, target):
         if Path(target).name == "report.json":
@@ -97,5 +117,26 @@ def test_json_write_failure_still_saves_summary_with_error_state(tmp_path, monke
     assert "1 requests was lost; a summary was saved" in message
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["state"] == "error"
-    assert not (tmp_path / "report.json").exists()
+    assert (json_path.read_bytes() if json_path.exists() else None) == before_json
+    if existing in ("previous report", "unrelated page", "symlinks"):
+        assert page.read_bytes() == before_html
+    else:
+        assert not page.exists()
+    if existing == "symlinks":
+        assert json_path.is_symlink() and page.is_symlink()
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_unavailable_folder_lock_leaves_page_intact_and_still_saves_failure_summary(tmp_path):
+    report = tiny_report()
+    page = tmp_path / "report.html"
+    before = stale_page(tmp_path / "elsewhere")
+    page.write_bytes(before)
+    (tmp_path / RUN_LOCK_FILE).mkdir()  # Neither the writer nor its cleanup can take the lock.
+
+    with pytest.raises(ReportWriteError) as raised:
+        write_report(report, tmp_path)
+    message = save_failure_summary(report, tmp_path, raised.value)
+
+    assert json.loads((tmp_path / "summary.json").read_text())["error"] == message
+    assert page.read_bytes() == before
