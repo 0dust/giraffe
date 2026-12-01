@@ -89,7 +89,7 @@ async def measure(args, count):
                 report.manifest["config"]["retention"] = retention
                 directory = Path(temporary) / retention
                 export_start = time.monotonic()
-                path, _ = write_report(report, directory, max_run_storage=DEFAULT_LIMITS["max_run_storage"])
+                path = write_report(report, directory, max_run_storage=DEFAULT_LIMITS["max_run_storage"])
                 sampler.sample()
                 exports.append({"retention": retention, "report_json_bytes": path.stat().st_size,
                     "directory_bytes": sum(p.stat().st_size for p in directory.iterdir() if p.is_file()),

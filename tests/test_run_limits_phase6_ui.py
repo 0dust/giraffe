@@ -201,7 +201,7 @@ assert.equal((markup.match(/class="request-spot /g)||[]).length,1);
 assert.match(markup,/data-live-slot="500"[^>]*tabindex="0"/);
 assert.match(markup,/481–501 \/ 501/);assert.doesNotMatch(markup,/Unused|Budget slot|Request budget/);
 nodes['#main']={};state.detail={id:'live',state:'running',config,live_requests:records,progress:{request_counts:counts},events:[],live_conditions:[],live_request_summary:{evicted:500,statuses:{completed:500}}};
-renderTests=renderAllRequests=renderLiveLoadResults=renderPhases=()=>'';renderLive();
+renderLiveLoadResults=()=>'';renderLive();
 assert.match(nodes['#main'].innerHTML,/501 requests counted · 0s · limit not set/);assert.match(nodes['#main'].innerHTML,/500 earlier requests outside the live window/);
 assert.doesNotMatch(nodes['#main'].innerHTML,/budget-track|NaN|Infinity|undefined/);
 """)

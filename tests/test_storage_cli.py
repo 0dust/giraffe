@@ -175,7 +175,7 @@ def test_cli_marks_running_during_export_and_forwards_per_run_limit(tmp_path, mo
         return RunReport(run_id="done", started_at="now", finished_at="now", overall="pass", manifest={})
 
     def export(report, path, **kwargs):
-        assert kwargs == {"max_run_storage": 7, "html": False}
+        assert kwargs == {"max_run_storage": 7}
         plan = cleanup_plan(tmp_path, keep_latest=0)
         assert not plan["candidates"] and plan["protected"][0]["id"] == "run"
         return original(report, path, **kwargs)

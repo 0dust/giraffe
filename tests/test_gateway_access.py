@@ -120,7 +120,6 @@ async def test_full_runner_keeps_policy_separate_and_preserves_exports(monkeypat
     from giraffe.runner import run_suite
     from giraffe.planning import request_plan
     from giraffe.reporting import reproduction_export, write_report, compare_baseline
-    from giraffe.cli import _print_result
     from giraffe.performance import build_performance
 
     monkeypatch.setenv("ALLOW_KEY", "sensitive-allow-value")
@@ -154,11 +153,11 @@ async def test_full_runner_keeps_policy_separate_and_preserves_exports(monkeypat
     assert exported["config"]["targets"][0]["test_identities"]["allowed"]["api_key_env"] == "ALLOW_KEY"
     assert exported["gateway_access"]["proxy"]["cases"][1]["observed"] == "deny"
     assert RunConfig.model_validate(exported["config"]).gateway_access == cfg.gateway_access
-    json_path, html_path = write_report(report, tmp_path, html=True)
-    _print_result(report, json_path, html_path, {})
+    json_path = write_report(report, tmp_path)
+    from giraffe.cli import _print_result
+    _print_result(report, json_path, None, {}, directory=tmp_path)
     cli = capsys.readouterr().out
     assert "expected deny, observed deny" in cli
-    assert "Declared access cases" in html_path.read_text()
     assert "sensitive-allow-value" not in cli and "sensitive-deny-value" not in cli
     for path in tmp_path.rglob("*"):
         if path.is_file():

@@ -496,12 +496,11 @@ async def test_http_conversations_keep_history_and_retained_links(mode, retentio
         assert len(records) == 2
         assert {r.workload['session_id'] for r in records} == {conversation['id']}
         assert [r.workload['turn_id'] for r in records] == [0, 1]
-    json_path, html_path = write_report(report, tmp_path, html=True)
+    json_path = write_report(report, tmp_path)
     exported = reproduction_export(report)['multi_user']['service']
     assert exported['windows'][0]['users'][0]['conversations'] == user['conversations']
     saved = json.loads(json_path.read_text())
     assert all(r['workload']['session_id'] for r in saved['requests'] if 'multi_user' in r['check_ids'])
-    assert user['conversations'][0]['id'] in html_path.read_text()
     if retention == 'none':
         assert all(not r['output'] for r in saved['requests'])
 
@@ -661,15 +660,18 @@ def test_live_response_history_obeys_retention(monkeypatch, tmp_path, retention)
         monkeypatch.setattr(runner, 'LLMClient', HistoryClient)
         report = await runner.run_suite(cfg)
         assert marker in str(HistoryClient.seen[1])
-        json_path, html_path = write_report(report, tmp_path, html=True)
-        saved = json.loads(json_path.read_text())
-        assert len(saved['requests']) == 2
-        assert all(row['workload']['session_id'] for row in saved['requests'])
+        json_path = write_report(report, tmp_path)
+        from giraffe.report_html import write_report_html
+        from tests.test_report_export import export_text
+        assert write_report_html(tmp_path).status == 'written'
         if retention != 'none':
             assert marker in json_path.read_text()
         else:
             assert marker not in json_path.read_text()
-            assert marker not in html_path.read_text()
+            assert marker not in export_text(tmp_path)
+        saved = json.loads(json_path.read_text())
+        assert len(saved['requests']) == 2
+        assert all(row['workload']['session_id'] for row in saved['requests'])
         if retention != 'all':
             assert marker not in json.dumps(saved['inputs'])
         if retention == 'failures':

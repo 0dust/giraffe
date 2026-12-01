@@ -128,7 +128,7 @@ def test_summary_any_exception_preserves_report_json(tmp_path, monkeypatch, erro
 
     monkeypatch.setattr(latency, "latency_summary", fail)
     current = report()
-    output, _ = write_report(current, tmp_path)
+    output = write_report(current, tmp_path)
     saved = json.loads(output.read_text())
     assert len(saved["requests"]) == 4
     assert saved["warnings"] == [f"Latency summary could not be saved: {type(error).__name__}"]

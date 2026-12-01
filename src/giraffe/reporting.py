@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import contextlib
 from copy import deepcopy
-from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import errno
 from fractions import Fraction
-from hashlib import sha256
-from html import escape
 import json
 import logging
 import math
@@ -24,14 +22,12 @@ from typing import Any
 from pydantic import ValidationError
 
 from . import states
-from .caps import (MAX_HTML_PREVIEW_CHARS, MAX_HTML_JSON_PREVIEW_CHARS,
-                   DEFAULT_HTML_REQUEST_DETAILS, MAX_FAILURE_SUMMARY_TITLE_CHARS,
+from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import deployment_diff, safe_config, sanitize
 from .display_format import number as _format_number
-from .launch_settings import comparison_warnings, setting_change_text
 from .report_inputs import input_ref as _input_ref
-from .request_outcome import count_outcomes, request_outcome
+from .request_outcome import request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
@@ -40,7 +36,7 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import DEFAULT_LIMITS, format_size, fsync_directory, update_metadata, write_metadata
+from .storage import DEFAULT_LIMITS, fsync_directory, run_folder_lock, update_metadata, write_metadata
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 
@@ -55,13 +51,6 @@ _MATCH_CONFIG = (
     "unresponsive_after_failures", "unresponsive_for_seconds",
     "limits",
 )
-
-
-def _other_outcomes(outcomes: dict) -> str:
-    """Name the non-error outcomes the scenario table has no column for."""
-    other = [(outcomes["intentional_stop"], "deliberately stopped"), (outcomes["budget_exhausted"], "reasoning budget exhausted"),
-             (outcomes["not_dispatched"], "not sent (local preparation failed)")]
-    return "".join(f"<br><small>{count} {label}</small>" for count, label in other if count)
 
 
 def _rate(record: RequestRecord) -> float | None:
@@ -1299,49 +1288,6 @@ def _compare_load_tests(
         result["reason"] += " No accepted baseline level can be assessed."
     return result
 
-
-
-def _load_group_notes_html(group):
-    notes = []
-    qualification = group.get("input_qualification")
-    if qualification:
-        notes.append("Input shape qualification: " + str(qualification.get("in_class", 0))
-                     + " / " + str(qualification.get("known_valid", 0))
-                     + " known-length valid responses in " + str(qualification.get("size", "")).capitalize()
-                     + " class; " + str(qualification.get("out_of_class", 0))
-                     + " outside; " + str(qualification.get("unknown_valid", 0))
-                     + " unknown-length valid responses. " + str(qualification.get("reason") or "Input class exercised."))
-    notes.extend(row["note"] for row in group.get("saved_question_budgets", []) if row.get("note"))
-    coverage = group.get("coverage") or {}
-    if coverage.get("threshold_tokens") is not None and "profile_output_cap" in coverage:
-        notes.append(f"Required long-output stress coverage: {coverage['threshold_tokens']} tokens "
-                     f"({coverage['min_output_percent']:g}% of Long output cap {coverage['profile_output_cap']})")
-        notes.append("Actual sent output budgets: " + ", ".join(str(budget) for budget in coverage.get("sent_budgets", [])) + " tokens")
-    return "".join("<br>" + _e(note) for note in notes)
-
-
-def _load_test_html(metrics):
-    parts = ['<h4>Load test</h4><p>Sequential workload × traffic tests. Highest accepted values are highest tested, not absolute capacity limits. Burst overlays are separate from steady-arrival capacity.</p>']
-    for calibration in metrics.get("calibrations", []):
-        if calibration.get("reason"):
-            parts.append('<p>Local input preparation: ' + _e(calibration["reason"]) + '</p>')
-    if metrics.get("workload_source"):
-        parts.append('<p>Active workload source: '+_e(metrics["workload_source"])+'. '+_e(metrics.get("context_note", ""))+'</p>')
-    for row in metrics.get("highest_accepted", []):
-        parts.append('<p>'+_e(row['workload'])+' · '+_e(row['pattern'])+(' + bursts' if row.get('bursts') else '')+': <strong>'+_e(row['label'])+' '+_e(row['value'])+'</strong> (highest tested).</p>')
-    for point in metrics.get("points", []):
-        from giraffe.load_test import point_label
-        parts.append('<h5>'+_e(point_label(point))+' · '+_e(point.get('status','inconclusive'))+'</h5><p>'+_e(point.get('reason',''))+'</p>')
-        parts.append('<p>Observed concurrency: mean '+_e(point.get('client_mean_inflight'))+', peak '+_e(point.get('client_peak_inflight'))+', streamed evidence '+_e(point.get('server_evidenced_concurrency'))+'. Timing clock: '+_e(point.get('timing_clock','unknown'))+'.</p>')
-        parts.append('<div class="table"><table><tr><th>Request type / delivery</th><th>Completions and evidence</th><th>Timing and throughput</th></tr>')
-        for group in point.get('groups', []):
-            lengths = group.get('lengths', {})
-            parts.append('<tr><td>'+_e(load_shape_label(group['shape']))+'<br>Requested: '+_e(group.get('requested'))+' · scheduled: '+_e(group.get('scheduled'))+' · dispatched: '+_e(group.get('dispatched'))+'<br>Not sent: '+_e(group.get('not_sent'))+' (local drops '+_e(group.get('local_drops'))+', late '+_e(group.get('late_arrivals'))+', not offered '+_e(group.get('not_offered'))+', local preparation failed '+_e(group.get('not_dispatched', 0))+')</td><td>'+_e(group.get('status'))+' · '+_e(group.get('reason'))+'<br>Valid '+_e(group.get('valid'))+' · failed '+_e(group.get('failed'))+' · timeout '+_e(group.get('timed_out'))+' · cancelled '+_e(group.get('cancelled'))+' · not sent (local preparation failed) '+_e(group.get('not_dispatched', 0))+'<br>Error denominator: '+_e(group.get('error_denominator'))+'. '+_e(group.get('error_denominator_description'))+'<br>Scored '+_e(group.get('scored'))+' · correct '+_e(group.get('correct'))+' · unknown judgments '+_e(group.get('unscored'))+'<br>Actual input tokens '+_e(lengths.get('input_tokens'))+'; output tokens '+_e(lengths.get('output_tokens'))+'; unknown input/output '+_e(lengths.get('unknown_input_count'))+'/'+_e(lengths.get('unknown_output_count'))+'. '+_e(lengths.get('input_method'))+'; '+_e(lengths.get('output_method'))+_load_group_notes_html(group)+'<br>Coverage: '+_e(group.get('coverage','not required'))+'</td><td>First-answer p50/p95 ms: '+_e(group.get('first_answer_p50_ms'))+'/'+_e(group.get('first_answer_p95_ms'))+'<br>Completion p50/p95 ms: '+_e(group.get('completion_p50_ms'))+'/'+_e(group.get('completion_p95_ms'))+'<br>Longest pause ms '+_e(group.get('longest_stream_pause_ms'))+' · generation tokens/sec '+_e(group.get('generation_tokens_per_second'))+'<br>'+_e(lengths.get('generation_speed_method'))+'<br>Dispatch delay ms '+_e(group.get('dispatch_delay_ms'))+'<br>Completed requests/sec '+_e(group.get('completed_requests_per_second'))+' · aggregate output tokens/sec '+_e(group.get('aggregate_output_tokens_per_second'))+'<br>Correct work meeting limits '+_e(group.get('correct_work_meeting_limits'))+' ('+_e(group.get('correct_work_per_second'))+'/sec)<br>Window '+_e(group.get('throughput_window_seconds'))+' seconds; '+_e(group.get('completed_during_finish'))+' completions after sending stopped. '+_e(group.get('throughput_description'))+'</td></tr>')
-        parts.append('</table></div>')
-        for key,label in (('observed_mix','Observed request shares'),('interference','Short-only vs long-request comparison'),('burst_delivery','Burst delivery and actual spread'),('response_by_origin','Steady-arrival and burst response degradation')):
-            if point.get(key):
-                parts.append('<details><summary>'+label+'</summary><pre>'+_json(point[key])+'</pre></details>')
-    return ''.join(parts)
 
 
 def _user_measurements(report: RunReport, target: str) -> dict[tuple, tuple[dict, dict]]:
@@ -2994,10 +2940,6 @@ def _storage_limited(report: RunReport, limit: int) -> None:
                          "all request metadata was preserved.")
 
 
-def _e(value: Any) -> str:
-    return escape(str(value), quote=True)
-
-
 def _without_answer_excerpts(text: str) -> str:
     return re.sub(r' Expected: "(?:[^"\\]|\\.)*"; received: "(?:[^"\\]|\\.)*"\.', '', text)
 
@@ -3020,133 +2962,6 @@ def connection_summary(records: list[RequestRecord], url: str) -> str | None:
     return f"Could not connect to {url} ({', '.join(dict.fromkeys(errors))}); no checks could run"
 
 
-def _preview(value: Any, limit: int = MAX_HTML_PREVIEW_CHARS) -> str:
-    text = str(value)
-    if len(text) <= limit:
-        return _e(text)
-    return _e(text[:limit]) + '… [Preview truncated; <a href="report.json">full evidence in report.json</a>]'
-
-
-def _json(value: Any, limit: int = MAX_HTML_JSON_PREVIEW_CHARS) -> str:
-    # This helper emits text inside <pre>, never an attribute. Quote entities
-    # inflate retained JSON substantially without adding protection in text.
-    text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    content = escape(text[:limit], quote=False)
-    return content + ('… [Preview truncated; <a href="report.json">full evidence in report.json</a>]'
-                      if len(text) > limit else '')
-
-
-def _tool_evidence(record: RequestRecord) -> str:
-    expectation = record.evaluation.tool_expectation if record.evaluation else None
-    if expectation is None and record.tool_evaluation is None:
-        return ""
-    parts = []
-    if record.tool_conversation:
-        parts.append('<h3>Tool-result conversation</h3>'
-                     f'<pre>{_json(record.tool_conversation)}</pre>')
-    if expectation is not None:
-        parts.append('<h3>Tool-call expectations</h3>'
-                     '<p>Expected calls are checked in order, including their count.</p>'
-                     f'<pre>{_json([call.model_dump() for call in expectation.expected_calls]) if expectation.expected_calls is not None else "No task-specific call expectation configured."}</pre>'
-                     '<details><summary>Declared tools</summary>'
-                     f'<pre>{_json(expectation.tools)}</pre></details>')
-        if expectation.choice:
-            parts.append('<h3>Tool choice rule</h3>'
-                         f'<pre>{_json(expectation.choice.model_dump())}</pre>')
-        parts.append('<h3>Assistant content expectation</h3>')
-        content = expectation.expected_content
-        if content is None:
-            parts.append('<p>No assistant content expectation configured.</p>')
-        else:
-            parts.append(f'<p>Match: {_e(content.mode)}; '
-                         f'normalization: {_e(content.normalization)}.</p>'
-                         f'<pre>{_e(content.value)}</pre>')
-    if record.tool_evaluation is not None:
-        parts.append('<h3>Tool response outcomes</h3>'
-                     '<table><thead><tr><th>Component</th><th>Outcome</th>'
-                     '<th>Evidence</th></tr></thead><tbody>')
-        components = [("protocol", "Protocol"), ("content", "Assistant content")]
-        components += ([("choice", "Tool choice"), ("arguments", "Argument schemas"),
-                        ("task", "Task expectations")] if record.tool_evaluation.choice
-                       else [("calls", "Tool calls")])
-        if record.tool_evaluation.support:
-            parts.append(f'<tr><td>Support</td><td colspan="2">{_e(record.tool_evaluation.support)}</td></tr>')
-        for field, label in components:
-            outcome = getattr(record.tool_evaluation, field)
-            if outcome is None:
-                continue
-            parts.append(f'<tr><td>{label}</td><td>{_e(outcome.status.replace("_", " "))}</td>'
-                         f'<td>{_e(outcome.message)}</td></tr>')
-        parts.append('</tbody></table>')
-    if record.tool_request_options is not None:
-        parts.append('<details><summary>Sent tool options</summary>'
-                     f'<pre>{_json(record.tool_request_options)}</pre></details>')
-    parts.append('<h3>Retained tool calls</h3>')
-    if record.tool_calls:
-        parts.append(f'<pre>{_json(record.tool_calls)}</pre>')
-    else:
-        parts.append('<p>No retained tool-call body. Consult the recorded outcomes; '
-                     'absence here does not establish that no call was returned.</p>')
-    return "".join(parts)
-
-
-def _number(value: float | None) -> str:
-    return "—" if value is None or not math.isfinite(value) else f"{value:,.1f}"
-
-
-def _duration_ms(value: float) -> str:
-    amount, unit = (value / 1000, "s") if value >= 1000 else (value, "ms")
-    return f"{_number(amount).rstrip('0').rstrip('.')} {unit}"
-
-
-def _badge(status: str) -> str:
-    label = "Not applicable" if status == "not_applicable" else status
-    return f'<span class="badge {_e(status)}">{_e(label)}</span>'
-
-
-def _judgement_table(record: RequestRecord) -> str:
-    judgement = record.judgement
-    if not judgement:
-        return ""
-    votes = judgement.votes
-    yes = sum(vote.verdict is True for vote in votes)
-    no = sum(vote.verdict is False for vote in votes)
-    parts = [f'<h3>AI judge verdicts {_badge(judgement.status)}</h3>',
-             f'<p>{yes} accept · {no} reject · {len(votes) - yes - no} unavailable. '
-             'A complete panel needs a strict majority; ties and errors are inconclusive.</p>',
-             '<div class="table"><table><tr><th>Judge / model</th><th>Verdict</th><th>Reason</th></tr>']
-    for vote in votes:
-        verdict = "Accept" if vote.verdict is True else "Reject" if vote.verdict is False else "Unavailable"
-        reason = vote.reason or vote.error_category or "Reason omitted by response retention."
-        parts.append(f'<tr><td>{_e(vote.judge)}<br>{_e(vote.model)}</td>'
-                     f'<td>{verdict}</td><td>{_e(reason)}</td></tr>')
-    parts.append('</table></div>')
-    return "".join(parts)
-
-
-def _pack_table(check: CheckResult) -> str:
-    pack = check.metrics.get("request_pack")
-    if not pack:
-        return ""
-    parts = ['<h3>Request pack cases</h3><p class="muted">Repeated, warmed workload. '
-             'Quiet failures remain failures even when loaded requests pass. '
-             'Unscored cases cannot establish full-pack correct capacity.</p>',
-             '<div class="table"><table><tr><th>Case</th><th>Quiet result</th></tr>']
-    for case in pack.get("cases", []):
-        parts.append(f'<tr><td>{_e(case["case_id"])}</td>'
-                     f'<td>{_badge(case.get("quiet", {}).get("status", "inconclusive"))}</td></tr>')
-    parts.append('</table></div>')
-    return "".join(parts)
-
-
-
-def _gateway_access_html(data: dict[str, Any]) -> str:
-    rows = ''.join('<tr>' + ''.join(f'<td>{_e(row.get(key) if row.get(key) is not None else "—")}</td>'
-                   for key in ("name", "identity", "expected", "observed", "http_status", "status", "reason"))
-                   + '</tr>' for row in data.get("cases", []))
-    return ('<h3>Declared access cases</h3><div class="table-wrap"><table><thead><tr>'
-            '<th>Case</th><th>Identity</th><th>Expected</th><th>Observed</th><th>HTTP</th><th>Outcome</th><th>Evidence</th>'
-            '</tr></thead><tbody>' + rows + '</tbody></table></div><p>' + _e(data.get("qualification", "")) + '</p>')
 def _multi_user_scenario_export(window: dict[str, Any]) -> dict[str, Any]:
     result = {}
     if evidence := window.get("recovery"):
@@ -3203,177 +3018,6 @@ def _multi_user_export(data: dict[str, Any]) -> dict[str, Any]:
     return sanitize(value, bounded=False)
 
 
-def _gateway_policy_html(data):
-    rows = "".join(f'<tr><td>{_e(user["identity"])}</td><td>{_e(user["priority"] or "—")}</td>'
-        f'<td>{_e(user["declared_rpm"])}</td><td>{_e(user["admitted"])}</td><td>{_e(user["rejected"])}</td>'
-        f'<td>{_e(user["completed"])} / {_e(user["planned"])}</td>'
-        f'<td>{_e(user["input_tokens"])}</td><td>{_e(user.get("completion_tokens", user["output_tokens"]))}</td></tr>' for user in data["users"])
-    return (f'<h3>Gateway policy · {_e(data["qualification"])}</h3><p>{_e(data["interpretation"])}</p>'
-        '<div class="table"><table><tr><th>Identity</th><th>Priority tier</th><th>Declared RPM</th>'
-        '<th>Admitted</th><th>Rejected</th><th>Completed / offered cap</th><th>Actual input tokens</th>'
-        f'<th>Actual output tokens (including reasoning)</th></tr>{rows}</table></div>'
-        f'<p>Peer continuation: {_e(data["peer_continuation"])} · Overlap observed: {_e(data["overlap_observed"])} · '
-        f'Comparable actual work: {_e(data["comparable_actual_work"])}</p>'
-        f'<details><summary>Declared policy and qualification</summary><pre>{_json(data)}</pre></details>')
-
-
-def _multi_user_scenario_html(window: dict[str, Any], anchors: dict[str, str]) -> str:
-    def links(ids):
-        return ' '.join(f'<a href="#{anchors[rid]}">{_e(rid)}</a>' for rid in ids if rid in anchors)
-
-    parts = []
-    if counts := window.get("offer_accounting"):
-        parts.append('<h5>Scheduled and achieved traffic</h5><p>' + _e(' · '.join(f'{key}: {value}' for key, value in counts.items())) + '</p>')
-        if bursts := window.get("burst_offer_accounting"):
-            parts.append('<p>Burst offers: ' + _e(' · '.join(f'{key}: {value}' for key, value in bursts.items())) + '</p>')
-        parts.append('<p>Planned = offered + not offered. Offered = dispatched + local drops + late drops + unissued. '
-              'Client admission is not server queue time.</p><div class="table"><table><tr><th>User / cohort</th>'
-              '<th>Scheduled / observed activation (ms)</th><th>Offer accounting</th></tr>')
-        for user in window["users"]:
-            parts.append(f'<tr><td>{_e(user["user_id"])} / {_e(user.get("cohort"))}</td><td>'
-                f'{_number(user.get("scheduled_activation_ms"))} / {_number(user.get("activated_ms"))}</td><td>'
-                + _e(' · '.join(f'{key}: {value}' for key, value in user.get("offer_accounting", {}).items())) + '</td></tr>')
-        parts.append('</table></div>')
-    if evidence := window.get("recovery"):
-        parts.append(f'<h5>Matched per-user recovery {_badge(evidence["status"])}</h5>')
-        for user in evidence["users"]:
-            parts.append(f'<p><strong>{_e(user["user_id"])}</strong> {_badge(user["status"])} · '
-                f'{_e(user["matched_samples"])} matched samples · slowdown {_number(user["slowdown"])}×. '
-                f'{_e(" ".join(user["reasons"]))}</p><details><summary>Actual work and request evidence</summary>'
-                f'<pre>{_json(user["phases"])}</pre><p>Control: {links(user["control_request_ids"])}</p>'
-                f'<p>Sustained: {links(user["sustained_request_ids"])}</p><p>Lighter: {links(user["lighter_request_ids"])}</p></details>')
-    if evidence := window.get("interference"):
-        parts.append(f'<h5>Matched noisy-neighbor comparison {_badge(evidence["status"])}</h5>'
-            f'<p>{_e(evidence.get("trigger"))} · {_e(evidence.get("heavy_profile"))} · '
-            f'heavy users: {_e(", ".join(evidence.get("heavy_user_ids", [])))}. '
-            f'{_e(" ".join(evidence.get("reasons", [])))}</p>'
-            '<div class="table"><table><tr><th>Short user / qualification</th><th>Matched samples / slowdown</th>'
-            '<th>First answer / completion / stream gap change (ms)</th><th>Actual input / output medians (control → probe)</th>'
-            '<th>Output change / request evidence</th></tr>')
-        for user in evidence.get("users", []):
-            parts.append(f'<tr><td>{_e(user["user_id"])} {_badge(user["status"])}<br>'
-                f'{_e(" ".join(user.get("reasons", [])))}</td><td>{_number(user.get("matched_samples"))} / '
-                f'{_number(user.get("slowdown"))}×</td><td>{_number(user.get("first_answer_change_ms"))} / '
-                f'{_number(user.get("completion_change_ms"))} / {_number(user.get("stream_gap_change_ms"))}</td>'
-                f'<td>{_number(user.get("control_input_median_tokens"))} → {_number(user.get("probe_input_median_tokens"))} / '
-                f'{_number(user.get("control_output_median_tokens"))} → {_number(user.get("probe_output_median_tokens"))}'
-                f'<br>Heavy input / output medians: {_number(user.get("heavy_input_median_tokens"))} / '
-                f'{_number(user.get("heavy_output_median_tokens"))} tokens</td>'
-                f'<td>{_number(user.get("output_tokens_change"))} tokens<br>Control: {links(user.get("control_request_ids", []))}'
-                f'<br>Probe: {links(user.get("probe_request_ids", []))}<br>Heavy: {links(user.get("heavy_request_ids", []))}</td></tr>')
-        parts.append('</table></div>')
-    if evidence := window.get("cancellation"):
-        parts.append(f'<h5>Selected request cancellation · {_e(evidence.get("selected_user_id"))} '
-                     f'{_badge(evidence["status"])}</h5>')
-        for key, label in (("cancellation", "Selected request cancellation"),
-                           ("peer_continuation", "Peer continuation"), ("followup", "Same-user follow-up")):
-            item = evidence.get(key, {})
-            parts.append(f'<p><strong>{label}</strong> {_badge(item.get("status", "inconclusive"))} · '
-                         f'{_e(" ".join(item.get("reasons", [])))} {links(item.get("request_ids", []))}</p>')
-        parts.append('<p>Backend compute and memory release: unverified. Follow-up success only establishes client-observed service.</p>')
-    return ''.join(parts)
-
-
-def _multi_user_html(data: dict[str, Any], anchors: dict[str, str]) -> str:
-    parts = ['<h3>Per-user shared-window delivery</h3>']
-    worst = data.get("worst_user")
-    if worst:
-        parts.append(f'<p><strong>Worst served user: {_e(worst["user_id"])} at '
-                     f'{_e(worst["population"])} users</strong> · {_e(worst["status"])} · '
-                     f'{_number(worst.get("output_tokens_per_second"))} tok/s. '
-                     f'{_e(" ".join(worst.get("reasons", [])))}</p>')
-    parts.append(f'<p class="muted">{_e(data.get("interpretation", ""))}</p>')
-    for window in data.get("windows", []):
-        label = " · ".join(str(window[key]) for key in ("scenario", "role", "trigger", "heavy_profile") if window.get(key))
-        parts.append(f'<h4>{_e(window["population"])} users · {_e(window["phase"])} · {_e(label)}</h4>'
-                     f'<p>Common window: {_number(window.get("duration_seconds"))} / '
-                     f'{_number(window.get("planned_duration_seconds"))} planned seconds. '
-                     f'{_e(window.get("reason") or window.get("drain_reason") or "")}</p>')
-        if window.get("phase") != "measurement":
-            parts.append('<p>Warmup is excluded from per-user acceptance and delivered throughput.</p>')
-            continue
-        parts.append(_multi_user_scenario_html(window, anchors))
-        fairness = window.get("fairness")
-        if fairness:
-            parts.append(f'<p><strong>Observed delivery fairness</strong> {_badge(fairness["status"])} · '
-                f'median / worst ratio: {_number(fairness.get("ratio"))}; limit: {_number(fairness.get("threshold"))}. '
-                f'Eligible users: {_e(", ".join(fairness.get("eligible_user_ids", [])) or "None")} / '
-                f'{len(fairness.get("compared_user_ids", []))} compared.</p>'
-                f'<p>{_e(" ".join(fairness.get("reasons", [])))}</p>')
-        parts.append('<div class="table"><table><tr><th>User / profile</th><th>Outcome</th>'
-                     '<th>Completed / sent / errors</th><th>Shared-window tok/s</th>'
-                     '<th>Ready-to-first / completion p95 ms</th><th>Coverage / requests</th></tr>')
-        for user in window.get("users", []):
-            outcome, latency = user.get("outcomes", {}), user.get("latency", {})
-            links = ' '.join(f'<a href="#{anchors[rid]}">{_e(rid)}</a>'
-                             for rid in user.get("request_ids", []) if rid in anchors)
-            for item in user.get("conversations", []):
-                links += (f'<p>{_e(item["id"])} · {_e(item["mode"])} · '
-                          f'{len(item["turns"])} / {item["planned_turns"]} turns. '
-                          f'{_e(item.get("stop_reason") or "Completed")}</p>' + ' '.join(
-                          f'<a href="#{anchors[rid]}">Turn {turn + 1}</a>'
-                          for turn, rid in enumerate(item["turns"]) if rid in anchors))
-            pending = user.get("pending_wait")
-            notes = " ".join(user.get("reasons", []) + user.get("coverage", {}).get("reasons", []))
-            if pending:
-                notes += f' Client admission wait: {pending["wait_ms"]:.3g} ms ({pending["status"]}).'
-            parts.append(f'<tr><td>{_e(user["user_id"])}<br>{_e(user["profile"])}</td>'
-                f'<td>{_badge(user["status"])}<br>{_e(notes)}</td>'
-                f'<td>{_e(outcome.get("completed", 0))} / {_e(outcome.get("attempted", 0))} / {_e(outcome.get("errors", 0))}</td>'
-                f'<td>{_number(user.get("output_tokens_per_second"))}<br>Known tokens: {_e(user.get("known_output_tokens", 0))}; '
-                f'missing usage: {_e(user.get("missing_usage_count", 0))}; late tokens: {_e(user.get("late_output_tokens", 0))} '
-                f'(missing usage: {_e(user.get("late_missing_usage_count", 0))}); partial tokens: '
-                f'{_e(user.get("partial_output_tokens", 0))} (missing usage: {_e(user.get("partial_missing_usage_count", 0))})</td>'
-                f'<td>{_number(latency.get("ready_first_answer_ms", {}).get("p95"))} / '
-                f'{_number(latency.get("ready_completion_ms", {}).get("p95"))}</td>'
-                f'<td>{_e(user.get("coverage", {}).get("status", "unknown"))}'
-                f'<details><summary>{len(user.get("request_ids", []))} associated requests</summary>'
-                f'{links}<p>Full request records are in report.json.</p></details></td></tr>')
-        parts.append('</table></div>')
-    return ''.join(parts)
-
-
-def _session_performance_html(data: dict[str, Any]) -> str:
-    headline = (f'<p><strong>Average generation speed per user: '
-                f'{_number(data["mean_user_generation_tokens_per_second"])} tok/s</strong> '
-                f'({_e(data["users_with_measured_generation"])} measured users). '
-                f'{_e(data["completed_conversations"])} / {_e(data["planned_conversations"])} '
-                f'conversations completed; {_e(data["achieved_request_overlap"])} / '
-                f'{_e(data["configured_concurrency"])} concurrent requests observed/configured.</p>'
-                f'<p class="muted">{_e(data["interpretation"])}</p>')
-    if data.get("sampling"):
-        headline += (f'<details><summary>Sampled pauses and lengths · seed {_e(data["sampling"]["seed"])}</summary>'
-                     f'<p>{_e(data["attempted"])} sent / {_e(data["planned_turns"])} planned turns. '
-                     'Input targets and local counts cover the new user message only; server input usage includes history. '
-                     'Actual pauses include dispatch wait. Output caps do not guarantee answer lengths.</p>'
-                     '<div class="table"><table><tr><th>Conversation / turn</th><th>Requested / actual pause (s)</th>'
-                     '<th>Input target / local new message</th><th>Server input / output tokens</th><th>Output cap</th></tr>')
-        for row in data.get("sampled_requests", []):
-            headline += (f'<tr><td>{_e(row["session_id"])} / {_e(row["turn"])}</td>'
-                         f'<td>{_number(row["requested_pause_seconds"])} / {_number(row["actual_pause_seconds"])}</td>'
-                         f'<td>{_e(row["input_target_tokens"])} / {_e((row.get("input_preparation") or {}).get("input_tokens"))}</td>'
-                         f'<td>{_e(row["actual_input_tokens"])} / {_e(row["actual_output_tokens"])}</td>'
-                         f'<td>{_e(row["output_cap_tokens"])}</td></tr>')
-        headline += '</table></div></details>'
-    rows = []
-    for row in data["turns"]:
-        rows.append(f'<tr><td>{_e(row["task_type"])} / {_e(row["mode"])} / turn {_e(row["turn"])}</td>'
-                    f'<td>{_e(row["completed"])} / {_e(row["attempted"])}</td>'
-                    f'<td>{_number(row["generation_tokens_per_second_mean"])} / '
-                    f'{_number(row["generation_tokens_per_second_p50"])} / '
-                    f'{_number(row["generation_tokens_per_second_p10"])}</td>'
-                    f'<td>{_number(row["first_output_p95_ms"])}</td>'
-                    f'<td>{_number(row["p95_ms"])}</td>'
-                    f'<td>{_e(row["unmeasured_generation_requests"])} / '
-                    f'{_e(row["capped_responses"])}</td></tr>')
-    return (headline + '<details><summary>Conversation performance by task and turn</summary>'
-            '<div class="table"><table><tr><th>Task / mode / turn</th><th>Completed / sent</th>'
-            '<th>Generation mean / median / p10 tok/s</th><th>First output p95 ms</th>'
-            '<th>Response p95 ms</th><th>Unmeasured rate / capped replies</th></tr>'
-            + ''.join(rows) + '</table></div></details>')
-
-
-
 def _comparison_load_label(point):
     from .load_test import LOAD_TITLES
 
@@ -3399,70 +3043,6 @@ def _comparison_load_label(point):
         if phase:
             label += " · " + phase
     return label
-
-
-def _load_baseline_html(target: dict[str, Any]) -> str:
-    changes = {states.LOAD_ACCEPTANCE_GAINED: "Newly accepted", states.LOAD_ACCEPTANCE_LOST: "Lost", states.LOAD_ACCEPTANCE_UNCHANGED_ACCEPTED: "Still accepted",
-               states.LOAD_ACCEPTANCE_ACCEPTED_BASELINE_NOT_ESTABLISHED: "Accepted now; not established in baseline",
-               states.LOAD_ACCEPTANCE_UNCHANGED_NOT_ACCEPTED: "Still not accepted", states.LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_BASELINE: "Not established in baseline",
-               states.LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_CURRENT: "Not established in current", states.LOAD_ACCEPTANCE_NOT_ESTABLISHED: "Not established",
-               states.LOAD_ACCEPTANCE_NOT_TESTED_IN_BASELINE: "Not tested in baseline", states.LOAD_ACCEPTANCE_NOT_TESTED_IN_CURRENT: "Not tested in current",
-               states.LOAD_ACCEPTANCE_WORK_CHANGED: "Requested work changed"}
-    comparison = target.get("load_test", {"points": [], "status": "inconclusive", "reason": ""})
-    def point_status(point):
-        if point is None:
-            return "Not tested"
-        if point.get("not_run"):
-            return "Not run"
-        if point.get("cut_short"):
-            return "Cut short"
-        return point.get("status", "inconclusive")
-
-    parts = [f'<h3>{_e(target.get("target", "Target"))} — tested load acceptance</h3>',
-             f'<p>{_badge(comparison.get("status", "inconclusive"))} {_e(comparison.get("reason", ""))}</p>']
-    if target.get("load_exclusions"):
-        parts.append('<h4>Load measurements not compared</h4><ul>')
-        for exclusion in target["load_exclusions"]:
-            label = _comparison_load_label(exclusion["load_point"]) if exclusion.get("load_point") else exclusion["scenario"]
-            parts.append(f'<li>{_e(label)}: {_e(exclusion["reason"])}</li>')
-        parts.append('</ul>')
-    def scope(point):
-        return tuple(point.get(name) for name in ("type", "workload", "pattern", "bursts"))
-    highest = [{scope(point): point for point in comparison.get(f"{side}_highest_accepted", [])}
-               for side in ("baseline", "current")]
-    scopes = {scope(point): point for row in comparison.get("points", [])
-              if (point := row["current"] or row["baseline"]) and point.get("pattern") in {"concurrent", "constant", "poisson"}}
-    for key, point in {**highest[0], **highest[1]}.items():
-        scopes.setdefault(key, point)
-    for key, point in scopes.items():
-        values = [str(points[key]["value"]) if key in points else "Not established" for points in highest]
-        label = _comparison_load_label({**point, "shape": point.get("shape") or (point.get("workload") if point.get("type") == "combinations" else None), "level": None, "rate": None})
-        unit = "concurrency" if point["pattern"] == "concurrent" else "request rate"
-        parts.append(f'<p>{_e(label)} · Highest accepted {unit} (tested) · '
-                     f'Baseline: {_e(values[0])} · Current: {_e(values[1])}</p>')
-    if comparison.get("points", []):
-        parts.append('<div class="table load-acceptance-export"><table><tr><th>Tested load</th>'
-                     '<th>Baseline</th><th>Current</th><th>Change</th><th>Reason</th></tr>')
-        for row in comparison["points"]:
-            before, after = row["baseline"], row["current"]
-            parts.append(f'<tr><td>{_e(_comparison_load_label(after or before))}</td>')
-            for point in (before, after):
-                evidence = []
-                if point:
-                    for field, label in (("valid", "valid"), ("dispatched", "dispatched"), ("required", "required")):
-                        if point.get(field) is not None:
-                            evidence.append(f'{point[field]} {label}')
-                    for field, label in (("server_evidenced_concurrency", "server-evidenced concurrency"), ("client_mean_inflight", "mean client in flight")):
-                        if point.get(field) is not None:
-                            evidence.append(f'{label} {point[field]:g}')
-                parts.append(f'<td>{_e(point_status(point).capitalize())}'
-                             + (f'<small>{_e(" · ".join(evidence))}</small>' if evidence else '') + '</td>')
-            change = (changes.get(row["acceptance_change"], "Not established") if "acceptance_change" in row
-                      else "Recorded: " + row.get("status", "inconclusive").capitalize())
-            parts.append(f'<td><strong>{_e(change)}</strong></td>'
-                         f'<td>{_e(row["reason"])}</td></tr>')
-        parts.append('</table></div>')
-    return "".join(parts)
 
 
 def _comparison_cohort(row):
@@ -3601,45 +3181,6 @@ def _summary_change(row: dict[str, Any]) -> str:
     return f"{_summary_signed(delta * 100 / before)}%"
 
 
-def _baseline_change(row: dict[str, Any]) -> str:
-    """Use the same recorded-value change in the portable table and summary."""
-    before, after = row.get("baseline"), row.get("current")
-    if row.get("aggregation") == "observed":
-        return ("Not comparable" if row.get("status") == "inconclusive" else
-                "Same outcome" if before == after else "Outcome changed")
-    if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (before, after)):
-        return "—"
-    if row.get("change_unit") == "percentage_points" or row.get("metric", "").endswith("_rate"):
-        return f"{(after - before) * 100:+.1f} pp"
-    if before:
-        return f"{(after - before) * 100 / abs(before):+.1f}%"
-    if after == before:
-        return "+0.0%"
-    metric = row.get("metric", "")
-    suffix = (" ms" if metric.endswith("_ms") else
-              " tok/s" if metric.endswith("tokens_per_second") else
-              " tokens" if metric == "output_tokens" else
-              " chars" if metric == "output_chars" else "")
-    return f"{after - before:+,.1f}{suffix} · from zero"
-
-
-def _summary_change_html(row: dict[str, Any]) -> str:
-    """Portable-report change: recorded changes keep the table's units; legacy rows use its computed rule."""
-    change = row.get("observed_change")
-    if isinstance(change, (int, float)) and math.isfinite(change):
-        return f"{change:+,.1f}" + (" pp" if row.get("change_unit") == "percentage_points" else "%")
-    if any(isinstance(row.get(name), (int, float)) and math.isfinite(row[name])
-           for name in ("observed_delta", "delta_rps")):
-        return _summary_change(row)
-    if row.get("acceptance_change"):
-        return _summary_change(row)
-    if row.get("metric") == "policy_acceptance" and (
-        row.get("status") == "inconclusive" or row.get("baseline") is None or row.get("current") is None
-    ):
-        return _summary_change(row)
-    return _baseline_change(row).replace("—", "Not recorded")
-
-
 def comparison_summary(report: RunReport) -> dict[str, Any]:
     """Project recorded comparison evidence for the app and portable report, without rescoring it."""
     baseline = report.baseline
@@ -3670,6 +3211,9 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
     core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
     rows = []
     scope_fields = {"scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
+    # A scope names each part once, and the target only when the run has several.
+    configured = [item.get("name") for item in (report.manifest.get("config") or {}).get("targets") or []]
+    multi_target = len(set(configured) | {target.get("target") for target in baseline.get("targets", [])} - {None}) > 1
     for target_index, target in enumerate(baseline.get("targets", [])):
         seen = set()
         for row in _baseline_display_rows(target, target_index=target_index):
@@ -3699,11 +3243,12 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             if row.get("aggregation") == "median" and "p95" not in label:
                 label += " · median"
             display = {"target": target.get("target"), "check": check, "metric": metric,
-                         "scope": " · ".join(str(value) for value in
-                             (target.get("target"), CHECK_NAMES.get(check, check), scope) if value),
+                         "scope": " · ".join(dict.fromkeys(str(value) for value in
+                             (target.get("target") if multi_target else None, CHECK_NAMES.get(check, check), scope)
+                             if value)),
                          "label": label, "baseline": _summary_measurement(row, row.get("baseline")),
                          "current": _summary_measurement(row, row.get("current")),
-                         "change": _summary_change(row), "change_html": _summary_change_html(row),
+                         "change": _summary_change(row),
                          "status": row_status,
                          "verdict": {"Observed result": "Observed result", "Worse": "Regression detected",
                              "Interpretation limited": "Interpretation limited", "Better": "No material regression",
@@ -3746,101 +3291,39 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
     return result
 
 
-def _summary_when(value: str | None) -> str:
-    if not value:
-        return "Date not recorded"
-    try:
-        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return _e(value)
-    suffix = ""
-    if when.tzinfo is not None:
-        when = when.astimezone(timezone.utc)
-        suffix = " UTC"
-    return f"{when:%b} {when.day}, {when:%Y, %H:%M}{suffix}"
+def scenario_measurements(report: RunReport) -> list[dict[str, Any]]:
+    """Whole-run measurements per (target, scenario), in first-seen order.
 
+    Latency percentiles use valid completed requests only; failures and timeouts
+    are counted alongside them. Missing values are None.
+    """
+    groups: dict[tuple[str, str], list[RequestRecord]] = defaultdict(list)
+    for record in report.requests:
+        groups[(record.target, record.scenario)].append(record)
+    rows = []
+    for (target, scenario), records in groups.items():
+        valid = [r for r in records if r.valid and r.status == "completed"]
+        times = [r.elapsed_ms for r in valid]
+        first = [r.first_output_ms for r in valid if r.first_output_ms is not None]
+        generation = [rate for r in valid if (rate := r.generation_tokens_per_second) is not None]
+        end_to_end = [rate for r in valid if (rate := _rate(r)) is not None]
+        scored = [r for r in records if r.score is not None]
 
-def _baseline_summary_html(report: RunReport) -> str:
-    summary = comparison_summary(report)
-    if summary["comparison_status"] == "absent":
-        return ('<section class="comparison-summary comparison-summary-absent">'
-                '<p><strong>Baseline comparison:</strong> No baseline selected.</p></section>')
-    labels = {"pass": "No material regression", "fail": "Regression detected",
-              "inconclusive": "Inconclusive"}
-    parts = ['<section class="comparison-summary" aria-label="Run comparison summary">',
-             f'<p><strong>Current acceptance:</strong> {_badge(summary["current_acceptance"])} · '
-             f'<strong>Baseline comparison:</strong> {_e(labels.get(summary["comparison_status"], "Inconclusive"))}</p>']
-    reference = summary["reference"]
-    run_id = reference["run_id"]
-    run = f' · Run {_e(run_id)}' if run_id and run_id != reference["name"] else ""
-    if not run_id:
-        run = " · Run not recorded"
-    parts.append(f'<p class="comparison-summary-reference">Reference: <strong>{_e(reference["name"])}</strong>{run} · '
-                 f'{_summary_when(reference["started_at"] or reference["finished_at"])} · '
-                 f'Reference acceptance: {_e(reference["acceptance"] or "Not recorded separately")}</p>')
-    parts.append('<details class="comparison-summary-details">'
-                 f'<summary>Key changes ({len(summary["rows"])})</summary>'
-                 f'<p>{_e(summary["reason"])}</p>'
-                 '<p>Saving a reference does not approve its acceptance result.</p>')
-    for row in summary["rows"]:
-        count = row.get("other_scopes", 0)
-        scope = row["scope"] + (f" · same result in {count} other scope{'s' if count != 1 else ''}" if count else "")
-        parts.append(f'<article class="comparison-summary-row"><h3>{_e(row["label"])}</h3>'
-                     f'<p>{_e(scope)}</p><dl>'
-                     f'<div><dt>Baseline</dt><dd>{_e(row["baseline"])}</dd></div>'
-                     f'<div><dt>Current</dt><dd>{_e(row["current"])}</dd></div>'
-                     f'<div><dt>Observed change</dt><dd>{_e(row["change_html"])}</dd></div>'
-                     f'<div><dt>Verdict</dt><dd>{_e(row["verdict"])}</dd></div></dl>'
-                     f'<p>{_e(row["samples"])}</p><p>{_e(row["reason"])}</p>'
-                     f'<a href="#{_e(row["evidence_id"] or "baseline-heading")}">'
-                     f'{"Open metric evidence" if row["evidence_id"] else "Open full comparison"}</a></article>')
-    parts.append(f'<p><a href="#baseline-heading">Open full comparison ({summary["total_rows"]} recorded rows)</a></p>')
-    parts.append('</details></section>')
-    return "".join(parts)
+        def finite(value):
+            return value if value is not None and math.isfinite(value) else None
 
-
-_COMPARISON_SUMMARY_STYLE = """
-.comparison-summary{margin:12px 0;padding:8px 0;border-block:1px solid var(--line);min-width:0;overflow-wrap:anywhere}
-.comparison-summary p{margin:4px 0}.comparison-summary-reference{color:var(--text-2)}
-.comparison-summary-absent{padding:4px 0;border:0;color:var(--text-2)}
-.comparison-summary-details{margin:0;padding:0}.comparison-summary-details>summary{padding:4px 0;cursor:pointer;color:var(--text-2)}
-.comparison-summary-row{padding:12px 0;border-top:1px solid var(--line)}
-.comparison-summary-row h3{margin:0}.comparison-summary-row dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-.comparison-summary-row dl>div{min-width:0}.comparison-summary-row dt{color:var(--text-2);font-size:12px}
-.comparison-summary-row dd{margin:4px 0;font-weight:600}.baseline-table tr:target{outline:2px solid var(--accent);outline-offset:-2px}
-@media(max-width:600px){.comparison-summary-row dl{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:360px){.comparison-summary-row dl{grid-template-columns:1fr}}
-"""
-
-
-def _deployment_change_html(diff: dict[str, Any]) -> str:
-    if not diff:
-        return ""
-    changed = [row["field"] for row in diff.get("fields", [])
-               if row.get("change") != "no_observed_change"]
-    intended = diff.get("intended_change")
-    summary = ("Deployment change: " + ", ".join(changed) if changed
-               else "No observed deployment changes.")
-    launch = diff.get("launch_comparison") or {}
-    if changed and intended and not diff.get("confounded") and launch.get("status") != "unverified":
-        summary += " (one intended change)"
-    parts = [f'<p class="deployment-change">{_e(summary)}</p>']
-    if launch.get("status") == "unverified":
-        parts.append('<p><strong>Launch setting comparison unverified.</strong></p>')
-    parts.extend(f'<p class="muted">{_e(warning)}</p>' for warning in comparison_warnings(diff))
-    if launch.get("settings"):
-        parts.append('<ul>' + ''.join(f'<li>{_e(setting_change_text(row))}</li>'
-                                     for row in launch["settings"]) + '</ul>')
-    if diff.get("confounded"):
-        parts.append('<p><strong>Confounded: multiple unrelated changes.</strong></p>')
-        if intended:
-            fields = intended if isinstance(intended, list) else [intended]
-            parts.append(f'<p class="muted">Intended change: {_e(", ".join(fields))}</p>')
-    if diff.get("unknown_baseline"):
-        parts.append('<p class="muted">Baseline deployment configuration was not recorded.</p>')
-    if diff.get("interpretation"):
-        parts.append(f'<p class="muted">{_e(diff["interpretation"])}</p>')
-    return "".join(parts)
+        rows.append({"target": target, "scenario": scenario,
+                     "label": _condition_label(scenario, target=target, report=report, workload=records[0].workload),
+                     "requests": len(records), "valid": len(valid),
+                     "errors": sum(r.status == "failed" for r in records),
+                     "timeouts": sum(r.status == "timeout" for r in records),
+                     "cancelled": sum(r.status == "cancelled" for r in records),
+                     "latency_p50_ms": finite(percentile(times, .5)), "latency_p95_ms": finite(percentile(times, .95)),
+                     "first_output_p50_ms": finite(percentile(first, .5)),
+                     "generation_pace_p50": finite(percentile(generation, .5)), "generation_pace_samples": len(generation),
+                     "end_to_end_p50": finite(percentile(end_to_end, .5)),
+                     "scored_correct": sum(r.score is True for r in scored), "scored": len(scored)})
+    return rows
 
 
 def _condition_label(scenario: str, *, target: str | None = None,
@@ -3856,256 +3339,9 @@ def _condition_label(scenario: str, *, target: str | None = None,
     return condition_display_name(scenario, workload, condition=summary.get("condition"), name=summary.get("name"))
 
 
-def _baseline_table_html(baseline: dict[str, Any], report: RunReport | None = None) -> str:
-    conditions: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
-    notes = []
-    seen = defaultdict(set)
-    for target_index, target in enumerate(baseline.get("targets", [])):
-        deployment = _deployment_change_html(target.get("configuration_diff") or {})
-        if deployment:
-            notes.append(f'<div><h3>{_e(target.get("target", "Target"))} · Deployment</h3>'
-                         f'{deployment}</div>')
-        rows = _baseline_display_rows(target, target_index=target_index)
-        for row in rows:
-            key = (target.get("target"), row.get("check"), _comparison_cohort(row))
-            fingerprint = json.dumps({name: value for name, value in row.items()
-                                      if name != "_evidence_id"}, sort_keys=True)
-            if fingerprint not in seen[key]:
-                seen[key].add(fingerprint)
-                conditions[key].append(row)
-        load = target.get("load_test") or {}
-        if load.get("points") and load.get("reason"):
-            notes.append(f'<p class="muted">{_e(target.get("target", "Target"))} · '
-                         f'Load acceptance: {_e(load["reason"])}</p>')
-
-    def table(rows):
-        reason_column = any(row.get("warnings") or (row.get("reason") and row["reason"] !=
-                            "No material worsening detected in these samples.")
-                            for row in rows)
-        parts = ['<div class="table"><table class="baseline-table"><thead><tr>'
-                 '<th>Metric</th><th>Baseline</th><th>Current</th><th>Observed change</th><th>Interpretation</th>'
-                 + ('<th>Reason</th>' if reason_column else '') + '</tr></thead><tbody>']
-        for row in rows:
-            label = str(row.get("metric", "Metric")).replace("_", " ")
-            label = label[:1].upper() + label[1:]
-            before, after = row.get("baseline"), row.get("current")
-            rate = row.get("change_unit") == "percentage_points"
-
-            def value(number):
-                if number is None:
-                    return "—"
-                if isinstance(number, str):
-                    return _e(number.replace("_", " ").capitalize())
-                return f"{number * 100:.1f}%" if rate else _number(number)
-
-            change = _baseline_change(row)
-
-            def cell(side, qualification):
-                outcomes = row.get(f"{side}_outcomes")
-                details = ""
-                if row.get("metric") == "policy_acceptance" and isinstance(outcomes, list):
-                    details = "".join(f'<div><small>{_e(user["identity"])} · {_e(user["admitted"])} admitted · '
-                                      f'{_e(user["rejected"])} rejected</small></div>' for user in outcomes)
-                return f'<td>{value(qualification)}{details}</td>'
-
-            verdict, tone = _baseline_verdict(row)
-            anchor = f' id="{_e(row["_evidence_id"])}" tabindex="-1"' if row["_evidence_id"] else ""
-            parts.append(f'<tr{anchor}><th scope="row">{_e(label)}</th>'
-                         f'{cell("baseline", before)}{cell("current", after)}'
-                         f'<td class="{tone}">{_e(change)}</td>'
-                         f'<td><strong class="{tone}">{verdict}</strong></td>')
-            if reason_column:
-                reason = row.get("reason", "")
-                if reason == "No material worsening detected in these samples.":
-                    reason = ""
-                warnings = [warning["message"] for warning in row.get("warnings", [])]
-                if warnings:
-                    reason = " ".join(warnings)
-                parts.append(f'<td class="muted">{_e(reason)}</td>')
-            parts.append('</tr>')
-        parts.append('</tbody></table></div>')
-        return ''.join(parts)
-
-    parts = notes
-    # Conditions with changed acceptance appear before conditions without changes.
-    ordered = sorted(conditions.items(), key=lambda item: min(
-        {"Worse": 0, "Better": 1, "Interpretation limited": 2, "No material change": 3, "Not comparable": 4, "Observed result": 5}[
-            _baseline_verdict(row)[0]] for row in item[1]))
-    for condition, entries in ordered:
-        row = entries[0]
-        context = ((_comparison_load_label(row['load_point']) if row.get('load_point') else row.get('scenario_label'))
-                   or _condition_label(row.get('condition_id') or row.get('scenario') or row.get('check') or condition[2] or 'Run comparison',
-                                       target=condition[0], report=report))
-        label = ' · '.join(str(value) for value in (condition[0], CHECK_NAMES.get(condition[1], condition[1]), context) if value)
-        parts.append(f'<div class="baseline-condition"><h3>{_e(label or "Run comparison")}</h3>')
-        for verdict, title in (("Worse", "Worse"), ("Better", "Better"),
-                               ("Interpretation limited", "Warnings"), ("No material change", "Unchanged"),
-                               ("Not comparable", "Not comparable"), ("Observed result", "Observed outputs")):
-            rows = [row for row in entries if _baseline_verdict(row)[0] == verdict]
-            if not rows:
-                continue
-            if verdict in {"No material change", "Not comparable"}:
-                parts.append(f'<details class="baseline-group"><summary>{title} ({len(rows)})</summary>'
-                             f'{table(rows)}</details>')
-            else:
-                parts.append(f'<h4>{title} ({len(rows)})</h4>{table(rows)}')
-        parts.append('</div>')
-    return ''.join(parts)
-
-
-def _request_prompt_excerpt(record: RequestRecord) -> str:
-    messages = record.evaluation.messages if record.evaluation else []
-    for message in reversed(messages):
-        if message.get("role") != "user":
-            continue
-        content = message.get("content", "")
-        if isinstance(content, list):
-            content = " ".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
-        if isinstance(content, str) and content.strip():
-            text = " ".join(content.split())
-            return text[:80] + ("…" if len(text) > 80 else "")
-    return record.fixture_id
-
-
-def _response_saving_note(record: RequestRecord, report: RunReport) -> str:
-    # These lifecycle/body predicates explain missing response evidence, rather than server errors.
-    policy = report.manifest.get("config", {}).get("retention", "failures")
-    if record.output and record.output_chars > len(record.output):
-        return "Response truncated"
-    if record.output or record.tool_calls:
-        return ""
-    if record.status in {"failed", "timeout"} and not record.output_chars:
-        return "No response received" + (f": {record.error}" if record.error else "")
-    if policy == "none" and not record.valid and record.output_chars == 0:
-        return ""
-    if policy == "none":
-        return "Response not saved (retention: none)"
-    omitted = report.manifest.get("storage", {}).get("response_bodies_omitted")
-    if omitted and (record.output_chars or record.valid or record.tool_evaluation):
-        return "Response not saved (storage limit)"
-    if omitted and record.evaluation and (record.evaluation.scorer == "tool" or record.evaluation.tool_expectation):
-        return "Response evidence unavailable (storage limit)"
-    if record.output_chars or record.answer_chars or (policy == "failures" and record.valid):
-        return f"Response not saved (retention: {policy})"
-    return ""
-
-
-def _received_answer(record: RequestRecord, report: RunReport) -> str:
-    if record.output:
-        return record.output
-    if record.tool_calls:
-        calls = []
-        for call in record.tool_calls:
-            function = call.get("function") or call
-            arguments = function.get("arguments", "")
-            if not isinstance(arguments, str):
-                arguments = json.dumps(arguments, ensure_ascii=False)
-            calls.append(f'{function.get("name", "Unknown tool")}({arguments})')
-        return "Tool calls: " + "; ".join(calls)
-    return _response_saving_note(record, report) or ("Empty response" if record.status == "completed" else "No response recorded")
-
-
-def _answer_findings_html(check: CheckResult, records: list[RequestRecord], report: RunReport) -> str:
-    matches = [r for r in records if r.target == check.target and check.id in r.check_ids
-               and (r.score is False or r.evaluation_error) and r.evaluation][:3]
-    parts = []
-    for record in matches:
-        evidence = record.evaluation
-        if evidence.expected_provided:
-            expected = evidence.expected
-            expected = expected if isinstance(expected, str) else json.dumps(expected, ensure_ascii=False)
-            criterion = "Expected"
-        elif evidence.schema_ is not None:
-            criterion, expected = "JSON schema", json.dumps(evidence.schema_, ensure_ascii=False)
-        elif evidence.rubric:
-            criterion, expected = "Rubric", evidence.rubric
-        elif evidence.tool_expectation is not None:
-            criterion, expected = "Tool expectation", json.dumps(evidence.tool_expectation.model_dump(), ensure_ascii=False)
-        else:
-            criterion, expected = "Answer check", evidence.scorer
-        received = _received_answer(record, report)
-        saving_note = _response_saving_note(record, report)
-        received_html = _preview(received) if record.output or record.tool_calls else f'<span class="muted">{_e(received)}</span>'
-        excerpt = (f'{criterion}: {expected[:160]}{"…" if len(expected) > 160 else ""} · '
-                   f'Received: {received[:160]}{"…" if len(received) > 160 else ""}')
-        reason = record.evaluation_error or record.score_message
-        check_name = CHECK_NAMES.get(check.id, check.id)
-        condition = _condition_label(record.scenario, target=record.target, report=report, workload=record.workload)
-        if condition != check_name:
-            condition = f'{check_name} · {condition}'
-        parts.append(f'<details class="answer-finding"><summary>{_e(_request_prompt_excerpt(record))}'
-                     f' · {_e(excerpt)}</summary><p class="muted">{_e(condition)} · {_e(record.id)}</p>'
-                     + (f'<p>{_e(reason)}</p>' if reason else '') +
-                     f'<p><strong>{criterion}:</strong> {_preview(expected)}</p>'
-                     f'<p><strong>Received:</strong> {received_html}</p>'
-                     + (f'<p class="muted">{_e(saving_note)}</p>' if saving_note and (record.output or record.tool_calls) else '')
-                     + '</details>')
-    return ''.join(parts)
-
-
-def _json_export_html(report: RunReport) -> str:
-    return ('<p class="muted"><a href="report.json">JSON export</a> · '
-            'report.json — keep it next to this file</p>')
-
-
-def _check_timing_violation_ids(check: CheckResult) -> set[str]:
+def check_timing_violation_ids(check: CheckResult) -> set[str]:
     violations = check.metrics.get("violations", [])
     return {rid for rid in violations if isinstance(rid, str)} if isinstance(violations, list) else set()
-
-
-_SCALE_DOWN_LABELS = {"continuity": "Client-visible continuity", "drain": "Backend drain semantics", "capacity": "Remaining capacity"}
-
-
-def _scale_down_html(check, report, anchors):
-    evidence = report.observations.get("targets", {}).get(check.target, {}).get("scale_down", {})
-    def links(ids):
-        return " ".join(f'<a href="#{anchors[rid]}">{_e(rid)}</a>' if rid in anchors else _e(rid) for rid in ids)
-    parts = ['<h4>Scale-down results</h4><table><tr><th>Result</th><th>Status</th><th>Evidence</th></tr>']
-    for key, label in _SCALE_DOWN_LABELS.items():
-        result = check.metrics.get("results", {}).get(key, {})
-        parts.append(f'<tr><td>{label}</td><td>{_badge(result.get("status", "inconclusive"))}</td>'
-                     f'<td>{_e(result.get("summary", "No result recorded."))}<p>{links(result.get("request_ids", []))}</p>'
-                     f'<p>{_e("; ".join(result.get("limitations", [])))}</p>'
-                     f'<p>Evidence IDs: {_e(", ".join(result.get("evidence_ids", [])))}</p></td></tr>')
-    parts.append('</table><details><summary>Event timeline</summary><p>Operator intent is not backend confirmation. '
-                 'Runner offsets and source clocks are separate; rows do not establish ordering across clocks.</p>')
-    marker = evidence.get("marker")
-    if marker:
-        parts.append(f'<p>Operator marker {_e(marker.get("event_id"))} · {_e(marker.get("source"))} · '
-                     f'intended replica {_e(marker.get("replica_id"))} · operator time {_e(marker.get("operator_at"))} · '
-                     f'runner receipt {_e(evidence.get("marker_received_ms"))} ms · '
-                     f'accepted {_e(evidence.get("marker_accepted_ms"))} ms</p>')
-    parts.append(f'<p>Runner offsets (ms): armed {_e(evidence.get("armed_ms"))}; '
-                 f'post window {_e(evidence.get("post_started_ms"))}–{_e(evidence.get("post_ended_ms"))}.</p>')
-    for name, label in (("baseline_request_ids", "Baseline"), ("long_request_ids", "Active answer cohort"), ("followup_request_ids", "Follow-up traffic")):
-        parts.append(f'<p>{label}: {links(evidence.get(name, []))}</p>')
-    parts.append('<table><tr><th>Request</th><th>Outcome</th><th>Dispatch offset (ms)</th>'
-                 '<th>First answer offset (ms)</th><th>Completion offset (ms)</th></tr>')
-    for record in report.requests:
-        if record.target == check.target and "scale_down" in record.check_ids:
-            parts.append(f'<tr><td>{links([record.id])}</td><td>{_e(record.status)} · {_e(record.finish_reason)} · '
-                         f'stream terminated: {_e(record.stream_terminated)}</td><td>{_e(record.dispatch_ms)}</td>'
-                         f'<td>{_e(evidence.get("answer_started_ms", {}).get(record.id))}</td><td>{_e(record.completed_ms)}</td></tr>')
-    parts.append('</table>')
-    seen = set()
-    for snapshot in evidence.get("snapshots", []):
-        export = snapshot.get("export", {})
-        parts.append(f'<h5>Source {_e(export.get("source"))} · clock {_e(export.get("clock_id"))}</h5>'
-                     f'<p>Collected in runner interval {_e(snapshot.get("collected_start_ms"))}–{_e(snapshot.get("collected_end_ms"))} ms; '
-                     f'mapped capture {_e(snapshot.get("capture_start_ms"))}–{_e(snapshot.get("capture_end_ms"))} ms; '
-                     f'source capture {_e(export.get("captured_at"))}; uncertainty {_e(export.get("clock_uncertainty_ms"))} ms.</p><ul>')
-        for event in export.get("events", []):
-            identity = (export.get("source"), export.get("clock_id"), json.dumps(event, sort_keys=True))
-            if identity in seen:
-                continue
-            seen.add(identity)
-            parts.append(f'<li>{_e(event.get("event_id"))}: {_e(event.get("kind"))} · sequence {_e(event.get("sequence"))} · '
-                         f'source time {_e(event.get("time_ms"))} ms · replica {_e(event.get("replica_id"))} · '
-                         f'attempt {_e(event.get("attempt_id"))} · outcome {_e(event.get("outcome"))} '
-                         f'{links([event["request_id"]]) if event.get("request_id") else ""}</li>')
-        parts.append(f'</ul><details><summary>Inventory and coverage</summary><pre>{_json({"inventories": export.get("inventories", []), "coverage": export.get("coverage", [])})}</pre></details>')
-    parts.append(f'<p>{_e("; ".join(evidence.get("limitations", [])))}</p></details>')
-    return "".join(parts)
 
 
 def refresh_saved_observations(report: RunReport) -> RunReport:
@@ -4163,327 +3399,6 @@ def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]
     return lines
 
 
-def _request_counts_html(report: RunReport) -> str:
-    lines = request_count_lines(report)
-    summary = '<div class="muted">' + _e(lines[0])
-    if known_request_counts(report.observations.get("request_counts")) is None:
-        return summary + '</div>'
-    explanation = ("Sent counts inference requests sent to the endpoint (including attempts that failed to connect). Counted requests use the "
-                   "shared maximum request budget; scheduled requests may use budget without being sent. "
-                   "Connection preflight and readiness probes after a cold-start restart are exempt. Saved "
-                   "observations are measurement records in report.json requests, excluding readiness and performance-evidence probes. "
-                   "Evidence dropped counts refer to journal drops, not report.json records.")
-    if len(lines) > 1:
-        explanation += " " + lines[1] + "."
-    return (summary
-            + ' <details class="html-info"><summary aria-label="Request count definitions">i</summary><span>'
-            + _e(explanation) + '</span></details></div>')
-
-
-HTML_RUN_ID_META = "giraffe-run-id"  # names the run an HTML file was rendered from
-
-
-def _render(report: RunReport) -> str:
-    from .performance import build_performance, refresh_performance
-    from .performance_html import STYLE, render_performance
-
-    report = refresh_performance(report.model_copy())
-    evidence = {rid for check in report.checks if check.status in states.PROBLEM_STATUSES
-                for rid in check.evidence_ids}
-    timing_failures = {rid for check in report.checks if check.status == "fail"
-                       for rid in _check_timing_violation_ids(check)}
-    evidence.update(timing_failures)
-    # Diagnostic ordering also surfaces local failures and designed-stop evidence; it is not an error count.
-    ordered = sorted(report.requests, key=lambda r: (
-        r.id not in evidence,
-        not (r.score is False or r.status in {"failed", "timeout"} or r.evaluation_error or r.id in timing_failures)))
-    detailed = ordered[:max(DEFAULT_HTML_REQUEST_DETAILS, sum(r.id in evidence for r in report.requests))]
-    anchors = {record.id: f"request-{index}" for index, record in enumerate(detailed)}
-    config = report.manifest.get("config", {})
-    disconnected = {target["name"]: summary for target in config.get("targets", [])
-                    if (summary := connection_summary(
-                        [r for r in report.requests if r.target == target["name"]], target.get("url", target["name"])))}
-    verdict = {"pass": "Passed", "fail": "Failed", "inconclusive": "Inconclusive",
-               "partial": "Partial results"}.get(_acceptance_status(report), _acceptance_status(report).capitalize())
-    parts = ["<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">",
-             '<meta name="viewport" content="width=device-width, initial-scale=1">',
-             f'<meta name="{HTML_RUN_ID_META}" content="{_e(report.run_id)}">',
-             f"<title>Giraffe — {_e(report.run_id)}</title>", '<style>' + STYLE + _COMPARISON_SUMMARY_STYLE + '.load-acceptance-export{max-width:100%;overflow-x:auto}.load-acceptance-export table{min-width:760px}.load-acceptance-export th:nth-child(2),.load-acceptance-export th:nth-child(3),.load-acceptance-export td:nth-child(2),.load-acceptance-export td:nth-child(3){white-space:nowrap;min-width:140px}.load-acceptance-export small{display:block;white-space:normal}' + '</style><main>',  f"<h1>{_e(verdict)}</h1>",
-             f'<p class="muted">Run {_e(report.run_id)} · suite {_e(report.suite_version)}<br>'
-             f'{_e(report.started_at)} → {_e(report.finished_at)}</p>']
-    parts.append(_request_counts_html(report))
-    for summary in disconnected.values():
-        parts.append(f'<p class="card"><strong>{_e(summary)}</strong></p>')
-    if report.abort_reason:
-        parts.append(f'<p class="card">Run stopped: {_e(report.abort_reason)}</p>')
-    for target in config.get("targets", []):
-        parts.append(f'<p class="muted"><strong>{_e(target.get("name", ""))}</strong> · '
-                     f'{_e(target.get("route", "unknown"))} · Model: <code>{_e(target.get("model", ""))}</code>'
-                     f'<br>Endpoint: <code>{_e(target.get("url", ""))}</code></p>')
-    parts.append('<nav aria-label="Report sections"><a href="#checks">Checks</a> · '
-                 '<a href="#baseline">Baseline comparison</a> · <a href="#html-performance">Performance</a> · '
-                 '<a href="#requests">Request evidence</a> · <a href="#reproduction">Reproduce</a></nav>')
-    parts.append(_json_export_html(report))
-    parts.append(_baseline_summary_html(report))
-    parts.append('<div id="html-results" aria-label="Results"><section id="findings"><h2>Findings</h2>')
-    findings = [check for check in report.checks if check.status in states.PROBLEM_STATUSES]
-    for check in findings:
-        parts.append(f'<article class="card"><strong>{_e(CHECK_NAMES.get(check.id, check.id))}</strong> · {_e(check.target)}'
-                     f'<p>{_e(check.summary)}</p>{_answer_findings_html(check, report.requests, report)}</article>')
-    if not findings:
-        parts.append('<p>All selected checks passed.</p>' if report.overall == "pass"
-                     else '<p>No check findings were recorded.</p>')
-    parts.append('</section>')
-    storage = report.manifest.get("storage", {})
-    if storage.get("response_bodies_omitted") or storage.get("limit_exceeded"):
-        omitted = storage.get("response_bodies_omitted", 0)
-        limit = f'{format_size(storage["limit_bytes"])} limit. ' if "limit_bytes" in storage else ""
-        parts.append(f'<p class="card" role="status"><strong>Storage limit on disk:</strong> '
-                     f'{limit}'
-                     f'Response bodies omitted for {_e(omitted)} {"request" if omitted == 1 else "requests"}. '
-                     f'{_e(storage.get("reason", ""))} Scores, request counts, timings and verdicts are unchanged.</p>')
-    for reason in report.observations.get("target_abort_reasons", {}).values():
-        if reason != report.abort_reason:
-            parts.append(f'<p class="card">Target stopped: {_e(reason)}</p>')
-    for check in report.checks:
-        if check.id == "correctness":
-            parts.append(_pack_table(check))
-    selected_checks = set(config.get("checks", []))
-    missing = [*report.warnings, *(f'{CHECK_NAMES.get(check.id, check.id)}: {check.summary}' for check in report.checks
-                if check.status in {"blocked", "skipped"}
-                and (check.required or check.id in selected_checks))]
-    if missing:
-        parts.append('<h2>Coverage and limitations</h2><ul>' +
-                     "".join(f"<li>{_e(item)}</li>" for item in dict.fromkeys(missing)) + "</ul>")
-    parts.append('<section id="checks"><h2>Checks</h2><div class="table"><table>'
-                 '<tr><th>Target / check</th><th>Outcome</th><th>Finding and evidence</th></tr>')
-    for check in report.checks:
-        probability = check.metrics.get("logprobs")
-        if probability:
-            parts.append('<tr><td>Token probability consistency</td><td>' + _e(probability['status']) + '</td><td>'
-                         + _e(probability['interpretation']) + '<br>Tolerance: ' + _e(probability['tolerance']) + '</td></tr>')
-            for cohort in probability['conditions'] + probability['cross_conditions']:
-                for example in cohort['examples']:
-                    links = ' '.join(f'<a href="#{anchors[rid]}">{_e(rid)}</a>' for rid in example['request_ids'] if rid in anchors)
-                    parts.append('<tr><td>' + _e(example['kind']) + '</td><td>Position ' + str(example['position'])
-                                 + '</td><td>' + links + ' · absolute logprob difference: ' + _e(example['absolute_delta']) + '</td></tr>')
-        evidence = " ".join(f'<a href="#{anchors[rid]}">{_e(rid)}</a>'
-                            for rid in check.evidence_ids if rid in anchors)
-        metrics = (f'<details><summary>Measurements</summary><pre>{_json(check.metrics)}</pre></details>'
-                   if check.metrics else "")
-        if check.id == "scale_down":
-            metrics = _scale_down_html(check, report, anchors) + metrics
-        if check.id == "load":
-            metrics = _load_test_html(check.metrics) + metrics
-        if check.id == "multi_user" and check.metrics.get("multi_user"):
-            metrics = _multi_user_html(check.metrics["multi_user"], anchors) + metrics
-        if check.id == "gateway_access" and check.metrics.get("gateway_access"):
-            metrics = _gateway_access_html(check.metrics["gateway_access"]) + metrics
-        if check.id == "gateway_policy" and check.metrics.get("gateway_policy"):
-            metrics = _gateway_policy_html(check.metrics["gateway_policy"]) + metrics
-        if check.id == "sessions" and check.metrics.get("conversation_performance"):
-            metrics = _session_performance_html(check.metrics["conversation_performance"]) + metrics
-        applied = ((report.manifest.get("effective_checks") or {}).get(check.id) or {}).get("limits") or {}
-        default_limits = (report.manifest.get("default_check_limits") or {}).get(check.id) or []
-        timing = {"first_output": [("first_output_ms", "p95 first useful output")],
-                  "generation": [("latency_ms", "Response time"), ("stream_gap_ms", "Stream pause")]}
-        limit_text = "; ".join(f"{label} ≤ {_duration_ms(applied[field])}" + (" (default)" if field in default_limits else "")
-                               for field, label in timing.get(check.id, []) if applied.get(field) is not None)
-        if limit_text:
-            metrics = f'<p>{_e(limit_text)}</p>' + metrics
-        parts.append(f'<tr><td>{_e(check.target)}<br><strong>{_e(CHECK_NAMES.get(check.id, check.id))}</strong>'
-                     f'<br>{"Required" if check.required else "Optional"}</td>'
-                     f'<td>{_badge(check.status)}</td><td>{_e(check.summary)}'
-                     f'{metrics}<div>{evidence}</div></td></tr>')
-        for outcome in check.metrics.get("cancellation_results", {}).values():
-            parts.append(f'<tr><td>{_e(check.target)}<br>{_e(outcome["title"])}</td>'
-                         f'<td>{_badge(outcome["status"])}</td>'
-                         f'<td>{_e(outcome["summary"])}</td></tr>')
-        for scenario in check.metrics.get("scenarios", {}).values():
-            parts.append(f'<tr><td>{_e(check.target)}<br><strong>{_e(scenario["title"])}</strong></td>'
-                         f'<td>{_badge(scenario["status"])}</td><td>{_e(scenario["summary"])}'
-                         f'<details><summary>Scenario measurements and evidence</summary>'
-                         f'<pre>{_json(scenario)}</pre></details></td></tr>')
-            for case in scenario.get("metrics", {}).get("cases", {}).values():
-                parts.append(f'<tr><td>{_e(case["title"])}</td><td>{_badge(case["status"])}</td>'
-                             f'<td>Requested input/output tokens: {_e(case["requested_input_tokens"])} / '
-                             f'{_e(case["requested_output_tokens"])}. '
-                             f'Observed input: {_e(case["actual_input_tokens"])}; '
-                             f'output: {_e(case["actual_output_tokens"])}. '
-                             f'{_e("; ".join(case["coverage_gaps"]))}</td></tr>')
-    # A partially selected suite must not look like complete coverage.
-    seen = {check.id for check in report.checks}
-    absent = [title for check_id, title in CHECK_NAMES.items() if check_id not in seen]
-    parts.append("</table></div>")
-    if absent:
-        parts.append(f'<p class="muted">Not included in this run: {_e(", ".join(absent))}.</p>')
-    parts.append('</section><section id="baseline"><h2 tabindex="-1" id="baseline-heading">Baseline comparison</h2>')
-    if report.baseline:
-        acceptance = report.baseline.get("acceptance", {})
-        parts.append('<h3>What changed?</h3><p>Observed differences do not prove what caused them.</p>'
-                     f'<p>Compared with {_e(report.baseline.get("saved_baseline_name") or report.baseline.get("run_id", "unknown"))}.</p>'
-                     '<h3>Did each run meet its requirements?</h3>'
-                     f'<p>Baseline: {_e(acceptance.get("baseline", "Not recorded separately"))} · '
-                     f'Current: {_e(acceptance.get("current", "Not recorded separately"))}. '
-                     'Pass/fail checks configured requirements; measured changes appear below.</p>')
-        parts.append(_baseline_table_html(report.baseline, report))
-        for target in report.baseline.get("targets", []):
-            if target.get("load_test") or target.get("load_exclusions"):
-                parts.append(f'<details><summary>{_e(target.get("target", "Target"))} · '
-                             'Tested load and arrival details</summary>')
-                parts.append(_load_baseline_html(target))
-                parts.append('</details>')
-        parts.append(f'<details><summary>Changes, comparability and metric evidence</summary>'
-                     f'<pre>{_json(report.baseline)}</pre></details>')
-    else:
-        parts.append('<p>No baseline supplied. This run reports absolute checks only.</p>')
-    parts.append('</section></div><div id="html-performance" aria-label="Performance">')
-    for entry in report.performance["available_targets"]:
-        selected = (report.performance if entry["target"] == report.performance["selected_target"]
-                    else build_performance(report, target=entry["target"]))
-        parts.append(render_performance(selected, prefix="performance-" + str(len(parts))))
-    if not report.performance["available_targets"]:
-        parts.append(render_performance(report.performance))
-    parts.append('</div>')
-    parts.append('<section id="measurements"><h2>Measurements by scenario</h2>'
-                 '<p class="muted">Initial requests are separated from warm and loaded requests. '
-                 'Latency percentiles include valid completed requests only; failures and timeouts '
-                 'are counted alongside them. Small samples do not establish tail latency.</p>'
-                 '<div class="table"><table><tr><th>Target / scenario</th><th>Requests</th>'
-                 '<th>Valid</th><th>Errors / timeouts</th><th>Cancelled</th><th>Latency p50 / p95 ms</th>'
-                 '<th>First output p50 ms</th><th>Generation pace p50 tok/s (estimate)</th>'
-                 '<th>End-to-end output p50 tok/s</th><th>Scored correct</th></tr>')
-    groups: dict[tuple[str, str], list[RequestRecord]] = defaultdict(list)
-    for record in report.requests:
-        groups[(record.target, record.scenario)].append(record)
-    for (target, scenario), records in groups.items():
-        outcomes = count_outcomes(records)
-        valid = [r for r in records if request_outcome(r) == "ok"]
-        times = [r.elapsed_ms for r in valid]
-        first = [r.first_output_ms for r in valid if r.first_output_ms is not None]
-        generation = [rate for r in valid if (rate := r.generation_tokens_per_second) is not None]
-        end_to_end = [rate for r in valid if (rate := _rate(r)) is not None]
-        scored = [r for r in records if r.score is not None]
-        parts.append(f'<tr><td>{_e(target)} / {_e(_condition_label(scenario, target=target, report=report, workload=records[0].workload))}</td><td>{len(records)}</td><td>{len(valid)}</td>'
-                     f'<td>{outcomes["failed"] + outcomes["invalid"]} / '
-                     f'{outcomes["timeout"]}</td>'
-                     f'<td>{outcomes["cancelled"]}{_other_outcomes(outcomes)}</td>'
-                     f'<td>{_number(percentile(times, .5))} / {_number(percentile(times, .95))}</td>'
-                     f'<td>{_number(percentile(first, .5))}</td>'
-                     f'<td>{_number(percentile(generation, .5))} (n={len(generation)})</td>'
-                     f'<td>{_number(percentile(end_to_end, .5))}</td>'
-                     f'<td>{sum(r.score is True for r in scored)} / {len(scored)}</td></tr>')
-    parts.append('</table></div></section>')
-    parts.append('<section id="deployment"><h2>Deployment and serving telemetry</h2>'
-                 '<p>Deployment changes provide investigation context and do not establish causality. '
-                 'Unknown fields and telemetry remain unknown. Client first output is separate from server TTFT.</p>')
-    for name, observation in report.observations.get("targets", {}).items():
-        residency = (observation.get("deployment") or {}).get("model_residency", {})
-        if residency:
-            parts.append(f'<h3>{_e(name)}: model residency</h3>'
-                         '<p>Observed around this run’s preparation. Residency does not prove a cold start or explain latency.</p>')
-            for phase, label in (("before_preparation", "Before preparation"), ("after_preparation", "After preparation")):
-                row = residency.get(phase, {})
-                parts.append(f'<p><strong>{label}:</strong> {_e(row.get("state", "unknown"))} · '
-                             f'{_e(row.get("source") or "No runtime source")} · {_e(row.get("collected_at") or "Not observed")} · '
-                             f'{_e(row.get("scope", "unknown"))}</p>')
-        parts.append(f'<h3>{_e(name)}</h3>')
-        probe = next((row for row in report.conditions if row.get("target") == name
-                      and row.get("condition_id") == states.SETUP_PROBE_PERFORMANCE_EVIDENCE), None)
-        if probe:
-            passed = probe.get("status") == states.CONDITION_AGGREGATE_PASSED
-            reason = probe.get("reason") or observation.get("token_evidence", {}).get("reason", "")
-            parts.append(f'<p class="{"muted" if passed else "inconclusive"}">Streamed token and usage support: '
-                         f'{"Passed" if passed else "Inconclusive"} — {_e(reason)}</p>')
-        parts.append('<details><summary>Deployment snapshot and unknowns</summary>'
-                     f'<pre>{_json(observation.get("deployment"))}</pre></details>'
-                     f'<details><summary>Deployment observations during the run</summary>'
-                     f'<pre>{_json(observation.get("deployment_history", []))}</pre></details>'
-                     f'<details><summary>Serving telemetry, phases and collection coverage</summary>'
-                     f'<pre>{_json(observation.get("serving_telemetry"))}</pre></details>')
-    parts.append('</section>')
-    parts.append('<section id="requests"><h2>Request evidence</h2>'
-                 f'<p class="muted">Response retention: {_e(config.get("retention", "failures"))}. '
-                 'Retention controls response text; request metadata, timings, status and scores are always saved. '
-                 'Retention does not cap disk usage; storage limits do.</p>'
-                 f'<p>Showing {len(detailed)} of {len(report.requests)} request details, failures first. '
-                 '<a href="report.json">All requests and complete retained bodies in report.json</a>.</p>')
-    input_previews = {}
-    for record in detailed:
-        label = f"{_request_prompt_excerpt(record)} · {record.target} · {_condition_label(record.scenario, target=record.target, report=report, workload=record.workload)} · {record.status}"
-        parts.append(f'<details id="{anchors[record.id]}"><summary>{_e(label)}'
-                     f' · {_number(record.elapsed_ms)} ms</summary>'
-                     f'<p>Request {_e(record.id)} · scored: {_e(record.score)} · '
-                     f'valid completion: {_e(record.valid)} · output characters: {record.output_chars}</p>')
-        score_message = record.score_message
-        if (score_message == "No semantic scorer." and record.evaluation
-                and record.evaluation.scorer == "none" and record.evaluation.tool_expectation is None):
-            score_message = None
-        if record.error or score_message:
-            parts.append(f'<p>{_e(record.error or "")} {_e(score_message or "")}</p>')
-        if record.evaluation:
-            evidence = record.evaluation
-            messages_key = sha256(json.dumps(evidence.messages, ensure_ascii=False, sort_keys=True).encode()).digest()
-            if messages_key in input_previews:
-                parts.append('<h3>Input messages</h3><p>Same recorded input as '
-                             f'<a href="#{input_previews[messages_key]}">earlier request evidence</a>.</p>')
-            else:
-                input_previews[messages_key] = anchors[record.id]
-                parts.append(f'<h3>Input messages</h3><pre>{_json(evidence.messages, MAX_HTML_PREVIEW_CHARS)}</pre>')
-            parts.append(f'<h3>Answer check</h3><p>{_e(evidence.scorer)}</p>')
-            if evidence.scorer == "json":
-                parts.append('<p>JSON accepts one complete Markdown code fence; surrounding prose is rejected. '
-                             'Expected values are compared structurally.</p>')
-            if evidence.tool_expectation is None:
-                if evidence.scorer == "none":
-                    purpose = evidence.expected.get("purpose") if isinstance(evidence.expected, dict) else None
-                    if isinstance(purpose, str) and purpose:
-                        parts.append(f'<h3>Purpose</h3><p>{_preview(purpose)}</p>')
-                elif evidence.expected_provided:
-                    expected = _json(evidence.expected) if evidence.scorer == "json" else _preview(evidence.expected)
-                    parts.append(f'<h3>Expected answer</h3><pre>{expected}</pre>')
-                else:
-                    parts.append('<p>No expected answer configured.</p>')
-            if evidence.rubric:
-                parts.append(f'<h3>Judge rubric</h3><pre>{_preview(evidence.rubric)}</pre>')
-            if evidence.schema_ is not None:
-                parts.append(f'<h3>JSON schema</h3><pre>{_json(evidence.schema_)}</pre>')
-        if record.logprob_evidence:
-            probability = record.logprob_evidence.model_dump()
-            for token in probability["tokens"]:
-                token.pop("bytes")
-                for alternative in token["top_logprobs"]:
-                    alternative.pop("bytes")
-            parts.append('<h3>Token log probabilities</h3>'
-                         '<p>Token text, probabilities and alternatives. '
-                         '<a href="report.json">Complete evidence including token bytes in report.json</a>.</p>'
-                         '<pre>' + _json(probability) + '</pre>')
-        parts.append(_tool_evidence(record))
-        parts.append(_judgement_table(record))
-        if record.output:
-            parts.append(f'<h3>Raw response</h3><pre>{_preview(record.output)}</pre>')
-        elif record.tool_calls:
-            parts.append(f'<h3>Tool response</h3><pre>{_preview(_received_answer(record, report))}</pre>')
-        else:
-            parts.append(f'<p class="muted">{_e(_received_answer(record, report))}</p>')
-        if record.output and (saving_note := _response_saving_note(record, report)):
-            parts.append(f'<p class="muted">{_e(saving_note)}</p>')
-        if record.reasoning:
-            parts.append(f'<h3>Reasoning response</h3><pre>{_preview(record.reasoning)}</pre>')
-        parts.append(f'<details><summary>Local fixture and measured request evidence</summary><pre>'
-                     f'{_json(record.model_dump(exclude_defaults=True, exclude={"output", "reasoning", "evaluation", "logprob_evidence", "tool_calls", "tool_evaluation", "tool_request_options", "tool_conversation", "judgement"}))}</pre></details></details>')
-    parts.append('</section><section id="reproduction"><h2>Reproduce this run</h2>'
-                 '<p>Use the recorded configuration with the same suite and fixture pack. '
-                 'Environment variable names are references; supply their values locally.</p>'
-                 f'<details><summary>Configuration, fixture pack and run location</summary>'
-                 f'<pre>{_json(report.manifest)}</pre></details>')
-    if report.observations:
-        parts.append(f'<details><summary>Additional observations</summary><pre>'
-                     f'{_json(report.observations)}</pre></details>')
-    parts.append('</section></main></html>')
-    return "".join(parts)
-
-
 def _atomic_write_chunks(path: Path, chunks) -> None:
     temporary = None
     try:
@@ -4521,10 +3436,9 @@ def _write_failure_reason(error: OSError) -> str:
             errno.EPERM: "permission denied"}.get(error.errno, "disk write error")
 
 
-def html_failure_warning(error: OSError) -> str:
-    if getattr(error, "failed_file", "report.html") != "report.html":
-        return f"Report cleanup could not finish: {_write_failure_reason(error)}; report.json is complete"
-    return f"HTML report could not be saved: {_write_failure_reason(error)}; report.json is complete"
+def report_write_warning(error: ReportWriteError) -> str:
+    """One line for a write_report error that left report.json complete (cleanup after it failed)."""
+    return f"Report cleanup could not finish: {_write_failure_reason(error)}; report.json is complete"
 
 
 def write_comparison_report(report: RunReport, directory: Path, *, max_run_storage: int) -> None:
@@ -4536,21 +3450,22 @@ def write_comparison_report(report: RunReport, directory: Path, *, max_run_stora
     if max_run_storage and _json_size(report) > max_run_storage:
         raise OSError(errno.ENOSPC, "Comparison exceeds the per-run storage limit")
     directory = Path(directory)
-    _atomic_write_chunks(directory / "report.json", _report_json_chunks(report))
-    html_path = directory / "report.html"
-    if html_path.exists():
-        try:
-            _atomic_write(html_path, _render(report))
-        except OSError as error:
-            try:
-                html_path.unlink(missing_ok=True)
-            finally:
-                raise ReportWriteError(error, "report.html", json_complete=True) from error
+    with run_folder_lock(directory):
+        _atomic_write_chunks(directory / "report.json", _report_json_chunks(report))
+        _remove_previous_page(directory)
+
+
+def _remove_previous_page(directory: Path) -> None:
+    # A previous report.html describes a different report.json; never leave it stale.
+    # Only a Giraffe page is removed: any other file there is not the run's to delete.
+    from .report_html import remove_giraffe_page
+
+    remove_giraffe_page(directory / "report.html")
 
 
 def write_report(report: RunReport, directory: Path, *, max_run_storage: int = DEFAULT_LIMITS["max_run_storage"],
-                 html: bool = False, preserve_evidence: bool = False) -> tuple[Path, Path | None]:
-    """Save compact JSON; standalone HTML is an explicit optional export."""
+                 preserve_evidence: bool = False) -> Path:
+    """Save compact JSON. report.html is written afterwards by report_html.write_report_html."""
     if isinstance(max_run_storage, bool) or not isinstance(max_run_storage, int) or max_run_storage < 0:
         raise ValueError("max_run_storage must be a non-negative integer")
     directory = Path(directory)
@@ -4565,7 +3480,7 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
         from copy import deepcopy
 
         report.observations["request_counts"] = deepcopy(retained.observations["request_counts"])
-    json_path, html_path = directory / "report.json", directory / "report.html"
+    json_path = directory / "report.json"
     from .latency import latency_summary
 
     try:
@@ -4578,40 +3493,27 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
         if retained.warnings is not report.warnings:
             retained.warnings.append(warning)
     _storage_limited(retained, max_run_storage)
-    try:
-        _atomic_write_chunks(json_path, _report_json_chunks(retained))
-    except OSError as error:
-        raise ReportWriteError(error, "report.json", json_complete=False) from error
-    # The completed, durably published report now owns the evidence. A crash
-    # before this point must leave the journal available for recovery.
-    try:
-        if not preserve_evidence:
-            (directory / "evidence.jsonl").unlink(missing_ok=True)
-        fsync_directory(directory)
-    except OSError as error:
-        raise ReportWriteError(error, "evidence.jsonl", json_complete=True) from error
-    if not html:
-        return json_path, None
-    try:
-        _atomic_write(html_path, _render(retained))
-    except OSError as error:
-        for path in (html_path, html_path.with_name("report.html.tmp")):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise ReportWriteError(error, "report.html", json_complete=True) from error
-    return json_path, html_path
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(run_folder_lock(directory))
+            _atomic_write_chunks(json_path, _report_json_chunks(retained))
+        except OSError as error:
+            raise ReportWriteError(error, "report.json", json_complete=False) from error
+        # The completed, durably published report now owns the evidence. A crash
+        # before this point must leave the journal available for recovery.
+        try:
+            if not preserve_evidence:
+                (directory / "evidence.jsonl").unlink(missing_ok=True)
+            fsync_directory(directory)
+        except OSError as error:
+            raise ReportWriteError(error, "evidence.jsonl", json_complete=True) from error
+        _remove_previous_page(directory)
+    return json_path
 
 
 def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> str:
     if getattr(error, "json_complete", False):
-        for name in ("report.html", "report.html.tmp"):
-            try:
-                (Path(directory) / name).unlink(missing_ok=True)
-            except OSError:
-                pass
-        return html_failure_warning(error)
+        return report_write_warning(error)
     from .runner import cause_of, finished_fields
 
     reason = _write_failure_reason(error)

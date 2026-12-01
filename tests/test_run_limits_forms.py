@@ -17,15 +17,13 @@ def test_restore_draft_normalizes_old_rate_threshold_without_losing_custom_value
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
-import {sameConfig} from MODULE;
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const bootstrap={config_version:2,targets:[{name:'one'}],limits:{regression_percent:10}};
 let stored;
 const storage={getItem(){return stored},setItem(key,value){stored=value},removeItem(){stored=null}};
-const context={...appModules,assert,structuredClone,sameConfig,sessionStorage:storage,
+const context={assert,structuredClone,sessionStorage:storage,bootstrap,get stored(){return stored},set stored(value){stored=value},
  document:{querySelector(){return null},addEventListener(){}},window:{addEventListener(){}}};
-const source=appSource();
-await vm.runInNewContext(source+`
+await (await loadApp(context)).run(`
 (async()=>{
 state.bootstrap={config:{...bootstrap,limits:{...bootstrap.limits,regression_rate_points:5}},
  limits_schema:{properties:{regression_rate_points:{default:5}}}};
@@ -40,8 +38,8 @@ for(const value of [undefined,null,7]){
 stored=JSON.stringify({bootstrap:{...bootstrap,config_version:3},config:bootstrap});
 await restoreDraft();assert.equal(stored,null);
 })()
-`,{...context,bootstrap,get stored(){return stored},set stored(value){stored=value}});
-'''.replace('MODULE', json.dumps((static / 'form-config.mjs').as_uri())).replace(
+`);
+'''.replace(
         'PATH', json.dumps(str(static / 'app.js')))
     result = subprocess.run([node, '--input-type=module', '-'], input=script,
                             capture_output=True, text=True, timeout=20)

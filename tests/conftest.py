@@ -265,6 +265,9 @@ def giraffe_web_client_auth(monkeypatch, web_auto_auth):
 
 # Node-vm UI tests load app.js and its imported modules through one shared loader.
 os.environ.setdefault("GIRAFFE_TEST_APP_VM", (Path(__file__).with_name("app_vm.mjs")).as_uri())
+# The loader links app.js as a real ES module inside a vm context (vm.SourceTextModule).
+os.environ["NODE_OPTIONS"] = " ".join(dict.fromkeys(
+    [*os.environ.get("NODE_OPTIONS", "").split(), "--experimental-vm-modules", "--disable-warning=ExperimentalWarning"]))
 
 
 @pytest.fixture(autouse=True)

@@ -606,6 +606,11 @@ def aggregate_conditions(report: Any) -> list[dict[str, Any]]:
             for key, summary in groups.items()]
 
 
+# Status filters for a condition's request list, and the spellings they also accept.
+REQUEST_STATUS_FILTERS = ("all", "running", "passed", "failed", "timed_out", "not_started", "cancelled", "unscored")
+REQUEST_STATUS_ALIASES = {"timeout": "timed_out", "not-started": "not_started", "pass": "passed", "fail": "failed"}
+
+
 class ConditionRequestIndex:
     """Compact keyed rows for live polling; completed rows survive UI-cache eviction.
 
@@ -666,7 +671,12 @@ class ConditionRequestIndex:
             result.update({"event": "request_completed", "request_slot": slot, "request": record})
         return result
 
+    def all_rows(self, condition_id, *, target=None):
+        """Every row of one condition (with placeholders), as a single page."""
+        return self.page(condition_id, target=target, page=1, page_size=None)
+
     def page(self, condition_id, *, target=None, status=None, page=1, page_size=10):
+        """One page of a condition's requests; `page_size=None` returns all of them."""
         keys = [key for key in self.summaries.keys() | self.slots.keys() if key[1] == condition_id and (target is None or key[0] == target)]
         if not keys:
             raise KeyError(condition_id)
@@ -686,13 +696,13 @@ class ConditionRequestIndex:
         placeholder_count = missing if exact else 0
         totals = {name: len(statuses.get(name, set())) for name in ("running", "passed", "failed", "timed_out", "cancelled", "unscored")}
         totals["not_started"] = missing if planned is not None else None
-        aliases = {"timeout": "timed_out", "not-started": "not_started", "pass": "passed", "fail": "failed"}
-        status = aliases.get(status, status)
-        if status and status not in {"all", "running", "passed", "failed", "timed_out", "not_started", "cancelled", "unscored"}:
+        status = REQUEST_STATUS_ALIASES.get(status, status)
+        if status and status not in REQUEST_STATUS_FILTERS:
             raise ValueError("Unknown request status")
         selected = sorted(statuses.get(status, set())) if status and status != "all" and status != "not_started" else slots if status != "not_started" else []
         include_placeholders = status in {None, "", "all", "not_started"}
         total = len(selected) + (placeholder_count if include_placeholders else 0)
+        page_size = max(1, total) if page_size is None else page_size
         pages = max(1, (total + page_size - 1) // page_size)
         page = min(max(1, page), pages)
         start = (page - 1) * page_size

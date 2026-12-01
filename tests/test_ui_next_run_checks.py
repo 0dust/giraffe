@@ -96,7 +96,7 @@ assert.equal(state.config,before);assert.equal(state.setupStep,3);
 
 def test_new_route_focuses_checks_heading_once_after_rendering():
     run_browser_script(r'''
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
  const saved=structuredClone(state.config);saved.targets[0].model='saved-model';

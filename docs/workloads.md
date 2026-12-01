@@ -281,7 +281,7 @@ The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed`
 [`examples/request-pack.json`](../examples/request-pack.json) is a complete run
 configuration with embedded cases, expected answers and deterministic scorers.
 Edit its target URL and model, then run it with
-`giraffe run --config examples/request-pack.json --html`. Its `request_pack`
+`giraffe run --config examples/request-pack.json`. Its `request_pack`
 object can also be extracted as a standalone dataset for `--request-pack`.
 
 ### Replay saved prompts against vLLM
@@ -616,7 +616,7 @@ download folder, run:
 
 ```sh
 giraffe validate --config session-distributions.yaml
-giraffe run --config session-distributions.yaml --output runs/sessions --html
+giraffe run --config session-distributions.yaml --output runs/sessions
 ```
 
 The example lives in the repository; pip does not copy it into your working
@@ -1264,7 +1264,7 @@ between observations. This is one endpoint’s inventory, not proof about every 
 The opt-in **Multi-user** check keeps a stable simulated user across repeated independent requests or fresh conversations. Start with [multi-user.yaml](../examples/multi-user.yaml):
 
 ```sh
-giraffe run --config examples/multi-user.yaml --output runs/multi-user --html
+giraffe run --config examples/multi-user.yaml --output runs/multi-user
 ```
 
 Set the endpoint and model first. All simulated users share its optional `api_key_env`; these are workload identities, not separate credentials. Select repeated work, noisy neighbors, cancellation, arrivals or recovery with `multi_user.scenarios`.

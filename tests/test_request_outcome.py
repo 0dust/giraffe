@@ -613,13 +613,3 @@ def test_main_saved_retention_all_vs_none_baselines_compare_equal():
     assert rows["error_rate"]["current"] == rows["error_rate"]["baseline"]
     assert not any(row["status"] == "fail" for row in rows.values())
     assert compared.overall != "fail"
-
-
-def test_scenario_measurement_table_names_outcomes_without_a_column():
-    from giraffe.reporting import _render
-    from tests.test_reporting import make_report
-    report = make_report(count=4)
-    report.requests[1] = report.requests[1].model_copy(update={"status": "cancelled", "valid": False, "intentional": True})
-    report.requests[2] = report.requests[2].model_copy(update={"status": "failed", "valid": False, "not_dispatched": True})
-    table = _render(report).split('id="measurements"')[1]
-    assert "1 deliberately stopped" in table and "1 not sent (local preparation failed)" in table

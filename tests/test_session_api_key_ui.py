@@ -12,7 +12,7 @@ def test_pasted_key_is_not_restored_with_saved_setup_draft():
     from tests.test_ui_navigation import run_browser_script
 
     run_browser_script(r"""
-const page=browser();await page.run('init()');
+const page=await browser();await page.run('init()');
 page.run(`
 sessionAPIKey={url:state.config.targets[0].url,key:'secret-excluded-from-draft'};
 state.config.targets[0].api_key_env='GIRAFFE_API_KEY';
@@ -21,7 +21,7 @@ windowListeners.pagehide();
 const saved=storage.get('giraffe-draft-v1');
 assert(saved.includes('GIRAFFE_API_KEY'));
 assert(!saved.includes('secret-excluded-from-draft'));
-const reload=browser();await reload.run('init()');
+const reload=await browser();await reload.run('init()');
 assert.equal(reload.run('state.config.targets[0].api_key_env'),'GIRAFFE_API_KEY');
 assert.equal(reload.run('sessionAPIKey'),null);
 """)
@@ -36,13 +36,12 @@ def test_tab_key_scope_clearing_and_inflight_connection_changes():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const {appModules,appSource}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={}, listeners={};
-const context={...appModules,structuredClone,nodes,listeners,assert,setTimeout,clearTimeout,
+const context={structuredClone,nodes,listeners,assert,setTimeout,clearTimeout,
   document:{querySelector:q=>nodes[q],addEventListener:(event,fn)=>listeners[event]=fn},
   window:{addEventListener(){}}};
-const source=appSource();
-await vm.runInNewContext(source+`
+await (await loadApp(context)).run(`
 (async()=>{
   const form={elements:{}};
   for(const [name,value] of Object.entries({url:'http://server/v1',model:'test',name:'local',api_key:'',api_key_env:''})){
@@ -78,7 +77,7 @@ await vm.runInNewContext(source+`
   assert.equal(apiKeyFor('http://server/v1'),'');assert.equal(form.elements.api_key.value,'');
   input('api_key','another-secret');clearAPIKey();
   assert.equal(sessionAPIKey,null);assert.equal(form.elements.api_key.value,'');
-})();`,context);
+})();`);
 """.replace("SCRIPT_PATH", json.dumps(str(script_path)))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             text=True, capture_output=True)

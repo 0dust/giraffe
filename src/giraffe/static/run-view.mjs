@@ -91,12 +91,12 @@ export function performanceDisplay(metric,{seconds=false}={}) {
 export function performanceInfo(metric,key,{availability=null}={}) {
   const shared=performanceSharesAvailability(metric,availability);
   const id=`performance-info-${key}`;
-  return `<span class="performance-info-wrap"><button type="button" class="performance-info" data-performance-info="${escape(key)}" aria-label="Definition of ${escape(metric.label)}" aria-describedby="${id}" aria-expanded="false">i</button><span id="${id}" class="performance-info-popover" role="tooltip"><b>${escape(metric.label)}</b><span>${escape(metric.source||'Origin not recorded.')}</span><span>Unit: ${escape(metric.unit||'not specified')} · ${escape(!shared&&metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}.</span><span>${escape(human(metric.state||'not_measured'))}${!shared&&metric.reason?': '+escape(metric.reason):''}</span>${!shared&&metric.action?`<span>Next step: ${escape(metric.action)}</span>`:''}${!shared&&metric.detail?`<span>${escape(metric.detail)}</span>`:''}<span>Window: ${escape(metric.window||'selected window')} · Target: ${escape(metric.target||'selected target')}</span></span></span>`;
+  return `<span class="performance-info-wrap"><button type="button" class="performance-info" data-performance-info="${escape(key)}" aria-label="Definition of ${escape(metric.label)}" aria-describedby="${id}" aria-expanded="false">i</button><span id="${id}" class="performance-info-popover" role="tooltip"><b>${escape(metric.label)}</b><span>${escape(metric.source||'Origin not recorded.')}</span><span>Unit: ${escape(metric.unit||'not specified')} · ${escape(!shared&&metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}.</span><span>${escape(metricStateLabel(metric.state||'not_measured'))}${!shared&&metric.reason?': '+escape(metric.reason):''}</span>${!shared&&metric.action?`<span>Next step: ${escape(metric.action)}</span>`:''}${!shared&&metric.detail?`<span>${escape(metric.detail)}</span>`:''}<span>Window: ${escape(metric.window||'selected window')} · Target: ${escape(metric.target||'selected target')}</span></span></span>`;
 }
 export function performanceCard(metric,key,{seconds=false,note='',emptyLabel='',availability=null}={}) {
   if(!metric)return '';
   const available=metric.value!=null,shared=performanceSharesAvailability(metric,availability),subtext=!available?[metric.reason||'',metric.display_note].filter(Boolean).join(' '):note||metric.display_note||(metric.p95!=null?`Median · P95 ${performanceNumber(metric.p95*(seconds&&metric.unit==='ms'?.001:1))} ${seconds&&metric.unit==='ms'?'s':metric.unit||''}`:available?`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'observations'}`:metric.reason||'');
-  return `<article class="performance-kpi ${available?'':'unavailable'}" data-live-key="kpi-${escape(key)}"><div class="performance-card-label"><h3>${escape(metric.label)}</h3>${performanceInfo(metric,key,{availability})}</div><strong>${emptyLabel&&!available?escape(emptyLabel):performanceDisplay(metric,{seconds})}</strong>${metric.state==='estimated'?'<span class="performance-estimate">ESTIMATE</span>':''}<span class="metric-state ${escape(metric.state)}">${escape(human(metric.state))}</span>${shared?'':`<p>${escape(subtext)}</p>`}${!shared&&!available&&metric.action?`<p class="performance-collect">${escape(metric.action)}</p>`:''}${!shared&&metric.partial?'<p class="performance-coverage">Partial usage / measurement coverage; known observations only.</p>':''}</article>`;
+  return `<article class="performance-kpi ${available?'':'unavailable'}" data-live-key="kpi-${escape(key)}"><div class="performance-card-label"><h3>${escape(metric.label)}</h3>${performanceInfo(metric,key,{availability})}</div><strong>${emptyLabel&&!available?escape(emptyLabel):performanceDisplay(metric,{seconds})}</strong>${metric.state==='estimated'?'<span class="performance-estimate">ESTIMATE</span>':''}<span class="metric-state ${escape(metric.state)}">${escape(metricStateLabel(metric.state))}</span>${shared?'':`<p>${escape(subtext)}</p>`}${!shared&&!available&&metric.action?`<p class="performance-collect">${escape(metric.action)}</p>`:''}${!shared&&metric.partial?'<p class="performance-coverage">Partial usage / measurement coverage; known observations only.</p>':''}</article>`;
 }
 export function performanceSharesAvailability(metric,availability) {
   return !!availability&&!!metric&&metric.value==null&&['cause','reason','action'].every(key=>metric[key]===availability[key]);
@@ -106,7 +106,7 @@ export function performanceAvailabilityNote(rows,availability) {
 }
 export function performanceMetricTable(rows,title='',availability=null,{showNote=true}={}) {
   rows=rows||[];
-  return `${title?`<h3 class="performance-table-heading">${escape(title)}</h3>`:''}${showNote?performanceAvailabilityNote(rows,availability):''}<div class="metric-table performance-metric-table"><table><thead><tr><th>Metric</th><th>Value</th><th>Definition / availability</th></tr></thead><tbody>${rows.map(metric=>{const shared=performanceSharesAvailability(metric,availability);return `<tr class="${metric.value==null?'missing':''}"><th scope="row">${escape(metric.label)}</th><td class="performance-metric-value">${performanceDisplay(metric)}${metric.state==='estimated'?'<small class="performance-estimate">ESTIMATE</small>':''}<small class="availability">${escape(human(metric.state))}</small></td><td>${shared?'':`${escape(metric.reason||metric.source)}${metric.reason&&metric.source?`<small>${escape(metric.source)}</small>`:''}${metric.action?`<small>Next step: ${escape(metric.action)}</small>`:''}`}<small>${escape(metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}${metric.partial?' · partial coverage':''}</small></td></tr>`;}).join('')}</tbody></table></div>`;
+  return `${title?`<h3 class="performance-table-heading">${escape(title)}</h3>`:''}${showNote?performanceAvailabilityNote(rows,availability):''}<div class="metric-table performance-metric-table"><table><thead><tr><th>Metric</th><th>Value</th><th>Definition / availability</th></tr></thead><tbody>${rows.map(metric=>{const shared=performanceSharesAvailability(metric,availability);return `<tr class="${metric.value==null?'missing':''}"><th scope="row">${escape(metric.label)}</th><td class="performance-metric-value">${performanceDisplay(metric)}${metric.state==='estimated'?'<small class="performance-estimate">ESTIMATE</small>':''}<small class="availability">${escape(metricStateLabel(metric.state))}</small></td><td>${shared?'':`${escape(metric.reason||metric.source)}${metric.reason&&metric.source?`<small>${escape(metric.source)}</small>`:''}${metric.action?`<small>Next step: ${escape(metric.action)}</small>`:''}`}<small>${escape(metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}${metric.partial?' · partial coverage':''}</small></td></tr>`;}).join('')}</tbody></table></div>`;
 }
 export function performanceIntegerTicks(min,max,divisions=4) {
   if(min===max)return [min];
@@ -304,6 +304,9 @@ export const RUN={QUEUED:'queued',RUNNING:'running',STOPPING:'stopping',COMPLETE
 export const RUN_IN_PROGRESS_STATES = [RUN.RUNNING,RUN.QUEUED,RUN.STOPPING];
 export const RUN_TERMINAL_STATES = [RUN.COMPLETED,RUN.INTERRUPTED,RUN.ERROR];
 export const activeState = (run) => run && RUN_IN_PROGRESS_STATES.includes(run.state);
+// Every measurement state (giraffe.states.METRIC_STATES) has its own label.
+export const metricStateLabels = {measured:'Measured',estimated:'Estimated',not_measured:'Not measured',not_collected:'Not collected',not_applicable:'Not applicable',insufficient_evidence:'Insufficient evidence',not_supported:'Not supported',not_observed:'Not observed',no_baseline:'No baseline'};
+const metricStateLabel = state => metricStateLabels[state] || human(state);
 export const statusLabels = {not_applicable:'Not applicable',measured:'Measured',warmup:'Warmup',pass:'Passed',fail:'Failed',failed:'Failed',timeout:'Timed out',inconclusive:'Inconclusive',skipped:'Not run',idle:'Unused',blocked:'Blocked',running:'Running',queued:'Queued',reserved:'Reserved',stopping:'Stopping',error:'Runner error',completed:'Finished',stopped:'Stopped',cancelled:'Cancelled',interrupted:'Interrupted'};
 export const statusIcons = {pass:'✓',fail:'×',failed:'×',timeout:'◷',inconclusive:'?',skipped:'–',idle:'○',blocked:'!',running:'·',queued:'○',reserved:'○',stopping:'·',error:'×',completed:'✓',stopped:'⊘',cancelled:'⊘',interrupted:'!'};
 export function spotGlyph(points,status) {
@@ -581,10 +584,11 @@ export function createRunViewState() {
     // Report navigation is scoped to this visit. Polls never override an explicit tab choice.
     reportView:{id:null,tab:null,explicit:false,wasLive:false,terminalSwitch:false,performance:null,target:null,window:null,error:'',pending:false,sequence:0,lastFetch:0},announcedRuns:new Set(),
     performanceCharts:new Map(),performancePlotViews:new Map(),performanceChartWidths:new Map(),performanceResizeObserver:null,performancePlotScope:null,
-    pendingReportReveal:null,pendingComparisonFocus:null,requestEvidenceSequence:0,requestEvidenceFocus:null,requestEvidenceCache:new Map()};
+    pendingReportReveal:null,pendingComparisonFocus:null,requestEvidenceSequence:0,requestEvidenceFocus:null,requestEvidenceCache:new Map(),spotTipTarget:null,spotTipPosition:null};
 }
 export const mosaicPageSize=240;
-export const mosaicGeometry=new Map();
+// Coat geometry for recent request counts; pure, so a small shared memo is safe.
+const mosaicGeometry=new Map();
 export function reticulateCells(count,layout=count) {
   const key=`${count}:${layout}`;
   if(mosaicGeometry.has(key))return mosaicGeometry.get(key);
@@ -610,6 +614,51 @@ export function runOutcome(run) {
 }
 export const answerChecks={judge:'AI evaluator',exact:'Exact match',contains:'Contains text',json:'JSON check',none:'No answer check'};
 
+export function liveNodeKey(node) {
+  if(node.nodeType!==1)return '#text';
+  const identity=['data-live-key','data-condition-key','data-load-point','data-load-result','data-status-slot'].map(name=>node.getAttribute(name)).find(value=>value!==null) ?? node.id;
+  return `${node.tagName}:${identity || node.getAttribute('class')?.split(' ')[0] || ''}`;
+}
+// Patch a subtree in place so focus, open disclosures and scroll positions survive a re-render.
+// Returns the elements the caller may animate, or null when the subtree was empty.
+export function patchMarkup(parent,html,{document,cancel=null,landing=null}={}) {
+  if(!parent.firstChild){parent.innerHTML=html;return null;}
+  const template=document.createElement('template');template.innerHTML=html;
+  const pendingLandings=[];
+  const patch=(parent,next,path)=>{
+    const available=new Map();
+    for(const child of parent.childNodes){const key=liveNodeKey(child);if(!available.has(key))available.set(key,[]);available.get(key).push(child);}
+    const pairs=[...next.childNodes].map(wanted=>({wanted,current:available.get(liveNodeKey(wanted))?.shift()}));
+    // Remove obsolete siblings before comparing positions, so a deletion never moves its survivors.
+    for(const children of available.values())for(const child of children)parent.removeChild(child);
+    let cursor=parent.firstChild;
+    for(const {wanted,current} of pairs){
+      const identity=`${path}/${liveNodeKey(wanted)}`;
+      if(!current){parent.insertBefore(wanted,cursor);continue;}
+      if(current!==cursor){
+        if(parent.moveBefore)parent.moveBefore(current,cursor);
+        else {const focused=current.contains(document.activeElement)?document.activeElement:null;parent.insertBefore(current,cursor);focused?.focus({preventScroll:true});}
+      }
+      cursor=current.nextSibling;
+      if(current.nodeType!==1){if(current.nodeValue!==wanted.nodeValue)current.nodeValue=wanted.nodeValue;continue;}
+      if(current.isEqualNode(wanted))continue;
+      if(current.getAttribute('data-request-id')!==wanted.getAttribute('data-request-id'))cancel?.(current);
+      const land=landing?.(current,wanted);
+      for(const attr of [...current.attributes]){
+        if(current.tagName==='DETAILS'&&attr.name==='open'||attr.name==='tabindex'&&current.classList.contains('request-spot'))continue;
+        if(!wanted.hasAttribute(attr.name))current.removeAttribute(attr.name);
+      }
+      for(const attr of wanted.attributes){
+        if(current.tagName==='DETAILS'&&attr.name==='open'||attr.name==='tabindex'&&current.classList.contains('request-spot'))continue;
+        if(current.getAttribute(attr.name)!==attr.value)current.setAttribute(attr.name,attr.value);
+      }
+      patch(current,wanted,identity);
+      if(land)pendingLandings.push([current,`${identity}:${current.closest('[data-request-id]')?.getAttribute('data-request-id') || ''}`]);
+    }
+  };
+  patch(parent,template.content,liveNodeKey(parent));
+  return pendingLandings;
+}
 export function createRunView(context) {
 const {source,env,data,actions}=context,viewState=context.view;
 const $=(selector,root=env.document)=>root.querySelector(selector);
@@ -1032,9 +1081,12 @@ function renderBaselineSummary(report,absolute) {
   const reason=summary?.reason||'Summary unavailable for this report. Open the full comparison for recorded evidence.';
   return `<section class="comparison-summary" aria-labelledby="comparison-summary-title"><div class="comparison-summary-verdicts"><p>Current acceptance: <strong>${escape(acceptance(summary?.current_acceptance||absolute||baseline?.acceptance?.current))}</strong></p><h2 id="comparison-summary-title">Baseline comparison: <strong class="${escape(status)}">${escape(verdict)}</strong> ${infoHelp('comparison-summary-reason','Baseline comparison',reason)}</h2></div><div class="comparison-summary-reference">Reference: <strong>${escape(name)}</strong>${run} · ${timestamp?`<time datetime="${escape(when)}">${escape(timestamp)}</time>`:'Date not recorded'} · Reference acceptance: <strong>${escape(acceptance(reference?.acceptance))}</strong> ${infoHelp('comparison-summary-reference','Reference run','Saving a reference does not approve its acceptance result.')}</div><details class="comparison-support comparison-summary-details"><summary>${rows.length?`Key changes (${rows.length})`:'Full comparison'}</summary>${rows.length?`<ul class="comparison-summary-rows">${rows.map(row=>`<li><div class="comparison-summary-row-heading"><h3>${escape(row.label)}</h3><strong class="${escape(row.status)}">${escape(row.verdict)}</strong></div><p class="comparison-summary-scope">${escape(row.scope)}${row.other_scopes>0?` · same result in ${escape(row.other_scopes)} other scope${row.other_scopes===1?'':'s'}`:''}</p><dl class="comparison-summary-values"><div><dt>Baseline</dt><dd>${escape(row.baseline)}</dd></div><div><dt>Current</dt><dd>${escape(row.current)}</dd></div><div><dt>Observed change</dt><dd>${escape(row.change)}</dd></div></dl><p class="comparison-summary-samples">${escape(row.samples)}</p>${row.reason?`<p class="comparison-summary-row-reason">${escape(row.reason)}</p>`:''}${link(row.evidence_section||'comparison',row.evidence_id?'Open metric evidence':'Open full comparison',row.evidence_id)}</li>`).join('')}</ul>`:''}${summary?.omitted_rows?`<p class="hint">${number(summary.omitted_rows)} more comparisons in the full report.</p>`:''}${fallback}<div class="comparison-summary-actions">${link('comparison','Open full comparison')}</div></details></section>`;
 }
+// A comparison scope names each part once, and the target only when the run has several (as the wire's row.scope does).
 function comparisonGroup(id,rows) {
   const row=rows[0],label=row?.load_point?comparisonLoadLabel(row.load_point):row?.scenario_label||scenarioLabel(row);
-  return `<div class="comparison-check-group" data-comparison-group="${escape(id)}"><p class="comparison-group-heading hint">${escape(row?.targetName||'')} · ${escape(catalogTitle(id))} · ${escape(label)}</p>${comparisonTable(rows)}</div>`;
+  const multiple=(reportConfig(source.detail?.report).targets||[]).length>1;
+  const scope=[...new Set([multiple?row?.targetName:null,catalogTitle(id),label].filter(Boolean).map(String))].join(' · ');
+  return `<div class="comparison-check-group" data-comparison-group="${escape(id)}"><p class="comparison-group-heading hint">${escape(scope)}</p>${comparisonTable(rows)}</div>`;
 }
 function baselineIdentity(baseline) {
   const saved=source.baselines.find(item=>(source.detail?.baseline_id&&item.id===source.detail.baseline_id) || (baseline.run_id&&item.run_id===baseline.run_id));
@@ -1062,10 +1114,15 @@ function renderComparison(report,{scope='results'}={}) {
     return `<section id="${sectionPrefix}-${id}" class="comparison-section"><h3>${escape(title)}</h3>${[...groups.values()].map(values=>comparisonGroup(values[0].check,values)).join('')}${!rows.length?'<p class="hint">No measurements match these filters.</p>':''}</section>`;
   }).join('')}${renderComparisonDetails(b.targets||[])}`;
 }
-function renderDeployment(report){
-  return `<section class="panel"><div class="section-heading"><h2>Deployment and serving observations</h2></div><p class="hint">Changes provide investigation context, not proof of causality. Source freshness and other replicas remain qualified in the evidence.</p>${Object.entries(report.observations?.targets || {}).map(([name,obs])=>`<h3>${escape(name)}</h3><details><summary>Deployment snapshot and unknown fields</summary><pre>${escape(JSON.stringify(obs.deployment,null,2))}</pre></details><details><summary>Deployment observations during the run</summary><pre>${escape(JSON.stringify(obs.deployment_history || [],null,2))}</pre></details><details><summary>Serving telemetry and phase coverage</summary><pre>${escape(JSON.stringify(obs.serving_telemetry,null,2))}</pre></details>`).join('')}<a class="button" href="${runPath(source.detail.id)}/reproduction.json" download>Export reproduction JSON</a></section>`;
+// A download the report offers; the adapter gives its href (and optionally a label), or null to omit it.
+function downloadLink(kind,label,className) {
+  const link=actions.download(kind);if(link==null)return '';
+  return `<a class="${className}" href="${escape(link.href)}" download>${escape(link.label||label)}</a>`;
 }
-function renderConfig(report){return `${renderDeployment(report)}${report.warnings?.length?`<div class="notice warning">${report.warnings.map(w=>`<p>${escape(w)}</p>`).join('')}</div>`:''}<section class="panel"><div class="section-heading"><h2>Recorded configuration</h2><div class="actions"><span class="hint">Suite ${escape(report.suite_version)}</span><a class="text-button" href="${runPath(source.detail.id)}/config.json" download>Download config</a></div></div><pre class="config-display">${escape(JSON.stringify(report.manifest,null,2))}</pre></section>`;}
+function renderDeployment(report){
+  return `<section class="panel"><div class="section-heading"><h2>Deployment and serving observations</h2></div><p class="hint">Changes provide investigation context, not proof of causality. Source freshness and other replicas remain qualified in the evidence.</p>${Object.entries(report.observations?.targets || {}).map(([name,obs])=>`<h3>${escape(name)}</h3>${renderAnsweredBy(report,name)}<details><summary>Deployment snapshot and unknown fields</summary><pre>${escape(JSON.stringify(obs.deployment,null,2))}</pre></details><details><summary>Deployment observations during the run</summary><pre>${escape(JSON.stringify(obs.deployment_history || [],null,2))}</pre></details><details><summary>Serving telemetry and phase coverage</summary><pre>${escape(JSON.stringify(obs.serving_telemetry,null,2))}</pre></details>`).join('')}${downloadLink('reproduction','Export reproduction JSON','button')}</section>`;
+}
+function renderConfig(report){return `${renderDeployment(report)}${report.warnings?.length?`<div class="notice warning">${report.warnings.map(w=>`<p>${escape(w)}</p>`).join('')}</div>`:''}<section class="panel"><div class="section-heading"><h2>Recorded configuration</h2><div class="actions"><span class="hint">Suite ${escape(report.suite_version)}</span>${downloadLink('config','Download config','text-button')}</div></div><pre class="config-display">${escape(JSON.stringify(report.manifest,null,2))}</pre></section>`;}
 function renderMosaic(records,{budget=records.length,live=false,requestCounts=null,filtered=false,positions=requestPositions(records)}={}) {
   if(live)records=records.filter(record=>!record.request_budget_exempt&&Number.isInteger(record.slot)&&record.slot>=0);
   const counts=knownCounts(requestCounts),budgetUsed=counts?.budget_counted;
@@ -1324,7 +1381,8 @@ function filterAllRequests(status) {
 function focusMosaicStart() {
   const spot=$('.request-mosaic [tabindex="0"]');viewState.mosaicAutoFocus=spot?.dataset?.liveSlot;spot?.focus({preventScroll:true});
 }
-function keepButton() {return `<button type="button" class="button small" data-action="keep-run"${source.keepPending(source.detail.id)?' disabled aria-busy="true"':''} aria-pressed="${Boolean(source.detail.kept)}">${source.detail.kept?'Kept — protected from cleanup':'Keep run'}</button>`;}
+// Keeping applies to run folders: a page without a keepRun action (a report file on its own) offers none.
+function keepButton() {if(!actions.keepRun)return '';return `<button type="button" class="button small" data-action="keep-run"${source.keepPending(source.detail.id)?' disabled aria-busy="true"':''} aria-pressed="${Boolean(source.detail.kept)}">${source.detail.kept?'Kept — protected from cleanup':'Keep run'}</button>`;}
 function renderGuidance(report,detail) {
   if(userStopped(report)){
     const counted=countedRequests(report,detail),planned=source.plannedRequests(detail);
@@ -1333,10 +1391,11 @@ function renderGuidance(report,detail) {
   }
   const reason=report.checks.find(c=>['fail','blocked','inconclusive'].includes(c.status));
   const raw=reportSummary(report) || report.abort_reason || reason?.summary || resultGuidance(report),text=shortReason(raw);
-  const extra=[text.rest,report.abort_reason&&!raw.includes(report.abort_reason)?`Run stopped: ${report.abort_reason}`:''].filter(Boolean);
+  const stopped=Object.entries(report.observations?.target_abort_reasons||{}).filter(([,item])=>typeof item==='string'&&item&&item!==report.abort_reason).map(([target,item])=>`Target stopped: ${target} — ${item}`);
+  const extra=[text.rest,report.abort_reason&&!raw.includes(report.abort_reason)?`Run stopped: ${report.abort_reason}`:'',...stopped].filter(Boolean);
   return `${text.summary?`<p class="result-guidance">${escape(text.summary)}</p>`:''}${extra.length?`<details class="finding-reason"><summary>Details</summary>${extra.map(part=>`<p>${escape(part)}</p>`).join('')}</details>`:''}`;
 }
-const reportSections=[['overview','Performance overview',null],['timing','Request timing',null],['throughput','Throughput & capacity','throughput_capacity'],['delivery','Load delivery','delivery'],['outcomes','Outcomes & quality','outcomes'],['tokens','Workload & tokens','token_accounting'],['effects','Conversations & workload effects','conversations'],['server','Server observations','server'],['baseline','Baseline comparison','baseline']];
+const reportSections=[['overview','Performance overview',null],['scenarios','By scenario',null],['timing','Request timing',null],['throughput','Throughput & capacity','throughput_capacity'],['delivery','Load delivery','delivery'],['outcomes','Outcomes & quality','outcomes'],['tokens','Workload & tokens','token_accounting'],['effects','Conversations & workload effects','conversations'],['server','Server observations','server'],['baseline','Baseline comparison','baseline']];
 const reportResultSections=[['comparison','Baseline comparison'],['acceptance','Pass / fail','comparison'],['load-acceptance','Tested load acceptance','comparison'],...comparisonSections.map(([id,label])=>[id,label,'comparison']),['checks','Checks & evidence'],['configuration','Run configuration'],['requests','All requests'],['resources','Peak memory (RAM)']];
 function reportRoute(hash=env.location===undefined?'':env.location.hash) {
   const request=hash.match(/^#runs\/([^/]+)\/requests\/([^/]+)$/);
@@ -1384,7 +1443,7 @@ function chooseReportTab(tab,{focus=false,anchor=true}={}) {
   if(!['performance','results'].includes(tab)||!source.detail)return;
   syncReportView();viewState.reportView.tab=tab;viewState.reportView.explicit=true;
   env.rerender();
-  if(tab==='performance'&&data.available)loadPerformance({force:true});
+  if(tab==='performance')loadPerformance({force:true});
   if(anchor&&env.location!==undefined)env.location.hash=`${linkRun(source.detail.id)}/${tab}`;
   if(focus)$(`#tab-${tab}`)?.focus({preventScroll:true});
 }
@@ -1479,11 +1538,25 @@ function observePerformanceCharts() {
 }
 function performanceDistributions(summary,keys,title,{showNote=true}={}) {
   const rows=keys.map(key=>summary.distributions?.[key]).filter(Boolean);
-  return `<details class="performance-distributions"><summary>${escape(title)}</summary><p class="hint">${escape(selectedPerformance().data?.percentile_convention||'Percentile convention was not recorded.')}</p>${showNote?performanceAvailabilityNote(rows,summary.availability):''}<div class="performance-distribution-scroll"><table><thead><tr><th>Metric / unit</th><th>n</th>${['Mean','Min','Median','P90','P95','P99','Max'].map(label=>`<th>${label}</th>`).join('')}</tr></thead><tbody>${rows.map(metric=>{const value=metric.value;const shared=performanceSharesAvailability(metric,summary.availability);return `<tr><th scope="row">${escape(metric.label)}<small>${escape(metric.unit)} · ${escape(metric.source)}</small></th>${value?`<td>${number(value.n)}</td>${['mean','min','median','p90','p95','p99','max'].map(key=>`<td>${performanceNumber(value[key])}</td>`).join('')}`:`<td colspan="8">— · ${escape(human(metric.state))}${shared?'':`. ${escape(metric.reason||'')} ${escape(metric.action||'')}`}</td>`}</tr>`;}).join('')||'<tr><td colspan="9">No distributions were recorded for this scope.</td></tr>'}</tbody></table></div></details>`;
+  return `<details class="performance-distributions"><summary>${escape(title)}</summary><p class="hint">${escape(selectedPerformance().data?.percentile_convention||'Percentile convention was not recorded.')}</p>${showNote?performanceAvailabilityNote(rows,summary.availability):''}<div class="performance-distribution-scroll"><table><thead><tr><th>Metric / unit</th><th>n</th>${['Mean','Min','Median','P90','P95','P99','Max'].map(label=>`<th>${label}</th>`).join('')}</tr></thead><tbody>${rows.map(metric=>{const value=metric.value;const shared=performanceSharesAvailability(metric,summary.availability);return `<tr><th scope="row">${escape(metric.label)}<small>${escape(metric.unit)} · ${escape(metric.source)}</small></th>${value?`<td>${number(value.n)}</td>${['mean','min','median','p90','p95','p99','max'].map(key=>`<td>${performanceNumber(value[key])}</td>`).join('')}`:`<td colspan="8">— · ${escape(metricStateLabel(metric.state))}${shared?'':`. ${escape(metric.reason||'')} ${escape(metric.action||'')}`}</td>`}</tr>`;}).join('')||'<tr><td colspan="9">No distributions were recorded for this scope.</td></tr>'}</tbody></table></div></details>`;
 }
-function performanceSection(id,label,note,body) {
+// Whole-run measurements per scenario (the window selection does not apply).
+function renderScenarioMeasurements(report) {
+  const rows=report?.scenario_measurements;
+  if(!Array.isArray(rows))return '<p class="hint">No measurements available for this selection.</p>';
+  const multiple=new Set(rows.map(row=>row.target)).size>1;
+  const head=(label,unit='')=>`<th scope="col">${escape(label)}${unit?`<small>${escape(unit)}</small>`:''}</th>`;
+  const measured=value=>`<td>${performanceNumber(value)}</td>`,count=value=>`<td>${value==null?'—':number(value)}</td>`;
+  const pace=row=>`<td>${row.generation_pace_samples?`${performanceNumber(row.generation_pace_p50)}${row.generation_pace_samples!==row.valid?` <small>n=${number(row.generation_pace_samples)}</small>`:''}`:'—'}</td>`;
+  const correct=row=>`<td>${row.scored?`${number(row.scored_correct)} / ${number(row.scored)}`:'—'}</td>`;
+  const header=[head('Scenario'),head('Requests'),head('Valid'),head('Errors'),head('Timeouts'),head('Cancelled'),head('Latency p50','ms'),head('Latency p95','ms'),head('First output p50','ms'),head('Generation pace p50','tok/s · estimate'),head('End-to-end p50','tok/s'),head('Correct')].join('');
+  return `<div class="performance-distribution-scroll performance-scenario-table"><table><thead><tr>${header}</tr></thead><tbody>${rows.map(row=>`<tr><th scope="row">${escape(row.label)}${multiple?`<small>${escape(row.target)}</small>`:''}</th>${count(row.requests)}${count(row.valid)}${count(row.errors)}${count(row.timeouts)}${count(row.cancelled)}${measured(row.latency_p50_ms)}${measured(row.latency_p95_ms)}${measured(row.first_output_p50_ms)}${pace(row)}${measured(row.end_to_end_p50)}${correct(row)}</tr>`).join('')||'<tr><td colspan="12">No requests were recorded.</td></tr>'}</tbody></table></div>`;
+}
+const scenarioHelp='Each scenario\'s requests across the whole run, not the selected window. Generation pace is estimated from streamed chunks and needs at least one streamed answer; n is how many answers it is based on. Small samples do not establish tail latency.';
+function scenarioSection() {return performanceSection('scenarios','By scenario','',renderScenarioMeasurements(source.detail?.report),{help:scenarioHelp});}
+function performanceSection(id,label,note,body,{help=''}={}) {
   const index=reportSections.findIndex(section=>section[0]===id)+1;
-  return `<section id="performance-${id}" class="performance-section"><div class="performance-section-head"><h2><span class="section-number">${String(index).padStart(2,'0')}</span> ${escape(label)}</h2><p>${escape(note)}</p></div>${body}</section>`;
+  return `<section id="performance-${id}" class="performance-section"><div class="performance-section-head"><h2><span class="section-number">${String(index).padStart(2,'0')}</span> ${escape(label)}${help?infoHelp(`performance_${id}`,label,help):''}</h2>${help?'':`<p>${escape(note)}</p>`}</div>${body}</section>`;
 }
 function performancePlotView(id) {
   if(!viewState.performancePlotViews.has(id))viewState.performancePlotViews.set(id,{hidden:new Set(),index:null,zoom:'all'});
@@ -1588,6 +1661,7 @@ function renderPerformance() {
     const seconds=new Set(['response_latency','first_useful_output','answer_streaming','completion_tail','client_ttft','first_reasoning','server_ttft']);
     const kpis=(summary.kpis||[]).map(key=>performanceCard(metrics[key],key,{availability:summary.availability,seconds:seconds.has(key),note:key==='output_throughput'?(metrics.completion_throughput?.semantically_identical_to_answer?'Answer and completion rates match for this usage.':'Answer tokens / matching window; completion may also include reasoning.'):key==='generation_pace'?'Median · answer streaming only':''})).join('');
     body=`<section id="performance-overview" class="performance-section performance-overview"><p class="performance-window-description"><span class="performance-target-label">${escape(target.identity?.model||target.target)}</span> · ${escape(window?.description||measurementLabel(window))}${!window?.description?` · ${elapsed(window?.duration_s)}${window?.includes_startup?' · includes first-request startup':''}${window?.includes_drain?' · includes drain':''}`:''}</p>${target.scope_note?`<p class="hint performance-scope-note">${escape(target.scope_note)}</p>`:''}${availabilityNote([...(summary.kpis||[]).map(key=>metrics[key]),...distributionRows(timingKeys)])}<div class="performance-kpis">${kpis}</div>${performanceDistributions(summary,timingKeys,'All timing percentiles & definitions',{showNote:false})}</section>`;
+    body+=scenarioSection();
     const timingSeries=[['response_latency_ms','Response latency','var(--text-2)'],['before_first_useful_output_ms','Before first useful output','var(--unknown)'],['answer_streaming_ms','Answer streaming time','var(--accent)'],['completion_tail_ms','Completion time (tail)','var(--pass)'],['client_ttft_ms','Client TTFT','var(--chart-ttft)']].map(([key,label,color])=>({key,label,color,scale:.001,unit:'s'}));
     body+=performanceSection('timing','Request timing','Each observation is a request, ordered by dispatch.',renderPerformanceLineChart('timing','Timing across requests','X: request number · Y: seconds. First useful output and client TTFT have distinct definitions.',rows,timingSeries)+`${availabilityNote([metrics.answer_streaming,metrics.longest_stream_pause,...distributionRows(timingDistributionKeys)])}<div class="performance-support-cards">${performanceCard(metrics.answer_streaming,'answer-streaming',{availability:summary.availability,seconds:true,note:metrics.answer_streaming?.value!=null?`Median · Max ${performanceNumber(summary.distributions?.answer_streaming?.value?.max*.001)} s`:''})}${performanceCard(metrics.longest_stream_pause,'longest-pause',{availability:summary.availability,note:'Maximum gap between answer reads; not token ITL.'})}</div>`+performanceDistributions(summary,timingDistributionKeys,'Timing distributions',{showNote:false}));
     const capacity=(summary.sections?.throughput_capacity||[]).filter(metric=>metric.id!=='completion_throughput'||!metric.semantically_identical_to_answer);
@@ -1604,7 +1678,7 @@ function renderPerformance() {
     body+=performanceSection('effects','Conversations & workload effects','Workload-specific evidence remains qualified.',performanceMetricTable(summary.sections?.conversations,'',summary.availability));
     body+=performanceSection('server','Server observations','Server-wide telemetry may include other traffic; runner memory is separate.',performanceMetricTable(summary.sections?.server,'',summary.availability));
     body+=performanceSection('baseline','Baseline comparison','Comparability and measurement coverage govern every comparison.',source.detail.report?.baseline?`<div data-comparison-scope="performance">${renderComparison(source.detail.report,{scope:'performance'})}</div>`:'<p class="hint">No baseline selected.</p>');
-  }else body=`<section id="performance-overview" class="performance-section"><h2>Performance overview</h2><div class="empty-state"><h3>${viewState.reportView.pending?'Loading measurements…':'No performance measurements available'}</h3><p>Request evidence and check verdicts remain available in Test results.</p>${!viewState.reportView.pending?'<button class="button small" data-action="refresh-performance">Load measurements</button>':''}</div></section>${reportSections.slice(1).map(([id,label])=>performanceSection(id,label,'','<p class="hint">No measurements available for this selection.</p>')).join('')}`;
+  }else body=`<section id="performance-overview" class="performance-section"><h2>Performance overview</h2><div class="empty-state"><h3>${viewState.reportView.pending?'Loading measurements…':'No performance measurements available'}</h3><p>Request evidence and check verdicts remain available in Test results.</p>${!viewState.reportView.pending?'<button class="button small" data-action="refresh-performance">Load measurements</button>':''}</div></section>${reportSections.slice(1).map(([id,label])=>id==='scenarios'?scenarioSection():performanceSection(id,label,'','<p class="hint">No measurements available for this selection.</p>')).join('')}`;
   if(env.setTimeout!==undefined)env.setTimeout(observePerformanceCharts,0);
   return `<section id="report-performance" role="tabpanel" aria-labelledby="tab-performance" data-live-key="report-performance" ${viewState.reportView.tab==='performance'?'':'hidden'}>${terminal}${data?.coverage?.partial?notice(data.coverage.reason||'Live measurements cover only retained requests.','warning'):''}${viewState.reportView.error?notice(viewState.reportView.error,'warning'):''}${body}</section>`;
 }
@@ -1656,6 +1730,20 @@ function showFailingRequests() {
   env.patch($('#result-content'),renderChecks(report));loadFindingEvidence();
   const table=$('.check-detail .evidence-table');table?.setAttribute('tabindex','-1');table?.scrollIntoView?.({block:'start'});table?.focus({preventScroll:true});
 }
+// The run's coverage and limitations caveats, one sentence each in the popover.
+function renderCoverageLimits(report) {
+  const warnings=(report.warnings||[]).filter(item=>typeof item==='string'&&item);
+  if(!warnings.length)return '';
+  return `<p class="hint coverage-limits">Coverage limits · ${number(warnings.length)} ${infoHelp('coverage_limits','Coverage limits',warnings[0],warnings.slice(1).map(item=>`<p>${escape(item)}</p>`).join(''))}</p>`;
+}
+// Which model names and backend ids answered a target, as the server reported them.
+function renderAnsweredBy(report,target) {
+  const row=(Array.isArray(report.observations?.replica_coverage)?report.observations.replica_coverage:[]).find(item=>item.target===target);
+  const models=(row?.observed_models||[]).filter(Boolean),backends=(row?.observed_backend_ids||[]).filter(Boolean);
+  const parts=[...(models.length?[models.join(', ')]:[]),...(backends.length?[`backend ${backends.join(', ')}`]:[])];
+  const value=parts.length?`${parts.map((part,index)=>`<span class="mono">${index?'· ':''}${escape(part)}</span>`).join(' ')}${row.other_replicas?` <span class="hint">· other replicas ${escape(row.other_replicas)}</span>`:''}`:'<span class="hint">Not reported by the server</span>';
+  return `<p class="deployment-answered-by"><strong>Answered by</strong> ${value}</p>`;
+}
 function renderReport() {
   const d=source.detail,report=d.report;
   const config=reportConfig(report),checks=report.checks.filter(c=>c.id!=='baseline');
@@ -1667,7 +1755,7 @@ function renderReport() {
   const savedBaseline=(source.baselines || []).find(item=>item.run_id===d.id);
   const entering=viewState.enteredRun!==d.id;viewState.enteredRun=d.id;
   const compareButton=d.state===RUN.COMPLETED?`<button class="button" data-action="compare-saved">${report.baseline?'Change baseline':'Compare with baseline'}</button>`:'';
-  env.patch($('#main'),`<div class="page-heading result-heading ${absolute}${entering?' is-entering':''}"><div><div class="eyebrow">Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(absolute==='error'?'Run could not finish':mainFinding(report))}</h1>${renderGuidance(report,d)}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p></div><div class="actions">${savedBaseline?`<p class="baseline-saved"><span aria-hidden="true">✓</span> Saved as baseline <strong>${escape(savedBaseline.name)}</strong></p>`:''}${resultActions(report,{completePass,savedBaseline})}<button class="button" data-action="rerun">${icon('repeat')} Run again</button>${compareButton}</div></div>
+  env.patch($('#main'),`<div class="page-heading result-heading ${absolute}${entering?' is-entering':''}"><div><div class="eyebrow">Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(absolute==='error'?'Run could not finish':mainFinding(report))}</h1>${renderGuidance(report,d)}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div><div class="actions">${savedBaseline?`<p class="baseline-saved"><span aria-hidden="true">✓</span> Saved as baseline <strong>${escape(savedBaseline.name)}</strong></p>`:''}${resultActions(report,{completePass,savedBaseline})}<button class="button" data-action="rerun">${icon('repeat')} Run again</button>${compareButton}</div></div>
   ${renderBaselineSummary(report,absolute)}
   ${d.error?notice(d.error,d.state===RUN.ERROR?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}${renderReportToolbar()}${renderPerformance()}
   <section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${viewState.reportView.tab==='results'?'':'hidden'}>${renderResultsJump()}
@@ -1676,7 +1764,7 @@ function renderReport() {
   <section id="results-configuration" class="report-result-section"><details id="report-config-reference" class="report-reference" ${viewState.tab==='config'?'open':''}><summary><h2>Run configuration</h2></summary>${renderConfig(report)}</details></section>
   <details class="report-reference condition-reference"><summary>Test conditions</summary>${renderTests(report.requests,{report})}</details>
   <section id="results-requests" class="report-result-section">${renderAllRequests(orderedRequests(report))}</section><section id="results-resources" class="report-result-section">${renderDiagnostics(report,d)}</section></section>
-  <div class="actions" style="margin-top:24px">${keepButton()}<a class="button small" href="${actions.download('html')}" download>Download HTML report</a><a class="button small" href="${actions.download('json')}" download>Download JSON</a>${savedBaseline?`<button class="button small" data-action="compare-run">Compare a new run with this baseline</button><button class="button small" data-action="baseline-dialog">Save again under another name</button>`:!completePass&&d.state===RUN.COMPLETED?'<button class="button small" data-action="baseline-dialog">Save as reference baseline</button>':''}</div>`);
+  <div class="actions" style="margin-top:24px">${keepButton()}${downloadLink('html','Download HTML report','button small')}${downloadLink('json','Download JSON','button small')}${savedBaseline?`<button class="button small" data-action="compare-run">Compare a new run with this baseline</button><button class="button small" data-action="baseline-dialog">Save again under another name</button>`:!completePass&&d.state===RUN.COMPLETED?'<button class="button small" data-action="baseline-dialog">Save as reference baseline</button>':''}</div>`);
   syncAllRequestsFilter();syncPerformanceSelection();syncComparisonFilters();refreshConditionDialog();loadFindingEvidence();
 }
 function renderChecks(report) {
@@ -1697,7 +1785,7 @@ function renderChecks(report) {
 }
 async function loadFindingEvidence() {
   const t=reportToken(),detail=source.detail,report=detail?.report;
-  if(!report?.requests_compact||viewState.reportView.tab!=='results'||!data.available)return;
+  if(!report?.requests_compact||viewState.reportView.tab!=='results')return;
   if(viewState.findingEvidence.id!==detail.id)viewState.findingEvidence={id:detail.id,records:new Map(),pending:new Set(),errors:new Map()};
   const evidence=viewState.findingEvidence,version=source.routeVersion,records=[...new Map(report.checks.flatMap(check=>inlineAnswerRequests(check,report)).map(r=>[r.id,r])).values()];
   const missing=records.filter(r=>!evidence.records.has(r.id)&&!evidence.pending.has(r.id)&&!evidence.errors.has(r.id));
@@ -1869,6 +1957,37 @@ function handleReportSelectionClick(event) {
   const request=event.target.closest('[data-request]');if(request){openRequest(request.dataset.request);return true;}
   return false;
 }
+// One shared tooltip for spots and dots: instant, and it reads the same label assistive tech hears.
+function showSpotTip(target,x,y) {
+  const tip=$('#spot-tip'),label=target?.getAttribute('aria-label');if(!tip||!label)return;
+  viewState.spotTipTarget=target;viewState.spotTipPosition={x,y};
+  const outcome=['pass','fail','timeout','cancelled','skipped','inconclusive',RUN.RUNNING,RUN.QUEUED,'reserved',RUN.STOPPING,'idle'].find(name=>target.classList.contains(name)) || 'idle';
+  const split=label.indexOf('. Request '),head=split<0?label:label.slice(0,split),rest=split<0?[]:[label.slice(split+2)];
+  tip.innerHTML=`<span class="status-icon" aria-hidden="true">${statusIcons[outcome]}</span><span><strong>${escape(head.replace(/[.:]$/,''))}</strong>${rest.length?`<small>${escape(rest.join(' ').replace(/\.\s+/g,' · ').replace(/\.$/,''))}</small>`:''}</span>`;
+  tip.hidden=false;
+  const bounds=tip.getBoundingClientRect(),left=Math.min(env.window.innerWidth-bounds.width-12,Math.max(12,x+14)),top=y-bounds.height-14<12?y+18:y-bounds.height-14;
+  tip.style.transform=`translate(${Math.round(left)}px,${Math.round(top)}px)`;
+}
+function hideSpotTip() {const tip=$('#spot-tip');if(tip)tip.hidden=true;viewState.spotTipTarget=null;viewState.spotTipPosition=null;}
+function refreshSpotTip() {if($('#spot-tip')?.hidden===false){if(viewState.spotTipTarget?.isConnected)showSpotTip(viewState.spotTipTarget,viewState.spotTipPosition.x,viewState.spotTipPosition.y);else hideSpotTip();}}
+function positionFieldHelp(popover) {
+  const trigger=env.document.getElementById(popover.dataset.helpFor);if(!trigger)return;
+  const bounds=trigger.getBoundingClientRect(),gutter=12,width=Math.min(360,env.document.documentElement.clientWidth-gutter*2);
+  popover.style.width=`${width}px`;
+  const height=popover.getBoundingClientRect().height;
+  popover.style.left=`${Math.max(gutter,Math.min(bounds.left,env.document.documentElement.clientWidth-width-gutter))}px`;
+  popover.style.top=`${bounds.bottom+8+height<=env.window.innerHeight-gutter?bounds.bottom+8:Math.max(gutter,bounds.top-height-8)}px`;
+}
+// Arrow keys move between request spots; Enter or Space opens the focused one.
+function handleSpotKeydown(event) {
+  const spot=event.target.closest('.request-spot, .swarm-dot');
+  if(!spot||!['Enter',' ','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key))return false;
+  event.preventDefault();if(event.key==='Enter'||event.key===' '){spot.dispatchEvent(new MouseEvent('click',{bubbles:true}));return true;}
+  const svg=spot.closest('svg'),spots=$$('[tabindex]',svg),index=spots.indexOf(spot),cols=Number(svg.dataset.columns || 1);
+  const delta=event.key==='ArrowLeft'?-1:event.key==='ArrowRight'?1:event.key==='ArrowUp'?-cols:cols;
+  const next=event.key==='Home'?0:event.key==='End'?spots.length-1:Math.max(0,Math.min(spots.length-1,index+delta));
+  spot.setAttribute('tabindex','-1');spots[next].setAttribute('tabindex','0');spots[next].focus();return true;
+}
 const reportActions=new Set(['refresh-performance','keep-run','request-input','toggle-checks','compare-saved','compare-run','show-timeouts','timeout-setting','show-failing','show-inconclusive','show-comparison','rerun','choose-next-checks','baseline-dialog']);
 async function runReportAction(action,event) {
   if(action==='refresh-performance'){loadPerformance({force:true});return true;}
@@ -1922,5 +2041,50 @@ function handleReportToggle(event) {
 function hoverCondition(spot) {
   if(spot){viewState.conditionHover=spot.dataset.conditionKey;updateConditionFocus(spot);}else{viewState.conditionHover=null;refreshConditionSelection();}
 }
-return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition};
+// Document and window events of the run report, shared by every page that shows it.
+// Each page registers these and adds only its own work around them.
+function handleFocusOut(event) {
+  if(event.target.closest?.('.request-spot, .swarm-dot'))hideSpotTip();
+  if(event.target.closest?.('[data-performance-chart]'))hidePerformanceTooltip();
+}
+function handlePointerOut(event) {
+  if(event.target.closest?.('[data-performance-chart]')&&!event.relatedTarget?.closest?.('[data-performance-chart]'))hidePerformanceTooltip();
+  if(event.target.closest?.('.condition-spot')&&!event.relatedTarget?.closest?.('.condition-spot'))hoverCondition(null);
+  if(event.target.closest?.('.request-spot, .swarm-dot')&&!event.relatedTarget?.closest?.('.request-spot, .swarm-dot'))hideSpotTip();
+}
+function handlePointerOver(event) {
+  const spot=event.target.closest?.('.request-spot, .swarm-dot');
+  if(spot){if(spot.classList?.contains('condition-spot'))hoverCondition(spot);showSpotTip(spot,event.clientX,event.clientY);}else hideSpotTip();
+}
+function handleFocusIn(event) {
+  if(event.target.dataset?.liveSlot!==viewState.mosaicAutoFocus)viewState.mosaicAutoFocus=null;
+  const spot=event.target.closest?.('.request-spot, .swarm-dot');
+  if(!spot){hideSpotTip();refreshConditionSelection();const plot=event.target.closest?.('[data-performance-chart]');if(plot)inspectPerformanceChart(plot.dataset.performanceChart,performancePlotView(plot.dataset.performanceChart).index??0);return;}
+  if(!spot.classList?.contains('condition-spot'))refreshConditionSelection();
+  if(spot.classList?.contains('condition-spot'))updateConditionFocus(spot);
+  const box=spot.getBoundingClientRect();showSpotTip(spot,box.left+box.width/2,box.top);
+}
+// True when a performance chart consumed the pointer move.
+function handlePointerMove(event) {
+  if(handlePerformancePointer(event))return true;
+  if(!$('#spot-tip')?.hidden&&event.target.closest?.('.request-spot, .swarm-dot'))showSpotTip(event.target.closest('.request-spot, .swarm-dot'),event.clientX,event.clientY);
+  return false;
+}
+function handleToggle(event) {
+  handleReportToggle(event);
+  if(event.target.matches('.field-help')&&event.newState==='open')positionFieldHelp(event.target);
+}
+function handleResize() {$$('.field-help:popover-open').forEach(positionFieldHelp);}
+function handleScroll(event) {
+  if(event.target.closest?.('.field-help'))return;
+  for(const popover of $$('.field-help:popover-open'))popover.hidePopover();
+}
+function handleDialogClose(event) {if(event.target.id==='test-dialog'&&viewState.conditionDialog)conditionDialogClosed();}
+// True when the cancelled dialog belongs to the run report.
+function handleDialogCancel(event) {
+  if(event.target.id==='test-dialog'){event.preventDefault();closeConditionDialog();return true;}
+  if(event.target.id==='request-dialog'){event.preventDefault();closeRequestEvidence();return true;}
+  return false;
+}
+return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
 }

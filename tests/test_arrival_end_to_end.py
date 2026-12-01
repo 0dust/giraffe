@@ -173,7 +173,13 @@ async def test_mixed_http_workload_scores_short_long_input_and_long_output(monke
         report=await run_suite(cfg)
     rows=traffic_records(report)
     p=capacity(report).metrics['points'][0]
-    assert {r.load_point['shape'] for r in rows} == {'short_short','long_short','short_long'}
+    # The host pause may drop every late arrival of one shape, so coverage is claimed on the
+    # offers; each dispatched row must still carry its own offer's shape.
+    assert {o['shape'] for o in p['offers']} == {'short_short','long_short','short_long'}
+    shape_by_id = {o['request_id']: o['shape'] for o in p['offers'] if o['outcome'] == 'started'}
+    assert {r.id: r.load_point['shape'] for r in rows} == shape_by_id
+    if not pause:
+        assert {r.load_point['shape'] for r in rows} == {'short_short','long_short','short_long'}
     assert pause_evidence["paused"] == pause
     if pause:
         assert p["late_arrivals"] > 0

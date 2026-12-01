@@ -76,20 +76,10 @@ def test_load_group_dispatch_excludes_preparation_failures(monkeypatch, pattern,
         assert _valid(history)
 
 
-
 GROUP = {"id": "p.short_short", "shape": "short_short", "requested": 5, "scheduled": 5, "dispatched": 2,
          "not_sent": 3, "local_drops": 0, "late_arrivals": 0, "not_offered": 0, "not_dispatched": 3,
          "completed": 0, "valid": 0, "failed": 2, "timed_out": 0, "cancelled": 0, "error_percent": 100,
          "error_denominator": 2, "status": "fail", "reason": "x"}
-
-
-def test_html_report_load_group_not_sent_counts_agree():
-    from giraffe.reporting import _load_test_html
-
-    html = _load_test_html({"points": [{"id": "p", "type": "combinations", "pattern": "constant", "level": None,
-                                        "rate": 20, "shape": "short_short", "workload": "short_short", "bursts": None, "status": "fail", "groups": [GROUP]}]})
-    assert "dispatched: 2" in html
-    assert "Not sent: 3 (local drops 0, late 0, not offered 0, local preparation failed 3)" in html
 
 
 @pytest.mark.realtime(reason="Node VM UI harness subprocess")

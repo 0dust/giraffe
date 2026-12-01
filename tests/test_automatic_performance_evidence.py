@@ -208,7 +208,7 @@ async def test_saved_probe_is_unavailable_when_rejection_has_no_retry_budget(mon
     config = RunConfig(targets=[target], checks=["serving"], samples=1, max_requests=3,
                        max_duration_seconds=5, metrics=False)
     report = await run_suite(config)
-    path, _ = write_report(report, tmp_path)
+    path = write_report(report, tmp_path)
     saved = json.loads(path.read_text())
     probes = [row for row in saved["requests"] if row["scenario"] == "performance_evidence_probe"]
     assert len(probes) == 1
@@ -325,7 +325,7 @@ async def test_saved_probe_condition_explains_streamed_evidence(monkeypatch, tmp
                        max_duration_seconds=5, metrics=False)
     events = []
     report = await run_suite(config, progress=events.append)
-    path, html_path = write_report(report, tmp_path, html=True)
+    path = write_report(report, tmp_path)
     saved = json.loads(path.read_text())
     probe = next(row for row in saved["conditions"] if row["condition_id"] == "performance_evidence_probe")
     warm = next(row for row in saved["conditions"] if row["condition_id"] == "warm")
@@ -350,24 +350,14 @@ async def test_saved_probe_condition_explains_streamed_evidence(monkeypatch, tmp
     running = next(event["preparation"] for event in events if event.get("preparation", {}).get("status") == "running"
                    and event.get("scenario") == "performance_evidence_probe")
     assert running["step"] == "Checking streamed token and usage support"
-    html = html_path.read_text()
-    assert "No semantic scorer.</p>" not in html
-    from html import escape
-    assert f'Streamed token and usage support: {status.title()} — {escape(probe["reason"])}' in html
-    assert f'<p class="{"muted" if status == "passed" else "inconclusive"}">Streamed token and usage support:' in html
-    # The static measurement catalog must retain first request and warm-up only.
-    catalog = html.split("Measurement windows · static report</summary>")[1].split("</details>")[0]
-    assert "Streamed token and usage support" not in catalog
-    assert "First request" in catalog and "Warm" in catalog
     from giraffe.cli import _print_result
-    _print_result(report, path, html_path, {})
+    _print_result(report, path, None, {})
     printed = " ".join(capsys.readouterr().out.split())
     # The terminal shows the measurement only when it is unavailable, as the run page does.
     assert ("Optional measurements unavailable" in printed) == (status != "passed")
     assert (f'Streamed token and usage support: {probe["reason"]}' in printed) == (status != "passed")
-    _print_result(report, path, html_path, {}, quiet=True)
+    _print_result(report, path, None, {}, quiet=True)
     assert "streamed token and usage support" not in capsys.readouterr().out
-
 
 
 @pytest.mark.parametrize("timeout", [.04, 8])
@@ -611,7 +601,10 @@ async def test_nonstreamed_run_has_no_probe_summary(monkeypatch, tmp_path, capsy
     target = Target(name="test", url="http://runtime/v1", model="model")
     report = await run_suite(RunConfig(targets=[target], checks=["serving"], samples=1,
                                       max_requests=6, max_duration_seconds=5, metrics=False, stream=False))
-    path, html_path = write_report(report, tmp_path, html=True)
-    _print_result(report, path, html_path, {})
-    assert "treamed token and usage support" not in capsys.readouterr().out
-    assert "Streamed token and usage support:" not in html_path.read_text()
+    path = write_report(report, tmp_path)
+    _print_result(report, path, None, {})
+    output = capsys.readouterr().out
+    assert output.startswith(report.overall.upper())  # The block was printed.
+    assert "treamed token and usage support" not in output
+    saved = json.loads(path.read_text())
+    assert not [row for row in saved["conditions"] if row["condition_id"] == "performance_evidence_probe"]
