@@ -1201,3 +1201,113 @@ def test_unattributed_cancellation_does_not_prove_run_stop(termination):
     value = report([r], abort_reason=states.STOP_REQUEST_BUDGET, limits_reached=['max_requests'])
     row = summary(value)['metrics']['response_latency']
     assert 'request budget' not in row['reason']
+
+
+# Fault-injection matrix: each (explanation branch, reachable schema-6 state) names the
+# recorded cause and never a cause that is false in that state.
+FALSE_FAILURE = ('request errors', 'failed, timed out', 'no answer text', 'not dispatched')
+
+
+def _sessions_run(monkeypatch):
+    from giraffe.models import SessionWorkload
+    from giraffe.runner import run_suite
+    from tests.sim_endpoint import SimEndpoint
+    from tests.test_workloads import config
+    from tests.virtual_clock import run_virtual
+    turns = [f"Copy exactly, with no extra text:\nword {i}." for i in range(4)]
+
+    async def scenario():
+        with SimEndpoint(first_token_delay=.01, chunk_delay=.01) as endpoint:
+            return await run_suite(config(endpoint, checks=["sessions"], sessions={
+                "profile": "performance", "modes": ["live"], "sessions": 2, "concurrency": 2, "max_tokens": 32,
+                "workloads": [SessionWorkload(name=name, turns=turns) for name in ("coding", "essay")]}))
+    return run_virtual(monkeypatch, scenario())
+
+
+def _recovered(tmp_path, records, config=None):
+    from giraffe.evidence import EvidenceWriter, recover_evidence
+    config = config or {"targets": [{"name": "t"}], "checks": ["generation"], "stream": True}
+    writer = EvidenceWriter(tmp_path, {"config": config}, run_id="pending")
+    for r in records:
+        writer.record_finished(r.model_copy(update={"sent": True}))
+    writer.close()
+    return recover_evidence(tmp_path, {"run_id": "pending"})
+
+
+def _truncated():
+    return [record(str(i), start=i * 1000, end=i * 1000 + 900, stream=True, timing_schema=1, first_output_ms=10,
+                   last_output_ms=None, answer_reads=0, read_timestamps_truncated=True, answer_chars=70000,
+                   output='x', output_tokens=70000, completion_tokens=70000) for i in range(3)]
+
+
+def _matrix_report(state, tmp_path, monkeypatch):
+    if state == 'sessions':
+        return _sessions_run(monkeypatch)
+    if state == 'truncated':
+        return report(_truncated(), config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True})
+    if state == 'recovered':
+        return _recovered(tmp_path, [record(str(i), start=i * 1000, end=i * 1000 + 100, stream=True, timing_schema=1,
+                                            first_output_ms=10, last_output_ms=50, answer_reads=3, answer_chars=4,
+                                            output='abcd') for i in range(3)])
+    if state == 'recovered_truncated':
+        return _recovered(tmp_path, _truncated())
+    if state == 'failed':
+        return report([record(str(i), status='failed', valid=False, client_preparation_ms=None, first_output_ms=None)
+                       for i in range(3)])
+    if state == 'completed_unprepared':
+        return report([record(str(i), client_preparation_ms=None) for i in range(3)])
+    if state == 'no_answer':
+        return report([record(str(i), stream=True, timing_schema=1, first_output_ms=None, last_output_ms=None,
+                              answer_chars=0, tool_calls=[{'id': 'c', 'function': {'name': 'f', 'arguments': '{}'}}])
+                       for i in range(3)])
+    raise AssertionError(state)
+
+
+@pytest.mark.parametrize('state,key,cause,needles,forbidden', [
+    # (a) passing Concurrent conversations run: turn schedule, no arrival rate.
+    ('sessions', 'dispatch_delay', 'not_applicable', ('turn or user schedule',), FALSE_FAILURE),
+    ('sessions', 'arrival_first_output', 'not_applicable', ('turn or user schedule',), FALSE_FAILURE),
+    ('sessions', 'arrival_completion', 'not_applicable', ('turn or user schedule',), FALSE_FAILURE),
+    # (b) streamed reply whose read timestamps hit the client cap.
+    ('truncated', 'completion_tail', 'data_missing', ('last-answer timestamp', 'truncated'), FALSE_FAILURE),
+    ('truncated', 'answer_read_gap', 'data_missing', ('truncated',), FALSE_FAILURE + ('separate network reads',)),
+    ('truncated', 'tpot', 'data_missing', ('truncated',), FALSE_FAILURE + ('buffered',)),
+    ('recovered_truncated', 'completion_tail', 'data_missing', ('last-answer timestamp', 'truncated'), FALSE_FAILURE),
+    # (c) report recovered from an interrupted run's journal.
+    ('recovered', 'delayed_intervals', 'data_missing', ('interrupted run', 'scheduling-health'),
+     FALSE_FAILURE + ('inspect', 'endpoint')),
+    ('recovered', 'max_event_loop_delay', 'data_missing', ('interrupted run', 'scheduling-health'), ('kept up',)),
+    # Client preparation: request errors only when every unrecorded request failed.
+    ('failed', 'client_preparation', 'data_missing', ('3/3 requests failed',), ()),
+    ('completed_unprepared', 'client_preparation', 'data_missing', ('not recorded for 3/3',), FALSE_FAILURE),
+    # Completion tail without answer text names the replies, not request errors.
+    ('no_answer', 'completion_tail', 'data_missing', ('no answer text',), ('request errors', 'truncated')),
+])
+def test_unavailable_explanation_matrix(state, key, cause, needles, forbidden, tmp_path, monkeypatch):
+    row = summary(_matrix_report(state, tmp_path, monkeypatch))['metrics'][key]
+    assert row['value'] is None, row
+    text = f"{row['reason']} {row['action'] or ''}"
+    assert row['cause'] == cause, row
+    for needle in needles:
+        assert needle in text, (needle, row)
+    for wrong in forbidden:
+        assert wrong not in text, (wrong, row)
+
+
+@pytest.mark.parametrize('key', ['sampled_concurrency', 'drops', 'offered_rate'])
+def test_recovered_load_schedule_is_named_as_not_journaled(key, tmp_path):
+    rows = [record(str(i), start=i * 100, end=i * 100 + 50, check_ids=['load'], scenario='load',
+                   load_point={'pattern': 'concurrent' if key == 'sampled_concurrency' else 'constant'}) for i in range(3)]
+    value = _recovered(tmp_path, rows, {'targets': [{'name': 't'}], 'checks': ['load'], 'stream': True})
+    row = summary(value)['metrics'][key]
+    assert row['value'] is None and 'interrupted run' in row['reason'], row
+
+
+def test_completed_without_completion_timestamp_is_not_called_undispatched():
+    a, b = record('a'), record('b', start=10, end=20, completed_ms=None)
+    value = report([a, b])
+    f = WindowFacts(value, {'target': 't', 'kind': 'full', 'start_ms': 0, 'end_ms': 1000}, [a], [a], [a], [], 1, [a, b],
+                    dispatched=[a, b])
+    from giraffe.availability import request_rate
+    reason = request_rate('request_throughput', {}, f).reason
+    assert 'Completion timestamps were not recorded on 1' in reason and 'dispatched' not in reason

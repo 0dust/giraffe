@@ -137,6 +137,11 @@ class WindowFacts:
         self.no_cached = sum(r.cached_prompt_tokens is None for r in self.good)
         self.n_stream_good = sum(r.stream for r in self.good)
         self.scheduled = any(r.scheduled_ms is not None for r in self.cohort)
+        # Only the arrival-rate scheduler annotates dispatch lag; session turns are scheduled without one.
+        self.arrival_rate_records = any(r.traffic_class is not None or (r.load_point or {}).get("pattern") in
+                                        {"constant", "poisson", "bursts", "steady_with_bursts"} for r in self.cohort)
+        self.recovered = bool(self.report.observations.get("interrupted"))
+        self.truncated_reads = sum(r.read_timestamps_truncated for r in self.good)
         self.missing_timestamps = (any(r.dispatch_ms is None for r in self.dispatched or self.cohort)
                                    or any(r.completed_ms is None for r in self.finished))
         self.missing_usage = {name: sum(getattr(r, attr) is None for r in self.good) for name, attr in
@@ -235,6 +240,30 @@ class Rule:
     stop_sensitive: bool = False
 
 
+def recovered(what, f):
+    if f.recovered:
+        return Explanation("data_missing", f"This report was recovered from an interrupted run's evidence journal, which does not keep {what}.",
+                           f"Rerun to completion to record {what}.")
+    return None
+
+
+def truncated(what, f):
+    if f.truncated_reads:
+        return Explanation("data_missing", f"Read timing evidence was truncated on {f.truncated_reads}/{f.n_good} valid replies (more network reads than the client keeps), so {what} is unknown.",
+                           "Lower Output cap (--max-output-tokens) to keep complete read timing.")
+    return None
+
+
+def missing_by_outcome(records, field, label, n):
+    """Name request errors only when every record lacking the field ended without completing."""
+    missing = [r for r in records if getattr(r, field) is None]
+    if missing and all(r.status != "completed" for r in missing):
+        return Explanation("data_missing", f"{len(missing)}/{n} requests failed, timed out or were cancelled before the client recorded {label}.",
+                           "Fix the request errors first (see Outcomes), or pick a window with completed requests.")
+    return Explanation("data_missing", f"{label[0].upper() + label[1:]} was not recorded for {len(missing)}/{n} requests in this window.",
+                       "Open the request timing evidence for this window.")
+
+
 def nonstreamed(f):
     if not f.configured_stream and not all(f.nonstreaming_by_design):
         return Explanation("not_applicable", "Replies were not streamed, so token timing cannot be observed.",
@@ -321,8 +350,12 @@ def request_rate(key, row, f):
                                run_stop_action(f.run_stop[0]))
         return precondition(Rule(None, frozenset({"replies"})), f)
     if f.missing_timestamps:
-        return Explanation("data_missing", f"None of the {f.n} request(s) in this window was dispatched, so requests per second cannot be computed.",
-                           "Fix the request errors first (see Outcomes).")
+        if not f.d:
+            return Explanation("data_missing", f"None of the {len(f.cohort)} request(s) in this window was dispatched, so requests per second cannot be computed.",
+                               "Fix the request errors first (see Outcomes).")
+        missing = sum(r.completed_ms is None for r in f.finished)
+        return Explanation("data_missing", f"Completion timestamps were not recorded on {missing} request(s) in this window, so requests per second cannot be computed.",
+                           "Open the request timing evidence for this window.")
     span = (f.window.get("end_ms") or 0) - (f.window.get("start_ms") or 0)
     action = (f"Add Load test: {f.add_check('load')}. Or raise Maximum requests (--max-requests)."
               if not f.ran("load") else "Raise Maximum requests (--max-requests) or the load duration.")
@@ -388,9 +421,15 @@ def pace(key, row, f):
         action = (f"Add Generation, which requests a longer answer: {f.add_check('generation')}." if not f.ran("generation") else
                   "Raise Output cap (--max-output-tokens) or use prompts that produce longer answers.")
         return Explanation("too_few_samples", f"Answers were too short: {count}/{m} replies had 1 token or fewer, so there is no token interval to time.", action)
+    if code == "single_read" and (gap := truncated(f"{name} on these replies", f)):
+        return gap
     if code == "single_read":
         return Explanation("endpoint_unsupported", f"{count}/{m} answers arrived in a single network read (streaming is buffered by the server or a proxy), leaving no first-to-last interval.",
                            "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
+    if code == "no_timing" and any(r.first_output_ms is None or r.last_output_ms is None for r in f.good
+                                   if (r.generation_pace_reason or ("",))[0] == "no_timing"):
+        return Explanation("data_missing", f"First/last answer read times were not recorded on {count}/{m} replies.",
+                           "Open the request timing evidence for these replies.")
     if code == "no_timing":
         return Explanation("data_missing", f"First/last answer reads gave no positive time interval on {count}/{m} replies.",
                            "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
@@ -401,6 +440,8 @@ def pace(key, row, f):
             "Use streamed logprobs or set request_options.stream_options.continuous_usage_stats: true on a compatible server.",
             "Giraffe uses streamed logprobs automatically when supported. Enable cumulative completion token usage alongside streamed content; final-only usage cannot establish generation pace (README: Measuring generation pace).")
     # Direct TPOT additionally needs a proven first event boundary and schema 1.
+    if key == "tpot_direct" and (gap := truncated("the first answer-token boundary", f)):
+        return gap
     if key == "tpot_direct":
         return Explanation("data_missing", "No proven first answer-token boundary was recorded for direct TPOT.",
                            "Rerun with streaming and token evidence; the TPOT estimate remains available when read-boundary counts are known.")
@@ -514,6 +555,8 @@ def load_owned(key, row, f):
         if f.arrival_pattern and "concurrent" not in f.patterns:
             return Explanation("not_applicable", "This Load test window schedules arrivals rather than holding sampled concurrency levels.",
                                "Enable Maintain concurrent requests (load_test.patterns.concurrent.enabled) to test held concurrency.")
+        if gap := recovered("the Load test concurrency schedule", f):
+            return gap
         return Explanation("data_missing", "No intended-concurrency transitions were recorded for this Load test window.",
                            "Open the Load test results and check whether the held-concurrency stages started.")
     if key == "workload_occupancy":
@@ -529,8 +572,12 @@ def load_owned(key, row, f):
         return Explanation("data_missing", "No tested arrival rate met the recorded acceptance criteria in this window.",
                            "Open the arrival-rate load-point results and resolve their failed acceptance criteria.")
     if key == "drops":
+        if gap := recovered("the scheduled-arrival ledger", f):
+            return gap
         return Explanation("data_missing", "The scheduled-arrival ledger was not recorded for this Load test window; local drops cannot be distinguished from unsent work.",
                            "Open the Load test results and check whether the arrival-rate stages started.")
+    if gap := recovered("the Load test arrival schedule", f):
+        return gap
     return Explanation("data_missing", "No intended arrival-rate transitions were recorded for this Load test window.",
                        "Open the Load test results and check whether the arrival-rate stages started.")
 
@@ -550,12 +597,23 @@ def owner(check):
     return rule
 
 
+ARRIVAL_FIELDS = {"client_wait": ("client_wait_ms", "client wait time"), "dispatch_delay": ("dispatch_lag_ms", "dispatch delay"),
+                  "arrival_first_output": ("arrival_first_output_ms", "arrival-to-output time"),
+                  "arrival_completion": ("arrival_elapsed_ms", "arrival-to-completion time")}
+
+
 def arrival(key, row, f):
     if f.held_concurrency:
         return fixed_concurrency()
-    if f.scheduled:
-        return Explanation("data_missing", "Scheduled requests in this window were not dispatched or did not finish, so arrival-relative timing is unknown.",
-                           "Fix the request errors first (see Outcomes).")
+    if f.scheduled and key != "client_wait" and not f.arrival_rate_records:
+        return Explanation("not_applicable", "These requests followed a turn or user schedule, not an arrival rate, so arrival-relative delays are not computed.",
+                           "Choose a Load test arrival-pattern window in the Measurement menu." if f.ran("load") else
+                           f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}.")
+    if f.scheduled or f.arrival_rate_records:
+        if not f.n:
+            return precondition(Rule(None, frozenset({"replies"})), f)
+        field, label = ARRIVAL_FIELDS[key]
+        return missing_by_outcome(f.population, field, label, f.n)
     if f.load_window and f.arrival_pattern:
         return Explanation("data_missing", "This Load test window enabled scheduled arrivals but recorded no scheduled arrival timestamps.",
                            "Choose a window that sent scheduled requests in the Measurement menu.")
@@ -579,6 +637,8 @@ def cache(key, row, f):
 def read_gap(key, row, f):
     if not f.streamed:
         return nonstreamed(f)
+    if gap := truncated("the answer-read interval", f):
+        return gap
     return Explanation("too_few_samples", "Answers did not arrive in at least two separate network reads, so there is no first-to-last interval.",
                        "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
 
@@ -595,7 +655,22 @@ def baseline(key, row, f):
     return Explanation("data_missing", "The baseline has no like-for-like qualified measurement for this workload.", "Rerun the baseline with the same checks and workload.")
 
 
+def completion_tail(key, row, f):
+    lacking = [r for r in f.good if r.last_output_ms is None]
+    if gap := truncated("the last-answer timestamp", f):
+        return gap
+    if lacking and all(not r.answer_chars for r in lacking):
+        return Explanation("data_missing", f"{len(lacking)}/{f.n_good} valid replies returned no answer text, so there is no last-answer timestamp.",
+                           "Check the recorded finish reason and whether the endpoint returned a final answer.")
+    return Explanation("data_missing", f"No matching last-answer and completion timestamps were recorded on {f.n_good} valid replies.",
+                       "Open the request timing evidence for these replies.")
+
+
 def event_loop(key, row, f):
+    if not f.report.observations.get("client_timing_health"):
+        return recovered("client scheduling-health samples", f) or Explanation(
+            "data_missing", "Giraffe's local scheduler recorded no client scheduling-health samples for this run.",
+            "Open the run's client timing health evidence.")
     threshold = f.report.observations.get("client_timing_health", {}).get("delay_floor_ms")
     text = f"the {threshold:g} ms recording threshold" if isinstance(threshold, (int, float)) else "the recording threshold"
     return Explanation("not_observed", f"No client scheduling delay above {text}; the load generator kept up.")
@@ -628,14 +703,17 @@ RULES = {
     "error_rate": lambda k, r, f: Explanation("too_few_samples", "No requests eligible for error accounting fell in this window.", "Pick a window with completed or failed requests, or rerun with more requests."),
     "peak_concurrency": request_rate, "average_concurrency": request_rate,
     "timing_quality": request_rate,
+    "delayed_intervals": lambda k, r, f: recovered("client scheduling-health samples", f) or Explanation(
+        "data_missing", "Giraffe's local scheduler recorded no client scheduling-health samples for this run.",
+        "Open the run's client timing health evidence."),
     "response_latency": response_latency, "first_useful_output": first_output,
     "client_ttft": client_ttft, "itl": itl,
     "first_reasoning": reasoning, "reasoning_tokens": reasoning, "reasoning_length": reasoning, "reasoning_read_gap": reasoning,
     "tpot": pace, "tpot_estimate": pace, "tpot_direct": pace, "generation_pace": pace,
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
-    "completion_tail": lambda k, r, f: Explanation("data_missing", "No reply in this window returned answer text before it completed.", "Fix the request errors first (see Outcomes); this measure needs replies with answer text."),
-    "client_preparation": lambda k, r, f: Explanation("data_missing", f"{sum(x.client_preparation_ms is None for x in f.population)}/{f.n} requests failed, timed out or were cancelled before the client recorded preparation time.",
-                                                      "Fix the request errors first (see Outcomes), or pick a window with completed requests."),
+    "completion_tail": completion_tail,
+    "client_preparation": lambda k, r, f: (missing_by_outcome(f.population, "client_preparation_ms", "preparation time", f.n) if f.n
+                                           else precondition(Rule(None, frozenset({"replies"})), f)),
     "configured_ceiling": lambda k, r, f: Explanation("not_configured", "No Simultaneous limit is set; Giraffe applied no cap on in-flight requests.", "Set Simultaneous limit (config key concurrency) to cap parallel requests."),
     "max_event_loop_delay": event_loop,
     "cached_tokens": cache, "cached_length": cache, "cached_share": cache,
