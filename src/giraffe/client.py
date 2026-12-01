@@ -698,13 +698,13 @@ class LLMClient:
             try:
                 selected_headers = identity_headers(self.target, spec.identity)
             except ValueError:
-                record.error = "Test identity credentials are unavailable."
+                record.error, record.not_dispatched = "Test identity credentials are unavailable.", True
                 return record
             if access_probe:
                 from .gateway_access import IDENTITY_CHANGED, credential_digest, denial_kind, routing_issue
 
                 if credential_digest(selected_headers) != spec._gateway_access_credential_digest:
-                    record.error = IDENTITY_CHANGED
+                    record.error, record.not_dispatched = IDENTITY_CHANGED, True
                     return record
             if attribution:
                 from .identities import litellm_key_fingerprint
@@ -1193,7 +1193,7 @@ class LLMClient:
         )
         timeout = min(request_timeout,
                       spec.cancel_after_ms / 1000 if spec.cancel_after_ms else float("inf"))
-        transport_started = False
+        transport_started = prepared = False
         try:
             observe("started")
             async with asyncio.timeout(None if _before_send is not None else timeout) as request_deadline:
@@ -1223,6 +1223,10 @@ class LLMClient:
                             sending_post = False
 
                     request.extensions["trace"] = observe_send
+                # Only a failure before this point is a local preparation failure;
+                # waits for a pool lane or 429 cooldown keep a prepared request.
+                prepared = True
+
                 async def begin_transport():
                     nonlocal start, transport_started
                     if _wait_to_send is not None:
@@ -1445,9 +1449,11 @@ class LLMClient:
                         finally:
                             await response.aclose()
         except _IntentionalCancellation:
+            record.intentional = True
             record.status, record.error = "cancelled", "intentional cancellation after generation chunks"
             record.termination_reason = "generation_chunk_limit"
         except TimeoutError:
+            record.intentional = intentional
             record.status = "cancelled" if intentional else "timeout"
             record.error = "intentional cancellation" if intentional else "request deadline exceeded"
             record.termination_reason = "intentional_cancellation_deadline" if intentional else "request_deadline"
@@ -1475,6 +1481,8 @@ class LLMClient:
                 logger.debug("Endpoint request failed", exc_info=True)
             record.error = f"request failed ({type(exc).__name__})"
         finally:
+            if not prepared and record.status == "failed":
+                record.not_dispatched = True
             if record.status != "completed":
                 record.valid = False
             if transport_started and logprob_collector is not None and record.logprob_evidence is None:

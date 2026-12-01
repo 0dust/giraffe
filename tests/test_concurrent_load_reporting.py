@@ -34,7 +34,7 @@ async def test_final_load_columns_and_old_scenario_renderer(tmp_path):
     assert write_report_html(tmp_path).status == "written"
     text = rendered_text(tmp_path)
     for phrase in ("Requested vs observed mix", "Actual input median", "Client peak inflight",
-                   "% errors; Dispatched responses excluding cancellations",
+                   "% errors; OK responses plus invalid completions, failures and timeouts",
                    "highest tested, not an absolute capacity limit"):
         assert phrase in text, phrase
     old = report.model_copy(deep=True)

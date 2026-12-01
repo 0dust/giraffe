@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal, get_args, get_origin
 from typing_extensions import TypedDict
 
 from pydantic_core import PydanticCustomError
-from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator
+from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
 
 
 from . import __version__
@@ -2349,6 +2349,8 @@ class RequestRecord(PersistedModel):
     scenario: str
     condition_id: str | None = None
     intentional: bool = False
+    # Transport entry is explicit: runner dispatch_ms also covers client preparation.
+    not_dispatched: bool = False
     check_ids: list[str]
     started_at: str
     status: Literal["completed", "failed", "timeout", "cancelled"]
@@ -2454,6 +2456,13 @@ class RequestRecord(PersistedModel):
     cached_prompt_tokens: int | None = None
     cache_source: str | None = None
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def outcome(self) -> str:
+        from .request_outcome import request_outcome
+
+        return request_outcome(self)
 
     @property
     def read_gaps_ms(self) -> list[float] | None:
@@ -2731,6 +2740,20 @@ class RunReport(PersistedModel):
                     for row in self.conditions):
                 self.conditions = aggregate_conditions(self)
         return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def declare_outcome_counting(cls, value):
+        """Saved files without the key were counted by version 1; new reports by this build."""
+        if not isinstance(value, dict) or not isinstance(value.get("manifest"), dict):
+            return value
+        if "outcome_counting_version" in value["manifest"]:
+            return value
+        from .states import OUTCOME_COUNTING_VERSION
+        # A saved report always carries schema_version; a report built in memory is
+        # counted by this code's request_outcome().
+        version = 1 if "schema_version" in value or "report_format" in value else OUTCOME_COUNTING_VERSION
+        return {**value, "manifest": {**value["manifest"], "outcome_counting_version": version}}
 
     @model_validator(mode="before")
     @classmethod

@@ -2026,8 +2026,9 @@ async def test_live_request_events_keep_identity_and_exclude_response_bodies(cli
         assert record["elapsed_ms"] == by_id[record["id"]].elapsed_ms
         assert record["score"] == by_id[record["id"]].score
         assert record["sent"] is by_id[record["id"]].sent is True
+        assert record["outcome"] == by_id[record["id"]].outcome
         assert not {"budget_used", "sent", "budget_exempt", "attempted", "dropped_offers"} & event.keys()
-        assert set(record) == {"id", "target", "fixture_id", "scenario", "condition_id", "intentional", "status", "valid", "score", "sent",
+        assert set(record) == {"id", "target", "fixture_id", "scenario", "condition_id", "intentional", "status", "valid", "score", "sent", "outcome", "not_dispatched",
                 "request_timeout_seconds", "termination_reason", "termination_limit_seconds",
                 "elapsed_ms", "first_output_ms", "check_ids", "http_status", "started_at", "dispatch_ms",
                 "completed_ms", "timing_start_ms", "timing_schema", "first_token_ms", "first_reasoning_ms",

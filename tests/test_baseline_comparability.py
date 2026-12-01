@@ -1,8 +1,11 @@
 """Machine-readable comparability preserves the existing human explanations."""
 
+import json
+
 import pytest
 
 from giraffe import states
+from giraffe.models import RunReport
 from giraffe.reporting import compare_baseline
 from tests.test_reporting import make_report
 
@@ -14,6 +17,95 @@ def test_identical_runs_are_comparable():
     target = compared.baseline["targets"][0]
     assert target["comparability"] == "comparable"
     assert target["reasons"] == target["reason_details"] == []
+
+
+@pytest.mark.parametrize("baseline_version", [None, 1, 2])
+@pytest.mark.parametrize("current_version", [None, 1, 2])
+def test_comparison_requires_both_sides_on_current_outcome_counting(current_version, baseline_version):
+    current = make_report()
+    current.manifest.pop("outcome_counting_version", None)
+    previous = current.model_copy(deep=True)
+    for run, version in ((current, current_version), (previous, baseline_version)):
+        if version is not None:
+            run.manifest["outcome_counting_version"] = version
+    result = compare_baseline(current, previous)
+    target = result.baseline["targets"][0]
+    details = [{key: detail[key] for key in ("code", "text", "side") if key in detail}
+               for detail in target["reason_details"]
+               if detail["code"] in {"outcome_counting_differs", "outcome_counting_outdated"}]
+    current_ok = current_version == states.OUTCOME_COUNTING_VERSION
+    baseline_ok = baseline_version == states.OUTCOME_COUNTING_VERSION
+    if current_ok and baseline_ok:
+        expected = []
+    elif current_ok:
+        expected = [{"code": "outcome_counting_differs", "side": "baseline",
+                     "text": "Request outcome counting rules differ; rerun the baseline."}]
+    elif baseline_ok:
+        expected = [{"code": "outcome_counting_differs", "side": "current",
+                     "text": "Request outcome counting rules differ; rerun the current run."}]
+    else:
+        # Equal old versions (absent == 1) are still not comparable.
+        expected = [{"code": "outcome_counting_outdated",
+                     "text": "Both reports use older request outcome counting rules; rerun both runs."}]
+    assert details == expected
+    verdict = "comparable" if not expected else "not_comparable"
+    assert result.baseline["comparability"] == target["comparability"] == verdict
+
+
+def test_older_counting_pair_with_different_retention_is_not_comparable():
+    """Two reports saved by main (counting v1, schema 6): identical results, retention all vs none.
+
+    Each has 20 valid tool-call replies and 20 replies that hit the output limit
+    after reasoning, with no answer, no call and no reasoning-token count. Removing
+    the response body under `retention: none` removed the only budget evidence.
+    """
+    from giraffe.client import NO_ANSWER_ERROR
+    from giraffe.models import RequestRecord
+
+    def saved(run_id, retained):
+        report = make_report(run_id, count=40)
+        stop = {"status": "failed", "valid": False, "finish_reason": "length", "output": "",
+                "error": NO_ANSWER_ERROR, "reasoning_tokens": None, "score": None,
+                "reasoning": "thinking" if retained else ""}
+        for index in range(20, 40):
+            data = {**report.requests[index].model_dump(mode="json"), **stop}
+            data.pop("reasoning_stripped", None)  # main never wrote this key
+            data.pop("outcome", None)
+            report.requests[index] = RequestRecord.model_validate(data)
+        # Load the file as main wrote it: schema 6 with no counting-version key.
+        data = json.loads(report.model_dump_json())
+        data["manifest"].pop("outcome_counting_version", None)
+        for item in data["requests"]:
+            item.pop("outcome", None)
+        return RunReport.model_validate(data)
+
+    assert saved("x", True).schema_version == "6"
+    assert saved("x", True).manifest["outcome_counting_version"] == 1
+    result = compare_baseline(saved("current", False), saved("baseline", True))
+    target = result.baseline["targets"][0]
+    assert result.baseline["comparability"] == target["comparability"] == "not_comparable"
+    assert [detail["code"] for detail in target["reason_details"]] == ["outcome_counting_outdated"]
+    assert target["reasons"] == ["Both reports use older request outcome counting rules; rerun both runs."]
+    assert result.overall != "fail"
+    assert not any(row.get("status") == "fail" for row in target.get("comparisons", []))
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_access_only_comparison_retains_outcome_counting_reason():
+    from giraffe.models import CheckResult
+    from tests.test_gateway_access import config
+    from tests.test_web import report
+
+    current = report(config())
+    current.checks = [CheckResult(id="gateway_access", target="proxy", title="Access", status="pass", summary="Observed")]
+    current.manifest.update(gateway_access_workload_version=1, outcome_counting_version=2)
+    previous = current.model_copy(deep=True)
+    del previous.manifest["outcome_counting_version"]
+    result = compare_baseline(current, previous)
+    target = result.baseline["targets"][0]
+    assert target["reasons"] == ["Request outcome counting rules differ; rerun the baseline."]
+    assert target["reason_details"][0]["code"] == "outcome_counting_differs"
+    assert target["comparability"] == result.baseline["comparability"] == "not_comparable"
 
 
 @pytest.mark.parametrize("codes,expected", [
@@ -617,3 +709,13 @@ def test_fairness_confirmed_difference_beats_missing_exposure(changes, code, sid
     assert detail["code"] == code
     assert detail.get("side") == side
     assert target["comparability"] == states.BASELINE_REASON_CODES[code]
+
+
+def test_counting_version_is_declared_by_the_code_that_counted():
+    built = make_report()
+    assert built.manifest["outcome_counting_version"] == states.OUTCOME_COUNTING_VERSION
+    reloaded = RunReport.model_validate_json(built.model_dump_json())
+    assert reloaded.manifest["outcome_counting_version"] == states.OUTCOME_COUNTING_VERSION
+    data = json.loads(built.model_dump_json())
+    del data["manifest"]["outcome_counting_version"]
+    assert RunReport.model_validate(data).manifest["outcome_counting_version"] == 1

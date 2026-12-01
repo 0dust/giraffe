@@ -76,7 +76,7 @@ def test_v3_recovery_budget_is_inconclusive_not_error(scenario):
     r.valid, r.error, r.finish_reason, r.output, r.reasoning = False, REASONING_BUDGET_ERROR, "length", "", "thinking"
     result = next(c for c in runner._checks(run, run.config.targets[0]) if c.id == "recovery")
     assert result.status == "inconclusive" and "reasoning exhausted the output budget" in result.summary.lower()
-    assert result.metrics["sustained_error_rate"] == 0
+    assert result.metrics["sustained_error_rate"] == (None if scenario == "sustained" else 0)
     assert result.metrics["baseline_non_timeout_error_rate"] in (None, 0)
 
 
@@ -187,7 +187,9 @@ async def test_v5_generation_distinguishes_split_delimiters_and_literal_text(
 
 @pytest.mark.parametrize("shape", ["completed", "failed"])
 @pytest.mark.parametrize("evidence", ["none", "separate", "inline", "tokens"])
-def test_v6_budget_classifier_requires_reasoning(shape, evidence):
+def test_v6_budget_classifier_evidence(shape, evidence):
+    # The client writes the completed budget diagnostic only after seeing reasoning,
+    # so that diagnostic is the evidence (retention may have cleared the reasoning).
     r = record(valid=False, status=shape, finish_reason="length", output=" \n",
         error=REASONING_BUDGET_ERROR if shape == "completed" else "response contained no useful answer output")
     if evidence == "separate":
@@ -196,10 +198,11 @@ def test_v6_budget_classifier_requires_reasoning(shape, evidence):
         r.output = "<think>thinking"
     elif evidence == "tokens":
         r.reasoning_tokens = 1
-    assert reasoning_budget(r) == (evidence != "none")
+    expected = shape == "completed" or evidence != "none"
+    assert reasoning_budget(r) == expected
     stats = runner._stats([r])
-    assert stats["reasoning_budget_exhausted"] == int(evidence != "none")
-    assert stats["failed"] == int(evidence == "none")
+    assert stats["reasoning_budget_exhausted"] == int(expected)
+    assert stats["failed"] == int(not expected)
 
 
 @pytest.mark.parametrize("text", ["", " \n", "\t"])
