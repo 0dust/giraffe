@@ -125,10 +125,14 @@ def parser() -> argparse.ArgumentParser:
     validate.add_argument("--output-format", choices=["text", "json"], default="text")
     validate.add_argument("--show-config", action="store_true", help="Print the normalized configuration in text mode")
     validate.add_argument("--runs-dir", type=Path, help="Use recent run observations from this directory")
+    validate.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                          help="Check a local request-pack JSON together with the configuration, as run --request-pack would")
     preview = commands.add_parser("preview", help="Preview a draft configuration without traffic")
     preview.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
     preview.add_argument("--output-format", choices=["text", "json"], default="json")
     preview.add_argument("--runs-dir", type=Path, help="Use recent run observations from this directory")
+    preview.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                         help="Check a local request-pack JSON together with the configuration, as run --request-pack would")
     importer = commands.add_parser("import-dataset", help="Preview CSV or JSON dataset import as JSON without traffic")
     importer.add_argument("--file", required=True, type=Path)
     importer.add_argument("--input-field")
@@ -423,6 +427,20 @@ def from_overrides(command: argparse.ArgumentParser) -> list[str]:
             if action.dest in OVERRIDE_DESTINATIONS and action.option_strings and action.help != argparse.SUPPRESS]
 
 
+
+def embed_request_pack_file(values: dict, path: str) -> None:
+    """Embed a local request-pack file into config values, as `run --request-pack` does."""
+    if values.get("request_pack") is not None:
+        raise ValueError("Do not combine an inline request_pack with --request-pack")
+    if values.get("custom_fixtures"):
+        raise ValueError("request_pack cannot be combined with custom_fixtures")
+    if "://" in path:
+        raise ValueError("--request-pack requires a local JSON file path")
+    from giraffe.request_pack import load_request_pack
+
+    values["request_pack"] = load_request_pack(path).model_dump(mode="json")
+    values["request_source"] = "request_pack"
+
 def configuration(args: argparse.Namespace, *, saved: dict | None = None,
                   opened: dict[str, Path] | None = None) -> RunConfig:
     """The RunConfig for parsed run arguments.
@@ -501,16 +519,7 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
             limits[name] = value
     values["limits"] = limits
     if args.request_pack_file is not None:
-        if values.get("request_pack") is not None:
-            raise ValueError("Do not combine an inline request_pack with --request-pack")
-        if values.get("custom_fixtures"):
-            raise ValueError("request_pack cannot be combined with custom_fixtures")
-        if "://" in args.request_pack_file:
-            raise ValueError("--request-pack requires a local JSON file path")
-        from giraffe.request_pack import load_request_pack
-
-        values["request_pack"] = load_request_pack(args.request_pack_file).model_dump(mode="json")
-        values["request_source"] = "request_pack"
+        embed_request_pack_file(values, args.request_pack_file)
     if args.command == "cold-start":
         values["restart_target"] = args.restart
     if getattr(args, "deployment_file", None):
