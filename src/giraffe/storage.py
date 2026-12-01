@@ -691,14 +691,20 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             return meta, {}, ()  # no change until it can be read
     if isinstance(report, ForeignReport):
         return meta, {}, ()  # a complete report from another schema is never derived from
-    try:
+    # Lazy, in precedence order (F14): a lower-precedence file is read only when every
+    # higher one is absent or invalid, so its transient error never blocks their decision.
+    journal = False
+    summary = None
+    if report is None:
         try:
-            summary = read_json_object(directory / "summary.json") or None
-        except (FileNotFoundError, NotADirectoryError, ValueError):
-            summary = None  # absent, or not a usable summary
-        journal = journal_intact(directory)
-    except OSError:
-        return meta, {}, ()  # unreadable now (transient): no change until it can be read
+            journal = journal_intact(directory)
+            if not journal:
+                try:
+                    summary = read_json_object(directory / "summary.json") or None
+                except (FileNotFoundError, NotADirectoryError, ValueError):
+                    pass  # absent, or not a usable summary
+        except OSError:
+            return meta, {}, ()  # unreadable now (transient): no change until it can be read
     # An html_export warning is resolved only by the run's own Giraffe page: any other file at
     # report.html (kept, never replaced) leaves the warning true.
     html = False
