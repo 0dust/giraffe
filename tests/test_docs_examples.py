@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = sorted((ROOT / 'examples').iterdir())
 README = (ROOT / 'README.md').read_text()
 RUNNING = (ROOT / 'docs' / 'running.md').read_text()
-DOCUMENTS = [README, RUNNING, *((ROOT / 'docs' / name).read_text()
+CHECKS_DOC = (ROOT / 'docs' / 'checks.md').read_text()
+DOCUMENTS = [README, RUNNING, CHECKS_DOC, *((ROOT / 'docs' / name).read_text()
                                for name in ('workloads.md', 'resources.md', 'offline.md'))]
 
 
@@ -58,22 +59,21 @@ def test_examples_validate_and_preview_without_traffic(path, monkeypatch, capsys
 
 
 
-def test_readme_quickstart_uses_shared_defaults_and_model_discovery():
-    install = README.split('### 1. Install\n', 1)[1].split('\n### ', 1)[0]
-    assert 'git clone' not in install
-    assert 'python3 -m venv .venv' in install
-    assert 'source .venv/bin/activate' in install
-    assert 'python -m pip install "giraffe-llm==0.1.0a2"' in install
-    block = README.split('### 2. Start your run\n', 1)[1].split('\n### ', 1)[0]
-    command = next(line for line in block.splitlines() if line.startswith('giraffe run '))
+def test_quickstart_uses_shared_defaults_and_model_discovery():
+    quickstart = README.split('## Quick start\n', 1)[1].split('\n## ', 1)[0]
+    assert 'git clone' not in quickstart
+    assert 'python3 -m venv .venv' in quickstart and 'source .venv/bin/activate' in quickstart
+    assert 'python -m pip install "giraffe-llm==0.1.0a2"' in quickstart
+    command = next(line for line in quickstart.splitlines() if line.startswith('giraffe run '))
     assert command == 'giraffe run --url http://127.0.0.1:11434/v1'
     args = parser().parse_args(shlex.split(command)[1:])
     assert args.model is None
     assert args.checks is None
-    assert ', '.join(DEFAULT_CHECKS) in block
-    assert 'auto-detected when only one is served' in block
-    assert '--model MODEL_ID' in block
-    assert '10,000 ms' in block and '--first-output-ms' in block
+    start = RUNNING.split('## Start your run\n', 1)[1].split('\n## ', 1)[0]
+    assert ', '.join(DEFAULT_CHECKS) in start
+    assert 'auto-detected when only one is served' in start
+    assert '--model MODEL_ID' in start
+    assert '10,000 ms' in start and '--first-output-ms' in start
 
 
 def test_docs_use_current_flags_and_describe_output_controls():
@@ -83,8 +83,8 @@ def test_docs_use_current_flags_and_describe_output_controls():
         for block in re.findall(r'```sh\n(.*?)```', document, re.DOTALL):
             assert '--concurrency' not in block
     assert '`--concurrency` still sets both and prints a migration note' in RUNNING
-    assert '--output-format json' in README and '--json' in README
-    assert '--structured-output' in README and '--verbose' in README
+    assert '--output-format json' in CHECKS_DOC and '--json' in CHECKS_DOC
+    assert '--structured-output' in CHECKS_DOC and '--verbose' in CHECKS_DOC
 
 
 @pytest.mark.parametrize('command', ['run', 'cold-start'])
@@ -130,9 +130,8 @@ def test_documented_shell_commands_use_supported_cli_flags(command):
     parser().parse_args(args)
 
 
-def test_readme_catalog_matches_available_checks():
-    section = README.split('## Tests\n', 1)[1].split('\n## ', 1)[0]
-    rows = re.findall(r'^\| ([^|]+) · `([a-z_]+)` \|', section, re.MULTILINE)
+def test_checks_catalog_matches_available_checks():
+    rows = re.findall(r'^\| ([^|]+) · `([a-z_]+)` \|', CHECKS_DOC, re.MULTILINE)
     assert len(rows) == len(CHECK_NAMES)
     assert {check_id: title.strip() for title, check_id in rows} == CHECK_NAMES
 
