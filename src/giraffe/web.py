@@ -2362,7 +2362,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         for check in report.get("checks", []):
             counts[check["status"]] += 1
         request_counts = detail["progress"].get("request_counts")
-        return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "recovery", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
+        return {key: detail[key] for key in ("id", "state", "activity", "terminal", "recoverable", "recovery", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
                                              "started_at", "finished_at", "bytes", "kept")} | {
             "run_id": report.get("run_id"), "overall": report.get("overall"),
             "targets": _targets(detail["config"]), "check_counts": counts,
@@ -2931,7 +2931,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 # One unreadable run must not hide the rest of History.
                 rows.append(dict.fromkeys(("run_id", "overall", "abort_reason", "stop_kind", "progress",
                                            "baseline_id", "started_at", "finished_at", "bytes"))
-                            | {"id": directory.name, "state": states.RUN_ERROR, "terminal": True,
+                            | {"id": directory.name, "state": states.RUN_ERROR, "activity": None, "terminal": True,
                                "recoverable": False, "recovery": dict(NO_RECOVERY),
                                "error": "Saved run files are unreadable.",
                                "kept": (directory / ".keep").exists(), "targets": [],
@@ -3099,7 +3099,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     if detail["state"] in states.RUN_IN_PROGRESS_STATES:
                         return {"seq": detail["seq"], "reset": detail["journal_reset"], "idle": detail["journal_idle"],
                                 "events": [], "records": detail["live_requests"], "checks": [], "state": detail["state"],
-                                "terminal": detail["terminal"], "recoverable": detail["recoverable"],
+                                "activity": detail["activity"], "terminal": detail["terminal"], "recoverable": detail["recoverable"],
                                 "recovery": detail["recovery"], "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                                 "scale_down_control": detail.get("scale_down_control"),
                                 "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
@@ -3107,7 +3107,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                 "live_request_count": detail["live_request_count"]}
                 return {"seq": detail["seq"], "reset": True, "events": [], "records": [], "checks": [],
                         "state": detail["state"], "error": detail.get("error"),
-                        "terminal": detail["terminal"], "recoverable": detail["recoverable"],
+                        "activity": detail["activity"], "terminal": detail["terminal"], "recoverable": detail["recoverable"],
                         "recovery": detail["recovery"], "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                         "scale_down_control": detail.get("scale_down_control"),
                         "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
@@ -3181,6 +3181,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 checks[key] = feed.get("conditions", {}).get(key, event)
         return {"seq": seq, "reset": reset, "events": events, "records": list(records.values()),
                 "checks": list(checks.values()), "state": pair[0] if pair else feed["state"],
+                "activity": detail["activity"] if pair else None,
                 "terminal": (pair[0] if pair else feed["state"]) in states.RUN_TERMINAL_STATES,
                 "recovery": recovery, "recoverable": recovery["state"] in states.RECOVERY_ACTIVE_STATES,
                 "progress": run_wire.progress_snapshot(feed), "live_request_count": feed["live_request_count"],

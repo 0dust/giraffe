@@ -1,5 +1,5 @@
 import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
-import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runOutcome, answerChecks} from './run-view.mjs';
+import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
 
 
 // A live run never moves backwards: stopping does not return to running/queued, and a terminal run does not become active again.
@@ -275,17 +275,22 @@ function reconcileRunDetail(detail){
     return detail;
   }finally{if(handoff){entry.reads.delete(read);entry.readers--;retireRunWrites(id,entry);}}
 }
-async function refreshRuns() {
+let listedDirectoryIds=new Set();
+async function refreshRuns({includeStorage=true}={}) {
+  const diskRowsAtStart=state.storage?.runs || [];
   const start=++runWriteClock;runListReads.add(start);
   let runs;
-  try{[runs]=await Promise.allSettled([api('/api/runs'),refreshStorage()]);
+  try{[runs]=await Promise.allSettled([api('/api/runs'),includeStorage&&refreshStorage()]);
     if(runs.status==='fulfilled')for(const row of runs.value.runs||[]){
       const entry=runWrites.get(row.id),keep=entry?.keep;
       if(keep&&keep.at>start)row.kept=entry.detailStart>keep.at?entry.detailKept:keep.value;
     }
   }finally{runListReads.delete(start);for(const [id,entry] of runWrites)retireRunWrites(id,entry);}
   if(runs.status==='rejected')throw runs.reason;
-  const data=runs.value;state.runs=data.runs || [];state.diskActive=data.disk_active_id || null;setActive(data.active_run_id);$('#run-count').textContent=state.runs.length || '';renderRailRuns();return data;
+  const data=runs.value;state.runs=data.runs || [];
+  // A storage scan may see a folder that History omits, or one created after this list read began.
+  listedDirectoryIds=new Set([...diskRowsAtStart,...state.runs].map(row=>row.id));
+  state.diskActive=data.disk_active_id || null;setActive(data.active_run_id);$('#run-count').textContent=state.runs.length || '';renderRailRuns();return data;
 }
 async function runEvents(id, after=0) {
   const controller=typeof AbortController==='function'?new AbortController():null;
@@ -298,6 +303,7 @@ function mergeRunEvents(detail, delta) {
   const events=delta.events || [],keys=['state','progress','live_request_count','live_request_summary','live_preparations','timeout_warnings','phases','error','abort_reason','scale_down_control'];
   for(const event of events)for(const key of keys)if(Object.hasOwn(event,key))detail[key]=event[key];
   for(const key of keys)if(Object.hasOwn(delta,key))detail[key]=delta[key];
+  detail.activity=delta.activity ?? null;
   detail.seq=delta.seq;
   detail.events=[...(detail.events || []),...events].slice(-100);
   const records=new Map((detail.live_requests || []).map(record=>[record.slot,record]));
@@ -327,7 +333,9 @@ function renderRailRuns() {
   const current=location.hash.startsWith('#runs/')?decodeURIComponent(location.hash.slice(6).split('/')[0]):null;
   section.hidden=!state.runs.length;
   patchHTML(list,state.runs.slice(0,6).map(saved=>{
-    const run=state.detail?.id===saved.id&&!activeState(state.detail)?{...saved,state:state.detail.state,overall:state.detail.report?.overall || saved.overall}:saved;
+    const detail=state.detail?.id===saved.id?state.detail:null;
+    const useDetail=detail&&(!activeState(detail)||(current===saved.id&&state.reportRouteActive&&detail.stoppable===false));
+    const run=useDetail?{...saved,state:detail.state,activity:detail.activity,overall:detail.report?.overall || saved.overall}:saved;
     const model=(run.targets || []).map(t=>t.model).filter(Boolean).join(', ') || 'Unknown model',outcome=runOutcome(run);
     return `<li data-live-key="${escape(run.id)}"><a href="${linkRun(run.id)}" class="${run.id===current?'current':''}" ${run.id===current?'aria-current="page"':''} title="${escape(model)} · ${escape(statusLabels[outcome] || outcome)}"><span class="status-spot ${escape(outcome)}" aria-hidden="true">${statusIcons[outcome] || '?'}</span><span class="rail-run-model">${escape(model)}<small>${escape(statusLabels[outcome] || outcome)} · ${escape(relativeTime(run.started_at))} · ${escape(run.started_at?new Date(run.started_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):run.id)}</small></span></a></li>`;
   }).join(''));
@@ -408,9 +416,15 @@ async function route() {
 }
 async function pollRuns(version) {
   try {
-    const active=state.active;
-    if(state.active)await Promise.all([pollRunStatus(version,{schedule:false}),refreshStorage()]);else await refreshRuns();if(version!==state.routeVersion)return;
-    if(!active)connectionError();renderRunsIfChanged();
+    const watchingWebRun=state.active&&!state.diskActive;
+    if(watchingWebRun){
+      await Promise.all([pollRunStatus(version,{schedule:false}),refreshStorage()]);
+      if(version!==state.routeVersion)return;
+      if(state.storage?.runs?.some(row=>!listedDirectoryIds.has(row.id)))await refreshRuns({includeStorage:false});
+    }else await refreshRuns();
+    if(version!==state.routeVersion)return;
+    if(!watchingWebRun)connectionError();
+    renderRunsIfChanged();
   }catch(error){if(version===state.routeVersion)connectionError(error.message+' Your saved runs have not changed.');}
   if(version===state.routeVersion)schedulePoll(pollRuns,version,3000);
 }
@@ -550,7 +564,7 @@ function renderRuns() {
     return;
   }
   const runs=filteredRuns();
-  $('#main').innerHTML=`<div class="page-heading"><h1>Runs</h1><a class="button primary" href="#new">${icon('plus')} New run</a></div>${storageLine()}${cleanupResultNotice()}${renderOutcomeStrip()}<div class="history-chips" aria-label="Filter runs">${['all','pass','fail','inconclusive','blocked','skipped','active','stopped',RUN.INTERRUPTED,RUN.ERROR].filter(status=>status==='all'||status===state.filter||state.runs.some(r=>(activeState(r)?'active':runOutcome(r))===status)).map(status=>`<button class="filter-chip" data-run-filter="${status}" aria-pressed="${state.filter===status}">${status==='all'?'All runs':status==='active'?'Running':statusLabels[status]}</button>`).join('')}</div>
+  $('#main').innerHTML=`<div class="page-heading"><h1>Runs</h1><a class="button primary" href="#new">${icon('plus')} New run</a></div>${storageLine()}${cleanupResultNotice()}${renderOutcomeStrip()}<div class="history-chips" aria-label="Filter runs">${['all','pass','fail','inconclusive','blocked','skipped','active','stopped',RUN.INTERRUPTED,RUN.ERROR].filter(status=>status==='all'||status===state.filter||state.runs.some(r=>(activeState(r)?'active':runOutcome(r))===status)).map(status=>`<button class="filter-chip" data-run-filter="${status}" aria-pressed="${state.filter===status}">${status==='all'?'All runs':status==='active'?'Active':statusLabels[status]}</button>`).join('')}</div>
   <div class="history-layout history-focused"><section class="panel"><div class="section-heading"><div class="history-tools"><label class="history-search"><span class="sr-only">Search runs</span><input id="run-search" type="search" placeholder="Search runs" value="${escape(state.historySearch)}" autocomplete="off"></label><div class="filter-group"><label class="sr-only" for="run-filter">Filter run status</label><select id="run-filter" aria-label="Filter run status"><option value="all">All outcomes</option><option value="fail">Failed</option><option value="pass">Passed</option><option value="inconclusive">Inconclusive</option><option value="blocked">Blocked</option><option value="skipped">Not run</option><option value="active">Active</option><option value="stopped">Stopped</option><option value="interrupted">Interrupted</option><option value="error">Runner error</option></select></div></div></div>
   ${runs.length?`<div class="history-table"><table aria-label="Saved endpoint runs"><thead><tr><th>Model</th><th>Outcome</th><th>Started</th><th><span class="sr-only">Open run</span></th></tr></thead><tbody>${runs.map(r=>{
     const targets=r.targets || [],model=targets.map(t=>t.model).filter(Boolean).join(', ') || 'Unknown model';
@@ -2963,7 +2977,7 @@ function renderDetail() {
     if(state.liveRendered===d.id){const dialog=$('#request-dialog');if(dialog?.open){dialog.close();dialog.innerHTML='';}state.liveRendered=null;}
   }
   if(activeState(d)&&d.stoppable!==false&&state.active!==d.id)setActive(d.id);else if(state.active===d.id&&!activeState(d))setActive(null);else updateTitle();
-  if(activeState(d)){renderLive();return;}
+  if(activeState(d)){if(d.stoppable===false)renderRailRuns();renderLive();return;}
   const report=d.report;
   if(!report){
     const hadTestDialog=$('#test-dialog')?.open;if(hadTestDialog)closeConditionDialog({reveal:false});
@@ -2974,7 +2988,11 @@ function renderDetail() {
 }
 function newActiveNotice() {
   if(state.active)return `<strong>A run is already active.</strong> <a href="${linkRun(state.active)}">Inspect or stop it</a> before starting another.`;
-  if(state.diskActive)return `<strong>Running from the CLI.</strong> <a href="${linkRun(state.diskActive)}">View the run</a>. You can start a web run.`;
+  if(state.diskActive){
+    const run=state.runs.find(row=>row.id===state.diskActive);
+    const title=statusLabels[runActivity(run)] || 'Running from the CLI';
+    return `<strong>${title}.</strong> <a href="${linkRun(state.diskActive)}">View the CLI run</a>. You can start a web run.`;
+  }
   return '';
 }
 
@@ -2994,14 +3012,17 @@ function renderLive() {
   const judgeDone=progress.judge_calls_completed || 0,judgeTotal=progress.judge_calls_total || 0;
   const planned=plannedRequests(d),confirmation=state.stopConfirmation?.id===d.id&&Date.now()<state.stopConfirmation.until;
   const stopReasons=liveStopReasons(d),liveError=state.liveError?.id===d.id?state.liveError.message:'';
+  const activity=runActivity(d);
   const title=d.stoppable===false?'Running from the CLI':judging?'Evaluating answers':d.state===RUN.QUEUED?'Preparing run':'Running';
   const description=judging?'Target traffic finished. Evaluating generated answers against golden answers; target measurements are frozen.':'One spot per test. Select a spot for its requests and results.';
   const bounds=judging?[['Evaluator concurrency',c.judging?.concurrency],['Evaluation duration',elapsed(c.judging?.max_duration_seconds)],['Judge deadline',elapsed(c.judging?.request_timeout_seconds)],['Judge output cap',`${c.judging?.max_output_tokens} tokens`]]:[['Simultaneous limit',c.concurrency??'Not set'],['Maximum requests',c.max_requests??'Not set'],['Maximum duration',c.max_duration_seconds==null?'Not set':elapsed(c.max_duration_seconds)],['Request timeout',elapsed(c.request_timeout_seconds)],['Maximum output tokens',`${c.max_output_tokens} tokens`]];
-  patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">Live run <span class="mono">${escape(d.id)}</span></div><h1>${p.phase==='saving_partial_report'?'Saving partial report…':stopping?'Stopping your check':title}</h1><p>${stopping?'Stopping further work and saving the evidence collected so far.':description}</p><p class="live-progress">${judging?`Evaluation calls · ${number(judgeDone)} of ${number(judgeTotal)}`:`${counts?(planned==null?`${number(counts.budget_counted)} requests counted`:`${number(counts.budget_counted)} of ~${number(planned)} planned requests`):`${planned==null?'':`~${number(planned)} planned requests · `}Request counts unavailable`} · ${elapsed(secs)} · limit ${c.max_requests==null?'not set':number(c.max_requests)}${counts?.budget_exempt?` · ${number(counts.budget_exempt)} exempt`:''}`}</p></div>${d.stoppable===false?'':`<button class="button danger" data-action="stop" aria-label="${confirmation?'Confirm stop run':'Stop run'}" ${stopping||stopPending?'disabled':''}>${icon('stop')}${stopping||stopPending?'Stopping…':confirmation?'Confirm stop':'Stop run'}</button>`}</div>
-  ${renderReportToolbar()}${renderPerformance()}<section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${runViewState.reportView.tab==='results'?'':'hidden'}><section class="panel check-verdict-summary"><h2>Checks & evidence</h2><p>Checks are still running. Finished requests are not a passing check verdict.</p></section>
-  ${d.live_request_summary?.evicted?`<p class="hint live-eviction-summary">${number(d.live_request_summary.evicted)} earlier requests outside the live window · ${Object.entries(d.live_request_summary.statuses||{}).map(([status,count])=>`${number(count)} ${escape(human(status))}`).join(' · ')}</p>`:''}${stopReasons.length?`<section class="notice warning live-stop-reason" role="status"><strong>Run stop reason</strong><ul>${stopReasons.map(reason=>`<li>${escape(reason)}</li>`).join('')}</ul></section>`:''}${renderScaleDownControl(d)}${renderTests(d.live_requests || [],{conditions:d.live_conditions || [],live:true})}${renderLiveLoadResults(d)}<div class="live-layout"><div><section class="panel live-state">${badge(d.state)}<h2>${judging?escape(testLabel({...progress,scenario:'judging'})):escape(progress.scenario?scenarioLabel(progress):human(progress.event || 'Preparing requests'))}</h2><p class="live-phase">${escape(progress.target || (c.targets || []).map(t=>t.name).join(', '))} · ${escape((c.targets || []).map(t=>t.model).join(', '))}</p>
+  const activityDescription=activity==='suspended'?'Resume the CLI process from its terminal to continue.':
+    activity==='no_recent_activity'?'Check the CLI terminal for progress.':null;
+  patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">Live run <span class="mono">${escape(d.id)}</span></div><h1>${activity?statusLabels[activity]:p.phase==='saving_partial_report'?'Saving partial report…':stopping?'Stopping your check':title}</h1><p>${activityDescription || (stopping?'Stopping further work and saving the evidence collected so far.':description)}</p><p class="live-progress">${judging?`Evaluation calls · ${number(judgeDone)} of ${number(judgeTotal)}`:`${counts?(planned==null?`${number(counts.budget_counted)} requests counted`:`${number(counts.budget_counted)} of ~${number(planned)} planned requests`):`${planned==null?'':`~${number(planned)} planned requests · `}Request counts unavailable`} · ${elapsed(secs)} · limit ${c.max_requests==null?'not set':number(c.max_requests)}${counts?.budget_exempt?` · ${number(counts.budget_exempt)} exempt`:''}`}</p></div>${d.stoppable===false?'':`<button class="button danger" data-action="stop" aria-label="${confirmation?'Confirm stop run':'Stop run'}" ${stopping||stopPending?'disabled':''}>${icon('stop')}${stopping||stopPending?'Stopping…':confirmation?'Confirm stop':'Stop run'}</button>`}</div>
+  ${renderReportToolbar()}${renderPerformance()}<section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${runViewState.reportView.tab==='results'?'':'hidden'}><section class="panel check-verdict-summary"><h2>Checks & evidence</h2><p>${activity?'Checks have no final verdict yet.':'Checks are still running. Finished requests are not a passing check verdict.'}</p></section>
+  ${d.live_request_summary?.evicted?`<p class="hint live-eviction-summary">${number(d.live_request_summary.evicted)} earlier requests outside the live window · ${Object.entries(d.live_request_summary.statuses||{}).map(([status,count])=>`${number(count)} ${escape(human(status))}`).join(' · ')}</p>`:''}${stopReasons.length?`<section class="notice warning live-stop-reason" role="status"><strong>Run stop reason</strong><ul>${stopReasons.map(reason=>`<li>${escape(reason)}</li>`).join('')}</ul></section>`:''}${renderScaleDownControl(d)}${renderTests(d.live_requests || [],{conditions:d.live_conditions || [],live:true})}${renderLiveLoadResults(d)}<div class="live-layout"><div><section class="panel live-state">${badge(activity || d.state)}<h2>${judging?escape(testLabel({...progress,scenario:'judging'})):escape(progress.scenario?scenarioLabel(progress):human(progress.event || (activity?'No phase recorded':'Preparing requests')))}</h2><p class="live-phase">${escape(progress.target || (c.targets || []).map(t=>t.name).join(', '))} · ${escape((c.targets || []).map(t=>t.model).join(', '))}</p>
 </section>
-  <details class="panel live-activity"><summary>Activity · last 5 events</summary><div class="event-list">${[...events].reverse().slice(0,5).map(e=>`<div class="event-row"><span class="time">${elapsed(e.elapsed_seconds)}</span><span>${escape(({request_started:'Request sent',request_completed:'Response received',timeout_warning:'Requests timing out',run_started:'Run started',run_stopping:'Stopping run',run_completed:'Run complete',judging_started:'Answer evaluation started',judging_progress:'Evaluating answers'})[e.event] || human(e.event || 'Progress'))}${e.scenario?` · ${escape(scenarioLabel(e))}`:''}</span></div>`).join('')||'<p class="hint">Preparing the first requests…</p>'}</div></details></div>
+  <details class="panel live-activity"><summary>Activity · last 5 events</summary><div class="event-list">${[...events].reverse().slice(0,5).map(e=>`<div class="event-row"><span class="time">${elapsed(e.elapsed_seconds)}</span><span>${escape(({request_started:'Request sent',request_completed:'Response received',timeout_warning:'Requests timing out',run_started:'Run started',run_stopping:'Stopping run',run_completed:'Run complete',judging_started:'Answer evaluation started',judging_progress:'Evaluating answers'})[e.event] || human(e.event || 'Progress'))}${e.scenario?` · ${escape(scenarioLabel(e))}`:''}</span></div>`).join('')||'<p class="hint">No events recorded yet.</p>'}</div></details></div>
   <aside class="panel run-preview">${renderPhases(d.phases || events)}<h3>${judging?'Evaluation limits':'Limits'}</h3>${judging?'<p>Separate limits apply to the configured judges.</p>':''}<dl class="bound-list">${bounds.map(([k,v])=>`<div><dt>${escape(k)}</dt><dd>${escape(v)}</dd></div>`).join('')}</dl><hr><p class="hint">${judging?'Incomplete panels, evaluation failures and ties leave answers unscored.':'Finished requests include responses, failures, timeouts and cancellations. Scheduled requests can also use budget without being sent to the endpoint.'}</p></aside></div><div id="live-error" class="error-message" role="alert" ${liveError?'':'hidden'}>${escape(liveError)}</div>${renderAllRequests(d.live_requests || [],{budget:c.max_requests,live:true,requestCounts:counts})}${renderDiagnostics(d.report,d)}</section>`,{landing:true});
   syncAllRequestsFilter();
   const dialog=$('#request-dialog'),status=dialog?.open?$('.live-request-status',dialog):null,record=status&&(d.live_requests || []).find(r=>String(r.slot)===status.dataset.statusSlot);

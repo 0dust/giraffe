@@ -24,7 +24,7 @@ from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.storage import (NO_RECOVERY, run_recovery as storage_run_recovery, ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
-                             report_facts, run_size)
+                             report_facts, run_activity, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
 COMPACT_REQUEST_FIELDS = frozenset({
@@ -37,7 +37,7 @@ COMPACT_REQUEST_FIELDS = frozenset({
     "load_point", "workload"})
 # Run metadata written after report.json is final (cleanup, keep, size, memory of
 # the export itself, warnings about later files). A stable detail leaves it out.
-VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup")
+VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup", "activity")
 
 
 def _read_object(path: Path) -> dict:
@@ -331,7 +331,9 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                        recovery(directory, recovery_meta,
                                 report_available=True if report_content and not listing
                                 and (persisted is not None or unsupported) else None))
-    detail = {"id": identifier, "state": state,
+    activity = (run_activity(directory, meta)
+                if directory is not None and not stable and not live and state in states.RUN_OWNED_STATES else None)
+    detail = {"id": identifier, "state": state, "activity": activity,
             **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                if journal_after is not None else {}),
             "timeout_warnings": timeout_warnings,

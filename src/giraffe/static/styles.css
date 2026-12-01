@@ -281,8 +281,8 @@ main > *:not(.hero-coat) { position: relative; z-index: 1; }
 :is(.status, .status-spot).timeout { --s: var(--fail); }
 :is(.status, .status-spot, .legend-dot, .outcome-segment, .history-row, .summary-item, .check-item, .verdict-word, .result-heading).error { --s: var(--fail); }
 :is(.status, .status-spot, .legend-dot, .outcome-segment, .history-row, .summary-item, .check-item, .verdict-word, .result-heading).blocked { --s: var(--blocked); }
-:is(.status, .status-spot, .legend-dot, .outcome-segment, .history-row, .summary-item, .check-item, .verdict-word, .result-heading).interrupted { --s: var(--blocked); }
-:is(.status, .status-spot, .legend-dot, .outcome-segment, .history-row, .summary-item, .check-item, .verdict-word, .result-heading).inconclusive { --s: var(--unknown); }
+:is(.status, .status-spot, .legend-dot, .outcome-segment, .history-row, .summary-item, .check-item, .verdict-word, .result-heading):is(.interrupted, .suspended) { --s: var(--blocked); }
+:is(.status, .status-spot, .legend-dot, .outcome-segment, .history-row, .summary-item, .check-item, .verdict-word, .result-heading):is(.inconclusive, .no_recent_activity) { --s: var(--unknown); }
 :is(.status, .status-spot, .legend-dot, .outcome-segment, .history-row, .summary-item, .check-item, .verdict-word, .result-heading):is(.skipped, .cancelled, .stopped) { --s: var(--skip); }
 :is(.status, .status-spot, .legend-dot, .outcome-segment, .history-row, .summary-item, .check-item):is(.running, .queued, .stopping, .active) { --s: var(--live); }
 @media (prefers-reduced-motion: no-preference) {

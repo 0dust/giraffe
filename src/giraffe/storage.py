@@ -16,6 +16,7 @@ import re
 import shutil
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -1248,29 +1249,92 @@ def _timestamp(value: Any, fallback: float) -> float:
         return fallback
 
 
+def _heartbeat_recent(directory: Path, meta: dict) -> bool:
+    # Legacy rows fall back to the marker mtime. Modern rows need no stat.
+    value = meta.get("heartbeat_at")
+    heartbeat = _timestamp(value, float("-inf"))
+    if heartbeat == float("-inf"):
+        try:
+            heartbeat = (directory / ".web.json").stat().st_mtime
+        except (FileNotFoundError, NotADirectoryError):
+            heartbeat = 0
+    grace = HEARTBEAT_STALE_SECONDS if value else LEGACY_HEARTBEAT_STALE_SECONDS
+    return heartbeat >= time.time() - grace
+
+
+def _local_owner_pid(meta: dict) -> int | None:
+    pid = meta.get("owner_pid")
+    if (meta.get("owner_host") == socket.gethostname() and type(pid) is int
+            and 0 < pid <= 2**31 - 1 and pid != os.getpid()):
+        return pid
+    return None
+
+
+@lru_cache(maxsize=1)
+def _darwin_pidinfo():
+    import ctypes
+
+    # libproc.h: int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size).
+    try:
+        probe = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+    except (AttributeError, OSError):
+        return None
+    probe.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    probe.restype = ctypes.c_int
+    return probe
+
+
+def _process_state(pid: int) -> str | None:
+    """An uncached kernel observation for one local PID. Never spawn ps while polling runs."""
+    if sys.platform.startswith("linux"):
+        try:
+            entry = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return None
+        # The parenthesized comm can contain spaces, newlines, and closing parentheses.
+        _, delimiter, fields = entry.rpartition(b") ")
+        if delimiter and fields:
+            return {b"T": "stopped", b"t": "stopped", b"Z": "exited", b"X": "exited",
+                    b"x": "exited", b"R": "live", b"S": "live", b"D": "live",
+                    b"I": "live", b"W": "live", b"P": "live"}.get(fields.split(b" ", 1)[0])
+    elif sys.platform == "darwin":
+        import ctypes
+
+        probe = _darwin_pidinfo()
+        if probe is not None:
+            # <sys/proc_info.h>, PROC_PIDT_SHORTBSDINFO: four uint32_t fields
+            # (PID, PPID, PGID, p_stat), a 16-byte comm and eight 32-bit fields.
+            info = (ctypes.c_uint32 * 16)()
+            size = ctypes.sizeof(info)
+            # A nonzero argument includes exited processes waiting to be reaped.
+            if probe(pid, 13, 1, ctypes.byref(info), size) == size and info[0] == pid:
+                # <sys/proc.h>: SIDL, SRUN, SSLEEP, SSTOP, SZOMB.
+                return {1: "live", 2: "live", 3: "live", 4: "stopped", 5: "exited"}.get(info[3])
+    return None
+
+
+def run_activity(directory: Path | str, meta: dict) -> str | None:
+    """Display detail for an external running owner, independent of recovery and admission."""
+    if meta.get("state") != states.RUN_RUNNING:
+        return None
+    pid = _local_owner_pid(meta)
+    observed = _process_state(pid) if pid is not None else None
+    if observed == "stopped":
+        return "suspended"
+    if observed == "live" or _heartbeat_recent(Path(directory), meta):
+        return None
+    return "no_recent_activity"
+
+
 def run_alive(directory: Path | str, meta: dict | None = None, *, active_id: str | None = None) -> bool:
     directory = Path(directory)
     if directory.name == active_id:
         return True
     meta = _read(directory / ".web.json") if meta is None else meta
-    try:
-        modified = (directory / ".web.json").stat().st_mtime
-    except (FileNotFoundError, NotADirectoryError):
-        modified = 0
-    # A heartbeat is authoritative when present; legacy rows use marker mtime.
-    heartbeat = _timestamp(meta.get("heartbeat_at"), modified)
-    grace = (HEARTBEAT_STALE_SECONDS if meta.get("heartbeat_at")
-             else LEGACY_HEARTBEAT_STALE_SECONDS)
-    if heartbeat >= time.time() - grace:
+    if _heartbeat_recent(directory, meta):
         return True
-    if meta.get("owner_host") != socket.gethostname():
-        return False
-    pid = meta.get("owner_pid")
-    # An inactive row owned by this process (including PID 1 in a container)
-    # cannot be rescued by probing our own PID.
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
-        return False
-    return pid_alive(pid, uncertain=False)
+    pid = _local_owner_pid(meta)
+    return pid is not None and pid_alive(pid, uncertain=False)
 
 
 def pid_alive(pid: int, *, uncertain: bool) -> bool:
@@ -1289,7 +1353,8 @@ def pid_alive(pid: int, *, uncertain: bool) -> bool:
         return False
     except (OSError, OverflowError):
         return uncertain
-    return True
+    # kill(pid, 0) succeeds while the parent has yet to reap an exited writer.
+    return _process_state(pid) != "exited"
 
 
 def evidence_version(directory: Path) -> list[int] | None:
