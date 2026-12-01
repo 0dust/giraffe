@@ -221,15 +221,35 @@ class WindowFacts:
     def n_failed(self):
         return self.n - self.n_good
 
-    def choose(self, matches, wording=None, fallback=None):
+    @staticmethod
+    def holds(window, record):
+        """The summary's membership rule: the full window holds its cohort; others hold completions inside them."""
+        if window.get("kind") == "full":
+            return True
+        return (record.completed_ms is not None and window["start_ms"] is not None and window["end_ms"] is not None
+                and window["start_ms"] <= record.completed_ms <= window["end_ms"]
+                and (window.get("end_inclusive") or record.completed_ms < window["end_ms"]))
+
+    @staticmethod
+    def fills(key, record):
+        """Whether this request supplies a value for metric ``key``: a valid completion that carries its field."""
+        from .performance import RECORD_VALUE_KEYS, record_value
+        from .request_outcome import request_outcome
+        return request_outcome(record) == "ok" and (key not in RECORD_VALUE_KEYS or record_value(key, record) is not None)
+
+    def choose(self, matches, wording=None, fallback=None, key=None):
         """Point to Measurement-menu windows only when this target offers one other than this window.
 
         ``matches(window, records)`` tests an offered window and its cohort's records. Without ``wording`` the
-        single match is named by its menu name; the explanation never names or implies a window it cannot open.
+        single match is named by its exact menu label; the explanation never names or implies a window it cannot open.
+        With ``key`` a window qualifies only if its own members include a request that supplies that metric.
         """
-        from .performance import window_name
+        from .performance import RECORD_VALUE_KEYS, window_name
+        if key is not None and key not in RECORD_VALUE_KEYS:
+            return fallback
         found = [w for w in self.offered if w.get("id") != self.window.get("id")
-                 and matches(w, self.window_records.get(w.get("cohort_id"), []))]
+                 and matches(w, rs := self.window_records.get(w.get("cohort_id"), []))
+                 and (key is None or any(self.holds(w, r) and self.fills(key, r) for r in rs))]
         if not found:
             return fallback
         return f"Choose {wording or window_name(found[0])} in the Measurement menu."
@@ -269,6 +289,7 @@ class Rule:
     usage_fields: tuple = ()
     owner_check: str | None = None
     stop_sensitive: bool = False
+    key: str | None = None
 
 
 def recovered(what, f):
@@ -278,23 +299,109 @@ def recovered(what, f):
     return None
 
 
-def truncated(what, f):
-    if f.truncated_reads:
-        return Explanation("data_missing", f"Read timing evidence was truncated on {f.truncated_reads}/{f.n_good} valid replies (more network reads than the client keeps), so {what} is unknown.",
-                           "Lower Output cap (--max-output-tokens) to keep complete read timing.")
-    return None
+def truncated(what, f, count):
+    return Explanation("data_missing", f"Read timing evidence was truncated on {count}/{f.n_good} valid replies (more network reads than the client keeps), so {what} is unknown.",
+                       TRUNCATED_ACTION)
 
 
-def missing_by_outcome(f, field, label):
-    """Name request errors only when every record lacking the field ended without completing."""
-    records, n = f.population, f.n
-    missing = [r for r in records if getattr(r, field) is None]
-    if missing and all(r.status != "completed" for r in missing):
-        other = f.choose(lambda w, rs: w["completion_count"] and any(
-            getattr(r, field) is not None for r in rs), "a window with completed requests")
-        return Explanation("data_missing", f"{len(missing)}/{n} requests failed, timed out or were cancelled before the client recorded {label}.",
-                           "Fix the request errors first (see Outcomes)." + (f" Or {other[0].lower()}{other[1:]}" if other else ""))
-    return Explanation("data_missing", f"{label[0].upper() + label[1:]} was not recorded for {len(missing)}/{n} requests in this window.",
+TRUNCATED_ACTION = "Lower Output cap (--max-output-tokens) to keep complete read timing."
+BUFFER_ACTION = "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering."
+ERRORS_ACTION = "Fix the request errors first (see Outcomes)."
+ARRIVAL_KEYS = frozenset({"client_wait", "dispatch_delay", "arrival_first_output", "arrival_completion"})
+PACE_KEYS = frozenset({"tpot", "tpot_estimate", "tpot_direct", "generation_pace"})
+READ_KEYS = frozenset({"answer_read_gap", "longest_stream_pause", "answer_streaming"})
+ANSWER_TIMING_KEYS = PACE_KEYS | READ_KEYS | {"completion_tail"}
+FAILURES = frozenset({"timeout", "cancelled", "failed", "invalid", "in_flight"})
+# code: (phrase after "n/m", action, cause kind). One phrase per recorded per-request cause.
+RECORD_CAUSES = {
+    "timeout": ("timed out", ERRORS_ACTION, "data_missing"),
+    "cancelled": ("were cancelled", ERRORS_ACTION, "data_missing"),
+    "failed": ("failed", ERRORS_ACTION, "data_missing"),
+    "invalid": ("were invalid", ERRORS_ACTION, "data_missing"),
+    "in_flight": ("had no completion time", ERRORS_ACTION, "data_missing"),
+    "no_arrival": ("were held-concurrency requests with no arrival time", None, "not_applicable"),
+    "not_streamed": ("were not streamed", None, "not_applicable"),
+    "truncated": ("had truncated read timing", TRUNCATED_ACTION, "data_missing"),
+    "single_read": ("arrived in a single read", BUFFER_ACTION, "endpoint_unsupported"),
+    "tool_call": ("were tool-only replies with no answer text", None, "not_applicable"),
+    "no_answer": ("returned no answer text", "Check the recorded finish reason and whether the endpoint returned a final answer.", "data_missing"),
+    "short_answer": ("had 1 token or fewer", "Raise Output cap (--max-output-tokens) or use prompts that produce longer answers.", "too_few_samples"),
+    "no_usage": ("had no token counts", "Check that the endpoint returns usage.completion_tokens.", "data_missing"),
+    "reasoning_unseparated": ("had no separate reasoning_tokens", "Use an endpoint that reports usage.completion_tokens_details.reasoning_tokens.", "data_missing"),
+    "final_only_usage": ("had only a final token total", "Use streamed logprobs or continuous_usage_stats on a compatible server.", "endpoint_unsupported"),
+    "no_timing": ("had no positive first-to-last read interval", "Open the request timing evidence for these replies.", "data_missing"),
+    "no_direct": ("had no proven first answer-token boundary", "Rerun with streaming and token evidence.", "data_missing"),
+    "not_recorded": ("had no recorded value", "Open the request timing evidence for this window.", "data_missing"),
+}
+
+
+def record_cause(key, record):
+    """The recorded reason this one request has no value for ``key``."""
+    from . import states
+    from .request_outcome import request_outcome
+    if request_outcome(record) != "ok":
+        if record.completed_ms is None:
+            return "in_flight"
+        if record.status == states.REQUEST_COMPLETED:
+            return "invalid"
+        return {"timeout": "timeout", "cancelled": "cancelled"}.get(record.status, "failed")
+    if key in ARRIVAL_KEYS and record.scheduled_ms is None:
+        return "no_arrival"
+    if key in ANSWER_TIMING_KEYS - {"completion_tail"} and not record.stream:
+        return "not_streamed"
+    if key in ANSWER_TIMING_KEYS and record.read_timestamps_truncated:
+        return "truncated"
+    no_text = not record.answer_chars and not record.output
+    if key in ANSWER_TIMING_KEYS and no_text and record.tool_calls:
+        return "tool_call"
+    if key in PACE_KEYS:
+        if key == "tpot_direct" and record.generation_tokens_per_second is not None:
+            return "no_direct"
+        code = (record.generation_pace_reason or ("",))[0]
+        if code in RECORD_CAUSES:
+            return code
+    if key in ANSWER_TIMING_KEYS and no_text:
+        return "no_answer"
+    if key in PACE_KEYS | READ_KEYS and (record.answer_reads or 0) <= 1:
+        return "single_read"
+    return "not_recorded"
+
+
+def lacking(key, records):
+    """Count, per recorded cause, the requests in ``records`` that have no value for ``key``."""
+    from .performance import record_value
+    return Counter(record_cause(key, r) for r in records if record_value(key, r) is None)
+
+
+def by_cause(causes, total, what, prefix=""):
+    """One explanation naming every cause that occurs, with its count; actions for the causes that need one."""
+    ordered = causes.most_common()
+    reason = prefix + "; ".join(f"{n}/{total} {RECORD_CAUSES[code][0]}" for code, n in ordered) + (f", so {what} is unknown." if what else ".")
+    actions = list(dict.fromkeys(RECORD_CAUSES[code][1] for code, _ in ordered if RECORD_CAUSES[code][1]))
+    action = " ".join(actions) if len(ordered) <= 2 and len(" ".join(actions)) <= LIMITS["action"] else (actions[0] if actions else None)
+    # The dominant cause sets the kind; the reason still counts every cause on its own records.
+    return Explanation(RECORD_CAUSES[ordered[0][0]][2], reason[:LIMITS["reason"]], action)
+
+
+def no_arrival(f, records):
+    if all((r.load_point or {}).get("pattern") == "concurrent" for r in records):
+        return fixed_concurrency()
+    return Explanation("not_applicable", "These requests had no scheduled arrival time, so arrival-relative delays do not exist.")
+
+
+def missing_by_outcome(f, key, label):
+    """Attribute each request lacking ``key`` to its own recorded cause."""
+    causes = lacking(key, f.population)
+    missing = sum(causes.values())
+    if causes and set(causes) <= FAILURES:
+        other = f.choose(lambda w, rs: True, key=key)
+        return Explanation("data_missing", f"{missing}/{f.n} requests failed, timed out or were cancelled before the client recorded {label}.",
+                           ERRORS_ACTION + (f" Or {other[0].lower()}{other[1:]}" if other else ""))
+    if set(causes) == {"no_arrival"}:
+        return no_arrival(f, f.population)
+    if len(causes) > 1:
+        return by_cause(causes, f.n, label)
+    return Explanation("data_missing", f"{label[0].upper() + label[1:]} was not recorded for {missing}/{f.n} requests in this window.",
                        "Open the request timing evidence for this window.")
 
 
@@ -346,28 +453,38 @@ def failed_reply_summary(f):
 
 
 def window_gap(rule, f):
-    # Dispatches with no completion inside the window: name where the replies went.
+    # Dispatches with no completion inside the window: name where the replies that could fill it went.
     if "replies" not in rule.dependencies or f.c_in or not f.d:
         return None
     stage = f.window.get("kind") == "stage"
     duration = f"{f.duration:g} s " if f.duration else ""
+    prefix = f"This {duration}{'stage' if stage else 'window'} dispatched {f.d} request(s), but none completed inside its measurement interval; "
     lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
-    if f.late:
-        # Name only windows the Measurement menu offers, measured by the summary's completion rule.
+    fill = [r for r in f.late if f.fills(rule.key, r)]
+    if f.late and not fill:
+        # No late reply could supply this measure: name each request's own recorded cause instead.
+        records = [*f.late, *f.in_flight]
+        causes = Counter(record_cause(rule.key, r) for r in records)
+        if set(causes) == {"no_arrival"}:
+            return no_arrival(f, records)
+        return by_cause(causes, len(records), None, prefix)
+    if fill:
+        # Name only windows the Measurement menu offers, measured by the summary's membership rule.
         from .performance import window_name
         own = [w for w in f.offered if w.get("cohort_id") == f.cohort_id and w.get("id") != f.window.get("id")]
         stages = [w for w in own if w["kind"] == "stage"]
-
-        def holds(w, r):
-            return w["start_ms"] <= r.completed_ms <= w["end_ms"] and (w.get("end_inclusive") or r.completed_ms < w["end_ms"])
-        places = Counter(next((window_name(w) for w in stages if holds(w, r)), None) for r in f.late)
-        words = {None: "later in the run", "Drain": "during Drain"}
-        parts = [f"{n} {words.get(label, f'in {label}')}" for label, n in places.items()]
-        outcome = (f"{len(f.late)} finished {parts[0].split(' ', 1)[1]}." if len(parts) == 1 else
-                   f"{len(f.late)} finished after it ended ({', '.join(parts)}).")
-        holder = next((w for w in stages if all(holds(w, r) for r in f.late)), None)
+        places = Counter(next((window_name(w) for w in stages if f.holds(w, r)), None) for r in fill)
+        if len(places) == 1:
+            label = next(iter(places))
+            outcome = f"{len(fill)} finished {'later in the run' if label is None else f'in the window {label}'}."
+        else:
+            parts = "; ".join(f"{n} {'later in the run' if label is None else f'in {label}'}" for label, n in places.items())
+            outcome = f"{len(fill)} finished later ({parts})."
+            if len(prefix + outcome) > LIMITS["reason"]:
+                outcome = f"{len(fill)} finished later, in {len(places)} different places."
+        holder = next((w for w in stages if all(f.holds(w, r) for r in fill)), None)
         holder = holder or next((w for w in own if w["kind"] == "full"), None)
-        action = f.choose(lambda w, rs: w is holder) or "Open the request timing evidence for this workload."
+        action = f.choose(lambda w, rs: w is holder, key=rule.key) or "Open the request timing evidence for this workload."
         if stage and f.ran("load"):
             action += f" Or {lengthen}"
     else:
@@ -376,13 +493,12 @@ def window_gap(rule, f):
         outcome = f"{len(f.in_flight)} had no completion time ({', '.join(f'{n} {words.get(k, k)}' for k, n in statuses.items())})."
         action = (f"To get replies inside it, {lengthen}" if stage and f.ran("load") else
                   "Lower --max-output-tokens so replies finish before the run ends.")
-    reason = f"This {duration}{'stage' if stage else 'window'} dispatched {f.d} request(s), but none completed inside its measurement interval; {outcome}"
-    return Explanation("too_few_samples", reason, action)
+    return Explanation("too_few_samples", (prefix + outcome)[:LIMITS["reason"]], action)
 
 
-def no_replies(f):
+def no_replies(f, key=None):
     """Fallback for rules outside the shared chain: window gap first, then preconditions."""
-    rule = Rule(None, frozenset({"replies"}))
+    rule = Rule(None, frozenset({"replies"}), key=key)
     return window_gap(rule, f) or precondition(rule, f)
 
 
@@ -466,9 +582,14 @@ def usage(key, row, f):
 
 def pace(key, row, f):
     from . import states
-    code, count = f.dominant(f.pace_reasons)
+    causes = lacking(key, f.good)
     m = f.n_good
     name = "generation pace" if key == "generation_pace" else "TPOT"
+    if len(causes) > 1:
+        return by_cause(causes, m, name)
+    code, count = f.dominant(causes)
+    if code == "truncated":
+        return truncated("the first answer-token boundary" if key == "tpot_direct" else f"{name} on these replies", f, count)
     if code == "not_streamed":
         return nonstreamed(f)
     if code == "no_usage":
@@ -483,8 +604,6 @@ def pace(key, row, f):
         action = (f"Add Generation, which requests a longer answer: {f.add_check('generation')}." if not f.ran("generation") else
                   "Raise Output cap (--max-output-tokens) or use prompts that produce longer answers.")
         return Explanation("too_few_samples", f"Answers were too short: {count}/{m} replies had 1 token or fewer, so there is no token interval to time.", action)
-    if code == "single_read" and (gap := truncated(f"{name} on these replies", f)):
-        return gap
     if code == "single_read":
         return Explanation("endpoint_unsupported", f"{count}/{m} answers arrived in a single network read (streaming is buffered by the server or a proxy), leaving no first-to-last interval.",
                            "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
@@ -502,8 +621,6 @@ def pace(key, row, f):
             "Use streamed logprobs or set request_options.stream_options.continuous_usage_stats: true on a compatible server.",
             "Giraffe uses streamed logprobs automatically when supported. Enable cumulative completion token usage alongside streamed content; final-only usage cannot establish generation pace (README: Measuring generation pace).")
     # Direct TPOT additionally needs a proven first event boundary and schema 1.
-    if key == "tpot_direct" and (gap := truncated("the first answer-token boundary", f)):
-        return gap
     if key == "tpot_direct":
         return Explanation("data_missing", "No proven first answer-token boundary was recorded for direct TPOT.",
                            "Rerun with streaming and token evidence; the TPOT estimate remains available when read-boundary counts are known.")
@@ -675,9 +792,8 @@ def arrival(key, row, f):
                            f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}.")
     if f.scheduled or f.arrival_rate_records:
         if not f.n:
-            return no_replies(f)
-        field, label = ARRIVAL_FIELDS[key]
-        return missing_by_outcome(f, field, label)
+            return no_replies(f, key)
+        return missing_by_outcome(f, key, ARRIVAL_FIELDS[key][1])
     if f.load_window and f.arrival_pattern:
         return Explanation("data_missing", "This Load test window enabled scheduled arrivals but recorded no scheduled arrival timestamps.",
                            f.choose(lambda w, rs: w["dispatch_count"] and any(r.scheduled_ms is not None for r in rs),
@@ -703,8 +819,11 @@ def cache(key, row, f):
 def read_gap(key, row, f):
     if not f.streamed:
         return nonstreamed(f)
-    if gap := truncated("the answer-read interval", f):
-        return gap
+    causes = lacking(key, f.good)
+    if len(causes) > 1:
+        return by_cause(causes, f.n_good, "the answer-read interval")
+    if set(causes) == {"truncated"}:
+        return truncated("the answer-read interval", f, causes["truncated"])
     return Explanation("too_few_samples", "Answers did not arrive in at least two separate network reads, so there is no first-to-last interval.",
                        "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
 
@@ -722,11 +841,13 @@ def baseline(key, row, f):
 
 
 def completion_tail(key, row, f):
-    lacking = [r for r in f.good if r.last_output_ms is None]
-    if gap := truncated("the last-answer timestamp", f):
-        return gap
-    if lacking and all(not r.answer_chars for r in lacking):
-        return Explanation("data_missing", f"{len(lacking)}/{f.n_good} valid replies returned no answer text, so there is no last-answer timestamp.",
+    causes = lacking(key, f.good)
+    if len(causes) > 1:
+        return by_cause(causes, f.n_good, "the last-answer timestamp")
+    if set(causes) == {"truncated"}:
+        return truncated("the last-answer timestamp", f, causes["truncated"])
+    if set(causes) & {"tool_call", "no_answer"}:
+        return Explanation("data_missing", f"{sum(causes.values())}/{f.n_good} valid replies returned no answer text, so there is no last-answer timestamp.",
                            "Check the recorded finish reason and whether the endpoint returned a final answer.")
     return Explanation("data_missing", f"No matching last-answer and completion timestamps were recorded on {f.n_good} valid replies.",
                        "Open the request timing evidence for these replies.")
@@ -778,8 +899,8 @@ RULES = {
     "tpot": pace, "tpot_estimate": pace, "tpot_direct": pace, "generation_pace": pace,
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
     "completion_tail": completion_tail,
-    "client_preparation": lambda k, r, f: (missing_by_outcome(f, "client_preparation_ms", "preparation time") if f.n
-                                           else no_replies(f)),
+    "client_preparation": lambda k, r, f: (missing_by_outcome(f, k, "preparation time") if f.n
+                                           else no_replies(f, k)),
     "configured_ceiling": lambda k, r, f: Explanation("not_configured", "No Simultaneous limit is set; Giraffe applied no cap on in-flight requests.", "Set Simultaneous limit (config key concurrency) to cap parallel requests."),
     "max_event_loop_delay": event_loop,
     "cached_tokens": cache, "cached_length": cache, "cached_share": cache,
@@ -829,7 +950,7 @@ for _key, _function in tuple(RULES.items()):
         _dependencies.add("reasoning")
     _owner = getattr(_function, "owner_check", None)
     _stop_sensitive = _key in REPLY_KEYS | {"request_throughput", "dispatch_rate", "error_rate", "peak_concurrency", "average_concurrency", "timing_quality"} or _owner is not None
-    RULES[_key] = Rule(_function, frozenset(_dependencies), _fields, _owner, _stop_sensitive)
+    RULES[_key] = Rule(_function, frozenset(_dependencies), _fields, _owner, _stop_sensitive, _key)
 FAMILY_RULES = tuple((prefix, Rule(function)) for prefix, function in FAMILY_RULES)
 
 
@@ -857,9 +978,10 @@ def explain_window(metrics, distributions, facts):
             continue
         rule = RULES.get(key)
         if rule is None and key.endswith("_length"):
-            rule = Rule(usage, frozenset({"replies", "usage"}), USAGE_FIELDS.get(key, ("usage.completion_tokens",)))
+            rule = Rule(usage, frozenset({"replies", "usage"}), USAGE_FIELDS.get(key, ("usage.completion_tokens",)), key=key)
         if rule is None:
             rule = next((rule for prefix, rule in FAMILY_RULES if key.startswith(prefix)), Rule(unknown_rule))
+            rule = replace(rule, key=key)
         if row.get("cause") is None:
             explanation = applicability(rule, facts) or window_gap(rule, facts) or precondition(rule, facts) or rule.explain(key, row, facts)
             explanation = with_stop(explanation, rule, facts)

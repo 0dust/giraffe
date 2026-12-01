@@ -161,7 +161,7 @@ def _display_performance_names(value):
                 continue
             window["workload_label"] = new
             selection = window.get("selection_label")
-            scope = "full run" if window.get("kind") == "full" else ("Drain" if window.get("includes_drain") else f"Stage {window.get('label')}")
+            scope = _window_scope(window)
             count = window.get("request_count")
             if not isinstance(selection, str) or not isinstance(count, int) or window.get("kind") not in {"full", "stage"}:
                 continue
@@ -301,11 +301,19 @@ def _stage_label(stage):
     return str(stage.get("pattern") or "Recorded stage").replace("_", " ").capitalize()
 
 
+def _window_scope(window):
+    if window.get("kind") == "full":
+        return "full run"
+    return "Drain" if window.get("includes_drain") else f"Stage {window.get('label')}"
+
+
 def window_name(window):
-    """The name the Measurement menu shows for an offered window; explanations name windows only through this."""
-    if window["kind"] != "stage":
-        return window["label"]
-    return "Drain" if window.get("includes_drain") else f"Stage {window['label']}"
+    """The Measurement menu's own label for an offered window, after its workload prefix; unique within a workload.
+
+    Explanations name windows only through this.
+    """
+    label, prefix = window["selection_label"], f"{window['workload_label']} · "
+    return label[len(prefix):] if label.startswith(prefix) else label
 
 
 def target_windows(name, records, observation):
@@ -364,7 +372,7 @@ def _window_labels(window, full_start):
     bounds = (f"{(left-full_start)/1000:,.2f}–{(right-full_start)/1000:,.2f} s" if left is not None and right is not None and full_start is not None
               else "timing not measured")
     population = f"{window['request_count']:,} requests"
-    scope = "full run" if window["kind"] == "full" else window_name(window)
+    scope = _window_scope(window)
     window["selection_label"] = f"{window['workload_label']} · {scope} ({bounds}, {population})"
     window["description"] = " · ".join(filter(None, (window["label"],
         "includes first-request startup" if window["includes_startup"] else None,
@@ -384,36 +392,81 @@ def _observed_interval(records):
     return (min(starts), max(ends)) if starts and ends else (None, None)
 
 
+def _series_values(record):
+    modern = getattr(record, "timing_schema", 0) >= 1
+    generation_pace = record.generation_tokens_per_second
+    stream_duration = (record.last_output_ms - record.first_output_ms
+                       if record.stream and record.first_output_ms is not None and record.last_output_ms is not None
+                       and record.last_output_ms >= record.first_output_ms else None)
+    finish_relative = (record.completed_ms - record.timing_start_ms
+                       if record.completed_ms is not None and record.timing_start_ms is not None else record.elapsed_ms)
+    tail = (finish_relative - record.last_output_ms
+            if record.last_output_ms is not None and finish_relative >= record.last_output_ms else None)
+    before = (record.timing_start_ms + record.first_output_ms - record.dispatch_ms
+              if record.first_output_ms is not None and record.timing_start_ms is not None and record.dispatch_ms is not None else None)
+    return {"response_latency_ms": record.elapsed_ms if record.elapsed_ms > 0 else None,
+            "first_useful_output_ms": record.first_output_ms,
+            "before_first_useful_output_ms": before,
+            "answer_streaming_ms": stream_duration, "completion_tail_ms": tail,
+            "client_ttft_ms": getattr(record, "first_token_ms", None) if modern else None,
+            "first_reasoning_ms": record.first_reasoning_ms,
+            "input_tokens": record.input_tokens, "answer_tokens": record.output_tokens,
+            "completion_tokens": record.completion_tokens,
+            "cached_prompt_tokens": record.cached_prompt_tokens,
+            "reasoning_tokens": record.reasoning_tokens,
+            "tpot_estimate_ms": 1000 / generation_pace if generation_pace else None,
+            "tpot_direct_ms": getattr(record, "tpot_direct_ms", None) if modern else None}
+
+
 def _request_series(records):
-    rows = []
-    for number, record in enumerate(records, 1):
-        modern = getattr(record, "timing_schema", 0) >= 1
-        generation_pace = record.generation_tokens_per_second
-        stream_duration = (record.last_output_ms - record.first_output_ms
-                           if record.stream and record.first_output_ms is not None and record.last_output_ms is not None
-                           and record.last_output_ms >= record.first_output_ms else None)
-        finish_relative = (record.completed_ms - record.timing_start_ms
-                           if record.completed_ms is not None and record.timing_start_ms is not None else record.elapsed_ms)
-        tail = (finish_relative - record.last_output_ms
-                if record.last_output_ms is not None and finish_relative >= record.last_output_ms else None)
-        before = (record.timing_start_ms + record.first_output_ms - record.dispatch_ms
-                  if record.first_output_ms is not None and record.timing_start_ms is not None and record.dispatch_ms is not None else None)
-        rows.append(dict(number=number, request_id=record.id, cohort_id=_cohort(record),
-            status=record.status, valid=record.valid, dispatch_ms=record.dispatch_ms,
-            completed_ms=record.completed_ms, timing_start_ms=record.timing_start_ms,
-            values={"response_latency_ms": record.elapsed_ms if record.elapsed_ms > 0 else None,
-                    "first_useful_output_ms": record.first_output_ms,
-                    "before_first_useful_output_ms": before,
-                    "answer_streaming_ms": stream_duration, "completion_tail_ms": tail,
-                    "client_ttft_ms": getattr(record, "first_token_ms", None) if modern else None,
-                    "first_reasoning_ms": record.first_reasoning_ms,
-                    "input_tokens": record.input_tokens, "answer_tokens": record.output_tokens,
-                    "completion_tokens": record.completion_tokens,
-                    "cached_prompt_tokens": record.cached_prompt_tokens,
-                    "reasoning_tokens": record.reasoning_tokens,
-                    "tpot_estimate_ms": 1000 / generation_pace if generation_pace else None,
-                    "tpot_direct_ms": getattr(record, "tpot_direct_ms", None) if modern else None}))
-    return rows
+    return [dict(number=number, request_id=record.id, cohort_id=_cohort(record),
+                 status=record.status, valid=record.valid, dispatch_ms=record.dispatch_ms,
+                 completed_ms=record.completed_ms, timing_start_ms=record.timing_start_ms,
+                 values=_series_values(record)) for number, record in enumerate(records, 1)]
+
+
+# Per-request metric values: the summary distributions are built from exactly these fields.
+SERIES_METRICS = (("response_latency", "response_latency_ms", "Response latency"),
+                  ("first_useful_output", "first_useful_output_ms", "First useful output"),
+                  ("answer_streaming", "answer_streaming_ms", "Answer streaming duration"),
+                  ("completion_tail", "completion_tail_ms", "Completion time (tail)"),
+                  ("client_ttft", "client_ttft_ms", "TTFT (client)"),
+                  ("first_reasoning", "first_reasoning_ms", "First reasoning latency"))
+RECORD_METRICS = (("client_preparation", "client_preparation_ms", "Client preparation"), ("client_wait", "client_wait_ms", "Client wait"),
+                  ("dispatch_delay", "dispatch_lag_ms", "Dispatch delay"), ("arrival_first_output", "arrival_first_output_ms", "Arrival-to-output latency"),
+                  ("arrival_completion", "arrival_elapsed_ms", "Arrival-to-completion latency"))
+_SERIES_FIELDS = {key: field for key, field, _ in SERIES_METRICS}
+_RECORD_FIELDS = {key: field for key, field, _ in RECORD_METRICS}
+
+
+def _read_gaps(record):
+    return (getattr(record, "read_gaps_ms", None) or []) if getattr(record, "timing_schema", 0) >= 1 else []
+
+
+RECORD_VALUE_KEYS = frozenset({*_SERIES_FIELDS, *_RECORD_FIELDS, "tpot", "tpot_estimate", "tpot_direct", "generation_pace",
+                               "answer_read_gap", "longest_stream_pause"})
+
+
+def record_value(key, record):
+    """This request's own contribution to metric ``key`` (None when it has none); keys in RECORD_VALUE_KEYS only."""
+    if key in _SERIES_FIELDS:
+        return _series_values(record)[_SERIES_FIELDS[key]]
+    if key in _RECORD_FIELDS:
+        return getattr(record, _RECORD_FIELDS[key])
+    values = _series_values(record)
+    if key == "generation_pace":
+        return record.generation_tokens_per_second
+    if key == "tpot_estimate":
+        return values["tpot_estimate_ms"]
+    if key == "tpot_direct":
+        return values["tpot_direct_ms"]
+    if key == "tpot":
+        return values["tpot_direct_ms"] if values["tpot_direct_ms"] is not None else values["tpot_estimate_ms"]
+    if key == "answer_read_gap":
+        return _read_gaps(record) or None
+    if key == "longest_stream_pause":
+        return max([*_read_gaps(record), *([record.max_stream_gap_ms] if record.max_stream_gap_ms is not None else [])], default=None)
+    raise KeyError(key)
 
 
 def _window_summary(report, target, window, records, series, observation, offered=None):
@@ -457,19 +510,13 @@ def _window_summary(report, target, window, records, series, observation, offere
     selected_series = [row for row in series if row["request_id"] in ids]
     valid_ids = {r.id for r in good}
     valid_series = [row for row in selected_series if row["request_id"] in valid_ids]
-    for key, field, label in (
-        ("response_latency", "response_latency_ms", "Response latency"),
-        ("first_useful_output", "first_useful_output_ms", "First useful output"),
-        ("answer_streaming", "answer_streaming_ms", "Answer streaming duration"),
-        ("completion_tail", "completion_tail_ms", "Completion time (tail)"),
-        ("client_ttft", "client_ttft_ms", "TTFT (client)"),
-        ("first_reasoning", "first_reasoning_ms", "First reasoning latency")):
+    for key, field, label in SERIES_METRICS:
         # Receipt timing remains observable on partial responses and designed stops.
         observed_series = selected_series if key in {"client_ttft", "first_reasoning", "first_useful_output"} else valid_series
         row = dist(key, [row["values"][field] for row in observed_series], label)
     modern = [r for r in good if getattr(r, "timing_schema", 0) >= 1]
     event_records = [r for r in population if getattr(r, "timing_schema", 0) >= 1]
-    gaps = [gap for r in event_records for gap in (getattr(r, "read_gaps_ms", None) or [])]
+    gaps = [gap for r in population for gap in _read_gaps(r)]
     reasoning_gaps = [gap for r in event_records for gap in (getattr(r, "reasoning_read_gaps_ms", None) or [])]
     dist("answer_read_gap", gaps, "Answer read gaps", source="Gaps between separate answer network reads; not token ITL")
     dist("reasoning_read_gap", reasoning_gaps, "Reasoning read gaps", source="Gaps between separate reasoning network reads; not token ITL")
@@ -597,9 +644,7 @@ def _window_summary(report, target, window, records, series, observation, offere
     dispatched = [r for r in records if start is not None and r.dispatch_ms is not None and start <= r.dispatch_ms <= end
                   and (window["kind"] == "full" or r.dispatch_ms < end)]
     put("dispatch_rate", len(dispatched)/duration if duration else None, "Observed dispatch rate", "req/s", "Dispatches within selected window / window seconds", samples=len(dispatched))
-    for key, field, label in (("client_preparation", "client_preparation_ms", "Client preparation"), ("client_wait", "client_wait_ms", "Client wait"),
-                             ("dispatch_delay", "dispatch_lag_ms", "Dispatch delay"), ("arrival_first_output", "arrival_first_output_ms", "Arrival-to-output latency"),
-                             ("arrival_completion", "arrival_elapsed_ms", "Arrival-to-completion latency")):
+    for key, field, label in RECORD_METRICS:
         dist(key, [getattr(r, field) for r in population], label, source="Recorded client scheduler/request timestamps; not server queue time")
     transitions = [row for index, row in enumerate(observation.get("schedule_transitions", []))
                    if index in window.get("schedule_indices", []) and start is not None

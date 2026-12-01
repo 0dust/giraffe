@@ -169,32 +169,34 @@ def _offered_names(windows, cohort=None):
 
 
 def _assert_named_windows_offered(metrics, distributions, facts):
-    """Every window an explanation names is offered for its target; a recommended window holds the metric."""
-    from giraffe.performance import _stage_label, build_performance as build
+    """Explanations name only offered windows, by their exact menu label, and a recommended window measures the metric."""
+    from giraffe.performance import _stage_label, _window_scope, build_performance as build
     target = facts.window.get('target') or (facts.cohort[0].target if facts.cohort else None)
     stages = facts.report.observations.get('targets', {}).get(target, {}).get('schedule_transitions', [])
-    candidates = {'Drain', 'Full request window'} | {f"Stage {_stage_label(s)}" for s in stages if s.get('kind') != 'drain'}
-    offered = _offered_names(facts.offered)
+    hidden = {'Drain'} | {f"Stage {_stage_label(s)}" for s in stages if s.get('kind') != 'drain'}
+    scopes = {_window_scope(w) for w in facts.offered}
+    menu = {name: w for w in facts.offered if w.get('cohort_id') == facts.cohort_id
+            for name in _offered_names([w])}
     for key, row in {**metrics, **distributions}.items():
         if row.get('value') is not None:
             continue
         text = f"{row.get('reason') or ''} {row.get('action') or ''}"
-        for name in candidates:
+        # 1. A stage or Drain the menu does not offer is never named.
+        for name in hidden:
             if re.search(rf'\b{re.escape(name)}(?![\w/])', text):
-                assert name in offered, (name, offered, key, row)
-        chosen = re.match(r'Choose (.+?) in the Measurement menu', row.get('action') or '')
-        if chosen and 'none completed inside' in (row.get('reason') or ''):
-            name = chosen.group(1)
-            assert name in _offered_names(facts.offered, facts.cohort_id), (name, key, row)
-            window = next(w for w in facts.offered if w.get('cohort_id') == facts.cohort_id
-                          and name in _offered_names([w]))
+                assert name in scopes, (name, scopes, key, row)
+        for place in re.findall(r'in the window (.+?\))', row.get('reason') or ''):
+            assert place in menu, (place, list(menu), key, row)
+        for name in re.findall(r'Choose (.+?) in the Measurement menu', row.get('action') or ''):
+            if name.startswith(('a ', 'an ', 'the ')):
+                continue
+            # 3. A recommended window is named by its exact, unique menu label.
+            assert name in menu, (name, list(menu), key, row)
+            window = menu[name]
+            assert window['id'] != facts.window.get('id'), (name, key, row)
+            # 2. Strict: rebuilt with build_performance, it has a value or samples for this metric.
             other = build(facts.report, target=target, window=window['id'])['targets'][0]['summaries'][window['id']]['metrics'][key]
-            # The late replies are measured there: it holds every one by the summary's completion rule,
-            # and the metric has a value or samples, or a cause other than this window gap.
-            assert window['kind'] == 'full' or all(
-                window['start_ms'] <= r.completed_ms <= window['end_ms'] and (window.get('end_inclusive') or r.completed_ms < window['end_ms'])
-                for r in facts.late), (window['id'], key)
-            assert other['value'] is not None or other['sample_count'] or 'none completed inside' not in (other['reason'] or ''), (window['id'], key, other)
+            assert other['value'] is not None or other['sample_count'], (window['id'], key, other)
 
 
 @pytest.fixture(autouse=True)
@@ -679,18 +681,20 @@ def test_stage_dispatch_identity_survives_completion_in_drain():
     row = rows['goodput']
     assert row['cause'] == 'too_few_samples'
     assert 'dispatched 1 request' in row['reason']
-    assert '1 finished during Drain.' in row['reason']
+    assert '1 finished in the window Drain (1.00–2.00 s, 1 requests).' in row['reason']
     assert 'load_test.schedule.duration_seconds' in row['action']
     assert len(row['reason']) <= 200 and len(row['action']) <= 170
 
 
 @pytest.mark.parametrize('landing,reason,choice', [
-    ('drain', '2 finished during Drain.', 'Choose Drain in'),
-    ('next_stage', '2 finished in Stage 4 requests/s.', 'Choose Stage 4 requests/s in'),
-    ('split', '2 finished after it ended (1 in Stage 4 requests/s, 1 during Drain).', 'Choose Full request window in'),
+    ('drain', '2 finished in the window Drain (1.00–2.00 s, 2 requests).', 'Choose Drain (1.00–2.00 s, 2 requests) in'),
+    ('next_stage', '2 finished in the window Stage 4 requests/s (1.00–2.00 s, 1 requests).',
+     'Choose Stage 4 requests/s (1.00–2.00 s, 1 requests) in'),
+    ('split', '2 finished later (1 in Stage 4 requests/s (1.00–2.00 s, 1 requests); 1 in Drain (2.00–3.00 s, 2 requests)).',
+     'Choose full run (0.00–2.50 s, 3 requests) in'),
     # Multi-user arrivals: a second user raises the rate, but the 2 requests/s stage dispatches nothing,
     # so the menu hides it and the explanation must not name it.
-    ('hidden_stage', '2 finished later in the run.', 'Choose Full request window in'),
+    ('hidden_stage', '2 finished later in the run.', 'Choose full run (0.00–1.40 s, 2 requests) in'),
 ])
 def test_stage_gap_names_the_recorded_window_holding_its_late_completions(landing, reason, choice):
     # 1 s Load stage at 2 requests/s; both its replies complete after it ends.
@@ -747,6 +751,9 @@ def test_stage_gap_names_the_recorded_window_holding_its_late_completions(landin
 @pytest.mark.parametrize('completion', ['late', 'never'])
 def test_non_stage_window_with_dispatches_but_no_completions_names_where_they_went(completion):
     value = identity_report('load', 'constant', 'late')
+    # The reply carries every measure named below, so the window holding it can fill them.
+    value.requests = [value.requests[0].model_copy(update={'client_preparation_ms': 1, 'client_wait_ms': 2,
+                                                           'dispatch_lag_ms': 3, 'first_token_ms': 5})]
     r = value.requests[0]
     if completion == 'never':
         r = r.model_copy(update={'completed_ms': None, 'elapsed_ms': None})
@@ -760,9 +767,9 @@ def test_non_stage_window_with_dispatches_but_no_completions_names_where_they_we
     for key, row in metrics.items():
         text = f"{row['reason']} {row['action']}"
         assert 'This 1 s window dispatched 1 request(s)' in row['reason'], (key, row)
-        assert ('1 finished during Drain.' if completion == 'late'
+        assert ('1 finished in the window Drain (1.00–2.00 s, 1 requests).' if completion == 'late'
                 else '1 had no completion time (1 marked completed).') in row['reason'], (key, row)
-        assert row['action'].startswith('Choose Drain in') == (completion == 'late'), (key, row)
+        assert row['action'].startswith('Choose Drain (1.00–2.00 s, 1 requests) in') == (completion == 'late'), (key, row)
         assert 'failed or invalid' not in text and 'Fix the failing requests' not in text, (key, row)
 
 
@@ -1445,3 +1452,135 @@ def test_completed_without_completion_timestamp_is_not_called_undispatched():
     from giraffe.availability import request_rate
     reason = request_rate('request_throughput', {}, f).reason
     assert 'Completion timestamps were not recorded on 1' in reason and 'dispatched' not in reason
+
+
+# Round 6: every cause is attributed per request, and a recommended window holds the metric's samples.
+def _buffered(i):
+    return record(f"b{i}", start=i * 1000, end=i * 1000 + 500, stream=True, timing_schema=1, first_output_ms=400,
+                  last_output_ms=400, answer_reads=1, answer_read_timestamps_ms=[400], answer_chars=80, output='x' * 80,
+                  output_tokens=20, completion_tokens=20)
+
+
+def _tool_only(i):
+    return record(f"t{i}", start=i * 1000, end=i * 1000 + 500, stream=True, timing_schema=1, first_output_ms=None,
+                  last_output_ms=None, answer_chars=0, output_tokens=5, completion_tokens=5,
+                  tool_calls=[{'id': 'c', 'function': {'name': 'f', 'arguments': '{}'}}])
+
+
+def _one_truncated():
+    return _truncated()[0].model_copy(update={"id": "trunc", "dispatch_ms": 20000, "completed_ms": 20900})
+
+
+def _mixed_load_report(arrival_fields=True, timeouts=False):
+    """A Load cohort holding concurrency, then sending constant arrivals; held replies finish in the next Drain."""
+    base = dict(check_ids=['load'], scenario='load_c1', stream=True, timing_schema=1, first_output_ms=10, client_preparation_ms=1)
+    held = record('h1', start=100, end=1500, load_point={'point_id': 'load_c1', 'source': 'primary', 'pattern': 'concurrent'},
+                  workload={'pattern': 'concurrent'}, **base)
+    arrived = record('a1', start=2100, end=3200, scheduled_ms=2100,
+                     load_point={'point_id': 'load_constant', 'source': 'primary', 'pattern': 'constant'}, workload={'pattern': 'constant'},
+                     **({'client_wait_ms': 2, 'dispatch_lag_ms': 3, 'arrival_first_output_ms': 5, 'arrival_elapsed_ms': 400}
+                        if arrival_fields else {}), **base)
+    records = [held, arrived]
+    transitions = [dict(stage_id='load_c1', kind='concurrency', start_ms=0, end_ms=1000, check_id='load', intended_concurrency=1),
+                   dict(stage_id='load_c1.drain', kind='drain', start_ms=1000, end_ms=2000, check_id='load'),
+                   dict(stage_id='load_constant', kind='arrival_rate', start_ms=2000, end_ms=3000, check_id='load', intended_rate_rps=10),
+                   dict(stage_id='load_constant.drain', kind='drain', start_ms=3000, end_ms=4000, check_id='load')]
+    if timeouts:
+        records = [record(f'x{i}', start=2100 + i * 100, end=3500, scheduled_ms=2100 + i * 100, status='timeout', valid=False,
+                          load_point={'point_id': 'load_constant', 'source': 'primary', 'pattern': 'constant'},
+                          workload={'pattern': 'constant'}, **base) for i in range(2)]
+        transitions = transitions[2:]
+    value = report(records, config={'targets': [{'name': 't'}], 'checks': list(CHECK_NAMES)},
+                   observations={'targets': {'t': {'schedule_transitions': transitions}}})
+    value.manifest['effective_checks'] = {name: {} for name in CHECK_NAMES}
+    value.performance = build_performance(value)
+    return value
+
+
+def _window(value, predicate):
+    return next(w for w in value.performance['targets'][0]['windows'] if predicate(w))
+
+
+@pytest.mark.parametrize('kind', ['buffered', 'tool_only'])
+def test_one_truncated_reply_does_not_explain_the_others(kind):
+    rows = [(_buffered if kind == 'buffered' else _tool_only)(i) for i in range(9)] + [_one_truncated()]
+    metrics = summary(report(rows, config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True}))['metrics']
+    other = '9/10 arrived in a single read' if kind == 'buffered' else '9/10 were tool-only replies'
+    keys = ('tpot', 'generation_pace', 'answer_read_gap', 'tpot_direct') + (('completion_tail',) if kind == 'tool_only' else ())
+    for key in keys:
+        row = metrics[key]
+        assert row['value'] is None, key
+        assert '1/10 had truncated read timing' in row['reason'], (key, row)
+        assert (other if kind == 'buffered' or key != 'tpot_direct' else '9/10 were tool-only') in row['reason'], (key, row)
+        assert 'truncated on 1/10' not in row['reason'], (key, row)
+
+
+def test_held_concurrency_requests_are_never_called_unrecorded_arrival_timing():
+    value = _mixed_load_report()
+    drain = _window(value, lambda w: w['kind'] == 'stage' and w['includes_drain'] and w['start_ms'] == 1000)
+    rows = summary(value, window=drain['id'])['metrics']
+    for key in ('client_wait', 'dispatch_delay', 'arrival_first_output', 'arrival_completion'):
+        assert rows[key]['cause'] == 'not_applicable', (key, rows[key])
+        assert 'fixed concurrency' in rows[key]['reason'] and 'not recorded' not in rows[key]['reason'], (key, rows[key])
+
+
+def test_late_held_replies_do_not_point_to_a_window_without_arrival_measures():
+    value = _mixed_load_report()
+    stage = _window(value, lambda w: w['kind'] == 'stage' and w['label'] == 'C1')
+    rows = summary(value, window=stage['id'])['metrics']
+    for key in ('arrival_first_output', 'arrival_completion'):
+        text = f"{rows[key]['reason']} {rows[key]['action']}"
+        assert 'fixed concurrency' in rows[key]['reason'], (key, rows[key])
+        assert 'finished' not in text and 'Choose' not in text, (key, rows[key])
+    # The reply that can fill response latency still points to the Drain that holds it.
+    assert rows['response_latency']['action'].startswith('Choose Drain (0.90–1.90 s, 1 requests) in'), rows['response_latency']
+
+
+def test_timed_out_late_replies_are_named_as_timeouts_not_as_finished():
+    value = _mixed_load_report(timeouts=True)
+    stage = _window(value, lambda w: w['kind'] == 'stage' and not w['includes_drain'])
+    rows = summary(value, window=stage['id'])['metrics']
+    for key in ('response_latency', 'client_preparation', 'client_wait', 'arrival_first_output'):
+        text = f"{rows[key]['reason']} {rows[key]['action']}"
+        assert '2/2 timed out' in rows[key]['reason'], (key, rows[key])
+        assert 'finished' not in text and 'Choose' not in text, (key, rows[key])
+
+
+def test_recommended_window_uses_its_unique_menu_label():
+    value = _mixed_load_report()
+    stage = _window(value, lambda w: w['kind'] == 'stage' and w['label'] == 'C1')
+    drains = [w for w in value.performance['targets'][0]['windows'] if w['includes_drain'] and w['kind'] == 'stage']
+    assert len(drains) == 2
+    action = summary(value, window=stage['id'])['metrics']['response_latency']['action']
+    assert 'Choose Drain in' not in action and 'Choose Drain (0.90–1.90 s, 1 requests) in' in action
+
+
+CAUSE_PHRASES = {'single_read': 'arrived in a single read', 'truncated': 'had truncated read timing',
+                 'tool_call': 'were tool-only replies with no answer text', 'timeout': 'timed out',
+                 'no_arrival': 'were held-concurrency requests with no arrival time', 'not_recorded': 'had no recorded value'}
+
+
+@pytest.mark.parametrize('case,key,expected', [
+    ('single_read+truncated', 'tpot', {'single_read': 9, 'truncated': 1}),
+    ('single_read+truncated', 'answer_read_gap', {'single_read': 9, 'truncated': 1}),
+    ('tool+truncated', 'completion_tail', {'tool_call': 9, 'truncated': 1}),
+    ('held+arrival', 'client_wait', {'no_arrival': 1, 'not_recorded': 1}),
+    ('timeout', 'response_latency', {'timeout': 2}),
+])
+def test_mixed_cause_matrix_counts_each_cause_on_its_own_records(case, key, expected):
+    if case in {'single_read+truncated', 'tool+truncated'}:
+        rows = [(_buffered if case == 'single_read+truncated' else _tool_only)(i) for i in range(9)] + [_one_truncated()]
+        row = summary(report(rows, config={'targets': [{'name': 't'}], 'checks': ['generation'], 'stream': True}))['metrics'][key]
+    elif case == 'held+arrival':
+        value = _mixed_load_report(arrival_fields=False)
+        row = summary(value, window=_window(value, lambda w: w['kind'] == 'full')['id'])['metrics'][key]
+    else:
+        value = _mixed_load_report(timeouts=True)
+        row = summary(value, window=_window(value, lambda w: w['kind'] == 'stage' and not w['includes_drain'])['id'])['metrics'][key]
+    total = sum(expected.values())
+    for code, phrase in CAUSE_PHRASES.items():
+        named = re.search(rf'(\d+)/{total} {re.escape(phrase)}', row['reason'])
+        if code in expected:
+            assert named and int(named.group(1)) == expected[code], (code, row['reason'])
+        else:
+            assert phrase not in row['reason'], (code, row['reason'])
