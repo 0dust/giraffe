@@ -1280,6 +1280,78 @@ def _evidence_version(directory: Path) -> list[int] | None:
     return None
 
 
+def recovery_attempts(meta: dict) -> int:
+    """Stored failed recovery attempts; anything but a non-negative integer reads as 0."""
+    attempts = meta.get("recovery_attempts", 0)
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+        return 0
+    return attempts
+
+
+def recovery_retry_at(meta: dict) -> float | None:
+    """The stored retry deadline (epoch seconds), or None when absent, malformed or out of range."""
+    timestamp = meta.get("recovery_retry_at")
+    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+        return None
+    try:
+        datetime.fromtimestamp(timestamp, timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return float(timestamp)
+
+
+def journal_released(directory: Path, meta: dict) -> bool:
+    """Whether the current evidence.jsonl version was released with ``set_kept(False)``.
+
+    Appending or replacing the journal changes its version, which protects it again."""
+    released = meta.get("released_evidence")
+    return released is not None and released == _evidence_version(directory)
+
+
+NO_RECOVERY: dict = {"state": states.RECOVERY_NONE, "attempts": 0,
+                     "max_attempts": states.RECOVERY_MAX_ATTEMPTS, "retry_at": None}
+
+
+def run_recovery(directory: Path | str, meta: dict, *, report: Any = _MISSING,
+                 active_id: str | None = None) -> dict:
+    """The run's evidence recovery object, {state, attempts, max_attempts, retry_at}.
+
+    The one projection the recovery sweep and every reader (run detail, history,
+    events, storage rows, ``giraffe runs list``) decide recovery from. ``meta`` is the
+    run's metadata snapshot; every field is read from it, never re-read. An in-progress
+    state whose writer is no longer alive (``run_alive``; ``active_id`` is the server's
+    own run) reads as interrupted, as derivation and the sweep treat it. ``report`` is
+    the caller's ``report_facts`` result when it already holds one. A report.json that
+    cannot be read right now counts as complete: it is never offered for replacement.
+    """
+    directory = Path(directory)
+    if not meta or (directory / "evidence.jsonl").is_symlink() or not (directory / "evidence.jsonl").exists():
+        return dict(NO_RECOVERY)  # no journal: nothing to recover (and nothing more to read)
+    try:
+        journal = journal_intact(directory)
+    except OSError:
+        journal = True  # unreadable now: the sweep retries it, so it is never shown as settled
+    complete = False
+    if journal:
+        if report is _MISSING:
+            try:
+                report = report_facts(directory / "report.json")
+            except ReportUnreadableError:
+                report = True
+        complete = report is not None
+    attempts = recovery_attempts(meta)
+    state = meta.get("state")
+    if state in states.RUN_IN_PROGRESS_STATES and not run_alive(directory, meta, active_id=active_id):
+        state = states.RUN_INTERRUPTED  # a dead writer: the sweep recovers it like an interrupted run
+    state = states.recovery_state(
+        state, error_kind=meta.get("error_kind"), journal_intact=journal,
+        report_complete=complete, released=journal and journal_released(directory, meta), attempts=attempts)
+    retry_at = recovery_retry_at(meta) if state == states.RECOVERY_RETRYING else None
+    return {"state": state, "attempts": 0 if state == states.RECOVERY_NONE else attempts,
+            "max_attempts": states.RECOVERY_MAX_ATTEMPTS,
+            "retry_at": None if retry_at is None else datetime.fromtimestamp(retry_at, timezone.utc).isoformat()}
+
+
 def _run(directory: Path, active_id: str | None, sources: set[str], unknown_source: bool) -> dict | None:
     if directory.name.startswith(".") or directory.is_symlink() or not directory.is_dir():
         return None
@@ -1315,12 +1387,12 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
     elif meta.get("state") in states.RUN_OWNED_STATES and run_alive(directory, meta, active_id=active_id):
         reason = "run is " + meta["state"]
     elif ((directory / "evidence.jsonl").exists() and not (directory / "report.json").is_file()
-          and (meta.get("released_evidence") is None
-               or meta["released_evidence"] != _evidence_version(directory))):
+          and not journal_released(directory, meta)):
         reason = "unrecovered request evidence"
     if not directory.is_dir():
         return None
     return {"id": directory.name, "bytes": run_size(directory),
+            "recovery": run_recovery(directory, meta, active_id=active_id),
             "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat(),
             "protected": reason is not None, "protected_reason": reason, "kept": kept}
 

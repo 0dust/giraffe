@@ -103,7 +103,12 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
     try:
         report = load_report(path)
-    except FileNotFoundError as error:
+    except (FileNotFoundError, ValueError) as error:
+        # A corrupt or partial report.json (not one from another schema, not one that is
+        # unreadable right now) is rebuilt from an intact retained journal: running this
+        # command is the explicit recovery the server does not retry (recovery given_up).
+        if isinstance(error, ValueError) and not _corrupt_report_with_journal(path):
+            raise
         # An intact journal outranks summary.json: it is rebuilt into a report (F14).
         from giraffe.storage import is_baseline_path, journal_intact
 
@@ -168,6 +173,17 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
         return recovered
     _defer(deferred, _reconcile, path, report)
     return report
+
+
+def _corrupt_report_with_journal(path: Path) -> bool:
+    from giraffe.storage import is_baseline_path, journal_intact, report_facts
+
+    if not path.is_dir() or is_baseline_path(path):
+        return False
+    try:
+        return report_facts(path / "report.json") is None and journal_intact(path)
+    except OSError:
+        return False  # unreadable now: never replaced
 
 
 def _defer(deferred: list[OSError] | None, function, *args, **kwargs) -> None:
@@ -676,7 +692,11 @@ def _main(argv: list[str] | None = None) -> int:
                     print(f"{name}: {_disk_size(value) if value else 'disabled'}")
                 for row in result["runs"]:
                     protection = f"; protected: {row['protected_reason']}" if row["protected"] else ""
-                    print(f"  {row['id']}: {_disk_size(row['bytes'])} on disk{protection}")
+                    recovery = row["recovery"]
+                    recovery = ("" if recovery["state"] == states.RECOVERY_NONE else
+                                f"; recovery: {recovery['state']} ({recovery['attempts']}/{recovery['max_attempts']}"
+                                " failed attempts)")
+                    print(f"  {row['id']}: {_disk_size(row['bytes'])} on disk{protection}{recovery}")
             return 0
         if args.command == "cleanup":
             from giraffe.storage import apply_cleanup, cleanup_plan

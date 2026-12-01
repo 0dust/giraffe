@@ -102,7 +102,8 @@ Every CLI `giraffe run` with an output directory also journals finished requests
 not journaled). The journal is deleted once `report.json` is saved, so a run that
 finishes normally leaves only `report.json` and `.web.json`; scale-down runs keep it.
 If the process dies first (for example `kill -9`), `giraffe report RUN_DIR` rebuilds a
-report from the journal when no `report.json` or `summary.json` exists, saves `report.json`
+report from an intact journal when no valid `report.json` exists (an intact journal outranks
+`summary.json`, and a corrupt or partial `report.json` is rebuilt), saves `report.json`
 and `report.html` (within the default per-run storage limit) and prints the run summary.
 `report` exits 0 once it has printed a report, with or without `--html`, `--junit PATH` or
 `--summary-md PATH`, and 4 when the run folder or its report cannot be read.
@@ -113,8 +114,9 @@ Recovery:
   or this process's own PID counts as alive). When `.web.json` has no usable PID for this
   host, a recent heartbeat also refuses. If a PID was recycled, delete the stale
   `.web.json` and rerun the command;
-- leaves final artifacts authoritative: an existing or corrupt `report.json`, or a
-  `summary.json`, is never replaced from the journal;
+- leaves a valid `report.json`, or one from another schema, authoritative: it is never
+  replaced from the journal. A `report.json` that cannot be read right now is left alone
+  (exit 4); rerun the command once it can be read;
 - marks every check inconclusive and the report incomplete, with judge scores missing,
   except `scale_down`: its confirmed failures stay `fail` (so the overall result is `fail`),
   while its passing results become inconclusive;
@@ -123,9 +125,11 @@ Recovery:
 
 Recovery saves `report.json`, marks the run interrupted in `.web.json`, and leaves
 `evidence.jsonl` unchanged. Once JSON is saved, the recovered run is eligible for
-normal cleanup. To explicitly release an unrecoverable journal, use
-`giraffe runs keep RUN_DIR --off`, then preview and apply cleanup. This releases only
-the current journal: appending or replacing evidence protects it again. Active runs,
+normal cleanup. To explicitly release a journal the server will not recover (recovery
+state `given_up`, see [Evidence recovery](states.md#evidence-recovery)), use
+`giraffe runs keep RUN_DIR --off`, then preview and apply cleanup. A released journal is
+never recovered automatically. This releases only the current journal: appending or
+replacing evidence protects it again. Active runs,
 saved baseline sources and directories containing unrelated files remain protected.
 
 All newly serialized report, baseline, summary and web-state JSON is compact.

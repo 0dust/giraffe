@@ -170,8 +170,13 @@ async def test_recoverable_is_reported_beside_terminal(tmp_path, monkeypatch, st
             (directory / "evidence.jsonl").write_text(INTACT_JOURNAL)
         # Like running/stopping, a queued row whose writer may be alive is not derived (#223).
         expected = journal and state == "interrupted"
-        assert (await client.get("/api/runs/saved")).json()["recoverable"] is expected
-        assert (await client.get("/api/runs/saved/events")).json()["recoverable"] is expected
+        # A finished run the sweep never recovers from keeps its intact journal: given_up.
+        recovery = ("pending" if expected else "given_up" if journal and state in {"completed", "error"}
+                    else "none")
+        for endpoint in ("/api/runs/saved", "/api/runs/saved/events"):
+            result = (await client.get(endpoint)).json()
+            assert result["recoverable"] is expected
+            assert result["recovery"] == {"state": recovery, "attempts": 0, "max_attempts": 5, "retry_at": None}
         if state in {"completed", "interrupted", "error"}:
             row = next(run for run in (await client.get("/api/runs")).json()["runs"] if run["id"] == "saved")
             assert row["recoverable"] is expected

@@ -23,7 +23,7 @@ from giraffe.models import RunReport, known_request_counts, report_schema_error,
 from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
-from giraffe.storage import (ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
+from giraffe.storage import (NO_RECOVERY, run_recovery as storage_run_recovery, ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
                              report_facts, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
@@ -177,14 +177,14 @@ def _journal_present(directory: Path) -> bool:
         return True  # unreadable now: never shown as given up, and the summary does not take over
 
 
-def pending_recovery(directory: Path, state: str | None, *, report_available: bool,
-                     journal_present: bool | None = None) -> bool:
-    """Whether an interrupted run still has an intact journal that recovery should turn into a report.
+def run_recovery(directory: Path, meta: dict, *, report_available: bool | None,
+                 active_id: str | None = None) -> dict:
+    """The recovery object of ``meta``, the one metadata snapshot a response was built from.
 
-    An intact journal outranks summary.json: recovery rebuilds the report (F14)."""
-    if journal_present is None:
-        journal_present = _journal_present(directory)
-    return states.run_recoverable(state, journal_present, report_available)
+    ``report_available`` True when the caller already validated a complete report, else None
+    (``storage.run_recovery`` checks report.json itself)."""
+    return storage_run_recovery(directory, meta, active_id=active_id,
+                                **({"report": True} if report_available else {}))
 
 
 def _scale_down_control(directory: Path, state: str, persisted: dict | None, summary: dict | None,
@@ -209,7 +209,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                snapshot: dict | None, journal_after: int | None,
                read_api_report: Callable[[Path], dict], read_listing_report: Callable[[Path], dict | None],
                read_summary: Callable[[Path], dict], journal_live_state: Callable[[Path, int | None], dict],
-               journal_stop_fields: Callable[[Path], dict], recoverable: Callable[..., bool],
+               journal_stop_fields: Callable[[Path], dict], recovery: Callable[..., dict],
                stable: bool = False, report_path: Path | None = None, report_content: bool = True) -> dict:
     """`GET /api/runs/{id}`. `stable` omits state that can change after report.json is final.
 
@@ -223,9 +223,9 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     # produce a snapshot with neither report nor journal.
     journal_present = directory is not None and _journal_present(directory)
     meta = metadata()
+    recovery_meta = meta
     if stable:
         meta = {key: value for key, value in meta.items() if key not in VOLATILE_METADATA}
-    meta_state = meta.get("state")
     report_path = report_path or directory / "report.json"
     summary_path = directory / "summary.json" if directory is not None else None
     summary = None
@@ -326,6 +326,11 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                   next((value for value in sources if value is not None), None))
     if counts is not None:
         progress = {**progress, "request_counts": counts_for_state(state, counts)}
+    # Recovery comes from the same metadata snapshot as the run state (never a second read).
+    recovery_object = (dict(NO_RECOVERY) if directory is None or not journal_present else
+                       recovery(directory, recovery_meta,
+                                report_available=True if report_content and not listing
+                                and (persisted is not None or unsupported) else None))
     detail = {"id": identifier, "state": state,
             **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                if journal_after is not None else {}),
@@ -345,10 +350,8 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             "live_checks": list(live.get("checks", {}).values()),
             "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
             "terminal": state in states.RUN_TERMINAL_STATES,
-            "recoverable": recoverable(directory,
-                report_available=(persisted is not None or unsupported) if report_content and not listing else None,
-                journal_present=journal_present,
-                state=meta_state),
+            "recovery": recovery_object,
+            "recoverable": recovery_object["state"] in states.RECOVERY_ACTIVE_STATES,
             "phases": live.get("phases", meta.get("phases", [])),
             "config": meta.get("config") or (persisted or {}).get("manifest", {}).get("config") or journal.get("config", {}),
             "baseline_id": ((persisted or {}).get("baseline") or {}).get("saved_baseline_id", meta.get("baseline_id")),
@@ -377,22 +380,19 @@ def saved_run_detail(directory: Path | None, report: RunReport, *, stable: bool 
         return run_detail(None, report.run_id, metadata=dict, listing=False, snapshot=None, journal_after=None,
                           read_api_report=lambda path: api_report(report), read_listing_report=_unused,
                           read_summary=_unused, journal_live_state=_unused, journal_stop_fields=_unused,
-                          recoverable=lambda *args, **kwargs: False, stable=stable, report_path=Path(report_path))
+                          recovery=_unused, stable=stable, report_path=Path(report_path))
     directory = Path(directory)
     meta = public_metadata(read_metadata(directory))
 
     def unavailable(*args, **kwargs):
         raise AssertionError("listing, summary and journal reads are not used for a saved report")
 
-    def recoverable(directory, *, report_available, journal_present=None, state=None):
-        return pending_recovery(directory, meta.get("state") if state is None else state,
-                                report_available=bool(report_available), journal_present=journal_present)
 
     return run_detail(directory, directory.name, metadata=lambda: meta, listing=False, snapshot=None,
                       journal_after=None, read_api_report=lambda path: api_report(report),
                       read_listing_report=unavailable, read_summary=lambda path: public_summary(_read_object(path)),
                       journal_live_state=lambda *args: {}, journal_stop_fields=unavailable,
-                      recoverable=recoverable, stable=stable, report_path=report_path)
+                      recovery=run_recovery, stable=stable, report_path=report_path)
 
 
 def _unused(*args, **kwargs):

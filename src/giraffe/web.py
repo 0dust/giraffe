@@ -87,7 +87,8 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, journal_intact, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
-                             ReportFacts, ReportUnreadableError, open_run_file,
+                             ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
+                             recovery_retry_at, run_recovery,
                              _read as read_saved_metadata)
 from giraffe import storage as _storage
 
@@ -1528,14 +1529,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         return run_wire.public_metadata(_read(Path(path)))
 
     def metadata(directory: Path) -> dict:
+        path = directory / ".web.json"
+        try:
+            saved = saved_metadata(str(path), *_file_revision(path))
+        except (OSError, ValueError):
+            saved = {}
         with metadata_lock:
-            if directory.name in unsaved_metadata:
-                return deepcopy(unsaved_metadata[directory.name])
-            try:
-                path = directory / ".web.json"
-                return deepcopy(saved_metadata(str(path), *_file_revision(path)))
-            except (OSError, ValueError):
-                return {}
+            cached = unsaved_metadata.get(directory.name)
+            if cached is None:
+                return deepcopy(saved)
+            meta = deepcopy(cached)
+        # A journal release saved after this server cached a status it could not
+        # save (set_kept writes .web.json directly) wins on every surface.
+        if saved.get("released_evidence") is not None:
+            meta["released_evidence"] = deepcopy(saved["released_evidence"])
+        return meta
 
     def merge_resources(current: dict, saved: dict) -> dict:
         resources = {**saved, **current}
@@ -1723,10 +1731,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return False
         # An empty or unparseable journal is not recoverable: derivation falls back to
         # summary.json or the writer-stopped error, and the sweep stops retrying it.
-        if not journal_intact(directory) or effective.get("state") != states.RUN_INTERRUPTED:
+        # The same decision every API surface reports (a released journal is never
+        # recovered automatically; given_up is never retried).
+        # A journal unreadable now raises here: the sweep retries it, no attempt counted.
+        if (not journal_intact(directory) or effective.get("state") != states.RUN_INTERRUPTED
+                or run_recovery(directory, effective, report=saved)["state"] not in states.RECOVERY_ACTIVE_STATES):
             commit_metadata(directory, meta, derived)
             return False
-        if meta.get("recovery_retry_at", 0) > time.time():
+        if (recovery_retry_at(meta) or 0) > time.time():
             commit_metadata(directory, meta, derived)
             return True
         work = dict(effective)
@@ -1771,28 +1783,29 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 and not (directory / "report.json").is_file())
 
     def recovery_attempt_failed(directory: Path, meta: dict, now: str, error: Exception) -> bool:
-        """Count one failed recovery attempt (backoff, then error after 5); True while it stays pending."""
+        """Count one failed recovery attempt (backoff, then error after RECOVERY_MAX_ATTEMPTS); True while pending."""
         error_id = uuid.uuid4().hex[:8]
         with run_logging(directory):
-            if not meta.get("recovery_attempts"):
+            if not recovery_attempts(meta):
                 logger.error("Could not recover evidence [error %s]", error_id, exc_info=error)
             else:
                 logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
-                               meta["recovery_attempts"] + 1, type(error).__name__, error_id)
+                               recovery_attempts(meta) + 1, type(error).__name__, error_id)
         reason = ("disk full" if getattr(error, "errno", None) == 28 else type(error).__name__)
         outcome = {}
 
         def failed(current):
             if not recovering(directory, current):
                 return None  # Someone else resolved it; the next sweep re-derives.
-            attempts = current.get("recovery_attempts", 0) + 1
-            outcome["terminal"] = attempts >= 5
-            return ({"state": states.RUN_ERROR if attempts >= 5 else states.RUN_INTERRUPTED,
+            attempts = recovery_attempts(current) + 1
+            outcome["terminal"] = attempts >= states.RECOVERY_MAX_ATTEMPTS
+            return ({"state": states.RUN_ERROR if outcome["terminal"] else states.RUN_INTERRUPTED,
                      "finished_at": current.get("finished_at") or now,
                      "error_id": error_id, "error_kind": states.ERROR_KIND_RECOVERY_FAILED,
                      "recovery_attempts": attempts,
                      "recovery_retry_at": time.time() + _RECOVERY_SECONDS * 2 ** (attempts - 1),
-                     "error": f"Recovery failed: {reason} (attempt {attempts}/5). [error {error_id}]"}, ())
+                     "error": f"Recovery failed: {reason} (attempt {attempts}/{states.RECOVERY_MAX_ATTEMPTS})."
+                              f" [error {error_id}]"}, ())
 
         commit_metadata(directory, meta, failed)
         return not outcome.get("terminal", False)
@@ -2203,28 +2216,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def saved_summary(path: str, modified: int, size: int, inode: int, changed: int) -> dict:
         return run_wire.public_summary(_read(Path(path)))
 
-    def pending_recovery(directory: Path, *, report_available: bool | None = None,
-                         journal_present: bool | None = None,
-                         state: str | None = None) -> bool:
-        if state is None:
-            state = metadata(directory).get("state")
-        if journal_present is None:
-            try:
-                journal_present = journal_intact(directory)
-            except OSError:
-                journal_present = True  # unreadable now: never shown as given up
-        # An intact journal outranks summary.json: recovery rebuilds the report (F14).
-        if state == states.RUN_INTERRUPTED and journal_present and report_available is None:
-            # A listing summary does not validate the full report accepted by recovery.
-            # A report from another schema is complete, not recoverable; one that cannot
-            # be read now is never offered for replacement.
-            try:
-                report_available = report_facts(directory / "report.json") is not None
-            except ReportUnreadableError:
-                report_available = True
-        return run_wire.pending_recovery(directory, state, report_available=bool(report_available),
-                                         journal_present=journal_present)
-
     @_gone_as_404
     def run_detail(identifier: str, *, listing: bool = False, snapshot: dict | None = None,
                    journal_after: int | None = None, report_content: bool = True) -> dict:
@@ -2261,7 +2252,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             read_listing_report=lambda path: listing_report(str(path), *_file_revision(path)),
             read_summary=lambda path: saved_summary(str(path), *_file_revision(path)),
             journal_live_state=journal_live_state, journal_stop_fields=journal_stop_fields,
-            recoverable=pending_recovery)
+            recovery=partial(run_wire.run_recovery, active_id=active.get("id")))
 
     # Two selections per run, four runs total. Cache derived values only, never
     # expanded retained request evidence. File identity invalidates saved values.
@@ -2348,7 +2339,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         for check in report.get("checks", []):
             counts[check["status"]] += 1
         request_counts = detail["progress"].get("request_counts")
-        return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
+        return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "recovery", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
                                              "started_at", "finished_at", "bytes", "kept")} | {
             "run_id": report.get("run_id"), "overall": report.get("overall"),
             "targets": _targets(detail["config"]), "check_counts": counts,
@@ -2845,8 +2836,18 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.get("/api/storage")
     async def get_storage():
-        result = await run_in_threadpool(storage_summary, root, active_id=active.get("id"), limits=limits,
-                                         auto_cleanup=policy)
+        def read_storage():
+            result = storage_summary(root, active_id=active.get("id"), limits=limits, auto_cleanup=policy)
+            for row in result["runs"]:
+                with metadata_lock:
+                    cached = row["id"] in unsaved_metadata
+                if cached:
+                    # A status this server could not save drives its recovery, as on run detail.
+                    row["recovery"] = run_recovery(root / row["id"], metadata(root / row["id"]),
+                                                   active_id=active.get("id"))
+            return result
+
+        result = await run_in_threadpool(read_storage)
         def latest_cleanup():
             if last_auto_cleanup:
                 return dict(last_auto_cleanup)
@@ -2903,7 +2904,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 rows.append(dict.fromkeys(("run_id", "overall", "abort_reason", "stop_kind", "progress",
                                            "baseline_id", "started_at", "finished_at", "bytes"))
                             | {"id": directory.name, "state": states.RUN_ERROR, "terminal": True,
-                               "recoverable": False, "error": "Saved run files are unreadable.",
+                               "recoverable": False, "recovery": dict(NO_RECOVERY),
+                               "error": "Saved run files are unreadable.",
                                "kept": (directory / ".keep").exists(), "targets": [],
                                "check_counts": dict.fromkeys(states.CHECK_STATUSES, 0),
                                "request_counts": None})
@@ -3043,7 +3045,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     async def run_events(identifier: str, after: int = Query(0, ge=0)):
         _directory(root, identifier)
         deadline = asyncio.get_running_loop().time() + _EVENT_WAIT_SECONDS
-        recoverable = False
+        recovery = dict(NO_RECOVERY)
         while True:
             feed = feeds.get(identifier)
             if feed is None:
@@ -3058,7 +3060,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         return {"seq": detail["seq"], "reset": detail["journal_reset"], "idle": detail["journal_idle"],
                                 "events": [], "records": detail["live_requests"], "checks": [], "state": detail["state"],
                                 "terminal": detail["terminal"], "recoverable": detail["recoverable"],
-                                "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
+                                "recovery": detail["recovery"], "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                                 "scale_down_control": detail.get("scale_down_control"),
                                 "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
                                 "live_request_summary": detail["live_request_summary"],
@@ -3066,19 +3068,19 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return {"seq": detail["seq"], "reset": True, "events": [], "records": [], "checks": [],
                         "state": detail["state"], "error": detail.get("error"),
                         "terminal": detail["terminal"], "recoverable": detail["recoverable"],
-                        "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
+                        "recovery": detail["recovery"], "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                         "scale_down_control": detail.get("scale_down_control"),
                         "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
                         "live_request_summary": detail["live_request_summary"],
                         "live_request_count": detail["live_request_count"]}
-            recoverable = False
+            recovery = dict(NO_RECOVERY)
             # Rows the files can still advance show the same derived state as detail/list (I1).
             if feed.get("terminal") and feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR):
                 revision = metadata_revision(identifier)  # taken before the read
                 # Listing mode: derivation needs the small cached report fields, never a
                 # full parse of an unchanged (possibly huge) report per poll (C2).
                 detail = await run_in_threadpool(partial(run_detail, identifier, listing=True))
-                recoverable = detail["recoverable"]
+                recovery = detail["recovery"]  # the snapshot the feed's state is reconciled to below
                 reconcile_feed(identifier, {key: detail.get(key) for key in (
                     "state", "abort_reason", "stop_kind", "error", "error_id")},
                     request_counts=detail["progress"].get("request_counts"), revision=revision)
@@ -3125,7 +3127,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         return {"seq": seq, "reset": reset, "events": events, "records": list(records.values()),
                 "checks": list(checks.values()), "state": feed["state"],
                 "terminal": feed["state"] in states.RUN_TERMINAL_STATES,
-                "recoverable": recoverable,
+                "recovery": recovery, "recoverable": recovery["state"] in states.RECOVERY_ACTIVE_STATES,
                 "progress": run_wire.progress_snapshot(feed), "live_request_count": feed["live_request_count"],
                 "scale_down_control": feed.get("scale_down_control", feed["meta"].get("scale_down_control")),
                 "live_request_summary": feed["live_request_summary"],
