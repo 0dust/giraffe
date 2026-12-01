@@ -8,7 +8,9 @@ Callers read and cache files; these functions only shape values.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Callable
@@ -21,7 +23,8 @@ from giraffe.models import RunReport, known_request_counts, report_schema_error,
 from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
-from giraffe.storage import read_metadata, run_size
+from giraffe.storage import (ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
+                             report_facts, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
 COMPACT_REQUEST_FIELDS = frozenset({
@@ -38,7 +41,8 @@ VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup")
 
 
 def _read_object(path: Path) -> dict:
-    value = json.loads(path.read_text())
+    with os.fdopen(open_run_file(path), encoding="utf-8") as stream:
+        value = json.loads(stream.read())
     if not isinstance(value, dict):
         raise ValueError("Expected a JSON object")
     return value
@@ -166,13 +170,20 @@ def api_report(report: RunReport) -> dict:
     return result
 
 
+def _journal_present(directory: Path) -> bool:
+    try:
+        return journal_intact(directory)
+    except OSError:
+        return True  # unreadable now: never shown as given up, and the summary does not take over
+
+
 def pending_recovery(directory: Path, state: str | None, *, report_available: bool,
-                     summary_available: bool | None = None, journal_present: bool | None = None) -> bool:
-    """Whether an interrupted run still has a journal that recovery should turn into a report."""
+                     journal_present: bool | None = None) -> bool:
+    """Whether an interrupted run still has an intact journal that recovery should turn into a report.
+
+    An intact journal outranks summary.json: recovery rebuilds the report (F14)."""
     if journal_present is None:
-        journal_present = (directory / "evidence.jsonl").is_file()
-    if (directory / "summary.json").is_file() if summary_available is None else summary_available:
-        return False  # Recovery leaves a final verdict summary in charge.
+        journal_present = _journal_present(directory)
     return states.run_recoverable(state, journal_present, report_available)
 
 
@@ -199,15 +210,18 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                read_api_report: Callable[[Path], dict], read_listing_report: Callable[[Path], dict | None],
                read_summary: Callable[[Path], dict], journal_live_state: Callable[[Path, int | None], dict],
                journal_stop_fields: Callable[[Path], dict], recoverable: Callable[..., bool],
-               stable: bool = False, report_path: Path | None = None) -> dict:
+               stable: bool = False, report_path: Path | None = None, report_content: bool = True) -> dict:
     """`GET /api/runs/{id}`. `stable` omits state that can change after report.json is final.
+
+    ``report_content=False``: the detail without the report body (events), so an
+    unchanged report.json is only read through the per-revision summaries (C2).
 
     Without a `directory` the run is the report file `report_path` alone: no run folder file is read.
     """
     # Check journal existence before report/summary reads so concurrent
     # recovery (which writes report.json then removes evidence.jsonl) cannot
     # produce a snapshot with neither report nor journal.
-    journal_present = directory is not None and (directory / "evidence.jsonl").is_file()
+    journal_present = directory is not None and _journal_present(directory)
     meta = metadata()
     if stable:
         meta = {key: value for key, value in meta.items() if key not in VOLATILE_METADATA}
@@ -216,11 +230,18 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     summary_path = directory / "summary.json" if directory is not None else None
     summary = None
     summary_present = summary_path is not None and summary_path.is_file()
-    if summary_present and not summary_path.is_symlink():
+    report_valid = False
+    if summary_present and report_path.is_file() and not report_path.is_symlink():
+        # A valid report.json outranks a stale summary.json, as in derivation (F14).
+        with contextlib.suppress(ReportUnreadableError):
+            report_valid = isinstance(report_facts(report_path), ReportFacts)
+    if summary_present and not summary_path.is_symlink() and not report_valid:
         try:
             summary = deepcopy(read_summary(summary_path))
-            meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
-                    or "The report could not be saved. Only check summaries are available."}
+            # An intact journal of a run with its own metadata is still recoverable (F14).
+            if not journal_present or not meta:
+                meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
+                        or "The report could not be saved. Only check summaries are available."}
         except (OSError, ValueError):
             pass
     if not meta and not report_path.is_file():
@@ -228,15 +249,23 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     persisted, unsupported = None, False
     if report_path.is_file() and summary is None:
         try:
-            if listing:
+            if listing or not report_content:
                 persisted = read_listing_report(report_path)
+                if persisted is not None and not listing:
+                    # Detail semantics without the body: a schema-invalid report is
+                    # unreadable exactly as a full parse finds it (cached per revision).
+                    try:
+                        persisted = deepcopy(persisted) if report_facts(report_path) is not None else None
+                    except ReportUnreadableError:
+                        persisted = None
                 if persisted is None:
                     raise HTTPException(404, "Saved report is unreadable")
                 if "schema_version" in persisted and (schema := report_schema_error(persisted["schema_version"])):
                     raise HTTPException(410, schema)
             else:
                 persisted = dict(read_api_report(report_path))
-        except (HTTPException, FileNotFoundError, NotADirectoryError) as exc:
+        except (HTTPException, OSError) as exc:
+            # Missing, or unreadable for this request only (a transient error is never cached).
             persisted = None
             unsupported = isinstance(exc, HTTPException) and exc.status_code == 410
             error = exc.detail if unsupported else "Saved report is unreadable."
@@ -266,7 +295,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             journal = journal_stop_fields(directory)
     request_feed = live or journal
     if persisted is not None:
-        stop_kind = persisted.get("stop_kind") if listing else stop_kind_of(persisted)
+        stop_kind = persisted.get("stop_kind") if listing or not report_content else stop_kind_of(persisted)
         abort_reason = persisted.get("abort_reason")
     elif summary is not None:
         stop_kind = summary.get("stop_kind")
@@ -317,8 +346,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
             "terminal": state in states.RUN_TERMINAL_STATES,
             "recoverable": recoverable(directory,
-                report_available=None if listing else persisted is not None or unsupported,
-                summary_available=summary_present,
+                report_available=(persisted is not None or unsupported) if report_content and not listing else None,
                 journal_present=journal_present,
                 state=meta_state),
             "phases": live.get("phases", meta.get("phases", [])),
@@ -356,10 +384,9 @@ def saved_run_detail(directory: Path | None, report: RunReport, *, stable: bool 
     def unavailable(*args, **kwargs):
         raise AssertionError("listing, summary and journal reads are not used for a saved report")
 
-    def recoverable(directory, *, report_available, summary_available=None, journal_present=None, state=None):
+    def recoverable(directory, *, report_available, journal_present=None, state=None):
         return pending_recovery(directory, meta.get("state") if state is None else state,
-                                report_available=bool(report_available), summary_available=summary_available,
-                                journal_present=journal_present)
+                                report_available=bool(report_available), journal_present=journal_present)
 
     return run_detail(directory, directory.name, metadata=lambda: meta, listing=False, snapshot=None,
                       journal_after=None, read_api_report=lambda path: api_report(report),

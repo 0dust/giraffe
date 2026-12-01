@@ -253,6 +253,24 @@ After the server gives up recovering a run, `giraffe report <run-dir> --html` ca
 The API reports `error` for a completed run whose saved report is unreadable. This does not rewrite `.web.json`.
 Repeated writes of the same run state are allowed.
 
+### Error kinds
+
+Every writer of `.web.json` `error` also sets `error_kind`, so reconciliation never matches on message text. Internal; not part of `giraffe states`.
+
+| Kind | Written when |
+| --- | --- |
+| `recovery_failed` | An evidence recovery attempt failed |
+| `writer_stopped` | The owning process died before a report was saved |
+| `server_stopped` | The local server stopped mid-run |
+| `status_unsaved` | The final status could not be saved |
+| `html_export` | `report.html` failed; `report.json` is complete |
+| `report_cleanup` | Cleanup after publishing failed; `report.json` is complete |
+| `report_unsaved` | `report.json` failed; `summary.json` was written when the disk allowed it |
+| `run_failed` | The run raised before export |
+| `finalization_failed` | Server finalization raised |
+
+Reconciliation derives state from the files on disk. A valid `report.json` clears the recovery keys `recovery_attempts` and `recovery_retry_at`, and clears `error`, `error_id` and `error_kind` for `recovery_failed`, `writer_stopped`, `server_stopped`, `status_unsaved` and `report_unsaved`, and for `html_export` once `report.html` exists. Error keys are cleared only when the row leaves `error`; an `error` row always keeps its explanation. A valid `report.json` also sets `stop_kind` and `abort_reason` from the report and outranks `summary.json` everywhere: reconciliation (and server recovery) removes a superseded `summary.json`, and a leftover one is ignored. An intact `evidence.jsonl` (its first line is a complete header or record; an empty or truncated journal is not intact) keeps the run recoverable even when `summary.json` exists; any other `error` row (for example a given-up recovery) stays `error` until recovered explicitly. Only an in-progress row (`queued`, `running`, `stopping`) with a live owner is left alone. Reconciliation and recovery never write, lock or remove anything under `.baselines`, and read run metadata files (`.web.json`, `summary.json`) only up to 1 MiB.
+
 ## Stop reasons
 
 | Value | Meaning | Terminal? |

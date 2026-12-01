@@ -36,7 +36,8 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import DEFAULT_LIMITS, fsync_directory, run_folder_lock, update_metadata, write_metadata
+from .storage import (DEFAULT_LIMITS, fsync_directory, is_baseline_path, journal_intact, open_run_file,
+                      run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 
@@ -2860,7 +2861,9 @@ def save_baseline_report(source: Path, destination: Path, *, replace: bool = Fal
                          report: RunReport | None = None, portable: bool = False) -> None:
     """Publish a private snapshot; portable CLI exports remain mode 0644."""
     source, destination = Path(source), Path(destination)
-    report = report if report is not None else RunReport.model_validate_json(source.read_text())
+    if report is None:
+        with os.fdopen(open_run_file(source, follow_symlinks=True), encoding="utf-8") as stream:
+            report = RunReport.model_validate_json(stream.read())
     retained = _retained(report)
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
@@ -2875,7 +2878,7 @@ def save_baseline_report(source: Path, destination: Path, *, replace: bool = Fal
         elif (source.name == "report.json" and not source.is_symlink() and retained == report
               and report._source_schema == CURRENT_SCHEMA):
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "wb") as outgoing, source.open("rb") as incoming:
+            with os.fdopen(descriptor, "wb") as outgoing, os.fdopen(open_run_file(source), "rb") as incoming:
                 shutil.copyfileobj(incoming, outgoing, length=65536)
                 outgoing.flush()
                 os.fsync(outgoing.fileno())
@@ -3419,10 +3422,21 @@ def _atomic_write_chunks(path: Path, chunks) -> None:
             file.flush()
             os.fsync(file.fileno())
         temporary.replace(path)
-        fsync_directory(path.parent)
+        temporary = None
+        try:
+            fsync_directory(path.parent)
+        except OSError as error:
+            raise PublishedWriteError(error) from error
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+class PublishedWriteError(OSError):
+    """A failure after the atomic rename: ``path`` already holds the complete new contents."""
+
+    def __init__(self, error: OSError):
+        super().__init__(error.errno, error.strerror, error.filename)
 
 
 def _atomic_write(path: Path, contents: str) -> None:
@@ -3473,13 +3487,24 @@ def _remove_previous_page(directory: Path) -> None:
 
 
 def write_report(report: RunReport, directory: Path, *, max_run_storage: int = DEFAULT_LIMITS["max_run_storage"],
-                 preserve_evidence: bool = False) -> Path:
-    """Save compact JSON. report.html is written afterwards by report_html.write_report_html."""
+                 preserve_evidence: bool = False, create_directory: bool = True) -> Path:
+    """Save compact JSON. report.html is written afterwards by report_html.write_report_html.
+
+    ``create_directory=False`` (and ``preserve_evidence=True``) only update an existing
+    run: a directory cleanup deleted meanwhile is never recreated. The latency summary
+    goes into ``.web.json`` of any non-``.baselines`` run directory (history readers
+    need it even without lifecycle metadata; reconciliation ignores such rows). A
+    superseded summary.json is removed by ``storage.reconcile_run_metadata``.
+    """
     if isinstance(max_run_storage, bool) or not isinstance(max_run_storage, int) or max_run_storage < 0:
         raise ValueError("max_run_storage must be a non-negative integer")
     directory = Path(directory)
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        if preserve_evidence or not create_directory:
+            if not directory.is_dir():
+                raise FileNotFoundError(errno.ENOENT, "Run directory no longer exists", str(directory))
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         raise ReportWriteError(error, "report.json", json_complete=False) from error
     retained = refresh_saved_observations(_retained(report))
@@ -3493,7 +3518,8 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     from .latency import latency_summary
 
     try:
-        update_metadata(directory, {"latency_summary": latency_summary(report)})
+        if not is_baseline_path(directory):
+            update_metadata(directory, {"latency_summary": latency_summary(report)})
     except Exception as error:
         logger.exception("Could not save latency summary for %s", report.run_id)
         reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
@@ -3506,29 +3532,41 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
         try:
             held.enter_context(run_folder_lock(directory))
             _atomic_write_chunks(json_path, _report_json_chunks(retained))
+        except PublishedWriteError as error:
+            # report.json is durably renamed into place; only the directory fsync failed.
+            raise ReportWriteError(error, "report.json", json_complete=True) from error
         except OSError as error:
             raise ReportWriteError(error, "report.json", json_complete=False) from error
         # The completed, durably published report now owns the evidence. A crash
-        # before this point must leave the journal available for recovery.
-        try:
-            if not preserve_evidence:
+        # before this point must leave the journal available for recovery. A preserved
+        # journal needs no second fsync: _atomic_write_chunks already synced the rename.
+        if not preserve_evidence:
+            try:
                 (directory / "evidence.jsonl").unlink(missing_ok=True)
-            fsync_directory(directory)
-        except OSError as error:
-            raise ReportWriteError(error, "evidence.jsonl", json_complete=True) from error
+                fsync_directory(directory)
+            except OSError as error:
+                raise ReportWriteError(error, "evidence.jsonl", json_complete=True) from error
         _remove_previous_page(directory)
     return json_path
 
 
 def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> str:
+    if is_baseline_path(directory):
+        # Baselines are never modified: no report removal, no summary.json.
+        return f"Report could not be saved ({_write_failure_reason(error)}); baselines are left untouched."
     if getattr(error, "json_complete", False):
         return report_write_warning(error)
     from .runner import cause_of, finished_fields
 
     reason = _write_failure_reason(error)
-    prefix = (f"Report could not be saved ({reason}). Request evidence for "
-              f"{len(report.requests)} requests was lost; ")
     directory = Path(directory)
+    # An intact journal still holds the evidence; recovery rebuilds the report from it.
+    try:
+        kept = journal_intact(directory)
+    except OSError:
+        kept = True  # unreadable now, not gone: recovery retries it
+    prefix = (f"Report could not be saved ({reason}). Request evidence for "
+              f"{len(report.requests)} requests was {'kept for recovery' if kept else 'lost'}; ")
     for name in ("report.json", "report.html"):
         try:
             (directory / name).unlink(missing_ok=True)
@@ -3544,8 +3582,9 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
                                else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]")}
                           for check in report.checks]}
     try:
-        directory.mkdir(parents=True, exist_ok=True)
         _atomic_write(directory / "summary.json", json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
+    except PublishedWriteError:
+        return message  # summary.json is in place; only the directory fsync failed
     except OSError:
         return prefix + "no summary could be saved."
     return message
