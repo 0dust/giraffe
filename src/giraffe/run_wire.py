@@ -17,14 +17,14 @@ from typing import Callable
 
 from fastapi import HTTPException
 
-from giraffe import states
+from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.storage import (NO_RECOVERY, run_recovery as storage_run_recovery, ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
-                             report_facts, run_activity, run_size)
+                             report_facts, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
 COMPACT_REQUEST_FIELDS = frozenset({
@@ -331,7 +331,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                        recovery(directory, recovery_meta,
                                 report_available=True if report_content and not listing
                                 and (persisted is not None or unsupported) else None))
-    activity = (run_activity(directory, meta)
+    activity = (storage.run_activity(directory, meta)
                 if directory is not None and not stable and not live and state in states.RUN_OWNED_STATES else None)
     detail = {"id": identifier, "state": state, "activity": activity,
             **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
