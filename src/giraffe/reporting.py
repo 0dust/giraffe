@@ -595,7 +595,7 @@ def _timing_quality(report, target, records, metrics):
 
 
 def _valid_completion(record: RequestRecord, check: str | None) -> bool:
-    if check == "multi_user" and record.workload.get("session_id"):
+    if check == "multi_user":
         return _user_valid_completion(record)
     return request_outcome(record) == "ok"
 
@@ -642,8 +642,7 @@ def _metric_values(records: list[RequestRecord], *, check: str | None = None,
     values = {name: timing_values(name, measure) for name, measure in timing.items()}
     return {
         "valid_completion_rate": [float(success) for success in valid],
-        "error_rate": [float(_user_error(r) if check == "multi_user" and r.workload.get("session_id")
-                             else outcome in states.REQUEST_OUTCOME_ERRORS)
+        "error_rate": [float(_user_error(r) if check == "multi_user" else outcome in states.REQUEST_OUTCOME_ERRORS)
                        for r in records if (outcome := request_outcome(r)) == "ok"
                        or outcome in states.REQUEST_OUTCOME_ERRORS],
         "correctness_rate": [float(r.score) for r in records if r.score is not None],
