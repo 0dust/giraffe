@@ -601,15 +601,17 @@ def test_main_shaped_journal_recovery_stays_inconclusive(tmp_path):
     assert recovered.overall == "inconclusive"
 
 
-def test_main_saved_retention_all_vs_none_baselines_compare_equal():
+def test_main_saved_retention_all_vs_none_baselines_are_not_comparable():
     from giraffe.reporting import compare_baseline
     from tests.test_reporting import make_report
     current, baseline = make_report(count=8), make_report("baseline", count=8)
     current.requests[0] = _main_saved({**current.requests[0].model_dump(), **MAIN_NONE_BUDGET})
     baseline.requests[0] = _main_saved({**baseline.requests[0].model_dump(), **MAIN_NONE_BUDGET,
                                         "reasoning": "thinking", "reasoning_tokens": 12})
+    for run in (current, baseline):
+        run.manifest.pop("outcome_counting_version", None)
     compared = compare_baseline(current, baseline)
-    rows = {row["metric"]: row for row in compared.baseline["targets"][0]["comparisons"]}
-    assert rows["error_rate"]["current"] == rows["error_rate"]["baseline"]
-    assert not any(row["status"] == "fail" for row in rows.values())
+    # Both sides were counted by main's rule, so neither can establish a regression.
+    assert compared.baseline["comparability"] == "not_comparable"
+    assert not any(row["status"] == "fail" for row in compared.baseline["targets"][0]["comparisons"])
     assert compared.overall != "fail"

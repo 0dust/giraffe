@@ -306,8 +306,17 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
             is_supported_schema(report.schema_version), is_supported_schema(baseline.schema_version)))
     if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
         setting_reason("Client timing measurement methods differ; rerun the baseline.", "timing_method_differs")
-    if report.manifest.get("outcome_counting_version", 1) != baseline.manifest.get("outcome_counting_version", 1):
-        setting_reason("Request outcome counting rules differ; rerun the baseline.", "outcome_counting_differs")
+    outdated = [side for side, run in (("current", report), ("baseline", baseline))
+                if run.manifest.get("outcome_counting_version", 1) != states.OUTCOME_COUNTING_VERSION]
+    if len(outdated) == 2:
+        # Same old rule on both sides is still not evidence: older counts depend on
+        # retained response bodies, so identical results can count differently.
+        setting_reason("Both reports use older request outcome counting rules; rerun both runs.",
+                       "outcome_counting_outdated")
+    elif outdated == ["baseline"]:
+        setting_reason("Request outcome counting rules differ; rerun the baseline.", "outcome_counting_differs", side="baseline")
+    elif outdated == ["current"]:
+        setting_reason("Request outcome counting rules differ; rerun the current run.", "outcome_counting_differs", side="current")
     current_limits, baseline_limits = _limits_reached(report), _limits_reached(baseline)
 
     def shared_abort(run, limits):
@@ -2241,7 +2250,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         current_access = next((check for check in report.checks if check.id == "gateway_access"
                                and check.target == name and check.required), None)
         access_reasons = list(identity_reasons) + [text for text in reasons
-                                                  if reason_details[text]["code"] == "outcome_counting_differs"]
+                                                  if reason_details[text]["code"] in {"outcome_counting_differs", "outcome_counting_outdated"}]
         if current_access and "gateway_access" in config.get("checks", []):
             old_access = next((check for check in baseline.checks if check.id == "gateway_access"
                                and check.target == name and check.required), None)

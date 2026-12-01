@@ -62,6 +62,7 @@ BASELINE_REASON_CODES: Final = {
     "schema_differs": BASELINE_NOT_COMPARABLE,
     "timing_method_differs": BASELINE_NOT_COMPARABLE,
     "outcome_counting_differs": BASELINE_NOT_COMPARABLE,
+    "outcome_counting_outdated": BASELINE_NOT_COMPARABLE,
     "run_aborted": BASELINE_NOT_COMPARABLE,
     "evaluation_failed": BASELINE_NOT_COMPARABLE,
     "config_unsupported": BASELINE_NOT_COMPARABLE,
@@ -132,6 +133,9 @@ REQUEST_OUTCOMES: Final = (
     "budget_exhausted", "failed", "invalid", "ok",
 )
 REQUEST_OUTCOME_ERRORS: Final = frozenset({"invalid", "failed", "timeout"})
+# Manifests without the key were counted with version 1. Comparisons need both
+# sides on this version: older counts cannot be reclassified after retention.
+OUTCOME_COUNTING_VERSION: Final = 2
 REQUEST_OUTCOME_EXCLUDED: Final = frozenset({
     "intentional_stop", "cancelled", "budget_exhausted", "not_dispatched",
 })

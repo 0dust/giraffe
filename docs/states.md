@@ -98,7 +98,8 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `target_differs` | `not_comparable` | Recorded target identity values differ. |
 | `schema_differs` | `not_comparable` | Report schema is unsupported. |
 | `timing_method_differs` | `not_comparable` | Client timing measurement methods differ. |
-| `outcome_counting_differs` | `not_comparable` | Request outcome counting rules differ; rerun the baseline. |
+| `outcome_counting_differs` | `not_comparable` | Request outcome counting rules differ; rerun the side with the older rule (`side`). |
+| `outcome_counting_outdated` | `not_comparable` | Both reports use an older outcome counting rule; rerun both runs. |
 | `run_aborted` | `not_comparable` | Run was aborted. |
 | `evaluation_failed` | `not_comparable` | Answer evaluation failed. |
 | `config_unsupported` | `not_comparable` | Recorded configuration version is unsupported. |
@@ -210,13 +211,16 @@ The shared outcome and error denominator leave these deliberate additions:
 | --- | --- |
 | Runner | Serving failures exclude stress-scenario timeouts and context rejections. The live failed count includes preparation failures and `score is False`; probe scenarios are otherwise excluded. Designed deadline/cancel probes remain intentional stops when their request timeout fires first. |
 | Multi-user | User-visible errors also include `score is False` and truncated conversation turns. Missing terminal turns remain in that error denominator. Intentional rows remain outside timing-attainment attempts. Preparation failures still stop the run at the error threshold and prevent affected users and windows from passing; existing throughput and comparison failures retain their verdicts, while measurement-only results stay measured with the warning. |
-| Traffic | A non-intentional cancellation still blocks a stage pass. A preparation failure prevents a passing stage; existing failure explanations remain unchanged. Offer-ledger `dropped_*` and `not_offered` counts have no request record. Execution errors remain failed and evaluated in aggregate counts; nested `outcome_counts` partitions actual records only. |
 | Load test | Offer-ledger `not_sent` stays separate. Any cancellation still makes a group inconclusive. |
 | Scale down / gateway policy | Preparation failures and reasoning-budget exhaustion are not server errors and cannot establish a pass. Observed server or policy failures still take precedence. Scale down additionally requires clean stream termination, a recognized terminal finish reason, and no response-level error. Gateway HTTP 429 evidence is classified against the declared policy. |
 
-New manifests declare `outcome_counting_version: 2`; an absent value means version
-1. Different versions produce baseline reason `outcome_counting_differs`, verdict
-`not_comparable`, and prose "Request outcome counting rules differ; rerun the baseline."
+New manifests declare `outcome_counting_version: 2`. A saved report file without the
+key loads as version 1, which covers every report saved before this rule. A comparison needs both sides on the current version, because older counts depend
+on retained response bodies: identical results saved with different `retention` can
+count differently. If one side is older, the reason is `outcome_counting_differs`
+with `side` naming it ("rerun the baseline" or "rerun the current run"). If both are
+older, the reason is `outcome_counting_outdated` ("rerun both runs"). Both are
+`not_comparable`.
 
 ## Run state
 

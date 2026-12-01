@@ -250,7 +250,7 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
             from giraffe.runner import record_sink, request_counts_sink
 
             writer = EvidenceWriter(directory, manifest={
-                "config": safe_config(config.model_dump(mode="json")), "outcome_counting_version": 2})
+                "config": safe_config(config.model_dump(mode="json")), "outcome_counting_version": states.OUTCOME_COUNTING_VERSION})
             writer.request_counts_start(preflight_counts or {})
             sink_token = record_sink.set(writer.record_finished)
             counts_token = request_counts_sink.set(writer.request_counts_snapshot)
@@ -1127,7 +1127,7 @@ def _blocked_outputs(config: RunConfig, args: argparse.Namespace, directory: Pat
     now = datetime.now(timezone.utc).isoformat()
     report = RunReport(run_id=directory.name, started_at=now, finished_at=now, overall="blocked",
                        abort_reason=reason, manifest={
-                           "config": config.model_dump(mode="json"), "outcome_counting_version": 2},
+                           "config": config.model_dump(mode="json"), "outcome_counting_version": states.OUTCOME_COUNTING_VERSION},
                        checks=[CheckResult(id=check, target=target.name, title=CHECK_NAMES[check],
                                            status="blocked", summary=reason)
                                for target in config.targets for check in config.checks])

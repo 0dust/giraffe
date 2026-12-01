@@ -2743,6 +2743,20 @@ class RunReport(PersistedModel):
 
     @model_validator(mode="before")
     @classmethod
+    def declare_outcome_counting(cls, value):
+        """Saved files without the key were counted by version 1; new reports by this build."""
+        if not isinstance(value, dict) or not isinstance(value.get("manifest"), dict):
+            return value
+        if "outcome_counting_version" in value["manifest"]:
+            return value
+        from .states import OUTCOME_COUNTING_VERSION
+        # A saved report always carries schema_version; a report built in memory is
+        # counted by this code's request_outcome().
+        version = 1 if "schema_version" in value or "report_format" in value else OUTCOME_COUNTING_VERSION
+        return {**value, "manifest": {**value["manifest"], "outcome_counting_version": version}}
+
+    @model_validator(mode="before")
+    @classmethod
     def require_current_schema(cls, value):
         if not isinstance(value, dict) or "schema_version" not in value:
             return value
