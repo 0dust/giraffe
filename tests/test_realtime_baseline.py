@@ -97,14 +97,27 @@ def test_asyncio_run_executor_job_teardown_is_free():
         return await loop.run_in_executor(None, int, "7")
     assert asyncio.run(main()) == 7
 
-def test_unfired_hang_guard_is_free():
-    # CI repro (F95): the loop idles in select with a 5 s timeout armed while a
-    # thread computes; the timeout never fires, so nothing waited for the clock.
+def test_unfired_hang_guard_is_counted():
+    # A hang guard on a real loop is counted at creation, fired or not (F95 is
+    # settled by creation counting: no dependence on whether the loop idles).
     async def main():
-        loop = asyncio.get_running_loop()
-        # The worker releases the GIL (as file I/O does), so the loop reaches select.
-        return await asyncio.wait_for(loop.run_in_executor(None, threading.Event().wait, 0.05), 5)
-    assert asyncio.run(main()) is False
+        return await asyncio.wait_for(asyncio.sleep(0), 5)
+    asyncio.run(main())
+
+def test_periodic_product_timer_finishing_early_is_counted():
+    # The run monitor's shape: a 50 ms periodic tick, but the run ends first.
+    # Counting only fired timers flagged this on slow runners only.
+    async def main():
+        done = asyncio.Event()
+        async def monitor():
+            while not done.is_set():
+                await asyncio.sleep(.05)
+        task = asyncio.create_task(monitor())
+        await asyncio.sleep(0)
+        done.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(main())
 '''
 
 
@@ -128,20 +141,23 @@ def run_planted(tmp_path, source, name):
 def test_planted_real_time_tests_fail_via_guard_and_ast(tmp_path):
     name = f"test_zz_planted_realtime_{os.getpid()}.py"
     out, outcomes = run_planted(tmp_path, PLANTED, name)
-    for test in ("test_asyncio_run_50ms", "test_time_sleep_50ms", "test_fake_endpoint", "test_thread_started_by_test_waits"):
+    for test in ("test_asyncio_run_50ms", "test_time_sleep_50ms", "test_fake_endpoint", "test_thread_started_by_test_waits",
+                 "test_unfired_hang_guard_is_counted", "test_periodic_product_timer_finishing_early_is_counted"):
         kind, message = outcomes[test]
         assert kind == "error" and "really waited" in message, (test, outcomes[test], out.stdout[-2000:])
-    assert "timer fired" in outcomes["test_asyncio_run_50ms"][1]
+    assert "timer created timeout=0.05" in outcomes["test_asyncio_run_50ms"][1]
+    assert "timer created timeout=5" in outcomes["test_unfired_hang_guard_is_counted"][1]
+    assert "timer created timeout=0.05" in outcomes["test_periodic_product_timer_finishing_early_is_counted"][1]
     assert "time.sleep timeout=0.05" in outcomes["test_time_sleep_50ms"][1]
     assert "FakeEndpoint.__enter__" in outcomes["test_fake_endpoint"][1]
     assert "Event.wait timeout=0.05" in outcomes["test_thread_started_by_test_waits"][1]
     for test in ("test_virtual_hour_is_free", "test_marked_realtime_may_wait", "test_tiny_sleep_is_free",
-                 "test_sysctl_probe_is_exempt", "test_asyncio_run_executor_job_teardown_is_free",
-                 "test_unfired_hang_guard_is_free"):
+                 "test_sysctl_probe_is_exempt", "test_asyncio_run_executor_job_teardown_is_free"):
         assert outcomes[test] == ("passed", ""), (test, outcomes[test])
     flagged = scan_source(PLANTED, f"tests/{name}")
     assert [p.split("::")[1].split(" ")[0] for p in flagged] == [
-        "test_asyncio_run_50ms", "test_time_sleep_50ms", "test_thread_started_by_test_waits"], flagged
+        "test_asyncio_run_50ms", "test_time_sleep_50ms", "test_thread_started_by_test_waits",
+        "test_periodic_product_timer_finishing_early_is_counted"], flagged
 
 
 def test_realtime_mark_without_reason_is_a_usage_error(tmp_path):
