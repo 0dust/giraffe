@@ -278,6 +278,26 @@ def _cohort_schedule(group, all_records, observation):
     return indices
 
 
+def stage_intervals(group, indices, observation):
+    """Yield (index, stage, start, end, end_inclusive) for the cohort's recorded stage windows."""
+    start, end = _observed_interval(group)
+    stages = observation.get("schedule_transitions", [])
+    for index in indices:
+        stage = stages[index]
+        left = stage["start_ms"]
+        right = stage.get("end_ms") if stage.get("end_ms") is not None else end
+        if start is None or end is None or right < start or left > end:
+            continue
+        yield index, stage, left, right, not any(stages[other].get("start_ms") == right for other in indices)
+
+
+def completion_stages(records, group, all_records, observation):
+    """Label of the cohort's recorded stage window (Drain included) holding each completion, else None."""
+    windows = list(stage_intervals(group, _cohort_schedule(group, all_records, observation), observation))
+    return [next((_stage_label(stage) for _, stage, left, right, inclusive in windows
+                  if left <= r.completed_ms <= right and (inclusive or r.completed_ms < right)), None) for r in records]
+
+
 def _stage_label(stage):
     if stage.get("kind") == "drain":
         return "Drain"
@@ -971,13 +991,7 @@ def build_performance(report, *, target=None, window=None):
                           population="One comparable workload across its recorded load stages; preparation, shapes, sources and control/probe roles remain separate.")
             _window_labels(window, start)
             windows.append(window)
-            for index in indices:
-                stage = stages[index]
-                left = stage["start_ms"]
-                right = stage.get("end_ms") if stage.get("end_ms") is not None else end
-                if start is None or end is None or right < start or left > end:
-                    continue
-                inclusive = not any(stages[other].get("start_ms") == right for other in indices)
+            for index, stage, left, right, inclusive in stage_intervals(group, indices, observation):
                 dispatched = sum(row.dispatch_ms is not None and left <= row.dispatch_ms < right for row in group)
                 completed = sum(row.completed_ms is not None and left <= row.completed_ms <= right and (inclusive or row.completed_ms < right) for row in group)
                 drain = stage.get("kind") == "drain"

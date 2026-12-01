@@ -317,17 +317,28 @@ def window_gap(rule, f):
         return None
     stage = f.window.get("kind") == "stage"
     duration = f"{f.duration:g} s " if f.duration else ""
-    outcome = (f"{len(f.late)} finished after it ended (during drain)." if f.late else
-               f"{len(f.in_flight)} had not finished when the run ended.")
-    reason = f"This {duration}{'stage' if stage else 'window'} dispatched {f.d} request(s), but none completed inside its measurement interval; {outcome}"
     lengthen = "lengthen the stage (load_test.schedule.duration_seconds) or lower --max-output-tokens."
     if f.late:
-        action = "Choose the Drain window or the full run in the Measurement menu."
+        # Name only windows recorded as holding these completions; the full run holds them all.
+        from .performance import completion_stages
+        target = f.window.get("target") or f.cohort[0].target
+        places = Counter(completion_stages(f.late, f.cohort, [r for r in f.report.requests if r.target == target and r.identity is None],
+                                           f.report.observations.get("targets", {}).get(target, {})))
+        words = {None: "outside its recorded stages", "Drain": "during Drain"}
+        parts = [f"{n} {words.get(label, f'in Stage {label}')}" for label, n in places.items()]
+        outcome = (f"{len(f.late)} finished {parts[0].split(' ', 1)[1]}." if len(parts) == 1 else
+                   f"{len(f.late)} finished after it ended ({', '.join(parts)}).")
+        choice = next(iter(places)) if len(places) == 1 else None
+        action = f"Choose {'Drain' if choice == 'Drain' else f'Stage {choice}' if choice else 'the full run'} in the Measurement menu."
         if stage and f.ran("load"):
             action += f" Or {lengthen}"
     else:
+        statuses = Counter(r.status for r in f.in_flight)
+        words = {"completed": "marked completed", "timeout": "timed out"}
+        outcome = f"{len(f.in_flight)} had no completion time ({', '.join(f'{n} {words.get(k, k)}' for k, n in statuses.items())})."
         action = (f"To get replies inside it, {lengthen}" if stage and f.ran("load") else
                   "Lower --max-output-tokens so replies finish before the run ends.")
+    reason = f"This {duration}{'stage' if stage else 'window'} dispatched {f.d} request(s), but none completed inside its measurement interval; {outcome}"
     return Explanation("too_few_samples", reason, action)
 
 
