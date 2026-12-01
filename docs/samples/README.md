@@ -40,11 +40,13 @@ baseline server ran one request at a time against four requested, so the two
 timing populations differ; that difference is the change being tested. These
 runs do not establish a maximum capacity or a general effect of this setting.
 
-The README animation is a third run, launched from the browser UI with the
-one-slot setting and the same configuration but without the cache warm-up. At
-four requests in flight it recorded 33 of 33 correct answers and 31 over 6
-seconds. Its playback is compressed; frames are not edited. Every report is in
-the download.
+The README animation is a third run, recorded on December 1 from the browser
+UI's home page with the one-slot setting: it loads
+[the setup](orders-under-load.zip?raw=true) with the same prompts, stages and
+limits, connects, reviews and launches, after the same warm-up. At four requests
+in flight it recorded 35 of 35 correct answers and 33 over 6 seconds. Playback
+is compressed and each frame has a step caption above it; the UI frames are not
+edited apart from a cursor overlay. Every report is in the download.
 
 ### Cold caches after a restart
 
