@@ -38,10 +38,11 @@ DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3
                   "max_run_storage": 256 * 1024 ** 2}
 # The empty file `run_folder_lock` locks; it is not storage and goes with its run.
 RUN_LOCK_FILE = ".report.lock"
+EVIDENCE_LOCK_FILE = ".evidence.lock"
 # A report.html temporary file older than this was left by a writer that stopped.
 ABANDONED_PAGE_SECONDS = 3600
 _FILES = {"report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
-          ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE}
+          ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE, EVIDENCE_LOCK_FILE}
 _PAGE_TEMPORARY = re.compile(r"report\.html\.[A-Za-z0-9_-]+\.tmp")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 logger = logging.getLogger(__name__)
@@ -666,8 +667,9 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
     Under the run's cross-process lock it re-checks, immediately before writing, that no
     complete report.json (valid, or from another schema) is published; if one is (another process recovered the same run
     after this caller read the journal), it backs off without touching report.json or
-    the journal and returns False. Otherwise it writes report.json (removing the journal
-    unless ``preserve_evidence``) and returns True. Never recreates a deleted directory.
+    the journal and returns False. Otherwise it writes report.json and returns True.
+    Only a selected revision created by a cooperating writer may be removed.
+    Unversioned calls and ``preserve_evidence`` always keep the journal. Never recreates a deleted directory.
     ``writer`` defaults to ``reporting.write_report``. Raises ``ReportUnreadableError``
     (touching nothing) when report.json exists but cannot be read now.
 
@@ -689,7 +691,12 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
             with committing(selection) as holds:
                 if not holds:
                     return False
-        writer(report, directory, preserve_evidence=preserve_evidence, create_directory=False, **options)
+            options["expected_evidence_version"] = selection.journal_version
+        try:
+            writer(report, directory, preserve_evidence=preserve_evidence or selection is None,
+                   create_directory=False, **options)
+        except JournalInUseOrChanged:
+            return False  # Leave the journal for a new selection and rebuild.
         return True
 
 
@@ -849,6 +856,35 @@ def _unlock(descriptor: int, directory: Path | str) -> None:
     if fcntl is None:
         _process_locks[Path(_lock_key(directory))].release()
     os.close(descriptor)  # Closing the descriptor releases the flock.
+
+
+class JournalInUseOrChanged(Exception):
+    """The rebuilt revision can no longer be consumed. Retry without counting a failure."""
+
+
+@contextlib.contextmanager
+def evidence_lock(directory: Path, *, appending: bool):
+    """Exclude recovery from open append streams, including their final flush.
+
+    The lock has a stable name independent of the journal inode. A writer starting
+    during cleanup opens evidence.jsonl only after the previous revision is unlinked.
+    The kernel releases the lock if the writer or recovery process exits.
+    """
+    path = directory / EVIDENCE_LOCK_FILE
+    descriptor = _open_lock(path, 0o600)
+    try:
+        # Concurrent appenders may coexist, but recovery needs exclusive access.
+        if fcntl is not None and appending:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+        elif not _try_lock(descriptor, path, blocking=appending):
+            raise JournalInUseOrChanged
+    except BaseException:
+        os.close(descriptor)
+        raise
+    try:
+        yield
+    finally:
+        _unlock(descriptor, path)
 
 
 def _locked_descriptor(directory: Path | str, *, blocking: bool) -> int:
@@ -1040,7 +1076,7 @@ def _file_sizes(directory: Path) -> dict[tuple[int, int], int]:
         except (FileNotFoundError, NotADirectoryError):
             continue
         if stat.S_ISREG(info.st_mode):
-            if child.name != RUN_LOCK_FILE:
+            if child.name not in (RUN_LOCK_FILE, EVIDENCE_LOCK_FILE):
                 sizes[(info.st_dev, info.st_ino)] = info.st_size
         elif stat.S_ISDIR(info.st_mode):
             sizes.update(_file_sizes(child))
