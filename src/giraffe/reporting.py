@@ -35,8 +35,8 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import (DEFAULT_LIMITS, fsync_directory, is_baseline_path, journal_intact, run_folder_lock,
-                      update_metadata, write_metadata)
+from .storage import (DEFAULT_LIMITS, fsync_directory, is_baseline_path, journal_intact, open_run_file,
+                      run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 
@@ -2842,7 +2842,9 @@ def save_baseline_report(source: Path, destination: Path, *, replace: bool = Fal
                          report: RunReport | None = None, portable: bool = False) -> None:
     """Publish a private snapshot; portable CLI exports remain mode 0644."""
     source, destination = Path(source), Path(destination)
-    report = report if report is not None else RunReport.model_validate_json(source.read_text())
+    if report is None:
+        with os.fdopen(open_run_file(source, follow_symlinks=True), encoding="utf-8") as stream:
+            report = RunReport.model_validate_json(stream.read())
     retained = _retained(report)
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
@@ -2857,7 +2859,7 @@ def save_baseline_report(source: Path, destination: Path, *, replace: bool = Fal
         elif (source.name == "report.json" and not source.is_symlink() and retained == report
               and report._source_schema == CURRENT_SCHEMA):
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "wb") as outgoing, source.open("rb") as incoming:
+            with os.fdopen(descriptor, "wb") as outgoing, os.fdopen(open_run_file(source), "rb") as incoming:
                 shutil.copyfileobj(incoming, outgoing, length=65536)
                 outgoing.flush()
                 os.fsync(outgoing.fileno())
@@ -3538,7 +3540,10 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
     reason = _write_failure_reason(error)
     directory = Path(directory)
     # An intact journal still holds the evidence; recovery rebuilds the report from it.
-    kept = journal_intact(directory)
+    try:
+        kept = journal_intact(directory)
+    except OSError:
+        kept = True  # unreadable now, not gone: recovery retries it
     prefix = (f"Report could not be saved ({reason}). Request evidence for "
               f"{len(report.requests)} requests was {'kept for recovery' if kept else 'lost'}; ")
     for name in ("report.json", "report.html"):

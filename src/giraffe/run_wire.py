@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Callable
@@ -22,8 +23,8 @@ from giraffe.models import RunReport, known_request_counts, report_schema_error,
 from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
-from giraffe.storage import (ReportFacts, ReportUnreadableError, journal_intact, read_metadata, report_facts,
-                             run_size)
+from giraffe.storage import (ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
+                             report_facts, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
 COMPACT_REQUEST_FIELDS = frozenset({
@@ -40,7 +41,8 @@ VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup")
 
 
 def _read_object(path: Path) -> dict:
-    value = json.loads(path.read_text())
+    with os.fdopen(open_run_file(path), encoding="utf-8") as stream:
+        value = json.loads(stream.read())
     if not isinstance(value, dict):
         raise ValueError("Expected a JSON object")
     return value
@@ -168,13 +170,20 @@ def api_report(report: RunReport) -> dict:
     return result
 
 
+def _journal_present(directory: Path) -> bool:
+    try:
+        return journal_intact(directory)
+    except OSError:
+        return True  # unreadable now: never shown as given up, and the summary does not take over
+
+
 def pending_recovery(directory: Path, state: str | None, *, report_available: bool,
                      journal_present: bool | None = None) -> bool:
     """Whether an interrupted run still has an intact journal that recovery should turn into a report.
 
     An intact journal outranks summary.json: recovery rebuilds the report (F14)."""
     if journal_present is None:
-        journal_present = journal_intact(directory)
+        journal_present = _journal_present(directory)
     return states.run_recoverable(state, journal_present, report_available)
 
 
@@ -212,7 +221,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     # Check journal existence before report/summary reads so concurrent
     # recovery (which writes report.json then removes evidence.jsonl) cannot
     # produce a snapshot with neither report nor journal.
-    journal_present = directory is not None and journal_intact(directory)
+    journal_present = directory is not None and _journal_present(directory)
     meta = metadata()
     if stable:
         meta = {key: value for key, value in meta.items() if key not in VOLATILE_METADATA}
@@ -255,7 +264,8 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                     raise HTTPException(410, schema)
             else:
                 persisted = dict(read_api_report(report_path))
-        except (HTTPException, FileNotFoundError, NotADirectoryError) as exc:
+        except (HTTPException, OSError) as exc:
+            # Missing, or unreadable for this request only (a transient error is never cached).
             persisted = None
             unsupported = isinstance(exc, HTTPException) and exc.status_code == 410
             error = exc.detail if unsupported else "Saved report is unreadable."

@@ -333,20 +333,26 @@ def journal_line_usable(line: str) -> bool:
 
 def open_journal(path: Path | str):
     """Open evidence.jsonl exactly as recovery decodes it (text, UTF-8, errors replaced);
-    never follows a symlink."""
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    return open(descriptor, encoding="utf-8", errors="replace")
+    see storage.open_run_file: never blocks or follows a symlink, and only a regular file."""
+    from .storage import open_run_file
+
+    return open(open_run_file(path), encoding="utf-8", errors="replace")
 
 
 def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunReport | None:
-    """Recover complete lines; an interrupted final append is safely ignored."""
+    """Recover complete lines; an interrupted final append is safely ignored.
+
+    None only after a successful read found no usable evidence (or no journal, or a link or
+    non-regular file there). An I/O error opening or reading it (EIO, EACCES, EMFILE, ...)
+    propagates as OSError: transient, so recovery retries it instead of giving the run up.
+    """
+    from .storage import NotRegularFileError
+
     directory = Path(directory)
     path = directory / "evidence.jsonl"
-    if path.is_symlink():
-        return None
     try:
         stream = open_journal(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
         return None
     header, records, checks, conditions = {}, {}, {}, {}
     stop_cause = None

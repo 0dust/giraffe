@@ -62,6 +62,53 @@ def fsync_directory(directory: Path | str) -> None:
         os.close(descriptor)
 
 
+class NotRegularFileError(ValueError):
+    """A run-folder path that is a symbolic link, FIFO, directory or other non-regular file."""
+
+
+def open_run_file(path: Path | str, *, follow_symlinks: bool = False) -> int:
+    """Open a run folder's file for reading; the one opener every reader of report.json,
+    summary.json, .web.json, evidence.jsonl, report.html, status and baseline files uses.
+
+    Never blocks (``O_NONBLOCK``: a FIFO there opens at once) and never follows a symbolic
+    link unless ``follow_symlinks``; the type is checked on the descriptor, not the path.
+    Returns the descriptor. Two definite answers raise: FileNotFoundError/NotADirectoryError
+    (nothing there) and NotRegularFileError (a link or non-regular file). Every other
+    OSError (EIO, EACCES, EMFILE, ...) is transient: callers never cache it, count it as a
+    failed attempt or change a run's state because of it.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise NotRegularFileError(f"{path} is a symbolic link") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise NotRegularFileError(f"{path} is not a regular file")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_lock(path: Path, mode: int) -> int:
+    """A lock file opened (created if missing) for flock: never through a link, never blocking on a
+    FIFO, and only a regular file."""
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0), mode)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EINVAL, "Lock file is not a regular file", str(path))
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 # All three tables are guarded by _run_locks_guard. An entry lives only while some
 # thread holds or waits for that run's lock, so a long-lived server never accumulates
 # one lock per run it has ever touched.
@@ -137,8 +184,7 @@ def _run_lock(directory: Path):
                     with _run_locks_guard:
                         held[1] -= 1
                 return
-            descriptor = os.open(Path(directory) / ".web.json.lock",
-                                 os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            descriptor = _open_lock(Path(directory) / ".web.json.lock", 0o600)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
                 with _run_locks_guard:
@@ -274,9 +320,12 @@ def journal_intact(directory: Path | str) -> bool:
     path = Path(directory) / "evidence.jsonl"
     try:
         info = os.stat(path, follow_symlinks=False)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         _journal_probes.discard(str(path))
         return False
+    except OSError as error:
+        raise JournalUnreadableError(error.errno, f"evidence.jsonl is unreadable: {error.strerror or error}",
+                                     str(path)) from error
     if not stat.S_ISREG(info.st_mode):
         return False
     # Memoized per file revision: a journal with no usable line is scanned to EOF once,
@@ -284,9 +333,21 @@ def journal_intact(directory: Path | str) -> bool:
     revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     result = _journal_probes.get(str(path), revision)
     if result is _MISSING:
-        result = _probe_journal(path)
+        try:
+            result = _probe_journal(path)
+        except OSError as error:  # transient: never cached as "not intact"
+            raise JournalUnreadableError(error.errno, f"evidence.jsonl is unreadable: {error.strerror or error}",
+                                         str(path)) from error
         _journal_probes.put(str(path), revision, result)
     return result
+
+
+class JournalUnreadableError(OSError):
+    """evidence.jsonl exists but could not be read now (EIO, EACCES, EMFILE, ...).
+
+    Transient, like ReportUnreadableError: never cached, never a failed recovery attempt,
+    never a reason to change the run's state. The next sweep or request retries.
+    """
 
 
 _MISSING = object()
@@ -340,37 +401,32 @@ _journal_probes = _RevisionCache()
 
 
 def _probe_journal(path: Path) -> bool:
+    """Whether some complete journal line is usable; OSError (transient) propagates."""
     from .evidence import journal_line_usable, open_journal
-
 
     try:
         stream = open_journal(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
         return False
-    try:
-        with stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return False
-            # Decoded and split exactly as recover_evidence reads it; blank and
-            # unusable lines are skipped like recovery skips them.
-            while line := stream.readline(MAX_JOURNAL_PROBE_BYTES):
-                if not line.endswith("\n"):
-                    if len(line) < MAX_JOURNAL_PROBE_BYTES:
-                        return False  # an interrupted final append
-                    # A line longer than the probe: EvidenceWriter writes "type" first, so
-                    # judge it by its prefix and skip (in bounded chunks) to its newline.
-                    if line.startswith(('{"type":"header",', '{"type":"record",')):
-                        while chunk := stream.read(_JOURNAL_SCAN_CHUNK):
-                            if "\n" in chunk:
-                                return True
-                        return False
-                    while (chunk := stream.readline(_JOURNAL_SCAN_CHUNK)) and not chunk.endswith("\n"):
-                        pass
-                    continue
-                if journal_line_usable(line):
-                    return True
-    except OSError:
-        return False
+    with stream:
+        # Decoded and split exactly as recover_evidence reads it; blank and
+        # unusable lines are skipped like recovery skips them.
+        while line := stream.readline(MAX_JOURNAL_PROBE_BYTES):
+            if not line.endswith("\n"):
+                if len(line) < MAX_JOURNAL_PROBE_BYTES:
+                    return False  # an interrupted final append
+                # A line longer than the probe: EvidenceWriter writes "type" first, so
+                # judge it by its prefix and skip (in bounded chunks) to its newline.
+                if line.startswith(('{"type":"header",', '{"type":"record",')):
+                    while chunk := stream.read(_JOURNAL_SCAN_CHUNK):
+                        if "\n" in chunk:
+                            return True
+                    return False
+                while (chunk := stream.readline(_JOURNAL_SCAN_CHUNK)) and not chunk.endswith("\n"):
+                    pass
+                continue
+            if journal_line_usable(line):
+                return True
     return False
 
 
@@ -452,10 +508,9 @@ def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | No
 
 
 def _valid_report(path: Path) -> "models.RunReport | None":
-    if path.is_symlink():
-        return None
     try:
-        return models.RunReport.model_validate_json(path.read_text())
+        with os.fdopen(open_run_file(path), encoding="utf-8") as stream:
+            return models.RunReport.model_validate_json(stream.read())
     except (OSError, ValueError):
         return None
 
@@ -550,21 +605,19 @@ def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
     """
     path = Path(path)
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        descriptor = open_run_file(path)
+    except (FileNotFoundError, NotADirectoryError):
+        _report_facts_cache.discard(str(path))
+        return None
+    except NotRegularFileError:
+        return None  # a symlink, FIFO or directory is never a published report
     except OSError as error:
-        if error.errno in (errno.ENOENT, errno.ENOTDIR):
-            _report_facts_cache.discard(str(path))
-            return None
-        if error.errno == errno.ELOOP:
-            return None  # a symlink is never a published report
         raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
     try:
         try:
             info = os.fstat(descriptor)
         except OSError as error:
             raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
-        if not stat.S_ISREG(info.st_mode):
-            return None
         revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         key = (str(path), revision)
         while True:
@@ -638,9 +691,14 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             return meta, {}, ()  # no change until it can be read
     if isinstance(report, ForeignReport):
         return meta, {}, ()  # a complete report from another schema is never derived from
-    summary_path = directory / "summary.json"
-    summary = (_read(summary_path) or None) if summary_path.is_file() else None
-    journal = journal_intact(directory)
+    try:
+        try:
+            summary = read_json_object(directory / "summary.json") or None
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            summary = None  # absent, or not a usable summary
+        journal = journal_intact(directory)
+    except OSError:
+        return meta, {}, ()  # unreadable now (transient): no change until it can be read
     # An html_export warning is resolved only by the run's own Giraffe page: any other file at
     # report.html (kept, never replaced) leaves the warning true.
     html = False
@@ -743,9 +801,7 @@ def _lock_key(directory: Path | str) -> str:
 
 
 def _open_lock_file(directory: Path | str) -> int:
-    path = Path(directory) / RUN_LOCK_FILE
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    return os.open(path, flags, 0o644)
+    return _open_lock(Path(directory) / RUN_LOCK_FILE, 0o644)
 
 
 def _try_lock(descriptor: int, directory: Path | str, *, blocking: bool) -> bool:
@@ -995,10 +1051,7 @@ def read_json_object(path: Path | str, limit: int | None = None) -> dict:
     """
     if limit is None:
         limit = MAX_RUN_METADATA_BYTES if Path(path).name == ".web.json" else MAX_METADATA_BYTES
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    with os.fdopen(descriptor, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("Expected a regular file")
+    with os.fdopen(open_run_file(path), "rb") as stream:
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError("JSON file exceeds its byte limit")
@@ -1081,7 +1134,8 @@ def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
     decoder = json.JSONDecoder()
     fields = {}
     try:
-        with open(path) as stream:
+        # An OSError other than "not a regular file" propagates: lru_cache never keeps it (transient).
+        with os.fdopen(open_run_file(path), encoding="utf-8") as stream:
             prefix = stream.read(65536)
         if not prefix.lstrip().startswith("{"):
             return fields
@@ -1108,7 +1162,7 @@ def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
                        "finished_at", "overall"}:
                 fields[key] = value
         return fields
-    except (OSError, ValueError, IndexError):
+    except (FileNotFoundError, NotADirectoryError, ValueError, IndexError):
         # Unknown/reordered/oversized headers are protected, never decoded in full.
         return fields
 
@@ -1119,8 +1173,8 @@ def _fields(path: Path) -> dict:
             return {}
         info = path.stat()
         return _report_fields(str(path), info.st_mtime_ns, info.st_size)
-    except (FileNotFoundError, NotADirectoryError):
-        return {}
+    except OSError:
+        return {}  # not cached: the next read retries
 
 
 def _baseline_sources(root: Path) -> tuple[set[str], bool]:

@@ -87,7 +87,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, journal_intact, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
-                             ReportFacts, ReportUnreadableError,
+                             ReportFacts, ReportUnreadableError, open_run_file,
                              _read as read_saved_metadata)
 from giraffe import storage as _storage
 
@@ -863,7 +863,12 @@ def _report(path: Path) -> RunReport:
 
 def _parsed_report(path: str, modified: int, size: int, inode: int, changed: int) -> RunReport:
     return _report_cache.get(("parsed", path, modified, size, inode, changed), max(size * 16, 1024),
-        lambda: RunReport.model_validate_json(Path(path).read_text()))
+        lambda: RunReport.model_validate_json(_read_run_text(Path(path))))
+
+
+def _read_run_text(path: Path) -> str:
+    with os.fdopen(open_run_file(path), encoding="utf-8") as stream:
+        return stream.read()
 
 
 _parsed_report.cache_clear = _report_cache.clear
@@ -1208,7 +1213,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                               "requests": OrderedDict(), "live_request_count": 0,
                               "live_request_summary": {"evicted": 0, "through_slot": None, "statuses": {}},
                               "evicted_running": set()}
-                with path.open("rb") as stream:
+                with os.fdopen(open_run_file(path), "rb") as stream:
                     stream.seek(cached["offset"])
                     while line := stream.readline():
                         if not line.endswith(b"\n"):
@@ -1310,7 +1315,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         "requests": deepcopy(requests), "progress": deepcopy(run_wire.progress_snapshot(cached)),
                         "live_request_count": cached["live_request_count"],
                         "live_request_summary": deepcopy(cached["live_request_summary"])}
-            except OSError:
+            except (OSError, ValueError):
                 return {}
 
     def journal_stop_fields(directory: Path) -> dict:
@@ -1329,7 +1334,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 if cached is None or cached["identity"] != identity or stat.st_size < cached["offset"]:
                     cached = {"identity": identity, "offset": 0, "fields": finished_fields(None, None)}
                 start_offset = cached["offset"]
-                with path.open("rb") as stream:
+                with os.fdopen(open_run_file(path), "rb") as stream:
                     # Only advance through complete newline-terminated lines.
                     complete_end = stat.st_size
                     if complete_end > start_offset:
@@ -1389,7 +1394,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 while len(live_journal_stops) > 16:
                     live_journal_stops.popitem(last=False)
                 return dict(cached["fields"])
-            except OSError:
+            except (OSError, ValueError):
                 return {}
     context_window_cache: dict[tuple[str, str, str], tuple[dict, float]] = {}
 
@@ -2164,7 +2169,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         try:
             from .report_stream import _Reader
             result = {}
-            with Path(path).open(encoding="utf-8") as stream:
+            # A transient OSError propagates: lru_cache never keeps it as "unreadable".
+            with os.fdopen(open_run_file(Path(path)), encoding="utf-8") as stream:
                 reader = _Reader(stream)
                 for key in reader.members():
                     if key == "requests":
@@ -2190,7 +2196,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 if reader.peek() or not result.get("run_id") or "overall" not in result:
                     raise ValueError("Invalid report summary")
             return result
-        except (OSError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
             return None
 
     @lru_cache(maxsize=64)
@@ -2203,7 +2209,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if state is None:
             state = metadata(directory).get("state")
         if journal_present is None:
-            journal_present = journal_intact(directory)
+            try:
+                journal_present = journal_intact(directory)
+            except OSError:
+                journal_present = True  # unreadable now: never shown as given up
         # An intact journal outranks summary.json: recovery rebuilds the report (F14).
         if state == states.RUN_INTERRUPTED and journal_present and report_available is None:
             # A listing summary does not validate the full report accepted by recovery.
