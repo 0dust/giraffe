@@ -1056,7 +1056,9 @@ def test_cli_run_records_report_identity_so_listings_never_parse(tmp_path, monke
     with FakeEndpoint() as endpoint:
         for index in range(3):
             directory = tmp_path / f"run{index}"
-            assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--output", str(directory)]) == 0
+            # Untimed checks only: a runner stall must not turn the run inconclusive.
+            assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access,serving,correctness",
+                         "--output", str(directory)]) == 0
             assert meta_of(directory)["report_identity"] == storage.report_identity(directory / "report.json")
             kept = tmp_path / f"journal{index}"
             journal(kept, {})

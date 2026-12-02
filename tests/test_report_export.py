@@ -41,7 +41,8 @@ def runs(tmp_path_factory):
     """A pass run, a failing load run, a two-target run and a baseline comparison, all real CLI runs."""
     root = tmp_path_factory.mktemp("runs")
     with FakeEndpoint() as healthy, FakeEndpoint(mode="wrong") as wrong:
-        assert run(["--url", healthy.url, "--model", "fake-model", "--output", str(root / "pass")]) == 0
+        assert run(["--url", healthy.url, "--model", "fake-model", "--checks", "access,serving,correctness",
+                    "--output", str(root / "pass")]) == 0
         run(["--url", wrong.url, "--model", "fake-model", "--checks", "access,load", "--max-requests", "80",
              "--output", str(root / "load")])
         config = root / "multi.yaml"
@@ -263,6 +264,8 @@ assert.match(dialog.querySelector('#field-command_form-help').textContent,/This 
     with FakeEndpoint() as endpoint:
         raw = json.loads((alone / "backup.json").read_text())
         raw["manifest"]["config"]["targets"][0]["url"] = endpoint.url
+        # Untimed checks only: a runner stall must not turn the rerun inconclusive.
+        raw["manifest"]["config"]["checks"] = ["access", "serving", "correctness"]
         (alone / "backup.json").write_text(json.dumps(raw))
         assert run(["--from", str(alone / "backup.json"), "--output", str(tmp_path / "again")]) == 0
     assert load_report(tmp_path / "again").manifest["config"]["checks"] == raw["manifest"]["config"]["checks"]

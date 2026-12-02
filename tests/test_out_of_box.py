@@ -89,15 +89,18 @@ def test_healthy_endpoint_passes_shared_defaults(monkeypatch, local_tokenizer):
 
     run_virtual(monkeypatch, scenario())
 
-@pytest.mark.asyncio
-async def test_generation_default_passes_and_explicit_gap_overrides(monkeypatch):
+def test_generation_default_passes_and_explicit_gap_overrides(monkeypatch):
     from tests.test_check_intent_core import install, streamed
+    from tests.virtual_clock import run_virtual
 
-    install(monkeypatch, lambda payload: streamed(8, .005))
-    report = await runner.run_suite(configuration(checks=["generation"]))
-    assert next(c for c in report.checks if c.id == "generation").status == "pass"
-    strict = await runner.run_suite(configuration(checks=["generation"], limits={"stream_gap_ms": 1}))
-    assert next(c for c in strict.checks if c.id == "generation").status == "fail"
+    async def scenario():
+        install(monkeypatch, lambda payload: streamed(8, .005))
+        report = await runner.run_suite(configuration(checks=["generation"]))
+        assert next(c for c in report.checks if c.id == "generation").status == "pass"
+        strict = await runner.run_suite(configuration(checks=["generation"], limits={"stream_gap_ms": 1}))
+        assert next(c for c in strict.checks if c.id == "generation").status == "fail"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("reason,flag", [

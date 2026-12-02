@@ -438,14 +438,17 @@ async def test_priority_borrowing_stops_at_the_gateway_ratio_boundary(monkeypatc
     (None, .6152, "pass"), ("61.50%", .6152, "inconclusive"),
     ("62.00%", .6152, "inconclusive"), ("61.54%, 90.00%", .6152, "inconclusive"),
 ])
-async def test_priority_checks_rounded_saturation_at_an_rpm_boundary(monkeypatch, header, threshold, expected):
-    check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=13,
-        saturation_threshold=threshold, rejection_saturation=61.5, saturation_header=header, early_peer_admissions=6,
-        users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
-               dict(identity="peer", requests=8, rpm=8, priority="high")])
-    assert check.status == expected, check.summary
-    if expected == "inconclusive":
-        assert "saturation" in check.summary
+def test_priority_checks_rounded_saturation_at_an_rpm_boundary(monkeypatch, header, threshold, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=13,
+            saturation_threshold=threshold, rejection_saturation=61.5, saturation_header=header, early_peer_admissions=6,
+            users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
+                   dict(identity="peer", requests=8, rpm=8, priority="high")])
+        assert check.status == expected, check.summary
+        if expected == "inconclusive":
+            assert "saturation" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
