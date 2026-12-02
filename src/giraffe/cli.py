@@ -358,6 +358,15 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
         try:
             with ExitStack() as screen:
                 if live is not None:
+                    from giraffe.runner import record_sink
+
+                    persist_record = record_sink.get()
+
+                    def on_record(record):
+                        persist_record(record)
+                        live.observe_record(record)
+
+                    screen.callback(record_sink.reset, record_sink.set(on_record))
                     screen.enter_context(live.live)
                 report = await run_suite(config, progress=progress, stop_event=stop, **options)
                 if live is not None:

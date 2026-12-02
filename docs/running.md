@@ -41,7 +41,10 @@ Results appear in the terminal and in `runs/<timestamp>/report.json` and
 In an interactive terminal, `giraffe run` updates the current stage, finished request count
 and elapsed time in place. A progress bar appears for conditions with an exact planned request
 count. The latest condition shows its verdict in colour. The first failed
-condition and its reason stay visible as later conditions finish. Checks scored only at the
+condition stays directly below the stage name. A failed built-in answer check can show the
+expected and received answer. Set `--retention none` to suppress these live excerpts.
+During traffic, the display shows how many requests are in flight, the age of the oldest,
+and the time since the last completion. Checks scored only at the
 end appear in the final results. Set `NO_COLOR=1` for labels without colour. Use `--verbose`
 for scrolling stage lines. Redirected output and CI also use scrolling lines.
 

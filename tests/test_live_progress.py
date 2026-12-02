@@ -118,3 +118,75 @@ async def test_runner_exception_restores_cursor_and_stderr(monkeypatch):
     assert sys.stderr is stream
     assert "diagnostic during run" in stream.getvalue()
     assert "\x1b[?25h" in stream.getvalue()
+
+
+def test_waiting_updates_without_new_events_and_failure_keeps_second_row(monkeypatch):
+    now = 10
+    monkeypatch.setattr("giraffe.live_progress.clock.monotonic", lambda: now)
+    view = LiveProgress(Stream(tty=True), config())
+    view(condition("Serving", "failed", reason="HTTP 503"))
+    start = {"event": "request_started", "target": "alpha", "scenario": "warm", "condition_id": "warm",
+             "condition_summary": {"planned": 4, "planned_kind": "exact", "completed": 0}}
+    view({**start, "request_slot": 0})
+    now = 13
+    view({**start, "request_slot": 1})
+    now = 15
+    assert "2 in flight · oldest 5s" in rendered(view)
+    view({"event": "request_completed", "target": "alpha", "request_slot": 0, "completed": 1})
+    now = 20
+    frame = rendered(view)
+    assert "1 in flight · oldest 7s · last completion 5s ago" in frame
+    assert frame.splitlines()[1].startswith("First failure  FAIL")
+    view({"event": "run_finished"})
+    frame = rendered(view)
+    assert "in flight" not in frame and "in this condition" not in frame
+    assert frame.splitlines()[1].startswith("First failure  FAIL")
+
+
+@pytest.mark.parametrize("source,retention,show", [
+    ("builtin", "failures", True), ("request_pack", "all", False),
+    ("custom_fixtures", "failures", False), ("builtin", "none", False),
+])
+def test_only_matching_retained_builtin_answers_enrich_failure(source, retention, show):
+    from tests.test_check_intent_round2_core import record
+
+    settings = config()
+    settings.retention = retention
+    view = LiveProgress(Stream(tty=True), settings)
+    view({"event": "request_completed", "target": "alpha", "condition_id": "warm",
+          "condition_summary": {"failed": 1}, "request": {"status": "completed", "score": False, "id": "r"}})
+    r = record(target="alpha", condition_id="warm", score=False, workload={"request_source": source},
+               evaluation={"messages": [], "scorer": "exact"}, score_message='Expected: "42"; received: "24".')
+    view.observe_record(r)
+    view.observe_record(r.model_copy(update={"id": "different", "score_message": "unrelated answer"}))
+    view(condition("warm", "failed", failed=1))
+    frame = rendered(view)
+    assert "unrelated answer" not in frame
+    assert ('Expected: "42"; received: "24".' in frame) == show
+
+
+def test_timeout_uses_configured_limit_when_termination_limit_unavailable():
+    view = LiveProgress(Stream(tty=True), config())
+    view({"event": "request_completed", "target": "alpha", "condition_id": "warm",
+          "condition_summary": {"failed": 1}, "request": {"status": "timeout", "request_timeout_seconds": 5}})
+    view(condition("warm", "failed", failed=1))
+    assert "request timeout 5 s" in rendered(view)
+
+
+def test_first_answer_p95_uses_effective_check_limit():
+    settings = RunConfig(targets=config().targets, limits={"first_output_ms": 100},
+                         test_options={"first_output": {"limits": {"first_output_ms": 20}}})
+    view = LiveProgress(Stream(tty=True), settings)
+    view.finish(report([check("first_output", "fail", metrics={"violations": ["r"], "first_output_p95_ms": 50})]))
+    assert "First answer p95 50 ms · limit 20 ms" in rendered(view)
+
+
+
+def test_final_scoring_respects_suppressed_live_excerpts():
+    settings = config()
+    settings.retention = "none"
+    view = LiveProgress(Stream(tty=True), settings)
+    view.finish(report([check("correctness", "fail", "Expected example; received private answer.",
+                              finding_summary="Answer accuracy below threshold.")]))
+    assert "Answer accuracy below threshold." in rendered(view)
+    assert "private answer" not in rendered(view)
