@@ -779,27 +779,31 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
             if identity and meta.get("report_identity") != identity:
                 changes.update(report_identity=identity, run_id=report.run_id)
         summary = directory / "summary.json"
-        if not (owned and (changes or remove)) and not (report is not None and summary.exists()):
-            return meta if owned else None
+        needs_write = owned and bool(changes or remove)
+        settled = meta if owned else None
+        if not needs_write and not (report is not None and summary.exists()):
+            return settled
         try:
-            with run_folder_lock(directory):
+            # Optional cleanup can wait for a later reconciliation if the folder
+            # is busy or read-only. A required metadata repair must still succeed.
+            with run_folder_lock(directory, blocking=needs_write):
                 if report_facts(path) is not report:
                     continue
                 if report is not None:
                     with contextlib.suppress(OSError):
                         summary.unlink(missing_ok=True)
-                if not owned:
-                    return None
-                if not changes and not remove:
-                    return meta
+                if not needs_write:
+                    return settled
                 if update_metadata_if(directory, meta, changes, remove):
                     return {key: value for key, value in (meta | changes).items() if key not in remove}
-        except (FileNotFoundError, NotADirectoryError):
-            if directory.is_dir():
-                raise
-            return None
         except ReportUnreadableError:
             return None
+        except OSError as error:
+            if isinstance(error, (FileNotFoundError, NotADirectoryError)) and not directory.is_dir():
+                return None
+            if needs_write:
+                raise
+            return settled
     return None
 
 

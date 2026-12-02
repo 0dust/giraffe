@@ -62,6 +62,31 @@ def assert_consistent(directory: Path) -> None:
     assert meta["state"] not in states.RUN_OWNED_STATES, meta
 
 
+@pytest.mark.parametrize("state,expected_exit", [(None, 0), (states.RUN_COMPLETED, 0), (states.RUN_INTERRUPTED, 4)])
+def test_report_on_read_only_run_with_superseded_summary(tmp_path, monkeypatch, state, expected_exit):
+    directory = tmp_path / "run"
+    directory.mkdir()
+    saved = report(RunConfig.model_validate(config()))
+    (directory / "report.json").write_text(saved.model_dump_json())
+    summary = directory / "summary.json"
+    summary.write_text('{"error": "superseded"}')
+    metadata_path = directory / ".web.json"
+    if state:
+        metadata_path.write_text(json.dumps({"id": directory.name, "state": state, "run_id": saved.run_id,
+                                             "finished_at": saved.finished_at}))
+
+    def read_only(path):
+        raise OSError(errno.EROFS, "Read-only file system", str(path))
+
+    monkeypatch.setattr(storage, "_open_lock_file", read_only)
+    assert main(["report", str(directory)]) == expected_exit
+    assert summary.is_file()
+    if state is None:
+        assert not metadata_path.exists()
+    else:
+        assert meta_of(directory)["state"] == state
+
+
 def fail_metadata(monkeypatch, fired):
     original = storage._write_metadata
 
