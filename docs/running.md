@@ -38,6 +38,13 @@ useful answer. The default p95 first-output limit is 10,000 ms; override it with
 Results appear in the terminal and in `runs/<timestamp>/report.json` and
 `report.html`. The command exits when done.
 
+In an interactive terminal, `giraffe run` updates the current stage, finished request count
+and elapsed time in place. A progress bar appears for conditions with an exact planned request
+count. The latest condition shows its verdict in colour. The first failed
+condition and its reason stay visible as later conditions finish. Checks scored only at the
+end appear in the final results. Set `NO_COLOR=1` for labels without colour. Use `--verbose`
+for scrolling stage lines. Redirected output and CI also use scrolling lines.
+
 An unavailable performance value states why and what to change.
 
 Standard built-in answer fixtures, including `short.copy`, use `max_output_tokens` as their

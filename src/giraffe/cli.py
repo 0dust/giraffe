@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import states
 
-REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken")
+REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken", "rich")
 
 
 def _required_modules_available() -> bool:
@@ -259,7 +259,8 @@ def _export_failure(result, destination: Path) -> str | None:
 
 
 async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool = False, quiet: bool = False,
-               directory: Path | None = None, preflight_counts: dict[str, int] | None = None) -> RunReport:
+               directory: Path | None = None, preflight_counts: dict[str, int] | None = None,
+               live_progress: bool = False) -> RunReport:
     from giraffe.runner import run_suite, stop_cause_sink
 
     stop = asyncio.Event()
@@ -293,7 +294,12 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
             writer.record_stop_cause(cause)
 
     stage_lines = None
-    if not (quiet or json_progress):
+    live = None
+    if live_progress and not (quiet or json_progress):
+        from .live_progress import LiveProgress
+
+        live = LiveProgress(sys.stderr, config)
+    elif not (quiet or json_progress):
         from .terminal_summary import ProgressLines
 
         stage_lines = ProgressLines(_console(), config, verbose=verbose)
@@ -325,7 +331,10 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                     _progress_print("  Press Ctrl+C to stop; completed results are kept.")
                 timeout_warning_counts[key] = count
             return
-        stage_lines(event)
+        if live is not None:
+            live(event)
+        else:
+            stage_lines(event)
 
     try:
         stop_cause_token = stop_cause_sink.set(record_cause)
@@ -347,7 +356,12 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                 adapter = ScaleDownFileControl(directory)
                 options["on_scale_down_control"] = adapter.bind
         try:
-            report = await run_suite(config, progress=progress, stop_event=stop, **options)
+            with ExitStack() as screen:
+                if live is not None:
+                    screen.enter_context(live.live)
+                report = await run_suite(config, progress=progress, stop_event=stop, **options)
+                if live is not None:
+                    live.finish(report)
         except asyncio.CancelledError as error:
             report = getattr(error, "giraffe_report", None)
             if report is not None and (counts := known_request_counts(report.observations.get("request_counts"))) is not None:
@@ -1029,6 +1043,10 @@ def _main(argv: list[str] | None = None) -> int:
             cancellation = None
             try:
                 control = {"directory": directory}
+                if (args.command == "run" and not (json_output or args.quiet or args.verbose)
+                        and sys.stderr.isatty() and sys.stdout.isatty()
+                        and os.environ.get("TERM") != "dumb" and not os.environ.get("CI")):
+                    control["live_progress"] = True
                 if preflight_counts:
                     control["preflight_counts"] = preflight_counts
                 report = await (_run(config, quiet=True, **control) if getattr(args, "quiet", False) else
