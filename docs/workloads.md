@@ -283,6 +283,9 @@ configuration with embedded cases, expected answers and deterministic scorers.
 Edit its target URL and model, then run it with
 `giraffe run --config examples/request-pack.json`. Its `request_pack`
 object can also be extracted as a standalone dataset for `--request-pack`.
+Check a standalone dataset with its configuration before sending traffic:
+`giraffe validate --config giraffe.yaml --request-pack questions.json` (also
+accepted by `giraffe preview`).
 
 ### Replay saved prompts against vLLM
 

@@ -715,3 +715,36 @@ def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, cap
     assert "Earlier Giraffe versions" not in captured.err + captured.out
 
 
+@pytest.mark.parametrize("command", ["validate", "preview"])
+def test_request_pack_file_is_checked_without_traffic(command, tmp_path, monkeypatch, capsys):
+    pack = tmp_path / "pack.json"
+    pack.write_text(json.dumps(operator_pack()))
+    config = tmp_path / "giraffe.yaml"
+    config.write_text(json.dumps({"config_version": 2, "checks": ["load"], "request_source": "request_pack",
+                                  "targets": [{"name": "local", "url": "http://localhost", "model": "tiny"}]}))
+    monkeypatch.setattr("giraffe.cli._run", lambda *a: pytest.fail(f"{command} sent traffic"))
+    # validate needs the pack; preview accepts the incomplete draft.
+    assert main([command, "--config", str(config), "--output-format", "json"]) == (4 if command == "validate" else 0)
+    capsys.readouterr()
+    assert main([command, "--config", str(config), "--request-pack", str(pack), "--output-format", "json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["config"]["request_source"] == "request_pack"
+    assert output["config"]["request_pack"]["cases"][0]["fixture_id"] == "hello"
+    if command == "preview":
+        assert output["request_pack_preview"]["case_count"] == 1
+    assert main([command, "--config", str(config), "--request-pack", str(pack), "--output-format", "text"]) == 0
+    if command == "validate":
+        assert "Request pack: 1 cases" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["validate", "preview"])
+def test_request_pack_file_conflicts_and_errors_match_run(command, tmp_path, monkeypatch, capsys):
+    inline = tmp_path / "inline.json"
+    inline.write_text(json.dumps({"targets": [{"name": "local", "url": "http://localhost", "model": "tiny"}],
+                                  "request_source": "request_pack", "request_pack": operator_pack()}))
+    monkeypatch.setattr("giraffe.request_pack.load_request_pack", lambda *a: pytest.fail("read pack"))
+    assert main([command, "--config", str(inline), "--request-pack", "pack.json", "--output-format", "json"]) == 4
+    assert "inline" in json.loads(capsys.readouterr().out)["errors"][0]["message"]
+    assert main([command, "--config", str(inline), "--request-pack", "https://example.com/p.json",
+                 "--output-format", "json"]) == 4
+    assert "inline" in json.loads(capsys.readouterr().out)["errors"][0]["message"]
