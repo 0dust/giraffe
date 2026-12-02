@@ -1,12 +1,14 @@
 """Exercise a wheel installed in a fresh environment, outside the checkout."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 from importlib import metadata, resources
 import os
 from pathlib import Path
 import re
 from runpy import run_path
+import socket
 import subprocess
 import sys
 import sysconfig
@@ -17,7 +19,6 @@ from unittest.mock import patch
 import giraffe
 import httpx
 from giraffe.models import RunConfig, RunReport, Target
-from giraffe.web import create_app
 
 
 def check_builtin_tokenizer(data):
@@ -117,7 +118,7 @@ async def check_report_reader(client, runs):
     directory = runs / report.run_id
     directory.mkdir(parents=True)
     # Valid trailing whitespace crosses the 256 KiB subprocess threshold.
-    (directory / "report.json").write_text(report.model_dump_json() + "\n" * (300 * 1024))
+    (directory / "report.json").write_bytes(report.model_dump_json().encode("utf-8") + b"\n" * (300 * 1024))
     decoy = runs.parent / "decoy"
     package = decoy / "giraffe"
     package.mkdir(parents=True)
@@ -163,6 +164,37 @@ async def check_workload(command, client, runs, endpoint):
         raise RuntimeError("UI workload did not serve its HTML report")
 
 
+@asynccontextmanager
+async def live_ui(runs):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    # Start the installed interpreter directly so CI owns the UI process on both platforms.
+    # Its report helper inherits a decoy PYTHONPATH; the parent imports only the wheel.
+    server = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-m", "giraffe.cli", "ui", "--no-browser", "--runs-dir", str(runs),
+        "--host", "127.0.0.1", "--port", str(port), stdout=asyncio.subprocess.PIPE,
+        env=dict(os.environ, PYTHONPATH=str(runs.parent / "decoy")),
+    )
+    try:
+        line = await asyncio.wait_for(server.stdout.readline(), timeout=30)
+        match = re.search(rb"\?token=([A-Za-z0-9_-]+)", line)
+        if not match:
+            raise RuntimeError("Installed UI did not print its access link")
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False,
+                                     headers={"X-Giraffe-Token": match[1].decode("ascii")},
+                                     timeout=30) as client:
+            yield client
+    finally:
+        if server.returncode is None:
+            server.terminate()
+            try:
+                await asyncio.wait_for(server.wait(), timeout=15)
+            except TimeoutError:
+                server.kill()
+                await server.wait()
+
+
 async def main():
     package = Path(giraffe.__file__).resolve()
     if not package.is_relative_to(Path(sys.prefix).resolve()):
@@ -179,12 +211,7 @@ async def main():
     static = resources.files("giraffe").joinpath("static")
     with tempfile.TemporaryDirectory() as directory:
         runs = Path(directory) / "runs"
-        app = create_app(runs, token="package-smoke-token")
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
-        ) as client:
-            response = await client.get("/?token=package-smoke-token", follow_redirects=True)
-            response.raise_for_status()
+        async with live_ui(runs) as client:
             await check_ui_assets(client, static)
             await check_report_reader(client, runs)
             # Load only the loopback fixture, keeping the checkout off sys.path.

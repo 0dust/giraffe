@@ -84,6 +84,9 @@ jobs:
     name: Windows x64 (Python ${{ matrix.python }})
     runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -100,7 +103,7 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - run: uv sync --locked --extra dev
+      - run: uv sync --locked --extra dev --extra hf-tokenizer
       - name: Test native Windows runtime behavior
         run: >-
           uv run --no-sync python -m pytest -q -ra --tb=short
@@ -108,6 +111,7 @@ jobs:
           tests/test_powershell_handoff.py tests/test_report_helper_identity.py
           tests/test_metadata_reconcile.py::test_cross_process_compare_and_set_has_one_winner
           tests/test_end_to_end.py::test_real_http_and_builtin_scoring
+          tests/test_local_tokenizer_library.py
           tests/test_runner.py::test_explicit_restart_executes_only_named_argv_hook
           tests/test_resources.py::test_windows_working_set_and_lifetime_peak
           tests/test_report_html.py::test_a_child_render_that_runs_too_long_is_stopped_and_leaves_no_page
