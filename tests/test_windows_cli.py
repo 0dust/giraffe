@@ -33,6 +33,7 @@ def test_redirected_console_can_print_unicode_paths_in_a_legacy_codepage():
     assert output.getvalue() == rb"C:/\u9e92\u9e9f"
 
 
+@pytest.mark.realtime(reason="probes an actual child process before and after its exit")
 def test_owner_pid_probe_keeps_live_process_and_recognizes_its_exit():
     with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
                           stdin=subprocess.PIPE) as child:
