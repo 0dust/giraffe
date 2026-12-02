@@ -46,7 +46,7 @@ def test_written_page_records_the_exact_report_json_it_was_rendered_from(tmp_pat
     assert result.status == WRITTEN and result.path == directory / "report.html" and result.warning is None
     import hashlib
     digest = hashlib.sha256((directory / "report.json").read_bytes()).hexdigest()
-    page = (directory / "report.html").read_text()
+    page = (directory / "report.html").read_text(encoding="utf-8")
     assert page_source(page[:4096]) == {"report_sha256": digest, "run_dir": display_path(directory)}
     assert page_payload(page)["meta"]["source"] == {"report_sha256": digest, "run_dir": display_path(directory)}
     assert is_current(directory)
@@ -78,7 +78,7 @@ def test_the_export_names_its_run_in_an_escaped_marker_not_through_its_title(tmp
     directory = tmp_path / "run"
     write_report(value, directory)
     assert write_report_html(directory).status == WRITTEN
-    head = (directory / "report.html").read_text()[:report_html.HTML_MARKER_BYTES]
+    head = (directory / "report.html").read_text(encoding="utf-8")[:report_html.HTML_MARKER_BYTES]
     assert '<meta name="giraffe-run-id" content="a &quot;quoted&quot; &lt;run&gt; &amp; id">' in head
     assert html_run_id(directory / "report.html") == value.run_id
     # Without the marker the page is not Giraffe HTML.
@@ -92,12 +92,12 @@ async def test_one_freshness_test_for_the_summary_listing_the_download_and_its_r
     from giraffe.report_html import companion_html, html_run_id
 
     directory = saved_run(tmp_path)
-    run_id = json.loads((directory / "report.json").read_text())["run_id"]
+    run_id = json.loads((directory / "report.json").read_text(encoding="utf-8"))["run_id"]
     json_path, page = directory / "report.json", directory / "report.html"
 
     def listed() -> bool:
         assert main(["report", str(directory), "--summary-md", str(tmp_path / "s.md")]) == 0
-        out, markdown = capsys.readouterr().out, (tmp_path / "s.md").read_text()
+        out, markdown = capsys.readouterr().out, (tmp_path / "s.md").read_text(encoding="utf-8")
         shown = f"  HTML   {page}" in out.splitlines()
         assert shown == (f"- HTML: {page}" in markdown.splitlines())
         assert shown != (f"giraffe report {directory} --html" in out)
@@ -138,7 +138,7 @@ def test_report_json_replaced_during_the_render_discards_the_page_silently(tmp_p
     worker = threading.Thread(target=lambda: outcome.update(result=write_report_html(directory, render=slow)))
     worker.start()
     assert entered.wait(10)
-    compared = RunReport.model_validate_json((directory / "report.json").read_text())
+    compared = RunReport.model_validate_json((directory / "report.json").read_text(encoding="utf-8"))
     compared.warnings.append("COMPARED-MARKER")
     write_comparison_report(compared, directory, max_run_storage=0)
     release.set()
@@ -148,7 +148,7 @@ def test_report_json_replaced_during_the_render_discards_the_page_silently(tmp_p
     assert not list(directory.glob("*.tmp"))
     # The comparison's own writer exports the new report.
     assert write_report_html(directory).status == WRITTEN
-    assert "COMPARED-MARKER" in json.dumps(page_payload((directory / "report.html").read_text())["detail"])
+    assert "COMPARED-MARKER" in json.dumps(page_payload((directory / "report.html").read_text(encoding="utf-8"))["detail"])
     assert is_current(directory)
 
 
@@ -175,7 +175,7 @@ def test_record_html_warning_appends_once_and_logs_failures(tmp_path, caplog, mo
     record_html_warning(directory, "First warning.")
     record_html_warning(directory, "First warning.")
     record_html_warning(directory, None)
-    assert json.loads((directory / ".web.json").read_text())["error"] == "First warning."
+    assert json.loads((directory / ".web.json").read_text(encoding="utf-8"))["error"] == "First warning."
 
     def failing(*args, **kwargs):
         raise PermissionError(13, "denied")
@@ -230,7 +230,7 @@ def test_the_child_render_reports_the_original_error(tmp_path):
 
     directory = tmp_path / "saved"
     write_report(synthetic_report(2, 10, "all"), directory)
-    raw = json.loads((directory / "report.json").read_text())
+    raw = json.loads((directory / "report.json").read_text(encoding="utf-8"))
     next(iter(raw["inputs"].values()))[0]["content"] = "changed evidence"
     (directory / "report.json").write_text(json.dumps(raw))
     result = write_report_html(directory, isolate=True)
@@ -251,7 +251,7 @@ def test_commands_and_paths_hide_the_home_folder_and_still_run_in_bash(tmp_path,
     else:
         assert shown.startswith("'/") and str(directory) in shown.replace("'\"'\"'", "'")
     assert write_report_html(directory).status == WRITTEN
-    payload = page_payload((directory / "report.html").read_text())
+    payload = page_payload((directory / "report.html").read_text(encoding="utf-8"))
     if home_relative:
         assert "someone" not in json.dumps(payload["next_run"]) + json.dumps(payload["meta"])
     expanded = subprocess.run(["bash", "-c", f"printf %s {shown}"], capture_output=True, text=True,
@@ -317,7 +317,7 @@ def test_cli_ctrl_c_during_the_render_skips_only_the_page(tmp_path, monkeypatch,
         return report("pass")
 
     def interrupted(directory, temporary):
-        os.kill(os.getpid(), signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
         raise AssertionError("SIGINT did not stop the render")
 
     monkeypatch.setattr("giraffe.cli._run", run)
@@ -329,7 +329,7 @@ def test_cli_ctrl_c_during_the_render_skips_only_the_page(tmp_path, monkeypatch,
     expected = f"report.html not written (interrupted). Regenerate: giraffe report {display_path(directory)} --html"
     assert output["warnings"].count(expected) == 1
     assert not (directory / "report.html").exists() and not list(directory.glob("*.tmp"))
-    assert json.loads((directory / "report.json").read_text())["overall"] == "pass"
+    assert json.loads((directory / "report.json").read_text(encoding="utf-8"))["overall"] == "pass"
 
 
 def test_cli_prints_the_page_stage_and_cleans_up_after_the_page(tmp_path, monkeypatch, capsys, local_tokenizer):
@@ -356,7 +356,7 @@ def test_cli_prints_the_page_stage_and_cleans_up_after_the_page(tmp_path, monkey
     assert seen == [True]
     err = capsys.readouterr().err
     assert len(re.findall(r"^ +\S+  Writing report\.html$", err, re.M)) == 1  # a stage line like the others
-    assert json.loads((directory / ".web.json").read_text())["auto_cleanup"]["deleted"] == []
+    assert json.loads((directory / ".web.json").read_text(encoding="utf-8"))["auto_cleanup"]["deleted"] == []
 
 
 # --- Round 2: render slots, child lifetime, the folder file lock -------------------------------
@@ -477,6 +477,7 @@ def test_every_interruption_has_one_warning_and_none_is_a_failure(tmp_path):
             f"report.html not written (interrupted). {regenerate}")
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="POSIX reports death by signal in the exit status")
 def test_a_killed_child_render_is_an_interruption_not_a_failure(tmp_path, monkeypatch):
     directory = saved_run(tmp_path)
     start = report_html.ChildRenders._start
@@ -514,11 +515,11 @@ def _exited(pid: int, seconds: float) -> bool:
 def test_the_child_render_has_its_own_session_and_exits_when_its_parent_dies(tmp_path):
     """A terminal Ctrl-C reaches only the server; a server that dies takes its renders with it."""
     directory = saved_run(tmp_path)
-    (directory / "report.json").unlink()
-    os.mkfifo(directory / "report.json")  # The child render blocks reading it.
     parent = subprocess.Popen([sys.executable, "-c", "import sys; from pathlib import Path; "
-                               "from giraffe.report_html import write_report_html; "
-                               "write_report_html(Path(sys.argv[1]), isolate=True)", str(directory)])
+                               "from giraffe import report_html; "
+                               "report_html._CHILD_PROGRAM = report_html._CHILD_PROGRAM.replace("
+                               "'from pathlib import Path', 'import time; time.sleep(60); from pathlib import Path'); "
+                               "report_html.write_report_html(Path(sys.argv[1]), isolate=True)", str(directory)])
     child = None
     try:
         deadline = time.monotonic() + 20
@@ -553,9 +554,9 @@ async def test_shutdown_waits_briefly_for_page_renders_then_stops_them(tmp_path,
     started = []
     start = report_html.ChildRenders._start
 
-    def stalled(self, *args, **kwargs):
-        process = start(self, *args, **kwargs)
-        os.kill(process.pid, signal.SIGSTOP)  # A render that would not finish on its own.
+    def stalled(self, arguments, **kwargs):
+        # Keep the child busy until shutdown asks the group to stop it.
+        process = start(self, [sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
         started.append(process)
         return process
 
@@ -572,7 +573,7 @@ async def test_shutdown_waits_briefly_for_page_renders_then_stops_them(tmp_path,
         stopping = time.monotonic()
     waited = time.monotonic() - stopping
     # No await since the server stopped: everything below was finished during shutdown.
-    meta = json.loads((tmp_path / identifier / ".web.json").read_text())
+    meta = json.loads((tmp_path / identifier / ".web.json").read_text(encoding="utf-8"))
     directory = tmp_path / identifier
     assert 0.5 <= waited < 10
     assert started[0].poll() is not None
@@ -675,7 +676,7 @@ def _waits_for_the_other_process(directory: Path, write, *, while_waiting=lambda
 @pytest.mark.parametrize("writer", ["final report.json", "comparison", "page"])
 def test_every_report_writer_waits_for_the_folder_lock_of_another_process(tmp_path, writer):
     directory = saved_run(tmp_path)
-    saved = RunReport.model_validate_json((directory / "report.json").read_text())
+    saved = RunReport.model_validate_json((directory / "report.json").read_text(encoding="utf-8"))
     write = {"final report.json": lambda: write_report(saved, directory),
              "comparison": lambda: write_comparison_report(saved, directory, max_run_storage=0),
              "page": lambda: write_report_html(directory)}[writer]
@@ -694,7 +695,7 @@ def test_recovery_waits_for_the_folder_lock_of_another_process(tmp_path, monkeyp
         assert not (directory / "report.json").exists()
 
     _waits_for_the_other_process(directory, lambda: main(["report", str(directory)]), while_waiting=not_saved_yet)
-    assert RunReport.model_validate_json((directory / "report.json").read_text()).overall == "inconclusive"
+    assert RunReport.model_validate_json((directory / "report.json").read_text(encoding="utf-8")).overall == "inconclusive"
 
 
 def test_the_folder_lock_never_creates_a_deleted_folder(tmp_path):
@@ -726,7 +727,7 @@ def test_a_page_rendered_for_a_replaced_report_never_removes_the_newer_page(tmp_
 
     def newer_page_during_render(path, temporary):
         result = report_html.render_file(path, temporary)
-        compared = RunReport.model_validate_json(path.read_text())
+        compared = RunReport.model_validate_json(path.read_text(encoding="utf-8"))
         compared.warnings.append("NEWER-REPORT")
         write_comparison_report(compared, directory, max_run_storage=0)
         newer = tmp_path / "newer.html"  # Another process's writer saves the newer report's page.
@@ -737,7 +738,7 @@ def test_a_page_rendered_for_a_replaced_report_never_removes_the_newer_page(tmp_
     result = write_report_html(directory, max_run_storage=1, render=newer_page_during_render)
     assert result.status == DISCARDED and result.warning is None
     assert is_current(directory)
-    assert "NEWER-REPORT" in json.dumps(page_payload((directory / "report.html").read_text())["detail"])
+    assert "NEWER-REPORT" in json.dumps(page_payload((directory / "report.html").read_text(encoding="utf-8"))["detail"])
 
 
 def test_giraffe_report_uses_the_storage_limit_the_run_was_saved_with(tmp_path, capsys):
@@ -745,12 +746,12 @@ def test_giraffe_report_uses_the_storage_limit_the_run_was_saved_with(tmp_path, 
 
     directory = tmp_path / "limited"
     write_report(tiny_report(), directory, max_run_storage=200_000)
-    assert json.loads((directory / "report.json").read_text())["manifest"]["storage"]["limit_bytes"] == 200_000
+    assert json.loads((directory / "report.json").read_text(encoding="utf-8"))["manifest"]["storage"]["limit_bytes"] == 200_000
     assert main(["report", str(directory), "--html"]) == 0
     assert "would exceed the per-run storage limit (195.3 KiB)" in " ".join(capsys.readouterr().err.split())
     assert not (directory / "report.html").exists()
     # A report without a recorded limit uses the default limit.
-    raw = json.loads((directory / "report.json").read_text())
+    raw = json.loads((directory / "report.json").read_text(encoding="utf-8"))
     del raw["manifest"]["storage"]
     (directory / "report.json").write_text(json.dumps(raw))
     assert main(["report", str(directory), "--html"]) == 0
@@ -781,6 +782,7 @@ raise SystemExit(main(["ui", "--no-browser", "--runs-dir", sys.argv[1], "--port"
 
 
 @pytest.mark.realtime(reason="child-process renders and another process's folder lock run on real time")
+@pytest.mark.skipif(os.name == "nt" or shutil.which("pgrep") is None, reason="requires POSIX signals and pgrep")
 def test_ui_shutdown_is_bounded_with_a_download_render_in_flight(tmp_path):
     """P3-2: Ctrl-C stops `giraffe ui` within the HTTP shutdown bound while a download is rendering;
     the render's child process does not outlive the server."""
@@ -837,6 +839,8 @@ def test_an_explicit_export_that_cannot_be_written_fails_with_exit_4_naming_the_
         folder = locked or tmp_path / "missing"
         source, destination = directory / "report.json", folder / "page.html"
     if locked is not None:
+        if os.name == "nt":
+            pytest.skip("directory write permissions require a Windows ACL")
         locked.mkdir(exist_ok=True)
         locked.chmod(0o555)
     try:
@@ -861,7 +865,7 @@ def test_a_run_whose_page_cannot_be_saved_keeps_its_exit_status_and_records_the_
     async def run(config, **kwargs):
         return report(overall)
 
-    replace = Path.replace
+    replace = report_html.replace_run_file
 
     def read_only(self, target):
         if Path(target).name == "report.html":
@@ -869,15 +873,15 @@ def test_a_run_whose_page_cannot_be_saved_keeps_its_exit_status_and_records_the_
         return replace(self, target)
 
     monkeypatch.setattr("giraffe.cli._run", run)
-    monkeypatch.setattr(Path, "replace", read_only)
+    monkeypatch.setattr(report_html, "replace_run_file", read_only)
     directory = tmp_path / "one"
     assert main(run_arguments(directory)) == code
     output = json.loads(capsys.readouterr().out)
     warning = "HTML report could not be saved: permission denied; report.json is complete"
     assert output["outcome"] == overall and output["report_paths"]["html"] is None
     assert output["warnings"].count(warning) == 1
-    assert warning in json.loads((directory / ".web.json").read_text())["error"]
-    assert not (directory / "report.html").exists() and json.loads((directory / "report.json").read_text())["overall"] == overall
+    assert warning in json.loads((directory / ".web.json").read_text(encoding="utf-8"))["error"]
+    assert not (directory / "report.html").exists() and json.loads((directory / "report.json").read_text(encoding="utf-8"))["overall"] == overall
 
 
 NOT_GIRAFFE = b"<html><body>my notes, not Giraffe's</body></html>\n"
@@ -949,7 +953,7 @@ async def test_ui_recovery_keeps_a_file_at_report_html_that_is_not_a_giraffe_pag
             await asyncio.sleep(0.02)
         assert warning in detail["error"] and detail["report"] is not None
     assert (directory / "report.json").is_file() and (directory / "report.html").read_bytes() == NOT_GIRAFFE
-    assert json.loads((directory / ".web.json").read_text())["error"].count(warning) == 1
+    assert json.loads((directory / ".web.json").read_text(encoding="utf-8"))["error"].count(warning) == 1
 
 
 async def test_a_comparison_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(tmp_path):
@@ -964,7 +968,7 @@ async def test_a_comparison_keeps_a_file_at_report_html_that_is_not_a_giraffe_pa
         compared = await client.post("/api/runs/after/compare", json={"baseline_id": baseline["id"]})
         assert compared.status_code == 200 and compared.json()["warning"] == _not_written(page)
         assert _not_written(page) in (await client.get("/api/runs/after")).json()["error"]
-    assert json.loads((tmp_path / "after" / "report.json").read_text())["baseline"]["saved_baseline_id"] == baseline["id"]
+    assert json.loads((tmp_path / "after" / "report.json").read_text(encoding="utf-8"))["baseline"]["saved_baseline_id"] == baseline["id"]
     assert page.read_bytes() == NOT_GIRAFFE
 
 
@@ -986,7 +990,7 @@ def test_a_cli_run_keeps_a_file_at_report_html_that_is_not_a_giraffe_page(
     warning = _not_written(directory / "report.html")
     assert output["outcome"] == overall and output["report_paths"]["html"] is None
     assert output["warnings"].count(warning) == 1
-    assert warning in json.loads((directory / ".web.json").read_text())["error"]
+    assert warning in json.loads((directory / ".web.json").read_text(encoding="utf-8"))["error"]
     assert (directory / "report.html").read_bytes() == NOT_GIRAFFE and (directory / "report.json").is_file()
 
 
@@ -1041,7 +1045,7 @@ def test_ctrl_c_during_an_explicit_export_exits_130_and_leaves_no_file(tmp_path,
     directory = saved_run(tmp_path)
 
     def interrupted(source, temporary):
-        os.kill(os.getpid(), signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
         raise AssertionError("SIGINT did not stop the render")
 
     monkeypatch.setattr(report_html, "render_file", interrupted)
@@ -1088,7 +1092,7 @@ def _place_destination(kind: str, page: Path, outside: Path) -> dict:
 
 def _assert_kept(kind: str, page: Path, kept: dict) -> None:
     if kind == "directory":
-        assert page.is_dir() and not page.is_symlink() and (page / "keep.txt").read_text() == "mine"
+        assert page.is_dir() and not page.is_symlink() and (page / "keep.txt").read_text(encoding="utf-8") == "mine"
     elif "link" in kept:
         assert page.is_symlink() and os.readlink(page) == kept["link"], kind  # the link itself is preserved
         target = kept["target"]
@@ -1113,7 +1117,7 @@ def test_every_destination_check_judges_the_path_not_what_it_points_to(tmp_path,
         result = _write_report_html(directory, max_run_storage=0)
         assert result.status == (WRITTEN if kind in _REPLACEABLE else report_html.REFUSED), (kind, result)
     else:  # a newer report.json removes the page that described the old one, and only Giraffe HTML
-        saved = RunReport.model_validate_json((directory / "report.json").read_text())
+        saved = RunReport.model_validate_json((directory / "report.json").read_text(encoding="utf-8"))
         write_comparison_report(saved, directory, max_run_storage=0)
         report_html._remove_stale(directory, page)
         if kind in _REPLACEABLE:
@@ -1228,7 +1232,7 @@ async def test_no_ui_request_waits_in_a_worker_thread_for_a_folder_lock(tmp_path
         compared = await asyncio.wait_for(comparing, 30)
         assert compared.status_code == 200, compared.text
         assert (await asyncio.wait_for(cleaning, 30)).status_code == 200
-    assert json.loads((directory / "report.json").read_text())["baseline"]["saved_baseline_id"] == baseline["id"]
+    assert json.loads((directory / "report.json").read_text(encoding="utf-8"))["baseline"]["saved_baseline_id"] == baseline["id"]
     assert is_current(directory) and (directory / "report.html").read_bytes() != page  # the comparison's page
 
 

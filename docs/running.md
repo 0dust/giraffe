@@ -38,6 +38,10 @@ useful answer. The default p95 first-output limit is 10,000 ms; override it with
 Results appear in the terminal and in `runs/<timestamp>/report.json` and
 `report.html`. The command exits when done.
 
+On native Windows, preview and launch can warn that the open-file guard was skipped.
+Windows uses a different resource model from the Unix open-file limit. The run
+continues with the configured concurrency and request limits.
+
 An unavailable performance value states why and what to change.
 
 Standard built-in answer fixtures, including `short.copy`, use `max_output_tokens` as their

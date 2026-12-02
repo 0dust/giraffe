@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from . import states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
+from .run_files import open_regular
 from .storage import fsync_directory
 from .timeout_warning import format_timeout_warning
 
@@ -168,9 +169,8 @@ class EvidenceWriter:
     def _write(self):
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            descriptor = os.open(self.directory / "evidence.jsonl",
-                                 os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+            descriptor = open_regular(self.directory / "evidence.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+            with os.fdopen(descriptor, "a", encoding="utf-8", newline="\n") as stream:
                 header = {"type": "header", "run_id": self.run_id, "started_at": self.started_at,
                           "manifest": self._retained().manifest}
                 stream.write(_json_line(header, non_finite=_has_non_finite(self.manifest)))
@@ -272,8 +272,8 @@ class EvidenceWriter:
                 if not self.stopped:
                     raise TimeoutError("Evidence writer is still running")
                 self._latest_snapshots["stop_cause"] = dict(cause) if cause is not None else None
-                descriptor = os.open(self.directory / "evidence.jsonl", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
-                with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                descriptor = open_regular(self.directory / "evidence.jsonl", os.O_WRONLY | os.O_APPEND)
+                with os.fdopen(descriptor, "a", encoding="utf-8", newline="\n") as stream:
                     stream.write(_json_line({"type": "stop_cause", "stop_cause": self._latest_snapshots["stop_cause"]}))
                     stream.flush()
                     os.fsync(stream.fileno())

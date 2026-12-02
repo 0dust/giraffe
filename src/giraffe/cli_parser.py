@@ -378,7 +378,7 @@ def saved_run_configuration(path: Path, *, opened: dict[str, Path] | None = None
 def load_configuration(path: Path) -> dict:
     if path != Path("-") and not path.exists():
         raise ValueError(f"config file not found: {path}")
-    values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_text())
+    values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_bytes())
     if not isinstance(values, dict):
         raise ValueError("Configuration must be a YAML/JSON object")
     return values

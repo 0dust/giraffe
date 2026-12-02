@@ -51,5 +51,5 @@ def write_config(output: Path, *, engine: str, url: str | None = None, force: bo
                 "# default_concurrency: parallel requests per check; 1 runs serially.\n"
                 "# request_options: optional extra request fields, e.g. reasoning_effort or chat_template_kwargs for reasoning models.\n"
                 "#   example: https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml\n")
-    with output.open("w" if force else "x") as file:
+    with output.open("w" if force else "x", encoding="utf-8") as file:
         file.write(comments + yaml.safe_dump(values, sort_keys=False))

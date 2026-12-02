@@ -23,7 +23,7 @@ from giraffe.models import RunReport, known_request_counts, report_schema_error,
 from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
-from giraffe.storage import (NO_RECOVERY, run_recovery as storage_run_recovery, ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
+from giraffe.storage import (NO_RECOVERY, run_recovery as storage_run_recovery, ReportFacts, ReportUnreadableError, is_link, journal_intact, open_run_file, read_metadata,
                              report_facts, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
@@ -231,11 +231,11 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     summary = None
     summary_present = summary_path is not None and summary_path.is_file()
     report_valid = False
-    if summary_present and report_path.is_file() and not report_path.is_symlink():
+    if summary_present and report_path.is_file() and not is_link(report_path):
         # A valid report.json outranks a stale summary.json, as in derivation (F14).
         with contextlib.suppress(ReportUnreadableError):
             report_valid = isinstance(report_facts(report_path), ReportFacts)
-    if summary_present and not summary_path.is_symlink() and not report_valid:
+    if summary_present and not is_link(summary_path) and not report_valid:
         try:
             summary = deepcopy(read_summary(summary_path))
             # An intact journal of a run with its own metadata is still recoverable (F14).

@@ -247,15 +247,12 @@ def test_signal_stop_preserves_partial_evidence_and_cancellation_exit(
     loop = asyncio.new_event_loop()
     loop_type = type(loop)
     loop.close()
-    install, remove = loop_type.add_signal_handler, loop_type.remove_signal_handler
 
     def install_handler(loop, sig, callback, *args):
-        install(loop, sig, callback, *args)
         handlers[sig] = (callback, args)
 
     def remove_handler(loop, sig):
         removed.append(sig)
-        return remove(loop, sig)
 
     class StoppedClient(FakeClient):
         async def execute(self, spec, **kwargs):

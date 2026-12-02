@@ -19,7 +19,6 @@ import html
 import io
 import json
 import re
-import shlex
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -31,7 +30,7 @@ from pydantic import ValidationError
 from giraffe import __version__, run_wire, states
 from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
 from giraffe.conditions import REQUEST_STATUS_ALIASES, REQUEST_STATUS_FILTERS, ConditionRequestIndex
-from giraffe.handoff import heredoc_delimiter
+from giraffe import handoff
 from giraffe.models import CATALOGUE_NAMES, RunConfig, RunReport
 from giraffe.report_html import HTML_RUN_ID_META
 from giraffe.reporting import check_timing_violation_ids, reproduction_export
@@ -64,8 +63,10 @@ def display_path(path: Path | str) -> str:
     try:
         relative = path.relative_to(Path.home().resolve())
     except ValueError:
-        return shlex.quote(str(path))
-    return "~" if not relative.parts else "~/" + shlex.quote(relative.as_posix())
+        return handoff.shell_word(str(path))
+    if handoff.POWERSHELL:
+        return "$HOME" if not relative.parts else f"(Join-Path -Path $HOME -ChildPath {handoff.powershell_literal(str(relative))})"
+    return "~" if not relative.parts else "~/" + handoff.shell_word(relative.as_posix())
 
 
 @lru_cache(maxsize=1)
@@ -302,13 +303,13 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
     `from` reruns the saved folder (`giraffe run --from DIR`), or for a named
     report file that file (`--from FILE`, `source_kind` "file"). `portable` is a
     self-contained command: flags when they rebuild the exact configuration,
-    otherwise the configuration as a quoted here-document (`--config -`).
+    otherwise the configuration embedded in a native shell command.
     `needs_settings` names, per catalog check, why `--from` cannot add it.
     """
     saved = report.manifest.get("config") or {}
     restart_target = saved.get("restart_target")
     mode = "cold-start" if restart_target else "normal"
-    program = f"giraffe cold-start --restart={shlex.quote(restart_target)}" if restart_target else "giraffe run"
+    program = handoff.run_program(restart_target)
     source = report_file or directory
     result: dict[str, Any] = {"mode": mode, "checks": list(saved.get("checks") or []),
                               "run_dir_shell": display_path(directory), "run_dir_name": source.name,
@@ -325,14 +326,19 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
     result["needs_settings"] = _check_blockers(saved, list(config.checks), catalog, mode, restart_target, source)
     flags = flags_command(config, mode=mode, restart_target=restart_target)
     if flags is not None:
-        result["portable"] = {"kind": "flags", "command": program + " " + shlex.join(flags)}
+        result["portable"] = {"kind": "flags", "command": program + " " + " ".join(map(handoff.shell_word, flags))}
         return result
     values = config.model_dump(mode="json")
     if restart_target:
         values["restart_target"] = restart_target
+    if handoff.POWERSHELL:
+        before, after = handoff.powershell_config_script(json.dumps(values, ensure_ascii=False, indent=2))
+        result["portable"] = {"kind": "powershell-config", "before": before, "after": after,
+                              "command": f"{program} --config $giraffeConfig --output-format json"}
+        return result
     text = json.dumps(values, indent=2)
     result["portable"] = {"kind": "config", "command": f"{program} --config - --output-format json",
-                          "delimiter": heredoc_delimiter("CONFIG", text), "config": values}
+                          "delimiter": handoff.heredoc_delimiter("CONFIG", text), "config": values}
     return result
 
 

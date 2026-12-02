@@ -273,14 +273,26 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
         stop.set()
 
     loop = asyncio.get_running_loop()
-    installed = []
+    handlers = ExitStack()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             previous = signal.getsignal(sig)
             loop.add_signal_handler(sig, request_stop)
-            installed.append((sig, previous))
-        except (NotImplementedError, RuntimeError):
-            pass
+        except NotImplementedError:
+            if sys.platform != "win32":
+                continue
+            # The Windows event loop has no signal handlers. A console interrupt
+            # must still wake the loop and take the same partial-report path.
+            try:
+                previous = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(request_stop))
+            except ValueError:  # Embedded CLI running outside the main thread.
+                continue
+            handlers.callback(signal.signal, sig, previous)
+        except RuntimeError:  # A Unix loop outside the main thread.
+            continue
+        else:
+            handlers.callback(signal.signal, sig, previous)
+            handlers.callback(loop.remove_signal_handler, sig)
     timeout_warning_counts: dict[str, int] = {}
     timeout_warning_lines: dict[str, str] = {}
     latest_timeout_warnings: dict[str, dict] = {}
@@ -385,9 +397,7 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                             report.warnings.append(f"{writer.dropped_count} evidence records not written to evidence.jsonl")
         finally:
             stop_cause_sink.reset(stop_cause_token)
-            for sig, previous in installed:
-                loop.remove_signal_handler(sig)
-                signal.signal(sig, previous)
+            handlers.close()
     if not quiet and not json_progress:
         from giraffe.timeout_warning import format_timeout_warning
 
@@ -581,9 +591,6 @@ def _main(argv: list[str] | None = None) -> int:
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
-        if sys.platform == "win32" and args.command in {"ui", "web", "run", "cold-start", "try-example"}:
-            return failure([{"loc": [], "message": "Native Windows is not supported; use WSL2 or Docker.",
-                             "type": "unsupported_platform"}])
         if arguments and arguments[0] in {"storage", "cleanup", "keep"}:
             replacement = {"storage": "list"}.get(arguments[0], arguments[0])
             print(f"Deprecated: giraffe {arguments[0]}; use giraffe runs {replacement}.", file=sys.stderr)
@@ -749,7 +756,8 @@ def _main(argv: list[str] | None = None) -> int:
             from giraffe.web import HTTP_SHUTDOWN_SECONDS, create_app
 
             with socket.socket(socket.AF_INET6 if ":" in args.host else socket.AF_INET, socket.SOCK_STREAM) as listener:
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                bind_option = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
+                listener.setsockopt(socket.SOL_SOCKET, bind_option, 1)
                 try:
                     listener.bind((args.host, args.port))
                     listener.listen(128)
@@ -901,7 +909,8 @@ def _main(argv: list[str] | None = None) -> int:
                                           "--save-config": getattr(args, "save_config", None)}, opened):
             raise ValueError(collision)
         if getattr(args, "save_config", None):
-            args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n")
+            args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n",
+                                        encoding="utf-8")
         from giraffe.storage import check_start
 
         check_start(directory.parent, _storage_limits(args))
@@ -1295,7 +1304,14 @@ class _PipeSafeStream:
             return len(args[0]) if args else None
 
     def write(self, text):
-        return self._call("write", text)
+        try:
+            return self._call("write", text)
+        except UnicodeEncodeError as error:
+            # Redirected Windows streams can use a legacy code page, even when
+            # paths, models and the interactive console all support Unicode.
+            escaped = text.encode(error.encoding, "backslashreplace").decode(error.encoding)
+            self._call("write", escaped)
+            return len(text)
 
     def flush(self):
         return self._call("flush")

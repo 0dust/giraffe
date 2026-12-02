@@ -6,6 +6,7 @@ from importlib import metadata, resources
 import os
 from pathlib import Path
 import re
+from runpy import run_path
 import subprocess
 import sys
 import sysconfig
@@ -24,7 +25,7 @@ def check_builtin_tokenizer(data):
     expected_hash = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
     if hashlib.sha256(encoding).hexdigest() != expected_hash:
         raise RuntimeError("Installed built-in tokenizer encoding is missing or corrupted")
-    notices = data.joinpath("THIRD_PARTY_NOTICES.txt").read_text()
+    notices = data.joinpath("THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
     for required in (expected_hash, "MIT License", "Copyright (c) 2022 OpenAI, Shantanu Jain"):
         if required not in notices:
             raise RuntimeError("Installed tokenizer third-party notices are missing or incomplete")
@@ -128,6 +129,40 @@ async def check_report_reader(client, runs):
         raise RuntimeError("Installed UI did not open the packaged report")
 
 
+async def check_workload(command, client, runs, endpoint):
+    """Exercise the installed CLI, saved reports, and UI launch with real HTTP traffic."""
+    output = runs / "cli-smoke"
+    subprocess.run([command, "run", "--url", endpoint.url, "--output", output],
+                   check=True, timeout=90)
+    report = RunReport.model_validate_json((output / "report.json").read_bytes())
+    if not endpoint.requests or report.overall != "pass" or not report.requests:
+        raise RuntimeError("Default CLI workload did not pass with recorded endpoint traffic")
+    if not (output / "report.html").is_file():
+        raise RuntimeError("CLI workload did not save its HTML report")
+    subprocess.run([command, "report", output, "--html"], check=True, timeout=60)
+
+    response = await client.post("/api/runs", json={"config": {
+        "targets": [{"name": "local", "url": endpoint.url, "model": "fake-model"}],
+        "checks": ["serving"],
+    }})
+    response.raise_for_status()
+    identifier = response.json()["id"]
+    async with asyncio.timeout(90):
+        while True:
+            response = await client.get(f"/api/runs/{identifier}")
+            response.raise_for_status()
+            detail = response.json()
+            if detail["terminal"]:
+                break
+            await asyncio.sleep(0.1)
+    if detail["state"] != "completed" or detail["report"]["overall"] != "pass":
+        raise RuntimeError(f"UI workload did not pass: {detail['state']} {detail.get('error')}")
+    response = await client.get(f"/api/runs/{identifier}/report.html")
+    response.raise_for_status()
+    if b"<!doctype html>" not in response.content.lower():
+        raise RuntimeError("UI workload did not serve its HTML report")
+
+
 async def main():
     package = Path(giraffe.__file__).resolve()
     if not package.is_relative_to(Path(sys.prefix).resolve()):
@@ -138,7 +173,7 @@ async def main():
     entries = {e.name: e.value for e in installed.entry_points if e.group == "console_scripts"}
     if entries.get("giraffe") != "giraffe.cli:main":
         raise RuntimeError("The giraffe command is missing or points to the wrong entry point")
-    command = Path(sysconfig.get_path("scripts")) / "giraffe"
+    command = Path(sysconfig.get_path("scripts")) / ("giraffe.exe" if os.name == "nt" else "giraffe")
     subprocess.run([str(command), "--help"], check=True, timeout=30)
     check_builtin_tokenizer(resources.files("giraffe").joinpath("data"))
     static = resources.files("giraffe").joinpath("static")
@@ -152,7 +187,11 @@ async def main():
             response.raise_for_status()
             await check_ui_assets(client, static)
             await check_report_reader(client, runs)
-    print(f"Installed giraffe-llm {installed.version}: CLI, offline tokenizer, UI assets and report reader passed")
+            # Load only the loopback fixture, keeping the checkout off sys.path.
+            fixture = Path(__file__).resolve().parents[2] / "tests" / "fake_endpoint.py"
+            with run_path(str(fixture))["FakeEndpoint"]() as endpoint:
+                await check_workload(command, client, runs, endpoint)
+    print(f"Installed giraffe-llm {installed.version}: CLI and UI workloads, reports, offline tokenizer and UI assets passed")
 
 
 if __name__ == "__main__":

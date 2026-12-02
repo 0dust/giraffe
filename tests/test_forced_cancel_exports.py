@@ -23,11 +23,11 @@ pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
 def test_cli_single_sigint_during_real_preflight_exits_130(tmp_path):
     script = '''
-import asyncio, os, signal, sys, httpx
+import asyncio, signal, sys, httpx
 from giraffe import cli
 original = httpx.AsyncClient
 async def respond(request):
-    os.kill(os.getpid(), signal.SIGINT)
+    signal.raise_signal(signal.SIGINT)
     await asyncio.Future()
 httpx.AsyncClient = lambda **kwargs: original(transport=httpx.MockTransport(respond), **kwargs)
 async def forbidden(*args, **kwargs):
@@ -48,14 +48,14 @@ raise SystemExit(cli.main(["run", "--url", "http://server", "--model", "tiny",
 @pytest.mark.parametrize("phase", ["startup", "unsupported_loop"])
 def test_cli_sigint_before_export_remains_interruptible(tmp_path, phase):
     script = '''
-import asyncio, os, signal, sys
+import asyncio, signal, sys
 from contextlib import contextmanager
 from giraffe import cli, runner
 from giraffe.models import RunReport
 if sys.argv[2] == "startup":
     @contextmanager
     def startup(directory):
-        os.kill(os.getpid(), signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
         yield
     cli.run_logging = startup
 else:
@@ -68,9 +68,12 @@ else:
 async def run(config, **kwargs):
     if sys.argv[2] == "startup":
         raise AssertionError("Suite launched after startup stop")
-    os.kill(os.getpid(), signal.SIGINT)
+    signal.raise_signal(signal.SIGINT)
     try:
-        await asyncio.Future()
+        # A platform with a console handler requests a cooperative stop. A
+        # platform without one falls back to asyncio.Runner cancelling us.
+        await kwargs["stop_event"].wait()
+        raise asyncio.CancelledError
     except asyncio.CancelledError as error:
         error.giraffe_report = RunReport(run_id="partial", started_at="now", finished_at="now",
             overall="inconclusive", abort_reason="run cancelled", manifest={"config": config.model_dump(mode="json")})
@@ -92,7 +95,7 @@ raise SystemExit(cli.main(["run", "--url", "http://server", "--model", "tiny", "
 
 def test_cli_sigint_during_cleanup_preserves_remaining_runs(tmp_path):
     script = '''
-import os, signal, sys
+import signal, sys
 from pathlib import Path
 from giraffe import cli, runner, storage
 from giraffe.models import RunReport
@@ -107,7 +110,7 @@ async def run(config, **kwargs):
 runner.run_suite = run
 original = storage.shutil.rmtree
 def remove(path, *args, **kwargs):
-    os.kill(os.getpid(), signal.SIGINT)
+    signal.raise_signal(signal.SIGINT)
     return original(path, *args, **kwargs)
 storage.shutil.rmtree = remove
 raise SystemExit(cli.main(["run", "--url", "http://server", "--model", "tiny", "--skip-preflight",
@@ -130,13 +133,13 @@ raise SystemExit(cli.main(["run", "--url", "http://server", "--model", "tiny", "
                                    "forced_partial_report", "forced_partial_journal"])
 def test_cli_signal_during_export_saves_report_and_complete_json(tmp_path, stop_signal, phase):
     script = '''
-import os, signal, sys
+import signal, sys
 from giraffe import cli, runner, reporting
 from giraffe.evidence import EvidenceWriter
 from giraffe.models import RunReport
 async def run(config, **kwargs):
     if sys.argv[3] in {"forced_partial_report", "forced_partial_journal"}:
-        os.kill(os.getpid(), int(sys.argv[2]))
+        signal.raise_signal(int(sys.argv[2]))
         await kwargs["stop_event"].wait()
     return RunReport(run_id="finished", started_at="now", finished_at="now",
                      overall="pass", manifest={"config": config.model_dump(mode="json")})
@@ -144,7 +147,7 @@ runner.run_suite = run
 original_close = EvidenceWriter.close
 def close(writer):
     if sys.argv[3] in {"journal", "forced_partial_journal"}:
-        os.kill(os.getpid(), int(sys.argv[2]))
+        signal.raise_signal(int(sys.argv[2]))
     return original_close(writer)
 EvidenceWriter.close = close
 original_run = cli.asyncio.run
@@ -152,21 +155,21 @@ def asyncio_run(coro, **kwargs):
     is_suite = coro.__name__ == "run_with_partial_report"
     result = original_run(coro, **kwargs)
     if is_suite and sys.argv[3] == "teardown":
-        os.kill(os.getpid(), int(sys.argv[2]))
+        signal.raise_signal(int(sys.argv[2]))
     return result
 cli.asyncio.run = asyncio_run
 original = reporting.write_report
 def write(*args, **kwargs):
     if sys.argv[3] in {"report", "forced_report", "forced_partial_report"}:
-        os.kill(os.getpid(), int(sys.argv[2]))
+        signal.raise_signal(int(sys.argv[2]))
         if sys.argv[3] == "forced_report":
-            os.kill(os.getpid(), int(sys.argv[2]))
+            signal.raise_signal(int(sys.argv[2]))
     return original(*args, **kwargs)
 reporting.write_report = write
 original_ci = cli._ci_outputs
 def ci(*args, **kwargs):
     if sys.argv[3] == "ci":
-        os.kill(os.getpid(), int(sys.argv[2]))
+        signal.raise_signal(int(sys.argv[2]))
     return original_ci(*args, **kwargs)
 cli._ci_outputs = ci
 if sys.argv[3] == "stdout":
@@ -177,7 +180,7 @@ if sys.argv[3] == "stdout":
                 middle = len(text) // 2
                 original_out.write(text[:middle])
                 original_out.flush()
-                os.kill(os.getpid(), int(sys.argv[2]))
+                signal.raise_signal(int(sys.argv[2]))
                 original_out.write(text[middle:])
                 return len(text)
             return original_out.write(text)
