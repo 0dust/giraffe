@@ -612,6 +612,8 @@ async def test_state_matrix_surfaces_and_one_sweep_pass(tmp_path, monkeypatch, c
     events, /api/storage and `giraffe runs list` report the same recovery, unknown files
     included."""
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    # The matrix reads current projections; waiting through each idle run's long poll adds no state.
+    monkeypatch.setattr(web, "_EVENT_WAIT_SECONDS", 0)
     rebuilt = []
     original = web.recover_evidence
     monkeypatch.setattr(web, "recover_evidence", lambda path, *a, **k: rebuilt.append(Path(path).name)
