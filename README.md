@@ -57,11 +57,12 @@ root of this checkout on Windows x64, use PowerShell:
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install .
-.\.venv\Scripts\giraffe.exe run --url http://127.0.0.1:11434/v1
+$env:Path = "$(Resolve-Path .\.venv\Scripts);$env:Path"
 ```
 
-You can also start the local browser UI with `.\.venv\Scripts\giraffe.exe ui`.
-The URL can point to an inference server on your PC or another host.
+Use the same PowerShell session for the commands below and for commands copied
+from the UI. To use `giraffe` in a new session, repeat the PATH step from this
+checkout.
 
 ### 2. Start your run
 

@@ -3,6 +3,7 @@ import copy
 import json
 import math
 import re
+import sys
 import time
 import uuid
 
@@ -26,6 +27,25 @@ pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
 
 TARGET = {"name": "local", "url": "http://localhost:1/v1", "model": "test"}
+
+# Test modules whose fake clients read ``time`` themselves; they must share the run's clock.
+FAKE_CLIENT_MODULES = tuple("tests." + name for name in (
+    "test_concurrent_load", "test_load_reliability", "test_load_test_phase_a", "test_check_intent_round2_core",
+    "test_workload_reliability", "test_check_intent_core", "test_check_intent_load", "test_traffic",
+    "test_load_executor_regressions", "test_concurrent_load_qa", "test_check_intent_overlap",
+    "test_multi_user_arrivals", "test_concurrent_load_reporting"))
+
+
+def run_load_virtual(monkeypatch, coroutine):
+    """Run a fake-client test on virtual time, with every fake client on the same clock."""
+    from tests.virtual_clock import run_virtual
+
+    real_time = sys.modules["time"]
+    for name in FAKE_CLIENT_MODULES:
+        module = sys.modules.get(name)
+        if module is not None and getattr(module, "time", None) is real_time:
+            monkeypatch.setattr(module, "time", seam_time())
+    return run_virtual(monkeypatch, coroutine)
 
 
 def test_long_output_prompt_covers_maximum_output_cap(local_tokenizer):
@@ -271,79 +291,97 @@ def test_cross_field_errors(which):
     assert _configuration_errors(exc.value.errors(), values)[0]["fields"] == expected
 
 
-async def test_individual_refill_duration_drain_nonce_and_conditions():
-    run, check, client, events = await perform(configuration(load={"schedule": {"levels": [2]}}))
-    p = point(check)
-    assert p["dispatched"] > 2 and p["delivered_window_seconds"] >= .199
-    assert client.started[2] < client.finished[1]  # faster slot refills before slow slot completes
-    assert p["drain_seconds"] > 0 and p["groups"][0]["completed"] == p["dispatched"]
-    assert p["client_mean_inflight"] >= 1.8 and p["server_evidenced_concurrency"] == 2
-    assert check.status == "pass" and p["groups"][0]["completed_requests_per_second"] > 0
-    assert len(set(client.prompts)) == len(client.prompts)
-    assert len({len(p) for p in client.prompts}) == 1
-    assert all(r.load_point and r.requested_input_tokens and r.workload["input_preparation"]["method"] == "local_tokenizer" for r in run.records)
-    assert {"condition_planned", "condition_started", "condition_finished"} <= {e["event"] for e in events}
-    assert all(r.condition_id == p["id"] for r in run.records if r.load_point["type"] != "calibration")
+def test_individual_refill_duration_drain_nonce_and_conditions(monkeypatch):
+    async def virtual_body():
+        run, check, client, events = await perform(configuration(load={"schedule": {"levels": [2]}}))
+        p = point(check)
+        assert p["dispatched"] > 2 and p["delivered_window_seconds"] >= .199
+        assert client.started[2] < client.finished[1]  # faster slot refills before slow slot completes
+        assert p["drain_seconds"] > 0 and p["groups"][0]["completed"] == p["dispatched"]
+        assert p["client_mean_inflight"] >= 1.8 and p["server_evidenced_concurrency"] == 2
+        assert check.status == "pass" and p["groups"][0]["completed_requests_per_second"] > 0
+        assert len(set(client.prompts)) == len(client.prompts)
+        assert len({len(p) for p in client.prompts}) == 1
+        assert all(r.load_point and r.requested_input_tokens and r.workload["input_preparation"]["method"] == "local_tokenizer" for r in run.records)
+        assert {"condition_planned", "condition_started", "condition_finished"} <= {e["event"] for e in events}
+        assert all(r.condition_id == p["id"] for r in run.records if r.load_point["type"] != "calibration")
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize("client,code", [(Client(serial=True), "load_not_delivered"), (Client(cached=True), "cached_input"),
     (Client(wrong=True), "correctness"), (Client(cap_violation=True), "output_cap"), (Client(reasoning=True), "insufficient_responses"),
     (Client(failure=True), "error_rate")])
-async def test_evidence_and_failure_classification(client, code):
-    load = {"schedule": {"levels": [2]}, "combinations": {"selected": ["long_short"]}}
-    _, check, _, _ = await perform(configuration(load=load), client)
-    assert point(check)["reason_code"] == code
-    if code in {"correctness", "output_cap", "error_rate"}:
-        assert check.status == "fail"
-    else:
-        assert check.status == "inconclusive"
-    if code == "insufficient_responses":
-        assert point(check)["reasoning_budget_exhausted"] == point(check)["dispatched"]
-        assert point(check)["failed"] == 0
+def test_evidence_and_failure_classification(monkeypatch, client, code):
+    async def virtual_body():
+        load = {"schedule": {"levels": [2]}, "combinations": {"selected": ["long_short"]}}
+        _, check, _, _ = await perform(configuration(load=load), client)
+        assert point(check)["reason_code"] == code
+        if code in {"correctness", "output_cap", "error_rate"}:
+            assert check.status == "fail"
+        else:
+            assert check.status == "inconclusive"
+        if code == "insufficient_responses":
+            assert point(check)["reasoning_budget_exhausted"] == point(check)["dispatched"]
+            assert point(check)["failed"] == 0
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_unknown_tokens_and_stress_never_report_zero():
-    _, check, _, _ = await perform(configuration(load={"combinations": {"enabled": False}, "stress": {"enabled": True, "large_output": False}}), Client(unknown=True))
-    p = point(check)
-    assert p["status"] == "inconclusive" and p["reason_code"] == "input_not_verified"
-    assert p["groups"][0]["lengths"]["input_tokens"] == {"median": None, "min": None, "max": None}
-    assert p["groups"][0]["aggregate_output_tokens_per_second"] is not None
-    assert check.metrics["calibrations"][0]["status"] == "calibrated"
-    assert check.metrics["calibrations"][0]["method"] == "local_tokenizer"
+def test_unknown_tokens_and_stress_never_report_zero(monkeypatch):
+    async def virtual_body():
+        _, check, _, _ = await perform(configuration(load={"combinations": {"enabled": False}, "stress": {"enabled": True, "large_output": False}}), Client(unknown=True))
+        p = point(check)
+        assert p["status"] == "inconclusive" and p["reason_code"] == "input_not_verified"
+        assert p["groups"][0]["lengths"]["input_tokens"] == {"median": None, "min": None, "max": None}
+        assert p["groups"][0]["aggregate_output_tokens_per_second"] is not None
+        assert check.metrics["calibrations"][0]["status"] == "calibrated"
+        assert check.metrics["calibrations"][0]["method"] == "local_tokenizer"
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_mixed_seed_and_scenarios():
-    c = configuration(load={"combinations": {"enabled": False}, "schedule": {"levels": [2]}, "mixed": {"enabled": True, "seed": 7,
-        "shares": {"short_short": 60, "long_short": 40}}})
-    r1, a, _, _ = await perform(c)
-    r2, b, _, _ = await perform(c)
-    # Seed controls dispatched request choices. Concurrent completions can reorder.
-    def seq(run):
-        rows = sorted((r for r in run.records if r.load_point["type"] == "mixed"), key=lambda r: r.dispatch_ms)
-        return [r.load_point["shape"] for r in rows]
-    assert len(seq(r1)) >= 8 and len(seq(r2)) >= 8
-    assert seq(r1)[:8] == seq(r2)[:8]
-    assert a.metrics["seed"] == 7
-    assert set(point(a)["observed_mix"]) == {"short_short", "long_short"}
-    assert all(r.scenario == point(a)["id"] and r.condition_id == point(a)["id"] for r in r1.records if r.load_point["type"] == "mixed")
-    assert math.isclose(sum(x["observed_percent"] for x in point(a)["observed_mix"].values()), 100)
+def test_mixed_seed_and_scenarios(monkeypatch):
+    async def virtual_body():
+        c = configuration(load={"combinations": {"enabled": False}, "schedule": {"levels": [2]}, "mixed": {"enabled": True, "seed": 7,
+            "shares": {"short_short": 60, "long_short": 40}}})
+        r1, a, _, _ = await perform(c)
+        r2, b, _, _ = await perform(c)
+        # Seed controls dispatched request choices. Concurrent completions can reorder.
+        def seq(run):
+            rows = sorted((r for r in run.records if r.load_point["type"] == "mixed"), key=lambda r: r.dispatch_ms)
+            return [r.load_point["shape"] for r in rows]
+        assert len(seq(r1)) >= 8 and len(seq(r2)) >= 8
+        assert seq(r1)[:8] == seq(r2)[:8]
+        assert a.metrics["seed"] == 7
+        assert set(point(a)["observed_mix"]) == {"short_short", "long_short"}
+        assert all(r.scenario == point(a)["id"] and r.condition_id == point(a)["id"] for r in r1.records if r.load_point["type"] == "mixed")
+        assert math.isclose(sum(x["observed_percent"] for x in point(a)["observed_mix"].values()), 100)
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize("cap,threshold", [(512, 410), (128, 103)])
-async def test_stress_ceil_and_coverage_alone_does_not_pass(cap, threshold):
-    c = configuration(max_output_tokens=cap, load={"profile": {s: {"input_tokens": n, "output_tokens": o} for s, n, o in
-        [("short", 64, 8), ("medium", 96, 16), ("long", 128, cap)]}, "combinations": {"enabled": False},
-        "stress": {"enabled": True, "large_input": False}, "pass_criteria": {"response_p95_ms": 1}})
-    _, check, _, _ = await perform(c)
-    assert point(check)["groups"][0]["coverage"]["threshold_tokens"] == threshold
-    assert point(check)["groups"][0]["coverage"]["output_covered"] >= 2
-    assert check.status == "fail" and point(check)["reason_code"] == "timing"
+def test_stress_ceil_and_coverage_alone_does_not_pass(monkeypatch, cap, threshold):
+    async def virtual_body():
+        c = configuration(max_output_tokens=cap, load={"profile": {s: {"input_tokens": n, "output_tokens": o} for s, n, o in
+            [("short", 64, 8), ("medium", 96, 16), ("long", 128, cap)]}, "combinations": {"enabled": False},
+            "stress": {"enabled": True, "large_input": False}, "pass_criteria": {"response_p95_ms": 1}})
+        _, check, _, _ = await perform(c)
+        assert point(check)["groups"][0]["coverage"]["threshold_tokens"] == threshold
+        assert point(check)["groups"][0]["coverage"]["output_covered"] >= 2
+        assert check.status == "fail" and point(check)["reason_code"] == "timing"
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_interference_alternates_and_triggers_after_chunks():
+def test_interference_alternates_and_triggers_after_chunks(monkeypatch):
+    from tests.virtual_clock import run_virtual
+
     # Issue 45 replaces A/B alternation with two independent full windows.
     c = configuration(load={'combinations': {'enabled': False}, 'interference': {'enabled': True, 'trigger': 'after_five_chunks'}, 'schedule': {'levels': [2]}})
-    run, check, _, _ = await perform(c)
+    monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
+    run, check, _, _ = run_virtual(monkeypatch, perform(c))
     p = point(check)
     assert [w['phase'] for w in p['measurement_windows']] == ['baseline', 'probe']
     assert all(w['delivered_window_seconds'] >= .199 for w in p['measurement_windows'])
@@ -413,68 +451,80 @@ def test_budget_cut_short_failures_precede_evidence_and_later_reservation(monkey
 
 
 @pytest.mark.parametrize('reported', [False, True])
-async def test_known_runtime_context_not_sent(reported, monkeypatch):
-    from giraffe import deployment
-    from giraffe.load_test import context_window
-    c = short_windows(configuration(load={"combinations": {"selected": ["long_short"]}}))
-    target = c.targets[0]
-    target.deployment.serving['context_limit'] = 1000 if reported else 100
-    target.deployment.discovery = 'none'
-    if reported:
-        target.deployment.collector_url = 'http://collector/metadata'
-        monkeypatch.setattr(deployment, '_discovery_client', lambda *args: httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={'serving': {'context_limit': 100}}))))
-    snapshot = await deployment.snapshot(target, c, time.monotonic() + 1, asyncio.Event())
-    run = _Run(c, None, None)
-    run.observations["local"]["deployment"] = snapshot
-    # The snapshot takes precedence over subsequent target metadata.
-    target.deployment.serving['context_limit'] = 2048
-    limit, source = context_window(target, run.observations['local'])
-    assert limit == 100 and ('reported' if reported else 'configured') in source
-    assert ('configured-collector' if reported else 'user-supplied') in source
-    client = Client()
-    await execute(run, target, client)
-    assert not client.specs
-    p = point(result(run, target))
-    assert p["reason_code"] == "context_exceeded" and source in p['reason']
+def test_known_runtime_context_not_sent(reported, monkeypatch):
+    async def virtual_body():
+        from giraffe import deployment
+        from giraffe.load_test import context_window
+        c = short_windows(configuration(load={"combinations": {"selected": ["long_short"]}}))
+        target = c.targets[0]
+        target.deployment.serving['context_limit'] = 1000 if reported else 100
+        target.deployment.discovery = 'none'
+        if reported:
+            target.deployment.collector_url = 'http://collector/metadata'
+            monkeypatch.setattr(deployment, '_discovery_client', lambda *args: httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda request: httpx.Response(200, json={'serving': {'context_limit': 100}}))))
+        snapshot = await deployment.snapshot(target, c, time.monotonic() + 1, asyncio.Event())
+        run = _Run(c, None, None)
+        run.observations["local"]["deployment"] = snapshot
+        # The snapshot takes precedence over subsequent target metadata.
+        target.deployment.serving['context_limit'] = 2048
+        limit, source = context_window(target, run.observations['local'])
+        assert limit == 100 and ('reported' if reported else 'configured') in source
+        assert ('configured-collector' if reported else 'user-supplied') in source
+        client = Client()
+        await execute(run, target, client)
+        assert not client.specs
+        p = point(result(run, target))
+        assert p["reason_code"] == "context_exceeded" and source in p['reason']
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_error_threshold_stop_still_fails_and_remaining_points_not_run():
-    class Errors(Client):
-        async def execute(self, spec, **kw):
-            self.failure = not spec.scenario.startswith("load_calibration_")
-            return await super().execute(spec, **kw)
-    run, check, _, _ = await perform(configuration(stop_after_errors=1, load={"combinations": {"selected": ["short_short", "long_short"]}}), Errors())
-    rows = check.metrics["points"]
-    assert rows[0]["status"] == "fail" and rows[0]["reason_code"] == "error_rate"
-    assert rows[1]["not_run"] and rows[1]["status"] == "inconclusive"
-    assert run.errors == 1 and check.status == "fail"
+def test_error_threshold_stop_still_fails_and_remaining_points_not_run(monkeypatch):
+    async def virtual_body():
+        class Errors(Client):
+            async def execute(self, spec, **kw):
+                self.failure = not spec.scenario.startswith("load_calibration_")
+                return await super().execute(spec, **kw)
+        run, check, _, _ = await perform(configuration(stop_after_errors=1, load={"combinations": {"selected": ["short_short", "long_short"]}}), Errors())
+        rows = check.metrics["points"]
+        assert rows[0]["status"] == "fail" and rows[0]["reason_code"] == "error_rate"
+        assert rows[1]["not_run"] and rows[1]["status"] == "inconclusive"
+        assert run.errors == 1 and check.status == "fail"
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_suite_wires_new_check_and_manifest_notes(monkeypatch):
-    from giraffe import runner
-    class ContextClient(Client):
-        def __init__(self, target, config, *, max_connections=None):
-            super().__init__()
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, *args):
-            pass
-    monkeypatch.setattr(runner, 'LLMClient', ContextClient)
-    c = short_windows(configuration())
-    c._migration_notes = ['saved migration note']
-    report = await run_suite(c)
-    check = next(x for x in report.checks if x.id == 'load')
-    assert check.status == 'pass'
-    assert 'scenarios' not in check.metrics
-    assert report.manifest['config_migration_notes'] == ['saved migration note']
-    assert 'config_migration_warnings' not in report.manifest
+def test_suite_wires_new_check_and_manifest_notes(monkeypatch):
+    async def virtual_body():
+        from giraffe import runner
+        class ContextClient(Client):
+            def __init__(self, target, config, *, max_connections=None):
+                super().__init__()
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                pass
+        monkeypatch.setattr(runner, 'LLMClient', ContextClient)
+        c = short_windows(configuration())
+        c._migration_notes = ['saved migration note']
+        report = await run_suite(c)
+        check = next(x for x in report.checks if x.id == 'load')
+        assert check.status == 'pass'
+        assert 'scenarios' not in check.metrics
+        assert report.manifest['config_migration_notes'] == ['saved migration note']
+        assert 'config_migration_warnings' not in report.manifest
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
+@pytest.mark.realtime(reason="exercises the load path over a real local socket")
 async def test_socket_endpoint_load_integration():
     from tests.fake_endpoint import FakeEndpoint
     with FakeEndpoint(first_token_delay=.005, chunk_delay=.005) as endpoint:
-        c = short_windows(configuration(targets=[{**TARGET, 'url': endpoint.url}]))
+        # The window extends until three requests start, so the count does not depend on runner pace.
+        c = short_windows(configuration(targets=[{**TARGET, 'url': endpoint.url}],
+                                        load={'pass_criteria': {'min_valid_responses': 3}}))
         report = await run_suite(c)
     check = next(x for x in report.checks if x.id == 'load')
     point = check.metrics['points'][0]
@@ -484,58 +534,70 @@ async def test_socket_endpoint_load_integration():
     assert all(not r.scenario.startswith('load_calibration_') for r in report.requests)
 
 
-async def test_request_timeout_drain_and_deadline_cancellation():
-    class Slow(Client):
-        async def execute(self, spec, **kwargs):
-            if not spec.scenario.startswith('load_calibration_'):
-                await asyncio.sleep(.3)
-            return await super().execute(spec, **kwargs)
-    _, check, _, _ = await perform(configuration(request_timeout_seconds=.03), Slow())
-    assert point(check)['timed_out'] > 0 and check.status == 'fail'
-    c = short_windows(configuration(), .2)
-    run = _Run(c, None, None)
-    run.deadline = time.monotonic() + .04
-    await execute(run, c.targets[0], Slow())
-    p = point(result(run, c.targets[0]))
-    assert p['cancelled'] == 1 and p['timed_out'] == 0 and p['groups'][0]['error_percent'] is None
-    assert p['status'] == 'inconclusive'
+def test_request_timeout_drain_and_deadline_cancellation(monkeypatch):
+    async def virtual_body():
+        class Slow(Client):
+            async def execute(self, spec, **kwargs):
+                if not spec.scenario.startswith('load_calibration_'):
+                    await asyncio.sleep(.3)
+                return await super().execute(spec, **kwargs)
+        _, check, _, _ = await perform(configuration(request_timeout_seconds=.03), Slow())
+        assert point(check)['timed_out'] > 0 and check.status == 'fail'
+        c = short_windows(configuration(), .2)
+        run = _Run(c, None, None)
+        run.deadline = time.monotonic() + .04
+        await execute(run, c.targets[0], Slow())
+        p = point(result(run, c.targets[0]))
+        assert p['cancelled'] == 1 and p['timed_out'] == 0 and p['groups'][0]['error_percent'] is None
+        assert p['status'] == 'inconclusive'
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_missing_completion_counts_leave_throughput_unknown():
-    class NoOutputCount(Client):
-        async def execute(self, spec, **kwargs):
-            r = await super().execute(spec, **kwargs)
-            r.completion_tokens = r.output_tokens = None
-            return r
-    _, check, _, _ = await perform(client=NoOutputCount())
-    assert point(check)['groups'][0]['aggregate_output_tokens_per_second'] is None
-    assert point(check)['groups'][0]['lengths']['output_tokens']['median'] is None
+def test_missing_completion_counts_leave_throughput_unknown(monkeypatch):
+    async def virtual_body():
+        class NoOutputCount(Client):
+            async def execute(self, spec, **kwargs):
+                r = await super().execute(spec, **kwargs)
+                r.completion_tokens = r.output_tokens = None
+                return r
+        _, check, _, _ = await perform(client=NoOutputCount())
+        assert point(check)['groups'][0]['aggregate_output_tokens_per_second'] is None
+        assert point(check)['groups'][0]['lengths']['output_tokens']['median'] is None
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_local_preparation_variants_do_not_send_inference_probes():
-    class Miscalibrated(Client):
-        async def execute(self, spec, **kwargs):
-            r = await super().execute(spec, **kwargs)
-            r.input_tokens = spec.requested_input_tokens // 2
-            return r
-    _, check, client, _ = await perform(configuration(load={'combinations': {'selected': ['short_short', 'short_long']}}), Miscalibrated())
-    assert client.specs
-    assert all(not s.scenario.startswith('load_calibration_') and s.max_tokens > 1 for s in client.specs)
-    assert {c['variant'] for c in check.metrics['calibrations']} == {'short_answer', 'long_output'}
-    assert all(c['status'] == 'calibrated' and not c['request_ids'] for c in check.metrics['calibrations'])
+def test_local_preparation_variants_do_not_send_inference_probes(monkeypatch):
+    async def virtual_body():
+        class Miscalibrated(Client):
+            async def execute(self, spec, **kwargs):
+                r = await super().execute(spec, **kwargs)
+                r.input_tokens = spec.requested_input_tokens // 2
+                return r
+        _, check, client, _ = await perform(configuration(load={'combinations': {'selected': ['short_short', 'short_long']}}), Miscalibrated())
+        assert client.specs
+        assert all(not s.scenario.startswith('load_calibration_') and s.max_tokens > 1 for s in client.specs)
+        assert {c['variant'] for c in check.metrics['calibrations']} == {'short_answer', 'long_output'}
+        assert all(c['status'] == 'calibrated' and not c['request_ids'] for c in check.metrics['calibrations'])
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_interference_never_triggered_is_reported():
-    c = configuration(load={'combinations':{'enabled':False}, 'schedule':{'levels':[2]}, 'interference':{'enabled':True,'trigger':'after_five_chunks'}})
-    class FourChunks(Client):
-        async def execute(self, spec, first_output_event=None):
-            # Buffer progress until return: the fifth answer chunk never arrives.
-            return await super().execute(spec, None)
-    _, check, _, _ = await perform(c, FourChunks())
-    p = point(check)
-    assert p['interference']['triggered'] == 0
-    assert p['interference']['baseline']['matched_count'] == p['interference']['probe']['matched_count'] == 0
-    assert p['status'] == 'inconclusive'
+def test_interference_never_triggered_is_reported(monkeypatch):
+    async def virtual_body():
+        c = configuration(load={'combinations':{'enabled':False}, 'schedule':{'levels':[2]}, 'interference':{'enabled':True,'trigger':'after_five_chunks'}})
+        class FourChunks(Client):
+            async def execute(self, spec, first_output_event=None):
+                # Buffer progress until return: the fifth answer chunk never arrives.
+                return await super().execute(spec, None)
+        _, check, _, _ = await perform(c, FourChunks())
+        p = point(check)
+        assert p['interference']['triggered'] == 0
+        assert p['interference']['baseline']['matched_count'] == p['interference']['probe']['matched_count'] == 0
+        assert p['status'] == 'inconclusive'
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_matching_uses_short_decode_and_probe_prefill_intersection():
@@ -554,19 +616,22 @@ def test_matching_uses_short_decode_and_probe_prefill_intersection():
     assert interference_measurements([baseline,short,probe], windows)['probe']['matched_count'] == 0
 
 
-async def test_recovery_reserves_load_points_and_later_checks(monkeypatch):
-    from giraffe import runner
-    from tests.test_runner import FakeClient
-    monkeypatch.setattr(runner, 'LLMClient', FakeClient)
-    c = short_windows(configuration(checks=['recovery', 'load'], max_requests=25, samples=2, sustained_seconds=.01,
-                                  limits={'min_samples': 2, 'recovery_max_ratio': 2}))
-    report = await run_suite(c)
-    reserved = report.observations['targets']['local']['sustained_budget']['reserved_later']
-    assert reserved >= minimum_reservation(c.load_test) + c.samples
-    assert any(r.load_point for r in report.requests)
+def test_recovery_reserves_load_points_and_later_checks(monkeypatch):
+    async def virtual_body():
+        from giraffe import runner
+        from tests.test_runner import FakeClient
+        monkeypatch.setattr(runner, 'LLMClient', FakeClient)
+        c = short_windows(configuration(checks=['recovery', 'load'], max_requests=25, samples=2, sustained_seconds=.01,
+                                      limits={'min_samples': 2, 'recovery_max_ratio': 2}))
+        report = await run_suite(c)
+        reserved = report.observations['targets']['local']['sustained_budget']['reserved_later']
+        assert reserved >= minimum_reservation(c.load_test) + c.samples
+        assert any(r.load_point for r in report.requests)
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_real_stream_client_progress_and_cached_usage_without_sockets(monkeypatch):
+def test_real_stream_client_progress_and_cached_usage_without_sockets(monkeypatch):
     from giraffe.client import LLMClient
     payloads = []
     class Stream(httpx.AsyncByteStream):
@@ -589,7 +654,7 @@ async def test_real_stream_client_progress_and_cached_usage_without_sockets(monk
     monkeypatch.setattr(LLMClient, '_create_client', lambda self: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     c = short_windows(configuration(request_options={'temperature': .7}, load={'combinations': {'enabled': False},
         'interference': {'enabled': True, 'trigger': 'after_five_chunks'}, 'schedule': {'levels': [2]}}))
-    report = await run_suite(c)
+    report = run_load_virtual(monkeypatch, run_suite(c))
     check = next(x for x in report.checks if x.id == 'load')
     data = point(check)
     shorts = [r for r in report.requests if (r.load_point or {}).get('role') == 'short_stream']
@@ -605,57 +670,66 @@ async def test_real_stream_client_progress_and_cached_usage_without_sockets(monk
     assert all(r.answer_chunks == 6 for r in report.requests)
 
 
-async def test_nonstream_load_is_client_only_and_wrong_count_allowance_is_exact():
-    run, check, _, _ = await perform(configuration(stream=False, load={'schedule':{'levels':[2]}}))
-    p = point(check)
-    assert p['status'] == 'inconclusive' and not p['load_qualified']
-    assert p['server_evidenced_concurrency'] == 0
-    settings = run.config.load_test.model_copy(deep=True)
-    settings.pass_criteria.min_correct_percent = 80
-    g = copy.deepcopy(p['groups'][0])
-    g.update(scored=5,correct=4,correct_percent=80)
-    assert score_group(settings,p,g,[])['reason_code'] == 'load_not_delivered'
-    g.update(correct=3,correct_percent=60)
-    assert score_group(settings,p,g,[])['status'] == 'fail'
+def test_nonstream_load_is_client_only_and_wrong_count_allowance_is_exact(monkeypatch):
+    async def virtual_body():
+        run, check, _, _ = await perform(configuration(stream=False, load={'schedule':{'levels':[2]}}))
+        p = point(check)
+        assert p['status'] == 'inconclusive' and not p['load_qualified']
+        assert p['server_evidenced_concurrency'] == 0
+        settings = run.config.load_test.model_copy(deep=True)
+        settings.pass_criteria.min_correct_percent = 80
+        g = copy.deepcopy(p['groups'][0])
+        g.update(scored=5,correct=4,correct_percent=80)
+        assert score_group(settings,p,g,[])['reason_code'] == 'load_not_delivered'
+        g.update(correct=3,correct_percent=60)
+        assert score_group(settings,p,g,[])['status'] == 'fail'
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_low_output_length_is_coverage_not_failure():
-    class EarlyEnd(Client):
-        async def execute(self, spec, **kwargs):
-            record = await super().execute(spec, **kwargs)
-            record.completion_tokens = record.output_tokens = 1
-            return record
-    _, check, _, _ = await perform(configuration(load={'combinations': {'enabled': False}, 'stress': {'enabled': True, 'large_input': False}}), EarlyEnd())
-    assert point(check)['status'] == 'inconclusive'
-    assert point(check)['reason_code'] == 'insufficient_coverage'
-    assert point(check)["groups"][0]["coverage"]['output_covered'] == 0
+def test_low_output_length_is_coverage_not_failure(monkeypatch):
+    async def virtual_body():
+        class EarlyEnd(Client):
+            async def execute(self, spec, **kwargs):
+                record = await super().execute(spec, **kwargs)
+                record.completion_tokens = record.output_tokens = 1
+                return record
+        _, check, _, _ = await perform(configuration(load={'combinations': {'enabled': False}, 'stress': {'enabled': True, 'large_input': False}}), EarlyEnd())
+        assert point(check)['status'] == 'inconclusive'
+        assert point(check)['reason_code'] == 'insufficient_coverage'
+        assert point(check)["groups"][0]["coverage"]['output_covered'] == 0
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_cancelling_executor_finalizes_inflight_and_unreached_points():
-    class Paused(Client):
-        def __init__(self):
-            super().__init__()
-            self.sent = asyncio.Event()
-        async def execute(self, spec, **kwargs):
-            if not spec.scenario.startswith('load_calibration_'):
-                self.sent.set()
-                await asyncio.Event().wait()
-            return await super().execute(spec, **kwargs)
-    c = short_windows(configuration(load={'schedule': {'levels': [2]}, 'combinations': {'selected': ['short_short', 'long_short']}}))
-    run, client = _Run(c, None, None), Paused()
-    run.records.append(RequestRecord(id='quiet', target='local', fixture_id='pack:quiet',
-        scenario='pack_control', check_ids=['correctness'], started_at='now',
-        status='completed', valid=True, score=True, load_point=None))
-    task = asyncio.create_task(execute(run, c.targets[0], client))
-    await asyncio.wait_for(client.sent.wait(), 1)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 1)
-    rows = result(run, c.targets[0]).metrics['points']
-    assert rows[0]['cancelled'] == rows[0]['dispatched'] > 0
-    assert rows[0]['groups'][0]['error_percent'] is None and rows[0]['status'] == 'inconclusive'
-    assert rows[1]['not_run'] and rows[1]['status'] == 'inconclusive'
-    assert run.records[0].id == 'quiet' and run.records[0].load_point is None
+def test_cancelling_executor_finalizes_inflight_and_unreached_points(monkeypatch):
+    async def virtual_body():
+        class Paused(Client):
+            def __init__(self):
+                super().__init__()
+                self.sent = asyncio.Event()
+            async def execute(self, spec, **kwargs):
+                if not spec.scenario.startswith('load_calibration_'):
+                    self.sent.set()
+                    await asyncio.Event().wait()
+                return await super().execute(spec, **kwargs)
+        c = short_windows(configuration(load={'schedule': {'levels': [2]}, 'combinations': {'selected': ['short_short', 'long_short']}}))
+        run, client = _Run(c, None, None), Paused()
+        run.records.append(RequestRecord(id='quiet', target='local', fixture_id='pack:quiet',
+            scenario='pack_control', check_ids=['correctness'], started_at='now',
+            status='completed', valid=True, score=True, load_point=None))
+        task = asyncio.create_task(execute(run, c.targets[0], client))
+        await asyncio.wait_for(client.sent.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        rows = result(run, c.targets[0]).metrics['points']
+        assert rows[0]['cancelled'] == rows[0]['dispatched'] > 0
+        assert rows[0]['groups'][0]['error_percent'] is None and rows[0]['status'] == 'inconclusive'
+        assert rows[1]['not_run'] and rows[1]['status'] == 'inconclusive'
+        assert run.records[0].id == 'quiet' and run.records[0].load_point is None
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 async def test_partial_point_failure_is_scored_when_executor_is_interrupted():
@@ -670,12 +744,15 @@ async def test_partial_point_failure_is_scored_when_executor_is_interrupted():
     assert check.status == 'fail' and point(check)['failed'] == 1
 
 
-async def test_endpoint_failure_does_not_mislabel_unreached_levels_as_calibration_failures():
-    _, check, _, _ = await perform(configuration(stop_after_errors=1, load={'schedule': {'levels': [1, 2]}}), Client(failure=True))
-    rows = check.metrics['points']
-    assert len(rows) == 2
-    assert rows[0]['status'] == 'fail' and rows[0]['reason_code'] == 'error_rate'
-    assert rows[1]['not_run'] and rows[1]['status'] == 'inconclusive'
+def test_endpoint_failure_does_not_mislabel_unreached_levels_as_calibration_failures(monkeypatch):
+    async def virtual_body():
+        _, check, _, _ = await perform(configuration(stop_after_errors=1, load={'schedule': {'levels': [1, 2]}}), Client(failure=True))
+        rows = check.metrics['points']
+        assert len(rows) == 2
+        assert rows[0]['status'] == 'fail' and rows[0]['reason_code'] == 'error_rate'
+        assert rows[1]['not_run'] and rows[1]['status'] == 'inconclusive'
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 # Fake inference clients in this module use the matching local tokenizer.

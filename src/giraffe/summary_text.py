@@ -324,12 +324,19 @@ def comparison_scope(row: dict) -> str:
     return scope
 
 
+def comparison_verdict_label(status: str) -> str:
+    return {"pass": "No material regression", "fail": "Regression detected"}.get(status, "Inconclusive")
+
+
 def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
-    verdict = {"pass": "No material regression", "fail": "Regression detected",
-               "inconclusive": "Inconclusive"}.get(comparison["comparison_status"], "Inconclusive")
-    lines: list[SectionLine] = [(0, f"{verdict}; current acceptance: {comparison['current_acceptance']}")]
+    verdict = comparison_verdict_label(comparison["comparison_status"])
+    reference_verdict = comparison["reference"].get("acceptance") or "not recorded"
+    lines: list[SectionLine] = [(0, f"{verdict} · current acceptance: {comparison['current_acceptance']} "
+                                   f"· reference acceptance: {reference_verdict}")]
+    if comparison["comparison_status"] == "inconclusive":
+        lines.append((0, comparison["reason"]))
     for row in comparison["rows"]:
         lines.append((0, f"{row['label']} ({comparison_scope(row)}): {row['baseline']} -> {row['current']} "
                          f"({row['change']}); {row['verdict']}"))

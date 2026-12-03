@@ -293,10 +293,11 @@ Run detail, history, events, `/api/storage` and `giraffe runs list` include a `r
 
 Rules that affect what you see:
 
+- **Competing publishers.** The server and `giraffe report` hold the run folder's report lock through recovery publication and metadata reconciliation. A second recovery uses the complete report already on disk. A run's final export can supersede a recovered report. Reconciliation then records the replacement's run ID and stop fields.
 - **Report validity.** `report.json` owns the evidence when it is a valid report (or one from another schema). A missing, corrupt or truncated report does not. One that exists but cannot be read right now is unknown: it is never replaced, no attempt is counted, and recovery reads `none` until it can be read again.
 - **Cleanup protection.** Cleanup removes a run that has an `evidence.jsonl` only when `report.json` owns it or that exact journal version was released. Otherwise the journal stays protected.
 - **Release.** `giraffe runs keep RUN_DIR --off` and `POST /api/runs/{id}/keep` with `{"keep": false}` release the current journal version whenever `report.json` does not own it. The server then never rebuilds that journal automatically. When no release can be recorded (a folder the server does not adopt), they fail with an error (HTTP 409).
-- **Journal check before saving.** Immediately before saving a rebuilt report, the server checks under the run's lock that the journal version, the release and the recovery state are unchanged. If not, it saves nothing and counts no attempt. A request appended while the report is being saved is not covered yet ([#261](https://github.com/0dust/giraffe/issues/261)).
+- **Journal check before saving.** The server rechecks the selected journal revision, release, and recovery state before publishing. An open evidence writer or a changed revision defers the rebuild without consuming a retry. Publication holds the journal lock until cleanup finishes. A writer starting during that commit opens the journal after cleanup. Recovery keeps journals created by older versions, whose writers can still have the file open.
 
 Successful recovery clears `recovery_attempts` and `recovery_retry_at`, and the failed attempt's `error`, `error_id` and `error_kind` (by `error_kind` `recovery_failed`); other errors stay.
 

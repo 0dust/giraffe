@@ -283,6 +283,9 @@ configuration with embedded cases, expected answers and deterministic scorers.
 Edit its target URL and model, then run it with
 `giraffe run --config examples/request-pack.json`. Its `request_pack`
 object can also be extracted as a standalone dataset for `--request-pack`.
+Check a standalone dataset with its configuration before sending traffic:
+`giraffe validate --config giraffe.yaml --request-pack questions.json` (also
+accepted by `giraffe preview`).
 
 ### Replay saved prompts against vLLM
 
@@ -326,7 +329,7 @@ giraffe run --config examples/vllm.yaml --request-pack prompts.json --checks cor
 With `scorer: none`, correctness is `inconclusive` and exit code 2 is expected;
 replies and token counts are still saved. Filter on `pack_control` to export one
 reply per saved prompt with `id` matching its `fixture_id` in `prompts.json`,
-since the loaded pass repeats prompts:
+since the second pass repeats prompts:
 
 ```sh
 jq -c '.requests[] | select(.scenario == "pack_control") | {id: .workload.case_id, reply: .output, completion_tokens, finish_reason, status, valid, error}' runs/replay/report.json
@@ -430,14 +433,14 @@ stopped; the optional log/trace verification supplies separate evidence.
 Built-in correctness and JSON with effective check concurrency above one require
 observed overlap of at least two scored requests; otherwise they are inconclusive
 ("not exercised concurrently"). Effective concurrency one measures serial behavior.
-Request-pack correctness scores each case's quiet answers and loaded
-answers against `min_correctness`. Without Load test it runs a quiet pass and an
-additional pass at its effective concurrency, covering all cases and sending at
+Request-pack correctness first sends one request at a time, then scores the same
+cases using the configured Load test traffic. Without Load test the second pass
+sends concurrent requests (one at a time again if concurrency is one), covering all cases and sending at
 least that many requests. Per-check correctness `samples` and `concurrency` overrides
 are rejected in pack mode; global `samples` never selects the case count. The
-planner includes this loaded pass and recovery baselines, and the
+planner includes this second pass and recovery baselines, and the
 separate stop control. Adaptive traffic estimates warn when checks may be starved.
-Loaded correctness still requires observed overlap when concurrency exceeds one.
+The second pass still requires observed overlap when concurrency exceeds one.
 
 Explicit cold-start runs use `readiness_timeout_seconds` (default 180 seconds)
 after the restart hook, bounded by the global deadline. GET `/v1/models` polls
@@ -1505,5 +1508,5 @@ All identifiers are nonempty strings up to 256 characters. Evidence remains a
 claim from its named backend source. Wrong target/incarnation, conflicting IDs,
 backwards sequences, source clock changes, malformed data and exceeded bounds
 leave explicit limitations; none supplies missing proof. For an executable source
-example see [the controlled router fixture](../tests/fake_replica_router.py). It is
+example see [the controlled router fixture](../tests/sim_replica_router.py). It is
 not an adapter for Kubernetes, vLLM or GPUStack.

@@ -106,8 +106,9 @@ def run_cli(*arguments: str) -> int:
 def test_from_reruns_a_saved_run_with_overrides(tmp_path):
     with FakeEndpoint() as endpoint:
         first = tmp_path / "first"
+        # Untimed checks only: a runner stall must not turn the saved run inconclusive.
         assert run_cli("--url", endpoint.url, "--model", "fake-model", "--max-output-tokens", "96",
-                       "--output", str(first), "--no-html") == 0
+                       "--checks", "access,serving,correctness", "--output", str(first), "--no-html") == 0
         assert not (first / "report.html").exists()
         second = tmp_path / "second"
         assert run_cli("--from", str(first), "--checks", "access,serving,json", "--output", str(second)) in {0, 1, 2}

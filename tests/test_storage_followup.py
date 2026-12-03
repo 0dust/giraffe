@@ -144,6 +144,13 @@ def test_successful_final_metadata_retry_clears_only_its_warning_and_cache(tmp_p
         assert client.get(f"/api/runs/{identifier}").json()["error"] == saved["error"]
 
 
+# Hang guard for the real worker-thread/child-process render, not a latency bound:
+# the claim is causal (the second download completes while the first is held).
+RENDER_HANG_GUARD_SECONDS = 30
+
+
+@pytest.mark.realtime(reason="report.html renders in a worker thread and child process; "
+                             "assertions are causal with a hang guard only")
 @pytest.mark.parametrize("extension", ["html", "json"])
 async def test_stalled_client_does_not_hold_generation_lock(tmp_path, extension):
     write_report(synthetic_report(30, 1024, "all"), tmp_path / "saved")
@@ -163,8 +170,8 @@ async def test_stalled_client_does_not_hold_generation_lock(tmp_path, extension)
             httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8787") as client:
         first = asyncio.create_task(slow.get(f"/api/runs/saved/report.{extension}"))
         try:
-            await asyncio.wait_for(entered.wait(), 1)
-            second = await asyncio.wait_for(client.get("/api/runs/saved/report.json"), 1)
+            await asyncio.wait_for(entered.wait(), RENDER_HANG_GUARD_SECONDS)
+            second = await asyncio.wait_for(client.get("/api/runs/saved/report.json"), RENDER_HANG_GUARD_SECONDS)
             assert second.status_code == 200
             assert not first.done()
         finally:

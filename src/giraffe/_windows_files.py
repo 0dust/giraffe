@@ -21,7 +21,13 @@ _kernel.SetFileInformationByHandle.restype = wintypes.BOOL
 
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
+_FILE_APPEND_DATA = 0x4
+_FILE_WRITE_EA = 0x10
+_FILE_WRITE_ATTRIBUTES = 0x100
+_READ_CONTROL = 0x20000
+_SYNCHRONIZE = 0x100000
 _SHARE_READ_WRITE_DELETE = 0x7
+_CREATE_NEW = 1
 _OPEN_EXISTING = 3
 _OPEN_ALWAYS = 4
 _BACKUP_SEMANTICS = 0x02000000   # Open directories so callers can classify them.
@@ -40,7 +46,14 @@ def open_file(path, flags, *, follow_symlinks=False):
         access = _GENERIC_WRITE
     else:
         access = _GENERIC_READ
-    disposition = _OPEN_ALWAYS if flags & os.O_CREAT else _OPEN_EXISTING
+    if flags & os.O_APPEND:
+        # Request GENERIC_WRITE's rights except FILE_WRITE_DATA so the kernel
+        # appends atomically even when multiple writers hold the journal lock.
+        access = ((access & ~_GENERIC_WRITE) | _FILE_APPEND_DATA | _FILE_WRITE_EA
+                  | _FILE_WRITE_ATTRIBUTES | _READ_CONTROL | _SYNCHRONIZE)
+    disposition = _OPEN_EXISTING
+    if flags & os.O_CREAT:
+        disposition = _CREATE_NEW if flags & os.O_EXCL else _OPEN_ALWAYS
     attributes = _BACKUP_SEMANTICS
     if not follow_symlinks:
         attributes |= _OPEN_REPARSE_POINT
@@ -103,9 +116,9 @@ _kernel.LockFileEx.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, 
 _kernel.LockFileEx.restype = wintypes.BOOL
 
 
-def lock_file(descriptor, *, blocking):
+def lock_file(descriptor, *, blocking, shared=False):
     """Lock byte zero, including on an empty file. Closing the handle releases it."""
-    flags = 0x2  # LOCKFILE_EXCLUSIVE_LOCK
+    flags = 0 if shared else 0x2  # LOCKFILE_EXCLUSIVE_LOCK
     if not blocking:
         flags |= 0x1  # LOCKFILE_FAIL_IMMEDIATELY
     if _kernel.LockFileEx(msvcrt.get_osfhandle(descriptor), flags, 0, 1, 0,

@@ -340,7 +340,7 @@ async def test_recovery_failure_keeps_server_available_and_evidence_for_retry(tm
 async def test_concurrent_baseline_saves_keep_name_unique(tmp_path, monkeypatch):
     from giraffe import web
     monkeypatch.setattr(web, "run_suite", successful_runner)
-    original = web.save_baseline_report
+    original = web.baselines._snapshot_chunks
     entered, release = threading.Event(), threading.Event()
 
     def slow_copy(*args, **kwargs):
@@ -348,7 +348,7 @@ async def test_concurrent_baseline_saves_keep_name_unique(tmp_path, monkeypatch)
         assert release.wait(2)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(web, "save_baseline_report", slow_copy)
+    monkeypatch.setattr(web.baselines, "_snapshot_chunks", slow_copy)
     async with browser(tmp_path) as client:
         identifier = await start(client)
         await finished(client, identifier)

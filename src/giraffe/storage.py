@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import contextlib
 import contextvars
+import ctypes
 import errno
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -16,6 +17,7 @@ import re
 import shutil
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -39,10 +41,11 @@ DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3
                   "max_run_storage": 256 * 1024 ** 2}
 # The empty file `run_folder_lock` locks; it is not storage and goes with its run.
 RUN_LOCK_FILE = ".report.lock"
+EVIDENCE_LOCK_FILE = ".evidence.lock"
 # A report.html temporary file older than this was left by a writer that stopped.
 ABANDONED_PAGE_SECONDS = 3600
 _FILES = {"report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
-          ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE}
+          ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE, EVIDENCE_LOCK_FILE}
 _PAGE_TEMPORARY = re.compile(r"report\.html\.[A-Za-z0-9_-]+\.tmp")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 logger = logging.getLogger(__name__)
@@ -470,6 +473,10 @@ def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | No
         for key, value in (("run_id", report.run_id), ("finished_at", report.finished_at)):
             if not meta.get(key) and value:
                 target[key] = value
+        # A stored report identity ties the run ID to that revision. A later
+        # authoritative export supersedes it; legacy, unstamped rows retain their IDs.
+        if meta.get("report_identity"):
+            target["run_id"] = report.run_id
         # The saved report owns the stop fields (stop_kind, abort_reason).
         for key, value in finished_fields(cause_of(report), report.abort_reason).items():
             if value is not None or key in meta:
@@ -591,6 +598,12 @@ def _parse_report_facts(descriptor: int) -> "ReportFacts | ForeignReport | None"
         return None
 
 
+def _report_revision(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    # Identical bytes are not implied by identical size and mtime: a writer can
+    # restore mtime after an in-place edit. ctime also changes on POSIX.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
     """What ``path`` (a report.json) holds, for deciding whether a report is published.
 
@@ -602,7 +615,7 @@ def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
       is cached, so the next call retries.
 
     So ``is not None`` means "a complete report is published". Cached per path and
-    file revision (dev, ino, size, mtime_ns) taken from the open descriptor, one entry
+    file revision (dev, ino, size, mtime_ns, ctime_ns) taken from the open descriptor, one entry
     per path; concurrent callers of one revision share a single parse.
     """
     path = Path(path)
@@ -620,7 +633,7 @@ def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
             info = os.fstat(descriptor)
         except OSError as error:
             raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
-        revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        revision = _report_revision(info)
         key = (str(path), revision)
         while True:
             facts = _report_facts_cache.get(str(path), revision)
@@ -655,8 +668,9 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
     Under the run's cross-process lock it re-checks, immediately before writing, that no
     complete report.json (valid, or from another schema) is published; if one is (another process recovered the same run
     after this caller read the journal), it backs off without touching report.json or
-    the journal and returns False. Otherwise it writes report.json (removing the journal
-    unless ``preserve_evidence``) and returns True. Never recreates a deleted directory.
+    the journal and returns False. Otherwise it writes report.json and returns True.
+    Only a selected revision created by a cooperating writer may be removed.
+    Unversioned calls and ``preserve_evidence`` always keep the journal. Never recreates a deleted directory.
     ``writer`` defaults to ``reporting.write_report``. Raises ``ReportUnreadableError``
     (touching nothing) when report.json exists but cannot be read now.
 
@@ -678,7 +692,12 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
             with committing(selection) as holds:
                 if not holds:
                     return False
-        writer(report, directory, preserve_evidence=preserve_evidence, create_directory=False, **options)
+            options["expected_evidence_version"] = selection.journal_version
+        try:
+            writer(report, directory, preserve_evidence=preserve_evidence or selection is None,
+                   create_directory=False, **options)
+        except JournalInUseOrChanged:
+            return False  # Leave the journal for a new selection and rebuild.
         return True
 
 
@@ -734,56 +753,70 @@ RECONCILE_ATTEMPTS = 3
 
 
 def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | None" = None, *,
-                           alive: bool | None = None, now: str | None = None) -> dict | None:
-    """Commit the metadata the files on disk imply, idempotently.
+                           alive: bool | None = None, now: str | None = None, published: bool = False) -> dict | None:
+    """Commit the metadata implied by the current files, retrying a changed snapshot.
 
-    Writes only .web.json, plus removing a summary.json that a valid report.json
-    supersedes.
-
-    Compare-and-set: the write is skipped when .web.json changed since it was read (or
-    the directory vanished, so a cleaned-up run is never recreated) and the derivation
-    is retried up to ``RECONCILE_ATTEMPTS`` times. Returns the resulting metadata, or
-    None when the directory has no own metadata (legacy, foreign or ``.baselines``) or
-    every attempt lost a race. Raises OSError when the write itself fails.
-
-    A valid report.json outranks summary.json everywhere (derivation ignores it).
-    This removes a superseded summary.json, best effort, so a removal lost to a crash
-    or OSError is retried by the next reconciliation; the web sweep's own recovery
-    (``recover_directory``) removes it the same way. Nothing in a ``.baselines``
-    directory is touched, summary.json included.
+    The report lock covers removal of a superseded summary and the metadata CAS.
+    Recheck the report revision under that lock so a CLI read before a concurrent
+    replacement can never write the old report's fields. A settled run needs no lock.
+    The optional in-memory ``report`` remains accepted for existing callers; only the
+    current revision on disk can authorize a write. ``published`` records the revision
+    this caller just recovered together with its run ID.
     """
     directory = Path(directory)
     # Nothing, not even the summary.json removal, touches a baseline directory.
     if is_baseline_path(directory) or is_link(directory) or not directory.is_dir():
         return None
-    if report is None:
+    path = directory / "report.json"
+    for _ in range(RECONCILE_ATTEMPTS):
         try:
-            report = report_facts(directory / "report.json")
-        except ReportUnreadableError as error:
+            report = report_facts(path)
+            if isinstance(report, ForeignReport):
+                return None
+            meta = read_run_metadata(directory / ".web.json")
+        except (UnreadableMetadataError, ReportUnreadableError) as error:
             logger.warning("Not reconciling %s: %s", directory.name, error)
             return None
-    if isinstance(report, ForeignReport):
-        return None  # complete under another schema: its metadata and summary.json stay
-    if report is not None:
+        _, changes, remove = derived_run_metadata(directory, meta=meta, report=report, alive=alive, now=now)
+        owned = meta.get("id") == directory.name
+        if owned and isinstance(report, ReportFacts) and (published or meta.get("report_identity")):
+            identity = validated_report_identity(path, report)
+            if identity and meta.get("report_identity") != identity:
+                changes["report_identity"] = identity
+                if meta.get("run_id") != report.run_id:
+                    changes["run_id"] = report.run_id
+        summary = directory / "summary.json"
+        needs_write = owned and bool(changes or remove)
+        needs_repair = owned and bool(remove or changes.keys() - {"report_identity"})
+        settled = meta if owned else None
         try:
-            (directory / "summary.json").unlink(missing_ok=True)
-        except OSError:
-            pass
-    try:
-        read_run_metadata(directory / ".web.json")
-    except UnreadableMetadataError as error:
-        # Unreadable metadata is "no change": never adopted, derived from or rewritten.
-        logger.warning("Not reconciling %s: %s", directory.name, error)
-        return None
-    for _ in range(RECONCILE_ATTEMPTS):
-        meta, changes, remove = derived_run_metadata(directory, report=report, alive=alive, now=now)
-        if not meta or meta.get("id") != directory.name:
+            if not needs_write:
+                if report is None:
+                    return settled
+                summary.lstat()  # Inspect the optional cleanup entry without following symlinks.
+            # Identity refresh and summary cleanup can wait if the folder is busy
+            # or read-only. Lifecycle, run ID, and stop-field repairs must succeed.
+            with run_folder_lock(directory, blocking=needs_repair):
+                if report_facts(path) is not report:
+                    continue
+                if report is not None:
+                    with contextlib.suppress(OSError):
+                        summary.unlink(missing_ok=True)
+                if not needs_write:
+                    return settled
+                if update_metadata_if(directory, meta, changes, remove):
+                    return {key: value for key, value in (meta | changes).items() if key not in remove}
+        except ReportUnreadableError:
             return None
-        if not changes and not remove:
-            return meta
-        if update_metadata_if(directory, meta, changes, remove):
-            return {key: value for key, value in (meta | changes).items() if key not in remove}
+        except OSError as error:
+            if isinstance(error, (FileNotFoundError, NotADirectoryError)) and not directory.is_dir():
+                return None
+            if needs_repair:
+                raise
+            return settled
     return None
+
+
 def read_metadata(directory: Path | str) -> dict:
     """A run folder's `.web.json`, or {} when it is missing, unreadable or not an object."""
     return _read(Path(directory) / ".web.json")
@@ -817,15 +850,38 @@ def _open_lock_file(directory: Path | str) -> int:
     return open_regular(Path(directory) / RUN_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
 
 
-def _try_lock(descriptor: int, *, blocking: bool) -> bool:
+def _try_lock(descriptor: int, *, blocking: bool, shared: bool = False) -> bool:
     """Lock the open file across processes. Closing its descriptor releases the lock."""
     if os.name == "nt":
-        return _windows_files.lock_file(descriptor, blocking=blocking)
+        return _windows_files.lock_file(descriptor, blocking=blocking, shared=shared)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(descriptor, mode | (0 if blocking else fcntl.LOCK_NB))
     except BlockingIOError:
         return False
     return True
+
+
+class JournalInUseOrChanged(Exception):
+    """The rebuilt revision can no longer be consumed. Retry without counting a failure."""
+
+
+@contextlib.contextmanager
+def evidence_lock(directory: Path, *, appending: bool):
+    """Exclude recovery from open append streams, including their final flush.
+
+    The lock has a stable name independent of the journal inode. A writer starting
+    during cleanup opens evidence.jsonl only after the previous revision is unlinked.
+    The kernel releases the lock if the writer or recovery process exits.
+    """
+    path = directory / EVIDENCE_LOCK_FILE
+    descriptor = open_regular(path, os.O_RDWR | os.O_CREAT)
+    try:
+        if not _try_lock(descriptor, blocking=appending, shared=appending):
+            raise JournalInUseOrChanged
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def _locked_descriptor(directory: Path | str, *, blocking: bool) -> int:
@@ -1017,7 +1073,7 @@ def _file_sizes(directory: Path) -> dict[tuple[int, int], int]:
         except (FileNotFoundError, NotADirectoryError):
             continue
         if stat.S_ISREG(info.st_mode):
-            if child.name != RUN_LOCK_FILE:
+            if child.name not in (RUN_LOCK_FILE, EVIDENCE_LOCK_FILE):
                 sizes[(info.st_dev, info.st_ino)] = info.st_size
         elif stat.S_ISDIR(info.st_mode):
             sizes.update(_file_sizes(child))
@@ -1182,6 +1238,24 @@ def _fields(path: Path) -> dict:
         return {}  # not cached: the next read retries
 
 
+# A named snapshot is a normal report JSON object. Its first field is on a bounded
+# line so History can read its metadata without decoding the report's request evidence.
+NAMED_REFERENCE_PREFIX = b'{"saved_reference":'
+
+
+def named_reference_summary(path: Path) -> dict | None:
+    with os.fdopen(open_run_file(path), "rb") as stream:
+        if stream.read(len(NAMED_REFERENCE_PREFIX)) != NAMED_REFERENCE_PREFIX:
+            return None
+        line = stream.readline(MAX_METADATA_BYTES + 1)
+    if len(line) > MAX_METADATA_BYTES or not line.endswith(b",\n"):
+        raise ValueError("Invalid saved reference metadata")
+    value = json.loads(line[:-2])
+    if not isinstance(value, dict):
+        raise ValueError("Invalid saved reference metadata")
+    return value
+
+
 def _baseline_sources(root: Path) -> tuple[set[str], bool]:
     directory = root / ".baselines"
     if is_link(directory):
@@ -1199,6 +1273,20 @@ def _baseline_sources(root: Path) -> tuple[set[str], bool]:
         if baseline.name.startswith("."):
             continue
         if baseline.is_dir():
+            try:
+                reference = named_reference_summary(baseline / "report.json")
+            except FileNotFoundError:
+                reference = None
+            except (ValueError, OSError):
+                unknown = True
+                continue
+            if reference is not None:
+                source = reference.get("run_id")
+                if isinstance(source, str) and source:
+                    sources.add(source)
+                else:
+                    unknown = True
+                continue
             paths = [baseline / name for name in ("baseline.json", "report.json")
                      if (baseline / name).exists() or is_link(baseline / name)]
             if not paths:
@@ -1225,29 +1313,131 @@ def _timestamp(value: Any, fallback: float) -> float:
         return fallback
 
 
+def _heartbeat_recent(directory: Path, meta: dict) -> bool:
+    # Legacy rows fall back to the marker mtime. Modern rows need no stat.
+    value = meta.get("heartbeat_at")
+    heartbeat = _timestamp(value, float("-inf"))
+    if heartbeat == float("-inf"):
+        try:
+            heartbeat = (directory / ".web.json").stat().st_mtime
+        except (FileNotFoundError, NotADirectoryError):
+            heartbeat = 0
+    grace = HEARTBEAT_STALE_SECONDS if value else LEGACY_HEARTBEAT_STALE_SECONDS
+    return heartbeat >= time.time() - grace
+
+
+def _local_owner_pid(meta: dict) -> int | None:
+    pid = meta.get("owner_pid")
+    if (meta.get("owner_host") == socket.gethostname() and type(pid) is int
+            and 0 < pid <= 2**31 - 1 and pid != os.getpid()):
+        return pid
+    return None
+
+
+@lru_cache(maxsize=1)
+def _darwin_pidinfo():
+    # libproc.h: int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size).
+    try:
+        probe = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+    except (AttributeError, OSError):
+        return None
+    probe.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    probe.restype = ctypes.c_int
+    return probe
+
+
+class _DarwinBsdInfo(ctypes.Structure):
+    # <sys/proc_info.h>: PROC_PIDTBSDINFO returns state and creation time together.
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def _process_observation(pid: int) -> tuple[str | None, str | None]:
+    """Read state and creation identity from one kernel snapshot; never spawn ps."""
+    if sys.platform.startswith("linux"):
+        try:
+            entry = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return None, None
+        # The parenthesized comm can contain spaces, newlines, and closing parentheses.
+        _, delimiter, remainder = entry.rpartition(b") ")
+        fields = remainder.split()
+        if delimiter and fields:
+            state = {b"T": "stopped", b"t": "stopped", b"Z": "exited", b"X": "exited",
+                     b"x": "exited", b"R": "live", b"S": "live", b"D": "live",
+                     b"I": "live", b"W": "live", b"P": "live"}.get(fields[0])
+            # stat field 22 is starttime in clock ticks since boot. Include boot_id
+            # so a run saved before a reboot cannot match a newly reused PID.
+            if len(fields) >= 20 and fields[19].isdigit():
+                try:
+                    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+                except (OSError, UnicodeError):
+                    boot_id = ""
+                if boot_id:
+                    return state, f"linux:{boot_id}:{fields[19].decode('ascii')}"
+            return state, None
+    elif sys.platform == "darwin":
+        probe = _darwin_pidinfo()
+        if probe is not None:
+            info = _DarwinBsdInfo()
+            size = ctypes.sizeof(info)
+            # A nonzero argument includes exited processes waiting to be reaped.
+            if probe(pid, 3, 1, ctypes.byref(info), size) == size and info.pbi_pid == pid:
+                # <sys/proc.h>: SIDL, SRUN, SSLEEP, SSTOP, SZOMB.
+                state = {1: "live", 2: "live", 3: "live", 4: "stopped", 5: "exited"}.get(info.pbi_status)
+                if info.pbi_start_tvsec and info.pbi_start_tvusec < 1_000_000:
+                    return state, f"darwin:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}"
+                return state, None
+    return None, None
+
+
+def process_identity(pid: int) -> str | None:
+    """Creation identity to persist with owner_pid before publishing a new run."""
+    return _process_observation(pid)[1]
+
+
+def _process_state(pid: int) -> str | None:
+    return _process_observation(pid)[0]
+
+
+def run_activity(directory: Path | str, meta: dict) -> str | None:
+    """Display detail for an external running owner, independent of recovery and admission."""
+    if meta.get("state") != states.RUN_RUNNING:
+        return None
+    pid = _local_owner_pid(meta)
+    identity = meta.get("owner_process_identity")
+    observed = None
+    if pid is not None and isinstance(identity, str) and identity:
+        state, current_identity = _process_observation(pid)
+        if identity == current_identity:
+            observed = state
+    if observed == "stopped":
+        return "suspended"
+    if observed == "live" or _heartbeat_recent(Path(directory), meta):
+        return None
+    return "no_recent_activity"
+
+
 def run_alive(directory: Path | str, meta: dict | None = None, *, active_id: str | None = None) -> bool:
     directory = Path(directory)
     if directory.name == active_id:
         return True
     meta = _read(directory / ".web.json") if meta is None else meta
-    try:
-        modified = (directory / ".web.json").stat().st_mtime
-    except (FileNotFoundError, NotADirectoryError):
-        modified = 0
-    # A heartbeat is authoritative when present; legacy rows use marker mtime.
-    heartbeat = _timestamp(meta.get("heartbeat_at"), modified)
-    grace = (HEARTBEAT_STALE_SECONDS if meta.get("heartbeat_at")
-             else LEGACY_HEARTBEAT_STALE_SECONDS)
-    if heartbeat >= time.time() - grace:
+    if _heartbeat_recent(directory, meta):
         return True
-    if meta.get("owner_host") != socket.gethostname():
-        return False
-    pid = meta.get("owner_pid")
-    # An inactive row owned by this process (including PID 1 in a container)
-    # cannot be rescued by probing our own PID.
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
-        return False
-    return pid_alive(pid, uncertain=False)
+    pid = _local_owner_pid(meta)
+    return pid is not None and pid_alive(pid, uncertain=False)
 
 
 def pid_alive(pid: int, *, uncertain: bool) -> bool:
@@ -1271,7 +1461,8 @@ def pid_alive(pid: int, *, uncertain: bool) -> bool:
 def _probe_pid(pid: int) -> bool:
     if os.name != "nt":
         os.kill(pid, 0)
-        return True
+        # An exited writer can retain its PID until its parent reaps it.
+        return _process_state(pid) != "exited"
 
     # Signal zero is a console control event on Windows. Poll a process handle
     # with wait access only, so probing cannot signal or terminate its owner.
@@ -1336,7 +1527,7 @@ REPORT_UNKNOWN: Final = "unknown"
 
 
 def report_identity(path: Path | str) -> list[int] | None:
-    """The identity (dev, ino, size, mtime_ns) of the regular file at ``path`` (a report.json
+    """The identity (dev, ino, size, mtime_ns, ctime_ns) of the regular file at ``path`` (a report.json
     Giraffe just wrote or validated), as stored in ``.web.json`` ``report_identity``; None
     when it cannot be opened now."""
     try:
@@ -1349,7 +1540,7 @@ def report_identity(path: Path | str) -> list[int] | None:
         return None
     finally:
         os.close(descriptor)
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    return list(_report_revision(info))
 
 
 def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:

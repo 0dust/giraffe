@@ -33,6 +33,21 @@ def test_redirected_console_can_print_unicode_paths_in_a_legacy_codepage():
     assert output.getvalue() == rb"C:/\u9e92\u9e9f"
 
 
+def test_validate_show_config_preserves_unicode_json_in_a_legacy_codepage(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "targets:\n  - name: local\n    url: http://localhost\n    model: test🦒\n",
+        encoding="utf-8",
+    )
+    output = io.BytesIO()
+    with io.TextIOWrapper(output, encoding="cp1252") as stream:
+        monkeypatch.setattr(sys, "stdout", stream)
+        assert cli.main(["validate", "--config", str(path), "--show-config"]) == 0
+        stream.flush()
+        normalized = output.getvalue().decode("cp1252").partition("\n{")[2]
+        assert json.loads("{" + normalized)["targets"][0]["model"] == "test🦒"
+
+
 @pytest.mark.realtime(reason="probes an actual child process before and after its exit")
 def test_owner_pid_probe_keeps_live_process_and_recognizes_its_exit():
     with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],

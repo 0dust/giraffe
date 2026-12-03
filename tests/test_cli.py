@@ -333,8 +333,9 @@ def test_baseline_save_json_preserves_explicit_replace_boundary(tmp_path, capsys
 
 @pytest.mark.parametrize("strict", [True, False])
 def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatch, caplog, strict):
-    from giraffe import states
+    from giraffe import states, storage
 
+    monkeypatch.setattr(storage, "process_identity", lambda pid: "new-owner-created")
     metadata = tmp_path / ".web.json"
     latency_summary = {"source": "previous run"}
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
@@ -346,6 +347,7 @@ def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatc
     async def run(config, **kwargs):
         saved = json.loads(metadata.read_text())
         assert saved["state"] == "running"
+        assert saved["owner_process_identity"] == "new-owner-created"
         assert saved["latency_summary"] == latency_summary
         return RunReport(run_id="new-run", started_at="now", finished_at="now", overall="pass",
                          manifest={"config": config.model_dump(mode="json")})
@@ -356,6 +358,7 @@ def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatc
                  "--skip-preflight", "--output", str(tmp_path)]) == 0
     saved = json.loads(metadata.read_text())
     assert saved["state"] == "completed"
+    assert saved["owner_process_identity"] == "new-owner-created"
     assert saved["run_id"] == "new-run"
     assert "Undeclared run state transition" not in caplog.text
 
@@ -677,3 +680,36 @@ def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, cap
     assert "Earlier Giraffe versions" not in captured.err + captured.out
 
 
+@pytest.mark.parametrize("command", ["validate", "preview"])
+def test_request_pack_file_is_checked_without_traffic(command, tmp_path, monkeypatch, capsys):
+    pack = tmp_path / "pack.json"
+    pack.write_text(json.dumps(operator_pack()))
+    config = tmp_path / "giraffe.yaml"
+    config.write_text(json.dumps({"config_version": 2, "checks": ["load"], "request_source": "request_pack",
+                                  "targets": [{"name": "local", "url": "http://localhost", "model": "tiny"}]}))
+    monkeypatch.setattr("giraffe.cli._run", lambda *a: pytest.fail(f"{command} sent traffic"))
+    # validate needs the pack; preview accepts the incomplete draft.
+    assert main([command, "--config", str(config), "--output-format", "json"]) == (4 if command == "validate" else 0)
+    capsys.readouterr()
+    assert main([command, "--config", str(config), "--request-pack", str(pack), "--output-format", "json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["config"]["request_source"] == "request_pack"
+    assert output["config"]["request_pack"]["cases"][0]["fixture_id"] == "hello"
+    if command == "preview":
+        assert output["request_pack_preview"]["case_count"] == 1
+    assert main([command, "--config", str(config), "--request-pack", str(pack), "--output-format", "text"]) == 0
+    if command == "validate":
+        assert "Request pack: 1 cases" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["validate", "preview"])
+def test_request_pack_file_conflicts_and_errors_match_run(command, tmp_path, monkeypatch, capsys):
+    inline = tmp_path / "inline.json"
+    inline.write_text(json.dumps({"targets": [{"name": "local", "url": "http://localhost", "model": "tiny"}],
+                                  "request_source": "request_pack", "request_pack": operator_pack()}))
+    monkeypatch.setattr("giraffe.request_pack.load_request_pack", lambda *a: pytest.fail("read pack"))
+    assert main([command, "--config", str(inline), "--request-pack", "pack.json", "--output-format", "json"]) == 4
+    assert "inline" in json.loads(capsys.readouterr().out)["errors"][0]["message"]
+    assert main([command, "--config", str(inline), "--request-pack", "https://example.com/p.json",
+                 "--output-format", "json"]) == 4
+    assert "inline" in json.loads(capsys.readouterr().out)["errors"][0]["message"]

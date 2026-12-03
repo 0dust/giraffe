@@ -30,7 +30,9 @@ Limits are checked before starting, without reserving space. Concurrent writers 
 
 Implementation references reviewed before building: Python's [compact JSON and incremental encoding](https://docs.python.org/3/library/json.html), [hard links and atomic replacement](https://docs.python.org/3/library/os.html), [disk usage and directory removal APIs](https://docs.python.org/3/library/shutil.html), including their symlink safety behavior, and FastAPI's [HTTP error handling](https://fastapi.tiangolo.com/tutorial/handling-errors/). Giraffe adds its own directory recognition and protection checks before deletion.
 
-CLI and web writers record their process ID and host. The web server's active job is always live. A different same-host owner PID is live if its liveness check succeeds (including permission-denied checks), and inactive if the process is known to be dead, even with a recent heartbeat. When the PID cannot establish liveness, a heartbeat newer than two minutes keeps the run live. CLI writers refresh the state file's mtime about every 30 seconds through execution and export. Foreign hosts, the inspecting process's own PID, and legacy metadata without a host rely on that recent heartbeat rather than an unrelated PID. Crashed stale writers become cleanup candidates without needing a web restart. At web startup, stale runs recover as completed when report.json validates, otherwise interrupted. A genuine failed-export summary still takes precedence; a general metadata error alone no longer hides a complete report. Recovery remains visible even if updating metadata on disk fails.
+On macOS and Linux, History and run detail show **Suspended** when the OS reports that a local CLI process has stopped, including after Ctrl+Z, and its creation identity matches the run’s recorded owner. Its recorded requests remain available. Resume it with `fg` in the shell that launched it. The next refresh reflects the current process state. If Giraffe cannot verify the owner’s identity or read its process state and its heartbeat has gone stale, the UI shows **No recent activity**. Older runs without a recorded creation identity also use this fallback; a reused PID never produces a suspension or resume instruction.
+
+A suspended CLI process still owns its run, so cleanup and recovery leave its evidence in place. You can start a separate run from the UI while the CLI process is suspended. CLI and web writers normally refresh `heartbeat_at` every five seconds. A heartbeat within the last 30 seconds protects the run even if the process has just exited. Older runs without a heartbeat use the modification time of `.web.json` with a two-minute grace period. Once the grace period expires, a live owner PID on the same host continues to protect the run. For a stale run with no live owner, Giraffe reconciles the saved report, failure summary or journal and shows the resulting terminal state. A genuine failed-export summary takes precedence over a generic metadata error. A complete report remains available when only the metadata write failed. Recovery remains visible even if updating metadata on disk fails.
 
 ## Report artifacts and input compatibility
 
@@ -125,8 +127,9 @@ Recovery:
 - can lose the newest requests after a hard kill, because the journal is fsynced about
   every 50 records or second.
 
-Recovery saves `report.json`, marks the run interrupted in `.web.json`, and leaves
-`evidence.jsonl` unchanged. Once JSON is saved, the recovered run is eligible for
+Manual recovery saves `report.json`, marks the run interrupted in `.web.json`, and keeps
+`evidence.jsonl`. Automatic recovery removes a journal created under the evidence lock
+only after durably saving a report built from that revision. It keeps older journals. Once JSON is saved, the recovered run is eligible for
 normal cleanup. To explicitly release a journal the server will not recover (recovery
 state `given_up`, see [Evidence recovery](states.md#evidence-recovery)), use
 `giraffe runs keep RUN_DIR --off`, then preview and apply cleanup. A released journal is
@@ -135,8 +138,7 @@ replacing evidence protects it again. Active runs,
 saved baseline sources and directories containing unrelated files remain protected.
 
 All newly serialized report, baseline, summary and web-state JSON is compact.
-Eligible immutable schema-6 baseline sources can be hard-linked as-is. Fields are
-not omitted merely because they have default values. Native saved reports use
+Fields retain their default values. Native saved reports use
 `schema_version: "6"`, `report_format: 2` and an `inputs` table mapping SHA-256
 references to exact message arrays. Nonempty `evaluation.messages` moves to that
 table; each request has `input_ref` instead. Empty messages stay empty. Table
@@ -173,21 +175,16 @@ into a temporary SQLite lookup and rehydrates requests one at a time. The existi
 the per-request value bound applies to each input entry, so a large table does not
 hit the metadata-value bound or require retaining the whole table in RAM.
 
-Managed web baseline saves hard-link immutable `report.json` where possible, copying on
-filesystems that cannot link. Writers publish with atomic replacement; later source
-rewrites or deletion leave the baseline inode and evidence intact. Arbitrary CLI
-JSON imports are compactly reserialized instead of linked because they do not have
-Giraffe's immutable-file contract. A hard link shares an inode: an external
-editor that writes in place would change both names. Only Giraffe's atomic
-replacement contract gives snapshot independence; do not edit linked report
-files in place. Managed linked baselines retain the source report's file mode
-(currently `0600`), while portable CLI exports use `0644`. Saved-run baseline sources remain protected from
-manual and automatic cleanup: independence removes the technical dependency, but
-keeping the source still preserves its lifecycle metadata and browsing history and
-honors existing cleanup behavior. Storage counts each `(st_dev, st_ino)` once.
-Baseline bytes already attributed to a source run are displayed separately as
-**shared with source run**, rather than added to the total twice. After source
-replacement or external deletion, those baseline bytes count as independent storage.
+The CLI and UI save named references as independent `0600` snapshots under
+`RUNS_DIR/.baselines/<id>/report.json`. Each snapshot carries its name, source
+folder and evidence in the same JSON file. Replacing a named reference publishes
+the new file atomically at the same path. Existing references with a
+`baseline.json` sidecar remain readable. Editing or deleting the source report
+leaves the saved snapshot intact.
+
+Cleanup protects a saved reference's source run in the Runs directory. Storage
+counts each `(st_dev, st_ino)` once. For historical baselines that share an inode
+with their source, the Runs page shows those bytes under **shared with source run**.
 
 ## Optional automatic lifecycle policy
 
