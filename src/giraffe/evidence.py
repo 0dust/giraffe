@@ -207,6 +207,7 @@ class EvidenceWriter:
                 # A new (or still empty) journal gets a fresh ID; an existing one keeps its own.
                 existing = not created and os.fstat(stream.fileno()).st_size > 0
                 identifier = journal_id(self.directory) if existing else uuid.uuid4().hex
+                self.journal_id = identifier  # set first: a header that lands always matches the report
                 header = {**(_LOCKED_HEADER if created else {"type": "header"}),
                           **({"journal_id": identifier} if identifier else {}),
                           "run_id": self.run_id, "started_at": self.started_at,
@@ -215,7 +216,6 @@ class EvidenceWriter:
                 stream.flush()
                 os.fsync(stream.fileno())
                 fsync_directory(self.directory)
-                self.journal_id = identifier
                 pending = 0
                 last_dropped = 0
                 last_sync = time.monotonic()  # clock: real-time (evidence writer thread fsync cadence)

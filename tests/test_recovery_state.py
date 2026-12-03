@@ -727,9 +727,7 @@ async def test_interleaving_matrix(tmp_path, monkeypatch, restore_modes, point, 
     if point == "after_publish":
         # The derived commit and summary.json removal are tied to the report read after
         # publishing: made only while report.json is still that valid report.
-        # An appended journal created after the publish carries no journal ID: the report
-        # does not own it (#247), so nothing is derived from the report.
-        owns = event in ("release", "cli_publishes")
+        owns = event in ("release", "append", "cli_publishes")
         assert counted <= 0
         assert (directory / "summary.json").exists() is not (owns or event == "metadata_save_fails"), meta
         if owns:

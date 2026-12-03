@@ -3568,7 +3568,7 @@ def _remove_previous_page(directory: Path) -> None:
 
 def _owns_journal(directory: Path, owner: str | None) -> bool:
     try:
-        return journal_id(directory) == owner
+        return journal_id(directory) in (None, owner)  # a journal without an ID is never another run's
     except OSError:
         return False  # unknown now: keep the journal
 

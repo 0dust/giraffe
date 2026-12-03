@@ -1617,7 +1617,9 @@ def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict |
                  else _fields(path).get("journal_id"))
     try:
         journal = directory / "evidence.jsonl"
-        if journal.is_file() and not journal.is_symlink() and journal_id(directory) != owner:
+        # Only a journal that carries an ID can belong to another run.
+        found = journal_id(directory) if journal.is_file() and not journal.is_symlink() else None
+        if found is not None and found != owner:
             return REPORT_CONFLICT
     except OSError:
         return REPORT_UNKNOWN

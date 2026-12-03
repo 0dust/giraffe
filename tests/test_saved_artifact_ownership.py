@@ -54,6 +54,12 @@ def build(directory, r, j, m):
             stream.write(PARTIAL_TAIL)
     elif j == "different":
         own = uuid.uuid4().hex  # the journal carries another run's ID
+    elif j == "no_id":  # a journal whose first header carries no ID (never another run's)
+        path = directory / "evidence.jsonl"
+        header, rest = path.read_bytes().split(b"\n", 1)
+        header = json.loads(header)
+        del header["journal_id"]
+        path.write_bytes(json.dumps(header, separators=(",", ":")).encode() + b"\n" + rest)
     elif j == "absent":
         (directory / "evidence.jsonl").unlink()
     if r == "corrupt":
@@ -75,13 +81,13 @@ def build(directory, r, j, m):
 def expected_ownership(r, j):
     if r == "corrupt":
         return storage.REPORT_NOT_OWNS
-    if j == "absent" or (r in ("own", "foreign") and j in ("same", "partial")):
+    if j in ("absent", "no_id") or (r in ("own", "foreign") and j in ("same", "partial")):
         return storage.REPORT_OWNS
     return storage.REPORT_CONFLICT
 
 
 @pytest.mark.parametrize("m", ["saved", "full_disk"])
-@pytest.mark.parametrize("j", ["same", "partial", "different", "absent"])
+@pytest.mark.parametrize("j", ["same", "partial", "different", "no_id", "absent"])
 @pytest.mark.parametrize("r", ["own", "other", "none", "foreign", "corrupt"])
 async def test_ownership_matrix(tmp_path, r, j, m):
     directory = tmp_path / "saved"
@@ -171,3 +177,28 @@ def test_cli_recovers_after_moving_the_other_report_aside(tmp_path, capsys):
     main(["report", str(directory), "--summary-md", str(tmp_path / "summary.md")])
     assert storage.report_ownership(directory) == storage.REPORT_OWNS
     assert storage.run_recovery(directory, storage.read_metadata(directory))["state"] == states.RECOVERY_NONE
+
+
+def test_header_fsync_failure_keeps_the_report_owner(tmp_path, monkeypatch):
+    import os
+
+    directory = tmp_path / "saved"
+    value = report(RunConfig.model_validate(config(retention="all")))
+    real, failed = os.fsync, []
+
+    def fail_once(fd):
+        if not failed:
+            failed.append(fd)
+            raise OSError(errno.EIO, "fsync failed")
+        return real(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_once)
+    writer = EvidenceWriter(directory, value.manifest, started_at=value.started_at)
+    with pytest.raises(OSError):
+        writer.close()
+    monkeypatch.undo()
+    assert failed and storage.journal_id(directory) is not None
+    value.journal_id = writer.journal_id
+    assert value.journal_id == storage.journal_id(directory)
+    reporting.write_report(value, directory, preserve_evidence=True)
+    assert storage.report_ownership(directory) == storage.REPORT_OWNS
