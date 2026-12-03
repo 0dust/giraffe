@@ -1,5 +1,6 @@
 """Named reference snapshots shared by the CLI and the Runs UI."""
 
+import errno
 import json
 import os
 import re
@@ -58,8 +59,18 @@ def resolve_reference(reference: str | None, name: str | None, runs_dir: Path) -
     if not value:
         raise ValueError("Choose a baseline name or report path")
     path = Path(value)
-    if name is None and (path.is_absolute() or value.startswith(("./", "../")) or path.exists() or path.is_symlink()):
-        return report_file(path), None
+    if name is None:
+        if path.is_absolute() or value.startswith(("./", "../")):
+            return report_file(path), None
+        try:
+            path_exists = path.is_symlink() or path.exists()
+        except OSError as error:
+            if error.errno != errno.ENAMETOOLONG:
+                raise
+            # Saved names can fit the character limit while exceeding a filename's byte limit.
+            path_exists = False
+        if path_exists:
+            return report_file(path), None
     for item in saved_baselines(runs_dir):
         if item["name"] == value:
             return baseline_directory(runs_dir) / item["id"] / "report.json", item

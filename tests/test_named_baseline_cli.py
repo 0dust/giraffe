@@ -1,4 +1,6 @@
+import errno
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -39,6 +41,28 @@ async def test_named_baselines_work_in_both_interfaces(tmp_path, capsys):
     assert main(["baseline", "save", str(current), "--name", "From UI", *args]) == 4
     assert "--replace" in capsys.readouterr().err
     assert main(["baseline", "save", str(current), "--name", "From UI", "--replace", *args]) == 0
+
+
+def test_compare_finds_saved_name_when_filename_probe_is_too_long(tmp_path, monkeypatch, capsys):
+    saved_comparison_fixture(tmp_path, "before")
+    saved_comparison_fixture(tmp_path, "after", latency=200)
+    name = "日" * 90  # Within the name limit, but over a 255-byte filename component limit.
+    args = ["--runs-dir", str(tmp_path)]
+    assert main(["baseline", "save", str(tmp_path / "before"), "--name", name, *args]) == 0
+    capsys.readouterr()
+
+    original_stat = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if path == Path(name):
+            raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert main(["compare", str(tmp_path / "after"), "--baseline", name, *args]) == 2
+    result = capsys.readouterr()
+    assert f"Baseline ({name}):" in result.out
+    assert result.err == ""
 
 
 def test_explicit_name_selects_path_like_baseline_for_a_new_run(tmp_path, monkeypatch, local_tokenizer):
