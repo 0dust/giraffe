@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import threading
+from statistics import median
 import time
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -11,7 +12,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from giraffe import performance, runner, telemetry, web
+from giraffe import performance, runner, telemetry, timing, web
 from giraffe.models import RequestRecord, RunConfig
 from giraffe.reporting import write_report
 from tests.test_web import config, finished, report, start
@@ -73,6 +74,8 @@ class FixedDelayClient:
         )
 
 
+@pytest.mark.realtime(reason="measures real run-loop lag against real web worker threads; "
+                             "compares per-sample medians with an unpolled control")
 @pytest.mark.parametrize("large_report", [False, True, "uncached", "band"], ids=["slow-compute", "4096-record-report", "uncached-4096-record-report", "uncached-1-to-4-mib-report"])
 async def test_two_polling_clients_do_not_delay_real_run_loop(tmp_path, monkeypatch, request, large_report):
     monkeypatch.setattr(runner, "LLMClient", FixedDelayClient)
@@ -128,6 +131,22 @@ async def test_two_polling_clients_do_not_delay_real_run_loop(tmp_path, monkeypa
     if large_report in {"uncached", "band"}:
         monkeypatch.setattr(web, "_REPORT_CACHE_BYTES", 0)
         web._report_cache.clear()
+    # Per-sample run-loop lag from the product's own 50 ms monitor. Polling that
+    # delays the run loop does so on every interval it overlaps (the tabs poll at
+    # 50 Hz for the whole run), so it moves the median. A runner/CI scheduling
+    # stall is an isolated sample that only moves the maximum, equally likely in
+    # the unpolled control, so the median separates the two causes.
+    lags = []
+    original_sample = timing.TimingHealth.sample
+
+    def recorded_sample(health, now):
+        before = health.samples
+        last = health.last
+        original_sample(health, now)
+        if health.samples > before:
+            lags.append(max(0, (now - last) * 1000 - timing.INTERVAL_MS))
+
+    monkeypatch.setattr(timing.TimingHealth, "sample", recorded_sample)
     app = web.create_app(tmp_path)
     attempts = []
     async with app.router.lifespan_context(app):
@@ -152,6 +171,7 @@ async def test_two_polling_clients_do_not_delay_real_run_loop(tmp_path, monkeypa
                 gc.collect()
                 gc.freeze()
                 previous_reports = len(reports)
+                lags.clear()
                 identifier = await start(control, configuration)
                 path = f"/api/runs/{'cpu-poll' if large_report else identifier}"
                 counts = [[0, 0], [0, 0]]
@@ -189,22 +209,25 @@ async def test_two_polling_clients_do_not_delay_real_run_loop(tmp_path, monkeypa
                 run_threads = set(FixedDelayClient.threads)
                 assert run_threads and threading.get_ident() not in run_threads
                 assert performance_threads and threading.get_ident() not in performance_threads
-                return result.observations["generator_max_lag_ms"], counts
+                assert len(lags) == result.observations["client_timing_health"]["sample_count"]
+                return median(lags), result.observations["generator_max_lag_ms"], counts
 
             # Warm up once; retry a noisy pair without relaxing either lag limit.
             await measure("Warm-up")
             for attempt in range(1, 3):
                 # The control makes no HTTP requests while request timing is active.
-                baseline_lag, _ = await measure("Unpolled")
-                polled_lag, counts = await measure("Polled", polled=True)
+                baseline_lag, baseline_max, _ = await measure("Unpolled")
+                polled_lag, polled_max, counts = await measure("Polled", polled=True)
                 attempts.append((baseline_lag, polled_lag))
                 request.node.user_properties.extend([
-                    (f"attempt_{attempt}_baseline_generator_max_lag_ms", baseline_lag),
-                    (f"attempt_{attempt}_polled_generator_max_lag_ms", polled_lag),
+                    (f"attempt_{attempt}_baseline_median_lag_ms", baseline_lag),
+                    (f"attempt_{attempt}_polled_median_lag_ms", polled_lag),
+                    (f"attempt_{attempt}_baseline_generator_max_lag_ms", baseline_max),
+                    (f"attempt_{attempt}_polled_generator_max_lag_ms", polled_max),
                     (f"attempt_{attempt}_poll_counts", counts),
                 ])
-                if polled_lag <= 25 and polled_lag <= baseline_lag + 10:
+                if polled_lag <= 25 and polled_lag <= baseline_lag + 3:
                     break
 
     assert len(reports) == 1 + 2 * len(attempts)
-    assert any(polled <= 25 and polled <= baseline + 10 for baseline, polled in attempts), attempts
+    assert any(polled <= 25 and polled <= baseline + 3 for baseline, polled in attempts), attempts
