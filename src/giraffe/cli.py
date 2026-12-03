@@ -44,8 +44,8 @@ if _required_modules_available():
     from giraffe.models import CHECK_NAMES, ConfigDraft, RunConfig, RunReport, known_request_counts
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
-    from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, load_configuration, load_report,
-                                    migrated_configuration, parser, report_file)
+    from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
+                                    load_configuration, load_report, migrated_configuration, parser, report_file)
 else:
     raise SystemExit(states.EXIT_CODE_USAGE)
 
@@ -618,6 +618,8 @@ def _main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "validate":
             validation_input = load_configuration(args.config)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
             config = migrated_configuration(validation_input)
             from giraffe.planning import request_plan
             from giraffe.latency import load_observations
@@ -633,6 +635,8 @@ def _main(argv: list[str] | None = None) -> int:
                 print("Targets: " + ", ".join(target.name for target in config.targets))
                 print("Checks: " + ", ".join(config.checks))
                 print(f"Maximum requests: {format(config.max_requests, ',') if config.max_requests is not None else 'Not set'}")
+                if config.request_source == "request_pack" and config.request_pack is not None:
+                    print(f"Request pack: {len(config.request_pack.cases)} cases")
                 for warning in warnings:
                     print(f"Warning: {warning}")
                 if args.show_config:
@@ -645,6 +649,8 @@ def _main(argv: list[str] | None = None) -> int:
             from giraffe.open_files import open_file_guard
 
             validation_input = load_configuration(args.config)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
             config = migrated_configuration(validation_input, ConfigDraft)
             preview = pack_preview(config)
             plan = request_plan(config, pack_details=preview,
