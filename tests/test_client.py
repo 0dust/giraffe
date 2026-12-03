@@ -666,7 +666,6 @@ def test_single_answer_chunk_is_not_a_generation_speed_measurement(monkeypatch, 
     run_virtual(monkeypatch, scenario())
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("chunks", "error"), [
     ([event("42"), event(finish="stop")], "without [DONE]"),
     ([event("42"), b"data: [DONE]\n\n"], "without a completion finish"),
@@ -725,7 +724,6 @@ def test_deadline_includes_wait_for_http_headers(monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("delayed", ["finish", "usage", "done", "close"])
 def test_stream_gap_measures_only_inter_answer_intervals(monkeypatch, delayed):
     async def scenario():
@@ -872,7 +870,6 @@ def test_cancelled_shutdown_joins_stream_drain_before_propagating(monkeypatch, r
     run_virtual(monkeypatch, scenario())
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("error_type,status", [(httpx.ConnectTimeout, "failed"),
     (httpx.ReadTimeout, "timeout"), (httpx.PoolTimeout, "timeout")])
 def test_httpx_timeouts_before_headers_have_transport_aware_status(monkeypatch, error_type, status):
@@ -978,7 +975,6 @@ def test_nonstream_completion_uses_only_server_counts_and_identity(monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("body", [
     {"error": {"message": "secret-value"}},
     {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]},

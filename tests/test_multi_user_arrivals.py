@@ -1042,7 +1042,7 @@ async def test_web_conditions_keep_scheduled_cell_visible_while_awaiting_verdict
     scoring, release = threading.Event(), threading.Event()
     identifier = "multi_user_2_arrivals"
     cfg = settings(levels=[2], scenarios=["arrivals"], duration_seconds=.1, profile=PROFILE,
-                   arrivals={"requests_per_second": 10}, pass_criteria={"max_completion_ms": 500})
+                   arrivals={"requests_per_second": 10}, pass_criteria={"max_error_percent": 0})
 
     async def measured(config, *, progress, stop_event):
         def observe(event):

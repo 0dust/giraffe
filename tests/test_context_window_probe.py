@@ -211,84 +211,75 @@ def test_plan_known_windows_conflict_and_target_specific_unknowns():
     assert not warning.get("blocking") and warning not in plan["errors"]
 
 
-def test_connection_caches_context_for_plan_and_clears_on_reconnect(tmp_path, monkeypatch):
-    async def scenario():
-        from tests.test_connection import answer, endpoint
-        from tests.test_web import browser, config
+async def test_connection_caches_context_for_plan_and_clears_on_reconnect(tmp_path, monkeypatch):
+    from tests.test_connection import answer, endpoint
+    from tests.test_web import browser, config
 
-        context = 100000
+    context = 100000
 
-        def respond(request):
-            return httpx.Response(200, json=({"data": [{"id": "test-model", "max_model_len": context,
-                                                      "root": "/private/model"}]}
-                                            if request.method == "GET" else answer()))
+    def respond(request):
+        return httpx.Response(200, json=({"data": [{"id": "test-model", "max_model_len": context,
+                                                  "root": "/private/model"}]}
+                                        if request.method == "GET" else answer()))
 
-        endpoint(monkeypatch, respond)
-        values = config(checks=["load"])
-        async with browser(tmp_path) as client:
-            result = await client.post("/api/targets/test-connection", json={
-                "url": values["targets"][0]["url"], "model": "test-model"})
-            assert result.status_code == 200 and result.json()["context_window"]["value"] == context
+    endpoint(monkeypatch, respond)
+    values = config(checks=["load"])
+    async with browser(tmp_path) as client:
+        result = await client.post("/api/targets/test-connection", json={
+            "url": values["targets"][0]["url"], "model": "test-model"})
+        assert result.status_code == 200 and result.json()["context_window"]["value"] == context
+        plan = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
+        assert plan["context_windows"]["local"]["value"] == context
+        assert not any(w.get("kind") == "context_window_unknown" for w in plan["load_warnings"])
+        context = None
+        assert (await client.post("/api/targets/test-connection", json={
+            "url": values["targets"][0]["url"], "model": "test-model"})).json()["context_window"] is None
+        plan = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
+        assert plan["context_windows"] == {}
+        assert "/private/model" not in json.dumps(plan)
+
+
+async def test_web_run_receives_cached_window(tmp_path, monkeypatch, local_tokenizer):
+    from tests.test_connection import answer, endpoint
+    from tests.test_web import browser, config, finished, successful_runner
+
+    received = []
+
+    async def run(configuration, **kwargs):
+        received.append(configuration._preflight_context_windows)
+        return await successful_runner(configuration, **kwargs)
+
+    monkeypatch.setattr("giraffe.web.run_suite", run)
+    endpoint(monkeypatch, lambda request: httpx.Response(200, json=(
+        {"data": [{"id": "test-model", "max_model_len": 100000}]}
+        if request.method == "GET" else answer())))
+    values = config(checks=["load"])
+    async with browser(tmp_path) as client:
+        assert (await client.post("/api/targets/test-connection", json={
+            "url": values["targets"][0]["url"], "model": "test-model"})).status_code == 200
+        response = await client.post("/api/runs", json={"config": values})
+        assert response.status_code == 202
+        await finished(client, response.json()["id"])
+    assert received[0]["local"]["value"] == 100000
+
+
+async def test_web_context_cache_drops_oldest_after_64(tmp_path, monkeypatch):
+    from tests.test_connection import answer, endpoint
+    from tests.test_web import browser, config
+
+    endpoint(monkeypatch, lambda request: httpx.Response(200, json=(
+        {"data": [{"id": request.url.host, "max_model_len": 100000}]}
+        if request.method == "GET" else answer())))
+    async with browser(tmp_path) as client:
+        for index in range(65):
+            response = await client.post("/api/targets/test-connection", json={
+                "url": f"http://host{index}/v1", "model": f"host{index}"})
+            assert response.status_code == 200
+        for index, present in [(0, False), (1, True), (64, True)]:
+            values = config(checks=["load"])
+            values["targets"][0].update(url=f"http://host{index}/v1", model=f"host{index}")
             plan = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
-            assert plan["context_windows"]["local"]["value"] == context
-            assert not any(w.get("kind") == "context_window_unknown" for w in plan["load_warnings"])
-            context = None
-            assert (await client.post("/api/targets/test-connection", json={
-                "url": values["targets"][0]["url"], "model": "test-model"})).json()["context_window"] is None
-            plan = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
-            assert plan["context_windows"] == {}
-            assert "/private/model" not in json.dumps(plan)
-
-    run_virtual(monkeypatch, scenario())
-
-
-def test_web_run_receives_cached_window(tmp_path, monkeypatch, local_tokenizer):
-    async def scenario():
-        from tests.test_connection import answer, endpoint
-        from tests.test_web import browser, config, finished, successful_runner
-
-        received = []
-
-        async def run(configuration, **kwargs):
-            received.append(configuration._preflight_context_windows)
-            return await successful_runner(configuration, **kwargs)
-
-        monkeypatch.setattr("giraffe.web.run_suite", run)
-        endpoint(monkeypatch, lambda request: httpx.Response(200, json=(
-            {"data": [{"id": "test-model", "max_model_len": 100000}]}
-            if request.method == "GET" else answer())))
-        values = config(checks=["load"])
-        async with browser(tmp_path) as client:
-            assert (await client.post("/api/targets/test-connection", json={
-                "url": values["targets"][0]["url"], "model": "test-model"})).status_code == 200
-            response = await client.post("/api/runs", json={"config": values})
-            assert response.status_code == 202
-            await finished(client, response.json()["id"])
-        assert received[0]["local"]["value"] == 100000
-
-    run_virtual(monkeypatch, scenario())
-
-
-def test_web_context_cache_drops_oldest_after_64(tmp_path, monkeypatch):
-    async def scenario():
-        from tests.test_connection import answer, endpoint
-        from tests.test_web import browser, config
-
-        endpoint(monkeypatch, lambda request: httpx.Response(200, json=(
-            {"data": [{"id": request.url.host, "max_model_len": 100000}]}
-            if request.method == "GET" else answer())))
-        async with browser(tmp_path) as client:
-            for index in range(65):
-                response = await client.post("/api/targets/test-connection", json={
-                    "url": f"http://host{index}/v1", "model": f"host{index}"})
-                assert response.status_code == 200
-            for index, present in [(0, False), (1, True), (64, True)]:
-                values = config(checks=["load"])
-                values["targets"][0].update(url=f"http://host{index}/v1", model=f"host{index}")
-                plan = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
-                assert ("local" in plan["context_windows"]) == present
-
-    run_virtual(monkeypatch, scenario())
+            assert ("local" in plan["context_windows"]) == present
 
 
 def test_connection_probe_deadline_preserves_success(monkeypatch):
@@ -314,26 +305,23 @@ def test_connection_probe_deadline_preserves_success(monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-def test_web_cache_handles_invalid_models_url(tmp_path, monkeypatch):
-    async def scenario():
-        from tests.test_web import browser, config
+async def test_web_cache_handles_invalid_models_url(tmp_path, monkeypatch):
+    from tests.test_web import browser, config
 
-        async def connected(body):
-            return {"status": "connected", "model": body.model,
-                    "context_window": {"value": 4096, "source": "test", "collected_at": "now"}}
+    async def connected(body):
+        return {"status": "connected", "model": body.model,
+                "context_window": {"value": 4096, "source": "test", "collected_at": "now"}}
 
-        def invalid(url):
-            raise httpx.InvalidURL("invalid URL")
+    def invalid(url):
+        raise httpx.InvalidURL("invalid URL")
 
-        monkeypatch.setattr("giraffe.web.check_connection", connected)
-        monkeypatch.setattr("giraffe.client.models_url", invalid)
-        async with browser(tmp_path) as client:
-            response = await client.post("/api/targets/test-connection", json={"url": "http://server", "model": "test-model"})
-            assert response.status_code == 200
-            response = await client.post("/api/config/plan", json=config(checks=["load"]))
-            assert response.status_code == 200 and response.json()["request_plan"]["context_windows"] == {}
-
-    run_virtual(monkeypatch, scenario())
+    monkeypatch.setattr("giraffe.web.check_connection", connected)
+    monkeypatch.setattr("giraffe.client.models_url", invalid)
+    async with browser(tmp_path) as client:
+        response = await client.post("/api/targets/test-connection", json={"url": "http://server", "model": "test-model"})
+        assert response.status_code == 200
+        response = await client.post("/api/config/plan", json=config(checks=["load"]))
+        assert response.status_code == 200 and response.json()["request_plan"]["context_windows"] == {}
 
 
 def test_probe_uses_first_valid_duplicate_and_skips_ollama_nondicts(monkeypatch):
@@ -398,78 +386,74 @@ def test_stopped_snapshot_still_uses_preflight_window(monkeypatch):
     (601, 8192, "none", 8192), (0, 8192, "none", 8192),
     (0, None, "vllm", 4096), (0, "expires", "none", None),
 ])
-def test_web_start_probes_live_with_fresh_matching_cache_fallback(tmp_path, monkeypatch, local_tokenizer, age, live, discovery, expected):
-    async def scenario():
-        from datetime import datetime, timezone
-        from tests.test_web import browser, config, finished, successful_runner
+async def test_web_start_probes_live_with_fresh_matching_cache_fallback(
+    tmp_path, monkeypatch, local_tokenizer, age, live, discovery, expected,
+):
+    from datetime import datetime, timezone
+    from tests.test_web import browser, config, finished, successful_runner
 
-        cached = {"value": 4096, "source": "test", "collected_at": datetime.fromtimestamp(
-            time.time()-age, timezone.utc).isoformat()}
-        received, probes = [], []
+    cached = {"value": 4096, "source": "test", "collected_at": datetime.fromtimestamp(
+        time.time()-age, timezone.utc).isoformat()}
+    received, probes = [], []
 
-        async def connected(body):
-            return {"status": "connected", "model": body.model, "context_window": cached}
+    async def connected(body):
+        return {"status": "connected", "model": body.model, "context_window": cached}
 
-        async def probe(config):
-            probes.append(config.targets[0].deployment.discovery)
-            if live == "expires":
-                cached["collected_at"] = datetime.fromtimestamp(time.time()-601, timezone.utc).isoformat()
-                return {}
-            return {"local": {**cached, "value": live}} if live is not None else {}
+    async def probe(config):
+        probes.append(config.targets[0].deployment.discovery)
+        if live == "expires":
+            cached["collected_at"] = datetime.fromtimestamp(time.time()-601, timezone.utc).isoformat()
+            return {}
+        return {"local": {**cached, "value": live}} if live is not None else {}
 
-        async def run(configuration, **kwargs):
-            received.append(configuration._preflight_context_windows)
-            return await successful_runner(configuration, **kwargs)
+    async def run(configuration, **kwargs):
+        received.append(configuration._preflight_context_windows)
+        return await successful_runner(configuration, **kwargs)
 
-        monkeypatch.setattr("giraffe.web.check_connection", connected)
-        monkeypatch.setattr("giraffe.web.probe_context_windows", probe)
-        monkeypatch.setattr("giraffe.web.run_suite", run)
-        values = config(checks=["load"])
-        values["targets"][0]["deployment"]["discovery"] = discovery
-        async with browser(tmp_path) as client:
-            assert (await client.post("/api/targets/test-connection", json={
-                "url": values["targets"][0]["url"], "model": "test-model"})).status_code == 200
-            preview = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
-            assert ("local" in preview["context_windows"]) == (age < 600)
-            assert not probes
-            response = await client.post("/api/runs", json={"config": values})
-            assert response.status_code == 202
-            await finished(client, response.json()["id"])
-        assert probes == [discovery]
-        assert received[0].get("local", {}).get("value") == expected
-
-    run_virtual(monkeypatch, scenario())
+    monkeypatch.setattr("giraffe.web.check_connection", connected)
+    monkeypatch.setattr("giraffe.web.probe_context_windows", probe)
+    monkeypatch.setattr("giraffe.web.run_suite", run)
+    values = config(checks=["load"])
+    values["targets"][0]["deployment"]["discovery"] = discovery
+    async with browser(tmp_path) as client:
+        assert (await client.post("/api/targets/test-connection", json={
+            "url": values["targets"][0]["url"], "model": "test-model"})).status_code == 200
+        preview = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
+        assert ("local" in preview["context_windows"]) == (age < 600)
+        assert not probes
+        response = await client.post("/api/runs", json={"config": values})
+        assert response.status_code == 202
+        await finished(client, response.json()["id"])
+    assert probes == [discovery]
+    assert received[0].get("local", {}).get("value") == expected
 
 
 @pytest.mark.parametrize("failure", ["404", "garbage", "timeout"])
-def test_failed_reconnect_keeps_cached_window(tmp_path, monkeypatch, failure):
-    async def scenario():
-        from tests.test_connection import answer, endpoint
-        from tests.test_web import browser, config
+async def test_failed_reconnect_keeps_cached_window(tmp_path, monkeypatch, failure):
+    from tests.test_connection import answer, endpoint
+    from tests.test_web import browser, config
 
-        fail = False
+    fail = False
 
-        def respond(request):
-            if request.method == "POST":
-                return httpx.Response(200, json=answer())
-            if fail:
-                if failure == "timeout":
-                    raise httpx.ReadTimeout("private query credentials")
-                return httpx.Response(404 if failure == "404" else 200, text="garbage")
-            return httpx.Response(200, json={"data": [{"id": "test-model", "max_model_len": 4096}]})
+    def respond(request):
+        if request.method == "POST":
+            return httpx.Response(200, json=answer())
+        if fail:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("private query credentials")
+            return httpx.Response(404 if failure == "404" else 200, text="garbage")
+        return httpx.Response(200, json={"data": [{"id": "test-model", "max_model_len": 4096}]})
 
-        endpoint(monkeypatch, respond)
-        values = config(checks=["load"])
-        body = {"url": values["targets"][0]["url"], "model": "test-model"}
-        async with browser(tmp_path) as client:
-            assert (await client.post("/api/targets/test-connection", json=body)).json()["context_window"]["value"] == 4096
-            fail = True
-            response = await client.post("/api/targets/test-connection", json=body)
-            assert response.json()["context_window_reason"] == "unavailable"
-            preview = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
-            assert preview["context_windows"]["local"]["value"] == 4096
-
-    run_virtual(monkeypatch, scenario())
+    endpoint(monkeypatch, respond)
+    values = config(checks=["load"])
+    body = {"url": values["targets"][0]["url"], "model": "test-model"}
+    async with browser(tmp_path) as client:
+        assert (await client.post("/api/targets/test-connection", json=body)).json()["context_window"]["value"] == 4096
+        fail = True
+        response = await client.post("/api/targets/test-connection", json=body)
+        assert response.json()["context_window_reason"] == "unavailable"
+        preview = (await client.post("/api/config/plan", json=values)).json()["request_plan"]
+        assert preview["context_windows"]["local"]["value"] == 4096
 
 
 @pytest.mark.parametrize("error", [httpx.InvalidURL, httpx.ReadTimeout])
@@ -654,30 +638,27 @@ def test_saved_context_limit_is_advisory_with_reported_precedence(reported):
 
 
 @pytest.mark.parametrize('reported', [None, 8192])
-def test_context_fit_apis_and_start_accept_saved_limit(tmp_path, monkeypatch, local_tokenizer, reported):
-    async def scenario():
-        from tests.test_connection import answer, endpoint
-        from tests.test_web import browser, finished, successful_runner
+async def test_context_fit_apis_and_start_accept_saved_limit(tmp_path, monkeypatch, local_tokenizer, reported):
+    from tests.test_connection import answer, endpoint
+    from tests.test_web import browser, finished, successful_runner
 
-        endpoint(monkeypatch, lambda request: httpx.Response(200, json=(
-            {'data': [{'id': 'test-model', **({'max_model_len': reported} if reported else {})}]}
-            if request.method == 'GET' else answer())))
-        monkeypatch.setattr('giraffe.web.run_suite', successful_runner)
-        payload = context_fit_values()
-        async with browser(tmp_path) as client:
-            assert (await client.post('/api/targets/test-connection', json={'url': 'http://server/v1'})).status_code == 200
-            for route in ('plan', 'preview', 'validate'):
-                response = await client.post('/api/config/' + route, json=payload)
-                assert response.status_code == 200, response.text
-                warnings = response.json()['request_plan']['load_warnings']
-                kinds = [w.get('kind') for w in warnings]
-                assert ('context_window_exceeded' in kinds) == (reported is None)
-                assert ('context_window_conflict' in kinds) == (reported is not None)
-            response = await client.post('/api/runs', json={'config': payload})
-            assert response.status_code == 202, response.text
-            await finished(client, response.json()['id'])
-
-    run_virtual(monkeypatch, scenario())
+    endpoint(monkeypatch, lambda request: httpx.Response(200, json=(
+        {'data': [{'id': 'test-model', **({'max_model_len': reported} if reported else {})}]}
+        if request.method == 'GET' else answer())))
+    monkeypatch.setattr('giraffe.web.run_suite', successful_runner)
+    payload = context_fit_values()
+    async with browser(tmp_path) as client:
+        assert (await client.post('/api/targets/test-connection', json={'url': 'http://server/v1'})).status_code == 200
+        for route in ('plan', 'preview', 'validate'):
+            response = await client.post('/api/config/' + route, json=payload)
+            assert response.status_code == 200, response.text
+            warnings = response.json()['request_plan']['load_warnings']
+            kinds = [w.get('kind') for w in warnings]
+            assert ('context_window_exceeded' in kinds) == (reported is None)
+            assert ('context_window_conflict' in kinds) == (reported is not None)
+        response = await client.post('/api/runs', json={'config': payload})
+        assert response.status_code == 202, response.text
+        await finished(client, response.json()['id'])
 
 
 @pytest.mark.parametrize('reported', [None, 8192])
@@ -715,50 +696,47 @@ def test_load_runtime_context_fit_blocks_before_any_send(monkeypatch, local_toke
     ('sglang', '/get_server_info', {'server_args': {'context_length': 4096}}),
     ('none', None, None),
 ])
-def test_connect_engine_window_reaches_preview_before_start(tmp_path, monkeypatch, engine, path, body):
-    async def scenario():
-        from tests.test_connection import answer, endpoint
-        from tests.test_web import browser
+async def test_connect_engine_window_reaches_preview_before_start(tmp_path, monkeypatch, engine, path, body):
+    from tests.test_connection import answer, endpoint
+    from tests.test_web import browser
 
-        def respond(request):
-            if request.method == 'POST':
-                return httpx.Response(200, json=answer())
-            if request.url.path == '/v1/models':
-                return httpx.Response(200, json={'data': [{'id': 'test-model'}]})
-            assert request.url.path == path
-            return httpx.Response(200, json=body)
+    def respond(request):
+        if request.method == 'POST':
+            return httpx.Response(200, json=answer())
+        if request.url.path == '/v1/models':
+            return httpx.Response(200, json={'data': [{'id': 'test-model'}]})
+        assert request.url.path == path
+        return httpx.Response(200, json=body)
 
-        requests, _ = endpoint(monkeypatch, respond)
-        payload = context_fit_values()
-        payload['targets'][0]['deployment'] = {'discovery': engine}
-        async with browser(tmp_path) as client:
-            response = await client.post('/api/targets/test-connection', json={
-                'url': 'http://server/v1', 'deployment': {'discovery': engine}})
-            assert response.status_code == 200, response.text
-            result = response.json()
-            if path:
-                assert result['context_window']['value'] == 4096
-                assert result['context_window']['source'] == engine + ' ' + path
-            else:
-                assert result['context_window'] is None
-                assert result['context_window_reason'] == 'no_window'
-            assert [(r.method, r.url.path) for r in requests] == [
-                ('GET', '/v1/models'), ('POST', '/v1/chat/completions'),
-                *([('GET', path)] if path else [])]
-            preview = await client.post('/api/config/preview', json=payload)
-            assert preview.status_code == 200, preview.text
-            plan = preview.json()['request_plan']
-            kinds = [w.get('kind') for w in plan['load_warnings']]
-            assert ('context_window_exceeded' in kinds) == bool(path)
-            assert ('context_window_unknown' in kinds) == (path is None)
-            if path:
-                assert plan['context_windows']['local']['source'] == engine + ' ' + path
-                # An engine reading must not leak into another discovery mode's preview.
-                payload['targets'][0]['deployment']['discovery'] = 'none'
-                plan = (await client.post('/api/config/preview', json=payload)).json()['request_plan']
-                assert plan['context_windows'] == {}
-
-    run_virtual(monkeypatch, scenario())
+    requests, _ = endpoint(monkeypatch, respond)
+    payload = context_fit_values()
+    payload['targets'][0]['deployment'] = {'discovery': engine}
+    async with browser(tmp_path) as client:
+        response = await client.post('/api/targets/test-connection', json={
+            'url': 'http://server/v1', 'deployment': {'discovery': engine}})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        if path:
+            assert result['context_window']['value'] == 4096
+            assert result['context_window']['source'] == engine + ' ' + path
+        else:
+            assert result['context_window'] is None
+            assert result['context_window_reason'] == 'no_window'
+        assert [(r.method, r.url.path) for r in requests] == [
+            ('GET', '/v1/models'), ('POST', '/v1/chat/completions'),
+            *([('GET', path)] if path else [])]
+        preview = await client.post('/api/config/preview', json=payload)
+        assert preview.status_code == 200, preview.text
+        plan = preview.json()['request_plan']
+        kinds = [w.get('kind') for w in plan['load_warnings']]
+        assert ('context_window_exceeded' in kinds) == bool(path)
+        assert ('context_window_unknown' in kinds) == (path is None)
+        if path:
+            assert plan['context_windows']['local']['source'] == engine + ' ' + path
+            # An engine reading must not leak into another discovery mode's preview.
+            payload['targets'][0]['deployment']['discovery'] = 'none'
+            plan = (await client.post('/api/config/preview', json=payload)).json()['request_plan']
+            assert plan['context_windows'] == {}
 
 
 def test_discovered_engine_probe_deadline_preserves_success_and_unavailable_reason(monkeypatch):
