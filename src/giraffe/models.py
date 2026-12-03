@@ -2738,6 +2738,9 @@ class RunReport(PersistedModel):
             from .performance import build_performance
             from .conditions import aggregate_conditions, scheduled_multi_user_window
 
+            from .pack_results import refresh_saved_pack_labels
+
+            refresh_saved_pack_labels(self)
             missing = {"performance", "conditions"} - self.model_fields_set
             if "performance" in missing or self._stored_derived:
                 self.performance = build_performance(self)

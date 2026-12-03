@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from . import states
+from .pack_results import SERIAL_PASS, repeat_pass_label
 
 
 _SCENARIOS = {
@@ -42,8 +43,8 @@ _SCENARIOS = {
     "backend_cancel_followup": ("Server cancellation follow-up", "cancellation"),
     "cancellation_probe": ("Cancellation probes", "cancellation"),
     "cancellation_baseline": ("Cancellation baseline", "cancellation"),
-    "pack_control": ("Quiet baseline", "correctness"),
-    "pack_loaded": ("Your questions under load", "correctness"),
+    "pack_control": (SERIAL_PASS, "correctness"),
+    "pack_loaded": ("Repeat requests", "correctness"),
     "request_pack": ("Your questions", "correctness"),
     "prefix_shared": ("Shared prefix", "prefix"),
     "prefix_independent": ("Independent prefixes", "prefix"),
@@ -242,10 +243,12 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
         if check == "recovery":
             parameters["concurrency"] = config.effective_check("recovery")["concurrency"] if scenario == "sustained" else 1
         if check in {"correctness", "json"}:
-            parameters.setdefault("concurrency", 1)
+            parameters.setdefault("concurrency", effective["concurrency"] if scenario == "pack_loaded" else 1)
     for key in ("input_chars", "output_tokens", "repetitions_per_prompt", "concurrency", "request_timeout_seconds"):
         if details.get(key) is not None:
             parameters[key] = details[key]
+    if scenario == "pack_loaded" and parameters.get("concurrency"):
+        condition["label"] = repeat_pass_label(parameters["concurrency"])
     if "output_tokens" not in parameters and workload.get("requested_output_tokens") is not None:
         parameters["output_tokens"] = workload["requested_output_tokens"]
     if details.get("requested_input_tokens") is not None:
