@@ -37,10 +37,10 @@ class FailureInspection:
     check: str | None
     request: FailedRequest | None
 
-    def lines(self, config):
+    def lines(self, config, *, format_check=str):
         lines = [f"Target  {self.target}", f"Condition  {self.condition}"]
         if self.check:
-            lines.append(f"Check  {self.check}")
+            lines.append(f"Check  {format_check(self.check)}")
         evidence = self.request
         if evidence is None:
             return [*lines, "This verdict applies to the condition as a whole."]
@@ -104,6 +104,7 @@ class LiveProgress:
                          redirect_stdout=False)
 
     def _name(self, target, title):
+        title = self.term.condition_title(title)
         return f"{target} · {title}" if len(self.config.targets) > 1 and target else title
 
     def __call__(self, event: dict) -> None:
@@ -268,7 +269,8 @@ class LiveProgress:
             return
         if self.inspection and keys.lower() == b"i":
             self.details_open = not self.details_open
-            self.details = tuple(self.inspection.lines(self.config)) if self.details_open else ()
+            self.details = (tuple(self.inspection.lines(self.config, format_check=self.term.check_name))
+                            if self.details_open else ())
             self.live.refresh()
 
     def rerun_hint(self, source: Path, *, skip_preflight: bool) -> str | None:
@@ -291,21 +293,26 @@ class LiveProgress:
         style = {"pass": "green", "fail": "red"}.get(status, "yellow")
         line.append(status.upper(), style=style if self.term.color else None)
         description = name + (f" — {reason}" if reason else "")
-        line.append("  " + self.term.render([description]))
+        line.append(Text.from_ansi("  " + self.term.render([description])))
         return line
 
     def frame(self):
         now = clock.monotonic()
         seconds = max(0, now - self.started)
         noun = "request" if self.completed == 1 else "requests"
-        lines = [Text(self.term.render([self.stage]), no_wrap=True, overflow="ellipsis",
-                      style="bold" if self.term.color else None)]
+        lines = [Text.from_ansi(self.term.render([self.stage]), no_wrap=True, overflow="ellipsis",
+                                style="bold" if self.term.color else "")]
         latest, first_failure = self.latest, self.first_failure
         if first_failure:
             lines.append(self._verdict("First failure", first_failure))
             if self.keyboard_enabled:
-                lines.append(Text("i  Hide request details" if self.details_open else "i  Inspect failure"))
-                lines.extend(Text(self.term.render(["  " + detail])) for detail in self.details)
+                shortcut = Text("Press ")
+                shortcut.append("[i]", style="bold reverse" if self.term.color else None)
+                shortcut.append(" to ")
+                action = "close details" if self.details_open else "inspect failure"
+                shortcut.append(action, style="bold" if self.term.color else None)
+                lines.append(shortcut)
+                lines.extend(Text.from_ansi(self.term.render(["  " + detail])) for detail in self.details)
         lines.append(Text(self.term.render([f"{number(self.completed)} {noun} finished · {elapsed(seconds)} elapsed"])))
         count, oldest, last = self.activity
         if count:

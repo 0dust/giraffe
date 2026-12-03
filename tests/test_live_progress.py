@@ -100,6 +100,8 @@ def test_run_selects_display_and_restores_streams(monkeypatch, tmp_path, mode, l
         assert text.count("\x1b[?25l") == text.count("\x1b[?25h")
         assert "First failure" in text and "First failure" not in out.getvalue()
         assert bool(re.search(r"\x1b\[31mFAIL", text)) == colour
+        assert ("\x1b[1;36mServing\x1b[0m" in text) == colour
+        assert ("\x1b[1;36mAnswer correctness\x1b[0m" in text) == colour
     if mode == "json":
         assert json.loads(out.getvalue())["outcome"] == "fail"
 
@@ -241,6 +243,7 @@ async def test_keyboard_toggles_without_enter_and_restores_terminal(monkeypatch)
 
     view = LiveProgress(Stream(tty=True), config())
     view(condition("warm", "failed", reason="HTTP 503"))
+    assert "Press [i]" not in rendered(view)
     master, slave = pty.openpty()
     try:
         with os.fdopen(slave, "r") as keyboard:
@@ -249,13 +252,17 @@ async def test_keyboard_toggles_without_enter_and_restores_terminal(monkeypatch)
             with pytest.raises(RuntimeError, match="interrupted"):
                 with view.keyboard(keyboard):
                     assert view.keyboard_enabled
+                    assert "Press [i] to inspect failure" in rendered(view)
                     assert termios.tcgetattr(slave)[3] & termios.ISIG
                     for expected in (True, False):
                         os.write(master, b"i")
                         async with asyncio.timeout(2):
                             while view.details_open != expected:
                                 await asyncio.sleep(0)
-                        assert ("Target  alpha" in rendered(view)) == expected
+                        frame = rendered(view)
+                        assert ("Target  alpha" in frame) == expected
+                        action = "close details" if expected else "inspect failure"
+                        assert f"Press [i] to {action}" in frame
                     raise RuntimeError("interrupted")
             assert termios.tcgetattr(slave) == original
             assert not view.keyboard_enabled and not view.details_open

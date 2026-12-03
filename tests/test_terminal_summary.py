@@ -80,7 +80,9 @@ def test_colour_only_for_a_capable_tty(tty, env, colored):
     term = Terminal(Stream(tty), env)
     value = report([check("access", "pass"), check("serving", "fail")], overall="fail")
     summary = build_run_summary(value, json_path=Path("/r/report.json"), directory=Path("/r"))
-    assert (ESCAPE in term.render(summary_lines(summary, term))) is colored
+    output = term.render(summary_lines(summary, term))
+    assert (ESCAPE in output) is colored
+    assert ("\x1b[1;36mResponse validity" in output) is colored
 
 
 def test_ascii_fallback_for_streams_that_cannot_encode_glyphs():
