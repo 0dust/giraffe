@@ -1508,5 +1508,5 @@ All identifiers are nonempty strings up to 256 characters. Evidence remains a
 claim from its named backend source. Wrong target/incarnation, conflicting IDs,
 backwards sequences, source clock changes, malformed data and exceeded bounds
 leave explicit limitations; none supplies missing proof. For an executable source
-example see [the controlled router fixture](../tests/fake_replica_router.py). It is
+example see [the controlled router fixture](../tests/sim_replica_router.py). It is
 not an adapter for Kubernetes, vLLM or GPUStack.
