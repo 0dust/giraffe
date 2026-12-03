@@ -45,46 +45,6 @@ def test_limit_drops_nonfailure_bodies_first_and_preserves_original(tmp_path):
             assert getattr(original, field) == getattr(retained, field)
 
 
-@pytest.mark.realtime(reason="a separate process checks the lock during report preparation")
-@pytest.mark.parametrize("latency_fails", [False, True])
-def test_report_preparation_runs_once_under_lock_and_preserves_omission_count(
-        tmp_path, monkeypatch, latency_fails):
-    from giraffe import reporting
-    from tests.test_folder_operations import taken_elsewhere
-
-    report = report_with_bodies()
-    report.requests = report.requests[:1]
-    report.requests[0].output = "x" * (128 * 1024)
-    original_output = report.requests[0].output
-    latency_updates, retention_passes = [], []
-    original_update = reporting.update_metadata
-    original_retention = reporting._storage_limited
-
-    def update(directory, changes):
-        if "latency_summary" in changes:
-            latency_updates.append(taken_elsewhere(directory))
-            if latency_fails:
-                raise OSError(errno.ENOSPC, "disk full")
-        return original_update(directory, changes)
-
-    def retain(saved, limit):
-        retention_passes.append(taken_elsewhere(tmp_path))
-        return original_retention(saved, limit)
-
-    monkeypatch.setattr(reporting, "update_metadata", update)
-    monkeypatch.setattr(reporting, "_storage_limited", retain)
-    path = reporting.write_report(report, tmp_path, max_run_storage=32 * 1024)
-    saved = json.loads(path.read_text())
-
-    assert saved["requests"][0]["output"] == ""
-    assert saved["manifest"]["storage"]["response_bodies_omitted"] == 1
-    assert report.requests[0].output == original_output
-    assert latency_updates == [True]
-    assert retention_passes == [True]
-    expected_warnings = ["Latency summary could not be saved: disk full"] if latency_fails else []
-    assert saved["warnings"] == report.warnings == expected_warnings
-
-
 def test_metadata_is_saved_when_even_bodyless_json_exceeds_limit(tmp_path):
     report = report_with_bodies()
     saved, path = saved_report(tmp_path, report, 1)
@@ -155,3 +115,43 @@ def test_atomic_export_does_not_follow_temp_symlink(tmp_path):
     write_report(report_with_bodies(), tmp_path)
     assert (tmp_path / "report.json").is_file()
     assert elsewhere.read_text() == "unchanged"
+
+
+@pytest.mark.realtime(reason="a separate process checks the lock during report preparation")
+@pytest.mark.parametrize("latency_fails", [False, True])
+def test_report_preparation_runs_once_under_lock_and_preserves_omission_count(
+        tmp_path, monkeypatch, latency_fails):
+    from giraffe import reporting
+    from tests.test_folder_operations import taken_elsewhere
+
+    report = report_with_bodies()
+    report.requests = report.requests[:1]
+    report.requests[0].output = "x" * (128 * 1024)
+    original_output = report.requests[0].output
+    latency_updates, retention_passes = [], []
+    original_update = reporting.update_metadata
+    original_retention = reporting._storage_limited
+
+    def update(directory, changes):
+        if "latency_summary" in changes:
+            latency_updates.append(taken_elsewhere(directory))
+            if latency_fails:
+                raise OSError(errno.ENOSPC, "disk full")
+        return original_update(directory, changes)
+
+    def retain(saved, limit):
+        retention_passes.append(taken_elsewhere(tmp_path))
+        return original_retention(saved, limit)
+
+    monkeypatch.setattr(reporting, "update_metadata", update)
+    monkeypatch.setattr(reporting, "_storage_limited", retain)
+    path = reporting.write_report(report, tmp_path, max_run_storage=32 * 1024)
+    saved = json.loads(path.read_text())
+
+    assert saved["requests"][0]["output"] == ""
+    assert saved["manifest"]["storage"]["response_bodies_omitted"] == 1
+    assert report.requests[0].output == original_output
+    assert latency_updates == [True]
+    assert retention_passes == [True]
+    expected_warnings = ["Latency summary could not be saved: disk full"] if latency_fails else []
+    assert saved["warnings"] == report.warnings == expected_warnings
