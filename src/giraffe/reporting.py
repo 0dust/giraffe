@@ -36,7 +36,7 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import (DEFAULT_LIMITS, fsync_directory, is_baseline_path, journal_intact, open_run_file,
+from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version, fsync_directory, is_baseline_path, journal_intact, open_run_file,
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
@@ -3486,7 +3486,8 @@ def _remove_previous_page(directory: Path) -> None:
 
 
 def write_report(report: RunReport, directory: Path, *, max_run_storage: int = DEFAULT_LIMITS["max_run_storage"],
-                 preserve_evidence: bool = False, create_directory: bool = True) -> Path:
+                 preserve_evidence: bool = False, create_directory: bool = True,
+                 expected_evidence_version: tuple[int, ...] | None = None) -> Path:
     """Save compact JSON. report.html is written afterwards by report_html.write_report_html.
 
     ``create_directory=False`` (and ``preserve_evidence=True``) only update an existing
@@ -3495,9 +3496,9 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     need it even without lifecycle metadata; reconciliation ignores such rows). A
     superseded summary.json is removed by ``storage.reconcile_run_metadata``.
     """
+    directory = Path(directory)
     if isinstance(max_run_storage, bool) or not isinstance(max_run_storage, int) or max_run_storage < 0:
         raise ValueError("max_run_storage must be a non-negative integer")
-    directory = Path(directory)
     try:
         if preserve_evidence or not create_directory:
             if not directory.is_dir():
@@ -3516,20 +3517,31 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     json_path = directory / "report.json"
     from .latency import latency_summary
 
-    try:
-        if not is_baseline_path(directory):
-            update_metadata(directory, {"latency_summary": latency_summary(report)})
-    except Exception as error:
-        logger.exception("Could not save latency summary for %s", report.run_id)
-        reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
-        warning = f"Latency summary could not be saved: {reason}"
-        report.warnings.append(warning)
-        if retained.warnings is not report.warnings:
-            retained.warnings.append(warning)
-    _storage_limited(retained, max_run_storage)
     with contextlib.ExitStack() as held:
+        if expected_evidence_version is not None:
+            from .evidence import created_with_evidence_lock
+
+            # A stream can hold buffered records even when its revision is unchanged.
+            held.enter_context(evidence_lock(directory, appending=False))
+            if evidence_version(directory) != list(expected_evidence_version):
+                raise JournalInUseOrChanged
+            preserve_evidence = preserve_evidence or not created_with_evidence_lock(directory)
         try:
             held.enter_context(run_folder_lock(directory))
+        except OSError as error:
+            raise ReportWriteError(error, "report.json", json_complete=False) from error
+        try:
+            if not is_baseline_path(directory):
+                update_metadata(directory, {"latency_summary": latency_summary(report)})
+        except Exception as error:
+            logger.exception("Could not save latency summary for %s", report.run_id)
+            reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
+            warning = f"Latency summary could not be saved: {reason}"
+            report.warnings.append(warning)
+            if retained.warnings is not report.warnings:
+                retained.warnings.append(warning)
+        _storage_limited(retained, max_run_storage)
+        try:
             _atomic_write_chunks(json_path, _report_json_chunks(retained))
         except PublishedWriteError as error:
             # report.json is durably renamed into place; only the directory fsync failed.
@@ -3539,7 +3551,10 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
         # The completed, durably published report now owns the evidence. A crash
         # before this point must leave the journal available for recovery. A preserved
         # journal needs no second fsync: _atomic_write_chunks already synced the rename.
-        if not preserve_evidence:
+        # An older writer that does not participate in the lease can still have
+        # changed the journal during serialization. Leave those bytes available.
+        if not preserve_evidence and (expected_evidence_version is None
+                                      or evidence_version(directory) == list(expected_evidence_version)):
             try:
                 (directory / "evidence.jsonl").unlink(missing_ok=True)
                 fsync_directory(directory)
