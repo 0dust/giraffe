@@ -1170,6 +1170,63 @@ async def test_terminal_feed_tracks_schema_invalid_and_repaired_report(tmp_path,
         assert await check_revision("completed") > failed_seq
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_terminal_feed_validation_error_uses_last_unstable_snapshot(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from tests.test_web import finished, start, successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    async with served(tmp_path) as (app, client):
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        url = f"/api/runs/{identifier}"
+        await client.get(f"{url}/events")
+        path = tmp_path / identifier / "report.json"
+        original = path.read_bytes()
+        invalid = json.loads(original)
+        del invalid["started_at"]
+        path.write_text(json.dumps(invalid))
+        feed = closure_value(app, "feeds")[identifier]
+        before = deepcopy({key: value for key, value in feed.items() if key not in {"changed", "slot_invariant_log"}})
+        changed = feed["changed"].is_set()
+        revisions = closure_value(app, "metadata_revisions")
+        lock = closure_value(app, "metadata_lock")
+        real = web.run_wire.run_detail
+        reads = []
+
+        def read_then_change(*args, **kwargs):
+            detail = real(*args, **kwargs)
+            if kwargs.get("report_content") is False:
+                reads.append(detail)
+                with lock:
+                    revisions[identifier] += 1
+            return detail
+
+        with monkeypatch.context() as patch:
+            patch.setattr(web.run_wire, "run_detail", read_then_change)
+            events = (await client.get(f"{url}/events", params={"after": before["seq"]})).json()
+        assert len(reads) == 3
+        assert {key: value for key, value in feed.items() if key not in {"changed", "slot_invariant_log"}} == before
+        assert feed["changed"].is_set() == changed
+        assert events["seq"] == before["seq"] and events["events"] == []
+        assert events["state"] == "error"
+        assert events["error"] == reads[-1]["error"] == "Saved report is unreadable."
+        for key in ("recovery", "error_id", "abort_reason", "stop_kind"):
+            assert events[key] == reads[-1].get(key)
+
+        # A stable poll can publish the invalid state, then a repaired report clears it.
+        stable = (await client.get(f"{url}/events")).json()
+        assert stable["state"] == feed["state"] == "error"
+        assert stable["error"] == feed["meta"]["error"] == events["error"]
+        assert stable["seq"] > before["seq"]
+        path.write_bytes(original)
+        repaired = (await client.get(f"{url}/events")).json()
+        assert repaired["state"] == feed["state"] == "completed"
+        assert repaired["error"] is feed["meta"]["error"] is None
+        assert repaired["seq"] > stable["seq"]
+
+
 async def _completed_feed_with_journal(tmp_path, client):
     from tests.test_web import finished, start
 
