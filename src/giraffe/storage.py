@@ -1359,14 +1359,19 @@ def report_destination_identity(path: Path) -> list[int]:
 
 def failed_export_destination(directory: Path, meta: dict) -> tuple[list | None, str | None]:
     """The preserved entry and intended final run ID recorded by an unsuccessful export."""
+    # Metadata that records anything but a failed export rules one out, so summary.json
+    # is not read: a valid report.json alone decides those runs (#223). Only the
+    # report_unsaved marker, or missing metadata that cannot rule it out, consults it.
+    if meta and meta.get("error_kind") != states.ERROR_KIND_REPORT_UNSAVED:
+        return None, None
     try:
         summary = read_json_object(directory / "summary.json")
     except (FileNotFoundError, NotADirectoryError, ValueError):
         summary = {}
-    # Other I/O errors propagate: an unreadable summary may be the only evidence
-    # that the report at this path belongs to a different run.
+    # Other I/O errors propagate: with the marker set, an unreadable summary may hold
+    # the only evidence that the report at this path belongs to a different run.
     previous = summary.get("preserved_report_identity")
-    failed_id = meta.get("run_id") if meta.get("error_kind") == states.ERROR_KIND_REPORT_UNSAVED else None
+    failed_id = meta.get("run_id")
     if isinstance(previous, list) and len(previous) == 4:
         failed_id = failed_id or summary.get("run_id")
     else:
@@ -1379,8 +1384,9 @@ def recovery_destination_occupied(directory: Path, meta: dict, report: Any = _MI
 
     Journal headers may use a folder name while final reports use a generated run ID.
     The failed export records the destination it actually observed; a new publication
-    no longer matches. Older failures (or a failed summary write) can still identify a
-    different valid report using the final run ID recorded by the CLI or UI.
+    no longer matches. Metadata without the report_unsaved marker rules out a failed
+    export, so summary.json is not read. A failed summary write can still identify a
+    different valid report by the final run ID recorded in the metadata.
     """
     if not (directory / "evidence.jsonl").is_file():
         return False
