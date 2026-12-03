@@ -9,7 +9,6 @@ import ctypes
 import errno
 from datetime import datetime, timezone
 from functools import lru_cache
-import hashlib
 import json
 import logging
 import os
@@ -44,8 +43,7 @@ RUN_LOCK_FILE = ".report.lock"
 EVIDENCE_LOCK_FILE = ".evidence.lock"
 # A report.html temporary file older than this was left by a writer that stopped.
 ABANDONED_PAGE_SECONDS = 3600
-EVIDENCE_ORIGIN = ".evidence-origin.json"
-_FILES = {EVIDENCE_ORIGIN, "report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
+_FILES = {"report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
           ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE, EVIDENCE_LOCK_FILE}
 _PAGE_TEMPORARY = re.compile(r"report\.html\.[A-Za-z0-9_-]+\.tmp")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -558,11 +556,11 @@ class ReportFacts:
     parsed once per file revision instead of on every sweep, listing and detail.
     """
 
-    __slots__ = ("run_id", "finished_at", "abort_reason", "journal_coverage", "_interrupted", "_stop_cause")
+    __slots__ = ("run_id", "finished_at", "abort_reason", "journal_id", "_interrupted", "_stop_cause")
 
     def __init__(self, report: "models.RunReport"):
         self.run_id = report.run_id
-        self.journal_coverage = report.journal_coverage
+        self.journal_id = report.journal_id
         self.finished_at = report.finished_at
         self.abort_reason = report.abort_reason
         self._interrupted = bool(report.observations.get("interrupted"))
@@ -700,8 +698,7 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
     # Lock order: the folder's report lock before the run's metadata lock (write_report
     # takes both again, re-entrantly).
     with run_folder_lock(directory), run_lock(directory):
-        if (report_facts(directory / "report.json") is not None
-                or recovery_destination_occupied(directory, read_metadata(directory))):
+        if report_facts(directory / "report.json") is not None:  # raises when unreadable now
             return False
         if selection is not None:
             with committing(selection) as holds:
@@ -734,13 +731,8 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             report = report_facts(directory / "report.json")
         except ReportUnreadableError:
             return meta, {}, ()  # no change until it can be read
-    try:
-        if recovery_destination_occupied(directory, meta, report):
-            return meta, {}, ()  # The saved report belongs to a different publication.
-    except OSError:
-        return meta, {}, ()  # Ownership is unknown until the files can be read.
-    if isinstance(report, ForeignReport):
-        return meta, {}, ()  # a complete report from another schema is never derived from
+    if isinstance(report, ForeignReport) or (report is not None and report_conflicts(directory, report)):
+        return meta, {}, ()  # never derived from another schema's report or another run's report
     # Lazy, in precedence order (F14): a lower-precedence file is read only when every
     # higher one is absent or invalid, so its transient error never blocks their decision.
     journal = False
@@ -790,16 +782,11 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
     for _ in range(RECONCILE_ATTEMPTS):
         try:
             report = report_facts(path)
-            if isinstance(report, ForeignReport):
+            if isinstance(report, ForeignReport) or (report is not None and report_conflicts(directory, report)):
                 return None
             meta = read_run_metadata(directory / ".web.json")
         except (UnreadableMetadataError, ReportUnreadableError) as error:
             logger.warning("Not reconciling %s: %s", directory.name, error)
-            return None
-        try:
-            if recovery_destination_occupied(directory, meta, report):
-                return None  # This report does not supersede the failed run's summary or status.
-        except OSError:
             return None
         _, changes, remove = derived_run_metadata(directory, meta=meta, report=report, alive=alive, now=now)
         owned = meta.get("id") == directory.name
@@ -821,13 +808,8 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
             # Identity refresh and summary cleanup can wait if the folder is busy
             # or read-only. Lifecycle, run ID, and stop-field repairs must succeed.
             with run_folder_lock(directory, blocking=needs_repair):
-                if report_facts(path) is not report or read_run_metadata(directory / ".web.json") != meta:
+                if report_facts(path) is not report:
                     continue
-                try:
-                    if recovery_destination_occupied(directory, meta, report):
-                        return None
-                except OSError:
-                    return None  # Ownership is uncertain. Preserve both the summary and status.
                 if report is not None:
                     with contextlib.suppress(OSError):
                         summary.unlink(missing_ok=True)
@@ -1228,12 +1210,6 @@ def _recognized(directory: Path) -> bool:
             return False
         if not stat.S_ISREG(mode):
             return False
-        if child.name == EVIDENCE_ORIGIN:
-            try:
-                if _evidence_origin(directory) is None:
-                    return False
-            except (OSError, ValueError):
-                return False
         if child.name not in _FILES and not re.fullmatch(r"tmp[A-Za-z0-9_]{8}", child.name) and not any(
             re.fullmatch(re.escape(name) + r"(?:\.[A-Za-z0-9_-]+)?\.tmp", child.name)
             for name in _FILES
@@ -1243,7 +1219,7 @@ def _recognized(directory: Path) -> bool:
 
 
 @lru_cache(maxsize=256)
-def _report_fields(path: str, mtime_ns: int, size: int, ino: int, changed_ns: int) -> dict:
+def _report_fields(path: str, mtime_ns: int, size: int, ino: int, ctime_ns: int) -> dict:
     # Giraffe writes identity fields before requests; avoid decoding retained bodies.
     decoder = json.JSONDecoder()
     fields = {}
@@ -1273,7 +1249,7 @@ def _report_fields(path: str, mtime_ns: int, size: int, ino: int, changed_ns: in
                 return fields
             value, index = decoder.raw_decode(prefix, index)
             if key in {"run_id", "source_run_id", "started_at", "schema_version", "suite_version",
-                       "finished_at", "overall", "journal_coverage"}:
+                       "finished_at", "overall", "journal_id"}:
                 fields[key] = value
         return fields
     except (FileNotFoundError, NotADirectoryError, ValueError, IndexError):
@@ -1557,201 +1533,24 @@ REPORT_NOT_OWNS: Final = "not_owns"
 REPORT_UNKNOWN: Final = "unknown"
 REPORT_CONFLICT: Final = "conflict"
 
-RECOVERY_DESTINATION_GUIDANCE = ("Move the existing report.json and any companion report.html to a safe "
-                                 "location, then run giraffe report on the run directory to recover the journal.")
+RECOVERY_DESTINATION_GUIDANCE: Final = (
+    "Move the existing report.json and any companion report.html to a safe location, "
+    "then run giraffe report on the run directory to recover the journal.")
+
+# The ID an evidence writer puts first in the first header line of a journal it creates.
+JOURNAL_ID_PATTERN: Final = re.compile(r'^\{"type":"header"(?:,"journal_lock":1)?,"journal_id":"([0-9a-f]{32})"')
 
 
-def report_destination_identity(path: Path) -> list[int]:
-    """Identity of the directory entry itself, including a symlink that a failed write preserved."""
-    info = path.lstat()
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
-
-
-_origin_digests = _RevisionCache()
-
-
-def _origin_digest(path: Path, revision: list[int]) -> str | None:
-    """Hash only the observed regular file; never pair one entry's identity with a replacement's bytes."""
-    key = tuple(revision)
-    with os.fdopen(open_run_file(path), "rb") as stream:
-        def current():
-            info = os.fstat(stream.fileno())
-            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-
-        if current() != key:
-            return None
-        cached = _origin_digests.get(str(path), key)
-        if cached is not _MISSING:
-            return cached
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if current() != key:
-            return None
-    _origin_digests.put(str(path), key, digest)
-    return digest
-
-
-def _evidence_origin(directory: Path) -> dict | None:
+def journal_id(directory: Path | str) -> str | None:
+    """evidence.jsonl's journal ID, from a bounded prefix of its first line; None when the
+    journal is missing or its first line has none. An OSError reading it propagates."""
     try:
-        origin = read_json_object(directory / EVIDENCE_ORIGIN)
-    except (FileNotFoundError, NotADirectoryError):
+        descriptor = open_run_file(Path(directory) / "evidence.jsonl")
+    except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
         return None
-    offset = origin.get("append_offset")
-    previous = origin.get("report")
-    def integers(value, length):
-        return isinstance(value, list) and len(value) == length and all(type(item) is int for item in value)
-
-    if (origin.get("format") != "giraffe-evidence-origin-1" or not integers(origin.get("journal"), 2)
-            or not (offset is None or type(offset) is int and 0 < offset < 2**63)
-            or not (integers(previous, 4) or previous is None and offset is not None)
-            or not (origin.get("sha256") is None or isinstance(origin["sha256"], str)
-                    and re.fullmatch(r"[0-9a-f]{64}", origin["sha256"]))):
-        raise ValueError("Unrecognized evidence origin file")
-    return origin
-
-
-def evidence_origin_offset(directory: Path) -> int | None:
-    try:
-        return (_evidence_origin(directory) or {}).get("append_offset")
-    except ValueError:
-        return None  # An unrelated sidecar is never a publication claim.
-
-
-def record_evidence_origin(directory: Path, journal_fd: int, *, append_offset: int | None = None) -> None:
-    """Remember a pre-existing report before acknowledging any evidence alongside it."""
-    path = directory / "report.json"
-    try:
-        previous = report_destination_identity(path)
-    except FileNotFoundError:
-        if append_offset is None:
-            return  # The ordinary new run needs no additional file.
-        previous = None
-    from .reporting import _atomic_write
-
-    journal = os.fstat(journal_fd)
-    digest = None
-    if previous is not None:
-        with contextlib.suppress(OSError, NotRegularFileError):
-            digest = _origin_digest(path, previous)
-    origin = {"format": "giraffe-evidence-origin-1", "journal": [journal.st_dev, journal.st_ino],
-              "report": previous, "sha256": digest}
-    existing = _evidence_origin(directory)  # Refuse to replace an unrelated file at this name.
-    if append_offset is None and existing and existing["journal"] == origin["journal"]:
-        append_offset = existing.get("append_offset")
-    if append_offset is not None:
-        origin["append_offset"] = append_offset
-    if existing != origin:
-        _atomic_write(directory / EVIDENCE_ORIGIN, json.dumps(origin, separators=(",", ":")))
-
-
-def _report_predates_evidence(directory: Path) -> bool:
-    try:
-        origin = _evidence_origin(directory)
-    except ValueError:
-        return False  # An unrelated file is neither an ownership claim nor eligible for cleanup.
-    if origin is None or origin["report"] is None:
-        return False
-    path = directory / "report.json"
-    try:
-        journal = (directory / "evidence.jsonl").lstat()
-        current = report_destination_identity(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    same_journal = origin["journal"] == [journal.st_dev, journal.st_ino]
-    previous = origin["report"]
-    # Giraffe publishes by replacing the entry. Touching or editing the old inode cannot publish this journal.
-    if same_journal and current[:2] == previous[:2]:
-        return True
-    if origin["sha256"] is None or current[2] != previous[2]:
-        return False
-    try:
-        digest = _origin_digest(path, current)
-    except NotRegularFileError:
-        return False
-    if digest is None:  # Another writer replaced the report during the check.
-        raise ReportUnreadableError(errno.EAGAIN, "Report changed while checking evidence ownership", str(path))
-    return digest == origin["sha256"]
-
-
-def failed_export_destination(directory: Path, meta: dict) -> tuple[list | None, str | None]:
-    """The preserved entry and intended final run ID recorded by an unsuccessful export."""
-    marked = meta.get("error_kind") == states.ERROR_KIND_REPORT_UNSAVED
-    try:
-        summary = read_json_object(directory / "summary.json")
-    except (FileNotFoundError, NotADirectoryError, ValueError):
-        summary = {}
-    except OSError:
-        # With the report_unsaved marker (or no metadata to rule a failed export out),
-        # an unreadable summary may hold the only evidence that the report belongs to a
-        # different run: propagate. Otherwise there is no failed-export evidence, and a
-        # valid report.json alone decides (#223). A readable summary is still honoured
-        # when the final status write failed after it was saved.
-        if marked or not meta:
-            raise
-        summary = {}
-    previous = summary.get("preserved_report_identity")
-    failed_id = meta.get("run_id") if marked else None
-    if isinstance(previous, list) and len(previous) == 4:
-        failed_id = failed_id or summary.get("run_id")
-    else:
-        previous = None
-    return previous, failed_id if isinstance(failed_id, str) and failed_id else None
-
-
-def recovery_destination_occupied(directory: Path, meta: dict, report: Any = _MISSING) -> bool:
-    """A failed export left its journal alongside a pre-existing report destination.
-
-    Journal headers may use a folder name while final reports use a generated run ID.
-    The failed export records the destination it actually observed; a new publication
-    no longer matches. A failed summary write can still identify a different valid
-    report by the final run ID recorded with the report_unsaved marker.
-    """
-    if not (directory / "evidence.jsonl").is_file():
-        return False
-    path = directory / "report.json"
-    try:
-        path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    from .evidence import journal_coverage
-
-    try:
-        coverage = journal_coverage(directory) if report is not None else None
-    except OSError:
-        # An unreadable journal cannot verify a valid report. A proven corrupt
-        # report still permits bounded recovery attempts under the existing policy.
-        if report is not _MISSING or report_facts(path) is not None:
-            raise
-        coverage, report = None, None
-    if coverage is not None:
-        # A copied report and journal retain the same publication proof. A restored
-        # report, or one followed by more evidence, cannot settle this journal.
-        if report is _MISSING or report is True:
-            fields = _fields(path)
-            if "journal_coverage" in fields and (report is True or (
-                    meta.get("report_identity") is not None and meta["report_identity"] == report_identity(path))):
-                return fields["journal_coverage"] != coverage
-            report = report_facts(path)
-        if isinstance(report, (ReportFacts, models.RunReport)):
-            return report.journal_coverage != coverage
-        if isinstance(report, ForeignReport):
-            return _fields(path).get("journal_coverage") != coverage
-        # Corrupt or incomplete JSON may be rebuilt unless a failure record or
-        # the pre-existing entry proves this is a different destination.
-    previous, failed_id = failed_export_destination(directory, meta)
-    if previous is None and not failed_id:
-        return _report_predates_evidence(directory)
-    try:
-        current = report_destination_identity(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    if current == previous:
-        return True
-    if report is _MISSING or report is True:
-        report = report_facts(path)
-    if isinstance(report, (ReportFacts, models.RunReport)):
-        return report.run_id != failed_id
-    # Another schema or an unrecognized file cannot be the successful publication of this run.
-    return True
+    with os.fdopen(descriptor, "rb") as stream:
+        match = JOURNAL_ID_PATTERN.match(stream.read(128).decode("utf-8", "replace"))
+    return match.group(1) if match else None
 
 
 def report_identity(path: Path | str) -> list[int] | None:
@@ -1785,11 +1584,12 @@ def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:
 def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict | None = None) -> str:
     """Whether report.json owns the run's evidence: the one report-validity decision.
 
-    - ``REPORT_OWNS``: a valid report, or a complete one from another schema.
+    - ``REPORT_OWNS``: a valid report, or a complete one from another schema, whose
+      ``journal_id`` equals evidence.jsonl's (or no journal).
     - ``REPORT_NOT_OWNS``: missing, corrupt, truncated or invalid (recovery may replace it).
-    - ``REPORT_CONFLICT``: a failed export retained an earlier file. It occupies the
-      destination but does not own the journal; manual recovery requires moving it aside.
-    - ``REPORT_UNKNOWN``: it exists but cannot be read now. Never "owns" for cleanup
+    - ``REPORT_CONFLICT``: complete, but evidence.jsonl carries a different journal ID
+      (another run's report): never owns, never replaced; the journal stays protected.
+    - ``REPORT_UNKNOWN``: it (or the journal's ID) cannot be read now. Never "owns" for cleanup
       protection, never replaced or counted against the retry budget, and a release
       records the journal version.
 
@@ -1799,20 +1599,37 @@ def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict |
     again (listing, storage and cleanup across processes); it is still opened, so one that
     cannot be read now is unknown.
     """
+    directory = Path(directory)
+    path = directory / "report.json"
+    recorded = (meta or {}).get("report_identity") if report is _MISSING else None
+    if isinstance(recorded, list) and recorded == report_identity(path):
+        owner = _fields(path).get("journal_id")  # unchanged since validated: read only its prefix
+    else:
+        if report is _MISSING:
+            try:
+                report = report_facts(path)
+            except ReportUnreadableError:
+                return REPORT_UNKNOWN
+        if report is None:
+            return REPORT_NOT_OWNS
+        # Another schema's report, or a caller's validated marker: read the ID from its prefix.
+        owner = (report.journal_id if isinstance(report, (ReportFacts, models.RunReport))
+                 else _fields(path).get("journal_id"))
     try:
-        if recovery_destination_occupied(Path(directory), meta or {}, report):
+        journal = directory / "evidence.jsonl"
+        if journal.is_file() and not journal.is_symlink() and journal_id(directory) != owner:
             return REPORT_CONFLICT
     except OSError:
         return REPORT_UNKNOWN
-    if report is _MISSING:
-        recorded = (meta or {}).get("report_identity")
-        if isinstance(recorded, list) and recorded == report_identity(Path(directory) / "report.json"):
-            return REPORT_OWNS
-        try:
-            report = report_facts(Path(directory) / "report.json")
-        except ReportUnreadableError:
-            return REPORT_UNKNOWN
-    return REPORT_NOT_OWNS if report is None else REPORT_OWNS
+    return REPORT_OWNS
+
+
+def report_conflicts(directory: Path | str, report: Any = _MISSING) -> bool:
+    """Whether a complete report.json sits beside a journal it does not own (``REPORT_CONFLICT``)."""
+    journal = Path(directory) / "evidence.jsonl"
+    if not journal.is_file() or journal.is_symlink():
+        return False  # no journal: nothing to conflict with (and no report parse)
+    return report_ownership(directory, report) == REPORT_CONFLICT
 
 
 NO_RECOVERY: dict = {"state": states.RECOVERY_NONE, "attempts": 0,
@@ -1838,23 +1655,26 @@ def run_recovery(directory: Path | str, meta: dict, *, report: Any = _MISSING,
     directory = Path(directory)
     if (directory / "evidence.jsonl").is_symlink() or not (directory / "evidence.jsonl").exists():
         return dict(NO_RECOVERY)  # no journal: nothing to recover (and nothing more to read)
+    ownership = report_ownership(directory, report, meta)
+    if ownership == REPORT_CONFLICT and not journal_released(directory, meta or {}):
+        # Another run's report sits on this journal: never replaced; the user moves it aside.
+        return {**NO_RECOVERY, "state": states.RECOVERY_GIVEN_UP, "attempts": recovery_attempts(meta or {})}
+    if not meta:
+        return dict(NO_RECOVERY)
     try:
         journal = journal_intact(directory)
     except OSError:
         journal = True  # unreadable now: the sweep's rebuild of it counts as a failed attempt
-    ownership = report_ownership(directory, report, meta) if journal else REPORT_NOT_OWNS
-    complete = ownership in (REPORT_OWNS, REPORT_UNKNOWN)
+    complete = journal and ownership != REPORT_NOT_OWNS
     attempts = recovery_attempts(meta)
     state = meta.get("state")
-    if ownership == REPORT_CONFLICT and state is None:
-        state = states.RUN_ERROR  # The failure summary alone can prove that manual recovery is needed.
     if state in states.RUN_IN_PROGRESS_STATES and not run_alive(directory, meta, active_id=active_id):
         state = states.RUN_INTERRUPTED  # a dead writer: the sweep recovers it like an interrupted run
     settled = not journal or complete or state is None or state in states.RUN_IN_PROGRESS_STATES
     state = states.recovery_state(
         state, error_kind=meta.get("error_kind"), journal_intact=journal,
         report_complete=complete, released=journal and journal_released(directory, meta), attempts=attempts,
-        adoptable=ownership != REPORT_CONFLICT and (settled or is_giraffe_run(directory, meta)))
+        adoptable=settled or is_giraffe_run(directory, meta))
     retry_at = recovery_retry_at(meta) if state == states.RECOVERY_RETRYING else None
     return {"state": state, "attempts": 0 if state == states.RECOVERY_NONE else attempts,
             "max_attempts": states.RECOVERY_MAX_ATTEMPTS,
@@ -1954,13 +1774,7 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
         modified = directory.stat().st_mtime
     except (FileNotFoundError, NotADirectoryError):
         return None
-    try:
-        meta = read_run_metadata(directory / ".web.json")
-        unreadable_journal_owner = False
-    except UnreadableMetadataError:
-        meta = {}
-        # The failed run's only ownership record may be in this unreadable file.
-        unreadable_journal_owner = (directory / "evidence.jsonl").exists()
+    meta = _read(directory / ".web.json")
     meta_run_id = meta.get("run_id") if isinstance(meta.get("run_id"), str) else None
     report = {}
     if (not (meta.get("id") == directory.name and meta.get("started_at") and meta_run_id)
@@ -1969,9 +1783,7 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
     started = _timestamp(meta.get("started_at"), _timestamp(report.get("started_at"), modified))
     kept = (directory / ".keep").exists() or (directory / ".keep").is_symlink()
     reason = None
-    if unreadable_journal_owner:
-        reason = UNREADABLE_RUN_REASON
-    elif not is_giraffe_run(directory, meta, report):
+    if not is_giraffe_run(directory, meta, report):
         reason = "not a Giraffe run"
     elif directory.name == active_id:
         reason = "active run"

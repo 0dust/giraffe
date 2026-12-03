@@ -8,11 +8,10 @@ import contextlib
 import contextvars
 from datetime import datetime, timezone
 import json
+import uuid
 import logging
 import math
 import os
-import re
-import uuid
 from pathlib import Path
 import queue
 import threading
@@ -23,7 +22,7 @@ from pydantic import ValidationError
 from . import states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
-from .storage import NotRegularFileError, evidence_lock, evidence_origin_offset, failed_export_destination, fsync_directory, open_run_file, record_evidence_origin
+from .storage import JOURNAL_ID_PATTERN, NotRegularFileError, evidence_lock, fsync_directory, journal_id, open_run_file
 from .timeout_warning import format_timeout_warning
 
 logger = logging.getLogger(__name__)
@@ -38,53 +37,6 @@ QUEUE_WAIT_SECONDS = 0.1
 # A later writer can append a header to an old journal without claiming its inode.
 _LOCKED_HEADER = {"type": "header", "journal_lock": 1}
 _LOCKED_PREFIX = json.dumps(_LOCKED_HEADER, separators=(",", ":"))[:-1].encode() + b","
-
-
-_GENERATION_PREFIX = _LOCKED_PREFIX + b'"journal_id":'
-_APPEND_PREFIX = b'{"type":"header","journal_id":'
-
-
-def _coverage_of(fd: int, directory: Path) -> dict | None:
-    """Read a portable generation and byte count from one descriptor, without scanning the journal."""
-    def read_at(offset: int, count: int) -> bytes:
-        os.lseek(fd, offset, os.SEEK_SET)
-        return os.read(fd, count)
-
-    try:
-        prefix = read_at(0, len(_GENERATION_PREFIX) + 35)
-        if prefix.startswith(_GENERATION_PREFIX):
-            token = prefix[len(_GENERATION_PREFIX):]
-        elif prefix.startswith(_APPEND_PREFIX):
-            token = prefix[len(_APPEND_PREFIX):len(_APPEND_PREFIX) + 35]
-        else:
-            offset = evidence_origin_offset(directory)
-            if offset is None:
-                return None  # A journal written before portable publication identities.
-            prefix = read_at(offset, len(_APPEND_PREFIX) + 35)
-            if not prefix.startswith(_APPEND_PREFIX):
-                raise OSError("The indexed evidence header is unavailable")
-            token = prefix[len(_APPEND_PREFIX):]
-        match = re.fullmatch(rb'"([0-9a-f]{32})",', token)
-        if not match:
-            raise OSError("Malformed evidence journal identity")
-        return {"id": match[1].decode("ascii"), "bytes": os.fstat(fd).st_size}
-    finally:
-        os.lseek(fd, 0, os.SEEK_SET)
-
-
-def journal_coverage(directory: Path) -> dict | None:
-    try:
-        descriptor = open_run_file(directory / "evidence.jsonl")
-    except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
-        return None
-    try:
-        return _coverage_of(descriptor, directory)
-    finally:
-        os.close(descriptor)
-
-
-def _utf8_size(text: str) -> int:
-    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
 
 def created_with_evidence_lock(directory: Path) -> bool:
@@ -131,7 +83,6 @@ class EvidenceWriter:
                  fsync_records: int = FSYNC_RECORDS, fsync_seconds: float = FSYNC_SECONDS,
                  queue_size: int = QUEUE_SIZE, close_seconds: float = CLOSE_SECONDS):
         self.directory = Path(directory)
-        self.coverage: dict | None = None  # Bytes from this producer; publication checks the actual journal size.
         self.manifest = deepcopy(manifest or {})
         self.run_id = run_id or self.directory.name
         self.started_at = started_at or datetime.now(timezone.utc).isoformat()
@@ -146,6 +97,7 @@ class EvidenceWriter:
         self._stop = threading.Event()
         self.close_seconds = max(0.001, close_seconds)
         self.dropped_count = 0
+        self.journal_id: str | None = None  # the journal's own ID, set once the header is written
         context = contextvars.copy_context()
         self._thread = threading.Thread(target=context.run, args=(self._write,),
                                         name="giraffe-evidence", daemon=True)
@@ -252,26 +204,18 @@ class EvidenceWriter:
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             with self._append_stream(create=True) as (stream, created):
-                initial_bytes = os.fstat(stream.fileno()).st_size
-                new_generation = initial_bytes == 0 or journal_coverage(self.directory) is None
-                generation = uuid.uuid4().hex if new_generation else None
-                # A new header in a nonempty legacy file is indexed before any record is accepted.
-                record_evidence_origin(self.directory, stream.fileno(),
-                                       append_offset=(initial_bytes if generation else evidence_origin_offset(self.directory))
-                                       if initial_bytes else None)
-                header = dict(_LOCKED_HEADER if created else {"type": "header"})
-                if generation:
-                    header["journal_id"] = generation
-                header.update(run_id=self.run_id, started_at=self.started_at, manifest=self._retained().manifest)
-                encoded = _json_line(header, non_finite=_has_non_finite(self.manifest))
-                stream.write(encoded)
-                written_bytes = _utf8_size(encoded)
-                # Only a writer starting from an empty file can cover all original bytes.
-                if generation and not initial_bytes:
-                    self.coverage = {"id": generation, "bytes": written_bytes}
+                # A new (or still empty) journal gets a fresh ID; an existing one keeps its own.
+                existing = not created and os.fstat(stream.fileno()).st_size > 0
+                identifier = journal_id(self.directory) if existing else uuid.uuid4().hex
+                header = {**(_LOCKED_HEADER if created else {"type": "header"}),
+                          **({"journal_id": identifier} if identifier else {}),
+                          "run_id": self.run_id, "started_at": self.started_at,
+                          "manifest": self._retained().manifest}
+                stream.write(_json_line(header, non_finite=_has_non_finite(self.manifest)))
                 stream.flush()
                 os.fsync(stream.fileno())
                 fsync_directory(self.directory)
+                self.journal_id = identifier
                 pending = 0
                 last_dropped = 0
                 last_sync = time.monotonic()  # clock: real-time (evidence writer thread fsync cadence)
@@ -333,11 +277,7 @@ class EvidenceWriter:
                             force=has_records or sync or closing, closing=closing)
                         lines.extend(snapshot_lines)
                     if lines:
-                        encoded = "".join(lines)
-                        stream.write(encoded)
-                        written_bytes += _utf8_size(encoded)
-                        if self.coverage:
-                            self.coverage = {"id": generation, "bytes": written_bytes}
+                        stream.write("".join(lines))
                         self._snapshots_written(snapshots)
                     if sync or closing:
                         stream.flush()
@@ -372,14 +312,9 @@ class EvidenceWriter:
                     raise TimeoutError("Evidence writer is still running")
                 self._latest_snapshots["stop_cause"] = dict(cause) if cause is not None else None
                 with self._append_stream() as (stream, _):
-                    preceding = journal_coverage(self.directory)
-                    encoded = _json_line({"type": "stop_cause", "stop_cause": self._latest_snapshots["stop_cause"]})
-                    stream.write(encoded)
+                    stream.write(_json_line({"type": "stop_cause", "stop_cause": self._latest_snapshots["stop_cause"]}))
                     stream.flush()
                     os.fsync(stream.fileno())
-                    size = os.fstat(stream.fileno()).st_size
-                    if self.coverage and self.coverage == preceding and size == preceding["bytes"] + _utf8_size(encoded):
-                        self.coverage = {**preceding, "bytes": size}
         except (OSError, TimeoutError):
             self.dropped_count += 1
             raise
@@ -463,14 +398,14 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
     timeout_warnings = {}
     dropped = meta.get("evidence_dropped_count", 0)
     preflight, snapshot = {}, None
+    identifier = None
     with stream:
-        coverage = _coverage_of(stream.fileno(), directory)
-        initial = os.fstat(stream.fileno())
-        for line in stream:
+        for number, line in enumerate(stream):
+            if number == 0 and (match := JOURNAL_ID_PATTERN.match(line)):
+                identifier = match.group(1)
             if pause is not None and pause.is_set():
                 return None
             if not line.endswith("\n"):
-                # A stable interrupted tail has no complete record. A later append changes coverage.
                 break
             try:
                 value = json.loads(line)
@@ -527,19 +462,16 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                         conditions[(condition.get("target"), condition_id)] = condition
             except (ValueError, TypeError, KeyError, AttributeError, ValidationError):
                 logger.warning("Ignoring incomplete evidence line in %s", directory.name)
-        final = os.fstat(stream.fileno())
-        if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
-            coverage = None
     if not header and not records:
         return None
     try:
         report = _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
                                    scale_down, timeout_warnings, dropped, preflight, snapshot)
-        report.journal_coverage = coverage
-        return report
     except (ValueError, TypeError, KeyError, AttributeError, ValidationError):
         logger.warning("Evidence journal in %s cannot be rebuilt into a report", directory.name)
         return None
+    report.journal_id = identifier
+    return report
 
 
 def _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
@@ -581,10 +513,7 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
         warning_messages.extend(format_timeout_warning(warning) for warning in warnings.values())
     from .models import overall_status
     request_counts = _recovered_request_counts(records.values(), preflight, snapshot)
-    # Final export knew the report ID; the live evidence writer may have used the folder name.
-    _, failed_id = failed_export_destination(directory, meta)
-    run_id = failed_id or header.get("run_id", meta.get("run_id", directory.name))
-    return RunReport(run_id=run_id,
+    return RunReport(run_id=header.get("run_id", meta.get("run_id", directory.name)),
         started_at=header.get("started_at", meta.get("started_at", datetime.now(timezone.utc).isoformat())),
         finished_at=datetime.now(timezone.utc).isoformat(), overall=overall_status(list(checks.values()), reason), manifest=manifest,
         requests=list(records.values()), checks=list(checks.values()),

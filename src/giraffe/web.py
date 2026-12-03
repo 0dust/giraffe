@@ -81,13 +81,13 @@ from giraffe.runner import (record_sink, request_counts_sink, stop_cause_sink, S
 from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe import report_html, run_wire
-from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
+from giraffe.storage import (DEFAULT_LIMITS, RECOVERY_DESTINATION_GUIDANCE, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
                              is_giraffe_run, remove_abandoned_pages, run_alive, set_kept, storage_summary, update_metadata,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
-                             RecoverySelection, committing, recovery_destination_occupied, select_recovery, validated_report_identity,
+                             RecoverySelection, committing, report_conflicts, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
                              run_recovery, UNREADABLE_RUN_REASON,
                              _read as read_saved_metadata)
@@ -1018,13 +1018,11 @@ class _PageNotGenerated(Exception):
 class _ReportDownload(Response):
     """report.json streamed, or report.html: the saved page when current, else a child-process render."""
 
-    def __init__(self, path, extension, identifier, json_lock, render, record_resources, render_admission,
-                 check_report):
+    def __init__(self, path, extension, identifier, json_lock, render, record_resources, render_admission):
         super().__init__()
         self.path, self.extension, self.identifier = path, extension, identifier
         self.json_lock, self.render, self.record_resources = json_lock, render, record_resources
         self.render_admission = render_admission
-        self.check_report = check_report
 
     async def produce(self, output):
         """Write the response file; returns a cancellation deferred until a worker thread finished, if any.
@@ -1047,7 +1045,6 @@ class _ReportDownload(Response):
             return False
         try:
             await run_in_threadpool(self.record_resources, self.path.parent, sampler)
-            await run_in_threadpool(self.check_report)
             size = os.fstat(page.fileno()).st_size
             response = StreamingResponse(iter(lambda: page.read(64 * 1024), b""), media_type="text/html",
                                          headers={"Content-Length": str(size), "Content-Disposition":
@@ -1062,7 +1059,6 @@ class _ReportDownload(Response):
             directory = self.path.parent
             # A report.json replaced during the render discards that page; the newer one is exported.
             for _ in range(2):
-                self.check_report()
                 result = report_html.write_report_html(directory, output=output, render=self.render,
                                                        reuse_current=True)
                 if result.status == report_html.WRITTEN:
@@ -1076,14 +1072,12 @@ class _ReportDownload(Response):
                 if not self.path.is_file():
                     raise FileNotFoundError(self.path)
             raise _PageNotGenerated("the report changed while it was exported; try again")
-        self.check_report()
         with output.open("x", encoding="utf-8") as stream:
             with closing(expanded_report_chunks(self.path)) as chunks:
                 for chunk in chunks:
                     stream.write(chunk)
 
     async def __call__(self, scope, receive, send):
-        await run_in_threadpool(self.check_report)
         if self.extension == "html" and await self.stream_current_page(scope, receive, send):
             return
         with tempfile.TemporaryDirectory(prefix="giraffe-response-") as temporary:
@@ -1108,7 +1102,6 @@ class _ReportDownload(Response):
                 if cancelled is not None or resource_cancelled is not None:
                     raise cancelled or resource_cancelled
             # Slow clients retain only their temporary file, never the render lease.
-            await run_in_threadpool(self.check_report)
             response = FileResponse(output, filename=f"giraffe-{self.identifier}.{self.extension}",
                                     media_type="application/json" if self.extension == "json" else "text/html")
             await response(scope, receive, send)
@@ -1550,16 +1543,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             meta["released_evidence"] = deepcopy(saved["released_evidence"])
         return meta
 
-    def saved_report_path(directory: Path) -> Path:
-        """Check ownership before reading or reusing any saved artifact cache."""
+    def saved_report_path(directory: Path, missing: str = "Report is not available") -> Path:
+        """report.json of a run, the one gate for every saved-artifact endpoint: 404 when
+        missing or when it does not own the run's journal (another run's report)."""
         path = directory / "report.json"
         if path.is_symlink() or not path.is_file():
-            raise HTTPException(404, "Report is not available")
-        try:
-            if recovery_destination_occupied(directory, metadata(directory)):
-                raise HTTPException(404, "Report is not available for this run")
-        except OSError as error:
-            raise HTTPException(404, "Report unavailable or unreadable") from error
+            raise HTTPException(404, missing)
+        if report_conflicts(directory):
+            raise HTTPException(404, RECOVERY_DESTINATION_GUIDANCE)
         return path
 
     def merge_resources(current: dict, saved: dict) -> dict:
@@ -1732,8 +1723,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             # Never replaced or downgraded on a failed read; the next sweep retries.
             logger.warning("Could not read the report of %s (%s)", directory.name, type(error.__cause__).__name__)
             return True
-        if recovery_destination_occupied(directory, meta, saved):
-            return False  # The user must move the older report aside before rebuilding here.
+        if saved is not None and report_conflicts(directory, saved):
+            return False  # another run's report: the user moves it aside before recovery here
         if saved is not None and not isinstance(saved, ReportFacts):
             return False  # A complete report from another schema is never rewritten.
         now = _now()
@@ -1806,7 +1797,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
         with run_folder_lock(directory, blocking=False), committing(token) as holds:
             if holds and directory.is_dir():
-                if recovery_destination_occupied(directory, read_saved_metadata(directory / ".web.json"), token.report):
+                if token.report is not None and report_conflicts(directory, token.report):
                     return False
                 if isinstance(token.report, ReportFacts):
                     with contextlib.suppress(OSError):
@@ -2560,7 +2551,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     except (OSError, TimeoutError):
                         logger.exception("Could not journal cancellation received while closing evidence")
                         report.warnings.append("The final stop cause could not be written to the evidence journal.")
-                report.journal_coverage = getattr(writer, "coverage", None)
+                report.journal_id = writer.journal_id
                 report.observations["evidence_dropped_count"] = writer.dropped_count
                 if writer.dropped_count:
                     report.warnings.append(f"{writer.dropped_count} evidence records not written to evidence.jsonl")
@@ -3060,21 +3051,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         return _file_revision(directory / name)
                     except (FileNotFoundError, NotADirectoryError):
                         return None
-                journal_revision = revision("evidence.jsonl")
                 key = ("detail-wire", str(path), _file_revision(path),
                        revision(".web.json"), revision("summary.json"), revision(".keep"),
-                       journal_revision, revision("report.html"),
+                       revision("evidence.jsonl"), revision("report.html"),
                        revision(".scale-down-status.json"))
-                # Journal ownership can become unreadable without a stat change. Recheck
-                # retained journals on every request; parsed report content stays cached.
                 if path.stat().st_size >= _ISOLATED_REPORT_BYTES and not _IN_REPORT_PROCESS:
-                    def read_report():
-                        return report_process.read(root, identifier, "detail")
-                    status, body = (read_report() if journal_revision is not None else
-                                    _report_cache.get(key, _helper_response_cost, read_report))
+                    status, body = _report_cache.get(key, _helper_response_cost,
+                        lambda: report_process.read(root, identifier, "detail"))
                     return Response(body, status_code=status, media_type="application/json")
-                if journal_revision is not None:
-                    return _json_response(run_detail(identifier, snapshot=snapshot))
                 return _cached_json_response(key, lambda: run_detail(identifier, snapshot=snapshot))
             return _json_response(run_detail(identifier, snapshot=snapshot))
         return await run_in_threadpool(read)
@@ -3280,7 +3264,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @app.get("/api/runs/{identifier}/requests/{request_id}")
     def request_evidence(identifier: str, request_id: str):
         directory = _directory(root, identifier)
-        path = saved_report_path(directory)
+        path = saved_report_path(directory, "Saved request evidence is not available yet")
         from .report_stream import load_request
         try:
             record = load_request(path, request_id)
@@ -3367,10 +3351,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if extension not in {"json", "html"}:
             raise HTTPException(404, "Unknown report format")
         directory = _directory(root, identifier)
-        path = saved_report_path(directory)
+        path = saved_report_path(directory, "Report is not available yet")
         return _ReportDownload(path, extension, identifier, json_download_lock, page_renders.render,
-                               record_download_resources, render_admission,
-                               partial(saved_report_path, directory))
+                               record_download_resources, render_admission)
 
     @app.get("/api/runs/{identifier}/reproduction.json")
     def export_reproduction(identifier: str):

@@ -101,9 +101,9 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
     """Load (or recover) a run's report for rendering. A failed .web.json update is
     appended to ``deferred`` rather than raised, so the caller still renders and prints
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
-    from giraffe.storage import RECOVERY_DESTINATION_GUIDANCE, read_metadata, recovery_destination_occupied
+    from giraffe.storage import RECOVERY_DESTINATION_GUIDANCE, report_conflicts
 
-    if path.is_dir() and recovery_destination_occupied(path, read_metadata(path)):
+    if path.is_dir() and report_conflicts(path):
         raise ValueError(RECOVERY_DESTINATION_GUIDANCE)
     try:
         report = load_report(path)
@@ -382,7 +382,7 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                     if report is not None:
                         from giraffe.reporting import refresh_saved_observations
 
-                        report.journal_coverage = writer.coverage
+                        report.journal_id = writer.journal_id
                         report.observations["evidence_dropped_count"] = writer.dropped_count
                         refresh_saved_observations(report)
                         if writer.dropped_count:

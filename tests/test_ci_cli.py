@@ -7,6 +7,7 @@ import signal
 import pytest
 import yaml
 
+from giraffe import storage
 from giraffe.cli import main, parser
 from giraffe.models import CheckResult, RunConfig, RunReport
 
@@ -540,14 +541,9 @@ def test_intact_journal_outranks_summary(interrupted_cli_run, capsys):
 def test_report_keeps_final_artifacts_authoritative(interrupted_cli_run, monkeypatch, capsys, saved):
     directory = interrupted_cli_run
     if saved == 'complete':
-        from giraffe.evidence import recover_evidence
-        from giraffe.reporting import write_report
-
-        snapshot = recover_evidence(directory, {})
-        final = RunReport(run_id='final', started_at='now', finished_at='now', overall='pass',
-                          manifest={'config': {'retention': 'none'}}, requests=snapshot.requests,
-                          journal_coverage=snapshot.journal_coverage)
-        write_report(final, directory, preserve_evidence=True)
+        final = RunReport(run_id='final', started_at='now', finished_at='now',
+                          overall='pass', manifest={}, journal_id=storage.journal_id(directory))
+        (directory / 'report.json').write_text(final.model_dump_json())
     elif saved == 'corrupt':
         (directory / 'report.json').write_text('{broken')
     else:

@@ -1,213 +1,173 @@
-"""Saved artifacts must belong to the run whose URL serves them."""
+"""#247: report.json owns evidence.jsonl iff its journal_id equals the journal's first-header ID."""
 
 import errno
 import json
-import os
+import shutil
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
 
-from giraffe import reporting, report_html, run_wire, states, storage, web
+from giraffe import reporting, states, storage, web
+from giraffe.cli import main
 from giraffe.evidence import EvidenceWriter
 from giraffe.models import RunConfig
+from giraffe.report_html import write_report_html
 from tests.test_web import config, report
 
+pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
-def saved_run(root):
-    directory = root / "saved"
-    older = report(RunConfig.model_validate(config(retention="all")))
-    older.run_id = "older-report"
-    older.requests[0].scenario = "generation"
-    older.requests[0].condition_id = "generation"
-    reporting.write_report(older, directory)
-    return directory, older
+PARTIAL_TAIL = b'{"type":"record","rec'
 
 
-def fail_replacement(directory, monkeypatch, *, full_disk=False):
-    newer = report(RunConfig.model_validate(config()))
-    newer.run_id = "newer-report"
-    writer = EvidenceWriter(directory, newer.manifest, started_at=newer.started_at)
-    writer.record_finished(newer.requests[0])
+def journaled(directory):
+    """A run's report value and the intact journal its writer left (with the writer's ID)."""
+    value = report(RunConfig.model_validate(config(retention="all")))
+    writer = EvidenceWriter(directory, value.manifest, started_at=value.started_at)
+    writer.record_finished(value.requests[0])
     writer.close()
-    replace = Path.replace
-    blocked = {"report.json", "summary.json", ".web.json"} if full_disk else {"report.json"}
-
-    def full(source, target):
-        target = Path(target)
-        if target.parent == directory and target.name in blocked:
-            raise OSError(errno.ENOSPC, "full")
-        return replace(source, target)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "replace", full)
-        with pytest.raises(reporting.ReportWriteError) as raised:
-            reporting.write_report(newer, directory)
-        message = reporting.save_failure_summary(newer, directory, raised.value)
-        final = {"id": directory.name, "state": states.RUN_ERROR, "run_id": newer.run_id,
-                 "error": message, "error_kind": states.ERROR_KIND_REPORT_UNSAVED}
-        if full_disk:
-            with pytest.raises(OSError, match="full"):
-                storage.update_metadata(directory, final)
-        else:
-            storage.update_metadata(directory, final)
+    assert writer.journal_id and storage.journal_id(directory) == writer.journal_id
+    value.journal_id = writer.journal_id
+    return value
 
 
 @asynccontextmanager
 async def client_for(root):
-    # No startup sweep: exercise reads of the failed export as it was left on disk.
+    # No startup sweep: read the folder exactly as it was left on disk.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.create_app(root)),
-                                base_url="http://localhost:8787") as client:
+                                 base_url="http://localhost:8787") as client:
         yield client
 
 
-@pytest.mark.parametrize("warm", [False, True], ids=["cold-error", "warm-success"])
-@pytest.mark.parametrize("reader", ["local", "helper", "child"])
-async def test_retained_journal_detail_rechecks_transient_ownership(tmp_path, monkeypatch, warm, reader):
+def protected(root, name):
+    plan = storage.cleanup_plan(root, keep_latest=0)
+    return name not in {row["id"] for row in plan["candidates"]}
+
+
+def build(directory, r, j, m):
+    value = journaled(directory)
+    own = value.journal_id
+    if j == "partial":
+        with (directory / "evidence.jsonl").open("ab") as stream:
+            stream.write(PARTIAL_TAIL)
+    elif j == "different":
+        own = uuid.uuid4().hex  # the journal carries another run's ID
+    elif j == "absent":
+        (directory / "evidence.jsonl").unlink()
+    if r == "corrupt":
+        (directory / "report.json").write_text('{"run_id": "trunc')
+    else:
+        value.journal_id = {"own": own, "foreign": own, "other": uuid.uuid4().hex, "none": None}[r]
+        data = json.loads(value.model_dump_json())
+        if r == "foreign":
+            data["schema_version"] = "5"
+        (directory / "report.json").write_text(json.dumps(data))
+    if m == "saved":
+        storage.write_metadata(directory, {"id": directory.name, "state": states.RUN_ERROR, "run_id": value.run_id,
+                                           "error": "Report could not be saved",
+                                           "error_kind": states.ERROR_KIND_REPORT_UNSAVED})
+        (directory / "summary.json").write_text(json.dumps({"state": "error", "run_id": value.run_id,
+                                                            "error": "Report could not be saved", "checks": []}))
+
+
+def expected_ownership(r, j):
+    if r == "corrupt":
+        return storage.REPORT_NOT_OWNS
+    if j == "absent" or (r in ("own", "foreign") and j in ("same", "partial")):
+        return storage.REPORT_OWNS
+    return storage.REPORT_CONFLICT
+
+
+@pytest.mark.parametrize("m", ["saved", "full_disk"])
+@pytest.mark.parametrize("j", ["same", "partial", "different", "absent"])
+@pytest.mark.parametrize("r", ["own", "other", "none", "foreign", "corrupt"])
+async def test_ownership_matrix(tmp_path, r, j, m):
     directory = tmp_path / "saved"
-    value = report(RunConfig.model_validate(config()))
-    writer = EvidenceWriter(directory, value.manifest)
-    writer.record_finished(value.requests[0])
-    writer.close()
-    value.journal_coverage = writer.coverage
+    build(directory, r, j, m)
+    meta = storage.read_metadata(directory) if m == "saved" else {}
+    ownership = expected_ownership(r, j)
+    assert storage.report_ownership(directory, meta=meta) == ownership
+    recovery = storage.run_recovery(directory, meta)["state"]
+    if ownership == storage.REPORT_CONFLICT:
+        assert recovery == states.RECOVERY_GIVEN_UP
+    elif ownership == storage.REPORT_OWNS or j == "absent" or m == "full_disk":
+        assert recovery == states.RECOVERY_NONE
+    else:
+        assert recovery == states.RECOVERY_PENDING
+    if j != "absent":
+        assert protected(tmp_path, "saved") is (ownership != storage.REPORT_OWNS)
+    async with client_for(tmp_path) as client:
+        detail = (await client.get("/api/runs/saved")).json()
+        download = await client.get("/api/runs/saved/report.json")
+    if ownership == storage.REPORT_CONFLICT:
+        assert detail["state"] == states.RUN_ERROR and download.status_code == 404
+        assert detail["recovery"]["state"] == states.RECOVERY_GIVEN_UP
+    elif r == "own":
+        assert download.status_code == 200
+
+
+@pytest.mark.parametrize("page", ["giraffe", "custom"])
+def test_failed_replace_keeps_existing_report_files(tmp_path, monkeypatch, page):
+    directory = tmp_path / "saved"
+    older = report(RunConfig.model_validate(config(retention="all")))
+    older.run_id = "older-report"
+    reporting.write_report(older, directory)
+    if page == "giraffe":
+        assert write_report_html(directory).path is not None
+    else:
+        (directory / "report.html").write_text("<html>my notes</html>")
+    before = {name: (directory / name).read_bytes() for name in ("report.json", "report.html")}
+    newer = journaled(directory)
+    replace = Path.replace
+
+    def full(source, target):
+        if Path(target) == directory / "report.json":
+            raise OSError(errno.ENOSPC, "full")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", full)
+    with pytest.raises(reporting.ReportWriteError) as raised:
+        reporting.write_report(newer, directory)
+    message = reporting.save_failure_summary(newer, directory, raised.value)
+    monkeypatch.undo()
+    assert {name: (directory / name).read_bytes() for name in before} == before
+    assert message.endswith(storage.RECOVERY_DESTINATION_GUIDANCE)
+    assert storage.report_ownership(directory) == storage.REPORT_CONFLICT
+    assert protected(tmp_path, "saved")
+
+
+async def test_own_report_with_partial_journal_tail_owns(tmp_path):
+    directory = tmp_path / "saved"
+    value = journaled(directory)
+    with (directory / "evidence.jsonl").open("ab") as stream:
+        stream.write(PARTIAL_TAIL)
     reporting.write_report(value, directory, preserve_evidence=True)
     storage.update_metadata(directory, {"id": directory.name, "state": states.RUN_COMPLETED})
-    before = (directory / ".web.json").read_bytes()
-    calls = []
-    if reader != "local":
-        monkeypatch.setattr(web, "_ISOLATED_REPORT_BYTES", 0)
-        monkeypatch.setattr(web, "_IN_REPORT_PROCESS", reader == "child")
-
-        def read(*args):
-            calls.append(1)
-            return 200, json.dumps(run_wire.saved_run_detail(directory, value)).encode()
-
-        monkeypatch.setattr(web._ReportProcess, "read", read)
-    original_open = os.open
-
-    def unreadable(path, flags, *args, **kwargs):
-        if not flags & (os.O_WRONLY | os.O_RDWR) and Path(path) == directory / "evidence.jsonl":
-            raise OSError(errno.EIO, "Input/output error")
-        return original_open(path, flags, *args, **kwargs)
-
+    assert storage.report_ownership(directory) == storage.REPORT_OWNS
+    assert storage.run_recovery(directory, storage.read_metadata(directory))["state"] == states.RECOVERY_NONE
     async with client_for(tmp_path) as client:
-        url = "/api/runs/saved"
-        if warm:
-            assert (await client.get(url)).json()["report"] is not None
-        with monkeypatch.context() as fault:
-            fault.setattr(os, "open", unreadable)
-            unavailable = (await client.get(url)).json()
-            assert unavailable["report"] is None
-            assert unavailable["state"] == states.RUN_ERROR and unavailable["terminal"]
-            assert "ownership could not be verified" in unavailable["error"]
-        restored = (await client.get(url)).json()
-        assert restored["state"] == states.RUN_COMPLETED and restored["report"] is not None
-        assert restored["error"] is None
-    assert (directory / ".web.json").read_bytes() == before
-    assert len(calls) == (2 + int(warm) if reader == "helper" else 0)
+        assert (await client.get("/api/runs/saved")).json()["state"] == states.RUN_COMPLETED
+        assert (await client.get("/api/runs/saved/report.json")).status_code == 200
+    assert not protected(tmp_path, "saved")
 
 
-async def test_markerless_failure_keeps_the_earlier_report_out_of_all_run_views(tmp_path, monkeypatch):
-    directory, _ = saved_run(tmp_path)
-    storage.update_metadata(directory, {"id": directory.name, "state": states.RUN_RUNNING,
-                                       "owner_host": "other-host", "heartbeat_at": "2000-01-01T00:00:00Z"})
-    prefix = "/api/runs/saved"
-    async with client_for(tmp_path) as client:
-        assert (await client.get(prefix + "/performance")).status_code == 200
-        fail_replacement(directory, monkeypatch, full_disk=True)
-        detail = (await client.get(prefix)).json()
-        history = (await client.get("/api/runs")).json()["runs"][0]
-        events = (await client.get(prefix + "/events")).json()
-        for view in (detail, history, events):
-            assert view["state"] == states.RUN_ERROR and view["terminal"]
-            assert view["recovery"]["state"] == states.RECOVERY_GIVEN_UP
-        assert detail["report"] is None
-        assert "Move the existing report.json" in detail["error"]
-        for route in ("performance", "report.json", "report.html"):
-            assert (await client.get(prefix + "/" + route)).status_code == 404
-        storage.set_kept(directory, False)
-        released = (await client.get(prefix)).json()
-        assert released["state"] == states.RUN_ERROR and released["terminal"]
-        assert released["recovery"]["state"] == states.RECOVERY_NONE
-        storage.update_metadata(directory, {"heartbeat_at": web._now()})
-        live_owner = (await client.get(prefix)).json()
-        assert live_owner["state"] == states.RUN_RUNNING and not live_owner["terminal"]
-        assert live_owner["report"] is None
+def test_copied_folder_keeps_the_conflict(tmp_path):
+    build(tmp_path / "saved", "other", "same", "saved")
+    shutil.copytree(tmp_path / "saved", tmp_path / "copy")
+    assert storage.report_ownership(tmp_path / "copy") == storage.REPORT_CONFLICT
+    assert storage.run_recovery(tmp_path / "copy", storage.read_metadata(tmp_path / "copy"))["state"] == (
+        states.RECOVERY_GIVEN_UP)
+    assert protected(tmp_path, "copy")
 
 
-@pytest.mark.parametrize("isolated", [False, True])
-async def test_performance_rechecks_ownership_before_warm_and_cold_cache(tmp_path, monkeypatch, isolated):
-    directory, _ = saved_run(tmp_path)
-    calls = []
-    if isolated:
-        monkeypatch.setattr(web, "_ISOLATED_REPORT_BYTES", 0)
-
-        def read(*args):
-            calls.append(1)
-            return 200, b'{"selected_target":"local"}'
-
-        monkeypatch.setattr(web._ReportProcess, "read", read)
-    async with client_for(tmp_path) as client:
-        url = "/api/runs/saved/performance"
-        before = await client.get(url)
-        assert before.status_code == 200
-        fail_replacement(directory, monkeypatch)
-        assert (await client.get(url)).status_code == 404
-        assert (await client.get(url, params={"target": "local"})).status_code == 404
-    assert calls == ([1] if isolated else [])
-
-
-@pytest.mark.parametrize("route", [
-    "requests/request-one", "conditions/generation/requests", "config.json",
-    "reproduction.json", "report.json", "report.html",
-])
-async def test_saved_artifacts_reject_a_preserved_earlier_report(tmp_path, monkeypatch, route):
-    directory, _ = saved_run(tmp_path)
-    assert report_html.write_report_html(directory).status == report_html.WRITTEN
-    async with client_for(tmp_path) as client:
-        url = "/api/runs/saved/" + route
-        assert (await client.get(url)).status_code == 200  # Warm every relevant cache.
-        before = (directory / "report.json").read_bytes()
-        fail_replacement(directory, monkeypatch)
-        assert (directory / "report.json").read_bytes() == before
-        assert (await client.get(url)).status_code == 404
-        if route == "report.html":
-            (directory / "report.html").unlink(missing_ok=True)
-            assert (await client.get(url)).status_code == 404
-
-
-@pytest.mark.parametrize("extension", ["json", "html"])
-async def test_download_rechecks_ownership_after_response_is_created(tmp_path, monkeypatch, extension):
-    directory, _ = saved_run(tmp_path)
-    assert report_html.write_report_html(directory).status == report_html.WRITTEN
-    original = web._ReportDownload.__call__
-
-    async def fail_then_send(response, *args):
-        fail_replacement(directory, monkeypatch)
-        return await original(response, *args)
-
-    monkeypatch.setattr(web._ReportDownload, "__call__", fail_then_send)
-    async with client_for(tmp_path) as client:
-        response = await client.get(f"/api/runs/saved/report.{extension}")
-    assert response.status_code == 404
-    assert json.loads((directory / "report.json").read_text())["run_id"] == "older-report"
-
-
-@pytest.mark.parametrize("extension", ["json", "html"])
-@pytest.mark.parametrize("phase", ["before_generation", "after_generation"])
-async def test_download_rechecks_ownership_around_generation(tmp_path, monkeypatch, extension, phase):
-    directory, _ = saved_run(tmp_path)
-    original = web._ReportDownload.generate
-
-    def generate(response, output):
-        if phase == "before_generation":
-            fail_replacement(directory, monkeypatch)
-        original(response, output)
-        if phase == "after_generation":
-            fail_replacement(directory, monkeypatch)
-
-    monkeypatch.setattr(web._ReportDownload, "generate", generate)
-    async with client_for(tmp_path) as client:
-        response = await client.get(f"/api/runs/saved/report.{extension}")
-    assert response.status_code == 404
+def test_cli_recovers_after_moving_the_other_report_aside(tmp_path, capsys):
+    directory = tmp_path / "saved"
+    build(directory, "other", "same", "saved")
+    assert main(["report", str(directory), "--summary-md", str(tmp_path / "blocked.md")]) == 4
+    assert storage.RECOVERY_DESTINATION_GUIDANCE in capsys.readouterr().err
+    (directory / "report.json").rename(tmp_path / "moved-report.json")
+    main(["report", str(directory), "--summary-md", str(tmp_path / "summary.md")])
+    assert storage.report_ownership(directory) == storage.REPORT_OWNS
+    assert storage.run_recovery(directory, storage.read_metadata(directory))["state"] == states.RECOVERY_NONE

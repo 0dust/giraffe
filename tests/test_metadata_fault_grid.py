@@ -138,7 +138,7 @@ def journaling_run(patch, directory):
         writer = EvidenceWriter(directory, manifest={"config": configuration.model_dump(mode="json")})
         writer.record_finished(value.requests[0])
         writer.close()
-        value.journal_coverage = writer.coverage
+        value.journal_id = writer.journal_id
         return value
     patch.setattr("giraffe.cli._run", run)
 
