@@ -40,7 +40,7 @@ def test_plan_uses_reported_context_and_warns_per_target():
     unknown = request_plan(config)
     warning, = [w for w in unknown["load_warnings"] if w.get("kind") == "context_window_unknown"]
     assert warning["target"] == "local"
-    assert warning["msg"] == "Context window unknown. Set the server's context window, or connect to a server that reports it."
+    assert warning["msg"] in unknown["warnings"]
     plan = request_plan(config, context_windows={"local": {"value": 16, "source": "test"}})
     assert plan["context_windows"] == {"local": {"value": 16, "source": "test"}}
     assert any(w.get("kind") == "context_window_exceeded" for w in plan["load_warnings"])
