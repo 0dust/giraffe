@@ -93,6 +93,7 @@ def test_run_selects_display_and_restores_streams(monkeypatch, tmp_path, mode, l
     assert code == 1
     assert sys.stderr is err and sys.stdout is out
     text = err.getvalue()
+    assert ("Rerun this check: giraffe run --from " in text) == live
     assert ("requests finished" in text) == live
     assert ("\x1b[?25l" in text) == live
     if live:
@@ -114,7 +115,7 @@ async def test_runner_exception_restores_cursor_and_stderr(monkeypatch):
 
     monkeypatch.setattr("giraffe.runner.run_suite", broken)
     with pytest.raises(RuntimeError, match="runner error"):
-        await cli._run(config(), live_progress=True)
+        await cli._run(config(), live_progress=LiveProgress(stream, config()))
     assert sys.stderr is stream
     assert "diagnostic during run" in stream.getvalue()
     assert "\x1b[?25h" in stream.getvalue()
@@ -190,3 +191,73 @@ def test_final_scoring_respects_suppressed_live_excerpts():
                               finding_summary="Answer accuracy below threshold.")]))
     assert "Answer accuracy below threshold." in rendered(view)
     assert "private answer" not in rendered(view)
+
+
+def test_inspector_keeps_first_matching_request_and_quotes_rerun_path(tmp_path):
+    import shlex
+    from tests.test_check_intent_round2_core import record
+
+    settings = RunConfig(targets=config().targets, checks=["json", "correctness"])
+    view = LiveProgress(Stream(tty=True), settings)
+    event = {"event": "request_completed", "target": "alpha", "condition_id": "json_1",
+             "condition_summary": {"failed": 1},
+             "request": {"id": "one", "score": False, "status": "completed", "check_ids": ["json"]}}
+    view(event)
+    r = record("one", target="alpha", condition_id="json_1", score=False,
+               fixture_id="case.v1", output="<think>private reasoning</think>24",
+               evaluation={"messages": [{"role": "user", "content": "Answer the question."}],
+                           "scorer": "exact", "expected": "42", "expected_provided": True})
+    view.observe_record(r)
+    view(condition("json_1", "failed", check_id="json"))
+    view(condition("later", "failed", check_id="correctness"))
+    details = "\n".join(view.inspection.lines(settings))
+    assert all(s in details for s in ("Request  one", "Check  json", "Fixture  case.v1",
+                                      "Prompt  Answer the question.", "Expected  42", "Received  24"))
+    assert "private reasoning" not in details
+    settings.retention = "none"
+    hidden = "\n".join(view.inspection.lines(settings))
+    assert "Request  one" in hidden and "Received" not in hidden and "Prompt  Answer" not in hidden
+    directory = tmp_path / "one run's $result"
+    command = view.rerun_hint(directory, skip_preflight=True).split(": ", 1)[1]
+    assert shlex.split(command) == ["giraffe", "run", "--from", str(directory.resolve()),
+                                     "--checks", "json", "--skip-preflight"]
+
+
+def test_shared_condition_without_a_selected_owner_reruns_original_selection(tmp_path):
+    settings = RunConfig(targets=config().targets, checks=["correctness", "json"])
+    view = LiveProgress(Stream(tty=True), settings)
+    view(condition("shared-probe", "failed", check_id="gpu"))
+    hint = view.rerun_hint(tmp_path, skip_preflight=False)
+    assert "original selection" in hint and "--checks" not in hint
+    assert "condition as a whole" in "\n".join(view.inspection.lines(settings))
+
+
+@pytest.mark.realtime(reason="Verify real PTY input readiness and terminal mode restoration on the asyncio selector.")
+async def test_keyboard_toggles_without_enter_and_restores_terminal(monkeypatch):
+    import asyncio
+    import os
+    import pty
+    import termios
+
+    view = LiveProgress(Stream(tty=True), config())
+    view(condition("warm", "failed", reason="HTTP 503"))
+    master, slave = pty.openpty()
+    try:
+        with os.fdopen(slave, "r") as keyboard:
+            original = termios.tcgetattr(slave)
+            monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
+            with pytest.raises(RuntimeError, match="interrupted"):
+                with view.keyboard(keyboard):
+                    assert view.keyboard_enabled
+                    assert termios.tcgetattr(slave)[3] & termios.ISIG
+                    for expected in (True, False):
+                        os.write(master, b"i")
+                        async with asyncio.timeout(2):
+                            while view.details_open != expected:
+                                await asyncio.sleep(0)
+                        assert ("Target  alpha" in rendered(view)) == expected
+                    raise RuntimeError("interrupted")
+            assert termios.tcgetattr(slave) == original
+            assert not view.keyboard_enabled and not view.details_open
+    finally:
+        os.close(master)

@@ -43,6 +43,12 @@ and elapsed time in place. A progress bar appears for conditions with an exact p
 count. The latest condition shows its verdict in colour. The first failed
 condition stays directly below the stage name. A failed built-in answer check can show the
 expected and received answer. Set `--retention none` to suppress these live excerpts.
+Press **i** in the live terminal to inspect the pinned failure. Press **i** again to close it.
+The suite continues in both views. The inspector shows the target, condition and check,
+plus the matching request ID, fixture, timings and available prompt and answer excerpts.
+After the report is saved, copy the printed `giraffe run --from … --checks …` command to
+rerun the owning check on the saved targets. For a shared condition without a single
+owner, the command reruns the original selection.
 During traffic, the display shows how many requests are in flight, the age of the oldest,
 and the time since the last completion. Checks scored only at the
 end appear in the final results. Set `NO_COLOR=1` for labels without colour. Use `--verbose`

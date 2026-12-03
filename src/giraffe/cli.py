@@ -18,6 +18,10 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .live_progress import LiveProgress
 
 from . import states
 
@@ -260,7 +264,7 @@ def _export_failure(result, destination: Path) -> str | None:
 
 async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool = False, quiet: bool = False,
                directory: Path | None = None, preflight_counts: dict[str, int] | None = None,
-               live_progress: bool = False) -> RunReport:
+               live_progress: LiveProgress | None = None) -> RunReport:
     from giraffe.runner import run_suite, stop_cause_sink
 
     stop = asyncio.Event()
@@ -294,12 +298,8 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
             writer.record_stop_cause(cause)
 
     stage_lines = None
-    live = None
-    if live_progress and not (quiet or json_progress):
-        from .live_progress import LiveProgress
-
-        live = LiveProgress(sys.stderr, config)
-    elif not (quiet or json_progress):
+    live = live_progress
+    if live is None and not (quiet or json_progress):
         from .terminal_summary import ProgressLines
 
         stage_lines = ProgressLines(_console(), config, verbose=verbose)
@@ -368,6 +368,7 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
 
                     screen.callback(record_sink.reset, record_sink.set(on_record))
                     screen.enter_context(live.live)
+                    screen.enter_context(live.keyboard(sys.stdin))
                 report = await run_suite(config, progress=progress, stop_event=stop, **options)
                 if live is not None:
                     live.finish(report)
@@ -1046,16 +1047,20 @@ def _main(argv: list[str] | None = None) -> int:
         from giraffe.reporting import _retained, compare_baseline, report_write_warning, save_failure_summary, write_report
 
         cancelled = None
+        live = None
 
         async def run_with_partial_report():
-            nonlocal interrupted
+            nonlocal interrupted, live
             cancellation = None
             try:
                 control = {"directory": directory}
                 if (args.command == "run" and not (json_output or args.quiet or args.verbose)
                         and sys.stderr.isatty() and sys.stdout.isatty()
                         and os.environ.get("TERM") != "dumb" and not os.environ.get("CI")):
-                    control["live_progress"] = True
+                    from .live_progress import LiveProgress
+
+                    live = LiveProgress(sys.stderr, config)
+                    control["live_progress"] = live
                 if preflight_counts:
                     control["preflight_counts"] = preflight_counts
                 report = await (_run(config, quiet=True, **control) if getattr(args, "quiet", False) else
@@ -1231,6 +1236,8 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 _print_result(report, json_path, html_path, resources, directory=directory, verbose=getattr(args, "verbose", False),
                               quiet=getattr(args, "quiet", False), after_progress=_console().printed)
+                if live is not None and (hint := live.rerun_hint(directory, skip_preflight=args.skip_preflight)):
+                    _say(hint)
             sys.stdout.flush()
             return states.EXIT_CODE_CANCELLED if interrupted["requested"] else exit_code
     except (KeyboardInterrupt, asyncio.CancelledError):

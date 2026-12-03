@@ -1,6 +1,12 @@
 """In-place progress for an interactive `giraffe run`."""
 
+import asyncio
+import json
+import os
 from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
 from rich.console import Console, Group
 from rich.live import Live
@@ -9,11 +15,67 @@ from rich.table import Table
 from rich.text import Text
 
 from . import clock, states
-from .conditions import request_result_text, request_status
+from .conditions import condition_for, request_result_text, request_status
 from .display_format import elapsed, number
 from .models import RequestRecord, RunConfig, RunReport
 from .summary_text import progress_stage_title
 from .terminal_summary import ProgressLines, Terminal
+
+
+@dataclass
+class FailedRequest:
+    id: str | None
+    reason: str
+    checks: tuple[str, ...]
+    record: RequestRecord | None = None
+
+
+@dataclass
+class FailureInspection:
+    target: str
+    condition: str
+    check: str | None
+    request: FailedRequest | None
+
+    def lines(self, config):
+        lines = [f"Target  {self.target}", f"Condition  {self.condition}"]
+        if self.check:
+            lines.append(f"Check  {self.check}")
+        evidence = self.request
+        if evidence is None:
+            return [*lines, "This verdict applies to the condition as a whole."]
+        lines.append(f"Request  {evidence.id or 'ID unavailable'}")
+        record = evidence.record
+        if record is None:
+            return [*lines, evidence.reason]
+        lines.append(f"Fixture  {record.fixture_id}")
+        if record.http_status is not None:
+            lines.append(f"HTTP  {record.http_status}")
+        lines.append(f"Elapsed  {number(record.elapsed_ms, 1)} ms")
+        if record.request_timeout_seconds is not None:
+            lines.append(f"Request timeout  {record.request_timeout_seconds:g} s")
+        if config.retention == "none":
+            return [*lines, "Prompt and answer excerpts hidden by --retention none."]
+        evaluation = record.evaluation
+        if evaluation:
+            prompt = next((m.get("content") for m in reversed(evaluation.messages)
+                           if m.get("role") == "user" and isinstance(m.get("content"), str)), None)
+            if prompt:
+                lines.append("Prompt  " + _excerpt(prompt))
+            if evaluation.expected_provided:
+                lines.append("Expected  " + _excerpt(evaluation.expected))
+        if record.output:
+            from .fixtures import final_answer
+
+            answer, _, _ = final_answer(record.output)
+            if answer:
+                lines.append("Received  " + _excerpt(answer))
+        return lines
+
+
+def _excerpt(value):
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= 200 else text[:199] + "…"
 
 
 class LiveProgress:
@@ -29,7 +91,11 @@ class LiveProgress:
         self.activity = (0, None, None)
         self.active_condition = None
         self.condition_progress = None
-        self.request_reasons: dict[tuple[str, str], tuple[str | None, str]] = {}
+        self.request_reasons: dict[tuple[str, str], FailedRequest] = {}
+        self.inspection: FailureInspection | None = None
+        self.keyboard_enabled = False
+        self.details_open = False
+        self.details = ()
         self.latest = None
         self.first_failure = None
         console = Console(file=stream, color_system="auto" if self.term.color else None,
@@ -78,10 +144,10 @@ class LiveProgress:
                     limit = request.get("request_timeout_seconds")
                     if limit is not None:
                         message += f" (request timeout {limit:g} s)"
-                self.request_reasons[condition] = (request.get("id"), message)
+                self.request_reasons[condition] = FailedRequest(request.get("id"), message, tuple(request.get("check_ids", ())))
         elif kind == "condition_finished":
             evidence = self.request_reasons.pop(condition, None)
-            self._condition_finished(target, scenario, row, evidence[1] if evidence else None)
+            self._condition_finished(target, scenario, row, evidence)
         if condition and condition == self.active_condition and kind in {
                 "condition_started", "request_started", "request_completed", "condition_finished"}:
             planned = row.get("planned")
@@ -104,16 +170,19 @@ class LiveProgress:
         """Enrich the matching live failure without adding answer text to shared progress events."""
         key = (record.target, record.condition_id)
         evidence = self.request_reasons.get(key)
-        if (not evidence or evidence[0] != record.id or record.score is not False
+        if not evidence or evidence.id != record.id:
+            return
+        evidence.record = record
+        if (record.score is not False
                 or self.config.retention == "none" or record.workload.get("request_source") in {
                     "custom_fixtures", "request_pack"}):
             return
         if record.evaluation and record.evaluation.scorer in {"exact", "json"} and record.score_message:
             # The scorer already strips reasoning and bounds expected/received excerpts.
             detail = record.score_message.removeprefix("Answer differs from the fixture. ")
-            self.request_reasons[key] = (record.id, detail[:350])
+            evidence.reason = detail[:350]
 
-    def _condition_finished(self, target, scenario, row, detail):
+    def _condition_finished(self, target, scenario, row, evidence):
         explicit = row.get("condition_verdict")
         status = explicit if explicit in states.CHECK_STATUSES else row.get("aggregate_status")
         status = {"passed": "pass", "failed": "fail"}.get(status, status)
@@ -122,12 +191,21 @@ class LiveProgress:
             return
         reason = (row.get("load_point_result") or {}).get("reason") or row.get("reason")
         if status == "fail" and not reason:
-            reason = detail
+            reason = evidence.reason if evidence else None
         if not reason and status == "fail" and row.get("failed"):
             count = row["failed"]
             reason = f"{number(count)} {'request' if count == 1 else 'requests'} failed"
         self.latest = (status, self._name(target, title), reason)
         if status == "fail" and self.first_failure is None:
+            owner = row.get("check_id") or condition_for(scenario or title, config=self.config)["check"]
+            if owner not in self.config.checks:
+                candidates = [c for c in (evidence.checks if evidence else ()) if c in self.config.checks]
+                if scenario in {"initial", "warm"}:
+                    candidates = [c for c in ("serving", "first_output", "generation") if c in self.config.checks]
+                owner = candidates[0] if len(candidates) == 1 else None
+                if owner is None and len(self.config.checks) == 1:
+                    owner = self.config.checks[0]
+            self.inspection = FailureInspection(target, row.get("condition_id") or title, owner, evidence)
             self.first_failure = self.latest
             self.request_reasons.clear()
             self.live.refresh()
@@ -147,8 +225,65 @@ class LiveProgress:
                         limit = self.config.effective_check(check.id)["limits"]["first_output_ms"]
                         if measured is not None and limit is not None and measured > limit:
                             detail = f"First answer p95 {measured:g} ms · limit {limit:g} ms"
+                    ids = set(check.metrics.get("violations") or check.evidence_ids)
+                    record = next((r for r in report.requests if r.target == check.target and r.id in ids), None)
+                    evidence = FailedRequest(record.id, detail, (check.id,), record) if record else None
+                    self.inspection = FailureInspection(check.target, check.title, check.id, evidence)
                     self.first_failure = ("fail", self._name(check.target, check.title), detail)
                     break
+
+    @contextmanager
+    def keyboard(self, stream):
+        """Read inspection keys on the event loop; leave terminal signals and piped stdin alone."""
+        import termios
+        import tty
+
+        loop = asyncio.get_running_loop()
+        with ExitStack() as cleanup:
+            try:
+                fd = stream.fileno()
+                if os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp():
+                    original = termios.tcgetattr(fd)
+                    loop.add_reader(fd, self._read_key, fd, loop)
+                    cleanup.callback(loop.remove_reader, fd)
+                    tty.setcbreak(fd, termios.TCSANOW)
+                    cleanup.callback(termios.tcsetattr, fd, termios.TCSANOW, original)
+                    self.keyboard_enabled = True
+            except (AttributeError, OSError, ValueError, NotImplementedError, termios.error):
+                pass
+            try:
+                yield
+            finally:
+                self.keyboard_enabled = self.details_open = False
+                self.details = ()
+
+    def _read_key(self, fd, loop):
+        try:
+            keys = os.read(fd, 64)
+        except OSError:
+            keys = b""
+        if not keys:
+            loop.remove_reader(fd)
+            self.keyboard_enabled = False
+            return
+        if self.inspection and keys.lower() == b"i":
+            self.details_open = not self.details_open
+            self.details = tuple(self.inspection.lines(self.config)) if self.details_open else ()
+            self.live.refresh()
+
+    def rerun_hint(self, source: Path, *, skip_preflight: bool) -> str | None:
+        if not self.inspection:
+            return None
+        from .report_export import display_path
+
+        check = self.inspection.check
+        cmd = "giraffe run --from " + display_path(source)
+        if check:
+            cmd += " --checks " + check
+        if skip_preflight:
+            cmd += " --skip-preflight"
+        label = "Rerun this check" if check else "Rerun the original selection (shared condition)"
+        return f"{label}: {cmd}"
 
     def _verdict(self, label, result):
         status, name, reason = result
@@ -168,6 +303,9 @@ class LiveProgress:
         latest, first_failure = self.latest, self.first_failure
         if first_failure:
             lines.append(self._verdict("First failure", first_failure))
+            if self.keyboard_enabled:
+                lines.append(Text("i  Hide request details" if self.details_open else "i  Inspect failure"))
+                lines.extend(Text(self.term.render(["  " + detail])) for detail in self.details)
         lines.append(Text(self.term.render([f"{number(self.completed)} {noun} finished · {elapsed(seconds)} elapsed"])))
         count, oldest, last = self.activity
         if count:
