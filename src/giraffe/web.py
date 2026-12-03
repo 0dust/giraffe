@@ -3088,6 +3088,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         deadline = asyncio.get_running_loop().time() + _EVENT_WAIT_SECONDS
         recovery = dict(NO_RECOVERY)
         while True:
+            activity = None
             feed = feeds.get(identifier)
             if feed is None:
                 detail = await run_in_threadpool(partial(run_detail, identifier, journal_after=after,
@@ -3141,6 +3142,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         request_counts=detail["progress"].get("request_counts"), revision=read_from[1])
                     feed = feeds.get(identifier, feed)
                 recovery = dict(detail["recovery"])
+                activity = detail["activity"]
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1
             reset = after < oldest - 1 or after > seq
@@ -3182,12 +3184,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 checks[key] = feed.get("conditions", {}).get(key, event)
         return {"seq": seq, "reset": reset, "events": events, "records": list(records.values()),
                 "checks": list(checks.values()), "state": pair[0] if pair else feed["state"],
-                "activity": detail["activity"] if pair else None,
                 "terminal": (pair[0] if pair else feed["state"]) in states.RUN_TERMINAL_STATES,
                 "recovery": recovery, "recoverable": recovery["state"] in states.RECOVERY_ACTIVE_STATES,
                 "progress": run_wire.progress_snapshot(feed), "live_request_count": feed["live_request_count"],
                 "scale_down_control": feed.get("scale_down_control", feed["meta"].get("scale_down_control")),
                 "live_request_summary": feed["live_request_summary"],
+                "activity": activity,
                 "live_preparations": list(feed["live_preparations"].values()),
                 "timeout_warnings": list(feed["live_timeout_warnings"].values()),
                 "phases": feed["phases"], "abort_reason": feed["stop"]["abort_reason"],
