@@ -42,7 +42,7 @@ STATIC = Path(__file__).with_name("static")
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:; "
        "script-src 'unsafe-inline' data:")
 # Marks a report.html written by this exporter, with the report.json it was rendered from.
-EXPORT_FORMAT = "2"
+EXPORT_FORMAT = "3"
 # Inline answers show at most three requests per check; embed a margin above it.
 FINDING_RECORDS_PER_CHECK = 10
 # Window selections embedded per target; the old report's window catalog showed the same 50.

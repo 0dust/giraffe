@@ -89,22 +89,62 @@ def refresh_saved_pack_labels(report):
     checks = config.get("checks") if isinstance(config, dict) else None
     for index, check in enumerate(report.checks):
         pack = check.metrics.get("request_pack")
-        if check.id != "correctness" or not isinstance(pack, dict) or "repeat_label" in pack:
+        if check.id != "correctness" or not isinstance(pack, dict):
             continue
         cases = pack.get("cases")
         if not isinstance(cases, list) or not all(isinstance(c, dict) and isinstance(c.get("case_id"), str) for c in cases):
             continue
+        had_labels = "repeat_label" in pack
+        if had_labels and pack["repeat_label"] != LOAD_PASS:
+            continue
+        if had_labels and not all(isinstance(c.get("load_traffic", []), list)
+                                  and all(isinstance(label, str) for label in c.get("load_traffic", []))
+                                  for c in cases):
+            continue
+        old_traffic = observed_pack_traffic(pack) if had_labels else ""
         pack = deepcopy(pack)
         check = check.model_copy(update={"metrics": {**check.metrics, "request_pack": pack}})
         report.checks[index] = check
         records = [r for r in report.requests if r.target == check.target]
-        use_load = (isinstance(checks, list) and "load" in checks
+        use_load = (pack.get("repeat_label") == LOAD_PASS
+                    or isinstance(checks, list) and "load" in checks
                     or any(r.load_point for r in records) or any(c.get("stages") for c in cases))
         concurrency = next((c["loaded"]["configured_concurrency"] for c in cases
                             if isinstance(c.get("loaded"), dict) and type(c["loaded"].get("configured_concurrency")) is int
                             and c["loaded"]["configured_concurrency"] > 0), None)
         describe_pack_passes(pack, records, use_load=use_load, concurrency=concurrency)
         repeat = pack["repeat_label"]
+        if had_labels:
+            attempts, interference_cases = {}, set()
+            for record in records:
+                if record.load_point or record.scenario == "pack_loaded":
+                    fixture_id = record.fixture_id
+                    attempts[fixture_id] = attempts.get(fixture_id, 0) + 1
+                    if (record.load_point or {}).get("pattern") == "interference":
+                        interference_cases.add(fixture_id)
+            for original_case, refreshed_case in zip(cases, pack["cases"], strict=True):
+                fixture_id = f"pack:{original_case['case_id']}"
+                loaded = original_case.get("loaded")
+                attempted = loaded.get("attempted") if isinstance(loaded, dict) else None
+                # Sparse snapshots cannot reconstruct a case's recorded traffic.
+                # Only replace existing labels when all its attempts are retained.
+                if (type(attempted) is not int or attempted != attempts.get(fixture_id, 0)
+                        or fixture_id not in interference_cases):
+                    if "load_traffic" in original_case:
+                        refreshed_case["load_traffic"] = original_case["load_traffic"]
+                    else:
+                        refreshed_case.pop("load_traffic", None)
+            # Refresh only the traffic suffix attached to known generated verdicts.
+            # Operator-authored prose and the recorded requests remain untouched.
+            for field in ("summary", "finding_summary"):
+                original = getattr(check, field)
+                for outcome in ("control_fail", "control_incomplete", "repeat_fail", "repeat_incomplete", "pass"):
+                    prefix = pack_verdict_text(pack, outcome) + old_traffic
+                    if old_traffic and original and original.startswith(prefix):
+                        setattr(check, field, pack_verdict_text(pack, outcome) + observed_pack_traffic(pack)
+                                + original[len(prefix):])
+                        break
+            continue
         if pack.get("workload_note") == "Repeated, warmed workload; quiet controls and traffic repeat requests and may benefit caches.":
             pack["workload_note"] = CACHE_NOTE
         warnings = {

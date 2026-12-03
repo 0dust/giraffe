@@ -464,23 +464,38 @@ def point_label(point):
 
 def point_traffic_label(point):
     pattern = point["pattern"]
+    level = point.get("level")
     if pattern == "concurrent":
         traffic = "One request at a time" if point.get("level") == 1 else "Maintain concurrent requests"
     elif pattern == "interference":
-        if point.get("interference_mode") == "short_during_long":
+        if type(level) is not int or level < 2:
+            level = None
+        reverse = point.get("interference_mode") == "short_during_long"
+        phase = point.get("phase")
+        if reverse:
             traffic = {"baseline": "Short requests alone", "probe": "Short request during an active long answer"}.get(
-                point.get("phase"), "Short requests alone, then during long answers")
+                phase, "Short requests alone, then during long answers")
+            if phase == "probe" and point.get("role") == "long_stream":
+                traffic = "Long answer with short-request probes"
         else:
             traffic = {"baseline": "Short answers alone", "probe": "Short answers with a long request"}.get(
-                point.get("phase"), "Short answers alone, then with a long request")
+                phase, "Short answers alone, then with a long request")
+            if phase == "probe" and point.get("role") == "probe":
+                traffic = "Long-input request alongside short answers"
+        if level:
+            baseline = 1 if reverse else level - 1
+            if phase == "baseline":
+                level = baseline
+            elif phase != "probe":
+                return f"{traffic} · baseline concurrency {baseline} · probe concurrency {level}"
     else:
         traffic = pattern.capitalize()
     return (
         traffic
         + (" + bursts" if point.get("bursts") and point["pattern"] != "bursts" else "")
         + (
-            f" · concurrency {point['level']}"
-            if point.get("level")
+            f" · concurrency {level}"
+            if level
             else f" · {point['rate']:g} requests/second"
             if isinstance(point.get("rate"), (int, float)) and point["rate"]
             else ""
