@@ -2580,6 +2580,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     except (OSError, TimeoutError):
                         logger.exception("Could not journal cancellation received while closing evidence")
                         report.warnings.append("The final stop cause could not be written to the evidence journal.")
+                report.journal_coverage = getattr(writer, "coverage", None)
                 report.observations["evidence_dropped_count"] = writer.dropped_count
                 if writer.dropped_count:
                     report.warnings.append(f"{writer.dropped_count} evidence records not written to evidence.jsonl")

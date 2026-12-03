@@ -9,6 +9,7 @@ import asyncio
 import errno
 import json
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -496,11 +497,25 @@ def _snapshot_meta(kind):
     }[kind]
 
 
-def _report_bytes(kind):
+def _report_bytes(kind, directory=None):
     value = json.loads(report(RunConfig.model_validate(config())).model_dump_json())
+    if directory is not None:
+        from giraffe.evidence import journal_coverage
+
+        # A synthetic settled publication must cover the journal actually beside it.
+        value["journal_coverage"] = journal_coverage(directory)
     if kind == "other_schema":
         value["schema_version"] = "5"
     return json.dumps(value).encode()
+
+
+def _historical_journal_bytes(directory):
+    """A retained journal from before portable publication identities existed."""
+    lines = (directory / "evidence.jsonl").read_bytes().splitlines(keepends=True)
+    header = json.loads(lines[0])
+    header.pop("journal_id", None)
+    lines[0] = (json.dumps(header, separators=(",", ":")) + "\n").encode()
+    return b"".join(lines)
 
 
 def _state_combinations():
@@ -527,7 +542,7 @@ def build_case(directory, r, j, m, s):
     elif m == "stale":
         update_metadata(directory, {"released_evidence": [version[0], version[1], version[2] - 1, version[3] + 1]})
     if r in ("valid", "other_schema"):
-        (directory / "report.json").write_bytes(_report_bytes(r))
+        (directory / "report.json").write_bytes(_report_bytes(r, directory))
     elif r in ("corrupt", "unreadable"):
         (directory / "report.json").write_text('{"run_id": "trunc')
     if r == "unreadable":
@@ -556,7 +571,7 @@ def expected_protected(r, j, m, s):
     live writer's run, and a folder not proven to be a Giraffe run, are always protected."""
     if s == "live_owner" or s == "not_adoptable" and r not in OWNING:
         return True
-    return j != "absent" and r not in OWNING and m != "current"
+    return j != "absent" and (r not in OWNING or j == "unreadable") and m != "current"
 
 
 @pytest.fixture
@@ -668,7 +683,7 @@ def _inject(directory, event, monkeypatch):
         (directory / "report.json").write_text("{")
         (directory / "report.json").chmod(0)
     elif event == "cli_publishes":
-        (directory / "report.json").write_bytes(_report_bytes("valid"))
+        (directory / "report.json").write_bytes(_report_bytes("valid", directory))
     elif event == "metadata_save_fails":
         real = storage._write_metadata
 
@@ -762,7 +777,7 @@ async def test_interleaving_matrix(tmp_path, monkeypatch, restore_modes, point, 
     if event == "cli_publishes":
         # I8: the CLI's report stays; the sweep adopts it and never counts.
         assert counted <= 0, meta
-        assert (directory / "report.json").read_bytes() == _report_bytes("valid")
+        assert (directory / "report.json").read_bytes() == _report_bytes("valid", directory)
         assert storage.run_recovery(directory, meta) == NONE
         return
     # release, append, unreadable_report: the selection no longer holds, so nothing is
@@ -830,7 +845,7 @@ async def test_overlapping_event_polls(tmp_path, monkeypatch, ordering):
         directory = tmp_path / "runs" / identifier
         cursor = (await client.get(f"/api/runs/{identifier}/events")).json()["seq"]
         # The retained journal changes the run's files, so the next poll re-derives.
-        (directory / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+        (directory / "evidence.jsonl").write_bytes(_historical_journal_bytes(source))
         real = web.run_wire.run_detail
         gate = {"armed": False, "entered": threading.Event(), "release": threading.Event()}
 
@@ -921,19 +936,21 @@ async def test_unreadable_journal_settles_at_the_cap(tmp_path, monkeypatch, rest
     assert storage.storage_summary(tmp_path, limits={})["runs"][0]["protected"] is True  # I1: J unknown
 
 
-# F4: a report that owns the evidence, or a release of the current version, overrides an
-# unreadable journal for protection.
+# F4: an explicit release names the unreadable journal's stat revision. A saved report
+# cannot prove its generation/length still matches a journal whose header cannot be read.
 @pytest.mark.parametrize("case", ["released", "valid_report"])
-def test_owning_report_or_release_overrides_unreadable_journal(tmp_path, restore_modes, case):
+def test_unreadable_journal_requires_release_before_cleanup(tmp_path, restore_modes, case):
     directory = interrupted(tmp_path)
     if case == "released":
         set_kept(directory, False)
     else:
-        (directory / "report.json").write_bytes(_report_bytes("valid"))
+        (directory / "report.json").write_bytes(_report_bytes("valid", directory))
     (directory / "evidence.jsonl").chmod(0)
     row = storage.storage_summary(tmp_path, limits={})["runs"][0]
-    assert row["protected"] is False and row["recovery"] == NONE
-    assert storage.apply_cleanup(tmp_path, ["saved"], keep_latest=0)["deleted"] == ["saved"]
+    assert row["recovery"] == NONE
+    assert row["protected"] is (case != "released")
+    deleted = storage.apply_cleanup(tmp_path, ["saved"], keep_latest=0)["deleted"]
+    assert deleted == (["saved"] if case == "released" else [])
 
 
 # B/F2: the token covers attempts and retry_at. A second server sharing the runs directory
@@ -1012,7 +1029,7 @@ async def test_check_that_raises_counts_nothing(tmp_path, monkeypatch):
 async def test_saved_report_commit_backs_off_when_the_report_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     directory = interrupted(tmp_path, attempts=2)
-    (directory / "report.json").write_bytes(_report_bytes("valid"))
+    (directory / "report.json").write_bytes(_report_bytes("valid", directory))
     (directory / "summary.json").write_text(json.dumps({"error": "summary text"}))
     real = storage.validated_report_identity
 
@@ -1039,7 +1056,7 @@ async def test_listing_trusts_a_validated_report_without_parsing(tmp_path, monke
     for index in range(3):
         directory = tmp_path / f"run{index}"
         journal(directory, {"state": states.RUN_COMPLETED, "finished_at": "2000-01-01T00:00:01Z"})
-        (directory / "report.json").write_bytes(_report_bytes("valid"))  # not written by Giraffe
+        (directory / "report.json").write_bytes(_report_bytes("valid", directory))  # not written by Giraffe
     calls = []
     original = models.RunReport.model_validate_json
     monkeypatch.setattr(models.RunReport, "model_validate_json",
@@ -1083,7 +1100,7 @@ def test_cli_run_records_report_identity_so_listings_never_parse(tmp_path, monke
             assert meta_of(directory)["report_identity"] == storage.report_identity(directory / "report.json")
             kept = tmp_path / f"journal{index}"
             journal(kept, {})
-            (directory / "evidence.jsonl").write_bytes((kept / "evidence.jsonl").read_bytes())
+            (directory / "evidence.jsonl").write_bytes(_historical_journal_bytes(kept))
     capsys.readouterr()
     calls = []
     original = models.RunReport.model_validate_json
@@ -1111,7 +1128,7 @@ def test_legacy_report_identity_is_revalidated(tmp_path):
 def test_recorded_identity_never_makes_an_unreadable_report_owner(tmp_path):
     directory = tmp_path / "saved"
     journal(directory, {"state": states.RUN_COMPLETED, "finished_at": "2000-01-01T00:00:01Z"})
-    (directory / "report.json").write_bytes(_report_bytes("valid"))
+    (directory / "report.json").write_bytes(_report_bytes("valid", directory))
     update_metadata(directory, {"report_identity": storage.report_identity(directory / "report.json")})
     storage.report_facts.cache_clear()
     assert storage.report_ownership(directory, meta=meta_of(directory)) == storage.REPORT_OWNS
@@ -1137,7 +1154,7 @@ async def test_terminal_feed_polls_never_parse_an_unchanged_report(tmp_path, mon
         identifier = await start(client)
         assert (await finished(client, identifier))["state"] == "completed"
         if retained:
-            (tmp_path / "runs" / identifier / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+            (tmp_path / "runs" / identifier / "evidence.jsonl").write_bytes(_historical_journal_bytes(source))
         await client.get(f"/api/runs/{identifier}/events")  # warm
         calls = []
         original = models.RunReport.model_validate_json
@@ -1257,7 +1274,7 @@ async def _completed_feed_with_journal(tmp_path, client):
     identifier = await start(client)
     assert (await finished(client, identifier))["state"] == "completed"
     directory = tmp_path / "runs" / identifier
-    (directory / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+    (directory / "evidence.jsonl").write_bytes(_historical_journal_bytes(source))
     return identifier, directory
 
 
@@ -1350,7 +1367,7 @@ async def test_unreadable_run_row_has_the_same_shape_and_the_rest_still_list(tmp
         assert "good-run" in out and "bad-run" in out, (command, out)
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     for directory in (good, bad):  # a valid report owns each journal: the startup sweep has nothing to do
-        (directory / "report.json").write_bytes(_report_bytes("valid"))
+        (directory / "report.json").write_bytes(_report_bytes("valid", directory))
     async with served(tmp_path) as (app, client):
         # A status the server could not save for that run: the recompute never fails the listing.
         closure_value(app, "unsaved_metadata")["bad-run"] = meta_of(bad)
@@ -1366,12 +1383,12 @@ async def test_unreadable_run_row_has_the_same_shape_and_the_rest_still_list(tmp
 @pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_post_publish_metadata_matches_the_report_on_disk(tmp_path, monkeypatch):
     directory = interrupted(tmp_path)
-    replacement = json.loads(_report_bytes("valid"))
-    replacement["run_id"] = "replacement-run"
     real_publish = web.publish_recovered_report
 
     def publish_then_replaced(path, *args, **kwargs):
         published = real_publish(path, *args, **kwargs)
+        replacement = json.loads(_report_bytes("valid", Path(path)))
+        replacement["run_id"] = "replacement-run"
         (Path(path) / "report.json").write_text(json.dumps(replacement))  # another publisher wins
         return published
 
@@ -1527,7 +1544,8 @@ async def test_failed_export_preserves_previous_report_and_protects_new_evidence
     assert (tmp_path / "old.html").read_bytes() == original_html
 
 
-def test_occupied_report_is_known_before_disk_fills(tmp_path, monkeypatch):
+@pytest.mark.parametrize("placement", ["existing", "restored after start", "copied folder", "existing legacy journal"])
+def test_occupied_report_is_known_before_disk_fills(tmp_path, monkeypatch, placement):
     from giraffe import reporting
     from giraffe.evidence import EvidenceWriter, recover_evidence
     from tests.test_report_write_failures import tiny_report
@@ -1535,8 +1553,13 @@ def test_occupied_report_is_known_before_disk_fills(tmp_path, monkeypatch):
     directory = tmp_path / "saved"
     older = tiny_report()
     older.run_id = directory.name  # A prior manual recovery may already have the folder ID.
-    report_path = reporting.write_report(older, directory)
-    old_bytes = report_path.read_bytes()
+    directory.mkdir()
+    restore = placement in ("restored after start", "existing legacy journal")
+    source = reporting.write_report(older, tmp_path / "backup" if restore else directory)
+    if placement == "existing legacy journal":
+        (directory / "evidence.jsonl").write_text('{"type":"header","run_id":"legacy"}\n')
+    report_path = directory / "report.json"
+    old_bytes = source.read_bytes()
     meta = update_metadata(directory, {"id": directory.name, "state": states.RUN_RUNNING,
                            "owner_host": "other-host", "heartbeat_at": "2000-01-01T00:00:00Z"})
     newer = tiny_report()
@@ -1547,6 +1570,8 @@ def test_occupied_report_is_known_before_disk_fills(tmp_path, monkeypatch):
     writer.close()
     journal = directory / "evidence.jsonl"
     evidence = journal.read_bytes()
+    if restore:
+        shutil.copyfile(source, report_path)
 
     def full(source, target):
         raise OSError(errno.ENOSPC, "full")
@@ -1560,10 +1585,13 @@ def test_occupied_report_is_known_before_disk_fills(tmp_path, monkeypatch):
             update_metadata(directory, {"state": states.RUN_ERROR, "error_kind": states.ERROR_KIND_REPORT_UNSAVED,
                                         "run_id": newer.run_id})
     assert not (directory / "summary.json").exists() and meta_of(directory) == meta
+    if placement == "copied folder":
+        directory = shutil.copytree(directory, tmp_path / "copies" / directory.name)
+        journal, report_path = directory / "evidence.jsonl", directory / "report.json"
     report_path.touch()
     assert storage.run_recovery(directory, meta)["state"] == "given_up"
-    assert not storage.cleanup_plan(tmp_path, keep_latest=0)["candidates"]
-    storage.apply_cleanup(tmp_path, [directory.name], keep_latest=0)
+    assert directory.name not in {row["id"] for row in storage.cleanup_plan(directory.parent, keep_latest=0)["candidates"]}
+    storage.apply_cleanup(directory.parent, [directory.name], keep_latest=0)
     assert report_path.read_bytes() == old_bytes and journal.read_bytes() == evidence
 
     # Free the destination, then recover. Keeping this journal after publication is safe.
@@ -1574,9 +1602,28 @@ def test_occupied_report_is_known_before_disk_fills(tmp_path, monkeypatch):
     assert storage.run_recovery(directory, meta) == NONE
 
 
+def test_copy_of_old_format_failed_folder_retains_existing_report_origin(tmp_path):
+    from giraffe import reporting
+    from tests.test_report_write_failures import tiny_report
+
+    directory = tmp_path / "older"
+    path = reporting.write_report(tiny_report(), directory)
+    journal = directory / "evidence.jsonl"
+    journal.write_text('{"type":"header","run_id":"unpublished"}\n')
+    # The previous release stored a fingerprint of the displaced report and local inode identities.
+    with journal.open("rb") as stream:
+        storage.record_evidence_origin(directory, stream.fileno())
+    copied = shutil.copytree(directory, tmp_path / "copy")
+    assert path.stat().st_ino != (copied / "report.json").stat().st_ino
+    assert storage.report_ownership(copied) == storage.REPORT_CONFLICT
+    (copied / storage.EVIDENCE_ORIGIN).unlink()
+    # Settled historical runs without an origin or portable generation retain their legacy semantics.
+    assert storage.report_ownership(copied) == storage.REPORT_OWNS
+
+
 def test_new_writer_on_retained_journal_remembers_the_report_already_there(tmp_path):
     from giraffe import reporting
-    from giraffe.evidence import EvidenceWriter
+    from giraffe.evidence import EvidenceWriter, recover_evidence
     from tests.test_report_write_failures import tiny_report
 
     directory = tmp_path / "saved"
@@ -1584,6 +1631,7 @@ def test_new_writer_on_retained_journal_remembers_the_report_already_there(tmp_p
     writer = EvidenceWriter(directory)
     writer.record_finished(report.requests[0])
     writer.close()
+    report.journal_coverage = writer.coverage
     path = reporting.write_report(report, directory, preserve_evidence=True)
     assert not (directory / storage.EVIDENCE_ORIGIN).exists()
     assert storage.report_ownership(directory) == storage.REPORT_OWNS
@@ -1600,8 +1648,11 @@ def test_new_writer_on_retained_journal_remembers_the_report_already_there(tmp_p
     copied.replace(path)
     assert storage.report_ownership(directory) == storage.REPORT_CONFLICT
 
-    report.requests[0].id = "second"
-    reporting.write_report(report, directory, preserve_evidence=True)
+    reporting.write_report(report, directory)
+    assert (directory / "evidence.jsonl").exists()
+    assert storage.report_ownership(directory) == storage.REPORT_CONFLICT
+    recovered = recover_evidence(directory, {})
+    reporting.write_report(recovered, directory, preserve_evidence=True)
     assert storage.report_ownership(directory) == storage.REPORT_OWNS
     assert not storage._run(directory, None, set(), False)["protected"]
 

@@ -382,6 +382,7 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                     if report is not None:
                         from giraffe.reporting import refresh_saved_observations
 
+                        report.journal_coverage = writer.coverage
                         report.observations["evidence_dropped_count"] = writer.dropped_count
                         refresh_saved_observations(report)
                         if writer.dropped_count:

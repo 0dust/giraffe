@@ -60,6 +60,7 @@ def test_html_write_failure_preserves_complete_json_and_reports_phase(tmp_path, 
 
 
 def test_cleanup_failure_after_complete_json_keeps_the_report(tmp_path, monkeypatch):
+    (tmp_path / "evidence.jsonl").write_text('{"type":"header"}\n')
     unlink = Path.unlink
 
     def fail_journal_unlink(self, missing_ok=False):

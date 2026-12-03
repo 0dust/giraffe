@@ -3561,9 +3561,19 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
         # changed the journal during serialization. Leave those bytes available.
         if not preserve_evidence and (expected_evidence_version is None
                                       or evidence_version(directory) == list(expected_evidence_version)):
+            from .evidence import journal_coverage
             try:
-                (directory / "evidence.jsonl").unlink(missing_ok=True)
+                journal = directory / "evidence.jsonl"
+                if journal.exists():
+                    # Selected recovery already holds the exclusive evidence lease.
+                    with (evidence_lock(directory, appending=False) if expected_evidence_version is None
+                          else contextlib.nullcontext()):
+                        coverage = journal_coverage(directory)
+                        if coverage is None or coverage == retained.journal_coverage:
+                            journal.unlink(missing_ok=True)
                 fsync_directory(directory)
+            except JournalInUseOrChanged:
+                pass  # An active appender still owns the journal; the complete report stays published.
             except OSError as error:
                 raise ReportWriteError(error, "evidence.jsonl", json_complete=True) from error
         _remove_previous_page(directory)

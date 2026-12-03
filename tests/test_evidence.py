@@ -166,6 +166,27 @@ def test_unique_tempfiles_private_baseline_and_durable_publication(tmp_path, mon
     assert portable.stat().st_mode & 0o777 == 0o644
 
 
+def test_engine_report_can_settle_its_partial_journal_after_record_write_error(tmp_path, monkeypatch):
+    from giraffe import evidence, storage
+
+    encode = evidence._json_line
+    def fail_record(value, **kwargs):
+        if value["type"] == "record":
+            raise OSError("record write failed")
+        return encode(value, **kwargs)
+    monkeypatch.setattr(evidence, "_json_line", fail_record)
+    writer = EvidenceWriter(tmp_path)
+    report = RunReport(run_id="engine", started_at="now", finished_at="now",
+                       overall="pass", manifest={}, requests=[record()])
+    writer.record_finished(report.requests[0])
+    with pytest.raises(OSError, match="record write failed"):
+        writer.close()
+    report.journal_coverage = writer.coverage
+    write_report(report, tmp_path, preserve_evidence=True)
+    assert storage.report_ownership(tmp_path) == storage.REPORT_OWNS
+    assert recover_evidence(tmp_path, {}).requests == []
+
+
 def test_failed_report_publication_preserves_evidence(tmp_path, monkeypatch):
     writer = EvidenceWriter(tmp_path)
     writer.record_finished(record())

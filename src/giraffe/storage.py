@@ -558,10 +558,11 @@ class ReportFacts:
     parsed once per file revision instead of on every sweep, listing and detail.
     """
 
-    __slots__ = ("run_id", "finished_at", "abort_reason", "_interrupted", "_stop_cause")
+    __slots__ = ("run_id", "finished_at", "abort_reason", "journal_coverage", "_interrupted", "_stop_cause")
 
     def __init__(self, report: "models.RunReport"):
         self.run_id = report.run_id
+        self.journal_coverage = report.journal_coverage
         self.finished_at = report.finished_at
         self.abort_reason = report.abort_reason
         self._interrupted = bool(report.observations.get("interrupted"))
@@ -1242,7 +1243,7 @@ def _recognized(directory: Path) -> bool:
 
 
 @lru_cache(maxsize=256)
-def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
+def _report_fields(path: str, mtime_ns: int, size: int, ino: int, changed_ns: int) -> dict:
     # Giraffe writes identity fields before requests; avoid decoding retained bodies.
     decoder = json.JSONDecoder()
     fields = {}
@@ -1272,7 +1273,7 @@ def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
                 return fields
             value, index = decoder.raw_decode(prefix, index)
             if key in {"run_id", "source_run_id", "started_at", "schema_version", "suite_version",
-                       "finished_at", "overall"}:
+                       "finished_at", "overall", "journal_coverage"}:
                 fields[key] = value
         return fields
     except (FileNotFoundError, NotADirectoryError, ValueError, IndexError):
@@ -1285,7 +1286,7 @@ def _fields(path: Path) -> dict:
         if path.is_symlink():
             return {}
         info = path.stat()
-        return _report_fields(str(path), info.st_mtime_ns, info.st_size)
+        return _report_fields(str(path), info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
     except OSError:
         return {}  # not cached: the next read retries
 
@@ -1562,32 +1563,51 @@ def _evidence_origin(directory: Path) -> dict | None:
         origin = read_json_object(directory / EVIDENCE_ORIGIN)
     except (FileNotFoundError, NotADirectoryError):
         return None
-    if (origin.get("format") != "giraffe-evidence-origin-1"
-            or not all(isinstance(origin.get(key), list) and len(origin[key]) == length
-                       and all(type(item) is int for item in origin[key])
-                       for key, length in (("journal", 2), ("report", 4)))
+    offset = origin.get("append_offset")
+    previous = origin.get("report")
+    def integers(value, length):
+        return isinstance(value, list) and len(value) == length and all(type(item) is int for item in value)
+
+    if (origin.get("format") != "giraffe-evidence-origin-1" or not integers(origin.get("journal"), 2)
+            or not (offset is None or type(offset) is int and 0 < offset < 2**63)
+            or not (integers(previous, 4) or previous is None and offset is not None)
             or not (origin.get("sha256") is None or isinstance(origin["sha256"], str)
                     and re.fullmatch(r"[0-9a-f]{64}", origin["sha256"]))):
         raise ValueError("Unrecognized evidence origin file")
     return origin
 
 
-def record_evidence_origin(directory: Path, journal_fd: int) -> None:
+def evidence_origin_offset(directory: Path) -> int | None:
+    try:
+        return (_evidence_origin(directory) or {}).get("append_offset")
+    except ValueError:
+        return None  # An unrelated sidecar is never a publication claim.
+
+
+def record_evidence_origin(directory: Path, journal_fd: int, *, append_offset: int | None = None) -> None:
     """Remember a pre-existing report before acknowledging any evidence alongside it."""
     path = directory / "report.json"
     try:
         previous = report_destination_identity(path)
     except FileNotFoundError:
-        return  # The ordinary new run needs no additional file.
+        if append_offset is None:
+            return  # The ordinary new run needs no additional file.
+        previous = None
     from .reporting import _atomic_write
 
     journal = os.fstat(journal_fd)
     digest = None
-    with contextlib.suppress(OSError, NotRegularFileError):
-        digest = _origin_digest(path, previous)
+    if previous is not None:
+        with contextlib.suppress(OSError, NotRegularFileError):
+            digest = _origin_digest(path, previous)
     origin = {"format": "giraffe-evidence-origin-1", "journal": [journal.st_dev, journal.st_ino],
               "report": previous, "sha256": digest}
-    if _evidence_origin(directory) != origin:  # Refuse to replace an unrelated file at this name.
+    existing = _evidence_origin(directory)  # Refuse to replace an unrelated file at this name.
+    if append_offset is None and existing and existing["journal"] == origin["journal"]:
+        append_offset = existing.get("append_offset")
+    if append_offset is not None:
+        origin["append_offset"] = append_offset
+    if existing != origin:
         _atomic_write(directory / EVIDENCE_ORIGIN, json.dumps(origin, separators=(",", ":")))
 
 
@@ -1596,7 +1616,7 @@ def _report_predates_evidence(directory: Path) -> bool:
         origin = _evidence_origin(directory)
     except ValueError:
         return False  # An unrelated file is neither an ownership claim nor eligible for cleanup.
-    if origin is None:
+    if origin is None or origin["report"] is None:
         return False
     path = directory / "report.json"
     try:
@@ -1604,11 +1624,10 @@ def _report_predates_evidence(directory: Path) -> bool:
         current = report_destination_identity(path)
     except (FileNotFoundError, NotADirectoryError):
         return False
-    if origin["journal"] != [journal.st_dev, journal.st_ino]:
-        return False  # A different journal now occupies the path.
+    same_journal = origin["journal"] == [journal.st_dev, journal.st_ino]
     previous = origin["report"]
     # Giraffe publishes by replacing the entry. Touching or editing the old inode cannot publish this journal.
-    if current[:2] == previous[:2]:
+    if same_journal and current[:2] == previous[:2]:
         return True
     if origin["sha256"] is None or current[2] != previous[2]:
         return False
@@ -1657,6 +1676,35 @@ def recovery_destination_occupied(directory: Path, meta: dict, report: Any = _MI
     if not (directory / "evidence.jsonl").is_file():
         return False
     path = directory / "report.json"
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    from .evidence import journal_coverage
+
+    try:
+        coverage = journal_coverage(directory) if report is not None else None
+    except OSError:
+        # An unreadable journal cannot verify a valid report. A proven corrupt
+        # report still permits bounded recovery attempts under the existing policy.
+        if report is not _MISSING or report_facts(path) is not None:
+            raise
+        coverage, report = None, None
+    if coverage is not None:
+        # A copied report and journal retain the same publication proof. A restored
+        # report, or one followed by more evidence, cannot settle this journal.
+        if report is _MISSING or report is True:
+            fields = _fields(path)
+            if "journal_coverage" in fields and (report is True or (
+                    meta.get("report_identity") is not None and meta["report_identity"] == report_identity(path))):
+                return fields["journal_coverage"] != coverage
+            report = report_facts(path)
+        if isinstance(report, (ReportFacts, models.RunReport)):
+            return report.journal_coverage != coverage
+        if isinstance(report, ForeignReport):
+            return _fields(path).get("journal_coverage") != coverage
+        # Corrupt or incomplete JSON may be rebuilt unless a failure record or
+        # the pre-existing entry proves this is a different destination.
     previous, failed_id = failed_export_destination(directory, meta)
     if previous is None and not failed_id:
         return _report_predates_evidence(directory)
