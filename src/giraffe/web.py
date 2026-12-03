@@ -1019,11 +1019,13 @@ class _PageNotGenerated(Exception):
 class _ReportDownload(Response):
     """report.json streamed, or report.html: the saved page when current, else a child-process render."""
 
-    def __init__(self, path, extension, identifier, json_lock, render, record_resources, render_admission):
+    def __init__(self, path, extension, identifier, json_lock, render, record_resources, render_admission,
+                 check_report):
         super().__init__()
         self.path, self.extension, self.identifier = path, extension, identifier
         self.json_lock, self.render, self.record_resources = json_lock, render, record_resources
         self.render_admission = render_admission
+        self.check_report = check_report
 
     async def produce(self, output):
         """Write the response file; returns a cancellation deferred until a worker thread finished, if any.
@@ -1046,6 +1048,7 @@ class _ReportDownload(Response):
             return False
         try:
             await run_in_threadpool(self.record_resources, self.path.parent, sampler)
+            await run_in_threadpool(self.check_report)
             size = os.fstat(page.fileno()).st_size
             response = StreamingResponse(iter(lambda: page.read(64 * 1024), b""), media_type="text/html",
                                          headers={"Content-Length": str(size), "Content-Disposition":
@@ -1060,6 +1063,7 @@ class _ReportDownload(Response):
             directory = self.path.parent
             # A report.json replaced during the render discards that page; the newer one is exported.
             for _ in range(2):
+                self.check_report()
                 result = report_html.write_report_html(directory, output=output, render=self.render,
                                                        reuse_current=True)
                 if result.status == report_html.WRITTEN:
@@ -1073,12 +1077,14 @@ class _ReportDownload(Response):
                 if not self.path.is_file():
                     raise FileNotFoundError(self.path)
             raise _PageNotGenerated("the report changed while it was exported; try again")
+        self.check_report()
         with output.open("x", encoding="utf-8") as stream:
             with closing(expanded_report_chunks(self.path)) as chunks:
                 for chunk in chunks:
                     stream.write(chunk)
 
     async def __call__(self, scope, receive, send):
+        await run_in_threadpool(self.check_report)
         if self.extension == "html" and await self.stream_current_page(scope, receive, send):
             return
         with tempfile.TemporaryDirectory(prefix="giraffe-response-") as temporary:
@@ -1103,6 +1109,7 @@ class _ReportDownload(Response):
                 if cancelled is not None or resource_cancelled is not None:
                     raise cancelled or resource_cancelled
             # Slow clients retain only their temporary file, never the render lease.
+            await run_in_threadpool(self.check_report)
             response = FileResponse(output, filename=f"giraffe-{self.identifier}.{self.extension}",
                                     media_type="application/json" if self.extension == "json" else "text/html")
             await response(scope, receive, send)
@@ -1545,6 +1552,18 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if saved.get("released_evidence") is not None:
             meta["released_evidence"] = deepcopy(saved["released_evidence"])
         return meta
+
+    def saved_report_path(directory: Path) -> Path:
+        """Check ownership before reading or reusing any saved artifact cache."""
+        path = directory / "report.json"
+        if path.is_symlink() or not path.is_file():
+            raise HTTPException(404, "Report is not available")
+        try:
+            if recovery_destination_occupied(directory, metadata(directory)):
+                raise HTTPException(404, "Report is not available for this run")
+        except OSError as error:
+            raise HTTPException(404, "Report unavailable or unreadable") from error
+        return path
 
     def merge_resources(current: dict, saved: dict) -> dict:
         resources = {**saved, **current}
@@ -2295,8 +2314,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         live = snapshot if snapshot and snapshot.get("id") == identifier and snapshot.get("state") in states.RUN_OWNED_STATES else None
         path = directory / "report.json"
         if live is None:
-            if path.is_symlink() or not path.is_file():
-                raise HTTPException(404, "Report is not available")
+            path = saved_report_path(directory)
             revision = _file_revision(path)
         else:
             revision = "live"
@@ -3203,7 +3221,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         @_gone_as_404
         def select():
             if snapshot.get("id") != identifier or snapshot.get("state") not in states.RUN_OWNED_STATES:
-                path = _directory(root, identifier) / "report.json"
+                path = saved_report_path(_directory(root, identifier))
                 try:
                     revision = _file_revision(path)
                 except FileNotFoundError:
@@ -3269,9 +3287,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @app.get("/api/runs/{identifier}/requests/{request_id}")
     def request_evidence(identifier: str, request_id: str):
         directory = _directory(root, identifier)
-        path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
-            raise HTTPException(404, "Saved request evidence is not available yet")
+        path = saved_report_path(directory)
         from .report_stream import load_request
         try:
             record = load_request(path, request_id)
@@ -3297,9 +3313,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @_gone_as_404
     def saved_condition_page(directory, condition_id, target, status, page, page_size):
-        path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
-            raise HTTPException(404, "Report is not available")
+        path = saved_report_path(directory)
         index = saved_condition_requests(str(path), *_file_revision(path))
         meta = metadata(directory)
         for summary in run_wire.merged_condition_rows(meta.get("conditions", []), list(index.summaries.values()),
@@ -3317,7 +3331,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.get("/api/runs/{identifier}/config.json")
     def download_config(identifier: str):
-        saved = _report(_directory(root, identifier) / "report.json")
+        saved = _report(saved_report_path(_directory(root, identifier)))
         config = saved.manifest.get("config")
         if not isinstance(config, dict):
             raise HTTPException(404, "Saved configuration is unavailable")
@@ -3360,15 +3374,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if extension not in {"json", "html"}:
             raise HTTPException(404, "Unknown report format")
         directory = _directory(root, identifier)
-        path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
-            raise HTTPException(404, "Report is not available yet")
+        path = saved_report_path(directory)
         return _ReportDownload(path, extension, identifier, json_download_lock, page_renders.render,
-                               record_download_resources, render_admission)
+                               record_download_resources, render_admission,
+                               partial(saved_report_path, directory))
 
     @app.get("/api/runs/{identifier}/reproduction.json")
     def export_reproduction(identifier: str):
-        return reproduction_export(_report(_directory(root, identifier) / "report.json"))
+        return reproduction_export(_report(saved_report_path(_directory(root, identifier))))
 
     @app.get("/api/baselines")
     def list_baselines():

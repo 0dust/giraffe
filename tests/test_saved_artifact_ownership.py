@@ -1,0 +1,131 @@
+"""Saved artifacts must belong to the run whose URL serves them."""
+
+import errno
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+
+from giraffe import reporting, report_html, states, storage, web
+from giraffe.evidence import EvidenceWriter
+from giraffe.models import RunConfig
+from tests.test_web import config, report
+
+
+def saved_run(root):
+    directory = root / "saved"
+    older = report(RunConfig.model_validate(config(retention="all")))
+    older.run_id = "older-report"
+    older.requests[0].scenario = "generation"
+    older.requests[0].condition_id = "generation"
+    reporting.write_report(older, directory)
+    return directory, older
+
+
+def fail_replacement(directory, monkeypatch):
+    newer = report(RunConfig.model_validate(config()))
+    newer.run_id = "newer-report"
+    writer = EvidenceWriter(directory, newer.manifest, started_at=newer.started_at)
+    writer.record_finished(newer.requests[0])
+    writer.close()
+    replace = Path.replace
+
+    def full(source, target):
+        if Path(target) == directory / "report.json":
+            raise OSError(errno.ENOSPC, "full")
+        return replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", full)
+        with pytest.raises(reporting.ReportWriteError) as raised:
+            reporting.write_report(newer, directory)
+        message = reporting.save_failure_summary(newer, directory, raised.value)
+    storage.update_metadata(directory, {"id": directory.name, "state": states.RUN_ERROR,
+        "run_id": newer.run_id, "error": message, "error_kind": states.ERROR_KIND_REPORT_UNSAVED})
+
+
+@asynccontextmanager
+async def client_for(root):
+    # No startup sweep: exercise reads of the failed export as it was left on disk.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.create_app(root)),
+                                base_url="http://localhost:8787") as client:
+        yield client
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_performance_rechecks_ownership_before_warm_and_cold_cache(tmp_path, monkeypatch, isolated):
+    directory, _ = saved_run(tmp_path)
+    calls = []
+    if isolated:
+        monkeypatch.setattr(web, "_ISOLATED_REPORT_BYTES", 0)
+
+        def read(*args):
+            calls.append(1)
+            return 200, b'{"selected_target":"local"}'
+
+        monkeypatch.setattr(web._ReportProcess, "read", read)
+    async with client_for(tmp_path) as client:
+        url = "/api/runs/saved/performance"
+        before = await client.get(url)
+        assert before.status_code == 200
+        fail_replacement(directory, monkeypatch)
+        assert (await client.get(url)).status_code == 404
+        assert (await client.get(url, params={"target": "local"})).status_code == 404
+    assert calls == ([1] if isolated else [])
+
+
+@pytest.mark.parametrize("route", [
+    "requests/request-one", "conditions/generation/requests", "config.json",
+    "reproduction.json", "report.json", "report.html",
+])
+async def test_saved_artifacts_reject_a_preserved_earlier_report(tmp_path, monkeypatch, route):
+    directory, _ = saved_run(tmp_path)
+    assert report_html.write_report_html(directory).status == report_html.WRITTEN
+    async with client_for(tmp_path) as client:
+        url = "/api/runs/saved/" + route
+        assert (await client.get(url)).status_code == 200  # Warm every relevant cache.
+        before = (directory / "report.json").read_bytes()
+        fail_replacement(directory, monkeypatch)
+        assert (directory / "report.json").read_bytes() == before
+        assert (await client.get(url)).status_code == 404
+        if route == "report.html":
+            (directory / "report.html").unlink(missing_ok=True)
+            assert (await client.get(url)).status_code == 404
+
+
+@pytest.mark.parametrize("extension", ["json", "html"])
+async def test_download_rechecks_ownership_after_response_is_created(tmp_path, monkeypatch, extension):
+    directory, _ = saved_run(tmp_path)
+    assert report_html.write_report_html(directory).status == report_html.WRITTEN
+    original = web._ReportDownload.__call__
+
+    async def fail_then_send(response, *args):
+        fail_replacement(directory, monkeypatch)
+        return await original(response, *args)
+
+    monkeypatch.setattr(web._ReportDownload, "__call__", fail_then_send)
+    async with client_for(tmp_path) as client:
+        response = await client.get(f"/api/runs/saved/report.{extension}")
+    assert response.status_code == 404
+    assert json.loads((directory / "report.json").read_text())["run_id"] == "older-report"
+
+
+@pytest.mark.parametrize("extension", ["json", "html"])
+@pytest.mark.parametrize("phase", ["before_generation", "after_generation"])
+async def test_download_rechecks_ownership_around_generation(tmp_path, monkeypatch, extension, phase):
+    directory, _ = saved_run(tmp_path)
+    original = web._ReportDownload.generate
+
+    def generate(response, output):
+        if phase == "before_generation":
+            fail_replacement(directory, monkeypatch)
+        original(response, output)
+        if phase == "after_generation":
+            fail_replacement(directory, monkeypatch)
+
+    monkeypatch.setattr(web._ReportDownload, "generate", generate)
+    async with client_for(tmp_path) as client:
+        response = await client.get(f"/api/runs/saved/report.{extension}")
+    assert response.status_code == 404
