@@ -738,7 +738,14 @@ async def test_job_lifecycle_reads_retained_artifacts(tmp_path, fake_runner):
 
 
 async def test_one_active_run_progress_and_cancel_preserves_partial_report(tmp_path, monkeypatch):
+    from giraffe import storage
+
+    monkeypatch.setattr(storage, "process_identity", lambda pid: "web-owner-created")
+
     async def waiting(configuration, *, progress, stop_event):
+        saved = json.loads(next(tmp_path.glob("*/.web.json")).read_text())
+        assert saved["owner_pid"] == os.getpid()
+        assert saved["owner_process_identity"] == "web-owner-created"
         for i in range(150):
             progress({"event": "request_completed", "completed": i, "scenario": "warm"})
         await stop_event.wait()

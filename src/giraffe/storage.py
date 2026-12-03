@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import contextlib
 import contextvars
+import ctypes
 import errno
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -1272,8 +1273,6 @@ def _local_owner_pid(meta: dict) -> int | None:
 
 @lru_cache(maxsize=1)
 def _darwin_pidinfo():
-    import ctypes
-
     # libproc.h: int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size).
     try:
         probe = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
@@ -1284,33 +1283,69 @@ def _darwin_pidinfo():
     return probe
 
 
-def _process_state(pid: int) -> str | None:
-    """An uncached kernel observation for one local PID. Never spawn ps while polling runs."""
+class _DarwinBsdInfo(ctypes.Structure):
+    # <sys/proc_info.h>: PROC_PIDTBSDINFO returns state and creation time together.
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def _process_observation(pid: int) -> tuple[str | None, str | None]:
+    """Read state and creation identity from one kernel snapshot; never spawn ps."""
     if sys.platform.startswith("linux"):
         try:
             entry = Path(f"/proc/{pid}/stat").read_bytes()
         except OSError:
-            return None
+            return None, None
         # The parenthesized comm can contain spaces, newlines, and closing parentheses.
-        _, delimiter, fields = entry.rpartition(b") ")
+        _, delimiter, remainder = entry.rpartition(b") ")
+        fields = remainder.split()
         if delimiter and fields:
-            return {b"T": "stopped", b"t": "stopped", b"Z": "exited", b"X": "exited",
-                    b"x": "exited", b"R": "live", b"S": "live", b"D": "live",
-                    b"I": "live", b"W": "live", b"P": "live"}.get(fields.split(b" ", 1)[0])
+            state = {b"T": "stopped", b"t": "stopped", b"Z": "exited", b"X": "exited",
+                     b"x": "exited", b"R": "live", b"S": "live", b"D": "live",
+                     b"I": "live", b"W": "live", b"P": "live"}.get(fields[0])
+            # stat field 22 is starttime in clock ticks since boot. Include boot_id
+            # so a run saved before a reboot cannot match a newly reused PID.
+            if len(fields) >= 20 and fields[19].isdigit():
+                try:
+                    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+                except (OSError, UnicodeError):
+                    boot_id = ""
+                if boot_id:
+                    return state, f"linux:{boot_id}:{fields[19].decode('ascii')}"
+            return state, None
     elif sys.platform == "darwin":
-        import ctypes
-
         probe = _darwin_pidinfo()
         if probe is not None:
-            # <sys/proc_info.h>, PROC_PIDT_SHORTBSDINFO: four uint32_t fields
-            # (PID, PPID, PGID, p_stat), a 16-byte comm and eight 32-bit fields.
-            info = (ctypes.c_uint32 * 16)()
+            info = _DarwinBsdInfo()
             size = ctypes.sizeof(info)
             # A nonzero argument includes exited processes waiting to be reaped.
-            if probe(pid, 13, 1, ctypes.byref(info), size) == size and info[0] == pid:
+            if probe(pid, 3, 1, ctypes.byref(info), size) == size and info.pbi_pid == pid:
                 # <sys/proc.h>: SIDL, SRUN, SSLEEP, SSTOP, SZOMB.
-                return {1: "live", 2: "live", 3: "live", 4: "stopped", 5: "exited"}.get(info[3])
-    return None
+                state = {1: "live", 2: "live", 3: "live", 4: "stopped", 5: "exited"}.get(info.pbi_status)
+                if info.pbi_start_tvsec and info.pbi_start_tvusec < 1_000_000:
+                    return state, f"darwin:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}"
+                return state, None
+    return None, None
+
+
+def process_identity(pid: int) -> str | None:
+    """Creation identity to persist with owner_pid before publishing a new run."""
+    return _process_observation(pid)[1]
+
+
+def _process_state(pid: int) -> str | None:
+    return _process_observation(pid)[0]
 
 
 def run_activity(directory: Path | str, meta: dict) -> str | None:
@@ -1318,7 +1353,12 @@ def run_activity(directory: Path | str, meta: dict) -> str | None:
     if meta.get("state") != states.RUN_RUNNING:
         return None
     pid = _local_owner_pid(meta)
-    observed = _process_state(pid) if pid is not None else None
+    identity = meta.get("owner_process_identity")
+    observed = None
+    if pid is not None and isinstance(identity, str) and identity:
+        state, current_identity = _process_observation(pid)
+        if identity == current_identity:
+            observed = state
     if observed == "stopped":
         return "suspended"
     if observed == "live" or _heartbeat_recent(Path(directory), meta):

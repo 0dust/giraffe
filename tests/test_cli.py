@@ -371,8 +371,9 @@ def test_baseline_save_json_preserves_explicit_replace_boundary(tmp_path, capsys
 
 @pytest.mark.parametrize("strict", [True, False])
 def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatch, caplog, strict):
-    from giraffe import states
+    from giraffe import states, storage
 
+    monkeypatch.setattr(storage, "process_identity", lambda pid: "new-owner-created")
     metadata = tmp_path / ".web.json"
     latency_summary = {"source": "previous run"}
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
@@ -384,6 +385,7 @@ def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatc
     async def run(config, **kwargs):
         saved = json.loads(metadata.read_text())
         assert saved["state"] == "running"
+        assert saved["owner_process_identity"] == "new-owner-created"
         assert saved["latency_summary"] == latency_summary
         return RunReport(run_id="new-run", started_at="now", finished_at="now", overall="pass",
                          manifest={"config": config.model_dump(mode="json")})
@@ -394,6 +396,7 @@ def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatc
                  "--skip-preflight", "--output", str(tmp_path)]) == 0
     saved = json.loads(metadata.read_text())
     assert saved["state"] == "completed"
+    assert saved["owner_process_identity"] == "new-owner-created"
     assert saved["run_id"] == "new-run"
     assert "Undeclared run state transition" not in caplog.text
 

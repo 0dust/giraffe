@@ -986,7 +986,7 @@ def _main(argv: list[str] | None = None) -> int:
         def save_state(state: str, *, preserve_terminal: bool = False, **details) -> None:
             nonlocal last_saved_state
             from giraffe.reporting import _atomic_write
-            from giraffe.storage import read_run_metadata, run_lock, write_metadata_unless
+            from giraffe.storage import process_identity, read_run_metadata, run_lock, write_metadata_unless
 
             with run_lock(directory):
                 # Strict: an unreadable file raises instead of being replaced (fields lost).
@@ -997,6 +997,7 @@ def _main(argv: list[str] | None = None) -> int:
                      "invocation_id": invocation_id,
                      **({"latency_summary": saved["latency_summary"]} if "latency_summary" in saved else {}),
                      "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+                     "owner_process_identity": process_identity(os.getpid()),
                      **({"heartbeat_at": datetime.now(timezone.utc).isoformat()}
                         if state in states.RUN_OWNED_STATES else {}), **details}, allow_nan=False, separators=(",", ":")) + "\n"
                 if preserve_terminal and not write_metadata_unless(directory, json.loads(contents), lambda current: (

@@ -3010,6 +3010,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             directory = _directory(root, identifier)
             await run_in_threadpool(directory.mkdir, parents=True)
             meta = {"id": identifier, "state": states.RUN_RUNNING, "started_at": _now(), "heartbeat_at": _now(), "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+                    "owner_process_identity": _storage.process_identity(os.getpid()),
                     "config": safe_config(config.model_dump(mode="json")), "baseline_id": body.baseline_id,
                     **stopping_fields(None)}
             await run_in_threadpool(save_metadata, directory, meta)
