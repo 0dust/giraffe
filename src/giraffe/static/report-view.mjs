@@ -63,11 +63,11 @@ export function mountReport(payload,{document:doc=document,window:win=window}={}
     loadFindingEvidence:ids=>ids.map(id=>data.loadRequest(id))};
   const jsonData=value=>`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(value,null,2))}`;
   const actions={
-    saveBaseline:()=>openCommand({title:'Save this run as a baseline',sentence:'Saves this run as a baseline file. Saving again under another name is fine.',command:`giraffe baseline save ${sourceShell} <baseline-name>.json`,note:'Replace <baseline-name> with a name for the baseline file.'}),
+    saveBaseline:()=>openCommand({title:'Save this run as a baseline',sentence:'Saves this report to the named baseline store.',command:`giraffe baseline save ${sourceShell} --name before-upgrade`,note:'Choose a name. Add --runs-dir PATH to save it in a Runs directory other than ./runs.'}),
     runAgain:(options={})=>options.baseline
       ?openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next,{extra:' --baseline <baseline-file>'}),note:'Replace <baseline-file> with the saved baseline file.'})
       :openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next),portable:nextRunCommand(next,{portable:true})}),
-    compareWithBaseline:()=>openCommand({title:'Compare with a baseline',sentence:'Runs the same checks again and compares them with a saved baseline.',command:nextRunCommand(next,{extra:' --baseline <baseline-file>'}),note:'Replace <baseline-file> with a saved baseline file or run folder.'}),
+    compareWithBaseline:()=>openCommand({title:'Compare with a baseline',sentence:'Compares the two saved reports without sending model requests.',command:`giraffe compare ${sourceShell} --baseline before-upgrade`,note:'Use a baseline name, report file or run folder. For names outside ./runs, add --runs-dir PATH.'}),
     // The export carries no keep state (it can change after the report is saved), so the dialog offers both.
     // Keeping applies to run folders, so a page exported from a report file on its own offers no Keep run.
     ...(next?.source_kind==='file'?{}:{keepRun:()=>openCommand({title:'Keep or release this run',sentence:'Kept runs are skipped by automatic cleanup.',command:`giraffe runs keep ${runDir}`,

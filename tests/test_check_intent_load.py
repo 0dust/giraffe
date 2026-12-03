@@ -16,6 +16,8 @@ from tests.fake_endpoint import FakeEndpoint
 from tests.test_load_reliability import LoadClient
 from tests.test_runner import check, config
 from tests.clock_helpers import seam_time
+from tests.virtual_clock import run_virtual
+from tests.test_concurrent_load import run_load_virtual
 
 
 async def load_run(*, client=None, duration=.5, rates=(20,), pattern="constant", criteria=None, **values):
@@ -91,36 +93,40 @@ class QueueClient(LoadClient):
 
 
 @pytest.mark.parametrize("arrival,seed", [("steady", 42), ("poisson", 35)])
-async def test_short_stage_above_service_rate_is_not_accepted_while_queue_grows(monkeypatch,arrival,seed):
-    class FIFO(TokenClient):
-        def __init__(self):
-            super().__init__()
-            self.service=asyncio.Lock()
-        async def execute(self,spec,**kw):
-            if spec.scenario.startswith('load_calibration_'):
-                return await super().execute(spec,**kw)
-            start=time.monotonic()
-            async with self.service:
-                await asyncio.sleep(.08)
-            r=await super().execute(spec,**kw)
-            r.elapsed_ms=(time.monotonic()-start)*1000
-            r.first_output_ms=r.elapsed_ms-1
-            r._timing_started_monotonic=start
-            return r
-    _,result=await load_run(client=FIFO(),rates=(10,14),pattern='constant' if arrival == 'steady' else 'poisson',concurrency=16,criteria={'max_completion_ms':100})
-    high=result.metrics['points'][1]
-    assert high['rate'] == 14 and high['status'] == 'fail'
-    assert high['groups'][0]['completion_p95_ms'] > 100
-    assert not any(v['value'] == 14 for v in result.metrics['highest_accepted'])
+def test_short_stage_above_service_rate_is_not_accepted_while_queue_grows(monkeypatch,arrival,seed):
+    async def virtual_body():
+        class FIFO(TokenClient):
+            def __init__(self):
+                super().__init__()
+                self.service=asyncio.Lock()
+            async def execute(self,spec,**kw):
+                if spec.scenario.startswith('load_calibration_'):
+                    return await super().execute(spec,**kw)
+                start=time.monotonic()
+                async with self.service:
+                    await asyncio.sleep(.08)
+                r=await super().execute(spec,**kw)
+                r.elapsed_ms=(time.monotonic()-start)*1000
+                r.first_output_ms=r.elapsed_ms-1
+                r._timing_started_monotonic=start
+                return r
+        _,result=await load_run(client=FIFO(),rates=(10,14),pattern='constant' if arrival == 'steady' else 'poisson',concurrency=16,criteria={'max_completion_ms':100})
+        high=result.metrics['points'][1]
+        assert high['rate'] == 14 and high['status'] == 'fail'
+        assert high['groups'][0]['completion_p95_ms'] > 100
+        assert not any(v['value'] == 14 for v in result.metrics['highest_accepted'])
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_steady_stage_below_service_rate_still_passes(monkeypatch):
+def test_steady_stage_below_service_rate_still_passes(monkeypatch):
+    monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
     class Service(TokenClient):
         async def execute(self,spec,**kw):
             if not spec.scenario.startswith('load_calibration_'):
                 await asyncio.sleep(.08)
             return await super().execute(spec,**kw)
-    _,result=await load_run(client=Service(),rates=(5,10),concurrency=16,criteria={'max_completion_ms':400})
+    _,result=run_virtual(monkeypatch, load_run(client=Service(),rates=(5,10),concurrency=16,criteria={'max_completion_ms':400}))
     assert result.status == 'pass'
     assert result.metrics['highest_accepted'][0]['value'] == 10
     assert [p['dispatched'] for p in result.metrics['points']] == [3,5]
@@ -128,23 +134,26 @@ async def test_steady_stage_below_service_rate_still_passes(monkeypatch):
 
 # arrivals
 
-async def test_three_cancelled_arrivals_leave_eight_request_schedule_unqualified(endpoint,monkeypatch):
-    class Cancelled(TokenClient):
-        def __init__(self):
-            super().__init__()
-            self.count=0
-        async def execute(self,spec,**kw):
-            r=await super().execute(spec,**kw)
-            if not spec.scenario.startswith('load_calibration_'):
-                self.count+=1
-                if self.count>5:
-                    r.status,r.valid='cancelled',False
-            return r
-    _,result=await load_run(client=Cancelled(),duration=.4,rates=(20,),concurrency=8)
-    p=result.metrics['points'][0]
-    assert p['scheduled'] == p['dispatched'] == 8
-    assert p['cancelled'] == 3 and p['groups'][0]['error_percent'] == 0
-    assert p['status'] == result.status == 'inconclusive'
+def test_three_cancelled_arrivals_leave_eight_request_schedule_unqualified(endpoint,monkeypatch):
+    async def virtual_body():
+        class Cancelled(TokenClient):
+            def __init__(self):
+                super().__init__()
+                self.count=0
+            async def execute(self,spec,**kw):
+                r=await super().execute(spec,**kw)
+                if not spec.scenario.startswith('load_calibration_'):
+                    self.count+=1
+                    if self.count>5:
+                        r.status,r.valid='cancelled',False
+                return r
+        _,result=await load_run(client=Cancelled(),duration=.4,rates=(20,),concurrency=8)
+        p=result.metrics['points'][0]
+        assert p['scheduled'] == p['dispatched'] == 8
+        assert p['cancelled'] == 3 and p['groups'][0]['error_percent'] == 0
+        assert p['status'] == result.status == 'inconclusive'
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize("limits,status", [
@@ -155,9 +164,10 @@ async def test_three_cancelled_arrivals_leave_eight_request_schedule_unqualified
     (Limits(min_output_tokens_per_second=.01, min_samples=2), "inconclusive"),
     (Limits(latency_ms=1, min_samples=2), "fail"),
 ])
-async def test_arrivals_need_timing_limit_and_preserve_real_failures(endpoint,limits,status):
+def test_arrivals_need_timing_limit_and_preserve_real_failures(endpoint,monkeypatch,limits,status):
+    monkeypatch.setattr("tests.test_concurrent_load.time", seam_time())
     criteria={'max_completion_ms':limits.latency_ms,'max_first_answer_ms':limits.first_output_ms,'max_stream_pause_ms':limits.stream_gap_ms,'min_generation_tokens_per_second':limits.min_output_tokens_per_second}
-    _,result=await load_run(duration=.2,rates=(20,),criteria=criteria,concurrency=4)
+    _,result=run_virtual(monkeypatch, load_run(duration=.2,rates=(20,),criteria=criteria,concurrency=4))
     g=result.metrics['points'][0]['groups'][0]
     # A pause limit alone measures streaming but cannot qualify accepted capacity.
     if limits.stream_gap_ms and not limits.latency_ms and not limits.first_output_ms:
@@ -168,10 +178,15 @@ async def test_arrivals_need_timing_limit_and_preserve_real_failures(endpoint,li
     elif status == 'inconclusive':
         assert g['reason_code'] == 'measure_only'
 
-async def test_arrivals_cancelled_at_run_deadline_are_not_a_pass():
-    with FakeEndpoint(first_token_delay=.4) as server:
-        c=load_configuration(targets=[{'name':'local','url':server.url,'model':'test'}],concurrency=16,max_duration_seconds=1,load={'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':True},'rates':[8]},'schedule':{'duration_seconds':1,'finish_seconds':1},'pass_criteria':{'max_completion_ms':5000}})
-        report=await run_suite(c)
+def test_arrivals_cancelled_at_run_deadline_are_not_a_pass(monkeypatch):
+    from tests.sim_endpoint import SimEndpoint
+
+    async def scenario():
+        with SimEndpoint(first_token_delay=.4) as server:
+            c=load_configuration(targets=[{'name':'local','url':server.url,'model':'test'}],concurrency=16,max_duration_seconds=1,load={'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':True},'rates':[8]},'schedule':{'duration_seconds':1,'finish_seconds':1},'pass_criteria':{'max_completion_ms':5000}})
+            return await run_suite(c)
+
+    report=run_virtual(monkeypatch, scenario())
     result=next(v for v in report.checks if v.id == 'load')
     p=result.metrics['points'][0]
     assert any(r.status == 'cancelled' for r in report.requests if (r.load_point or {}).get('point_id') == p['id'])
@@ -262,94 +277,112 @@ def test_real_sustained_failure_is_not_hidden_by_cancellation(failure):
     assert result.metrics["sustained_error_rate"] == .5
     assert result.status == "fail"
 
-async def test_user_stop_during_sustained_traffic_is_inconclusive_not_fail(endpoint, monkeypatch):
-    monkeypatch.setattr(endpoint, "delay", staticmethod(lambda spec, index: .3 if spec.scenario == "sustained" else .02))
-    stop = asyncio.Event()
+def test_user_stop_during_sustained_traffic_is_inconclusive_not_fail(endpoint, monkeypatch):
+    async def virtual_body():
+        monkeypatch.setattr(endpoint, "delay", staticmethod(lambda spec, index: .3 if spec.scenario == "sustained" else .02))
+        stop = asyncio.Event()
 
-    async def stopper():
-        while not any(call[0].scenario == "sustained" for call in endpoint.calls):
-            await asyncio.sleep(.005)
-        await asyncio.sleep(.05)
-        stop.set()
+        async def stopper():
+            while not any(call[0].scenario == "sustained" for call in endpoint.calls):
+                await asyncio.sleep(.005)
+            await asyncio.sleep(.05)
+            stop.set()
 
-    task = asyncio.create_task(stopper())
-    report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=5, max_duration_seconds=30,
-        limits=Limits(recovery_max_ratio=10, min_samples=2)), stop_event=stop)
-    await task
-    result = check(report, "recovery")
-    assert [r.status for r in report.requests if r.scenario == "sustained"].count("cancelled") > 0
-    assert result.metrics["sustained_error_rate"] is None
-    assert result.metrics["sustained_non_timeout_error_rate"] is None
-    assert result.status == "inconclusive" and report.overall != "fail"
+        task = asyncio.create_task(stopper())
+        report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=5, max_duration_seconds=30,
+            limits=Limits(recovery_max_ratio=10, min_samples=2)), stop_event=stop)
+        await task
+        result = check(report, "recovery")
+        assert [r.status for r in report.requests if r.scenario == "sustained"].count("cancelled") > 0
+        assert result.metrics["sustained_error_rate"] is None
+        assert result.metrics["sustained_non_timeout_error_rate"] is None
+        assert result.status == "inconclusive" and report.overall != "fail"
 
-
-async def test_run_deadline_during_sustained_traffic_is_inconclusive_not_fail(endpoint, monkeypatch):
-    monkeypatch.setattr(endpoint, "delay", staticmethod(lambda spec, index: 1.0 if spec.scenario == "sustained" else .02))
-    report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.3, max_duration_seconds=.8,
-        request_timeout_seconds=5, limits=Limits(recovery_max_ratio=10, min_samples=2)))
-    result = check(report, "recovery")
-    assert result.metrics["sustained_error_rate"] is None and result.status == "inconclusive"
-    assert result.metrics["sustained_non_timeout_error_rate"] is None
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_probe_cancelled_at_deadline_does_not_count_as_a_sample(endpoint, monkeypatch):
-    monkeypatch.setattr(endpoint, "delay", staticmethod(lambda spec, index: .5 if spec.scenario == "recovery" else .02))
-    report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.15, max_duration_seconds=.95,
-        request_timeout_seconds=5, limits=Limits(latency_ms=5000, recovery_max_ratio=100, min_samples=2)))
-    probes = [r.status for r in report.requests if r.scenario == "recovery"]
-    assert "cancelled" in probes and probes.count("completed") < 2
-    assert check(report, "recovery").status == "inconclusive"
+def test_run_deadline_during_sustained_traffic_is_inconclusive_not_fail(endpoint, monkeypatch):
+    async def virtual_body():
+        monkeypatch.setattr(endpoint, "delay", staticmethod(lambda spec, index: 1.0 if spec.scenario == "sustained" else .02))
+        report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.3, max_duration_seconds=.8,
+            request_timeout_seconds=5, limits=Limits(recovery_max_ratio=10, min_samples=2)))
+        result = check(report, "recovery")
+        assert result.metrics["sustained_error_rate"] is None and result.status == "inconclusive"
+        assert result.metrics["sustained_non_timeout_error_rate"] is None
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_failing_light_load_baseline_fails_recovery(endpoint, monkeypatch):
-    original = endpoint.execute
+def test_probe_cancelled_at_deadline_does_not_count_as_a_sample(endpoint, monkeypatch):
+    async def virtual_body():
+        monkeypatch.setattr(endpoint, "delay", staticmethod(lambda spec, index: .5 if spec.scenario == "recovery" else .02))
+        report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.15, max_duration_seconds=.95,
+            request_timeout_seconds=5, limits=Limits(latency_ms=5000, recovery_max_ratio=100, min_samples=2)))
+        probes = [r.status for r in report.requests if r.scenario == "recovery"]
+        assert "cancelled" in probes and probes.count("completed") < 2
+        assert check(report, "recovery").status == "inconclusive"
 
-    async def fail_baseline(self, spec, **kw):
-        result = await original(self, spec, **kw)
-        if spec.scenario == "recovery_baseline":
-            result.status, result.valid, result.http_status = "failed", False, 503
-        return result
-
-    monkeypatch.setattr(endpoint, "execute", fail_baseline)
-    report = await runner.run_suite(config(checks=["recovery"], max_requests=40, sustained_seconds=10,
-        limits=Limits(latency_ms=5000, min_samples=2)))
-    result = check(report, "recovery")
-    assert result.status == "fail" and result.metrics["baseline_non_timeout_error_rate"] == 1
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_ratio_from_single_surviving_baseline_is_not_a_pass(endpoint, monkeypatch):
-    original = endpoint.execute
-    seen = {"baseline": 0}
+def test_failing_light_load_baseline_fails_recovery(endpoint, monkeypatch):
+    async def virtual_body():
+        original = endpoint.execute
 
-    async def mixed(self, spec, **kw):
-        result = await original(self, spec, **kw)
-        if spec.scenario == "recovery_baseline":
-            seen["baseline"] += 1
-            if seen["baseline"] > 1:
+        async def fail_baseline(self, spec, **kw):
+            result = await original(self, spec, **kw)
+            if spec.scenario == "recovery_baseline":
                 result.status, result.valid, result.http_status = "failed", False, 503
-            else:
-                result.elapsed_ms, result.first_output_ms, result.last_output_ms = 900, 600, 899
-        if spec.scenario == "recovery":
-            result.elapsed_ms, result.first_output_ms, result.last_output_ms = 300, 200, 299
-        return result
+            return result
 
-    monkeypatch.setattr(endpoint, "execute", mixed)
-    report = await runner.run_suite(config(checks=["recovery"], samples=6, max_requests=60, sustained_seconds=10,
-        stop_after_errors=100, limits=Limits(recovery_max_ratio=1.5, min_samples=2)))
-    assert check(report, "recovery").status == "fail"
+        monkeypatch.setattr(endpoint, "execute", fail_baseline)
+        report = await runner.run_suite(config(checks=["recovery"], max_requests=40, sustained_seconds=10,
+            limits=Limits(latency_ms=5000, min_samples=2)))
+        result = check(report, "recovery")
+        assert result.status == "fail" and result.metrics["baseline_non_timeout_error_rate"] == 1
 
-
-async def test_baseline_with_too_few_completions_is_inconclusive(endpoint, monkeypatch):
-    monkeypatch.setattr(endpoint, "delay", staticmethod(
-        lambda spec, index: 1.0 if spec.scenario == "recovery_baseline" and index == 0 else .02))
-    report = await runner.run_suite(config(checks=["recovery"], request_timeout_seconds=.3, stop_after_errors=100,
-        limits=Limits(latency_ms=5000, recovery_max_ratio=100, min_samples=2, max_error_rate=1)))
-    result = check(report, "recovery")
-    assert result.metrics["baseline"]["completed"] == 1 and result.metrics["baseline"]["timed_out"] == 1
-    assert result.status == "inconclusive"
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_baseline_is_primed_and_waits_after_cancellation(endpoint):
+def test_ratio_from_single_surviving_baseline_is_not_a_pass(endpoint, monkeypatch):
+    async def virtual_body():
+        original = endpoint.execute
+        seen = {"baseline": 0}
+
+        async def mixed(self, spec, **kw):
+            result = await original(self, spec, **kw)
+            if spec.scenario == "recovery_baseline":
+                seen["baseline"] += 1
+                if seen["baseline"] > 1:
+                    result.status, result.valid, result.http_status = "failed", False, 503
+                else:
+                    result.elapsed_ms, result.first_output_ms, result.last_output_ms = 900, 600, 899
+            if spec.scenario == "recovery":
+                result.elapsed_ms, result.first_output_ms, result.last_output_ms = 300, 200, 299
+            return result
+
+        monkeypatch.setattr(endpoint, "execute", mixed)
+        report = await runner.run_suite(config(checks=["recovery"], samples=6, max_requests=60, sustained_seconds=10,
+            stop_after_errors=100, limits=Limits(recovery_max_ratio=1.5, min_samples=2)))
+        assert check(report, "recovery").status == "fail"
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+def test_baseline_with_too_few_completions_is_inconclusive(endpoint, monkeypatch):
+    async def virtual_body():
+        monkeypatch.setattr(endpoint, "delay", staticmethod(
+            lambda spec, index: 1.0 if spec.scenario == "recovery_baseline" and index == 0 else .02))
+        report = await runner.run_suite(config(checks=["recovery"], request_timeout_seconds=.3, stop_after_errors=100,
+            limits=Limits(latency_ms=5000, recovery_max_ratio=100, min_samples=2, max_error_rate=1)))
+        result = check(report, "recovery")
+        assert result.metrics["baseline"]["completed"] == 1 and result.metrics["baseline"]["timed_out"] == 1
+        assert result.status == "inconclusive"
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+async def test_baseline_is_primed_and_waits_after_cancellation(monkeypatch, endpoint):
     report = await runner.run_suite(config(checks=["cancellation", "recovery"], max_requests=200,
         test_options={"cancellation": {"cleanup_seconds": .03}},
         limits=Limits(latency_ms=5000, min_samples=2)))
@@ -363,22 +396,28 @@ async def test_baseline_is_primed_and_waits_after_cancellation(endpoint):
     assert endpoint.calls[prime][1] - previous_end >= .03
 
 
-async def test_prime_is_skipped_when_budget_is_tight(endpoint):
-    report = await runner.run_suite(config(checks=["recovery"], max_requests=4,
-        limits=Limits(latency_ms=5000, min_samples=2)))
-    assert not any(r.scenario == "recovery_prime" for r in report.requests)
+def test_prime_is_skipped_when_budget_is_tight(monkeypatch, endpoint):
+    async def virtual_body():
+        report = await runner.run_suite(config(checks=["recovery"], max_requests=4,
+            limits=Limits(latency_ms=5000, min_samples=2)))
+        assert not any(r.scenario == "recovery_prime" for r in report.requests)
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_duration_elapsed_needs_time_weighted_occupancy(endpoint, monkeypatch):
-    # One worker holds a long request while the other refills briefly: peak is
-    # reached once, but the pool is mostly idle over the observed window.
-    monkeypatch.setattr(endpoint, "delay", staticmethod(
-        lambda spec, index: 1.0 if spec.scenario == "sustained" and index == 0 else .01))
-    report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.1,
-        limits=Limits(latency_ms=5000, min_samples=2)))
-    completion = report.observations["targets"]["service"]["sustained_completion"]
-    assert completion["time_weighted_in_flight"] < 1.8
-    assert check(report, "recovery").status == "inconclusive"
+def test_duration_elapsed_needs_time_weighted_occupancy(endpoint, monkeypatch):
+    async def virtual_body():
+        # One worker holds a long request while the other refills briefly: peak is
+        # reached once, but the pool is mostly idle over the observed window.
+        monkeypatch.setattr(endpoint, "delay", staticmethod(
+            lambda spec, index: 1.0 if spec.scenario == "sustained" and index == 0 else .01))
+        report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.1,
+            limits=Limits(latency_ms=5000, min_samples=2)))
+        completion = report.observations["targets"]["service"]["sustained_completion"]
+        assert completion["time_weighted_in_flight"] < 1.8
+        assert check(report, "recovery").status == "inconclusive"
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_unscored_sustained_completions_block_a_recovery_pass(endpoint, monkeypatch):

@@ -10,6 +10,8 @@ from functools import cached_property
 import math
 import re
 from typing import Annotated, Any, Literal, get_args, get_origin
+from urllib.parse import SplitResult, urlsplit
+
 from typing_extensions import TypedDict
 
 from pydantic_core import PydanticCustomError
@@ -862,6 +864,17 @@ def _validate_inference_query(query: str) -> None:
                          "api-version=YYYY-MM-DD-preview; use environment-referenced headers for credentials")
 
 
+def parse_target_url(value: str) -> SplitResult:
+    """Parse an inference endpoint using the same credential and API-version rules as setup."""
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("target url must start with http:// or https:// (for example http://localhost:11434/v1)")
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        raise ValueError("use an endpoint URL without credentials or fragment")
+    _validate_inference_query(parsed.query)
+    return parsed
+
+
 class Target(Model):
     tokenizer: str | None = Field(default=None, min_length=1,
         description="Prompt sizing tokenizer: null or auto resolves the served model name and falls back to builtin; builtin uses tiktoken o200k_base. A model ID or local directory remains an optional CLI override. Tokenizer assets download and cache locally; no inference is used for sizing.")
@@ -904,17 +917,10 @@ class Target(Model):
 
     @model_validator(mode="after")
     def validate_target(self) -> Target:
-        from urllib.parse import urlsplit
-
         if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", name) for name in self.test_identities):
             raise ValueError("test identity names must be short labels using letters, numbers, underscores or hyphens")
 
-        parsed = urlsplit(self.url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("target url must start with http:// or https:// (for example http://localhost:11434/v1)")
-        if parsed.username is not None or parsed.password is not None or parsed.fragment:
-            raise ValueError("use an endpoint URL without credentials or fragment")
-        _validate_inference_query(parsed.query)
+        parse_target_url(self.url)
         if self.metrics_url:
             metrics = urlsplit(self.metrics_url)
             if metrics.scheme not in {"http", "https"} or not metrics.hostname:
@@ -2733,6 +2739,9 @@ class RunReport(PersistedModel):
             from .performance import build_performance
             from .conditions import aggregate_conditions, scheduled_multi_user_window
 
+            from .pack_results import refresh_saved_pack_labels
+
+            refresh_saved_pack_labels(self)
             missing = {"performance", "conditions"} - self.model_fields_set
             if "performance" in missing or self._stored_derived:
                 self.performance = build_performance(self)

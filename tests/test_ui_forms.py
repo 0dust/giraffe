@@ -996,7 +996,7 @@ configChanged();resolve({config:current,request_pack_preview:preview});await run
 assert(!sent.includes('/api/runs'));assert.match(nodes['#form-error'].textContent,/changed during preview/);
 // Case evidence and assertions are escaped, including long operator-provided identifiers.
 const rendered=renderPackResults({control_status:'fail',cases:[{case_id:'<unsafe>',quiet:{status:'fail',correct:0,scored:1,valid:1},stages:[{rate_rps:2,correct:0,scored:0,valid:0}]}]});
-assert.match(rendered,/&lt;unsafe&gt;/);assert.match(rendered,/insufficient evidence/);assert.match(rendered,/Quiet control/);
+assert.match(rendered,/&lt;unsafe&gt;/);assert.match(rendered,/insufficient evidence/);assert.match(rendered,/One request at a time/);assert.match(rendered,/Load test traffic/);
 
 // Preview has one warming explanation and names only the pack subtotal.
 state.config=current;state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:current,data:{...preview,active:true,consumers:['load'],planned_requests_per_target:12,warnings:['Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.','Other selected checks consume additional shared request and time budget.']}};
@@ -1020,27 +1020,32 @@ def test_request_pack_results_show_standalone_loaded_responses_and_preserve_stag
     run_render_checks(r"""
 const root=document.createElement('div');
 const loaded={attempted:2,completed:2,scored:2,correct:2,status:'pass'};
-function loadedCell(item) {
-  root.innerHTML=renderPackResults({cases:[{case_id:'<case>',...item}]});
+function loadedCell(item,repeat_label) {
+  root.innerHTML=renderPackResults({repeat_label,cases:[{case_id:'<case>',...item}]});
   assert.equal(root.querySelector('tbody').querySelector('td').textContent,'<case>');
   return root.querySelector('tbody').querySelectorAll('td')[2];
 }
-let cell=loadedCell({stages:[],loaded});
-assert.doesNotMatch(cell.textContent,/No loaded evidence/);
+let cell=loadedCell({stages:[],loaded},'Concurrent requests');
+assert.equal(root.querySelectorAll('th')[1].textContent,'One request at a time');
+assert.equal(root.querySelectorAll('th')[2].textContent,'Concurrent requests');
+assert.doesNotMatch(cell.textContent,/No requests recorded for this pass/);
 assert.match(cell.textContent,/2 \/ 2 scored/);
 assert.match(cell.textContent,/2 \/ 2 completed/);
 assert(cell.querySelector('[data-state="pass"]'));
 assert.doesNotMatch(cell.textContent,/insufficient evidence/);
+cell=loadedCell({loaded,load_traffic:['Constant · 5 requests/second']},'Load test traffic');
+assert.equal(root.querySelectorAll('th')[2].textContent,'Load test traffic');
+assert.match(cell.textContent,/Constant · 5 requests\/second/);
 // The standalone summary also applies to saved results without a stages array.
 assert.match(loadedCell({loaded}).textContent,/2 \/ 2 completed/);
 // Rate stages retain their own evidence and take precedence over the aggregate.
 cell=loadedCell({loaded,stages:[{rate_rps:5,correct:1,scored:3,valid:4,offered:5,planned:6,dropped_local:1,dropped_late:2}]});
 assert.match(cell.textContent,/5 req\/s: 1 \/ 3 scored · 4 valid/);
 assert.match(cell.textContent,/5 \/ 6 offered · 3 dropped/);
-assert.doesNotMatch(cell.textContent,/completed|No loaded evidence/);
+assert.doesNotMatch(cell.textContent,/completed|No requests recorded for this pass/);
 // The runner always creates loaded stats, even when no loaded request was sent.
 for(const value of [undefined,null,{}, {...loaded,attempted:0,completed:0,scored:0,correct:0,status:'inconclusive'}]) {
-  assert.equal(loadedCell({stages:[],loaded:value}).textContent,'No loaded evidence');
+  assert.equal(loadedCell({stages:[],loaded:value}).textContent,'No requests recorded for this pass');
 }
 // Zero correct, incomplete completions, and unscored responses remain visible.
 cell=loadedCell({loaded:{attempted:3,completed:2,scored:2,correct:0,status:'fail'}});

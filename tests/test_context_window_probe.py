@@ -5,9 +5,10 @@ import time
 import httpx
 import pytest
 
-from giraffe import concurrent_load, deployment
+from giraffe import clock, concurrent_load, deployment
 from giraffe.models import RunConfig, Target
 from giraffe.planning import request_plan
+from tests.virtual_clock import run_virtual
 
 
 def configuration(discovery="none", **kwargs):
@@ -16,23 +17,26 @@ def configuration(discovery="none", **kwargs):
 
 
 @pytest.mark.parametrize("owner", ["vllm", "sglang"])
-async def test_probe_models_context_is_path_relative_and_private(monkeypatch, owner):
-    config = configuration()
-    seen = []
+def test_probe_models_context_is_path_relative_and_private(monkeypatch, owner):
+    async def scenario():
+        config = configuration()
+        seen = []
 
-    def respond(request):
-        seen.append(request.url.path)
-        return httpx.Response(200, json={"data": [
-            {"id": "other", "max_model_len": 10},
-            {"id": "test-model", "max_model_len": 4096, "owned_by": owner, "root": "/private/model"}]})
+        def respond(request):
+            seen.append(request.url.path)
+            return httpx.Response(200, json={"data": [
+                {"id": "other", "max_model_len": 10},
+                {"id": "test-model", "max_model_len": 4096, "owned_by": owner, "root": "/private/model"}]})
 
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond)))
-    value = await deployment.probe_context_window(config.targets[0], config)
-    assert value["value"] == 4096 and value["source"] == "/v1/models max_model_len"
-    assert value["collected_at"]
-    assert seen == ["/proxy/v1/models"]
-    assert "/private" not in json.dumps(value)
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)))
+        value = await deployment.probe_context_window(config.targets[0], config)
+        assert value["value"] == 4096 and value["source"] == "/v1/models max_model_len"
+        assert value["collected_at"]
+        assert seen == ["/proxy/v1/models"]
+        assert "/private" not in json.dumps(value)
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_plan_uses_reported_context_and_warns_per_target():
@@ -47,14 +51,17 @@ def test_plan_uses_reported_context_and_warns_per_target():
     assert not any(w.get("kind") == "context_window_unknown" for w in plan["load_warnings"])
 
 
-async def test_snapshot_carries_preflight_without_discovery():
-    config = configuration()
-    config._preflight_context_windows = {"local": {"value": 4096, "source": "test", "collected_at": "2026-11-25T00:00:00Z"}}
-    result = await deployment.snapshot(config.targets[0], config, time.monotonic()+5, asyncio.Event())
-    assert concurrent_load.context_window(config.targets[0], {"deployment": result}) == (
-        4096, "deployment.fields.serving.context_limit.reported (preflight test)")
-    assert {"status": "not_enabled"} in result["discovery"]
-    assert "serving.context_limit" not in result["unknown_fields"]
+def test_snapshot_carries_preflight_without_discovery(monkeypatch):
+    async def scenario():
+        config = configuration()
+        config._preflight_context_windows = {"local": {"value": 4096, "source": "test", "collected_at": "2026-11-25T00:00:00Z"}}
+        result = await deployment.snapshot(config.targets[0], config, clock.monotonic()+5, asyncio.Event())
+        assert concurrent_load.context_window(config.targets[0], {"deployment": result}) == (
+            4096, "deployment.fields.serving.context_limit.reported (preflight test)")
+        assert {"status": "not_enabled"} in result["discovery"]
+        assert "serving.context_limit" not in result["unknown_fields"]
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("engine,path,body", [
@@ -64,19 +71,22 @@ async def test_snapshot_carries_preflight_without_discovery():
     ("ollama", "/api/ps", {"models": [None, "invalid", {"model": "other", "context_length": 1},
                                         {"name": "test-model", "context_length": 4096}]}),
 ])
-async def test_probe_prefers_configured_engine_route(monkeypatch, engine, path, body):
-    config = configuration(engine)
-    seen = []
+def test_probe_prefers_configured_engine_route(monkeypatch, engine, path, body):
+    async def scenario():
+        config = configuration(engine)
+        seen = []
 
-    def respond(request):
-        seen.append(request.url.path)
-        return httpx.Response(200, json=body)
+        def respond(request):
+            seen.append(request.url.path)
+            return httpx.Response(200, json=body)
 
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond)))
-    value = await deployment.probe_context_window(config.targets[0], config)
-    assert value["value"] == 4096 and value["source"] == engine + " " + path
-    assert seen == [path]
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)))
+        value = await deployment.probe_context_window(config.targets[0], config)
+        assert value["value"] == 4096 and value["source"] == engine + " " + path
+        assert seen == [path]
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("engine,body", [
@@ -86,79 +96,94 @@ async def test_probe_prefers_configured_engine_route(monkeypatch, engine, path, 
       for value in [True, 0, "4096", -1, 4096.0, None]),
     ("none", {"data": [{"id": "other", "max_model_len": 4096}]}),
 ])
-async def test_probe_missing_or_invalid_context_returns_none(monkeypatch, engine, body):
-    config = configuration(engine)
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))))
-    assert await deployment.probe_context_window(config.targets[0], config) is None
+def test_probe_missing_or_invalid_context_returns_none(monkeypatch, engine, body):
+    async def scenario():
+        config = configuration(engine)
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))))
+        assert await deployment.probe_context_window(config.targets[0], config) is None
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("failure", ["404", "garbage", "timeout", "deadline"])
-async def test_probe_failures_never_raise(monkeypatch, failure):
-    config = configuration()
+def test_probe_failures_never_raise(monkeypatch, failure):
+    async def scenario():
+        config = configuration()
 
-    async def respond(request):
-        if failure == "timeout":
-            raise httpx.ReadTimeout("private server text")
-        if failure == "deadline":
-            await asyncio.sleep(1)
-        return httpx.Response(404 if failure == "404" else 200, text="garbage")
+        async def respond(request):
+            if failure == "timeout":
+                raise httpx.ReadTimeout("private server text")
+            if failure == "deadline":
+                await asyncio.sleep(1)
+            return httpx.Response(404 if failure == "404" else 200, text="garbage")
 
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond)))
-    assert await deployment.probe_context_window(config.targets[0], config, timeout=.05) is None
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)))
+        assert await deployment.probe_context_window(config.targets[0], config, timeout=.05) is None
 
-
-async def test_engine_route_failure_falls_back_to_models(monkeypatch):
-    config = configuration("sglang")
-    seen = []
-
-    def respond(request):
-        seen.append(request.url.path)
-        return (httpx.Response(404) if request.url.path == "/get_server_info" else
-                httpx.Response(200, json={"data": [{"id": "test-model", "max_model_len": 4096}]}))
-
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond)))
-    assert (await deployment.probe_context_window(config.targets[0], config))["value"] == 4096
-    assert seen == ["/get_server_info", "/proxy/v1/models"]
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_probe_targets_concurrently_and_omits_unknown(monkeypatch):
-    config = configuration()
-    config.targets.append(Target(name="other", url="http://server", model="other"))
-    started = set()
+def test_engine_route_failure_falls_back_to_models(monkeypatch):
+    async def scenario():
+        config = configuration("sglang")
+        seen = []
 
-    async def probe(target, config):
-        started.add(target.name)
-        for _ in range(10):
-            if len(started) == 2:
-                break
-            await asyncio.sleep(0)
-        assert len(started) == 2
-        return {"value": 4096, "source": "test", "collected_at": "now"} if target.name == "local" else None
+        def respond(request):
+            seen.append(request.url.path)
+            return (httpx.Response(404) if request.url.path == "/get_server_info" else
+                    httpx.Response(200, json={"data": [{"id": "test-model", "max_model_len": 4096}]}))
 
-    monkeypatch.setattr(deployment, "probe_context_window", probe)
-    assert await deployment.probe_context_windows(config) == {
-        "local": {"value": 4096, "source": "test", "collected_at": "now"}}
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)))
+        assert (await deployment.probe_context_window(config.targets[0], config))["value"] == 4096
+        assert seen == ["/get_server_info", "/proxy/v1/models"]
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_probe_targets_concurrently_and_omits_unknown(monkeypatch):
+    async def scenario():
+        config = configuration()
+        config.targets.append(Target(name="other", url="http://server", model="other"))
+        started = set()
+
+        async def probe(target, config):
+            started.add(target.name)
+            for _ in range(10):
+                if len(started) == 2:
+                    break
+                await asyncio.sleep(0)
+            assert len(started) == 2
+            return {"value": 4096, "source": "test", "collected_at": "now"} if target.name == "local" else None
+
+        monkeypatch.setattr(deployment, "probe_context_window", probe)
+        assert await deployment.probe_context_windows(config) == {
+            "local": {"value": 4096, "source": "test", "collected_at": "now"}}
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("discovery", ["none", "vllm"])
-async def test_snapshot_preserves_conflicts_and_fresh_readings(monkeypatch, discovery):
-    config = configuration(discovery)
-    config.targets[0].deployment.serving["context_limit"] = 8192
-    config._preflight_context_windows = {"local": {"value": 2048, "source": "test", "collected_at": "2026-11-25T00:00:00Z"}}
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=(
-            {"version": "test"} if request.url.path == "/version" else
-            {"data": [{"id": "test-model", "max_model_len": 4096}]})))))
-    result = await deployment.snapshot(config.targets[0], config, time.monotonic()+5, asyncio.Event())
-    fact = result["fields"]["serving.context_limit"]
-    assert fact["status"] == "conflicting"
-    assert fact["reported"]["value"] == (2048 if discovery == "none" else 4096)
-    assert fact["reported"]["provenance"] == ("preflight test" if discovery == "none" else "runtime-reported")
-    if discovery == "none":
-        assert fact["reported"]["collected_at"] == "2026-11-25T00:00:00Z"
+def test_snapshot_preserves_conflicts_and_fresh_readings(monkeypatch, discovery):
+    async def scenario():
+        config = configuration(discovery)
+        config.targets[0].deployment.serving["context_limit"] = 8192
+        config._preflight_context_windows = {"local": {"value": 2048, "source": "test", "collected_at": "2026-11-25T00:00:00Z"}}
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=(
+                {"version": "test"} if request.url.path == "/version" else
+                {"data": [{"id": "test-model", "max_model_len": 4096}]})))))
+        result = await deployment.snapshot(config.targets[0], config, clock.monotonic()+5, asyncio.Event())
+        fact = result["fields"]["serving.context_limit"]
+        assert fact["status"] == "conflicting"
+        assert fact["reported"]["value"] == (2048 if discovery == "none" else 4096)
+        assert fact["reported"]["provenance"] == ("preflight test" if discovery == "none" else "runtime-reported")
+        if discovery == "none":
+            assert fact["reported"]["collected_at"] == "2026-11-25T00:00:00Z"
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_plan_known_windows_conflict_and_target_specific_unknowns():
@@ -257,24 +282,27 @@ async def test_web_context_cache_drops_oldest_after_64(tmp_path, monkeypatch):
             assert ("local" in plan["context_windows"]) == present
 
 
-async def test_connection_probe_deadline_preserves_success(monkeypatch):
-    from giraffe import preflight
+def test_connection_probe_deadline_preserves_success(monkeypatch):
+    async def scenario():
+        from giraffe import preflight
 
-    original_timeout = asyncio.timeout
+        original_timeout = asyncio.timeout
 
-    async def connected(target, config):
-        return {"status": "connected", "model": target.model}
+        async def connected(target, config):
+            return {"status": "connected", "model": target.model}
 
-    async def slow_probe(target, config, timeout, *, detail=False):
-        assert 0 < timeout <= .05
-        await asyncio.sleep(1)
+        async def slow_probe(target, config, timeout, *, detail=False):
+            assert 0 < timeout <= .05
+            await asyncio.sleep(1)
 
-    monkeypatch.setattr(preflight, "check_target", connected)
-    monkeypatch.setattr(deployment, "probe_context_window", slow_probe)
-    monkeypatch.setattr(asyncio, "timeout", lambda seconds: original_timeout(.05))
-    result = await preflight.check_connection(preflight.ConnectionTest(url="http://server", model="test-model"))
-    assert result == {"status": "connected", "model": "test-model", "context_window": None,
-                      "context_window_reason": "unavailable"}
+        monkeypatch.setattr(preflight, "check_target", connected)
+        monkeypatch.setattr(deployment, "probe_context_window", slow_probe)
+        monkeypatch.setattr(asyncio, "timeout", lambda seconds: original_timeout(.05))
+        result = await preflight.check_connection(preflight.ConnectionTest(url="http://server", model="test-model"))
+        assert result == {"status": "connected", "model": "test-model", "context_window": None,
+                          "context_window_reason": "unavailable"}
+
+    run_virtual(monkeypatch, scenario())
 
 
 async def test_web_cache_handles_invalid_models_url(tmp_path, monkeypatch):
@@ -296,35 +324,41 @@ async def test_web_cache_handles_invalid_models_url(tmp_path, monkeypatch):
         assert response.status_code == 200 and response.json()["request_plan"]["context_windows"] == {}
 
 
-async def test_probe_uses_first_valid_duplicate_and_skips_ollama_nondicts(monkeypatch):
-    config = configuration("ollama")
+def test_probe_uses_first_valid_duplicate_and_skips_ollama_nondicts(monkeypatch):
+    async def scenario():
+        config = configuration("ollama")
 
-    def respond(request):
-        return httpx.Response(200, json=(
-            {"models": [None, "test-model", {"name": "other", "context_length": 4096}]}
-            if request.url.path == "/api/ps" else
-            {"data": [{"id": "test-model", "max_model_len": True},
-                      {"id": "test-model", "max_model_len": 0},
-                      {"id": "test-model", "max_model_len": 4096},
-                      {"id": "test-model", "max_model_len": 8192}]}))
+        def respond(request):
+            return httpx.Response(200, json=(
+                {"models": [None, "test-model", {"name": "other", "context_length": 4096}]}
+                if request.url.path == "/api/ps" else
+                {"data": [{"id": "test-model", "max_model_len": True},
+                          {"id": "test-model", "max_model_len": 0},
+                          {"id": "test-model", "max_model_len": 4096},
+                          {"id": "test-model", "max_model_len": 8192}]}))
 
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond)))
-    assert (await deployment.probe_context_window(config.targets[0], config))["value"] == 4096
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)))
+        assert (await deployment.probe_context_window(config.targets[0], config))["value"] == 4096
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_probe_batch_survives_target_exception(monkeypatch):
-    config = configuration()
-    config.targets.append(Target(name="broken", url="http://broken", model="test"))
+def test_probe_batch_survives_target_exception(monkeypatch):
+    async def scenario():
+        config = configuration()
+        config.targets.append(Target(name="broken", url="http://broken", model="test"))
 
-    async def probe(target, config):
-        if target.name == "broken":
-            raise httpx.InvalidURL("private query credentials")
-        return {"value": 4096, "source": "test", "collected_at": "now"}
+        async def probe(target, config):
+            if target.name == "broken":
+                raise httpx.InvalidURL("private query credentials")
+            return {"value": 4096, "source": "test", "collected_at": "now"}
 
-    monkeypatch.setattr(deployment, "probe_context_window", probe)
-    assert await deployment.probe_context_windows(config) == {
-        "local": {"value": 4096, "source": "test", "collected_at": "now"}}
+        monkeypatch.setattr(deployment, "probe_context_window", probe)
+        assert await deployment.probe_context_windows(config) == {
+            "local": {"value": 4096, "source": "test", "collected_at": "now"}}
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_plan_defaults_to_preflight_windows():
@@ -334,14 +368,17 @@ def test_plan_defaults_to_preflight_windows():
     assert request_plan(config, context_windows={})["context_windows"] == {}
 
 
-async def test_stopped_snapshot_still_uses_preflight_window():
-    config = configuration("vllm")
-    config._preflight_context_windows = {"local": {"value": 4096, "source": "test", "collected_at": "now"}}
-    stop = asyncio.Event()
-    stop.set()
-    result = await deployment.snapshot(config.targets[0], config, time.monotonic()+5, stop)
-    assert {"status": "run_stopped"} in result["discovery"]
-    assert result["fields"]["serving.context_limit"]["reported"]["value"] == 4096
+def test_stopped_snapshot_still_uses_preflight_window(monkeypatch):
+    async def scenario():
+        config = configuration("vllm")
+        config._preflight_context_windows = {"local": {"value": 4096, "source": "test", "collected_at": "now"}}
+        stop = asyncio.Event()
+        stop.set()
+        result = await deployment.snapshot(config.targets[0], config, clock.monotonic()+5, stop)
+        assert {"status": "run_stopped"} in result["discovery"]
+        assert result["fields"]["serving.context_limit"]["reported"]["value"] == 4096
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("age,live,discovery,expected", [
@@ -420,51 +457,60 @@ async def test_failed_reconnect_keeps_cached_window(tmp_path, monkeypatch, failu
 
 
 @pytest.mark.parametrize("error", [httpx.InvalidURL, httpx.ReadTimeout])
-async def test_probe_unavailable_reason_and_logs_do_not_leak(monkeypatch, caplog, error):
-    config = configuration()
+def test_probe_unavailable_reason_and_logs_do_not_leak(monkeypatch, caplog, error):
+    async def scenario():
+        config = configuration()
 
-    def fail(*args):
-        raise error("https://server?api_key=private-query")
+        def fail(*args):
+            raise error("https://server?api_key=private-query")
 
-    monkeypatch.setattr(deployment, "_discovery_client", fail)
-    with caplog.at_level("DEBUG", logger="giraffe.deployment"):
-        assert await deployment.probe_context_window(config.targets[0], config) is None
-        assert await deployment.probe_context_window(config.targets[0], config, detail=True) == (None, "unavailable")
-    assert "private-query" not in caplog.text and error.__name__ in caplog.text
-    assert all(record.exc_info is None for record in caplog.records)
+        monkeypatch.setattr(deployment, "_discovery_client", fail)
+        with caplog.at_level("DEBUG", logger="giraffe.deployment"):
+            assert await deployment.probe_context_window(config.targets[0], config) is None
+            assert await deployment.probe_context_window(config.targets[0], config, detail=True) == (None, "unavailable")
+        assert "private-query" not in caplog.text and error.__name__ in caplog.text
+        assert all(record.exc_info is None for record in caplog.records)
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_probe_successful_models_without_window_reports_no_window(monkeypatch):
-    config = configuration()
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": [{"id": "test-model"}]}))))
-    assert await deployment.probe_context_window(config.targets[0], config, detail=True) == (None, "no_window")
+def test_probe_successful_models_without_window_reports_no_window(monkeypatch):
+    async def scenario():
+        config = configuration()
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": [{"id": "test-model"}]}))))
+        assert await deployment.probe_context_window(config.targets[0], config, detail=True) == (None, "no_window")
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("slow", [False, True])
-async def test_vllm_snapshot_path_relative_models_and_timeout_keep_version(monkeypatch, slow):
-    config = configuration("vllm", metrics_timeout_seconds=.2)
-    seen = []
+def test_vllm_snapshot_path_relative_models_and_timeout_keep_version(monkeypatch, slow):
+    async def scenario():
+        config = configuration("vllm", metrics_timeout_seconds=.2)
+        seen = []
 
-    async def respond(request):
-        seen.append(request.url.path)
-        if request.url.path == "/version":
-            return httpx.Response(200, json={"version": "test-version"})
-        assert request.url.path == "/proxy/v1/models"
-        if slow:
-            await asyncio.sleep(1)
-        return httpx.Response(200, json={"data": [{"id": "test-model", "max_model_len": 4096}]})
+        async def respond(request):
+            seen.append(request.url.path)
+            if request.url.path == "/version":
+                return httpx.Response(200, json={"version": "test-version"})
+            assert request.url.path == "/proxy/v1/models"
+            if slow:
+                await asyncio.sleep(1)
+            return httpx.Response(200, json={"data": [{"id": "test-model", "max_model_len": 4096}]})
 
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond)))
-    result = await deployment.snapshot(config.targets[0], config, time.monotonic()+5, asyncio.Event())
-    assert seen == ["/version", "/proxy/v1/models"]
-    assert result["fields"]["runtime.version"]["reported"]["value"] == "test-version"
-    assert result["discovery"] == [
-        {"status": "available", "source": "vllm /version"},
-        {"status": "unavailable" if slow else "available", "source": "vllm /v1/models"},
-    ]
-    assert ("serving.context_limit" in result["fields"]) == (not slow)
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)))
+        result = await deployment.snapshot(config.targets[0], config, clock.monotonic()+5, asyncio.Event())
+        assert seen == ["/version", "/proxy/v1/models"]
+        assert result["fields"]["runtime.version"]["reported"]["value"] == "test-version"
+        assert result["discovery"] == [
+            {"status": "available", "source": "vllm /version"},
+            {"status": "unavailable" if slow else "available", "source": "vllm /v1/models"},
+        ]
+        assert ("serving.context_limit" in result["fields"]) == (not slow)
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_exceeded_warnings_only_cover_scheduled_shapes_once():
@@ -501,32 +547,38 @@ def test_exceeded_threshold_uses_input_plus_output_without_overhead():
                               "Giraffe will block those Load test points instead of sending them.")
 
 
-async def test_connect_reuses_discovered_context_without_second_get(monkeypatch):
-    from giraffe.preflight import ConnectionTest, check_connection
-    from tests.test_connection import answer, endpoint
+def test_connect_reuses_discovered_context_without_second_get(monkeypatch):
+    async def scenario():
+        from giraffe.preflight import ConnectionTest, check_connection
+        from tests.test_connection import answer, endpoint
 
-    requests, _ = endpoint(monkeypatch, lambda request: httpx.Response(200, json=(
-        {"data": [{"id": "test-model", "max_model_len": False},
-                  {"id": "test-model", "max_model_len": 4096, "root": "/private/model"}]}
-        if request.method == "GET" else answer())))
-    result = await check_connection(ConnectionTest(url="http://server/v1"))
-    assert result["context_window"]["value"] == 4096
-    assert result["context_window"]["source"] == "/v1/models max_model_len"
-    assert result["context_window_reason"] is None
-    assert [request.method for request in requests] == ["GET", "POST"]
-    assert "/private/model" not in json.dumps(result)
+        requests, _ = endpoint(monkeypatch, lambda request: httpx.Response(200, json=(
+            {"data": [{"id": "test-model", "max_model_len": False},
+                      {"id": "test-model", "max_model_len": 4096, "root": "/private/model"}]}
+            if request.method == "GET" else answer())))
+        result = await check_connection(ConnectionTest(url="http://server/v1"))
+        assert result["context_window"]["value"] == 4096
+        assert result["context_window"]["source"] == "/v1/models max_model_len"
+        assert result["context_window_reason"] is None
+        assert [request.method for request in requests] == ["GET", "POST"]
+        assert "/private/model" not in json.dumps(result)
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_snapshot_config_namespace_without_private_attribute(monkeypatch):
-    from types import SimpleNamespace
+def test_snapshot_config_namespace_without_private_attribute(monkeypatch):
+    async def scenario():
+        from types import SimpleNamespace
 
-    config = configuration("vllm")
-    namespace = SimpleNamespace(**config.__dict__)
-    monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=(
-            {"version": "test"} if request.url.path == "/version" else {"data": []})))))
-    result = await deployment.snapshot(config.targets[0], namespace, time.monotonic()+5, asyncio.Event())
-    assert result["fields"]["runtime.version"]["reported"]["value"] == "test"
+        config = configuration("vllm")
+        namespace = SimpleNamespace(**config.__dict__)
+        monkeypatch.setattr(deployment, "_discovery_client", lambda *a: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=(
+                {"version": "test"} if request.url.path == "/version" else {"data": []})))))
+        result = await deployment.snapshot(config.targets[0], namespace, clock.monotonic()+5, asyncio.Event())
+        assert result["fields"]["runtime.version"]["reported"]["value"] == "test"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('value,article', [
@@ -610,28 +662,31 @@ async def test_context_fit_apis_and_start_accept_saved_limit(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('reported', [None, 8192])
-async def test_load_runtime_context_fit_blocks_before_any_send(local_tokenizer, reported):
-    from giraffe.load_test import execute, result
-    from giraffe.runner import _Run
-    from tests.test_load_test_phase_a import Client
+def test_load_runtime_context_fit_blocks_before_any_send(monkeypatch, local_tokenizer, reported):
+    async def scenario():
+        from giraffe.load_test import execute, result
+        from giraffe.runner import _Run
+        from tests.test_load_test_phase_a import Client
 
-    config = RunConfig.model_validate(context_fit_values())
-    if reported:
-        config._preflight_context_windows = {'local': {'value': reported, 'source': 'test', 'collected_at': 'now'}}
-    target = config.targets[0]
-    run, client = _Run(config, None, None), Client()
-    run.observations['local']['deployment'] = await deployment.snapshot(
-        target, config, time.monotonic() + 1, asyncio.Event())
-    observation = await execute(run, target, client)
-    assert observation['context_windows']['local'] == (reported or 4096)
-    point, = observation['points']
-    if reported:
-        assert 'blocked' not in point
-        assert client.started
-    else:
-        assert not client.specs
-        assert '4096' in point['blocked']
-        assert result(run, target).metrics['points'][0]['reason_code'] == 'context_exceeded'
+        config = RunConfig.model_validate(context_fit_values())
+        if reported:
+            config._preflight_context_windows = {'local': {'value': reported, 'source': 'test', 'collected_at': 'now'}}
+        target = config.targets[0]
+        run, client = _Run(config, None, None), Client()
+        run.observations['local']['deployment'] = await deployment.snapshot(
+            target, config, clock.monotonic() + 1, asyncio.Event())
+        observation = await execute(run, target, client)
+        assert observation['context_windows']['local'] == (reported or 4096)
+        point, = observation['points']
+        if reported:
+            assert 'blocked' not in point
+            assert client.started
+        else:
+            assert not client.specs
+            assert '4096' in point['blocked']
+            assert result(run, target).metrics['points'][0]['reason_code'] == 'context_exceeded'
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('engine,path,body', [
@@ -684,71 +739,77 @@ async def test_connect_engine_window_reaches_preview_before_start(tmp_path, monk
             assert plan['context_windows'] == {}
 
 
-async def test_discovered_engine_probe_deadline_preserves_success_and_unavailable_reason(monkeypatch):
-    from giraffe import preflight
+def test_discovered_engine_probe_deadline_preserves_success_and_unavailable_reason(monkeypatch):
+    async def scenario():
+        from giraffe import preflight
 
-    original_timeout = asyncio.timeout
+        original_timeout = asyncio.timeout
 
-    async def discovered(*args, **kwargs):
-        return {'models': ['test-model'], 'context_windows': {}}
+        async def discovered(*args, **kwargs):
+            return {'models': ['test-model'], 'context_windows': {}}
 
-    async def connected(target, config):
-        return {'status': 'connected', 'model': target.model}
+        async def connected(target, config):
+            return {'status': 'connected', 'model': target.model}
 
-    async def slow_probe(target, config, timeout, *, detail=False):
-        assert target.deployment.discovery == 'ollama'
-        assert 0 < timeout <= .05
-        await asyncio.sleep(1)
+        async def slow_probe(target, config, timeout, *, detail=False):
+            assert target.deployment.discovery == 'ollama'
+            assert 0 < timeout <= .05
+            await asyncio.sleep(1)
 
-    monkeypatch.setattr(preflight, 'discover_models', discovered)
-    monkeypatch.setattr(preflight, 'check_target', connected)
-    monkeypatch.setattr(deployment, 'probe_context_window', slow_probe)
-    monkeypatch.setattr(asyncio, 'timeout', lambda seconds: original_timeout(.05))
-    result = await preflight.check_connection(preflight.ConnectionTest(
-        url='http://server', deployment={'discovery': 'ollama'}))
-    assert result == {'status': 'connected', 'model': 'test-model', 'context_window': None,
-                      'context_window_reason': 'unavailable'}
+        monkeypatch.setattr(preflight, 'discover_models', discovered)
+        monkeypatch.setattr(preflight, 'check_target', connected)
+        monkeypatch.setattr(deployment, 'probe_context_window', slow_probe)
+        monkeypatch.setattr(asyncio, 'timeout', lambda seconds: original_timeout(.05))
+        result = await preflight.check_connection(preflight.ConnectionTest(
+            url='http://server', deployment={'discovery': 'ollama'}))
+        assert result == {'status': 'connected', 'model': 'test-model', 'context_window': None,
+                          'context_window_reason': 'unavailable'}
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('reported,matched', [
     ('m:latest', True), ('m', True), ('library/m:latest', True), ('m:7b', False),
 ])
 @pytest.mark.parametrize('phase', ['connect', 'runtime'])
-async def test_ollama_context_matches_normalized_names(monkeypatch, reported, matched, phase):
-    from giraffe.preflight import ConnectionTest, check_connection
-    from tests.test_connection import answer, endpoint
+def test_ollama_context_matches_normalized_names(monkeypatch, reported, matched, phase):
+    async def scenario():
+        from giraffe.preflight import ConnectionTest, check_connection
+        from tests.test_connection import answer, endpoint
 
-    def respond(request):
-        if request.method == 'POST':
-            return httpx.Response(200, json=answer())
-        if request.url.path == '/api/ps':
-            return httpx.Response(200, json={'models': [
-                {'model': None, 'context_length': 1},
-                {'model': 42, 'context_length': 1},
-                {'model': 'invalid model!', 'context_length': 1},
-                {'name': reported, 'context_length': 4096},
-                {'model': 'also invalid!', 'context_length': 1}]})
-        assert request.url.path == '/v1/models'
-        return httpx.Response(200, json={'data': [{'id': 'm'}]})
+        def respond(request):
+            if request.method == 'POST':
+                return httpx.Response(200, json=answer())
+            if request.url.path == '/api/ps':
+                return httpx.Response(200, json={'models': [
+                    {'model': None, 'context_length': 1},
+                    {'model': 42, 'context_length': 1},
+                    {'model': 'invalid model!', 'context_length': 1},
+                    {'name': reported, 'context_length': 4096},
+                    {'model': 'also invalid!', 'context_length': 1}]})
+            assert request.url.path == '/v1/models'
+            return httpx.Response(200, json={'data': [{'id': 'm'}]})
 
-    requests, _ = endpoint(monkeypatch, respond)
-    config = RunConfig(targets=[{'name': 'local', 'url': 'http://server/v1', 'model': 'm',
-                                'deployment': {'discovery': 'ollama'}}], checks=['load'])
-    if phase == 'connect':
-        result = await check_connection(ConnectionTest(url='http://server/v1',
-                                                       deployment={'discovery': 'ollama'}))
-        window = result['context_window']
-        assert result['status'] == 'connected'
-        assert [(r.method, r.url.path) for r in requests[:3]] == [
-            ('GET', '/v1/models'), ('POST', '/v1/chat/completions'), ('GET', '/api/ps')]
-    else:
-        windows = await deployment.probe_context_windows(config)
-        window = windows.get('local')
-        assert requests[0].url.path == '/api/ps'
-    if matched:
-        assert window['value'] == 4096
-        assert window['source'] == 'ollama /api/ps'
-        observation = {'deployment': {'fields': {'serving.context_limit': {'reported': window}}}}
-        assert concurrent_load.context_window(config.targets[0], observation)[0] == 4096
-    else:
-        assert window is None
+        requests, _ = endpoint(monkeypatch, respond)
+        config = RunConfig(targets=[{'name': 'local', 'url': 'http://server/v1', 'model': 'm',
+                                    'deployment': {'discovery': 'ollama'}}], checks=['load'])
+        if phase == 'connect':
+            result = await check_connection(ConnectionTest(url='http://server/v1',
+                                                           deployment={'discovery': 'ollama'}))
+            window = result['context_window']
+            assert result['status'] == 'connected'
+            assert [(r.method, r.url.path) for r in requests[:3]] == [
+                ('GET', '/v1/models'), ('POST', '/v1/chat/completions'), ('GET', '/api/ps')]
+        else:
+            windows = await deployment.probe_context_windows(config)
+            window = windows.get('local')
+            assert requests[0].url.path == '/api/ps'
+        if matched:
+            assert window['value'] == 4096
+            assert window['source'] == 'ollama /api/ps'
+            observation = {'deployment': {'fields': {'serving.context_limit': {'reported': window}}}}
+            assert concurrent_load.context_window(config.targets[0], observation)[0] == 4096
+        else:
+            assert window is None
+
+    run_virtual(monkeypatch, scenario())
