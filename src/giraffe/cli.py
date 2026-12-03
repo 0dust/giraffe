@@ -101,10 +101,6 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
     """Load (or recover) a run's report for rendering. A failed .web.json update is
     appended to ``deferred`` rather than raised, so the caller still renders and prints
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
-    from giraffe.storage import RECOVERY_DESTINATION_GUIDANCE, report_conflicts
-
-    if path.is_dir() and report_conflicts(path):
-        raise ValueError(RECOVERY_DESTINATION_GUIDANCE)
     try:
         report = load_report(path)
     except ValueError as error:
@@ -888,6 +884,7 @@ def _main(argv: list[str] | None = None) -> int:
             return exit_code
         if args.command == "baseline":
             source = report_file(args.report)
+            report = load_report(source)  # refuses another run's report in a run folder
             if args.name is not None:
                 from giraffe.baselines import save_named_baseline
 
@@ -900,7 +897,6 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 from giraffe.reporting import save_baseline_report
 
-                report = load_report(source)
                 try:
                     save_baseline_report(source, args.destination, replace=args.replace, report=report, portable=True)
                 except FileExistsError:

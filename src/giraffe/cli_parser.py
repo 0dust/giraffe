@@ -19,7 +19,8 @@ from pydantic import ValidationError
 
 from giraffe import __version__, states
 from giraffe.models import CHECK_NAMES, RunConfig, RunReport
-from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
+from giraffe.storage import (DEFAULT_LIMITS, RECOVERY_DESTINATION_GUIDANCE, NotRegularFileError, open_run_file,
+                             parse_size, read_metadata, report_conflicts)
 
 
 class UsageError(SystemExit):
@@ -338,6 +339,10 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
 
 def load_report(path: Path, *, follow_symlinks: bool = True) -> RunReport:
     source = path / "report.json" if path.is_dir() else path
+    # A run folder's report.json that does not own the folder's journal is another run's
+    # report: every CLI loader refuses it (the web answers 404).
+    if source.name == "report.json" and report_conflicts(source.parent):
+        raise ValueError(RECOVERY_DESTINATION_GUIDANCE)
     try:
         # A report file the user names may be a link; it is still never a FIFO or directory.
         with os.fdopen(open_run_file(source, follow_symlinks=follow_symlinks), encoding="utf-8") as stream:
@@ -385,6 +390,8 @@ def saved_run_configuration(path: Path, *, opened: dict[str, Path] | None = None
         try:
             config = load_report(report_path).manifest.get("config")
         except (ValidationError, ValueError) as error:
+            if str(error) == RECOVERY_DESTINATION_GUIDANCE:
+                raise
             raise ValueError(f"Saved report is unreadable: {report_path.resolve()} ({error.__class__.__name__})") from None
     else:
         # A run that stopped before its report was saved still recorded its configuration.

@@ -202,3 +202,48 @@ def test_header_fsync_failure_keeps_the_report_owner(tmp_path, monkeypatch):
     assert value.journal_id == storage.journal_id(directory)
     reporting.write_report(value, directory, preserve_evidence=True)
     assert storage.report_ownership(directory) == storage.REPORT_OWNS
+
+
+@pytest.mark.parametrize("command", [
+    ["export", "{run}"], ["inspect", "{run}"], ["report", "{run}"],
+    ["baseline", "save", "{run}", "--name", "other", "--runs-dir", "{root}"],
+    ["compare", "{run}", "--baseline", "{run}"], ["run", "--from", "{run}", "--output", "{root}/out"],
+], ids=["export", "inspect", "report", "baseline-save", "compare", "from"])
+def test_every_cli_run_loader_refuses_another_runs_report(tmp_path, capsys, command):
+    build(tmp_path / "saved", "other", "same", "saved")
+    capsys.readouterr()
+    code = main([part.format(run=tmp_path / "saved", root=tmp_path) for part in command])
+    output = capsys.readouterr()
+    assert code not in (0, None)
+    assert storage.RECOVERY_DESTINATION_GUIDANCE in output.out + output.err
+    assert not (tmp_path / ".baselines").exists() or not any((tmp_path / ".baselines").rglob("*.json"))
+
+
+def test_unreadable_report_with_recorded_identity_is_unknown(tmp_path, monkeypatch):
+    import os
+
+    directory = tmp_path / "saved"
+    value = journaled(directory)
+    reporting.write_report(value, directory, preserve_evidence=True)
+    storage.update_metadata(directory, {"id": directory.name, "state": states.RUN_COMPLETED})
+    facts = storage.report_facts(directory / "report.json")
+    storage.update_metadata(directory, {"report_identity": storage.validated_report_identity(
+        directory / "report.json", facts)})
+    meta = storage.read_metadata(directory)
+    assert storage.report_ownership(directory, meta=meta) == storage.REPORT_OWNS
+
+    def eio(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    real_open = os.open
+
+    def flaky(path, flags, *args, **kwargs):
+        if os.path.basename(str(path)) == "report.json" and not flags & (os.O_WRONLY | os.O_RDWR):
+            raise OSError(errno.EIO, "Input/output error")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "_report_fields", eio)
+    storage.report_facts.cache_clear()
+    monkeypatch.setattr(os, "open", flaky)
+    assert storage.report_ownership(directory, meta=meta) == storage.REPORT_UNKNOWN
+    assert storage.run_recovery(directory, meta)["state"] != states.RECOVERY_GIVEN_UP

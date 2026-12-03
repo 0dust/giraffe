@@ -1602,9 +1602,10 @@ def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict |
     directory = Path(directory)
     path = directory / "report.json"
     recorded = (meta or {}).get("report_identity") if report is _MISSING else None
-    if isinstance(recorded, list) and recorded == report_identity(path):
-        owner = _fields(path).get("journal_id")  # unchanged since validated: read only its prefix
-    else:
+    fields = _fields(path) if isinstance(recorded, list) and recorded == report_identity(path) else {}
+    if "run_id" in fields:
+        owner = fields.get("journal_id")  # unchanged since validated: read only its prefix
+    else:  # no identity, or its prefix could not be read now: parse (unreadable -> unknown)
         if report is _MISSING:
             try:
                 report = report_facts(path)
