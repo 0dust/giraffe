@@ -79,6 +79,14 @@ async def test_markerless_failure_keeps_the_earlier_report_out_of_all_run_views(
         assert "Move the existing report.json" in detail["error"]
         for route in ("performance", "report.json", "report.html"):
             assert (await client.get(prefix + "/" + route)).status_code == 404
+        storage.set_kept(directory, False)
+        released = (await client.get(prefix)).json()
+        assert released["state"] == states.RUN_ERROR and released["terminal"]
+        assert released["recovery"]["state"] == states.RECOVERY_NONE
+        storage.update_metadata(directory, {"heartbeat_at": web._now()})
+        live_owner = (await client.get(prefix)).json()
+        assert live_owner["state"] == states.RUN_RUNNING and not live_owner["terminal"]
+        assert live_owner["report"] is None
 
 
 @pytest.mark.parametrize("isolated", [False, True])

@@ -25,7 +25,7 @@ from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.storage import (NO_RECOVERY, RECOVERY_DESTINATION_GUIDANCE, run_recovery as storage_run_recovery,
                              ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
-                             report_facts, recovery_destination_occupied, run_size)
+                             report_facts, recovery_destination_occupied, run_alive, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
 COMPACT_REQUEST_FIELDS = frozenset({
@@ -277,15 +277,13 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             unsupported = isinstance(exc, HTTPException) and exc.status_code == 410
             error = exc.detail if unsupported else "Saved report is unreadable."
             meta = {**meta, "state": states.RUN_ERROR, "error": error}
-    # State and recovery use the same snapshot, even if final status could not be saved.
-    recovery_object = (dict(NO_RECOVERY) if directory is None or not journal_present else
-                       recovery(directory, recovery_meta,
-                                report_available=True if report_content and not listing
-                                and (persisted is not None or unsupported) else None))
-    if conflict and summary is None and recovery_object["state"] == states.RECOVERY_GIVEN_UP:
-        meta = {**meta, "state": states.RUN_ERROR, "error": meta.get("error") or RECOVERY_DESTINATION_GUIDANCE}
     snapshot = snapshot or {}
     live = snapshot if snapshot.get("id") == identifier else {}
+    if conflict and summary is None and not live:
+        running = (recovery_meta.get("state") in states.RUN_IN_PROGRESS_STATES
+                   and run_alive(directory, recovery_meta))
+        if not running:
+            meta = {**meta, "state": states.RUN_ERROR, "error": meta.get("error") or RECOVERY_DESTINATION_GUIDANCE}
     state = live.get("state", meta.get("state", states.RUN_COMPLETED))
     control = live.get("scale_down_control", meta.get("scale_down_control"))
     if control is None and not live and not listing and directory is not None:
@@ -340,6 +338,11 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                   next((value for value in sources if value is not None), None))
     if counts is not None:
         progress = {**progress, "request_counts": counts_for_state(state, counts)}
+    # Recovery comes from the same metadata snapshot as the run state.
+    recovery_object = (dict(NO_RECOVERY) if directory is None or not journal_present else
+                       recovery(directory, recovery_meta,
+                                report_available=True if report_content and not listing
+                                and (persisted is not None or unsupported) else None))
     detail = {"id": identifier, "state": state,
             **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                if journal_after is not None else {}),
