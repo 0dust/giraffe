@@ -1252,6 +1252,44 @@ async def test_post_publish_metadata_matches_the_report_on_disk(tmp_path, monkey
         assert meta["run_id"] == "replacement-run", meta
 
 
+def test_saved_failure_summary_protects_evidence_when_the_final_status_write_failed(tmp_path, monkeypatch):
+    """The summary was saved but the report_unsaved status was not: the summary still protects."""
+    from giraffe import reporting
+    from giraffe.evidence import EvidenceWriter
+    from tests.test_report_write_failures import tiny_report
+
+    directory = tmp_path / "saved"
+    older = tiny_report()
+    older.run_id = "old"
+    report_path = reporting.write_report(older, directory)
+    original = report_path.read_bytes()
+    write_metadata(directory, {"id": directory.name, "state": states.RUN_RUNNING, "owner_host": "other-host",
+                               "heartbeat_at": "2000-01-01T00:00:00Z"})
+    failed = tiny_report()
+    failed.run_id = "new"
+    failed.requests[0].id = "new-answer"
+    writer = EvidenceWriter(directory, failed.manifest, started_at=failed.started_at)
+    writer.record_finished(failed.requests[0])
+    writer.close()
+    replace = Path.replace
+
+    def no_space(path, target):
+        if target == report_path:
+            raise OSError(errno.ENOSPC, "full")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", no_space)
+        with pytest.raises(reporting.ReportWriteError) as error:
+            reporting.write_report(failed, directory)
+        reporting.save_failure_summary(failed, directory, error.value)
+    meta = storage.read_metadata(directory)
+    assert meta.get("error_kind") is None  # the final status write never happened
+    assert not storage.cleanup_plan(tmp_path, keep_latest=0)["candidates"]
+    assert storage.run_recovery(directory, meta)["state"] == "given_up"
+    assert report_path.read_bytes() == original
+
+
 @pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 @pytest.mark.parametrize("recover_with,missing,foreign_schema", [
     ("cli", None, False), ("cli", "metadata", False), ("sweep", "summary", False), ("sweep", "summary", True),
