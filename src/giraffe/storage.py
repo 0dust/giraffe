@@ -777,16 +777,21 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
         if owned and isinstance(report, ReportFacts) and (published or meta.get("report_identity")):
             identity = validated_report_identity(path, report)
             if identity and meta.get("report_identity") != identity:
-                changes.update(report_identity=identity, run_id=report.run_id)
+                changes["report_identity"] = identity
+                if meta.get("run_id") != report.run_id:
+                    changes["run_id"] = report.run_id
         summary = directory / "summary.json"
         needs_write = owned and bool(changes or remove)
+        needs_repair = owned and bool(remove or changes.keys() - {"report_identity"})
         settled = meta if owned else None
-        if not needs_write and not (report is not None and summary.exists()):
-            return settled
         try:
-            # Optional cleanup can wait for a later reconciliation if the folder
-            # is busy or read-only. A required metadata repair must still succeed.
-            with run_folder_lock(directory, blocking=needs_write):
+            if not needs_write:
+                if report is None:
+                    return settled
+                summary.lstat()  # Inspect the optional cleanup entry without following symlinks.
+            # Identity refresh and summary cleanup can wait if the folder is busy
+            # or read-only. Lifecycle, run ID, and stop-field repairs must succeed.
+            with run_folder_lock(directory, blocking=needs_repair):
                 if report_facts(path) is not report:
                     continue
                 if report is not None:
@@ -801,7 +806,7 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
         except OSError as error:
             if isinstance(error, (FileNotFoundError, NotADirectoryError)) and not directory.is_dir():
                 return None
-            if needs_write:
+            if needs_repair:
                 raise
             return settled
     return None
