@@ -74,13 +74,13 @@ def _storage_limits(args: argparse.Namespace) -> dict:
     return {name: getattr(args, name) for name in DEFAULT_LIMITS}
 
 
-def _reconcile(path: Path, report: RunReport | None = None, **options) -> None:
+def _reconcile(path: Path, **options) -> None:
     """Commit the metadata the files on disk imply; OSError propagates (exit 4)."""
     if path.is_dir():
         from giraffe.storage import reconcile_run_metadata
 
         try:
-            reconcile_run_metadata(path, report, **options)
+            reconcile_run_metadata(path, **options)
         except OSError as error:
             # One clear line naming the file, whichever render path failed.
             clear = OSError(f"Could not update run metadata {path / '.web.json'}: "
@@ -123,7 +123,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 except FileNotFoundError:
                     pass
                 else:
-                    _defer(deferred, _reconcile, path, report)
+                    _defer(deferred, _reconcile, path)
                     return report
                 try:
                     _reconcile(path)  # e.g. a summary.json run left running (R-e)
@@ -147,7 +147,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
             alive = run_alive(path, meta)
         if alive:
             raise ValueError("Run may still be running; wait until its writer stops before recovering evidence") from None
-        from giraffe.storage import publish_recovered_report
+        from giraffe.storage import publish_recovered_report, run_folder_lock
 
         try:
             recovered = recover_evidence(path, meta)
@@ -158,22 +158,21 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 report = load_report(path)  # e.g. the web sweep recovered it meanwhile
             except FileNotFoundError:
                 raise error from None
-            _defer(deferred, _reconcile, path, report)
+            _defer(deferred, _reconcile, path)
             return report
         # The single recovery publisher (C1): under the run's lock it backs off when a
         # valid report.json was published (by the web sweep) after the journal read.
-        if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
-            report = load_report(path)
-            _defer(deferred, _reconcile, path, report)
-            return report
-        # Reconciliation removes the superseded summary.json and derives the state and
-        # stop fields from the rebuilt report in one compare-and-set write.
-        _defer(deferred, _reconcile, path, recovered, alive=False)
+        with run_folder_lock(path):
+            if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
+                report = load_report(path)
+                _defer(deferred, _reconcile, path)
+                return report
+            _defer(deferred, _reconcile, path, alive=False, published=True)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
         recovered._recovered_now = True
         return recovered
-    _defer(deferred, _reconcile, path, report)
+    _defer(deferred, _reconcile, path)
     return report
 
 
@@ -823,7 +822,7 @@ def _main(argv: list[str] | None = None) -> int:
                 elif args.html:
                     print(f"HTML: {html_path.resolve()}")  # written, even if the metadata update fails
                     if not deferred:
-                        _defer(deferred, _reconcile, args.run_dir, report)  # clears its warning (F11)
+                        _defer(deferred, _reconcile, args.run_dir)  # clears its warning (F11)
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
             if html_path is None and args.run_dir.is_dir():

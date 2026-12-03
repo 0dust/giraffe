@@ -293,6 +293,7 @@ Run detail, history, events, `/api/storage` and `giraffe runs list` include a `r
 
 Rules that affect what you see:
 
+- **Competing publishers.** The server and `giraffe report` hold the run folder's report lock through recovery publication and metadata reconciliation. A second recovery uses the complete report already on disk. A run's final export can supersede a recovered report. Reconciliation then records the replacement's run ID and stop fields.
 - **Report validity.** `report.json` owns the evidence when it is a valid report (or one from another schema). A missing, corrupt or truncated report does not. One that exists but cannot be read right now is unknown: it is never replaced, no attempt is counted, and recovery reads `none` until it can be read again.
 - **Cleanup protection.** Cleanup removes a run that has an `evidence.jsonl` only when `report.json` owns it or that exact journal version was released. Otherwise the journal stays protected.
 - **Release.** `giraffe runs keep RUN_DIR --off` and `POST /api/runs/{id}/keep` with `{"keep": false}` release the current journal version whenever `report.json` does not own it. The server then never rebuilds that journal automatically. When no release can be recorded (a folder the server does not adopt), they fail with an error (HTTP 409).

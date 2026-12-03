@@ -9,6 +9,7 @@ import errno
 import json
 import logging
 import os
+import shutil
 import socket
 from pathlib import Path
 
@@ -60,6 +61,85 @@ def assert_consistent(directory: Path) -> None:
         assert "Recovery failed" not in error and error != states.ERROR_WRITER_STOPPED, meta
         assert not ("HTML report could not be saved" in error and (directory / "report.html").is_file()), meta
     assert meta["state"] not in states.RUN_OWNED_STATES, meta
+
+
+@pytest.mark.parametrize("state,expected_exit", [(None, 0), (states.RUN_COMPLETED, 0), (states.RUN_INTERRUPTED, 4)])
+def test_report_on_read_only_run_with_superseded_summary(tmp_path, monkeypatch, state, expected_exit):
+    directory = tmp_path / "run"
+    directory.mkdir()
+    saved = report(RunConfig.model_validate(config()))
+    (directory / "report.json").write_text(saved.model_dump_json())
+    summary = directory / "summary.json"
+    summary.write_text('{"error": "superseded"}')
+    metadata_path = directory / ".web.json"
+    if state:
+        metadata_path.write_text(json.dumps({"id": directory.name, "state": state, "run_id": saved.run_id,
+                                             "finished_at": saved.finished_at}))
+
+    def read_only(path):
+        raise OSError(errno.EROFS, "Read-only file system", str(path))
+
+    monkeypatch.setattr(storage, "_open_lock_file", read_only)
+    assert main(["report", str(directory)]) == expected_exit
+    assert summary.is_file()
+    if state is None:
+        assert not metadata_path.exists()
+    else:
+        assert meta_of(directory)["state"] == state
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("repair", [{}, {"state": states.RUN_INTERRUPTED},
+                                    {"run_id": "stale"}, {"abort_reason": "stale"}],
+                         ids=["identity-only", "lifecycle", "run-id", "stop-field"])
+def test_report_on_copied_run_refreshes_identity_when_writable(tmp_path, monkeypatch, read_only, repair):
+    finished_run(monkeypatch)
+    original = tmp_path / "original" / "run"
+    assert main([*RUN, "--no-html", "--output", str(original)]) == 0
+    directory = tmp_path / "copy" / "run"
+    shutil.copytree(original, directory)
+    metadata_path = directory / ".web.json"
+    metadata_path.write_text(json.dumps(meta_of(directory) | repair))
+    before = metadata_path.read_bytes()
+    current_identity = storage.report_identity(directory / "report.json")
+    assert meta_of(directory)["report_identity"] != current_identity
+    files = [path for path in directory.iterdir() if path.is_file()]
+    if read_only:
+        for path in files:
+            path.chmod(0o444)
+        directory.chmod(0o555)
+    try:
+        assert main(["report", str(directory)]) == (4 if read_only and repair else 0)
+        if read_only:
+            assert metadata_path.read_bytes() == before
+        else:
+            assert meta_of(directory)["report_identity"] == current_identity
+            assert_consistent(directory)
+    finally:
+        directory.chmod(0o755)
+        for path in files:
+            path.chmod(0o644)
+
+
+def test_report_cleans_summary_symlink_without_reading_target(tmp_path, monkeypatch):
+    finished_run(monkeypatch)
+    directory = tmp_path / "run"
+    assert main([*RUN, "--no-html", "--output", str(directory)]) == 0
+    protected = tmp_path / "protected"
+    protected.mkdir()
+    target = protected / "summary.json"
+    target.write_text('{"error": "superseded"}')
+    summary = directory / "summary.json"
+    summary.symlink_to(target)
+    before = (directory / ".web.json").read_bytes()
+    protected.chmod(0)
+    try:
+        assert main(["report", str(directory)]) == 0
+        assert not summary.is_symlink()
+        assert (directory / ".web.json").read_bytes() == before
+    finally:
+        protected.chmod(0o755)
+    assert target.read_text() == '{"error": "superseded"}'
 
 
 def fail_metadata(monkeypatch, fired):
