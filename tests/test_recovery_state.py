@@ -1663,9 +1663,11 @@ async def test_final_writer_waits_for_recovery_metadata(tmp_path, monkeypatch, p
     from concurrent.futures import ThreadPoolExecutor
 
     from giraffe import reporting
+    from giraffe.evidence import journal_coverage
 
     directory = interrupted(tmp_path, attempts=1)
     replacement = report(RunConfig.model_validate(config())).model_copy(update={"run_id": "authoritative"})
+    replacement.journal_coverage = journal_coverage(directory)
     commit_started, probed = threading.Event(), threading.Event()
     original_write = storage._write_metadata
 
@@ -1713,9 +1715,11 @@ async def test_final_writer_waits_for_recovery_metadata(tmp_path, monkeypatch, p
 
 def test_cli_reconciles_the_current_report_after_its_read(tmp_path, monkeypatch):
     from giraffe import cli, reporting
+    from giraffe.evidence import journal_coverage
 
     directory = interrupted(tmp_path)
     earlier = report(RunConfig.model_validate(config()))
+    earlier.journal_coverage = journal_coverage(directory)
     reporting.write_report(earlier, directory)
     replacement = earlier.model_copy(update={"run_id": "later-writer", "abort_reason": "later stop"})
     original_load = cli.load_report
@@ -1735,9 +1739,11 @@ def test_cli_reconciles_the_current_report_after_its_read(tmp_path, monkeypatch)
 @pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_first_validated_identity_names_the_report_on_disk(tmp_path):
     from giraffe import reporting
+    from giraffe.evidence import journal_coverage
 
     directory = interrupted(tmp_path, run_id="previous")
     current = report(RunConfig.model_validate(config()))
+    current.journal_coverage = journal_coverage(directory)
     reporting.write_report(current, directory)
     assert "report_identity" not in meta_of(directory)
 
