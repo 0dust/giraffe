@@ -14,6 +14,7 @@ from giraffe.conditions import condition_for
 from giraffe.models import RunConfig, required_concurrency
 from tests.test_runner import FakeClient, pack_config
 from tests.clock_helpers import patch_clock
+from tests.virtual_clock import run_virtual
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -97,61 +98,73 @@ def test_http_client_uses_same_explicit_connection_and_keepalive_limits(monkeypa
     asyncio.run(transport.aclose())
 
 
-async def test_all_limits_unset_completes_finite_checks(client):
-    report = await runner.run_suite(config(default_concurrency=2, samples=2))
-    assert report.requests
-    assert report.abort_reason is None
-    assert report.manifest["config"]["max_requests"] is None
-    assert report.manifest["config"]["max_duration_seconds"] is None
-    assert report.manifest["config"]["concurrency"] is None
-    assert report.limits_reached == []
-    assert client.connections == [2]
+def test_all_limits_unset_completes_finite_checks(monkeypatch, client):
+    async def scenario():
+        report = await runner.run_suite(config(default_concurrency=2, samples=2))
+        assert report.requests
+        assert report.abort_reason is None
+        assert report.manifest["config"]["max_requests"] is None
+        assert report.manifest["config"]["max_duration_seconds"] is None
+        assert report.manifest["config"]["concurrency"] is None
+        assert report.limits_reached == []
+        assert client.connections == [2]
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("ceiling,expected", [(None, 6), (4, 4)])
-async def test_mixed_overlap_peak_stays_inside_required_slot_pool(client, ceiling, expected):
-    from tests.test_planning import load_config
-    # One maintained group and finite correctness share one global slot pool.
-    configured = load_config(concurrent=True, concurrency=ceiling, default_concurrency=1,
-        targets=[TARGET, {**TARGET, "name": "two"}], overlap_models=True,
-        test_options={"correctness": {"concurrency": 3}})
-    configured.request_source = "generated"
-    configured.request_pack = None
-    configured.load_test.patterns.constant.enabled = False
-    configured.load_test.schedule.duration_seconds = .04
-    configured.checks = ["correctness", "load"]
-    assert required_concurrency(configured)["peak"] == 6
-    assert runner._Run(configured, None, None).slots.maxsize == expected
-    report = await runner.run_suite(configured)
-    assert 2 <= client.peak <= expected
-    assert client.connections == [3, 3]
-    assert report.abort_reason is None
+def test_mixed_overlap_peak_stays_inside_required_slot_pool(monkeypatch, client, ceiling, expected):
+    async def scenario():
+        from tests.test_planning import load_config
+        # One maintained group and finite correctness share one global slot pool.
+        configured = load_config(concurrent=True, concurrency=ceiling, default_concurrency=1,
+            targets=[TARGET, {**TARGET, "name": "two"}], overlap_models=True,
+            test_options={"correctness": {"concurrency": 3}})
+        configured.request_source = "generated"
+        configured.request_pack = None
+        configured.load_test.patterns.constant.enabled = False
+        configured.load_test.schedule.duration_seconds = .04
+        configured.checks = ["correctness", "load"]
+        assert required_concurrency(configured)["peak"] == 6
+        assert runner._Run(configured, None, None).slots.maxsize == expected
+        report = await runner.run_suite(configured)
+        assert 2 <= client.peak <= expected
+        assert client.connections == [3, 3]
+        assert report.abort_reason is None
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_arrivals_own_inflight_bound_is_smaller_than_shared_pool(client):
-    from giraffe.load_test import admission_limit, execute
-    from tests.test_planning import load_config
-    configured = load_config(duration=1, rates=[1000], concurrency=2, default_concurrency=4)
-    configured.load_test.schedule.duration_seconds = .02
-    run = runner._Run(configured, None, None)
-    assert run.slots.maxsize == admission_limit(configured, configured.load_test) == 2
-    await execute(run, configured.targets[0], client(configured.targets[0], configured, max_connections=2))
-    point = run.observations[configured.targets[0].name]["load_test"]["points"][0]
-    assert point["local_drops"] > 0
-    assert client.peak == 2
+def test_arrivals_own_inflight_bound_is_smaller_than_shared_pool(monkeypatch, client):
+    async def scenario():
+        from giraffe.load_test import admission_limit, execute
+        from tests.test_planning import load_config
+        configured = load_config(duration=1, rates=[1000], concurrency=2, default_concurrency=4)
+        configured.load_test.schedule.duration_seconds = .02
+        run = runner._Run(configured, None, None)
+        assert run.slots.maxsize == admission_limit(configured, configured.load_test) == 2
+        await execute(run, configured.targets[0], client(configured.targets[0], configured, max_connections=2))
+        point = run.observations[configured.targets[0].name]["load_test"]["points"][0]
+        assert point["local_drops"] > 0
+        assert client.peak == 2
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_pack_loaded_effective_one_with_unset_ceiling_passes(client):
-    report = await runner.run_suite(pack_config(checks=["correctness"], concurrency=None,
-                                                default_concurrency=1, max_requests=None,
-                                                max_duration_seconds=None))
-    check = next(row for row in report.checks if row.id == "correctness")
-    assert check.status == "pass"
-    assert check.metrics["request_pack"]["repeat_label"] == "One request at a time (repeat)"
-    assert "one request at a time (repeat)" in check.summary
-    assert all(case["loaded"]["configured_concurrency"] == 1
-               for case in check.metrics["request_pack"]["cases"])
-    assert all(record.overlap == 1 for record in report.requests)
+def test_pack_loaded_effective_one_with_unset_ceiling_passes(monkeypatch, client):
+    async def scenario():
+        report = await runner.run_suite(pack_config(checks=["correctness"], concurrency=None,
+                                                    default_concurrency=1, max_requests=None,
+                                                    max_duration_seconds=None))
+        check = next(row for row in report.checks if row.id == "correctness")
+        assert check.status == "pass"
+        assert check.metrics["request_pack"]["repeat_label"] == "One request at a time (repeat)"
+        assert "one request at a time (repeat)" in check.summary
+        assert all(case["loaded"]["configured_concurrency"] == 1
+                   for case in check.metrics["request_pack"]["cases"])
+        assert all(record.overlap == 1 for record in report.requests)
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_recovery_unlimited_allowance_prime_and_effective_windows(client, monkeypatch):
@@ -176,17 +189,20 @@ def test_recovery_unlimited_allowance_prime_and_effective_windows(client, monkey
     run_virtual(monkeypatch, scenario())
 
 
-async def test_concurrent_load_unlimited_allowance_ends_at_own_window():
-    from giraffe.load_test import execute
-    from tests.test_load_test_phase_a import Client, config as load_configuration
-    configured = load_configuration()
-    configured.load_test.schedule.duration_seconds = .04
-    run = runner._Run(configured, None, None)
-    result = (await execute(run, configured.targets[0], Client()))["points"][0]
-    assert result["dispatched"] >= 2
-    assert not result["cut_short"]
-    assert math.isinf(run.deadline)
-    assert run.remaining("local") is None
+def test_concurrent_load_unlimited_allowance_ends_at_own_window(monkeypatch):
+    async def scenario():
+        from giraffe.load_test import execute
+        from tests.test_load_test_phase_a import Client, config as load_configuration
+        configured = load_configuration()
+        configured.load_test.schedule.duration_seconds = .04
+        run = runner._Run(configured, None, None)
+        result = (await execute(run, configured.targets[0], Client()))["points"][0]
+        assert result["dispatched"] >= 2
+        assert not result["cut_short"]
+        assert math.isinf(run.deadline)
+        assert run.remaining("local") is None
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_overlap_clients_can_fill_pool_without_httpx_wait_and_keep_one_for_small_pools():
@@ -202,30 +218,33 @@ def test_overlap_clients_can_fill_pool_without_httpx_wait_and_keep_one_for_small
     assert run.slots.maxsize == 1 and run.connection_limits == {"one": 1, "two": 1}
 
 
-async def test_judging_connections_use_judging_parallelism(monkeypatch):
-    from giraffe import judging
-    from tests.test_judging import configuration, fixture, record
+def test_judging_connections_use_judging_parallelism(monkeypatch):
+    async def scenario():
+        from giraffe import judging
+        from tests.test_judging import configuration, fixture, record
 
-    settings = configuration(concurrency=7)
-    seen = []
+        settings = configuration(concurrency=7)
+        seen = []
 
-    class JudgeClient:
-        def __init__(self, target, config, *, max_connections):
-            seen.append(max_connections)
+        class JudgeClient:
+            def __init__(self, target, config, *, max_connections):
+                seen.append(max_connections)
 
-        async def __aenter__(self):
-            return self
+            async def __aenter__(self):
+                return self
 
-        async def __aexit__(self, *_):
-            pass
+            async def __aexit__(self, *_):
+                pass
 
-        async def execute(self, spec):
-            return record(output='{"verdict": true, "reason": "matches"}', finish_reason="stop")
+            async def execute(self, spec):
+                return record(output='{"verdict": true, "reason": "matches"}', finish_reason="stop")
 
-    monkeypatch.setattr(judging, "LLMClient", JudgeClient)
-    summary = await judging.judge_records(settings, [record()], [fixture()])
-    assert seen == [7]
-    assert summary["passed_requests"] == 1
+        monkeypatch.setattr(judging, "LLMClient", JudgeClient)
+        summary = await judging.judge_records(settings, [record()], [fixture()])
+        assert seen == [7]
+        assert summary["passed_requests"] == 1
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_workload_pool_saturation_does_not_claim_looser_ceiling_was_reached():
