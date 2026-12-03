@@ -12,6 +12,7 @@ from giraffe.planning import request_plan
 from giraffe.runner import _Run
 from tests.test_concurrent_load import Client, configuration, perform, point, short_windows
 from tests.clock_helpers import seam_time
+from tests.test_concurrent_load import run_load_virtual
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -41,76 +42,88 @@ def test_label_first_still_rejects_wrong_or_late_labels(answer):
     assert score_response(spec, record(output=answer)).score is False
 
 
-async def test_blank_calibration_output_uses_received_prompt_usage():
-    class Blank(Client):
-        async def execute(self, spec, **kw):
-            r = await super().execute(spec, **kw)
-            if spec.scenario.startswith('load_calibration_'):
-                r.status, r.valid, r.output, r.error, r.http_status = 'failed', False, '', 'response contained no useful answer output', 200
-            return r
-    run, check, _, _ = await perform(configuration(checks=["access", "serving", "load"], stop_after_errors=1), Blank())
-    assert run.errors == 0
-    assert all(r.check_ids == ["load"] for r in run.records)
-    assert check.metrics['calibrations'][0]['status'] == 'calibrated'
-    assert point(check)['dispatched'] > 0
-    assert check.status == 'pass'
+def test_blank_calibration_output_uses_received_prompt_usage(monkeypatch):
+    async def virtual_body():
+        class Blank(Client):
+            async def execute(self, spec, **kw):
+                r = await super().execute(spec, **kw)
+                if spec.scenario.startswith('load_calibration_'):
+                    r.status, r.valid, r.output, r.error, r.http_status = 'failed', False, '', 'response contained no useful answer output', 200
+                return r
+        run, check, _, _ = await perform(configuration(checks=["access", "serving", "load"], stop_after_errors=1), Blank())
+        assert run.errors == 0
+        assert all(r.check_ids == ["load"] for r in run.records)
+        assert check.metrics['calibrations'][0]['status'] == 'calibrated'
+        assert point(check)['dispatched'] > 0
+        assert check.status == 'pass'
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_closed_loop_permanent_preparation_failure_stops_at_error_threshold(monkeypatch):
-    from giraffe.client import LLMClient
+def test_closed_loop_permanent_preparation_failure_stops_at_error_threshold(monkeypatch):
+    async def virtual_body():
+        from giraffe.client import LLMClient
 
-    def create_client(self):
-        client = httpx.AsyncClient(transport=httpx.MockTransport(
-            lambda request: pytest.fail("an unpreparable request must not reach transport")))
+        def create_client(self):
+            client = httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda request: pytest.fail("an unpreparable request must not reach transport")))
 
-        def build_request(*args, **kwargs):
-            raise ValueError("request cannot be prepared")
+            def build_request(*args, **kwargs):
+                raise ValueError("request cannot be prepared")
 
-        client.build_request = build_request
-        return client
+            client.build_request = build_request
+            return client
 
-    monkeypatch.setattr(LLMClient, '_create_client', create_client)
-    c = configuration(max_requests=None, stop_after_errors=3)
-    async with LLMClient(c.targets[0], c) as client:
-        run, check, _, _ = await asyncio.wait_for(perform(c, client), 1)
-    assert run.errors == len(run.records) == 3
-    assert run.reason == 'error threshold reached'
-    assert all(record.outcome == 'not_dispatched' for record in run.records)
-    assert check.status == 'inconclusive'
-    assert check.metrics['points'][0]['groups'][0]['error_denominator'] == 0
+        monkeypatch.setattr(LLMClient, '_create_client', create_client)
+        c = configuration(max_requests=None, stop_after_errors=3)
+        async with LLMClient(c.targets[0], c) as client:
+            run, check, _, _ = await asyncio.wait_for(perform(c, client), 1)
+        assert run.errors == len(run.records) == 3
+        assert run.reason == 'error threshold reached'
+        assert all(record.outcome == 'not_dispatched' for record in run.records)
+        assert check.status == 'inconclusive'
+        assert check.metrics['points'][0]['groups'][0]['error_denominator'] == 0
 
-
-async def test_below_minimum_prompt_length_calibrates_short_and_warns_in_plan():
-    c = configuration(load={'profile': {'short': {'input_tokens': 16, 'output_tokens': 8},
-        'medium': {'input_tokens': 96, 'output_tokens': 16}, 'long': {'input_tokens': 128, 'output_tokens': 32}}})
-    c.targets[0].tokenizer = "builtin"
-    class Floor(Client):
-        async def execute(self, spec, **kw):
-            r = await super().execute(spec, **kw)
-            r.input_tokens = 52
-            return r
-    _, check, _, _ = await perform(c, Floor())
-    calibration = check.metrics['calibrations'][0]
-    assert calibration['status'] == 'calibrated' and calibration['input_tokens'] == round(len(load.make_spec(c.load_test, 'short_short', 'load', {}, 0).messages[0]['content']) / 4)
-    assert calibration['filler_chars'] == 0
-    assert 'Input target 16 is below the minimum prompt length' in calibration['reason']
-    assert 'reference token counts' in calibration['reason']
-    assert not any(point(check)['input_class_floors'].values())
-    assert point(check)['dispatched'] > 0
-    assert calibration['method'] == 'local_tokenizer'
-    from tests.test_ux_results import run_render_checks
-    run_render_checks('const loadCheck=' + check.model_dump_json() + ';const reason=' + json.dumps(calibration['reason']) + ';' + r"""
-const html=renderCheck(loadCheck,{manifest:{config:{}},requests:[]});
-assert(html.includes(escape(reason)),html);
-""")
-    warnings = request_plan(configuration(load={'profile': c.load_test.profile.model_dump()}))['load_warnings']
-    assert any('minimum prompt length' in w['msg'] and w['fields'] == ['load_test.profile.short.input_tokens'] for w in warnings)
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_derived_mixed_seed_roundtrips_through_javascript_integer_range():
-    _, check, _, _ = await perform(configuration(load={'mixed': {'enabled': True}}))
-    seed = check.metrics['seed']
-    assert 0 <= seed <= 2**53-1 and int(float(seed)) == seed
+def test_below_minimum_prompt_length_calibrates_short_and_warns_in_plan(monkeypatch):
+    async def virtual_body():
+        c = configuration(load={'profile': {'short': {'input_tokens': 16, 'output_tokens': 8},
+            'medium': {'input_tokens': 96, 'output_tokens': 16}, 'long': {'input_tokens': 128, 'output_tokens': 32}}})
+        c.targets[0].tokenizer = "builtin"
+        class Floor(Client):
+            async def execute(self, spec, **kw):
+                r = await super().execute(spec, **kw)
+                r.input_tokens = 52
+                return r
+        _, check, _, _ = await perform(c, Floor())
+        calibration = check.metrics['calibrations'][0]
+        assert calibration['status'] == 'calibrated' and calibration['input_tokens'] == round(len(load.make_spec(c.load_test, 'short_short', 'load', {}, 0).messages[0]['content']) / 4)
+        assert calibration['filler_chars'] == 0
+        assert 'Input target 16 is below the minimum prompt length' in calibration['reason']
+        assert 'reference token counts' in calibration['reason']
+        assert not any(point(check)['input_class_floors'].values())
+        assert point(check)['dispatched'] > 0
+        assert calibration['method'] == 'local_tokenizer'
+        from tests.test_ux_results import run_render_checks
+        run_render_checks('const loadCheck=' + check.model_dump_json() + ';const reason=' + json.dumps(calibration['reason']) + ';' + r"""
+    const html=renderCheck(loadCheck,{manifest:{config:{}},requests:[]});
+    assert(html.includes(escape(reason)),html);
+    """)
+        warnings = request_plan(configuration(load={'profile': c.load_test.profile.model_dump()}))['load_warnings']
+        assert any('minimum prompt length' in w['msg'] and w['fields'] == ['load_test.profile.short.input_tokens'] for w in warnings)
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+def test_derived_mixed_seed_roundtrips_through_javascript_integer_range(monkeypatch):
+    async def virtual_body():
+        _, check, _, _ = await perform(configuration(load={'mixed': {'enabled': True}}))
+        seed = check.metrics['seed']
+        assert 0 <= seed <= 2**53-1 and int(float(seed)) == seed
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def scored_point():
@@ -185,24 +198,30 @@ def test_cross_boundary_short_streams_are_excluded_from_both_probe_groups():
     assert data['baseline']['matched_count'] == data['probe']['matched_count'] == 0
 
 
-async def test_interference_qualifies_short_streams_without_probe_trigger_idle_time():
-    run,check,_,_=await perform(configuration(load={'combinations':{'enabled':False},'interference':{'enabled':True},'schedule':{'levels':[2]}}))
-    p=point(check)
-    assert len(p['interference']['short_stream_load']) == 2
-    assert all(w['mean_inflight'] >= .9 and w['evidenced_concurrency'] == 1 for w in p['interference']['short_stream_load'])
-    assert p['interference']['baseline']['matched_count'] and p['interference']['probe']['matched_count']
-    assert p['status'] == 'pass'
+def test_interference_qualifies_short_streams_without_probe_trigger_idle_time(monkeypatch):
+    async def virtual_body():
+        run,check,_,_=await perform(configuration(load={'combinations':{'enabled':False},'interference':{'enabled':True},'schedule':{'levels':[2]}}))
+        p=point(check)
+        assert len(p['interference']['short_stream_load']) == 2
+        assert all(w['mean_inflight'] >= .9 and w['evidenced_concurrency'] == 1 for w in p['interference']['short_stream_load'])
+        assert p['interference']['baseline']['matched_count'] and p['interference']['probe']['matched_count']
+        assert p['status'] == 'pass'
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_interference_role_scenarios_keep_baseline_groups_comparable():
-    run,check,_,_=await perform(configuration(load={'combinations':{'enabled':False},'interference':{'enabled':True},'schedule':{'levels':[2]}}))
-    p=point(check)
-    for r in run.records:
-        if r.load_point.get('type') != 'interference':
-            continue
-        assert r.scenario == p['id']+'.'+r.load_point['phase']
-        assert r.condition_id == r.scenario
-    assert {g['shape'] for g in p['groups']} == {'short_short','long_short'}
+def test_interference_role_scenarios_keep_baseline_groups_comparable(monkeypatch):
+    async def virtual_body():
+        run,check,_,_=await perform(configuration(load={'combinations':{'enabled':False},'interference':{'enabled':True},'schedule':{'levels':[2]}}))
+        p=point(check)
+        for r in run.records:
+            if r.load_point.get('type') != 'interference':
+                continue
+            assert r.scenario == p['id']+'.'+r.load_point['phase']
+            assert r.condition_id == r.scenario
+        assert {g['shape'] for g in p['groups']} == {'short_short','long_short'}
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_waiting_for_shared_slots_ends_with_point_window(monkeypatch):
@@ -252,27 +271,30 @@ def test_waiting_for_shared_slots_ends_with_point_window(monkeypatch):
 
 
 @pytest.mark.parametrize('other_aborted', [False, True])
-async def test_unexpected_executor_cancellation_is_propagated(other_aborted):
-    class Paused(Client):
-        def __init__(self):
-            super().__init__()
-            self.sent = asyncio.Event()
-        async def execute(self, spec, **kw):
-            if not spec.scenario.startswith('load_calibration_'):
-                self.sent.set()
-                await asyncio.Event().wait()
-            return await super().execute(spec, **kw)
-    targets = [{'name': 'local', 'url': 'http://localhost:1/v1', 'model': 'test'}, {'name': 'other', 'url': 'http://localhost:2/v1', 'model': 'test'}]
-    c = short_windows(configuration(targets=targets))
-    run, client = _Run(c, None, None), Paused()
-    if other_aborted:
-        run.endpoint_health['other']['abort_reason'] = 'other target aborted'
-    task = asyncio.create_task(load.execute(run, c.targets[0], client))
-    await asyncio.wait_for(client.sent.wait(), .5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, .5)
-    assert len([r for r in run.records if r.load_point and r.load_point.get('type') != 'calibration']) == 1
+def test_unexpected_executor_cancellation_is_propagated(monkeypatch, other_aborted):
+    async def virtual_body():
+        class Paused(Client):
+            def __init__(self):
+                super().__init__()
+                self.sent = asyncio.Event()
+            async def execute(self, spec, **kw):
+                if not spec.scenario.startswith('load_calibration_'):
+                    self.sent.set()
+                    await asyncio.Event().wait()
+                return await super().execute(spec, **kw)
+        targets = [{'name': 'local', 'url': 'http://localhost:1/v1', 'model': 'test'}, {'name': 'other', 'url': 'http://localhost:2/v1', 'model': 'test'}]
+        c = short_windows(configuration(targets=targets))
+        run, client = _Run(c, None, None), Paused()
+        if other_aborted:
+            run.endpoint_health['other']['abort_reason'] = 'other target aborted'
+        task = asyncio.create_task(load.execute(run, c.targets[0], client))
+        await asyncio.wait_for(client.sent.wait(), .5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, .5)
+        assert len([r for r in run.records if r.load_point and r.load_point.get('type') != 'calibration']) == 1
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_large_input_stress_still_requires_target_after_minimum_floor():
@@ -287,15 +309,18 @@ def test_large_input_stress_still_requires_target_after_minimum_floor():
 
 @pytest.mark.parametrize('status,http,tokens,error', [('timeout', None, 52, 'request timed out'),
     ('failed', 400, 52, 'context window exceeded'), ('failed', None, None, 'missing response')])
-async def test_endpoint_failures_are_measured_requests_after_local_preparation(status, http, tokens, error):
-    class Failed(Client):
-        async def execute(self, spec, **kw):
-            r = await super().execute(spec, **kw)
-            r.status, r.http_status, r.input_tokens, r.error = status, http, tokens, error
-            return r
-    _, check, client, _ = await perform(client=Failed())
-    assert check.status == 'fail' and point(check)['reason_code'] == 'error_rate'
-    assert all(not s.scenario.startswith('load_calibration_') for s in client.specs)
+def test_endpoint_failures_are_measured_requests_after_local_preparation(monkeypatch, status, http, tokens, error):
+    async def virtual_body():
+        class Failed(Client):
+            async def execute(self, spec, **kw):
+                r = await super().execute(spec, **kw)
+                r.status, r.http_status, r.input_tokens, r.error = status, http, tokens, error
+                return r
+        _, check, client, _ = await perform(client=Failed())
+        assert check.status == 'fail' and point(check)['reason_code'] == 'error_rate'
+        assert all(not s.scenario.startswith('load_calibration_') for s in client.specs)
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize('buffered,expected', [(1, 'pass'), (4, 'inconclusive')])
@@ -321,57 +346,63 @@ def test_interference_buffering_scoring_uses_majority(buffered, expected, monkey
     run_virtual(monkeypatch, scenario())
 
 
-async def test_known_run_stop_cancellation_finalizes_without_reraising():
-    class Paused(Client):
-        def __init__(self):
-            super().__init__()
-            self.sent=asyncio.Event()
-        async def execute(self,spec,**kw):
-            if not spec.scenario.startswith('load_calibration_'):
-                self.sent.set()
-                await asyncio.Event().wait()
-            return await super().execute(spec,**kw)
-    c=short_windows(configuration())
-    run,client=_Run(c,None,None),Paused()
-    task=asyncio.create_task(load.execute(run,c.targets[0],client))
-    await asyncio.wait_for(client.sent.wait(),.5)
-    run.stop.set()
-    task.cancel()
-    await asyncio.wait_for(task,.5)
-    p=point(load.result(run,c.targets[0]))
-    assert p['reason_code'] == 'run_stopped' and p['cancelled'] == 1
+def test_known_run_stop_cancellation_finalizes_without_reraising(monkeypatch):
+    async def virtual_body():
+        class Paused(Client):
+            def __init__(self):
+                super().__init__()
+                self.sent=asyncio.Event()
+            async def execute(self,spec,**kw):
+                if not spec.scenario.startswith('load_calibration_'):
+                    self.sent.set()
+                    await asyncio.Event().wait()
+                return await super().execute(spec,**kw)
+        c=short_windows(configuration())
+        run,client=_Run(c,None,None),Paused()
+        task=asyncio.create_task(load.execute(run,c.targets[0],client))
+        await asyncio.wait_for(client.sent.wait(),.5)
+        run.stop.set()
+        task.cancel()
+        await asyncio.wait_for(task,.5)
+        p=point(load.result(run,c.targets[0]))
+        assert p['reason_code'] == 'run_stopped' and p['cancelled'] == 1
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_real_client_blank_answer_counts_as_error_without_inference_calibration(monkeypatch):
-    import json
-    from giraffe.client import LLMClient
-    calls = 0
-    class Stream(httpx.AsyncByteStream):
-        def __init__(self, payload, blank):
-            self.payload, self.blank = payload, blank
-        async def __aiter__(self):
-            for text in (' ',) if self.blank else ('K7', 'P4'):
-                yield ('data: ' + json.dumps({'choices': [{'index': 0, 'delta': {'content': text}, 'finish_reason': None}]}) + '\n\n').encode()
-            yield ('data: ' + json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'length'}],
-                'usage': {'prompt_tokens': len(self.payload['messages'][0]['content']) // 4, 'completion_tokens': 1}}) + '\n\n').encode()
-            yield b'data: [DONE]\n\n'
-    def handle(request):
-        nonlocal calls
-        calls += 1
-        return httpx.Response(200, headers={'content-type': 'text/event-stream'},
-            stream=Stream(json.loads(request.content), calls == 1))
-    monkeypatch.setattr(LLMClient, '_create_client', lambda self: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
-    c = short_windows(configuration(checks=['access', 'serving', 'load'], max_output_tokens=1, max_requests=12,
-        stop_after_errors=1, load={'profile': {s: {'input_tokens': n, 'output_tokens': o}
-            for s, n, o in [('short', 64, 1), ('medium', 96, 2), ('long', 128, 3)]}}))
-    run = _Run(c, None, None)
-    async with LLMClient(c.targets[0], c) as client:
-        await load.execute(run, c.targets[0], client)
-    check = load.result(run, c.targets[0])
-    assert check.metrics['calibrations'][0]['status'] == 'calibrated'
-    assert run.records[0].status == 'failed' and run.records[0].input_tokens == 64
-    assert run.errors == 1 and point(check)['dispatched'] > 0
-    assert set(run.records[0].check_ids) == {'load', 'access', 'serving'}
+def test_real_client_blank_answer_counts_as_error_without_inference_calibration(monkeypatch):
+    async def virtual_body():
+        import json
+        from giraffe.client import LLMClient
+        calls = 0
+        class Stream(httpx.AsyncByteStream):
+            def __init__(self, payload, blank):
+                self.payload, self.blank = payload, blank
+            async def __aiter__(self):
+                for text in (' ',) if self.blank else ('K7', 'P4'):
+                    yield ('data: ' + json.dumps({'choices': [{'index': 0, 'delta': {'content': text}, 'finish_reason': None}]}) + '\n\n').encode()
+                yield ('data: ' + json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'length'}],
+                    'usage': {'prompt_tokens': len(self.payload['messages'][0]['content']) // 4, 'completion_tokens': 1}}) + '\n\n').encode()
+                yield b'data: [DONE]\n\n'
+        def handle(request):
+            nonlocal calls
+            calls += 1
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                stream=Stream(json.loads(request.content), calls == 1))
+        monkeypatch.setattr(LLMClient, '_create_client', lambda self: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+        c = short_windows(configuration(checks=['access', 'serving', 'load'], max_output_tokens=1, max_requests=12,
+            stop_after_errors=1, load={'profile': {s: {'input_tokens': n, 'output_tokens': o}
+                for s, n, o in [('short', 64, 1), ('medium', 96, 2), ('long', 128, 3)]}}))
+        run = _Run(c, None, None)
+        async with LLMClient(c.targets[0], c) as client:
+            await load.execute(run, c.targets[0], client)
+        check = load.result(run, c.targets[0])
+        assert check.metrics['calibrations'][0]['status'] == 'calibrated'
+        assert run.records[0].status == 'failed' and run.records[0].input_tokens == 64
+        assert run.errors == 1 and point(check)['dispatched'] > 0
+        assert set(run.records[0].check_ids) == {'load', 'access', 'serving'}
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize('overlap,allowance', [(False, 1), (True, 1)])
@@ -405,13 +436,16 @@ def test_load_correctness_uses_scorable_denominator_and_keeps_missing_unknown(sc
     assert p['status'] == expected
 
 
-async def test_minimum_valid_count_never_stops_a_maintained_window_early():
-    c = configuration(load={'pass_criteria': {'min_valid_responses': 1}})
-    _, check, _, _ = await perform(c)
-    p = point(check)
-    assert p['dispatched'] > 1
-    assert p['delivered_window_seconds'] >= .199
-    assert not p['cut_short'] and p['status'] == 'pass'
+def test_minimum_valid_count_never_stops_a_maintained_window_early(monkeypatch):
+    async def virtual_body():
+        c = configuration(load={'pass_criteria': {'min_valid_responses': 1}})
+        _, check, _, _ = await perform(c)
+        p = point(check)
+        assert p['dispatched'] > 1
+        assert p['delivered_window_seconds'] >= .199
+        assert not p['cut_short'] and p['status'] == 'pass'
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize('rates,bursts,duration,possible', [
