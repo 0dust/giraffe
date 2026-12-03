@@ -41,15 +41,17 @@ Results appear in the terminal and in `runs/<timestamp>/report.json` and
 In an interactive terminal, `giraffe run` updates the current stage, finished request count
 and elapsed time in place. A progress bar appears for conditions with an exact planned request
 count. The latest condition shows its result in colour. The first condition with
-a failure or request error stays below the stage name. The final display and
-rerun hint use the saved check verdict. A failed built-in answer check can show the
-expected and received answer. Set `--retention none` to suppress these live excerpts.
+a failure or request error stays below the stage name. When scoring finishes,
+the display uses the saved check verdict and reason. A failed built-in answer
+check can show the expected and received answer. Set `--retention none` to suppress
+these live excerpts.
 Press **i** in the live terminal to inspect the pinned failure. Press **i** again to close it.
 The suite continues in both views. The inspector shows the target, condition and check,
 plus the matching request ID, fixture, timings and available prompt and answer excerpts.
 After the report is saved, copy the printed `giraffe run --from … --checks …` command to
 rerun the failed check on the saved targets. When selecting that check alone would
-change shared request settings, the command reruns the original selection.
+change shared request settings or drop the Load traffic used to score request-pack
+correctness, the command reruns the original selection.
 During traffic, the display shows how many requests are in flight, the age of the oldest,
 and the time since the last completion. In short terminals, those counts and the
 progress bar appear above the details so you can follow the run. Checks scored only at the

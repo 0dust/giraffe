@@ -220,16 +220,15 @@ class LiveProgress:
                   if check.status == "fail" and check.id in self.config.checks}
         if self.latest and self.latest[0] in {"fail", "error"}:
             self.latest = None
-        if self.inspection and (self.inspection.target, self.inspection.check) in failed:
-            _, title, reason = self.first_failure
-            self.first_failure = ("fail", title, reason)
-            return
 
         # Reconcile the provisional condition with the report before the last frame.
-        self.first_failure = self.inspection = None
-        self.details_open = False
-        self.details = ()
-        check = next(iter(failed.values()), None)
+        pinned = self.inspection
+        check = failed.get((pinned.target, pinned.check)) if pinned else None
+        if check is None:
+            self.first_failure = self.inspection = None
+            self.details_open = False
+            self.details = ()
+            check = next(iter(failed.values()), None)
         if check is None:
             return
         detail = check.summary
@@ -242,10 +241,11 @@ class LiveProgress:
             limit = self.config.effective_check(check.id)["limits"]["first_output_ms"]
             if measured is not None and limit is not None and measured > limit:
                 detail = f"First answer p95 {measured:g} ms · limit {limit:g} ms"
-        ids = set(check.metrics.get("violations") or check.evidence_ids)
-        record = next((r for r in report.requests if r.target == check.target and r.id in ids), None)
-        evidence = FailedRequest(record.id, detail, (check.id,), record) if record else None
-        self.inspection = FailureInspection(check.target, check.title, check.id, evidence)
+        if self.inspection is None:
+            ids = set(check.metrics.get("violations") or check.evidence_ids)
+            record = next((r for r in report.requests if r.target == check.target and r.id in ids), None)
+            evidence = FailedRequest(record.id, detail, (check.id,), record) if record else None
+            self.inspection = FailureInspection(check.target, check.title, check.id, evidence)
         self.first_failure = ("fail", self._name(check.target, check.title), detail)
 
     @contextmanager
@@ -304,6 +304,9 @@ class LiveProgress:
         return f"{label}: {cmd}"
 
     def _can_rerun_check(self, check: str) -> bool:
+        if check == "correctness" and self.config.request_source == "request_pack" and "load" in self.config.checks:
+            # The correctness verdict includes Load's scheduled requests.
+            return False
         if check not in {"access", "serving", "first_output", "generation"}:
             return True
         narrowed = self.config.model_copy(update={"checks": [check]})

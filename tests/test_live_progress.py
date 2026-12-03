@@ -43,7 +43,7 @@ def test_first_failure_and_its_reason_survive_new_stages_and_verdicts():
     assert "Last condition  ERROR  alpha · Later — a later error" in frame
     view(condition("Final", "passed"))
     view.finish(report([check("serving", "fail").model_copy(update={"target": "alpha"})]))
-    assert "First failure  FAIL  alpha · Serving — HTTP 503" in rendered(view)
+    assert "First failure  FAIL  alpha · Serving — Recorded fail reason." in rendered(view)
     assert "Last condition  PASS  alpha · Final" in rendered(view)
 
 
@@ -185,6 +185,24 @@ def test_first_answer_p95_uses_effective_check_limit():
     assert "First answer p95 50 ms · limit 20 ms" in rendered(view)
 
 
+def test_final_failure_uses_saved_check_reason_after_pinned_request_error():
+    settings = RunConfig(targets=config().targets, checks=["first_output"], limits={"first_output_ms": 10})
+    view = LiveProgress(Stream(tty=True), settings)
+    view({"event": "request_completed", "target": "alpha", "condition_id": "initial",
+          "condition_summary": {"failed": 1},
+          "request": {"id": "initial-error", "status": "failed", "http_status": 503}})
+    view({**condition("First request", "failed", condition_id="initial"), "scenario": "initial"})
+    assert "First failure  ERROR  alpha · First request — HTTP 503" in rendered(view)
+
+    failed = check("first_output", "fail", "First answer limit exceeded.",
+                   metrics={"violations": ["slow-warm"], "first_output_p95_ms": 72})
+    view.finish(report([failed.model_copy(update={"target": "alpha", "title": "First answer"})]))
+
+    frame = rendered(view)
+    assert "First failure  FAIL  alpha · First answer — First answer p95 72 ms · limit 10 ms" in frame
+    assert "HTTP 503" not in frame
+    assert "HTTP 503" in view.inspection.lines(settings)
+
 
 def test_final_scoring_respects_suppressed_live_excerpts():
     settings = config()
@@ -302,6 +320,41 @@ def test_rerun_keeps_settings_owned_by_another_check(monkeypatch, tmp_path):
         saved = json.loads(report_path.read_text())
         assert any(c["id"] == "serving" and c["status"] == "fail" for c in saved["checks"])
         assert {r["request_timeout_seconds"] for r in saved["requests"] if r["scenario"] == "warm"} == {.08}
+
+
+@pytest.mark.realtime(reason="Execute both saved CLI runs with the scheduled Load request pack.")
+def test_request_pack_rerun_keeps_the_load_that_produced_wrong_answers(monkeypatch, tmp_path, local_tokenizer):
+    from tests.test_runner import FakeClient, pack_config
+
+    class LoadWrongClient(FakeClient):
+        async def execute(self, spec, **kwargs):
+            record = await super().execute(spec, **kwargs)
+            if spec.load_point:
+                record.output = "wrong under load"
+            return record
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(pack_config(criteria={"min_correct_percent": 0}, max_memory_mb=0).model_dump_json())
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(sys, "stdout", Stream(tty=True))
+    err = Stream(tty=True)
+    monkeypatch.setattr(sys, "stderr", err)
+    monkeypatch.setattr("giraffe.runner.LLMClient", LoadWrongClient)
+
+    assert cli.main(["run", "--config", str(config_path), "--output", "first", "--skip-preflight"]) == 1
+    hint = next(line for line in err.getvalue().splitlines() if line.startswith("Rerun "))
+    command = shlex.split(hint.split(": ", 1)[1])
+    assert command[0] == "giraffe"
+    assert cli.main(command[1:]) == 1
+
+    for report_path in (tmp_path / "first" / "report.json", next((tmp_path / "runs").glob("*/report.json"))):
+        saved = json.loads(report_path.read_text())
+        assert saved["manifest"]["config"]["checks"] == ["load", "correctness"]
+        statuses = {check["id"]: check["status"] for check in saved["checks"]}
+        assert statuses["load"] == "pass" and statuses["correctness"] == "fail"
+        assert any(request["load_point"] and request["score"] is False for request in saved["requests"])
 
 
 @pytest.mark.realtime(reason="Verify real PTY input readiness and terminal mode restoration on the asyncio selector.")
