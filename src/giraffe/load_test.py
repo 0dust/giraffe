@@ -472,6 +472,8 @@ def point_traffic_label(point):
             level = None
         reverse = point.get("interference_mode") == "short_during_long"
         phase = point.get("phase")
+        if not isinstance(phase, str):
+            phase = None
         if reverse:
             traffic = {"baseline": "Short requests alone", "probe": "Short request during an active long answer"}.get(
                 phase, "Short requests alone, then during long answers")

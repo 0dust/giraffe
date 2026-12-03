@@ -1,11 +1,13 @@
 """Request-pack labels describe the executed interference phase and request role."""
 
+import json
 from collections import Counter
 from copy import deepcopy
 
 import pytest
 
 from giraffe import load_test
+from giraffe.cli_parser import load_report
 from giraffe.models import RunReport
 from giraffe.pack_results import describe_pack_passes
 from giraffe.runner import _Run
@@ -113,8 +115,6 @@ def test_reopened_pack_reports_refresh_interference_labels_without_changing_evid
 
 
 def test_cached_export_from_before_interference_label_fix_is_regenerated(tmp_path, monkeypatch):
-    import json
-
     from giraffe import report_export
     from giraffe.report_html import WRITTEN, is_current, write_report_html
     from tests.test_report_export import page_payload
@@ -153,6 +153,27 @@ def test_opaque_saved_interference_level_does_not_break_report_loading(level, mo
     report = RunReport.model_validate(saved)
     label, = report.checks[0].metrics["request_pack"]["cases"][0]["load_traffic"]
     assert label == ("Short requests alone" if mode == "short_during_long" else "Short answers alone")
+    assert report.requests[0].load_point == point
+
+
+@pytest.mark.parametrize("phase_fields", [{}, {"phase": "unknown"}, {"phase": ["baseline"]}, {"phase": {}}])
+@pytest.mark.parametrize(("mode", "fallback"), [
+    ("long_input_during_short", "Short answers alone, then with a long request · baseline concurrency 3"),
+    ("short_during_long", "Short requests alone, then during long answers · baseline concurrency 1"),
+])
+def test_saved_interference_report_uses_fallback_when_phase_is_unrecognized(tmp_path, phase_fields, mode, fallback):
+    saved = tiny_report().model_dump(mode="json")
+    saved["checks"][0]["metrics"] = {"request_pack": {"cases": [{"case_id": "tiny"}]}}
+    point = {"pattern": "interference", "level": 4, "interference_mode": mode, **phase_fields}
+    saved["requests"][0].update(fixture_id="pack:tiny", load_point=point)
+    report_file = tmp_path / "report.json"
+    report_file.write_text(json.dumps(saved))
+
+    report = load_report(report_file)
+
+    assert report.checks[0].metrics["request_pack"]["cases"][0]["load_traffic"] == [
+        fallback + " · probe concurrency 4",
+    ]
     assert report.requests[0].load_point == point
 
 
