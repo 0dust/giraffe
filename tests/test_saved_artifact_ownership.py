@@ -24,16 +24,18 @@ def saved_run(root):
     return directory, older
 
 
-def fail_replacement(directory, monkeypatch):
+def fail_replacement(directory, monkeypatch, *, full_disk=False):
     newer = report(RunConfig.model_validate(config()))
     newer.run_id = "newer-report"
     writer = EvidenceWriter(directory, newer.manifest, started_at=newer.started_at)
     writer.record_finished(newer.requests[0])
     writer.close()
     replace = Path.replace
+    blocked = {"report.json", "summary.json", ".web.json"} if full_disk else {"report.json"}
 
     def full(source, target):
-        if Path(target) == directory / "report.json":
+        target = Path(target)
+        if target.parent == directory and target.name in blocked:
             raise OSError(errno.ENOSPC, "full")
         return replace(source, target)
 
@@ -42,8 +44,13 @@ def fail_replacement(directory, monkeypatch):
         with pytest.raises(reporting.ReportWriteError) as raised:
             reporting.write_report(newer, directory)
         message = reporting.save_failure_summary(newer, directory, raised.value)
-    storage.update_metadata(directory, {"id": directory.name, "state": states.RUN_ERROR,
-        "run_id": newer.run_id, "error": message, "error_kind": states.ERROR_KIND_REPORT_UNSAVED})
+        final = {"id": directory.name, "state": states.RUN_ERROR, "run_id": newer.run_id,
+                 "error": message, "error_kind": states.ERROR_KIND_REPORT_UNSAVED}
+        if full_disk:
+            with pytest.raises(OSError, match="full"):
+                storage.update_metadata(directory, final)
+        else:
+            storage.update_metadata(directory, final)
 
 
 @asynccontextmanager
@@ -52,6 +59,26 @@ async def client_for(root):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.create_app(root)),
                                 base_url="http://localhost:8787") as client:
         yield client
+
+
+async def test_markerless_failure_keeps_the_earlier_report_out_of_all_run_views(tmp_path, monkeypatch):
+    directory, _ = saved_run(tmp_path)
+    storage.update_metadata(directory, {"id": directory.name, "state": states.RUN_RUNNING,
+                                       "owner_host": "other-host", "heartbeat_at": "2000-01-01T00:00:00Z"})
+    prefix = "/api/runs/saved"
+    async with client_for(tmp_path) as client:
+        assert (await client.get(prefix + "/performance")).status_code == 200
+        fail_replacement(directory, monkeypatch, full_disk=True)
+        detail = (await client.get(prefix)).json()
+        history = (await client.get("/api/runs")).json()["runs"][0]
+        events = (await client.get(prefix + "/events")).json()
+        for view in (detail, history, events):
+            assert view["state"] == states.RUN_ERROR and view["terminal"]
+            assert view["recovery"]["state"] == states.RECOVERY_GIVEN_UP
+        assert detail["report"] is None
+        assert "Move the existing report.json" in detail["error"]
+        for route in ("performance", "report.json", "report.html"):
+            assert (await client.get(prefix + "/" + route)).status_code == 404
 
 
 @pytest.mark.parametrize("isolated", [False, True])

@@ -1390,3 +1390,82 @@ async def test_failed_export_preserves_previous_report_and_protects_new_evidence
     assert not (directory / "summary.json").exists()
     assert (tmp_path / "old.json").read_bytes() == original_json
     assert (tmp_path / "old.html").read_bytes() == original_html
+
+
+def test_occupied_report_is_known_before_disk_fills(tmp_path, monkeypatch):
+    from giraffe import reporting
+    from giraffe.evidence import EvidenceWriter, recover_evidence
+    from tests.test_report_write_failures import tiny_report
+
+    directory = tmp_path / "saved"
+    older = tiny_report()
+    older.run_id = directory.name  # A prior manual recovery may already have the folder ID.
+    report_path = reporting.write_report(older, directory)
+    old_bytes = report_path.read_bytes()
+    meta = update_metadata(directory, {"id": directory.name, "state": states.RUN_RUNNING,
+                           "owner_host": "other-host", "heartbeat_at": "2000-01-01T00:00:00Z"})
+    newer = tiny_report()
+    newer.run_id = "new"
+    newer.requests[0].id = "new-answer"
+    writer = EvidenceWriter(directory, newer.manifest, started_at=newer.started_at)
+    writer.record_finished(newer.requests[0])
+    writer.close()
+    journal = directory / "evidence.jsonl"
+    evidence = journal.read_bytes()
+
+    def full(source, target):
+        raise OSError(errno.ENOSPC, "full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", full)
+        with pytest.raises(reporting.ReportWriteError) as error:
+            reporting.write_report(newer, directory)
+        assert "no summary could be saved" in reporting.save_failure_summary(newer, directory, error.value)
+        with pytest.raises(OSError, match="full"):
+            update_metadata(directory, {"state": states.RUN_ERROR, "error_kind": states.ERROR_KIND_REPORT_UNSAVED,
+                                        "run_id": newer.run_id})
+    assert not (directory / "summary.json").exists() and meta_of(directory) == meta
+    report_path.touch()
+    assert storage.run_recovery(directory, meta)["state"] == "given_up"
+    assert not storage.cleanup_plan(tmp_path, keep_latest=0)["candidates"]
+    storage.apply_cleanup(tmp_path, [directory.name], keep_latest=0)
+    assert report_path.read_bytes() == old_bytes and journal.read_bytes() == evidence
+
+    # Free the destination, then recover. Keeping this journal after publication is safe.
+    report_path.rename(tmp_path / "old.json")
+    recovered = recover_evidence(directory, meta)
+    assert [request.id for request in recovered.requests] == ["new-answer"]
+    assert storage.publish_recovered_report(directory, recovered, preserve_evidence=True)
+    assert storage.run_recovery(directory, meta) == NONE
+
+
+def test_new_writer_on_retained_journal_remembers_the_report_already_there(tmp_path):
+    from giraffe import reporting
+    from giraffe.evidence import EvidenceWriter
+    from tests.test_report_write_failures import tiny_report
+
+    directory = tmp_path / "saved"
+    report = tiny_report()
+    writer = EvidenceWriter(directory)
+    writer.record_finished(report.requests[0])
+    writer.close()
+    path = reporting.write_report(report, directory, preserve_evidence=True)
+    assert not (directory / storage.EVIDENCE_ORIGIN).exists()
+    assert storage.report_ownership(directory) == storage.REPORT_OWNS
+
+    writer = EvidenceWriter(directory)
+    writer.close()
+    assert storage.report_ownership(directory) == storage.REPORT_CONFLICT
+    # Copying the former report back changes the directory entry, but still leaves the journal unpublished.
+    copied = tmp_path / "copy"
+    copied.write_bytes(path.read_bytes())
+    with path.open("ab") as stream:
+        stream.write(b"\n")
+    assert storage.report_ownership(directory) == storage.REPORT_CONFLICT
+    copied.replace(path)
+    assert storage.report_ownership(directory) == storage.REPORT_CONFLICT
+
+    report.requests[0].id = "second"
+    reporting.write_report(report, directory, preserve_evidence=True)
+    assert storage.report_ownership(directory) == storage.REPORT_OWNS
+    assert not storage._run(directory, None, set(), False)["protected"]

@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from . import states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
-from .storage import failed_export_destination, fsync_directory
+from .storage import failed_export_destination, fsync_directory, record_evidence_origin
 from .timeout_warning import format_timeout_warning
 
 logger = logging.getLogger(__name__)
@@ -171,6 +171,7 @@ class EvidenceWriter:
             descriptor = os.open(self.directory / "evidence.jsonl",
                                  os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
             with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                record_evidence_origin(self.directory, stream.fileno())
                 header = {"type": "header", "run_id": self.run_id, "started_at": self.started_at,
                           "manifest": self._retained().manifest}
                 stream.write(_json_line(header, non_finite=_has_non_finite(self.manifest)))

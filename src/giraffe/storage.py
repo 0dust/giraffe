@@ -8,6 +8,7 @@ import contextvars
 import errno
 from datetime import datetime, timezone
 from functools import lru_cache
+import hashlib
 import json
 import logging
 import os
@@ -40,7 +41,8 @@ DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3
 RUN_LOCK_FILE = ".report.lock"
 # A report.html temporary file older than this was left by a writer that stopped.
 ABANDONED_PAGE_SECONDS = 3600
-_FILES = {"report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
+EVIDENCE_ORIGIN = ".evidence-origin.json"
+_FILES = {EVIDENCE_ORIGIN, "report.json", "report.html", ".web.json", ".web.json.lock", ".keep", "summary.json", "evidence.jsonl", "giraffe.log",
           ".scale-down-event.json", ".scale-down-status.json", RUN_LOCK_FILE}
 _PAGE_TEMPORARY = re.compile(r"report\.html\.[A-Za-z0-9_-]+\.tmp")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -1159,6 +1161,12 @@ def _recognized(directory: Path) -> bool:
             return False
         if not stat.S_ISREG(mode):
             return False
+        if child.name == EVIDENCE_ORIGIN:
+            try:
+                if _evidence_origin(directory) is None:
+                    return False
+            except (OSError, ValueError):
+                return False
         if child.name not in _FILES and not re.fullmatch(r"tmp[A-Za-z0-9_]{8}", child.name) and not any(
             re.fullmatch(re.escape(name) + r"(?:\.[A-Za-z0-9_-]+)?\.tmp", child.name)
             for name in _FILES
@@ -1357,6 +1365,93 @@ def report_destination_identity(path: Path) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
 
 
+_origin_digests = _RevisionCache()
+
+
+def _origin_digest(path: Path, revision: list[int]) -> str | None:
+    """Hash only the observed regular file; never pair one entry's identity with a replacement's bytes."""
+    key = tuple(revision)
+    with os.fdopen(open_run_file(path), "rb") as stream:
+        def current():
+            info = os.fstat(stream.fileno())
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+        if current() != key:
+            return None
+        cached = _origin_digests.get(str(path), key)
+        if cached is not _MISSING:
+            return cached
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if current() != key:
+            return None
+    _origin_digests.put(str(path), key, digest)
+    return digest
+
+
+def _evidence_origin(directory: Path) -> dict | None:
+    try:
+        origin = read_json_object(directory / EVIDENCE_ORIGIN)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if (origin.get("format") != "giraffe-evidence-origin-1"
+            or not all(isinstance(origin.get(key), list) and len(origin[key]) == length
+                       and all(type(item) is int for item in origin[key])
+                       for key, length in (("journal", 2), ("report", 4)))
+            or not (origin.get("sha256") is None or isinstance(origin["sha256"], str)
+                    and re.fullmatch(r"[0-9a-f]{64}", origin["sha256"]))):
+        raise ValueError("Unrecognized evidence origin file")
+    return origin
+
+
+def record_evidence_origin(directory: Path, journal_fd: int) -> None:
+    """Remember a pre-existing report before acknowledging any evidence alongside it."""
+    path = directory / "report.json"
+    try:
+        previous = report_destination_identity(path)
+    except FileNotFoundError:
+        return  # The ordinary new run needs no additional file.
+    from .reporting import _atomic_write
+
+    journal = os.fstat(journal_fd)
+    digest = None
+    with contextlib.suppress(OSError, NotRegularFileError):
+        digest = _origin_digest(path, previous)
+    origin = {"format": "giraffe-evidence-origin-1", "journal": [journal.st_dev, journal.st_ino],
+              "report": previous, "sha256": digest}
+    if _evidence_origin(directory) != origin:  # Refuse to replace an unrelated file at this name.
+        _atomic_write(directory / EVIDENCE_ORIGIN, json.dumps(origin, separators=(",", ":")))
+
+
+def _report_predates_evidence(directory: Path) -> bool:
+    try:
+        origin = _evidence_origin(directory)
+    except ValueError:
+        return False  # An unrelated file is neither an ownership claim nor eligible for cleanup.
+    if origin is None:
+        return False
+    path = directory / "report.json"
+    try:
+        journal = (directory / "evidence.jsonl").lstat()
+        current = report_destination_identity(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if origin["journal"] != [journal.st_dev, journal.st_ino]:
+        return False  # A different journal now occupies the path.
+    previous = origin["report"]
+    # Giraffe publishes by replacing the entry. Touching or editing the old inode cannot publish this journal.
+    if current[:2] == previous[:2]:
+        return True
+    if origin["sha256"] is None or current[2] != previous[2]:
+        return False
+    try:
+        digest = _origin_digest(path, current)
+    except NotRegularFileError:
+        return False
+    if digest is None:  # Another writer replaced the report during the check.
+        raise ReportUnreadableError(errno.EAGAIN, "Report changed while checking evidence ownership", str(path))
+    return digest == origin["sha256"]
+
+
 def failed_export_destination(directory: Path, meta: dict) -> tuple[list | None, str | None]:
     """The preserved entry and intended final run ID recorded by an unsuccessful export."""
     marked = meta.get("error_kind") == states.ERROR_KIND_REPORT_UNSAVED
@@ -1395,7 +1490,7 @@ def recovery_destination_occupied(directory: Path, meta: dict, report: Any = _MI
     path = directory / "report.json"
     previous, failed_id = failed_export_destination(directory, meta)
     if previous is None and not failed_id:
-        return False
+        return _report_predates_evidence(directory)
     try:
         current = report_destination_identity(path)
     except (FileNotFoundError, NotADirectoryError):
