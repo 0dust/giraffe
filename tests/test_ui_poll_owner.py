@@ -84,14 +84,17 @@ def test_completion_handoff_cannot_be_replaced_by_stale_detail(another_active):
   state.active=ANOTHER?'other':null;
   document.visibilityState='hidden';listeners.visibilitychange();
   document.visibilityState='visible';listeners.visibilitychange();
-  assert.equal(timers.size,ANOTHER?1:0);if(ANOTHER)assert.equal(delay(),300);
-  const renderCount=renders.length;
-  finishRuns(response({runs:[],active_run_id:ANOTHER?'other':'obsolete'}));await old;await flush();
+  assert.equal(timers.size,1,'the final list refresh stays owed to this view');assert.equal(delay(),300);
+  const renderCount=renders.length,stale=finishRuns;
+  stale(response({runs:[],active_run_id:ANOTHER?'other':'obsolete'}));await old;await flush();
   assert.equal(renders.length,renderCount,'stale completion must not render');
   assert.equal(state.active,ANOTHER?'other':null,'stale completion must not publish its active run');
-  assert.equal(timers.size,ANOTHER?1:0,'stale detail must not reclaim the timer');
-  if(ANOTHER){assert.equal(delay(),300);await fire();assert(reads.at(-1).startsWith('/api/runs/other/events?'));}
-  else assert.equal(inFlight,0);
+  assert.equal(timers.size,1,'stale detail must not reclaim the timer');assert.equal(delay(),300);
+  await fire();assert.notEqual(finishRuns,stale,'the owed list refresh runs again');
+  finishRuns(response({runs:[],active_run_id:ANOTHER?'other':null}));await flush();
+  assert.equal(renders.length,renderCount,'the list refresh must not re-render the report');
+  if(ANOTHER){assert.equal(timers.size,1);await fire();assert(reads.at(-1).startsWith('/api/runs/other/events?'));}
+  else{assert.equal(timers.size,0);assert.equal(inFlight,0);}
 })()
 """.replace("ANOTHER", str(another_active).lower()))
 
@@ -394,3 +397,60 @@ def test_superseded_reset_releases_reconciliation_reader_without_publishing(mode
   assert.equal(delay(),1800,'stale reset must not replace the resumed timer');
 })()
 """.replace("MODE", repr(mode)))
+
+
+@pytest.mark.parametrize("interruption", ["error", "hidden"])
+def test_final_report_stays_owed_until_it_renders(interruption):
+    run_poll_script(r"""
+(async()=>{
+  let detailReads=0,release=null;
+  readRun=async id=>{
+    detailReads++;
+    if(detailReads===1&&INTERRUPTION==='error')throw new Error('offline');
+    if(detailReads===1)await new Promise(resolve=>{release=resolve;});
+    return {id,state:'completed',seq:4,config:state.config};
+  };
+  pollDetail(state.routeVersion);await flush();
+  events[0].deliver({seq:4,state:'completed',events:[],records:[],checks:[]});await flush();
+  assert.equal(detailReads,1);
+  if(INTERRUPTION==='hidden'){
+    document.visibilityState='hidden';listeners.visibilitychange();
+    release();await flush();
+    document.visibilityState='visible';listeners.visibilitychange();
+  }else assert.notEqual(nodes['#connection-error'].textContent,'');
+  assert(!renders.includes('completed'),'the final report has not rendered yet');
+  assert.equal(timers.size,1,'the final report must stay owed to this view');
+  await fire();
+  events.at(-1).deliver({seq:4,state:'completed',events:[],records:[],checks:[]});await flush();
+  assert.equal(detailReads,2);assert.equal(renders.at(-1),'completed');
+  assert.equal(state.active,null);assert.equal(nodes['#connection-error'].textContent,'');
+  assert.equal(timers.size,0,'nothing is owed once the report and list are current');
+})()
+""".replace("INTERRUPTION", repr(interruption)))
+
+
+@pytest.mark.parametrize("leave", [False, True])
+def test_final_runs_refresh_stays_owed_to_the_same_route_visit(leave):
+    run_poll_script(r"""
+(async()=>{
+  readRun=async id=>({id,state:'completed',seq:4,config:state.config});
+  let listFailures=1,detailReads=0;const originalFetch=fetch;
+  fetch=(path,options)=>{
+    if(path==='/api/runs'&&listFailures){listFailures--;reads.push(path);return Promise.reject(new Error('offline'));}
+    if(path.startsWith('/api/runs/live')&&!path.includes('/events?'))detailReads++;
+    return originalFetch(path,options);
+  };
+  pollDetail(state.routeVersion);await flush();
+  events[0].deliver({seq:4,state:'completed',events:[],records:[],checks:[]});await flush();
+  assert.equal(renders.at(-1),'completed');assert.equal(state.active,null);
+  assert.notEqual(nodes['#connection-error'].textContent,'');
+  assert.equal(timers.size,1,'the final list refresh must stay owed');
+  if(LEAVE){state.routeVersion++;applyPollMode();assert.equal(timers.size,0,'another visit owes nothing');return;}
+  const before=detailReads,renderCount=renders.length;
+  await fire();
+  assert.equal(reads.filter(path=>path==='/api/runs').length,2);
+  assert.equal(detailReads,before,'the retry must not refetch the report');assert.equal(renders.length,renderCount);
+  assert.equal(nodes['#connection-error'].textContent,'');
+  assert.equal(timers.size,0);
+})()
+""".replace("LEAVE", "true" if leave else "false"))

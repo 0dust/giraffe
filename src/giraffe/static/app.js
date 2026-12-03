@@ -34,7 +34,7 @@ function updateAPIKeySummary() {
   const key=apiKeyFor(form.elements.url.value),ref=form.elements.api_key_env?.value.trim();
   $('.row-value',summary).textContent=key?'Set for this tab':ref||'Not set';
 }
-const state = {bootstrap:null, runs:[], storage:null, storageUnavailable:false, cleanup:null, cleanupResult:null, baselines:[], detail:null, config:null, active:null, diskActive:null, routeVersion:0, setupNavigationSequence:0, poll:null, pollGeneration:0, filter:'all', historySearch:'', submitting:false, openTest:null, configView:'form', jsonDraft:null, jsonBase:null, configRevision:0, configBusy:false, showAvailableTests:false, formMode:'normal', formRestartTarget:null, requestPreview:null, previewSequence:0, planTimer:null, setupPreset:null, catalogueFilter:'all', catalogueCategory:'all', catalogueSearch:'', setupStep:1, focusSetupOnEntry:false, returnToReview:false, modelDiscovery:null, modelDiscoverySequence:0, connectionTestsInFlight:0, autoModel:null, datasetSelection:[], datasetImportSequence:0, judgeEditorOpen:null, datasetImport:null, datasetEditor:null, datasetTry:null, migrationNotes:[], dismissedMigrationNotes:[], loadPanels:{}, limitValues:{}, jsonValidation:null};
+const state = {bootstrap:null, runs:[], storage:null, storageUnavailable:false, cleanup:null, cleanupResult:null, baselines:[], detail:null, config:null, active:null, diskActive:null, routeVersion:0, setupNavigationSequence:0, poll:null, pollGeneration:0, handoff:null, filter:'all', historySearch:'', submitting:false, openTest:null, configView:'form', jsonDraft:null, jsonBase:null, configRevision:0, configBusy:false, showAvailableTests:false, formMode:'normal', formRestartTarget:null, requestPreview:null, previewSequence:0, planTimer:null, setupPreset:null, catalogueFilter:'all', catalogueCategory:'all', catalogueSearch:'', setupStep:1, focusSetupOnEntry:false, returnToReview:false, modelDiscovery:null, modelDiscoverySequence:0, connectionTestsInFlight:0, autoModel:null, datasetSelection:[], datasetImportSequence:0, judgeEditorOpen:null, datasetImport:null, datasetEditor:null, datasetTry:null, migrationNotes:[], dismissedMigrationNotes:[], loadPanels:{}, limitValues:{}, jsonValidation:null};
 // The run report view reads app data only through this source and its own view state.
 const runViewSource={get detail(){return state.detail;},get bootstrap(){return state.bootstrap;},get baselines(){return state.baselines;},get runs(){return state.runs;},
   get routeVersion(){return state.routeVersion;},get reportRouteActive(){return state.reportRouteActive;},plannedRequests:detail=>plannedRequests(detail),keepPending:id=>keepPending(id)};
@@ -222,10 +222,13 @@ function applyPollMode(delay) {
   if(state.pollStatusOnly){if(state.active)callback=pollRunStatus;}
   else if(location.hash==='#new'){callback=pollNew;nextDelay=state.active?300:10000;}
   else if(!reportRoute())callback=pollRuns;
-  else if(state.reportRouteActive&&state.detail?.id===reportRoute().id&&activeState(state.detail))callback=pollDetail;
+  else if(state.reportRouteActive&&state.detail?.id===reportRoute().id&&(activeState(state.detail)||handoffOwed()))callback=pollDetail;
   else if(state.active)callback=pollRunStatus;
   if(callback)schedulePoll(callback,state.routeVersion,delay??nextDelay);
 }
+// A finished run still owes its final report and a fresh runs list to the detail view
+// that watched it; the handoff belongs to that run and that route visit.
+function handoffOwed() { const h=state.handoff;return Boolean(h&&h.id===state.detail?.id&&h.version===state.routeVersion); }
 async function refreshStorage(current=()=>true) {
   if(!storageVisible())return;
   try{const storage=await api('/api/storage');if(!current())return;state.storage=storage;state.storageUnavailable=false;}
@@ -409,7 +412,7 @@ async function route() {
   for(const id of ['baseline-dialog','comparison-dialog','storage-dialog']){const dialog=$('#'+id);if(dialog?.open)dialog.close();}
   if ($('#new-run-form')) captureFormDraft();
   window.scrollTo?.({top:0,left:0,behavior:'instant'});
-  state.pollStatusOnly=false;applyPollMode(null);const version=++state.routeVersion;const hash=location.hash;
+  state.pollStatusOnly=false;state.handoff=null;applyPollMode(null);const version=++state.routeVersion;const hash=location.hash;
   try {
     if(!hash){location.hash=state.active?linkRun(state.active):'#new';return;}
     if (hash==='#new') { updateNav('new','New run');state.config ||= clone(state.bootstrap.config);const focusSetup=state.focusSetupOnEntry;state.focusSetupOnEntry=false;renderNew();enterRoute();if(pendingTimeoutSetting){const path=pendingTimeoutSetting;pendingTimeoutSetting=null;focusSetting(path,{explicit:true});}else if(focusSetup)syncSetupStep({focus:true});applyPollMode(state.active?3000:10000);return; }
@@ -484,6 +487,7 @@ let detailEpoch=0,detailSequence=0,lastDetailSequence=0;
 async function pollDetail(version,{generation=state.pollGeneration}={}) {
   const current=()=>pollCurrent(version,generation);if(!current())return;
   const key=reportRouteKey(),id=state.detail.id,epoch=detailEpoch,sequence=++detailSequence;
+  if(handoffOwed()&&state.handoff.reportShown)return finishHandoff(id,key,current);
   try {
     const delta=await runEvents(id,state.detail.seq,generation);if(!current() || state.detail?.id!==id || sequence<lastDetailSequence||reportRouteKey()!==key)return;
     if(!activeState(state.detail)&&activeState({state:delta.state}))return;
@@ -491,6 +495,7 @@ async function pollDetail(version,{generation=state.pollGeneration}={}) {
     let detail=delta.reset?reconcileRunDetail(await fetchRunDetail(id,{handoff:true})):mergeRunEvents(state.detail,delta);
     if(!current() || state.detail?.id!==id || sequence<lastDetailSequence||reportRouteKey()!==key)return;
     const completed=!activeState(detail);
+    if(completed&&!handoffOwed())state.handoff={id,version,reportShown:false};
     if(completed&&!delta.reset){detail=reconcileRunDetail(await fetchRunDetail(id,{handoff:true}));if(!current()||state.detail?.id!==id||sequence<lastDetailSequence||reportRouteKey()!==key)return;}
     detail.state=nextLiveRunState(wasStopping?RUN.STOPPING:null,detail.state);
     if([RUN.RUNNING,RUN.QUEUED].includes(detail.state)&&(epoch!==detailEpoch||state.stopPending?.id===id)){
@@ -507,8 +512,16 @@ async function pollDetail(version,{generation=state.pollGeneration}={}) {
     else if(summaryFocus){const disclosure=$('.all-requests');disclosure?.querySelector('summary')?.focus({preventScroll:true});}
     else if(action==='stop')$('[data-action="stop"]')?.focus({preventScroll:true});
     if(activeState(detail))applyPollMode(delta.reset||delta.idle?1800:300);
-    else {if(state.active===id)setActive(null);await refreshRuns({current});if(current()&&reportRouteKey()===key)applyPollMode(3000);}
+    else {if(handoffOwed())state.handoff.reportShown=true;await finishHandoff(id,key,current);}
   } catch(error) {if(error.name==='AbortError'||!current()||state.detail?.id!==id||sequence<lastDetailSequence||reportRouteKey()!==key)return;if(epoch!==detailEpoch){applyPollMode(500);return;}connectionError(error.message+' Reconnecting; the suite may still be running.');applyPollMode(3000);}
+}
+async function finishHandoff(id,key,current) {
+  if(state.active===id)setActive(null);
+  try{await refreshRuns({current});}
+  catch(error){if(error.name==='AbortError'||!current()||reportRouteKey()!==key)return;connectionError(error.message+' Your saved runs have not changed.');applyPollMode(3000);return;}
+  if(!current()||reportRouteKey()!==key)return;
+  if(state.handoff?.id===id)state.handoff=null;
+  connectionError();applyPollMode(3000);
 }
 function suiteList() { return `<ol class="suite-list">${(state.bootstrap.checks || []).map((c,i)=>`<li><span class="index">${String(i+1).padStart(2,'0')}</span><span>${escape(c.title)}</span>${c.optional?'<small>OPT</small>':''}</li>`).join('')}</ol>`; }
 function filteredRuns() {
