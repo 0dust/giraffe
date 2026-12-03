@@ -3528,6 +3528,10 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
                 raise JournalInUseOrChanged
             preserve_evidence = preserve_evidence or not created_with_evidence_lock(directory)
         try:
+            held.enter_context(run_folder_lock(directory))
+        except OSError as error:
+            raise ReportWriteError(error, "report.json", json_complete=False) from error
+        try:
             if not is_baseline_path(directory):
                 update_metadata(directory, {"latency_summary": latency_summary(report)})
         except Exception as error:
@@ -3539,7 +3543,6 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
                 retained.warnings.append(warning)
         _storage_limited(retained, max_run_storage)
         try:
-            held.enter_context(run_folder_lock(directory))
             _atomic_write_chunks(json_path, _report_json_chunks(retained))
         except PublishedWriteError as error:
             # report.json is durably renamed into place; only the directory fsync failed.

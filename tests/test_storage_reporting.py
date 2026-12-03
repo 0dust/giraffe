@@ -45,6 +45,37 @@ def test_limit_drops_nonfailure_bodies_first_and_preserves_original(tmp_path):
             assert getattr(original, field) == getattr(retained, field)
 
 
+@pytest.mark.realtime(reason="a second process probes the folder lock during each report preparation step")
+def test_report_applies_the_storage_limit_and_writes_latency_once_under_lock(tmp_path, monkeypatch):
+    from giraffe import reporting
+    from tests.test_folder_operations import taken_elsewhere
+
+    latency_writes = []
+    storage_passes = []
+    update_metadata = reporting.update_metadata
+    storage_limited = reporting._storage_limited
+
+    def update(directory, changes):
+        if "latency_summary" in changes:
+            latency_writes.append(taken_elsewhere(directory))
+        return update_metadata(directory, changes)
+
+    def limit(report, max_bytes):
+        storage_passes.append(taken_elsewhere(tmp_path))
+        return storage_limited(report, max_bytes)
+
+    monkeypatch.setattr(reporting, "update_metadata", update)
+    monkeypatch.setattr(reporting, "_storage_limited", limit)
+    report = report_with_bodies()
+    report.requests = report.requests[:1]
+    report.requests[0].output = "x" * (128 * 1024)
+    saved, _ = saved_report(tmp_path, report, 32 * 1024)
+    assert saved.requests[0].output == ""
+    assert saved.manifest["storage"]["response_bodies_omitted"] == 1
+    assert latency_writes == [True]
+    assert storage_passes == [True]
+
+
 def test_metadata_is_saved_when_even_bodyless_json_exceeds_limit(tmp_path):
     report = report_with_bodies()
     saved, path = saved_report(tmp_path, report, 1)
