@@ -36,8 +36,8 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import (DEFAULT_LIMITS, fsync_directory, is_baseline_path, journal_intact, open_run_file,
-                      run_folder_lock, update_metadata, write_metadata)
+from .storage import (DEFAULT_LIMITS, RECOVERY_DESTINATION_GUIDANCE, fsync_directory, is_baseline_path, journal_intact, open_run_file,
+                      report_destination_identity, run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 
@@ -3451,6 +3451,7 @@ class ReportWriteError(OSError):
         super().__init__(error.errno, error.strerror, error.filename)
         self.failed_file = failed_file
         self.json_complete = json_complete
+        self.preserved_report_identity: list[int] | None = None
 
 
 def _write_failure_reason(error: OSError) -> str:
@@ -3531,12 +3532,19 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(run_folder_lock(directory))
-            _atomic_write_chunks(json_path, _report_json_chunks(retained))
-        except PublishedWriteError as error:
-            # report.json is durably renamed into place; only the directory fsync failed.
-            raise ReportWriteError(error, "report.json", json_complete=True) from error
         except OSError as error:
             raise ReportWriteError(error, "report.json", json_complete=False) from error
+        try:
+            _atomic_write_chunks(json_path, _report_json_chunks(retained))
+        except PublishedWriteError as error:
+            # report.json is already in place; only the directory fsync failed.
+            raise ReportWriteError(error, "report.json", json_complete=True) from error
+        except OSError as error:
+            failure = ReportWriteError(error, "report.json", json_complete=False)
+            # A later publisher must never be mistaken for this write's leftover.
+            with contextlib.suppress(OSError):
+                failure.preserved_report_identity = report_destination_identity(json_path)
+            raise failure from error
         # The completed, durably published report now owns the evidence. A crash
         # before this point must leave the journal available for recovery. A preserved
         # journal needs no second fsync: _atomic_write_chunks already synced the rename.
@@ -3569,6 +3577,7 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
               f"{len(report.requests)} requests was {'kept for recovery' if kept else 'lost'}; ")
     # A failed atomic replacement never changes the destination. Only an orphaned
     # Giraffe page needs cleanup; an existing report and its companion stay together.
+    previous = getattr(error, "preserved_report_identity", None)
     try:
         with run_folder_lock(directory, blocking=False):
             try:
@@ -3578,7 +3587,10 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
     except OSError:
         logger.debug("Could not check for an orphaned report page in %s", directory, exc_info=True)
     message = prefix + "a summary was saved."
-    summary = {**finished_fields(cause_of(report), report.abort_reason), "run_id": report.run_id, "overall": report.overall, "state": states.RUN_ERROR,
+    if previous is not None and kept:
+        message += " " + RECOVERY_DESTINATION_GUIDANCE
+    summary = {**({"preserved_report_identity": previous} if previous is not None and kept else {}),
+               **finished_fields(cause_of(report), report.abort_reason), "run_id": report.run_id, "overall": report.overall, "state": states.RUN_ERROR,
                "started_at": report.started_at, "finished_at": report.finished_at,
                "request_counts": report.observations.get("request_counts"), "summary_saved": True, "error": message,
                "checks": [{"id": check.id, "target": check.target, "title": check.title[:MAX_FAILURE_SUMMARY_TITLE_CHARS],
@@ -3591,7 +3603,7 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
     except PublishedWriteError:
         return message  # summary.json is in place; only the directory fsync failed
     except OSError:
-        return prefix + "no summary could be saved."
+        return message.replace("a summary was saved.", "no summary could be saved.", 1)
     return message
 
 

@@ -24,7 +24,7 @@ from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.storage import (NO_RECOVERY, run_recovery as storage_run_recovery, ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
-                             report_facts, run_size)
+                             report_facts, recovery_destination_occupied, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
 COMPACT_REQUEST_FIELDS = frozenset({
@@ -119,6 +119,7 @@ def public_metadata(value: dict) -> dict:
 
 def public_summary(value: dict) -> dict:
     """A saved summary.json (report could not be saved) as the wire shows it."""
+    value.pop("preserved_report_identity", None)
     value["request_counts"] = (known_request_counts(value.get("request_counts"))
                                or unavailable_request_counts(value.get("request_counts")))
     return value
@@ -230,8 +231,12 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     summary_path = directory / "summary.json" if directory is not None else None
     summary = None
     summary_present = summary_path is not None and summary_path.is_file()
+    try:
+        occupied = journal_present and recovery_destination_occupied(directory, meta)
+    except OSError:
+        occupied = True  # Do not present a report whose ownership cannot currently be established.
     report_valid = False
-    if summary_present and report_path.is_file() and not report_path.is_symlink():
+    if not occupied and summary_present and report_path.is_file() and not report_path.is_symlink():
         # A valid report.json outranks a stale summary.json, as in derivation (F14).
         with contextlib.suppress(ReportUnreadableError):
             report_valid = isinstance(report_facts(report_path), ReportFacts)
@@ -239,7 +244,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
         try:
             summary = deepcopy(read_summary(summary_path))
             # An intact journal of a run with its own metadata is still recoverable (F14).
-            if not journal_present or not meta:
+            if occupied or not journal_present or not meta:
                 meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
                         or "The report could not be saved. Only check summaries are available."}
         except (OSError, ValueError):
@@ -247,7 +252,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     if not meta and not report_path.is_file():
         raise HTTPException(404, "Unknown run")
     persisted, unsupported = None, False
-    if report_path.is_file() and summary is None:
+    if not occupied and report_path.is_file() and summary is None:
         try:
             if listing or not report_content:
                 persisted = read_listing_report(report_path)

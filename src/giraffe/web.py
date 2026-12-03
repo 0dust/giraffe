@@ -87,7 +87,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
-                             RecoverySelection, committing, select_recovery, validated_report_identity,
+                             RecoverySelection, committing, recovery_destination_occupied, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
                              recovery_retry_at, run_recovery, UNREADABLE_RUN_REASON,
                              _read as read_saved_metadata)
@@ -1716,6 +1716,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             # Never replaced or downgraded on a failed read; the next sweep retries.
             logger.warning("Could not read the report of %s (%s)", directory.name, type(error.__cause__).__name__)
             return True
+        if recovery_destination_occupied(directory, meta, saved):
+            return False  # The user must move the older report aside before rebuilding here.
         if saved is not None and not isinstance(saved, ReportFacts):
             return False  # A complete report from another schema is never rewritten.
         now = _now()
@@ -1785,6 +1787,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
         with committing(token) as holds:
             if holds and directory.is_dir():
+                if recovery_destination_occupied(directory, read_saved_metadata(directory / ".web.json"), token.report):
+                    return False
                 if isinstance(token.report, ReportFacts):
                     with contextlib.suppress(OSError):
                         (directory / "summary.json").unlink(missing_ok=True)

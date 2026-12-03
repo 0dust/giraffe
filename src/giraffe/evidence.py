@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from . import states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
-from .storage import fsync_directory
+from .storage import failed_export_destination, fsync_directory
 from .timeout_warning import format_timeout_warning
 
 logger = logging.getLogger(__name__)
@@ -470,7 +470,10 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
         warning_messages.extend(format_timeout_warning(warning) for warning in warnings.values())
     from .models import overall_status
     request_counts = _recovered_request_counts(records.values(), preflight, snapshot)
-    return RunReport(run_id=header.get("run_id", meta.get("run_id", directory.name)),
+    # Final export knew the report ID; the live evidence writer may have used the folder name.
+    _, failed_id = failed_export_destination(directory, meta)
+    run_id = failed_id or header.get("run_id", meta.get("run_id", directory.name))
+    return RunReport(run_id=run_id,
         started_at=header.get("started_at", meta.get("started_at", datetime.now(timezone.utc).isoformat())),
         finished_at=datetime.now(timezone.utc).isoformat(), overall=overall_status(list(checks.values()), reason), manifest=manifest,
         requests=list(records.values()), checks=list(checks.values()),

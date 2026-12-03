@@ -683,7 +683,8 @@ def publish_recovered_report(directory: Path | str, report: "models.RunReport", 
     # Lock order: the folder's report lock before the run's metadata lock (write_report
     # takes both again, re-entrantly).
     with run_folder_lock(directory), run_lock(directory):
-        if report_facts(directory / "report.json") is not None:  # raises when unreadable now
+        if (report_facts(directory / "report.json") is not None
+                or recovery_destination_occupied(directory, read_metadata(directory))):
             return False
         if selection is not None:
             with committing(selection) as holds:
@@ -711,6 +712,11 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             report = report_facts(directory / "report.json")
         except ReportUnreadableError:
             return meta, {}, ()  # no change until it can be read
+    try:
+        if recovery_destination_occupied(directory, meta, report):
+            return meta, {}, ()  # The saved report belongs to a different publication.
+    except OSError:
+        return meta, {}, ()  # Ownership is unknown until the files can be read.
     if isinstance(report, ForeignReport):
         return meta, {}, ()  # a complete report from another schema is never derived from
     # Lazy, in precedence order (F14): a lower-precedence file is read only when every
@@ -773,6 +779,11 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
         except ReportUnreadableError as error:
             logger.warning("Not reconciling %s: %s", directory.name, error)
             return None
+    try:
+        if recovery_destination_occupied(directory, read_metadata(directory), report):
+            return None  # Preserve the failed run's summary and the existing report.
+    except OSError:
+        return None
     if isinstance(report, ForeignReport):
         return None  # complete under another schema: its metadata and summary.json stay
     if report is not None:
@@ -1334,6 +1345,61 @@ def journal_released(directory: Path, meta: dict) -> bool:
 REPORT_OWNS: Final = "owns"
 REPORT_NOT_OWNS: Final = "not_owns"
 REPORT_UNKNOWN: Final = "unknown"
+REPORT_CONFLICT: Final = "conflict"
+
+RECOVERY_DESTINATION_GUIDANCE = ("Move the existing report.json and any companion report.html to a safe "
+                                 "location, then run giraffe report on the run directory to recover the journal.")
+
+
+def report_destination_identity(path: Path) -> list[int]:
+    """Identity of the directory entry itself, including a symlink that a failed write preserved."""
+    info = path.lstat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def failed_export_destination(directory: Path, meta: dict) -> tuple[list | None, str | None]:
+    """The preserved entry and intended final run ID recorded by an unsuccessful export."""
+    try:
+        summary = read_json_object(directory / "summary.json")
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        summary = {}
+    # Other I/O errors propagate: an unreadable summary may be the only evidence
+    # that the report at this path belongs to a different run.
+    previous = summary.get("preserved_report_identity")
+    failed_id = meta.get("run_id") if meta.get("error_kind") == states.ERROR_KIND_REPORT_UNSAVED else None
+    if isinstance(previous, list) and len(previous) == 4:
+        failed_id = failed_id or summary.get("run_id")
+    else:
+        previous = None
+    return previous, failed_id if isinstance(failed_id, str) and failed_id else None
+
+
+def recovery_destination_occupied(directory: Path, meta: dict, report: Any = _MISSING) -> bool:
+    """A failed export left its journal alongside a pre-existing report destination.
+
+    Journal headers may use a folder name while final reports use a generated run ID.
+    The failed export records the destination it actually observed; a new publication
+    no longer matches. Older failures (or a failed summary write) can still identify a
+    different valid report using the final run ID recorded by the CLI or UI.
+    """
+    if not (directory / "evidence.jsonl").is_file():
+        return False
+    path = directory / "report.json"
+    previous, failed_id = failed_export_destination(directory, meta)
+    if previous is None and not failed_id:
+        return False
+    try:
+        current = report_destination_identity(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if current == previous:
+        return True
+    if report is _MISSING or report is True:
+        report = report_facts(path)
+    if isinstance(report, (ReportFacts, models.RunReport)):
+        return report.run_id != failed_id
+    # Another schema or an unrecognized file cannot be the successful publication of this run.
+    return True
 
 
 def report_identity(path: Path | str) -> list[int] | None:
@@ -1369,6 +1435,8 @@ def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict |
 
     - ``REPORT_OWNS``: a valid report, or a complete one from another schema.
     - ``REPORT_NOT_OWNS``: missing, corrupt, truncated or invalid (recovery may replace it).
+    - ``REPORT_CONFLICT``: a failed export retained an earlier file. It occupies the
+      destination but does not own the journal; manual recovery requires moving it aside.
     - ``REPORT_UNKNOWN``: it exists but cannot be read now. Never "owns" for cleanup
       protection, never replaced or counted against the retry budget, and a release
       records the journal version.
@@ -1379,6 +1447,11 @@ def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict |
     again (listing, storage and cleanup across processes); it is still opened, so one that
     cannot be read now is unknown.
     """
+    try:
+        if recovery_destination_occupied(Path(directory), meta or {}, report):
+            return REPORT_CONFLICT
+    except OSError:
+        return REPORT_UNKNOWN
     if report is _MISSING:
         recorded = (meta or {}).get("report_identity")
         if isinstance(recorded, list) and recorded == report_identity(Path(directory) / "report.json"):
@@ -1411,22 +1484,25 @@ def run_recovery(directory: Path | str, meta: dict, *, report: Any = _MISSING,
     intact unreleased journal reads ``given_up``.
     """
     directory = Path(directory)
-    if not meta or (directory / "evidence.jsonl").is_symlink() or not (directory / "evidence.jsonl").exists():
+    if (directory / "evidence.jsonl").is_symlink() or not (directory / "evidence.jsonl").exists():
         return dict(NO_RECOVERY)  # no journal: nothing to recover (and nothing more to read)
     try:
         journal = journal_intact(directory)
     except OSError:
         journal = True  # unreadable now: the sweep's rebuild of it counts as a failed attempt
-    complete = journal and report_ownership(directory, report, meta) != REPORT_NOT_OWNS
+    ownership = report_ownership(directory, report, meta) if journal else REPORT_NOT_OWNS
+    complete = ownership in (REPORT_OWNS, REPORT_UNKNOWN)
     attempts = recovery_attempts(meta)
     state = meta.get("state")
+    if ownership == REPORT_CONFLICT and state is None:
+        state = states.RUN_ERROR  # The failure summary alone can prove that manual recovery is needed.
     if state in states.RUN_IN_PROGRESS_STATES and not run_alive(directory, meta, active_id=active_id):
         state = states.RUN_INTERRUPTED  # a dead writer: the sweep recovers it like an interrupted run
     settled = not journal or complete or state is None or state in states.RUN_IN_PROGRESS_STATES
     state = states.recovery_state(
         state, error_kind=meta.get("error_kind"), journal_intact=journal,
         report_complete=complete, released=journal and journal_released(directory, meta), attempts=attempts,
-        adoptable=settled or is_giraffe_run(directory, meta))
+        adoptable=ownership != REPORT_CONFLICT and (settled or is_giraffe_run(directory, meta)))
     retry_at = recovery_retry_at(meta) if state == states.RECOVERY_RETRYING else None
     return {"state": state, "attempts": 0 if state == states.RECOVERY_NONE else attempts,
             "max_attempts": states.RECOVERY_MAX_ATTEMPTS,
@@ -1526,7 +1602,13 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
         modified = directory.stat().st_mtime
     except (FileNotFoundError, NotADirectoryError):
         return None
-    meta = _read(directory / ".web.json")
+    try:
+        meta = read_run_metadata(directory / ".web.json")
+        unreadable_journal_owner = False
+    except UnreadableMetadataError:
+        meta = {}
+        # The failed run's only ownership record may be in this unreadable file.
+        unreadable_journal_owner = (directory / "evidence.jsonl").exists()
     meta_run_id = meta.get("run_id") if isinstance(meta.get("run_id"), str) else None
     report = {}
     if (not (meta.get("id") == directory.name and meta.get("started_at") and meta_run_id)
@@ -1535,7 +1617,9 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
     started = _timestamp(meta.get("started_at"), _timestamp(report.get("started_at"), modified))
     kept = (directory / ".keep").exists() or (directory / ".keep").is_symlink()
     reason = None
-    if not is_giraffe_run(directory, meta, report):
+    if unreadable_journal_owner:
+        reason = UNREADABLE_RUN_REASON
+    elif not is_giraffe_run(directory, meta, report):
         reason = "not a Giraffe run"
     elif directory.name == active_id:
         reason = "active run"

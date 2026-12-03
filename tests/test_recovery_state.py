@@ -1250,3 +1250,105 @@ async def test_post_publish_metadata_matches_the_report_on_disk(tmp_path, monkey
     if "report_identity" in meta:
         assert meta["report_identity"] == storage.report_identity(directory / "report.json")
         assert meta["run_id"] == "replacement-run", meta
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("recover_with,missing,foreign_schema", [
+    ("cli", None, False), ("cli", "metadata", False), ("sweep", "summary", False), ("sweep", "summary", True),
+])
+async def test_failed_export_preserves_previous_report_and_protects_new_evidence(
+        tmp_path, monkeypatch, capsys, recover_with, missing, foreign_schema):
+    from giraffe import reporting
+    from giraffe.evidence import EvidenceWriter
+    from giraffe.report_html import write_report_html
+    from tests.test_report_write_failures import tiny_report
+
+    directory = tmp_path / "saved"
+    older = tiny_report()
+    older.run_id = "old"
+    report_path = reporting.write_report(older, directory)
+    page = write_report_html(directory).path
+    if foreign_schema:
+        value = json.loads(report_path.read_bytes())
+        value["schema_version"] = "5"
+        report_path.write_text(json.dumps(value))
+    original_json, original_html = report_path.read_bytes(), page.read_bytes()
+    old_identity = storage.report_identity(report_path)
+
+    failed = tiny_report()
+    failed.run_id = "new"
+    failed.requests[0].id = "new-answer"
+    writer = EvidenceWriter(directory, failed.manifest, started_at=failed.started_at)
+    writer.record_finished(failed.requests[0])
+    writer.close()
+    replace = Path.replace
+
+    def no_space(path, target):
+        if target == report_path or (missing == "summary" and target.name == "summary.json"):
+            raise OSError(errno.ENOSPC, "full")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", no_space)
+        with pytest.raises(reporting.ReportWriteError) as error:
+            reporting.write_report(failed, directory)
+        message = reporting.save_failure_summary(failed, directory, error.value)
+    meta = update_metadata(directory, {"id": directory.name, "state": states.RUN_ERROR,
+                           "error_kind": states.ERROR_KIND_REPORT_UNSAVED, "error": message,
+                           "run_id": failed.run_id, "report_identity": old_identity})
+    if missing == "metadata":
+        (directory / ".web.json").unlink()
+        meta = {}
+    assert "kept for recovery" in message
+    assert storage.run_recovery(directory, meta)["state"] == "given_up"
+    if missing:
+        # A transient read failure of the sole ownership record must never make cleanup eligible.
+        marker = directory / ("summary.json" if missing == "metadata" else ".web.json")
+        marker.chmod(0)
+        try:
+            assert not storage.cleanup_plan(tmp_path, keep_latest=0)["candidates"]
+            assert storage.reconcile_run_metadata(directory) is None
+            async with served(tmp_path) as (_, client):
+                assert (await client.get(f"/api/runs/{directory.name}")).status_code == 200
+            assert marker.is_file()
+        finally:
+            marker.chmod(0o600)
+    # Touching the older report changes its cached identity without settling the journal.
+    info = report_path.stat()
+    os.utime(report_path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+    assert storage.run_recovery(directory, meta)["state"] == "given_up"
+    plan = storage.cleanup_plan(tmp_path, keep_latest=0)
+    assert not plan["candidates"] and plan["protected"][0]["protected_reason"] == "unrecovered request evidence"
+    async with served(tmp_path) as (_, client):
+        detail = await surfaces(client)
+        assert detail["recovery"]["state"] == "given_up" and detail["report"] is None
+        assert detail["error"] == message
+    assert main(["report", str(directory), "--summary-md", str(tmp_path / "blocked.md")]) == 4
+    assert "Move the existing report.json" in capsys.readouterr().err
+    assert report_path.read_bytes() == original_json and page.read_bytes() == original_html
+    if recover_with == "cli":
+        assert detail["summary"]["run_id"] == failed.run_id
+        assert (directory / "summary.json").is_file()
+    else:
+        assert detail["summary"] is None
+
+    if meta:  # Only a run with lifecycle metadata can be explicitly released.
+        set_kept(directory, False)
+        assert storage.run_recovery(directory, meta_of(directory)) == NONE
+        with (directory / "evidence.jsonl").open("a") as stream:
+            stream.write("\n")
+        assert runs_list(tmp_path, capsys)["protected_reason"] == "unrecovered request evidence"
+    report_path.rename(tmp_path / "old.json")
+    page.rename(tmp_path / "old.html")
+    if meta:
+        assert storage.run_recovery(directory, meta_of(directory))["state"] == "pending"
+    if recover_with == "cli":
+        assert main(["report", str(directory), "--summary-md", str(tmp_path / "recovered.md")]) == 0
+    async with served(tmp_path) as (_, client):
+        detail = await surfaces(client)
+    assert detail["recovery"] == NONE
+    assert detail["report"]["run_id"] == failed.run_id
+    assert [row["id"] for row in detail["report"]["requests"]] == ["new-answer"]
+    assert not (directory / "summary.json").exists()
+    assert (tmp_path / "old.json").read_bytes() == original_json
+    assert (tmp_path / "old.html").read_bytes() == original_html
