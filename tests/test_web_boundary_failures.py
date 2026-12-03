@@ -35,6 +35,7 @@ def test_finalization_budget_releases_run_and_preserves_saved_report(tmp_path, m
 
     class Writer:
         dropped_count = 0
+        journal_id = None
         stopped = False
 
         def __init__(self, *args, **kwargs):
