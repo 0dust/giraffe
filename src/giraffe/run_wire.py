@@ -17,14 +17,14 @@ from typing import Callable
 
 from fastapi import HTTPException
 
-from giraffe import states
+from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.storage import (NO_RECOVERY, RECOVERY_DESTINATION_GUIDANCE, run_recovery as storage_run_recovery,
-                             ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
+                             ForeignReport, ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
                              report_facts, recovery_destination_occupied, run_alive, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
@@ -38,7 +38,7 @@ COMPACT_REQUEST_FIELDS = frozenset({
     "load_point", "workload"})
 # Run metadata written after report.json is final (cleanup, keep, size, memory of
 # the export itself, warnings about later files). A stable detail leaves it out.
-VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup")
+VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup", "activity")
 
 
 def _read_object(path: Path) -> dict:
@@ -257,18 +257,21 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     if not occupied and report_path.is_file() and summary is None:
         try:
             if listing or not report_content:
+                if not listing:
+                    # Events need detail's schema verdict before the compact reader can
+                    # interpret fields that may be malformed or belong to a foreign schema.
+                    facts = report_facts(report_path)
+                    if isinstance(facts, ForeignReport):
+                        raise HTTPException(410, facts.message)
+                    if facts is None:
+                        raise HTTPException(404, "Saved report is unreadable")
                 persisted = read_listing_report(report_path)
-                if persisted is not None and not listing:
-                    # Detail semantics without the body: a schema-invalid report is
-                    # unreadable exactly as a full parse finds it (cached per revision).
-                    try:
-                        persisted = deepcopy(persisted) if report_facts(report_path) is not None else None
-                    except ReportUnreadableError:
-                        persisted = None
                 if persisted is None:
                     raise HTTPException(404, "Saved report is unreadable")
                 if "schema_version" in persisted and (schema := report_schema_error(persisted["schema_version"])):
                     raise HTTPException(410, schema)
+                if not listing:
+                    persisted = dict(persisted)  # detail adds conditions to this cached summary
             else:
                 persisted = dict(read_api_report(report_path))
         except (HTTPException, OSError) as exc:
@@ -343,7 +346,9 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                        recovery(directory, recovery_meta,
                                 report_available=True if report_content and not listing
                                 and (persisted is not None or unsupported) else None))
-    detail = {"id": identifier, "state": state,
+    activity = (storage.run_activity(directory, meta)
+                if directory is not None and not stable and not live and state in states.RUN_OWNED_STATES else None)
+    detail = {"id": identifier, "state": state, "activity": activity,
             **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                if journal_after is not None else {}),
             "timeout_warnings": timeout_warnings,

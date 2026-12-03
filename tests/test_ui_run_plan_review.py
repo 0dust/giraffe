@@ -154,7 +154,7 @@ def test_context_advisory_lives_once_beside_load_tokens_and_refreshes_without_hi
     run_render_checks('const config=' + config.model_dump_json() + ',plan=' + json.dumps(plan) + r''';
 state.config=config;state.bootstrap.config=config;
 state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config,plan};
-$('#main').innerHTML='<div id="request-plan"></div>'+renderLoadEditor(config);
+$('#main').innerHTML='<div id="request-plan"></div><button id="start-run"></button>'+renderLoadEditor(config);
 const advisory=$('[data-load-context-warning]');assert(advisory);
 const unknown=advisory.querySelector('.notice.setting-issue');assert(unknown);
 assert(!unknown.classList.contains('warning'));assert.equal(unknown.getAttribute('role'),'status');
@@ -162,14 +162,52 @@ assert(!unknown.textContent.includes('local · '));
 assert.equal((advisory.textContent.match(/Context window unknown/g)||[]).length,1);
 assert(advisory.closest('.load-section').textContent.includes('Data profile'));
 assert(advisory.querySelector('[data-setting-path="load_test.profile.long.input_tokens"]'));
+const review=$('#request-plan');
+renderRequestPlan();
+const notices=[...review.querySelectorAll('.notice')].filter(node=>node.textContent.includes('Context window unknown'));
+assert.equal(notices.length,1);
+assert.equal(notices[0].closest('details'),null);
+assert.equal(notices[0].querySelector('p').textContent,unknown.querySelector('p').textContent);
+assert.equal($('#start-run').disabled,false);
 plan.errors=[{msg:'Input exceeds the known endpoint context window.',fields:['load_test.profile.long.input_tokens']}];
 const blueprint=renderRunBlueprint(config,plan);assert.doesNotMatch(blueprint,/Context window unknown|Endpoint context window unknown/);
 assert.match(blueprint,/Input exceeds the known endpoint context window/);
-renderRequestPlan();assert.doesNotMatch($('#request-plan').textContent,/Context window unknown|Endpoint context window unknown/);
+renderRequestPlan();assert.equal($('#start-run').disabled,true);
 assert.match($('#request-plan').textContent,/Input exceeds the known endpoint context window/);
-state.requestPreview.status='pending';syncLoadDisplay(config);assert.equal(advisory.textContent,'');
+state.requestPreview.status='pending';syncLoadDisplay(config);renderRequestPlan();
+assert.equal(advisory.textContent,'');assert.doesNotMatch(review.textContent,/Context window unknown/);
 state.requestPreview.status='current';syncLoadDisplay(config);assert.match(advisory.textContent,/Context window unknown/);
-plan.load_warnings=plan.load_warnings.filter(row=>row.kind!=='context_window_unknown');syncLoadDisplay(config);assert.equal(advisory.textContent,'');
+state.requestPreview.revision++;renderRequestPlan();assert.doesNotMatch(review.textContent,/Context window unknown/);
+state.requestPreview.revision=state.configRevision;
+plan.load_warnings=plan.load_warnings.filter(row=>row.kind!=='context_window_unknown');
+syncLoadDisplay(config);assert.equal(advisory.textContent,'');
+''', dom=True)
+
+
+@pytest.mark.realtime(reason="Renders the Review screen in a Node subprocess")
+def test_review_identifies_only_endpoints_with_an_unknown_window():
+    config = RunConfig(checks=['load'], targets=[
+        {'name': name, 'url': 'http://unused.test/v1', 'model': 'test'}
+        for name in ('alpha', 'beta')
+    ])
+
+    def preview(windows):
+        return request_plan(config, context_windows={
+            name: {'value': 65536, 'source': 'test'} for name in windows
+        })
+
+    run_render_checks('const config=' + config.model_dump_json()
+                      + ',mixed=' + json.dumps(preview(['alpha']))
+                      + ',known=' + json.dumps(preview(['alpha', 'beta'])) + r''';
+$('#main').innerHTML='<div id="request-plan"></div>';
+state.config=config;state.bootstrap.config=config;
+state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config,plan:mixed};
+renderRequestPlan();
+const review=$('#request-plan');
+assert.match(review.textContent,/beta · Context window unknown/);
+assert.doesNotMatch(review.textContent,/alpha · Context window unknown/);
+state.requestPreview.plan=known;renderRequestPlan();
+assert.doesNotMatch(review.textContent,/Context window unknown/);
 ''', dom=True)
 
 

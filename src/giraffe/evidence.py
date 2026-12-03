@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict
 from copy import deepcopy
+import contextlib
 import contextvars
 from datetime import datetime, timezone
 import json
@@ -20,7 +21,7 @@ from pydantic import ValidationError
 from . import states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
-from .storage import failed_export_destination, fsync_directory, record_evidence_origin
+from .storage import NotRegularFileError, evidence_lock, failed_export_destination, fsync_directory, open_run_file, record_evidence_origin
 from .timeout_warning import format_timeout_warning
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,21 @@ FSYNC_SECONDS = 1.0
 QUEUE_SIZE = 1024
 CLOSE_SECONDS = 5.0
 QUEUE_WAIT_SECONDS = 0.1
+
+
+# Written at offset zero only by the writer that exclusively creates the journal.
+# A later writer can append a header to an old journal without claiming its inode.
+_LOCKED_HEADER = {"type": "header", "journal_lock": 1}
+_LOCKED_PREFIX = json.dumps(_LOCKED_HEADER, separators=(",", ":"))[:-1].encode() + b","
+
+
+def created_with_evidence_lock(directory: Path) -> bool:
+    """Recognize our own bounded header prefix. Other journals are kept after recovery."""
+    try:
+        with os.fdopen(open_run_file(directory / "evidence.jsonl"), "rb") as stream:
+            return stream.read(len(_LOCKED_PREFIX)) == _LOCKED_PREFIX
+    except (OSError, NotRegularFileError):
+        return False
 
 
 def _has_non_finite(value) -> bool:
@@ -165,14 +181,29 @@ class EvidenceWriter:
             requests=[] if record is None else [record], checks=list(checks))
         return _retained(report)
 
+    @contextlib.contextmanager
+    def _append_stream(self, *, create=False):
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+        path = self.directory / "evidence.jsonl"
+        with evidence_lock(self.directory, appending=True):
+            created = False
+            if create:
+                try:
+                    descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                    created = True
+                except FileExistsError:
+                    descriptor = os.open(path, flags)
+            else:
+                descriptor = os.open(path, flags)
+            with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                yield stream, created
+
     def _write(self):
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            descriptor = os.open(self.directory / "evidence.jsonl",
-                                 os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+            with self._append_stream(create=True) as (stream, created):
                 record_evidence_origin(self.directory, stream.fileno())
-                header = {"type": "header", "run_id": self.run_id, "started_at": self.started_at,
+                header = {**(_LOCKED_HEADER if created else {"type": "header"}), "run_id": self.run_id, "started_at": self.started_at,
                           "manifest": self._retained().manifest}
                 stream.write(_json_line(header, non_finite=_has_non_finite(self.manifest)))
                 stream.flush()
@@ -273,8 +304,7 @@ class EvidenceWriter:
                 if not self.stopped:
                     raise TimeoutError("Evidence writer is still running")
                 self._latest_snapshots["stop_cause"] = dict(cause) if cause is not None else None
-                descriptor = os.open(self.directory / "evidence.jsonl", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
-                with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                with self._append_stream() as (stream, _):
                     stream.write(_json_line({"type": "stop_cause", "stop_cause": self._latest_snapshots["stop_cause"]}))
                     stream.flush()
                     os.fsync(stream.fileno())

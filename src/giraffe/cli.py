@@ -44,8 +44,8 @@ if _required_modules_available():
     from giraffe.models import CHECK_NAMES, ConfigDraft, RunConfig, RunReport, known_request_counts
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
-    from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, load_configuration, load_report,
-                                    migrated_configuration, parser, report_file)
+    from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
+                                    load_configuration, load_report, migrated_configuration, parser, report_file)
 else:
     raise SystemExit(states.EXIT_CODE_USAGE)
 
@@ -74,13 +74,13 @@ def _storage_limits(args: argparse.Namespace) -> dict:
     return {name: getattr(args, name) for name in DEFAULT_LIMITS}
 
 
-def _reconcile(path: Path, report: RunReport | None = None, **options) -> None:
+def _reconcile(path: Path, **options) -> None:
     """Commit the metadata the files on disk imply; OSError propagates (exit 4)."""
     if path.is_dir():
         from giraffe.storage import reconcile_run_metadata
 
         try:
-            reconcile_run_metadata(path, report, **options)
+            reconcile_run_metadata(path, **options)
         except OSError as error:
             # One clear line naming the file, whichever render path failed.
             clear = OSError(f"Could not update run metadata {path / '.web.json'}: "
@@ -127,7 +127,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 except FileNotFoundError:
                     pass
                 else:
-                    _defer(deferred, _reconcile, path, report)
+                    _defer(deferred, _reconcile, path)
                     return report
                 try:
                     _reconcile(path)  # e.g. a summary.json run left running (R-e)
@@ -151,7 +151,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
             alive = run_alive(path, meta)
         if alive:
             raise ValueError("Run may still be running; wait until its writer stops before recovering evidence") from None
-        from giraffe.storage import publish_recovered_report
+        from giraffe.storage import publish_recovered_report, run_folder_lock
 
         try:
             recovered = recover_evidence(path, meta)
@@ -162,22 +162,21 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 report = load_report(path)  # e.g. the web sweep recovered it meanwhile
             except FileNotFoundError:
                 raise error from None
-            _defer(deferred, _reconcile, path, report)
+            _defer(deferred, _reconcile, path)
             return report
         # The single recovery publisher (C1): under the run's lock it backs off when a
         # valid report.json was published (by the web sweep) after the journal read.
-        if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
-            report = load_report(path)
-            _defer(deferred, _reconcile, path, report)
-            return report
-        # Reconciliation removes the superseded summary.json and derives the state and
-        # stop fields from the rebuilt report in one compare-and-set write.
-        _defer(deferred, _reconcile, path, recovered, alive=False)
+        with run_folder_lock(path):
+            if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
+                report = load_report(path)
+                _defer(deferred, _reconcile, path)
+                return report
+            _defer(deferred, _reconcile, path, alive=False, published=True)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
         recovered._recovered_now = True
         return recovered
-    _defer(deferred, _reconcile, path, report)
+    _defer(deferred, _reconcile, path)
     return report
 
 
@@ -622,6 +621,8 @@ def _main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "validate":
             validation_input = load_configuration(args.config)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
             config = migrated_configuration(validation_input)
             from giraffe.planning import request_plan
             from giraffe.latency import load_observations
@@ -637,6 +638,8 @@ def _main(argv: list[str] | None = None) -> int:
                 print("Targets: " + ", ".join(target.name for target in config.targets))
                 print("Checks: " + ", ".join(config.checks))
                 print(f"Maximum requests: {format(config.max_requests, ',') if config.max_requests is not None else 'Not set'}")
+                if config.request_source == "request_pack" and config.request_pack is not None:
+                    print(f"Request pack: {len(config.request_pack.cases)} cases")
                 for warning in warnings:
                     print(f"Warning: {warning}")
                 if args.show_config:
@@ -649,6 +652,8 @@ def _main(argv: list[str] | None = None) -> int:
             from giraffe.open_files import open_file_guard
 
             validation_input = load_configuration(args.config)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
             config = migrated_configuration(validation_input, ConfigDraft)
             preview = pack_preview(config)
             plan = request_plan(config, pack_details=preview,
@@ -821,7 +826,7 @@ def _main(argv: list[str] | None = None) -> int:
                 elif args.html:
                     print(f"HTML: {html_path.resolve()}")  # written, even if the metadata update fails
                     if not deferred:
-                        _defer(deferred, _reconcile, args.run_dir, report)  # clears its warning (F11)
+                        _defer(deferred, _reconcile, args.run_dir)  # clears its warning (F11)
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
             if html_path is None and args.run_dir.is_dir():
@@ -990,7 +995,7 @@ def _main(argv: list[str] | None = None) -> int:
         def save_state(state: str, *, preserve_terminal: bool = False, **details) -> None:
             nonlocal last_saved_state
             from giraffe.reporting import _atomic_write
-            from giraffe.storage import read_run_metadata, run_lock, write_metadata_unless
+            from giraffe.storage import process_identity, read_run_metadata, run_lock, write_metadata_unless
 
             with run_lock(directory):
                 # Strict: an unreadable file raises instead of being replaced (fields lost).
@@ -1001,6 +1006,7 @@ def _main(argv: list[str] | None = None) -> int:
                      "invocation_id": invocation_id,
                      **({"latency_summary": saved["latency_summary"]} if "latency_summary" in saved else {}),
                      "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+                     "owner_process_identity": process_identity(os.getpid()),
                      **({"heartbeat_at": datetime.now(timezone.utc).isoformat()}
                         if state in states.RUN_OWNED_STATES else {}), **details}, allow_nan=False, separators=(",", ":")) + "\n"
                 if preserve_terminal and not write_metadata_unless(directory, json.loads(contents), lambda current: (

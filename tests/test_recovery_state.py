@@ -154,6 +154,27 @@ async def test_sweep_tolerates_malformed_retry_metadata(tmp_path, monkeypatch, v
 
 
 @pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("attempts", [0, "2", 1])
+async def test_sweep_waits_only_for_a_projected_retry_deadline(tmp_path, monkeypatch, attempts):
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    deadline = int(time.time()) + 3600
+    async with served(tmp_path) as (_, client):
+        directory = interrupted(tmp_path, attempts=attempts, recovery_retry_at=deadline)
+        before = (await surfaces(client))["recovery"]
+    if attempts == 1:
+        assert before["state"] == "retrying" and datetime.fromisoformat(before["retry_at"]).timestamp() == deadline
+    else:
+        assert before["state"] == "pending" and before["retry_at"] is None
+
+    async with served(tmp_path) as (_, client):  # startup runs one sweep
+        detail = await surfaces(client)
+    if attempts == 1:
+        assert detail["recovery"] == before and not (directory / "report.json").exists()
+    else:
+        assert detail["recovery"] == NONE and detail["report"] is not None
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
 async def test_failed_attempt_with_malformed_count_counts_from_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     monkeypatch.setattr(web, "recover_evidence", lambda *a, **k: (_ for _ in ()).throw(OSError("nope")))
@@ -814,7 +835,7 @@ async def test_overlapping_event_polls(tmp_path, monkeypatch, ordering):
         gate = {"armed": False, "entered": threading.Event(), "release": threading.Event()}
 
         def paused(*args, **kwargs):
-            if kwargs.get("listing") and gate["armed"]:
+            if kwargs.get("report_content") is False and gate["armed"]:
                 gate["armed"] = False
                 result = real(*args, **kwargs) if ordering == "older_poll_resumes_last" else None
                 gate["entered"].set()
@@ -1056,7 +1077,9 @@ def test_cli_run_records_report_identity_so_listings_never_parse(tmp_path, monke
     with FakeEndpoint() as endpoint:
         for index in range(3):
             directory = tmp_path / f"run{index}"
-            assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--output", str(directory)]) == 0
+            # Untimed checks only: a runner stall must not turn the run inconclusive.
+            assert main(["run", "--url", endpoint.url, "--model", "fake-model", "--checks", "access,serving,correctness",
+                         "--output", str(directory)]) == 0
             assert meta_of(directory)["report_identity"] == storage.report_identity(directory / "report.json")
             kept = tmp_path / f"journal{index}"
             journal(kept, {})
@@ -1073,6 +1096,16 @@ def test_cli_run_records_report_identity_so_listings_never_parse(tmp_path, monke
         assert main([*command, "--runs-dir", str(tmp_path)]) == 0
         capsys.readouterr()
         assert calls == [], command
+
+
+def test_legacy_report_identity_is_revalidated(tmp_path):
+    path = tmp_path / "report.json"
+    path.write_text("{}")
+    info = path.stat()
+    # Previous versions persisted only these four fields. A matching legacy identity
+    # cannot establish that the current bytes passed validation.
+    legacy = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    assert storage.report_ownership(tmp_path, meta={"report_identity": legacy}) == storage.REPORT_NOT_OWNS
 
 
 def test_recorded_identity_never_makes_an_unreadable_report_owner(tmp_path):
@@ -1115,6 +1148,108 @@ async def test_terminal_feed_polls_never_parse_an_unchanged_report(tmp_path, mon
         assert calls == []
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("invalid_fields", [None, {"observations": None},
+                                           {"schema_version": "future", "manifest": None}],
+                         ids=["missing-start", "null-observations", "unsupported-schema"])
+async def test_terminal_feed_tracks_schema_invalid_and_repaired_report(tmp_path, monkeypatch, invalid_fields):
+    from giraffe import models
+    from tests.test_web import finished, start, successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    async with served(tmp_path) as (_, client):
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        path = tmp_path / identifier / "report.json"
+        original = path.read_bytes()
+        url = f"/api/runs/{identifier}"
+        assert (await client.get(f"{url}/events")).json()["state"] == "completed"
+        if invalid_fields is None:
+            # An in-place edit can preserve inode, size and even mtime. On POSIX its
+            # change time still invalidates both the compact fields and the schema verdict.
+            before = path.stat()
+            path.write_bytes(original.replace(b'"started_at"', b'"ignored_at"', 1))
+            if os.name == "posix":
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        else:
+            path.write_text(json.dumps(json.loads(original) | invalid_fields))
+
+        async def check_revision(expected):
+            first = (await client.get(f"{url}/events")).json()
+            detail = (await client.get(url)).json()
+            assert first["state"] == detail["state"] == expected
+            assert first["error"] == detail["error"]
+            # Further polls keep the same cursor and never parse this revision again.
+            with monkeypatch.context() as patch:
+                patch.setattr(models.RunReport, "model_validate_json",
+                              lambda *a, **k: pytest.fail("reparsed an unchanged report"))
+                again = (await client.get(f"{url}/events", params={"after": first["seq"]})).json()
+            assert (again["state"], again["seq"], again["events"]) == (expected, first["seq"], [])
+            return first["seq"]
+
+        failed_seq = await check_revision("error")
+        path.write_bytes(original)
+        assert await check_revision("completed") > failed_seq
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_terminal_feed_validation_error_uses_last_unstable_snapshot(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from tests.test_web import finished, start, successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    async with served(tmp_path) as (app, client):
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        url = f"/api/runs/{identifier}"
+        await client.get(f"{url}/events")
+        path = tmp_path / identifier / "report.json"
+        original = path.read_bytes()
+        invalid = json.loads(original)
+        del invalid["started_at"]
+        path.write_text(json.dumps(invalid))
+        feed = closure_value(app, "feeds")[identifier]
+        before = deepcopy({key: value for key, value in feed.items() if key not in {"changed", "slot_invariant_log"}})
+        changed = feed["changed"].is_set()
+        revisions = closure_value(app, "metadata_revisions")
+        lock = closure_value(app, "metadata_lock")
+        real = web.run_wire.run_detail
+        reads = []
+
+        def read_then_change(*args, **kwargs):
+            detail = real(*args, **kwargs)
+            if kwargs.get("report_content") is False:
+                reads.append(detail)
+                with lock:
+                    revisions[identifier] += 1
+            return detail
+
+        with monkeypatch.context() as patch:
+            patch.setattr(web.run_wire, "run_detail", read_then_change)
+            events = (await client.get(f"{url}/events", params={"after": before["seq"]})).json()
+        assert len(reads) == 3
+        assert {key: value for key, value in feed.items() if key not in {"changed", "slot_invariant_log"}} == before
+        assert feed["changed"].is_set() == changed
+        assert events["seq"] == before["seq"] and events["events"] == []
+        assert events["state"] == "error"
+        assert events["error"] == reads[-1]["error"] == "Saved report is unreadable."
+        for key in ("recovery", "error_id", "abort_reason", "stop_kind"):
+            assert events[key] == reads[-1].get(key)
+
+        # A stable poll can publish the invalid state, then a repaired report clears it.
+        stable = (await client.get(f"{url}/events")).json()
+        assert stable["state"] == feed["state"] == "error"
+        assert stable["error"] == feed["meta"]["error"] == events["error"]
+        assert stable["seq"] > before["seq"]
+        path.write_bytes(original)
+        repaired = (await client.get(f"{url}/events")).json()
+        assert repaired["state"] == feed["state"] == "completed"
+        assert repaired["error"] is feed["meta"]["error"] is None
+        assert repaired["seq"] > stable["seq"]
+
+
 async def _completed_feed_with_journal(tmp_path, client):
     from tests.test_web import finished, start
 
@@ -1142,7 +1277,7 @@ async def test_events_poll_answers_one_snapshot_when_files_change_mid_read(tmp_p
 
         def read_then_change(*args, **kwargs):
             result = real(*args, **kwargs)
-            if kwargs.get("listing") and not changed["done"]:
+            if kwargs.get("report_content") is False and not changed["done"]:
                 changed["done"] = True
                 (directory / "report.json").write_text('{"run_id": "trunc')  # after this read
             return result
@@ -1469,3 +1604,112 @@ def test_new_writer_on_retained_journal_remembers_the_report_already_there(tmp_p
     reporting.write_report(report, directory, preserve_evidence=True)
     assert storage.report_ownership(directory) == storage.REPORT_OWNS
     assert not storage._run(directory, None, set(), False)["protected"]
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("publisher", ["web", "cli"])
+async def test_final_writer_waits_for_recovery_metadata(tmp_path, monkeypatch, publisher):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from giraffe import reporting
+
+    directory = interrupted(tmp_path, attempts=1)
+    replacement = report(RunConfig.model_validate(config())).model_copy(update={"run_id": "authoritative"})
+    commit_started, probed = threading.Event(), threading.Event()
+    original_write = storage._write_metadata
+
+    def pause_commit(path, values):
+        if values.get("run_id") and not commit_started.is_set():
+            commit_started.set()
+            assert probed.wait(10)
+        original_write(path, values)
+
+    def final_writer():
+        assert commit_started.wait(10)
+        # Try once without waiting while the recovery commit is paused, then publish
+        # normally. A separate thread starts with its own lock context.
+        try:
+            with storage.run_folder_lock(directory, blocking=False):
+                blocked = False
+        except storage.FolderBusy:
+            blocked = True
+        finally:
+            probed.set()
+        with storage.run_folder_lock(directory):
+            before = meta_of(directory)
+            recovered_id = json.loads((directory / "report.json").read_text())["run_id"]
+            reporting.write_report(replacement, directory)
+        return blocked, before, recovered_id
+
+    monkeypatch.setattr(storage, "_write_metadata", pause_commit)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        contender = pool.submit(final_writer)
+        if publisher == "web":
+            async with served(tmp_path):
+                pass
+        else:
+            assert main(["report", str(directory)]) == 0
+        blocked, before, recovered_id = contender.result(timeout=10)
+    assert blocked and before["run_id"] == recovered_id
+    assert not set(states.RUN_RECOVERY_KEYS) & before.keys()
+    async with served(tmp_path):  # repair the earlier identity after the authoritative export
+        pass
+    after = meta_of(directory)
+    assert after["run_id"] == replacement.run_id
+    assert after["report_identity"] == storage.report_identity(directory / "report.json")
+    assert after["state"] == states.RUN_COMPLETED and after.get("abort_reason") is None
+
+
+def test_cli_reconciles_the_current_report_after_its_read(tmp_path, monkeypatch):
+    from giraffe import cli, reporting
+
+    directory = interrupted(tmp_path)
+    earlier = report(RunConfig.model_validate(config()))
+    reporting.write_report(earlier, directory)
+    replacement = earlier.model_copy(update={"run_id": "later-writer", "abort_reason": "later stop"})
+    original_load = cli.load_report
+
+    def read_then_publish(path):
+        loaded = original_load(path)
+        reporting.write_report(replacement, directory)
+        return loaded
+
+    monkeypatch.setattr(cli, "load_report", read_then_publish)
+    assert main(["report", str(directory)]) == 0
+    meta = meta_of(directory)
+    assert meta["run_id"] == replacement.run_id
+    assert meta["abort_reason"] == replacement.abort_reason
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_first_validated_identity_names_the_report_on_disk(tmp_path):
+    from giraffe import reporting
+
+    directory = interrupted(tmp_path, run_id="previous")
+    current = report(RunConfig.model_validate(config()))
+    reporting.write_report(current, directory)
+    assert "report_identity" not in meta_of(directory)
+
+    async with served(tmp_path):
+        pass
+    meta = meta_of(directory)
+    assert meta["report_identity"] == storage.report_identity(directory / "report.json")
+    assert meta["run_id"] == current.run_id
+
+
+@pytest.mark.realtime(reason="a separate process probes the report lock during the latency summary write")
+def test_final_report_latency_summary_is_published_under_its_report_lock(tmp_path, monkeypatch):
+    from giraffe import reporting
+    from tests.test_folder_operations import taken_elsewhere
+
+    observed = []
+    original_update = reporting.update_metadata
+
+    def update(path, changes):
+        if "latency_summary" in changes:
+            observed.append(taken_elsewhere(path))
+        return original_update(path, changes)
+
+    monkeypatch.setattr(reporting, "update_metadata", update)
+    reporting.write_report(report(RunConfig.model_validate(config())), tmp_path)
+    assert observed == [True]
