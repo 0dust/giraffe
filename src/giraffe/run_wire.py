@@ -284,11 +284,14 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             meta = {**meta, "state": states.RUN_ERROR, "error": error}
     snapshot = snapshot or {}
     live = snapshot if snapshot.get("id") == identifier else {}
-    if conflict and summary is None and not live:
+    if occupied and summary is None and not live:
         running = (recovery_meta.get("state") in states.RUN_IN_PROGRESS_STATES
                    and run_alive(directory, recovery_meta))
         if not running:
-            meta = {**meta, "state": states.RUN_ERROR, "error": meta.get("error") or RECOVERY_DESTINATION_GUIDANCE}
+            error = (meta.get("error") or RECOVERY_DESTINATION_GUIDANCE) if conflict else (
+                "Saved report ownership could not be verified because a run file is unreadable. "
+                "Retry when the files can be read.")
+            meta = {**meta, "state": states.RUN_ERROR, "error": error}
     state = live.get("state", meta.get("state", states.RUN_COMPLETED))
     control = live.get("scale_down_control", meta.get("scale_down_control"))
     if control is None and not live and not listing and directory is not None:

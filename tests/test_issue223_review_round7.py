@@ -1,18 +1,21 @@
 """PR 239 review round on 39aa082b: run files are read lazily in precedence order (F14).
 
-A valid report.json decides alone; else an intact journal; else summary.json; else
-nothing. A transient error matters only on the file that decides: a lower-precedence
-file is never read once a higher one decided, so its I/O error never blocks that decision.
+A valid report.json decides after its retained journal coverage is verified; else an
+intact journal; else summary.json; else nothing. An unreadable journal leaves report
+ownership unknown, without changing saved metadata or allowing cleanup.
 """
 
 import errno
 import itertools
 import json
 import os
+from datetime import datetime, timezone
 
+import httpx
 import pytest
 
-from giraffe import cli, states, storage
+from giraffe import cli, states, storage, web
+from giraffe.evidence import journal_coverage
 from giraffe.models import RunConfig
 from giraffe.reporting import write_report
 from giraffe.storage import derived_run_metadata, write_metadata
@@ -59,7 +62,9 @@ def build(directory, report_case, journal_case, summary_case):
     elif journal_case == "invalid":
         (directory / "evidence.jsonl").write_text("")
     if report_case in ("valid", "unreadable", "foreign"):
-        write_report(report(RunConfig.model_validate(config())), directory, preserve_evidence=True)
+        saved = report(RunConfig.model_validate(config()))
+        saved.journal_coverage = journal_coverage(directory)
+        write_report(saved, directory, preserve_evidence=True)
         if report_case == "foreign":
             value = json.loads((directory / "report.json").read_text())
             value["schema_version"] = "5"
@@ -79,7 +84,7 @@ def build(directory, report_case, journal_case, summary_case):
 def decider(report_case, journal_case, summary_case):
     """(report, journal, summary) of the run holding only the deciding file, or None for no change."""
     if report_case == "valid":
-        return "valid", "absent", "absent"
+        return None if journal_case == "unreadable" else ("valid", "absent", "absent")
     if report_case in ("foreign", "unreadable"):
         return None
     if journal_case == "intact":
@@ -132,21 +137,65 @@ async def test_web_views_follow_the_deciding_file(tmp_path, monkeypatch, journal
     async with served(tmp_path) as (_app, client):
         detail = (await client.get("/api/runs/run")).json()
         row = next(row for row in (await client.get("/api/runs")).json()["runs"] if row["id"] == "run")
-    assert detail["state"] == row["state"] == states.RUN_COMPLETED
+    expected = states.RUN_ERROR if journal_case == "unreadable" else states.RUN_COMPLETED
+    assert detail["state"] == row["state"] == expected
+    assert detail["terminal"] is row["terminal"] is True
     assert detail["recoverable"] is row["recoverable"] is False
 
 
-# Repro 1: one EIO on a retained journal no longer leaves a valid saved report `running`.
-def test_cli_report_with_unreadable_journal_completes_the_row(tmp_path, monkeypatch):
+# Repro 1: the public CLI declines unknown ownership, then completes after the read recovers.
+def test_cli_report_retries_after_unreadable_journal(tmp_path, monkeypatch, capsys):
     directory = tmp_path / "run"
     build(directory, "valid", "intact", "absent")
-    unreadable(monkeypatch, "evidence.jsonl")
-    deferred = []
-    cli._report_for_render(directory, deferred)
-    assert deferred == []
+    before = {name: (directory / name).read_bytes() for name in ("report.json", "evidence.jsonl", ".web.json")}
+    with monkeypatch.context() as fault:
+        unreadable(fault, "evidence.jsonl")
+        assert cli.main(["report", str(directory), "--html"]) == 4
+        assert "Input/output error" in capsys.readouterr().err
+        assert not (directory / "report.html").exists()
+        assert storage.apply_cleanup(tmp_path, [directory.name], keep_latest=0)["deleted"] == []
+    assert {name: (directory / name).read_bytes() for name in before} == before
+    assert cli.main(["report", str(directory), "--html"]) == 0
+    assert (directory / "report.html").is_file()
     assert meta_of(directory)["state"] == states.RUN_COMPLETED
-    monkeypatch.undo()
     assert derived(directory) == ({}, ())
+
+
+@pytest.mark.parametrize("live", [False, True])
+async def test_ownership_read_error_distinguishes_dead_and_live_runs(tmp_path, monkeypatch, live):
+    monkeypatch.setattr(web, "_EVENT_WAIT_SECONDS", 0)
+    directory = tmp_path / "run"
+    build(directory, "valid", "intact", "absent")
+    if live:
+        write_metadata(directory, {**meta_of(directory), "heartbeat_at": datetime.now(timezone.utc).isoformat()})
+    before = {name: (directory / name).read_bytes() for name in ("report.json", "evidence.jsonl", ".web.json")}
+    app = web.create_app(tmp_path)
+    with monkeypatch.context() as fault:
+        unreadable(fault, "evidence.jsonl")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as client:
+            detail = (await client.get("/api/runs/run")).json()
+            row = (await client.get("/api/runs")).json()["runs"][0]
+            events = (await client.get("/api/runs/run/events")).json()
+            for value in (detail, row, events):
+                assert value["state"] == (states.RUN_RUNNING if live else states.RUN_ERROR)
+                assert value["terminal"] is not live
+                assert value["recovery"]["state"] == "none"
+                if live:
+                    assert value.get("error") is None
+                else:
+                    assert "ownership could not be verified" in value["error"]
+            assert detail["report"] is None
+            assert (await client.get("/api/runs/run/report.json")).status_code == 404
+            assert storage.apply_cleanup(tmp_path, [directory.name], keep_latest=0)["deleted"] == []
+            assert (directory / ".web.json").read_bytes() == before[".web.json"]
+            fault.undo()
+            assert {name: (directory / name).read_bytes() for name in before} == before
+            if not live:
+                await sweep_of(app)()
+                recovered = (await client.get("/api/runs/run")).json()
+                assert recovered["state"] == states.RUN_COMPLETED
+                assert recovered["report"] is not None
+                assert recovered["error"] is None
 
 
 # Repro 2: an unreadable summary.json no longer stops the sweep recovering an intact journal.

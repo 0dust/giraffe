@@ -3060,14 +3060,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         return _file_revision(directory / name)
                     except (FileNotFoundError, NotADirectoryError):
                         return None
+                journal_revision = revision("evidence.jsonl")
                 key = ("detail-wire", str(path), _file_revision(path),
                        revision(".web.json"), revision("summary.json"), revision(".keep"),
-                       revision("evidence.jsonl"), revision("report.html"),
+                       journal_revision, revision("report.html"),
                        revision(".scale-down-status.json"))
+                # Journal ownership can become unreadable without a stat change. Recheck
+                # retained journals on every request; parsed report content stays cached.
                 if path.stat().st_size >= _ISOLATED_REPORT_BYTES and not _IN_REPORT_PROCESS:
-                    status, body = _report_cache.get(key, _helper_response_cost,
-                        lambda: report_process.read(root, identifier, "detail"))
+                    def read_report():
+                        return report_process.read(root, identifier, "detail")
+                    status, body = (read_report() if journal_revision is not None else
+                                    _report_cache.get(key, _helper_response_cost, read_report))
                     return Response(body, status_code=status, media_type="application/json")
+                if journal_revision is not None:
+                    return _json_response(run_detail(identifier, snapshot=snapshot))
                 return _cached_json_response(key, lambda: run_detail(identifier, snapshot=snapshot))
             return _json_response(run_detail(identifier, snapshot=snapshot))
         return await run_in_threadpool(read)

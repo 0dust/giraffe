@@ -17,6 +17,7 @@ import pytest
 
 from giraffe import cli, models, states, storage
 from giraffe.models import RunConfig
+from giraffe.evidence import journal_coverage
 from giraffe.reporting import write_report
 from tests.test_issue223_review_round import completed_run
 from tests.test_web import config, report
@@ -55,6 +56,7 @@ def published_with_journal(directory: Path) -> bytes:
     """An interrupted run whose journal `giraffe report` already published (journal kept)."""
     journal(directory, {"state": states.RUN_INTERRUPTED, "owner_host": "other-host"})
     saved = report(RunConfig.model_validate(config()))
+    saved.journal_coverage = journal_coverage(directory)
     write_report(saved, directory, preserve_evidence=True)
     return (directory / "report.json").read_bytes()
 
@@ -63,7 +65,14 @@ def foreign_with_journal(directory: Path) -> bytes:
     published_with_journal(directory)
     value = json.loads((directory / "report.json").read_text())
     value["schema_version"] = "5"
+    del value["journal_coverage"]
     (directory / "report.json").write_text(json.dumps(value))
+    # Neither artifact in a genuine old archive carries a portable publication identity.
+    path = directory / "evidence.jsonl"
+    header, records = path.read_bytes().split(b"\n", 1)
+    header = json.loads(header)
+    del header["journal_id"]
+    path.write_bytes(json.dumps(header, separators=(",", ":")).encode() + b"\n" + records)
     return (directory / "report.json").read_bytes()
 
 

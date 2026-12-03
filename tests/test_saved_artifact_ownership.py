@@ -2,13 +2,14 @@
 
 import errno
 import json
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
 
-from giraffe import reporting, report_html, states, storage, web
+from giraffe import reporting, report_html, run_wire, states, storage, web
 from giraffe.evidence import EvidenceWriter
 from giraffe.models import RunConfig
 from tests.test_web import config, report
@@ -59,6 +60,52 @@ async def client_for(root):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.create_app(root)),
                                 base_url="http://localhost:8787") as client:
         yield client
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold-error", "warm-success"])
+@pytest.mark.parametrize("reader", ["local", "helper", "child"])
+async def test_retained_journal_detail_rechecks_transient_ownership(tmp_path, monkeypatch, warm, reader):
+    directory = tmp_path / "saved"
+    value = report(RunConfig.model_validate(config()))
+    writer = EvidenceWriter(directory, value.manifest)
+    writer.record_finished(value.requests[0])
+    writer.close()
+    value.journal_coverage = writer.coverage
+    reporting.write_report(value, directory, preserve_evidence=True)
+    storage.update_metadata(directory, {"id": directory.name, "state": states.RUN_COMPLETED})
+    before = (directory / ".web.json").read_bytes()
+    calls = []
+    if reader != "local":
+        monkeypatch.setattr(web, "_ISOLATED_REPORT_BYTES", 0)
+        monkeypatch.setattr(web, "_IN_REPORT_PROCESS", reader == "child")
+
+        def read(*args):
+            calls.append(1)
+            return 200, json.dumps(run_wire.saved_run_detail(directory, value)).encode()
+
+        monkeypatch.setattr(web._ReportProcess, "read", read)
+    original_open = os.open
+
+    def unreadable(path, flags, *args, **kwargs):
+        if not flags & (os.O_WRONLY | os.O_RDWR) and Path(path) == directory / "evidence.jsonl":
+            raise OSError(errno.EIO, "Input/output error")
+        return original_open(path, flags, *args, **kwargs)
+
+    async with client_for(tmp_path) as client:
+        url = "/api/runs/saved"
+        if warm:
+            assert (await client.get(url)).json()["report"] is not None
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "open", unreadable)
+            unavailable = (await client.get(url)).json()
+            assert unavailable["report"] is None
+            assert unavailable["state"] == states.RUN_ERROR and unavailable["terminal"]
+            assert "ownership could not be verified" in unavailable["error"]
+        restored = (await client.get(url)).json()
+        assert restored["state"] == states.RUN_COMPLETED and restored["report"] is not None
+        assert restored["error"] is None
+    assert (directory / ".web.json").read_bytes() == before
+    assert len(calls) == (2 + int(warm) if reader == "helper" else 0)
 
 
 async def test_markerless_failure_keeps_the_earlier_report_out_of_all_run_views(tmp_path, monkeypatch):
