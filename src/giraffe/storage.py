@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import contextlib
 import contextvars
+import ctypes
 import errno
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -16,6 +17,7 @@ import re
 import shutil
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -1307,29 +1309,131 @@ def _timestamp(value: Any, fallback: float) -> float:
         return fallback
 
 
+def _heartbeat_recent(directory: Path, meta: dict) -> bool:
+    # Legacy rows fall back to the marker mtime. Modern rows need no stat.
+    value = meta.get("heartbeat_at")
+    heartbeat = _timestamp(value, float("-inf"))
+    if heartbeat == float("-inf"):
+        try:
+            heartbeat = (directory / ".web.json").stat().st_mtime
+        except (FileNotFoundError, NotADirectoryError):
+            heartbeat = 0
+    grace = HEARTBEAT_STALE_SECONDS if value else LEGACY_HEARTBEAT_STALE_SECONDS
+    return heartbeat >= time.time() - grace
+
+
+def _local_owner_pid(meta: dict) -> int | None:
+    pid = meta.get("owner_pid")
+    if (meta.get("owner_host") == socket.gethostname() and type(pid) is int
+            and 0 < pid <= 2**31 - 1 and pid != os.getpid()):
+        return pid
+    return None
+
+
+@lru_cache(maxsize=1)
+def _darwin_pidinfo():
+    # libproc.h: int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size).
+    try:
+        probe = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+    except (AttributeError, OSError):
+        return None
+    probe.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    probe.restype = ctypes.c_int
+    return probe
+
+
+class _DarwinBsdInfo(ctypes.Structure):
+    # <sys/proc_info.h>: PROC_PIDTBSDINFO returns state and creation time together.
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def _process_observation(pid: int) -> tuple[str | None, str | None]:
+    """Read state and creation identity from one kernel snapshot; never spawn ps."""
+    if sys.platform.startswith("linux"):
+        try:
+            entry = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return None, None
+        # The parenthesized comm can contain spaces, newlines, and closing parentheses.
+        _, delimiter, remainder = entry.rpartition(b") ")
+        fields = remainder.split()
+        if delimiter and fields:
+            state = {b"T": "stopped", b"t": "stopped", b"Z": "exited", b"X": "exited",
+                     b"x": "exited", b"R": "live", b"S": "live", b"D": "live",
+                     b"I": "live", b"W": "live", b"P": "live"}.get(fields[0])
+            # stat field 22 is starttime in clock ticks since boot. Include boot_id
+            # so a run saved before a reboot cannot match a newly reused PID.
+            if len(fields) >= 20 and fields[19].isdigit():
+                try:
+                    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+                except (OSError, UnicodeError):
+                    boot_id = ""
+                if boot_id:
+                    return state, f"linux:{boot_id}:{fields[19].decode('ascii')}"
+            return state, None
+    elif sys.platform == "darwin":
+        probe = _darwin_pidinfo()
+        if probe is not None:
+            info = _DarwinBsdInfo()
+            size = ctypes.sizeof(info)
+            # A nonzero argument includes exited processes waiting to be reaped.
+            if probe(pid, 3, 1, ctypes.byref(info), size) == size and info.pbi_pid == pid:
+                # <sys/proc.h>: SIDL, SRUN, SSLEEP, SSTOP, SZOMB.
+                state = {1: "live", 2: "live", 3: "live", 4: "stopped", 5: "exited"}.get(info.pbi_status)
+                if info.pbi_start_tvsec and info.pbi_start_tvusec < 1_000_000:
+                    return state, f"darwin:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}"
+                return state, None
+    return None, None
+
+
+def process_identity(pid: int) -> str | None:
+    """Creation identity to persist with owner_pid before publishing a new run."""
+    return _process_observation(pid)[1]
+
+
+def _process_state(pid: int) -> str | None:
+    return _process_observation(pid)[0]
+
+
+def run_activity(directory: Path | str, meta: dict) -> str | None:
+    """Display detail for an external running owner, independent of recovery and admission."""
+    if meta.get("state") != states.RUN_RUNNING:
+        return None
+    pid = _local_owner_pid(meta)
+    identity = meta.get("owner_process_identity")
+    observed = None
+    if pid is not None and isinstance(identity, str) and identity:
+        state, current_identity = _process_observation(pid)
+        if identity == current_identity:
+            observed = state
+    if observed == "stopped":
+        return "suspended"
+    if observed == "live" or _heartbeat_recent(Path(directory), meta):
+        return None
+    return "no_recent_activity"
+
+
 def run_alive(directory: Path | str, meta: dict | None = None, *, active_id: str | None = None) -> bool:
     directory = Path(directory)
     if directory.name == active_id:
         return True
     meta = _read(directory / ".web.json") if meta is None else meta
-    try:
-        modified = (directory / ".web.json").stat().st_mtime
-    except (FileNotFoundError, NotADirectoryError):
-        modified = 0
-    # A heartbeat is authoritative when present; legacy rows use marker mtime.
-    heartbeat = _timestamp(meta.get("heartbeat_at"), modified)
-    grace = (HEARTBEAT_STALE_SECONDS if meta.get("heartbeat_at")
-             else LEGACY_HEARTBEAT_STALE_SECONDS)
-    if heartbeat >= time.time() - grace:
+    if _heartbeat_recent(directory, meta):
         return True
-    if meta.get("owner_host") != socket.gethostname():
-        return False
-    pid = meta.get("owner_pid")
-    # An inactive row owned by this process (including PID 1 in a container)
-    # cannot be rescued by probing our own PID.
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
-        return False
-    return pid_alive(pid, uncertain=False)
+    pid = _local_owner_pid(meta)
+    return pid is not None and pid_alive(pid, uncertain=False)
 
 
 def pid_alive(pid: int, *, uncertain: bool) -> bool:
@@ -1348,7 +1452,8 @@ def pid_alive(pid: int, *, uncertain: bool) -> bool:
         return False
     except (OSError, OverflowError):
         return uncertain
-    return True
+    # kill(pid, 0) succeeds while the parent has yet to reap an exited writer.
+    return _process_state(pid) != "exited"
 
 
 def evidence_version(directory: Path) -> list[int] | None:

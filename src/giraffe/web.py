@@ -2362,7 +2362,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         for check in report.get("checks", []):
             counts[check["status"]] += 1
         request_counts = detail["progress"].get("request_counts")
-        return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "recovery", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
+        return {key: detail[key] for key in ("id", "state", "activity", "terminal", "recoverable", "recovery", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
                                              "started_at", "finished_at", "bytes", "kept")} | {
             "run_id": report.get("run_id"), "overall": report.get("overall"),
             "targets": _targets(detail["config"]), "check_counts": counts,
@@ -2931,7 +2931,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 # One unreadable run must not hide the rest of History.
                 rows.append(dict.fromkeys(("run_id", "overall", "abort_reason", "stop_kind", "progress",
                                            "baseline_id", "started_at", "finished_at", "bytes"))
-                            | {"id": directory.name, "state": states.RUN_ERROR, "terminal": True,
+                            | {"id": directory.name, "state": states.RUN_ERROR, "activity": None, "terminal": True,
                                "recoverable": False, "recovery": dict(NO_RECOVERY),
                                "error": "Saved run files are unreadable.",
                                "kept": (directory / ".keep").exists(), "targets": [],
@@ -3010,6 +3010,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             directory = _directory(root, identifier)
             await run_in_threadpool(directory.mkdir, parents=True)
             meta = {"id": identifier, "state": states.RUN_RUNNING, "started_at": _now(), "heartbeat_at": _now(), "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+                    "owner_process_identity": _storage.process_identity(os.getpid()),
                     "config": safe_config(config.model_dump(mode="json")), "baseline_id": body.baseline_id,
                     **stopping_fields(None)}
             await run_in_threadpool(save_metadata, directory, meta)
@@ -3087,6 +3088,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         deadline = asyncio.get_running_loop().time() + _EVENT_WAIT_SECONDS
         recovery = dict(NO_RECOVERY)
         while True:
+            activity = None
             feed = feeds.get(identifier)
             if feed is None:
                 detail = await run_in_threadpool(partial(run_detail, identifier, journal_after=after,
@@ -3100,7 +3102,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     if detail["state"] in states.RUN_IN_PROGRESS_STATES:
                         return {"seq": detail["seq"], "reset": detail["journal_reset"], "idle": detail["journal_idle"],
                                 "events": [], "records": detail["live_requests"], "checks": [], "state": detail["state"],
-                                "terminal": detail["terminal"], "recoverable": detail["recoverable"],
+                                "activity": detail["activity"], "terminal": detail["terminal"], "recoverable": detail["recoverable"],
                                 "recovery": detail["recovery"], "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                                 "scale_down_control": detail.get("scale_down_control"),
                                 "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
@@ -3108,7 +3110,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                 "live_request_count": detail["live_request_count"]}
                 return {"seq": detail["seq"], "reset": True, "events": [], "records": [], "checks": [],
                         "state": detail["state"], "error": detail.get("error"),
-                        "terminal": detail["terminal"], "recoverable": detail["recoverable"],
+                        "activity": detail["activity"], "terminal": detail["terminal"], "recoverable": detail["recoverable"],
                         "recovery": detail["recovery"], "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                         "scale_down_control": detail.get("scale_down_control"),
                         "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
@@ -3141,6 +3143,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         request_counts=detail["progress"].get("request_counts"), revision=read_from[1])
                     feed = feeds.get(identifier, feed)
                 recovery = dict(detail["recovery"])
+                activity = detail["activity"]
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1
             reset = after < oldest - 1 or after > seq
@@ -3187,6 +3190,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 "progress": run_wire.progress_snapshot(feed), "live_request_count": feed["live_request_count"],
                 "scale_down_control": feed.get("scale_down_control", feed["meta"].get("scale_down_control")),
                 "live_request_summary": feed["live_request_summary"],
+                "activity": activity,
                 "live_preparations": list(feed["live_preparations"].values()),
                 "timeout_warnings": list(feed["live_timeout_warnings"].values()),
                 "phases": feed["phases"],

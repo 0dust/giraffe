@@ -17,7 +17,7 @@ from typing import Callable
 
 from fastapi import HTTPException
 
-from giraffe import states
+from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, scenario_measurements
@@ -37,7 +37,7 @@ COMPACT_REQUEST_FIELDS = frozenset({
     "load_point", "workload"})
 # Run metadata written after report.json is final (cleanup, keep, size, memory of
 # the export itself, warnings about later files). A stable detail leaves it out.
-VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup")
+VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup", "activity")
 
 
 def _read_object(path: Path) -> dict:
@@ -334,7 +334,9 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                        recovery(directory, recovery_meta,
                                 report_available=True if report_content and not listing
                                 and (persisted is not None or unsupported) else None))
-    detail = {"id": identifier, "state": state,
+    activity = (storage.run_activity(directory, meta)
+                if directory is not None and not stable and not live and state in states.RUN_OWNED_STATES else None)
+    detail = {"id": identifier, "state": state, "activity": activity,
             **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                if journal_after is not None else {}),
             "timeout_warnings": timeout_warnings,

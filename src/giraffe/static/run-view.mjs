@@ -307,8 +307,8 @@ export const activeState = (run) => run && RUN_IN_PROGRESS_STATES.includes(run.s
 // Every measurement state (giraffe.states.METRIC_STATES) has its own label.
 export const metricStateLabels = {measured:'Measured',estimated:'Estimated',not_measured:'Not measured',not_collected:'Not collected',not_applicable:'Not applicable',insufficient_evidence:'Insufficient evidence',not_supported:'Not supported',not_observed:'Not observed',no_baseline:'No baseline'};
 const metricStateLabel = state => metricStateLabels[state] || human(state);
-export const statusLabels = {not_applicable:'Not applicable',measured:'Measured',warmup:'Warmup',pass:'Passed',fail:'Failed',failed:'Failed',timeout:'Timed out',inconclusive:'Inconclusive',skipped:'Not run',idle:'Unused',blocked:'Blocked',running:'Running',queued:'Queued',reserved:'Reserved',stopping:'Stopping',error:'Runner error',completed:'Finished',stopped:'Stopped',cancelled:'Cancelled',interrupted:'Interrupted'};
-export const statusIcons = {pass:'✓',fail:'×',failed:'×',timeout:'◷',inconclusive:'?',skipped:'–',idle:'○',blocked:'!',running:'·',queued:'○',reserved:'○',stopping:'·',error:'×',completed:'✓',stopped:'⊘',cancelled:'⊘',interrupted:'!'};
+export const statusLabels = {not_applicable:'Not applicable',measured:'Measured',warmup:'Warmup',pass:'Passed',fail:'Failed',failed:'Failed',timeout:'Timed out',inconclusive:'Inconclusive',skipped:'Not run',idle:'Unused',blocked:'Blocked',suspended:'Suspended',no_recent_activity:'No recent activity',running:'Running',queued:'Queued',reserved:'Reserved',stopping:'Stopping',error:'Runner error',completed:'Finished',stopped:'Stopped',cancelled:'Cancelled',interrupted:'Interrupted'};
+export const statusIcons = {pass:'✓',fail:'×',failed:'×',timeout:'◷',inconclusive:'?',skipped:'–',idle:'○',blocked:'!',suspended:'Ⅱ',no_recent_activity:'◷',running:'·',queued:'○',reserved:'○',stopping:'·',error:'×',completed:'✓',stopped:'⊘',cancelled:'⊘',interrupted:'!'};
 export function spotGlyph(points,status) {
   const vertices=points.split(' ').map(point=>point.split(',').map(Number)),x=vertices.reduce((sum,p)=>sum+p[0],0)/vertices.length,y=vertices.reduce((sum,p)=>sum+p[1],0)/vertices.length;
   return `<text class="spot-glyph" x="${x.toFixed(2)}" y="${y.toFixed(2)}" aria-hidden="true">${statusIcons[status] || '?'}</text>`;
@@ -607,7 +607,12 @@ export function reticulateCells(count,layout=count) {
   if(mosaicGeometry.size>8)mosaicGeometry.clear();
   mosaicGeometry.set(key,geometry);return geometry;
 }
+export function runActivity(run) {
+  return activeState(run) && ['suspended', 'no_recent_activity'].includes(run.activity) ? run.activity : null;
+}
 export function runOutcome(run) {
+  const activity=runActivity(run);
+  if(activity)return activity;
   // Legacy saved runs can still have cancelled or failed lifecycle states.
   if(run.state==='cancelled'||run.state===RUN.COMPLETED&&(run.abort_reason||run.report?.abort_reason||run.summary?.abort_reason))return 'stopped';
   return activeState(run)||[RUN.ERROR,'failed','cancelled',RUN.INTERRUPTED].includes(run.state)?run.state:run.overall || run.state;

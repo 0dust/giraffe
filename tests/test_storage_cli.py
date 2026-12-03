@@ -160,7 +160,7 @@ def test_disk_full_export_saves_summary_and_error_metadata(tmp_path, monkeypatch
 
 def test_cli_marks_running_during_export_and_forwards_per_run_limit(tmp_path, monkeypatch, capsys, local_tokenizer):
     import giraffe.reporting
-    from giraffe.storage import cleanup_plan
+    from giraffe.storage import cleanup_plan, process_identity
 
     directory = tmp_path / "run"
     original = giraffe.reporting.write_report
@@ -168,7 +168,10 @@ def test_cli_marks_running_during_export_and_forwards_per_run_limit(tmp_path, mo
 
     async def run(config, **kwargs):
         meta = json.loads((directory / ".web.json").read_text())
-        assert set(meta) == {"id", "state", "started_at", "invocation_id", "owner_pid", "owner_host", "heartbeat_at"}
+        assert set(meta) == {"id", "state", "started_at", "invocation_id", "owner_pid", "owner_host",
+                             "owner_process_identity", "heartbeat_at"}
+        # Persist the observed creation identity, including None when the OS cannot supply it.
+        assert meta["owner_process_identity"] == process_identity(meta["owner_pid"])
         assert meta["state"] == "running"
         assert meta["owner_pid"] > 0
         assert meta["invocation_id"]
