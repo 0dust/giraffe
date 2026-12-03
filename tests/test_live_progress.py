@@ -1,5 +1,6 @@
 import json
 import re
+import shlex
 import sys
 
 import pytest
@@ -38,10 +39,10 @@ def test_first_failure_and_its_reason_survive_new_stages_and_verdicts():
     view(condition("Later", "failed", reason="a later error"))
     frame = rendered(view)
     assert "beta" in frame and "7 requests finished" in frame
-    assert "First failure  FAIL  alpha · Serving — HTTP 503" in frame
-    assert "Last condition  FAIL  alpha · Later — a later error" in frame
+    assert "First failure  ERROR  alpha · Serving — HTTP 503" in frame
+    assert "Last condition  ERROR  alpha · Later — a later error" in frame
     view(condition("Final", "passed"))
-    view.finish(report([check("json", "fail")]))
+    view.finish(report([check("serving", "fail").model_copy(update={"target": "alpha"})]))
     assert "First failure  FAIL  alpha · Serving — HTTP 503" in rendered(view)
     assert "Last condition  PASS  alpha · Final" in rendered(view)
 
@@ -82,7 +83,7 @@ def test_run_selects_display_and_restores_streams(monkeypatch, tmp_path, mode, l
     flags = {"quiet": ["--quiet"], "verbose": ["--verbose"], "json": ["--output-format", "json"]}.get(mode, [])
     async def run(config, *, progress, **kwargs):
         progress({"event": "condition_started", "target": "alpha", "scenario": "warm"})
-        progress(condition("Serving", "failed", failed=1))
+        progress({**condition("Serving", "failed", failed=1, check_id="correctness"), "target": "local"})
         progress({"event": "run_finished", "completed": 2})
         return report([check("correctness", "fail")], overall="fail")
 
@@ -139,11 +140,11 @@ def test_waiting_updates_without_new_events_and_failure_keeps_second_row(monkeyp
     now = 20
     frame = rendered(view)
     assert "1 in flight · oldest 7s · last completion 5s ago" in frame
-    assert frame.splitlines()[1].startswith("First failure  FAIL")
+    assert frame.splitlines()[1].startswith("First failure  ERROR")
     view({"event": "run_finished"})
     frame = rendered(view)
     assert "in flight" not in frame and "in this condition" not in frame
-    assert frame.splitlines()[1].startswith("First failure  FAIL")
+    assert frame.splitlines()[1].startswith("First failure  ERROR")
 
 
 @pytest.mark.parametrize("source,retention,show", [
@@ -196,7 +197,6 @@ def test_final_scoring_respects_suppressed_live_excerpts():
 
 
 def test_inspector_keeps_first_matching_request_and_quotes_rerun_path(tmp_path):
-    import shlex
     from tests.test_check_intent_round2_core import record
 
     settings = RunConfig(targets=config().targets, checks=["json", "correctness"])
@@ -219,19 +219,89 @@ def test_inspector_keeps_first_matching_request_and_quotes_rerun_path(tmp_path):
     settings.retention = "none"
     hidden = "\n".join(view.inspection.lines(settings))
     assert "Request  one" in hidden and "Received" not in hidden and "Prompt  Answer" not in hidden
+    view.finish(report([check("json", "fail").model_copy(update={"target": "alpha"})]))
     directory = tmp_path / "one run's $result"
     command = view.rerun_hint(directory, skip_preflight=True).split(": ", 1)[1]
     assert shlex.split(command) == ["giraffe", "run", "--from", str(directory.resolve()),
                                      "--checks", "json", "--skip-preflight"]
 
 
-def test_shared_condition_without_a_selected_owner_reruns_original_selection(tmp_path):
-    settings = RunConfig(targets=config().targets, checks=["correctness", "json"])
+def test_tolerated_error_clears_pin_and_does_not_offer_rerun(tmp_path):
+    settings = RunConfig(targets=config().targets, checks=["serving"], limits={"max_error_rate": .5})
     view = LiveProgress(Stream(tty=True), settings)
-    view(condition("shared-probe", "failed", check_id="gpu"))
-    hint = view.rerun_hint(tmp_path, skip_preflight=False)
-    assert "original selection" in hint and "--checks" not in hint
-    assert "condition as a whole" in "\n".join(view.inspection.lines(settings))
+    view(condition("Warm-up", "failed", failed=1, reason="HTTP 503"))
+    assert "First failure  ERROR  alpha · Warm-up — HTTP 503" in rendered(view)
+    assert view.rerun_hint(tmp_path, skip_preflight=False) is None
+
+    passed = check("serving", "pass", metrics={"error_rate": 1 / 3}).model_copy(update={"target": "alpha"})
+    view.finish(report([passed]))
+    assert "HTTP 503" not in rendered(view)
+    assert view.rerun_hint(tmp_path, skip_preflight=False) is None
+
+
+def test_report_failure_replaces_tolerated_error_on_another_target(tmp_path):
+    settings = RunConfig(targets=config().targets, checks=["serving", "json"])
+    view = LiveProgress(Stream(tty=True), settings)
+    view(condition("Warm-up", "failed", reason="HTTP 503"))
+    passed = check("serving", "pass").model_copy(update={"target": "alpha"})
+    failed = check("json", "fail").model_copy(update={"target": "beta"})
+    view.finish(report([passed, failed]))
+    assert "First failure  FAIL  beta · Json" in rendered(view)
+    assert "HTTP 503" not in rendered(view)
+    assert "--checks json" in view.rerun_hint(tmp_path, skip_preflight=False)
+
+
+def test_open_inspector_keeps_progress_in_short_terminal(monkeypatch):
+    from rich.live_render import LiveRender
+
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.setenv("LINES", "16")
+    view = LiveProgress(Stream(tty=True), config())
+    view(condition("Warm-up", "failed", reason="HTTP 503"))
+    view({"event": "request_started", "target": "alpha", "scenario": "json", "condition_id": "json",
+          "request_slot": 0, "completed": 11,
+          "condition_summary": {"planned": 6, "planned_kind": "exact", "completed": 4}})
+    view.keyboard_enabled = view.details_open = True
+    view.details = ("Target  alpha", "Condition  warm", "Check  serving", "Request  one", "Fixture  case",
+                    "HTTP  503", "Elapsed  120 ms", "Request timeout  3 s",
+                    "Prompt  " + "A long prompt " * 14, "Expected  42", "Received  24")
+    console = view.live.console
+    with console.capture() as capture:
+        console.print(LiveRender(view.frame()))
+    output = capture.get()
+    assert "Press " in output and "close details" in output and "Request  one" in output
+    assert "11 requests finished" in output and "1 in flight" in output and "4/6 in this condition" in output
+    assert "..." in output
+
+
+@pytest.mark.realtime(reason="Verify the printed command preserves effective request deadlines on replay.")
+def test_rerun_keeps_settings_owned_by_another_check(monkeypatch, tmp_path):
+    from tests.fake_endpoint import FakeEndpoint
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.delenv("CI", raising=False)
+    out, err = Stream(tty=True), Stream(tty=True)
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    with FakeEndpoint(response_delay=lambda p: .35 if "Copy exactly" in p["messages"][-1]["content"] else 0) as endpoint:
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps({
+            "targets": [{"name": "local", "url": endpoint.url, "model": "fake-model"}],
+            "checks": ["access", "serving", "first_output"],
+            "samples": 2, "stream": False, "request_timeout_seconds": 3,
+            "test_options": {"first_output": {"request_timeout_seconds": .08}},
+        }))
+        assert cli.main(["run", "--config", str(config_path), "--output", "first", "--skip-preflight"]) == 1
+        hint = next(line for line in err.getvalue().splitlines() if line.startswith("Rerun the original selection: "))
+        command = shlex.split(hint.split(": ", 1)[1])
+        assert command[0] == "giraffe" and "--checks" not in command
+        assert cli.main(command[1:]) == 1
+
+    for report_path in (tmp_path / "first" / "report.json", next((tmp_path / "runs").glob("*/report.json"))):
+        saved = json.loads(report_path.read_text())
+        assert any(c["id"] == "serving" and c["status"] == "fail" for c in saved["checks"])
+        assert {r["request_timeout_seconds"] for r in saved["requests"] if r["scenario"] == "warm"} == {.08}
 
 
 @pytest.mark.realtime(reason="Verify real PTY input readiness and terminal mode restoration on the asyncio selector.")

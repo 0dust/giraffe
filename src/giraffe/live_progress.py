@@ -98,6 +98,7 @@ class LiveProgress:
         self.details = ()
         self.latest = None
         self.first_failure = None
+        self.scored = False
         console = Console(file=stream, color_system="auto" if self.term.color else None,
                           force_terminal=True, highlight=False)
         self.live = Live(console=console, get_renderable=self.frame, refresh_per_second=2,
@@ -137,7 +138,7 @@ class LiveProgress:
             self.condition_progress = None
         elif kind == "request_completed" and self.first_failure is None:
             request = event.get("request") or {}
-            # Only use a request detail once its condition has actually received a failing verdict.
+            # Save evidence for the condition's result without marking the check failed.
             if (condition and row.get("failed") == 1 and condition not in self.request_reasons
                     and not event.get("intentional") and request_status(request) in {"failed", "timed_out"}):
                 message = request_result_text(request)
@@ -196,7 +197,9 @@ class LiveProgress:
         if not reason and status == "fail" and row.get("failed"):
             count = row["failed"]
             reason = f"{number(count)} {'request' if count == 1 else 'requests'} failed"
-        self.latest = (status, self._name(target, title), reason)
+        # A failed aggregate can be a request error within the check's allowance.
+        display_status = "error" if status == "fail" and explicit != "fail" else status
+        self.latest = (display_status, self._name(target, title), reason)
         if status == "fail" and self.first_failure is None:
             owner = row.get("check_id") or condition_for(scenario or title, config=self.config)["check"]
             if owner not in self.config.checks:
@@ -212,26 +215,38 @@ class LiveProgress:
             self.live.refresh()
 
     def finish(self, report: RunReport) -> None:
-        # Some thresholds can only be evaluated after all the traffic and judging have finished.
-        if self.first_failure is None:
-            for check in report.checks:
-                if check.status == "fail":
-                    detail = check.summary
-                    if (self.config.retention == "none" or self.config.custom_fixtures
-                            or self.config.request_source == "request_pack"):
-                        detail = check.finding_summary or check.title
-                    if (check.id == "first_output" and check.metrics.get("violations")
-                            and check.metrics.get("timing_quality", {}).get("status") != "client_delayed"):
-                        measured = check.metrics.get("first_output_p95_ms")
-                        limit = self.config.effective_check(check.id)["limits"]["first_output_ms"]
-                        if measured is not None and limit is not None and measured > limit:
-                            detail = f"First answer p95 {measured:g} ms · limit {limit:g} ms"
-                    ids = set(check.metrics.get("violations") or check.evidence_ids)
-                    record = next((r for r in report.requests if r.target == check.target and r.id in ids), None)
-                    evidence = FailedRequest(record.id, detail, (check.id,), record) if record else None
-                    self.inspection = FailureInspection(check.target, check.title, check.id, evidence)
-                    self.first_failure = ("fail", self._name(check.target, check.title), detail)
-                    break
+        self.scored = True
+        failed = {(check.target, check.id): check for check in report.checks
+                  if check.status == "fail" and check.id in self.config.checks}
+        if self.latest and self.latest[0] in {"fail", "error"}:
+            self.latest = None
+        if self.inspection and (self.inspection.target, self.inspection.check) in failed:
+            _, title, reason = self.first_failure
+            self.first_failure = ("fail", title, reason)
+            return
+
+        # Reconcile the provisional condition with the report before the last frame.
+        self.first_failure = self.inspection = None
+        self.details_open = False
+        self.details = ()
+        check = next(iter(failed.values()), None)
+        if check is None:
+            return
+        detail = check.summary
+        if (self.config.retention == "none" or self.config.custom_fixtures
+                or self.config.request_source == "request_pack"):
+            detail = check.finding_summary or check.title
+        if (check.id == "first_output" and check.metrics.get("violations")
+                and check.metrics.get("timing_quality", {}).get("status") != "client_delayed"):
+            measured = check.metrics.get("first_output_p95_ms")
+            limit = self.config.effective_check(check.id)["limits"]["first_output_ms"]
+            if measured is not None and limit is not None and measured > limit:
+                detail = f"First answer p95 {measured:g} ms · limit {limit:g} ms"
+        ids = set(check.metrics.get("violations") or check.evidence_ids)
+        record = next((r for r in report.requests if r.target == check.target and r.id in ids), None)
+        evidence = FailedRequest(record.id, detail, (check.id,), record) if record else None
+        self.inspection = FailureInspection(check.target, check.title, check.id, evidence)
+        self.first_failure = ("fail", self._name(check.target, check.title), detail)
 
     @contextmanager
     def keyboard(self, stream):
@@ -274,18 +289,31 @@ class LiveProgress:
             self.live.refresh()
 
     def rerun_hint(self, source: Path, *, skip_preflight: bool) -> str | None:
-        if not self.inspection:
+        if not self.scored or not self.inspection:
             return None
         from .report_export import display_path
 
         check = self.inspection.check
         cmd = "giraffe run --from " + display_path(source)
-        if check:
+        label = "Rerun the original selection"
+        if check and self._can_rerun_check(check):
             cmd += " --checks " + check
+            label = "Rerun this check"
         if skip_preflight:
             cmd += " --skip-preflight"
-        label = "Rerun this check" if check else "Rerun the original selection (shared condition)"
         return f"{label}: {cmd}"
+
+    def _can_rerun_check(self, check: str) -> bool:
+        if check not in {"access", "serving", "first_output", "generation"}:
+            return True
+        narrowed = self.config.model_copy(update={"checks": [check]})
+        initial = self.config.effective_initial()
+        narrowed_initial = narrowed.effective_initial()
+        if any(initial[field] != narrowed_initial[field] for field in
+               ("request_timeout_seconds", "max_output_tokens")):
+            return False
+        return (check not in {"serving", "first_output"}
+                or self.config.effective_response() == narrowed.effective_response())
 
     def _verdict(self, label, result):
         status, name, reason = result
@@ -303,6 +331,7 @@ class LiveProgress:
         lines = [Text.from_ansi(self.term.render([self.stage]), no_wrap=True, overflow="ellipsis",
                                 style="bold" if self.term.color else "")]
         latest, first_failure = self.latest, self.first_failure
+        details = self.details if self.keyboard_enabled else ()
         if first_failure:
             lines.append(self._verdict("First failure", first_failure))
             if self.keyboard_enabled:
@@ -312,7 +341,6 @@ class LiveProgress:
                 action = "close details" if self.details_open else "inspect failure"
                 shortcut.append(action, style="bold" if self.term.color else None)
                 lines.append(shortcut)
-                lines.extend(Text.from_ansi(self.term.render(["  " + detail])) for detail in self.details)
         lines.append(Text(self.term.render([f"{number(self.completed)} {noun} finished · {elapsed(seconds)} elapsed"])))
         count, oldest, last = self.activity
         if count:
@@ -329,4 +357,6 @@ class LiveProgress:
             lines.append(bar)
         if latest and latest != first_failure:
             lines.append(self._verdict("Last condition", latest))
+        # Put expandable evidence below the counters so terminal overflow clips details first.
+        lines.extend(Text.from_ansi(self.term.render(["  " + detail])) for detail in details)
         return Group(*lines)
