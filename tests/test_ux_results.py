@@ -348,7 +348,7 @@ assert.match(html,/<h1>Selected acceptance checks passed<\/h1>/);
 assert.match(html,/class="button primary" data-action="baseline-dialog"/);
 html=detail({...passed,overall:'fail',baseline:{status:'fail'}});
 assert.match(html,/A material regression was detected/);
-assert.match(html,/class="button primary" data-action="show-comparison">Show comparison/);
+assert.match(html,/data-comparison-summary-section="comparison">Open full comparison/);
 assert.doesNotMatch(html,/data-action="show-failing"/);
 html=detail(report([]));
 assert.match(html,/<h1>No checks ran<\/h1>/);

@@ -490,7 +490,7 @@
         "service",
         "correctness",
         "inconclusive",
-        "Some fixtures have no complete, locally scored answer. To conclude, finish quiet and loaded scoring for every request-pack case and inspect any AI judge errors or unfinished answers; global samples does not select the case count. .",
+        "Some fixtures have no complete, locally scored answer. To conclude, finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; global samples does not select the case count. .",
         "Some fixtures have no complete, locally scored answer.",
         "{\"action\": \"review_check\", \"check\": \"correctness\", \"code\": \"inconclusive\"}",
         null
@@ -624,7 +624,7 @@
         "service",
         "correctness",
         "inconclusive",
-        "Some fixtures have no complete, locally scored answer. To conclude, finish quiet and loaded scoring for every request-pack case and inspect any AI judge errors or unfinished answers; global samples does not select the case count. .",
+        "Some fixtures have no complete, locally scored answer. To conclude, finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; global samples does not select the case count. .",
         "Some fixtures have no complete, locally scored answer.",
         "{\"action\": \"review_check\", \"check\": \"correctness\", \"code\": \"inconclusive\"}",
         null

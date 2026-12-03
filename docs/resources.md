@@ -138,8 +138,7 @@ replacing evidence protects it again. Active runs,
 saved baseline sources and directories containing unrelated files remain protected.
 
 All newly serialized report, baseline, summary and web-state JSON is compact.
-Eligible immutable schema-6 baseline sources can be hard-linked as-is. Fields are
-not omitted merely because they have default values. Native saved reports use
+Fields retain their default values. Native saved reports use
 `schema_version: "6"`, `report_format: 2` and an `inputs` table mapping SHA-256
 references to exact message arrays. Nonempty `evaluation.messages` moves to that
 table; each request has `input_ref` instead. Empty messages stay empty. Table
@@ -176,21 +175,16 @@ into a temporary SQLite lookup and rehydrates requests one at a time. The existi
 the per-request value bound applies to each input entry, so a large table does not
 hit the metadata-value bound or require retaining the whole table in RAM.
 
-Managed web baseline saves hard-link immutable `report.json` where possible, copying on
-filesystems that cannot link. Writers publish with atomic replacement; later source
-rewrites or deletion leave the baseline inode and evidence intact. Arbitrary CLI
-JSON imports are compactly reserialized instead of linked because they do not have
-Giraffe's immutable-file contract. A hard link shares an inode: an external
-editor that writes in place would change both names. Only Giraffe's atomic
-replacement contract gives snapshot independence; do not edit linked report
-files in place. Managed linked baselines retain the source report's file mode
-(currently `0600`), while portable CLI exports use `0644`. Saved-run baseline sources remain protected from
-manual and automatic cleanup: independence removes the technical dependency, but
-keeping the source still preserves its lifecycle metadata and browsing history and
-honors existing cleanup behavior. Storage counts each `(st_dev, st_ino)` once.
-Baseline bytes already attributed to a source run are displayed separately as
-**shared with source run**, rather than added to the total twice. After source
-replacement or external deletion, those baseline bytes count as independent storage.
+The CLI and UI save named references as independent `0600` snapshots under
+`RUNS_DIR/.baselines/<id>/report.json`. Each snapshot carries its name, source
+folder and evidence in the same JSON file. Replacing a named reference publishes
+the new file atomically at the same path. Existing references with a
+`baseline.json` sidecar remain readable. Editing or deleting the source report
+leaves the saved snapshot intact.
+
+Cleanup protects a saved reference's source run in the Runs directory. Storage
+counts each `(st_dev, st_ino)` once. For historical baselines that share an inode
+with their source, the Runs page shows those bytes under **shared with source run**.
 
 ## Optional automatic lifecycle policy
 

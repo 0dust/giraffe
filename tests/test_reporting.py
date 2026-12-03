@@ -131,11 +131,8 @@ def test_comparison_summary_absent_incompatible_and_legacy_evidence_remain_expli
     summary = comparison_summary(report)
     assert summary["reference"]["acceptance"] is None
     assert summary["reference"]["started_at"] is None
-    assert "cannot confirm or rule out a regression" in summary["reason"]
-    assert "Workloads differ." in summary["rows"][0]["reason"]
-    assert summary["rows"][0]["baseline"] == "Not recorded"
-    assert summary["rows"][0]["change"] == "Not recorded"
-    assert summary["rows"][0]["samples"] == "Baseline samples not recorded · Current samples not recorded"
+    assert summary["reason"] == "Workloads differ."
+    assert summary["rows"] == [] and summary["total_rows"] == summary["omitted_rows"] == 0
     report.baseline["targets"][0]["comparisons"] = [{
         "metric": "latency_ms", "status": "inconclusive", "baseline": 0, "current": 10,
         "baseline_samples": 0, "reason": "Needs more samples.",
@@ -244,13 +241,77 @@ def test_comparison_summary_preserves_distinct_target_incompatibility_reasons():
     previous.manifest["config"]["targets"][1]["url"] = "http://another-endpoint"
     compared = compare_baseline(current, previous)
     summary = comparison_summary(compared)
-    rows = {row["target"]: row for row in summary["rows"]}
-    assert rows.keys() == {"local", "other"}
-    assert "Target model differs or is unknown." in rows["local"]["reason"]
-    assert "Target url differs or is unknown." in rows["other"]["reason"]
-    assert all(not row.get("other_scopes") for row in rows.values())
-    assert summary["total_rows"] == 2 and summary["omitted_rows"] == 0
+    assert "local" in summary["reason"] and "Target model" in summary["reason"]
+    assert "other" in summary["reason"] and "target URL" in summary["reason"]
+    assert summary["rows"] == [] and summary["total_rows"] == summary["omitted_rows"] == 0
     assert api_report(compared)["comparison_summary"] == summary
+
+
+@pytest.mark.parametrize("old_query,new_query,explanation", [
+    ("", "?api-version=2024-02-01", "The current run added ?api-version=2024-02-01."),
+    ("?api-version=2024-02-01", "", "The current run removed ?api-version=2024-02-01."),
+    ("?api-version=2024-02-01", "?api-version=2025-01-01-preview",
+     "The current run changed ?api-version=2024-02-01 to ?api-version=2025-01-01-preview."),
+])
+def test_saved_url_blocker_and_two_acceptance_verdicts(tmp_path, old_query, new_query, explanation):
+    from giraffe.cli import load_report
+    from giraffe.reporting import comparison_summary
+
+    current, previous = make_report(), make_report("reference")
+    for report, query in ((current, new_query), (previous, old_query)):
+        report.manifest["config"]["targets"][0]["url"] += query
+    expected = "The target URL changed. " + explanation
+    result = compare_baseline(current, previous)
+    saved = load_report(write_report(result, tmp_path))
+    for report in (result, saved):
+        summary = comparison_summary(report)
+        assert summary["comparison_status"] == "inconclusive"
+        assert summary["current_acceptance"] == summary["reference"]["acceptance"] == "pass"
+        assert summary["reason"] == expected
+        assert summary["rows"] == []
+        target, = report.baseline["targets"]
+        assert target["reasons"] == [expected] and expected in target["summary"]
+        assert "collect at least" not in target["summary"]
+
+
+@pytest.mark.parametrize("bad_url", [None, "http://[incomplete", "http://alice:PRIVATE@host/v1",
+                                     "http://host/v1?key=PRIVATE", "http://host/v1#PRIVATE"])
+def test_unusable_recorded_url_does_not_disclose_credentials_or_imply_change(bad_url):
+    from giraffe.reporting import comparison_summary
+
+    current, previous = make_report(), make_report("reference")
+    previous.manifest["config"]["targets"][0]["url"] = bad_url
+    result = compare_baseline(current, previous)
+    summary = comparison_summary(result)
+    assert "baseline" in summary["reason"].lower() and "URL" in summary["reason"]
+    assert "changed" not in summary["reason"]
+    detail, = (item for item in result.baseline["targets"][0]["reason_details"] if item.get("key") == "url")
+    assert detail["code"] == "target_unknown" and detail["side"] == "baseline"
+    assert "PRIVATE" not in json.dumps(result.baseline)
+
+
+@pytest.mark.parametrize("recorded_current,expected", [
+    ("http://host/v1?api-version=2024-02-01", "The target URL changed. The current run added ?api-version=2024-02-01."),
+    ("http://host/v1[redacted]", "The target URL changed."),
+])
+def test_existing_saved_comparison_projects_only_retained_url_evidence(recorded_current, expected):
+    from giraffe.reporting import comparison_summary
+    from giraffe.run_wire import api_report
+
+    report = make_report()
+    legacy_reason = "Target url differs or is unknown."
+    report.baseline = {"run_id": "reference", "status": "inconclusive", "targets": [{
+        "target": "local", "reasons": [legacy_reason], "summary": legacy_reason,
+        "reason_details": [{"text": legacy_reason, "code": "target_differs", "key": "url",
+                            "current": recorded_current, "baseline": "http://host/v1"}],
+    }]}
+    before = report.model_dump(mode="json")
+    wire = api_report(report)
+    assert comparison_summary(report)["reason"] == wire["comparison_summary"]["reason"] == expected
+    target, = wire["baseline"]["targets"]
+    assert target["reasons"] == [expected]
+    assert target["summary"] == target["reason_details"][0]["text"] == expected
+    assert report.model_dump(mode="json") == before
 
 
 @pytest.mark.parametrize("same_scope", [False, True])

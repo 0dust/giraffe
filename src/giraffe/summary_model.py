@@ -159,14 +159,13 @@ def run_headline(report: RunReport) -> str:
     baseline = (report.baseline or {}).get("status")
     if baseline == states.CHECK_FAIL:
         return "A material regression was detected"
-    if baseline == states.CHECK_INCONCLUSIVE:
-        return "The baseline comparison is inconclusive"
     if any(check.required is not False and check.status == states.CHECK_SKIPPED and not unselected_check(check, report)
            for check in checks):
         return "Some selected checks did not run"
     if all(check.status == states.CHECK_SKIPPED for check in checks):
         return "No checks ran"
-    if report.overall == states.CHECK_PASS:
+    acceptance = ((report.baseline or {}).get("acceptance") or {}).get("current") or report.overall
+    if acceptance == states.CHECK_PASS:
         return "Selected acceptance checks passed"
     return "Review the recorded acceptance results"
 
