@@ -2232,7 +2232,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 if reader.peek() or not result.get("run_id") or "overall" not in result:
                     raise ValueError("Invalid report summary")
             return result
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             return None
 
     @lru_cache(maxsize=64)
@@ -3095,7 +3095,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining > 0 and detail["journal_idle"]:
                         await asyncio.sleep(remaining)
-                        detail = await run_in_threadpool(run_detail, identifier, journal_after=after)
+                        detail = await run_in_threadpool(partial(run_detail, identifier, journal_after=after,
+                                                                 report_content=False))
                     if detail["state"] in states.RUN_IN_PROGRESS_STATES:
                         return {"seq": detail["seq"], "reset": detail["journal_reset"], "idle": detail["journal_idle"],
                                 "events": [], "records": detail["live_requests"], "checks": [], "state": detail["state"],
@@ -3114,23 +3115,23 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         "live_request_summary": detail["live_request_summary"],
                         "live_request_count": detail["live_request_count"]}
             recovery = dict(NO_RECOVERY)
-            pair = None
+            terminal_detail = None
             if feed.get("terminal"):
                 # Every terminal poll re-derives (state, recovery) from the files, as detail
-                # does: listing mode reads only per-revision caches (report_facts, listing
-                # fields, journal probes), never a full parse of an unchanged report (C2).
-                # Nothing derived is kept between polls. The response pair and the feed's
+                # does. Requesting detail without its report body uses the schema validation
+                # and compact fields cached for this revision, including validation failures.
+                # Nothing derived is kept between polls. The terminal fields and the feed's
                 # reconcile come from one run_detail snapshot; it reconciles the feed only
                 # when the files and metadata did not change during the read. If no read is
-                # stable, the last read's pair is answered and nothing is stored.
+                # stable, the last read's terminal fields are answered and nothing is stored.
                 for _ in range(3):
                     read_from = (await run_in_threadpool(run_files_revision, identifier), metadata_revision(identifier))
-                    detail = await run_in_threadpool(partial(run_detail, identifier, listing=True))
+                    detail = await run_in_threadpool(partial(run_detail, identifier, report_content=False))
                     read_to = (await run_in_threadpool(run_files_revision, identifier), metadata_revision(identifier))
                     if read_from == read_to:
                         break
                 feed = feeds.get(identifier, feed)
-                pair = detail["state"], detail["recovery"]
+                terminal_detail = detail
                 # Interrupted/error rows always reconcile; any other terminal row adopts the
                 # files' state only when it differs (no extra delta when unchanged).
                 if read_from == read_to and (feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR)
@@ -3180,18 +3181,19 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 key = (event.get("target"), event["condition"]["id"])
                 checks[key] = feed.get("conditions", {}).get(key, event)
         return {"seq": seq, "reset": reset, "events": events, "records": list(records.values()),
-                "checks": list(checks.values()), "state": pair[0] if pair else feed["state"],
-                "terminal": (pair[0] if pair else feed["state"]) in states.RUN_TERMINAL_STATES,
+                "checks": list(checks.values()), "state": terminal_detail["state"] if terminal_detail else feed["state"],
+                "terminal": (terminal_detail["state"] if terminal_detail else feed["state"]) in states.RUN_TERMINAL_STATES,
                 "recovery": recovery, "recoverable": recovery["state"] in states.RECOVERY_ACTIVE_STATES,
                 "progress": run_wire.progress_snapshot(feed), "live_request_count": feed["live_request_count"],
                 "scale_down_control": feed.get("scale_down_control", feed["meta"].get("scale_down_control")),
                 "live_request_summary": feed["live_request_summary"],
                 "live_preparations": list(feed["live_preparations"].values()),
                 "timeout_warnings": list(feed["live_timeout_warnings"].values()),
-                "phases": feed["phases"], "abort_reason": feed["stop"]["abort_reason"],
-                "stop_kind": feed["stop"]["stop_kind"],
-                "error": feed["meta"].get("error"),
-                "error_id": feed["meta"].get("error_id")}
+                "phases": feed["phases"],
+                "abort_reason": terminal_detail.get("abort_reason") if terminal_detail else feed["stop"]["abort_reason"],
+                "stop_kind": terminal_detail.get("stop_kind") if terminal_detail else feed["stop"]["stop_kind"],
+                "error": terminal_detail.get("error") if terminal_detail else feed["meta"].get("error"),
+                "error_id": terminal_detail.get("error_id") if terminal_detail else feed["meta"].get("error_id")}
 
     @app.get("/api/runs/{identifier}/performance")
     async def performance_selection(identifier: str, target: str | None = None, window: str | None = None):

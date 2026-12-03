@@ -814,7 +814,7 @@ async def test_overlapping_event_polls(tmp_path, monkeypatch, ordering):
         gate = {"armed": False, "entered": threading.Event(), "release": threading.Event()}
 
         def paused(*args, **kwargs):
-            if kwargs.get("listing") and gate["armed"]:
+            if kwargs.get("report_content") is False and gate["armed"]:
                 gate["armed"] = False
                 result = real(*args, **kwargs) if ordering == "older_poll_resumes_last" else None
                 gate["entered"].set()
@@ -1077,6 +1077,16 @@ def test_cli_run_records_report_identity_so_listings_never_parse(tmp_path, monke
         assert calls == [], command
 
 
+def test_legacy_report_identity_is_revalidated(tmp_path):
+    path = tmp_path / "report.json"
+    path.write_text("{}")
+    info = path.stat()
+    # Previous versions persisted only these four fields. A matching legacy identity
+    # cannot establish that the current bytes passed validation.
+    legacy = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    assert storage.report_ownership(tmp_path, meta={"report_identity": legacy}) == storage.REPORT_NOT_OWNS
+
+
 def test_recorded_identity_never_makes_an_unreadable_report_owner(tmp_path):
     directory = tmp_path / "saved"
     journal(directory, {"state": states.RUN_COMPLETED, "finished_at": "2000-01-01T00:00:01Z"})
@@ -1117,6 +1127,108 @@ async def test_terminal_feed_polls_never_parse_an_unchanged_report(tmp_path, mon
         assert calls == []
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("invalid_fields", [None, {"observations": None},
+                                           {"schema_version": "future", "manifest": None}],
+                         ids=["missing-start", "null-observations", "unsupported-schema"])
+async def test_terminal_feed_tracks_schema_invalid_and_repaired_report(tmp_path, monkeypatch, invalid_fields):
+    from giraffe import models
+    from tests.test_web import finished, start, successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    async with served(tmp_path) as (_, client):
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        path = tmp_path / identifier / "report.json"
+        original = path.read_bytes()
+        url = f"/api/runs/{identifier}"
+        assert (await client.get(f"{url}/events")).json()["state"] == "completed"
+        if invalid_fields is None:
+            # An in-place edit can preserve inode, size and even mtime. On POSIX its
+            # change time still invalidates both the compact fields and the schema verdict.
+            before = path.stat()
+            path.write_bytes(original.replace(b'"started_at"', b'"ignored_at"', 1))
+            if os.name == "posix":
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        else:
+            path.write_text(json.dumps(json.loads(original) | invalid_fields))
+
+        async def check_revision(expected):
+            first = (await client.get(f"{url}/events")).json()
+            detail = (await client.get(url)).json()
+            assert first["state"] == detail["state"] == expected
+            assert first["error"] == detail["error"]
+            # Further polls keep the same cursor and never parse this revision again.
+            with monkeypatch.context() as patch:
+                patch.setattr(models.RunReport, "model_validate_json",
+                              lambda *a, **k: pytest.fail("reparsed an unchanged report"))
+                again = (await client.get(f"{url}/events", params={"after": first["seq"]})).json()
+            assert (again["state"], again["seq"], again["events"]) == (expected, first["seq"], [])
+            return first["seq"]
+
+        failed_seq = await check_revision("error")
+        path.write_bytes(original)
+        assert await check_revision("completed") > failed_seq
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_terminal_feed_validation_error_uses_last_unstable_snapshot(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from tests.test_web import finished, start, successful_runner
+
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
+    monkeypatch.setattr(web, "run_suite", successful_runner)
+    async with served(tmp_path) as (app, client):
+        identifier = await start(client)
+        assert (await finished(client, identifier))["state"] == "completed"
+        url = f"/api/runs/{identifier}"
+        await client.get(f"{url}/events")
+        path = tmp_path / identifier / "report.json"
+        original = path.read_bytes()
+        invalid = json.loads(original)
+        del invalid["started_at"]
+        path.write_text(json.dumps(invalid))
+        feed = closure_value(app, "feeds")[identifier]
+        before = deepcopy({key: value for key, value in feed.items() if key not in {"changed", "slot_invariant_log"}})
+        changed = feed["changed"].is_set()
+        revisions = closure_value(app, "metadata_revisions")
+        lock = closure_value(app, "metadata_lock")
+        real = web.run_wire.run_detail
+        reads = []
+
+        def read_then_change(*args, **kwargs):
+            detail = real(*args, **kwargs)
+            if kwargs.get("report_content") is False:
+                reads.append(detail)
+                with lock:
+                    revisions[identifier] += 1
+            return detail
+
+        with monkeypatch.context() as patch:
+            patch.setattr(web.run_wire, "run_detail", read_then_change)
+            events = (await client.get(f"{url}/events", params={"after": before["seq"]})).json()
+        assert len(reads) == 3
+        assert {key: value for key, value in feed.items() if key not in {"changed", "slot_invariant_log"}} == before
+        assert feed["changed"].is_set() == changed
+        assert events["seq"] == before["seq"] and events["events"] == []
+        assert events["state"] == "error"
+        assert events["error"] == reads[-1]["error"] == "Saved report is unreadable."
+        for key in ("recovery", "error_id", "abort_reason", "stop_kind"):
+            assert events[key] == reads[-1].get(key)
+
+        # A stable poll can publish the invalid state, then a repaired report clears it.
+        stable = (await client.get(f"{url}/events")).json()
+        assert stable["state"] == feed["state"] == "error"
+        assert stable["error"] == feed["meta"]["error"] == events["error"]
+        assert stable["seq"] > before["seq"]
+        path.write_bytes(original)
+        repaired = (await client.get(f"{url}/events")).json()
+        assert repaired["state"] == feed["state"] == "completed"
+        assert repaired["error"] is feed["meta"]["error"] is None
+        assert repaired["seq"] > stable["seq"]
+
+
 async def _completed_feed_with_journal(tmp_path, client):
     from tests.test_web import finished, start
 
@@ -1144,7 +1256,7 @@ async def test_events_poll_answers_one_snapshot_when_files_change_mid_read(tmp_p
 
         def read_then_change(*args, **kwargs):
             result = real(*args, **kwargs)
-            if kwargs.get("listing") and not changed["done"]:
+            if kwargs.get("report_content") is False and not changed["done"]:
                 changed["done"] = True
                 (directory / "report.json").write_text('{"run_id": "trunc')  # after this read
             return result

@@ -603,6 +603,12 @@ def _parse_report_facts(descriptor: int) -> "ReportFacts | ForeignReport | None"
         return None
 
 
+def _report_revision(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    # Identical bytes are not implied by identical size and mtime: a writer can
+    # restore mtime after an in-place edit. ctime also changes on POSIX.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
     """What ``path`` (a report.json) holds, for deciding whether a report is published.
 
@@ -614,7 +620,7 @@ def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
       is cached, so the next call retries.
 
     So ``is not None`` means "a complete report is published". Cached per path and
-    file revision (dev, ino, size, mtime_ns) taken from the open descriptor, one entry
+    file revision (dev, ino, size, mtime_ns, ctime_ns) taken from the open descriptor, one entry
     per path; concurrent callers of one revision share a single parse.
     """
     path = Path(path)
@@ -632,7 +638,7 @@ def report_facts(path: Path | str) -> "ReportFacts | ForeignReport | None":
             info = os.fstat(descriptor)
         except OSError as error:
             raise ReportUnreadableError(error.errno, f"report.json is unreadable: {error.strerror or error}") from error
-        revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        revision = _report_revision(info)
         key = (str(path), revision)
         while True:
             facts = _report_facts_cache.get(str(path), revision)
@@ -1373,7 +1379,7 @@ REPORT_UNKNOWN: Final = "unknown"
 
 
 def report_identity(path: Path | str) -> list[int] | None:
-    """The identity (dev, ino, size, mtime_ns) of the regular file at ``path`` (a report.json
+    """The identity (dev, ino, size, mtime_ns, ctime_ns) of the regular file at ``path`` (a report.json
     Giraffe just wrote or validated), as stored in ``.web.json`` ``report_identity``; None
     when it cannot be opened now."""
     try:
@@ -1386,7 +1392,7 @@ def report_identity(path: Path | str) -> list[int] | None:
         return None
     finally:
         os.close(descriptor)
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    return list(_report_revision(info))
 
 
 def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:
