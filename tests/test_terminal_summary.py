@@ -1263,3 +1263,34 @@ def test_a_run_never_writes_over_the_exact_file_it_read(tmp_path, monkeypatch, c
             assert RunReport.model_validate_json((pending / "report.json").read_bytes()).run_id
             assert json.loads((pending / ".web.json").read_text())["state"] == "interrupted"
         assert not (tmp_path / "new").exists()  # the run never started
+
+
+def test_model_placement_block_matches_the_run_page(monkeypatch, tmp_path):
+    from tests.test_ui_report_additions import PLACEMENT_MEMORY, PLACEMENT_TEXT, PLACEMENTS
+    from giraffe.summary_text import placement_memory, placement_text
+    for name, expected in PLACEMENT_TEXT.items():
+        assert placement_text(PLACEMENTS[name]) == expected
+    for name, expected in PLACEMENT_MEMORY.items():
+        assert placement_memory(PLACEMENTS[name]) == expected
+    assert placement_text({**PLACEMENTS["cpu"], "collected_at": "2026-12-04T10:00:00+00:00"}) == (
+        "CPU · ollama /api/ps · 2026-12-04 10:00 UTC")
+    value = report([check("access", "pass")])
+    value.observations["targets"] = {"local": {"deployment": {"model_placement": PLACEMENTS["cpu"]}}}
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    assert "Model placement\n  CPU · ollama /api/ps\n  Total allocation 4 GiB · GPU memory (VRAM) 0 MiB" in text
+    markdown = tmp_path / "summary.md"
+    write_summary_md(value, markdown, tmp_path / "report.json")
+    assert "### Model placement\n\n- CPU · ollama /api/ps\n- Total allocation 4 GiB" in markdown.read_text()
+    value.observations["targets"]["local"]["deployment"]["model_placement"] = PLACEMENTS["vllm"]
+    assert "Model placement" not in render_summary(value, monkeypatch=monkeypatch)[0]
+
+
+def test_baseline_section_shows_both_placements_like_the_comparison_page(monkeypatch):
+    from tests.test_ui_report_additions import PLACEMENT_COMPARISON, PLACEMENT_COMPARISON_LINES
+    value = baseline_regression_report()
+    value.baseline["targets"][0]["placement"] = PLACEMENT_COMPARISON
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    section = text.split("Baseline comparison vs before\n")[1].split("\n\n")[0]
+    assert "\n".join(f"    {line}" for line in PLACEMENT_COMPARISON_LINES) in section
+    value.baseline["targets"][0]["placement"] = None
+    assert "model placement" not in render_summary(value, monkeypatch=monkeypatch)[0]

@@ -10,7 +10,8 @@ from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
 from .summary_model import CheckLine, RunSummary, build_run_summary, check_name
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
-                           check_status_label, report_files, telemetry_sentences, telemetry_title, unavailable_rows, unselected_hint)
+                           check_status_label, report_files, telemetry_sentences, telemetry_title,
+                           placement_memory, placement_text, placement_title, unavailable_rows, unselected_hint)
 
 
 _XML_CONTROL = re.compile(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
@@ -198,6 +199,13 @@ def _md_lines(summary: RunSummary) -> list[str]:
         if target in summary.telemetry:
             lines.extend([f"### {_md(telemetry_title(summary, target))}", ""])
             lines.extend(f"- {_md(sentence)}" for sentence in telemetry_sentences(summary.telemetry[target]))
+            lines.append("")
+    for target in summary.targets:
+        if target in summary.placement:
+            record = summary.placement[target]
+            lines.extend([f"### {_md(placement_title(summary, target))}", "", f"- {_md(placement_text(record))}"])
+            if memory := placement_memory(record):
+                lines.append(f"- {_md(memory)}")
             lines.append("")
     if summary.unselected:
         names = ", ".join(f"{name} ({check_id})" for check_id, name in summary.unselected)

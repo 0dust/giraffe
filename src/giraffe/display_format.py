@@ -27,6 +27,11 @@ def elapsed(seconds: float | None) -> str:
     return f"{int(seconds // 60)}m {int(seconds % 60)}s"
 
 
+def memory_size(value: int) -> str:
+    """Bytes as ``memorySize`` in ``static/run-view.mjs`` renders a measured value."""
+    return f"{number(value / 1024**3, 2)} GiB" if value >= 1024**3 else f"{number(value / 1024**2, 1)} MiB"
+
+
 def display_width(text: str) -> int:
     """Columns the text occupies: wide and fullwidth characters take two, combining marks none."""
     return sum(0 if unicodedata.combining(char) or unicodedata.category(char) in {"Mn", "Me", "Cf"} else

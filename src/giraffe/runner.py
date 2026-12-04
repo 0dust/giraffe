@@ -1882,6 +1882,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             "before_preparation": run.preparation_residency.get(target.name, deployment.unknown_residency(target, "Initial observation unavailable.")),
             "after_preparation": deployment.unknown_residency(target, "Preparation did not reach the second observation."),
         }
+        run.observations[target.name]["deployment"]["model_placement"] = deployment.unknown_placement(
+            target, "Preparation did not reach the placement observation.")
         if not await _restart(run, target):
             run.stop_reason(target.name)
             return
@@ -2001,6 +2003,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                          verdict="pass" if complete_evidence else "inconclusive")
             run.observations[target.name]["deployment"]["model_residency"]["after_preparation"] = (
                 await deployment.model_residency(target, config, deadline=run.deadline, stop=run.stop))
+            run.observations[target.name]["deployment"]["model_placement"] = (
+                await deployment.model_placement(target, config, deadline=run.deadline, stop=run.stop))
             if enabled & {"serving", "first_output"}:
                 response_config = _response_config(config)
                 response_specs = builtin_fixtures(response_config)["short"]

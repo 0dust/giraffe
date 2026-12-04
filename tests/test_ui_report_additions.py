@@ -120,3 +120,76 @@ detail(multi);
 assert.deepEqual([...document.querySelectorAll('.comparison-group-heading')].map(node=>node.textContent).join('|'),
   'alpha · Answer correctness · Warm-up|beta · Answer correctness · Warm-up');
 ''', dom=True)
+
+
+PLACEMENTS = {
+    "cpu": {"state": "observed", "placement": "cpu", "gpu_share": 0.0, "share_basis": "total_allocation", "runtime": "ollama",
+            "source": "ollama /api/ps", "memory": [{"measure": "total_allocation", "device": None, "bytes": 4 * 1024**3},
+                                                   {"measure": "gpu_allocation", "device": None, "bytes": 0}]},
+    "gpu": {"state": "observed", "placement": "gpu", "gpu_share": 1.0, "share_basis": "weights", "runtime": "llamacpp",
+            "source": "llamacpp /models", "memory": [{"measure": "weights", "device": "CUDA0", "bytes": 512 * 1024**2}]},
+    "mixed": {"state": "observed", "placement": "mixed", "gpu_share": 5333539264 / 6591830464,
+              "share_basis": "total_allocation", "runtime": "ollama", "source": "ollama /api/ps", "memory": []},
+    "mixed_weights": {"state": "observed", "placement": "mixed", "gpu_share": 0.95, "share_basis": "weights",
+                      "runtime": "llamacpp", "source": "llamacpp /models", "memory": []},
+    "unavailable": {"state": "unavailable", "placement": None, "runtime": "ollama", "source": "ollama /api/ps",
+                    "reason": "Requested model was not loaded when placement was observed.", "memory": []},
+    "vllm": {"state": "unavailable", "placement": None, "runtime": "vllm", "source": None,
+             "reason": "This runtime does not report model placement.", "memory": []},
+}
+PLACEMENT_TEXT = {
+    "cpu": "CPU · ollama /api/ps", "gpu": "GPU · llamacpp /models", "mixed": "Mixed · 19% CPU / 81% GPU · ollama /api/ps",
+    "mixed_weights": "Mixed · 5% CPU / 95% GPU of weights · llamacpp /models",
+    "unavailable": "Unavailable · Requested model was not loaded when placement was observed. · ollama /api/ps",
+}
+PLACEMENT_MEMORY = {"cpu": "Total allocation 4 GiB · GPU memory (VRAM) 0 MiB", "gpu": "Weights (CUDA0) 512 MiB"}
+PLACEMENT_COMPARISON = {"baseline": PLACEMENTS["cpu"], "current": {**PLACEMENTS["cpu"], "memory": [
+    {"measure": "total_allocation", "device": None, "bytes": 5 * 1024**3},
+    {"measure": "gpu_allocation", "device": None, "bytes": 0}]}, "changed": False, "memory": [
+    {"measure": "total_allocation", "device": None, "baseline": 4 * 1024**3, "current": 5 * 1024**3, "difference": 1024**3}],
+    "memory_note": None, "interpretation": "Placement is a runtime observation; it does not change the comparison outcome."}
+PLACEMENT_COMPARISON_LINES = [
+    "Baseline model placement: CPU · ollama /api/ps", "Current model placement: CPU · ollama /api/ps",
+    "Total allocation: 4 GiB → 5 GiB (+1 GiB)"]
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_model_placement_line_follows_answered_by_for_supported_runtimes():
+    import json
+    run_render_checks(r'''
+const placements=%s,texts=%s,memory=%s;
+const targets=Object.fromEntries(Object.entries(placements).map(([name,record])=>[name,{deployment:{model_placement:record}}]));
+const saved=report([check('access','pass')],{observations:{targets}});
+saved.manifest.config.targets=Object.keys(placements).map(name=>({name,model:'m',url:'http://a/v1'}));
+state.detail={id:'saved-run',state:'completed',report:saved};
+document.querySelector('#main').innerHTML=renderConfig(saved);
+const lines=[...document.querySelectorAll('.deployment-placement')];
+assert.equal(lines.length,Object.keys(texts).length);
+for(const [index,name] of Object.keys(texts).entries()){
+  const line=lines[index];
+  assert.equal(line.querySelector('strong').textContent,'Model placement');
+  assert.equal(line.childNodes[1].textContent.trim(),texts[name]);
+  assert(line.parentNode.childNodes[line.parentNode.childNodes.indexOf(line)-1].textContent.startsWith('Answered by'));
+  const next=line.parentNode.childNodes[line.parentNode.childNodes.indexOf(line)+1];
+  if(memory[name])assert.equal(next.textContent,memory[name]);
+}
+assert(lines[0].querySelector('.field-help').textContent.includes('other replicas unverified'));
+const timed=renderPlacement({...placements.cpu,collected_at:'2026-12-04T10:00:00Z'});
+assert(timed.includes('CPU · ollama /api/ps · '));
+''' % (json.dumps(PLACEMENTS), json.dumps(PLACEMENT_TEXT), json.dumps(PLACEMENT_MEMORY)), dom=True)
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_comparison_shows_both_placements_and_comparable_memory():
+    import json
+    run_render_checks(r'''
+const placement=%s,expected=%s;
+const container=document.createElement('div');
+container.innerHTML=renderPlacementComparison(placement,'local');
+const text=[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
+assert.deepEqual(text,expected);
+assert(container.querySelector('.field-help').textContent.includes(placement.interpretation));
+container.innerHTML=renderPlacementComparison({...placement,memory:[],memory_note:'Memory values come from different sources and are not compared.'},'local');
+assert.equal(container.querySelectorAll('p.hint')[0].textContent,'Memory values come from different sources and are not compared.');
+assert.equal(renderPlacementComparison(null),'');
+''' % (json.dumps(PLACEMENT_COMPARISON), json.dumps(PLACEMENT_COMPARISON_LINES)), dom=True)

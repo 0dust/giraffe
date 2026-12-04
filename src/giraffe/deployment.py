@@ -539,27 +539,35 @@ def _ollama_model_name(name):
     return tuple(value.lower() for value in values)
 
 
-async def model_residency(target, config, *, deadline=None, stop=None):
-    """Observe residency without issuing an inference request."""
+class _RunStopped(Exception):
+    """The run stopped or its deadline passed before a runtime route could be read."""
+
+
+async def _read_runtime_route(target, config, route, *, deadline=None, stop=None):
+    """GET one route on the target's origin within the run budget; no inference request."""
     from .client import _headers
 
-    result = unknown_residency(target, "Residency discovery is not enabled for this runtime.")
-    if target.deployment.discovery != "ollama":
-        return result
     remaining = config.metrics_timeout_seconds
     if deadline is not None:
         remaining = min(remaining, deadline - clock.monotonic())
     if remaining <= 0 or stop is not None and stop.is_set():
-        result["reason"] = "Run stopped before residency could be observed."
-        return result
+        raise _RunStopped
     parsed = urlsplit(target.url)
-    url = urlunsplit((parsed.scheme, parsed.netloc, "/api/ps", "", ""))
+    url = urlunsplit((parsed.scheme, parsed.netloc, route, "", ""))
+    async with asyncio.timeout(remaining):
+        client = await asyncio.to_thread(_discovery_client, config, remaining)
+        async with client:
+            client.headers.update(_headers(target))
+            return await _read(client, url)
+
+
+async def model_residency(target, config, *, deadline=None, stop=None):
+    """Observe residency without issuing an inference request."""
+    result = unknown_residency(target, "Residency discovery is not enabled for this runtime.")
+    if target.deployment.discovery != "ollama":
+        return result
     try:
-        async with asyncio.timeout(remaining):
-            client = await asyncio.to_thread(_discovery_client, config, remaining)
-            async with client:
-                client.headers.update(_headers(target))
-                payload = await _read(client, url)
+        payload = await _read_runtime_route(target, config, "/api/ps", deadline=deadline, stop=stop)
         entries = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(entries, list) or any(
             not isinstance(entry, dict) or not isinstance(entry.get("model", entry.get("name")), str)
@@ -571,8 +579,136 @@ async def model_residency(target, config, *, deadline=None, stop=None):
         resident = requested in names
         result.update(state="resident" if resident else "not_resident", collected_at=now(),
                       reason="Requested model listed by runtime." if resident else "Requested model absent from runtime inventory.")
+    except _RunStopped:
+        result["reason"] = "Run stopped before residency could be observed."
     except (httpx.HTTPError, ValueError, OSError, TimeoutError):
         result["reason"] = "Runtime residency inventory unavailable or invalid."
+    return result
+
+
+PLACEMENT_RUNTIMES = {"ollama": "/api/ps", "llamacpp": "/models"}
+
+
+def placement_visible(record):
+    """Shown when observed or when the runtime can report placement (``placementVisible`` in run-view.mjs)."""
+    return isinstance(record, dict) and (record.get("state") == "observed" or record.get("runtime") in PLACEMENT_RUNTIMES)
+
+
+_PLACEMENT_INVALID_INVENTORY = "Runtime placement inventory unavailable or invalid."
+_PLACEMENT_INVALID_VALUES = "Runtime reported invalid placement values."
+_PLACEMENT_NOT_LOADED = "Requested model was not loaded when placement was observed."
+_PLACEMENT_AMBIGUOUS = "Runtime listed the requested model more than once; placement is ambiguous."
+
+
+class _PlacementUnavailable(Exception):
+    """Carries the neutral reason a placement could not be classified."""
+
+
+def unknown_placement(target, reason):
+    discovery = target.deployment.discovery
+    return {"target": target.name, "state": "unavailable", "placement": None, "gpu_share": None,
+            "share_basis": None, "runtime": None if discovery == "none" else discovery, "model": None,
+            "requested_model": sanitize(target.model), "source": None, "collected_at": None,
+            "scope": "configured endpoint; other replicas unverified", "memory": [], "reason": reason}
+
+
+def _byte_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _single_match(matches):
+    if not matches:
+        raise _PlacementUnavailable(_PLACEMENT_NOT_LOADED)
+    if len(matches) > 1:
+        raise _PlacementUnavailable(_PLACEMENT_AMBIGUOUS)
+    return matches[0]
+
+
+def _ollama_placement(payload, target):
+    entries = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("model", entry.get("name")), str)
+        for entry in entries
+    ):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY)
+    try:
+        requested = _ollama_model_name(target.model)
+        names = [_ollama_model_name(entry.get("model", entry.get("name"))) for entry in entries]
+    except ValueError:
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY) from None
+    entry = _single_match([entry for entry, name in zip(entries, names) if name == requested])
+    size, vram = entry.get("size"), entry.get("size_vram")
+    if not _byte_count(size) or size == 0 or not _byte_count(vram) or vram > size:
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    placement = "cpu" if vram == 0 else "gpu" if vram == size else "mixed"
+    return {"placement": placement, "gpu_share": vram / size, "share_basis": "total_allocation",
+            "model": sanitize(entry.get("model", entry.get("name"))),
+            "memory": [{"measure": "total_allocation", "device": None, "location": None, "bytes": size},
+                       {"measure": "gpu_allocation", "device": None, "location": "gpu", "bytes": vram}]}
+
+
+_LLAMACPP_MEASURES = (("model", "weights"), ("context", "context_cache"), ("compute", "compute_buffers"))
+
+
+def _llamacpp_placement(payload, target):
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY)
+    matches = [item for item in items if item.get("id") == target.model]
+    if not matches:
+        raise _PlacementUnavailable("Runtime did not list the requested model.")
+    item = _single_match(matches)
+    status = item.get("status")
+    if not isinstance(status, dict) or status.get("value") != "loaded":
+        raise _PlacementUnavailable(_PLACEMENT_NOT_LOADED)
+    memory = item.get("memory")
+    effective = memory.get("effective") if isinstance(memory, dict) else None
+    devices = effective.get("devices") if isinstance(effective, dict) else None
+    if not isinstance(devices, list) or not devices:
+        raise _PlacementUnavailable(
+            "Runtime did not report the loaded model's device memory (llama.cpp router with --models-memory-margin).")
+    weights, rows = {"device": 0, "host": 0}, []
+    for device in devices:
+        if (not isinstance(device, dict) or device.get("kind") not in weights
+                or not isinstance(device.get("name"), str) or not _byte_count(device.get("model"))
+                or any(key in device and not _byte_count(device[key]) for key in ("context", "compute"))):
+            raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+        weights[device["kind"]] += device["model"]
+        location = "gpu" if device["kind"] == "device" else "cpu"
+        rows.extend({"measure": measure, "device": sanitize(device["name"]), "location": location,
+                     "bytes": device[key]} for key, measure in _LLAMACPP_MEASURES if key in device)
+    gpu, host = weights["device"], weights["host"]
+    if gpu == 0 and host == 0:
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    placement = "gpu" if host == 0 else "cpu" if gpu == 0 else "mixed"
+    return {"placement": placement, "gpu_share": gpu / (gpu + host), "share_basis": "weights",
+            "model": sanitize(item["id"]), "memory": rows}
+
+
+_PLACEMENT_PARSERS = {"ollama": _ollama_placement, "llamacpp": _llamacpp_placement}
+
+
+async def model_placement(target, config, *, deadline=None, stop=None):
+    """Observe where the runtime loaded the tested model, once, without an inference request."""
+    discovery = target.deployment.discovery
+    if discovery == "none":
+        return unknown_placement(target, "Runtime discovery is not enabled.")
+    route = PLACEMENT_RUNTIMES.get(discovery)
+    if route is None:
+        return unknown_placement(target, "This runtime does not report model placement.")
+    result = unknown_placement(target, _PLACEMENT_INVALID_INVENTORY)
+    result["source"] = f"{discovery} {route}"
+    try:
+        payload = await _read_runtime_route(target, config, route, deadline=deadline, stop=stop)
+        result["collected_at"] = now()
+        result.update(_PLACEMENT_PARSERS[discovery](payload, target), state="observed",
+                      reason="Runtime reported placement for the requested model.")
+    except _RunStopped:
+        result.update(source=None, reason="Run stopped before placement could be observed.")
+    except _PlacementUnavailable as error:
+        result["reason"] = str(error)
+    except (httpx.HTTPError, ValueError, OSError, TimeoutError):
+        pass
     return result
 
 
@@ -967,6 +1103,30 @@ def deployment_diff(current, baseline):
         "launch_comparison": launch_comparison,
         "interpretation": "Changes are investigation context, not evidence of causality. Missing/stale/unobserved fields cannot establish unchanged configuration.",
     }
+
+
+def placement_comparison(current, baseline):
+    """Both sides' placement records; memory differs only for the same source, measure and device."""
+    current = current if isinstance(current, dict) else None
+    baseline = baseline if isinstance(baseline, dict) else None
+    if not (placement_visible(current) or placement_visible(baseline)):
+        return None
+    observed = bool(current and baseline and current.get("state") == baseline.get("state") == "observed")
+    memory, note = [], None
+    if observed and current.get("source") == baseline.get("source"):
+        old = {(row.get("measure"), row.get("device")): row.get("bytes") for row in baseline.get("memory") or []}
+        for row in current.get("memory") or []:
+            key = (row.get("measure"), row.get("device"))
+            if key in old:
+                memory.append({"measure": key[0], "device": key[1], "baseline": old[key],
+                               "current": row.get("bytes"), "difference": row.get("bytes") - old[key]})
+    elif observed:
+        note = "Memory values come from different sources and are not compared."
+    return {"baseline": baseline, "current": current,
+            "changed": (baseline.get("placement") != current.get("placement")
+                        or baseline.get("gpu_share") != current.get("gpu_share")) if observed else None,
+            "memory": memory, "memory_note": note,
+            "interpretation": "Placement is a runtime observation; it does not change the comparison outcome."}
 
 
 def fixture_hash(value):

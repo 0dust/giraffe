@@ -24,7 +24,8 @@ from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
-                           Hint, check_status_label, progress_stage_title, report_files, telemetry_sentences, telemetry_title, unavailable_rows,
+                           Hint, check_status_label, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
+                           placement_memory, placement_text, placement_title, unavailable_rows,
                            unselected_hint)
 
 # Composed with these glyphs; Terminal.render maps them for streams whose encoding cannot represent them.
@@ -239,6 +240,16 @@ def _telemetry_block(term: Terminal, summary: RunSummary, target: str) -> list[s
                    wrap(" ".join(telemetry_sentences(summary.telemetry[target])), term.width, "  "))
 
 
+def _placement_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
+    if target not in summary.placement:
+        return []
+    record = summary.placement[target]
+    lines = wrap(placement_text(record), term.width, "  ", "    ")
+    if memory := placement_memory(record):
+        lines += wrap(memory, term.width, "  ", "    ")
+    return section(term, placement_title(summary, target), lines)
+
+
 def _extra_block(term: Terminal, summary: RunSummary, extra) -> list[str]:
     title, lines = extra_section(summary, extra)
     body = []
@@ -276,6 +287,7 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
     blocks += [_performance_block(term, summary, block, verbose=verbose) for block in summary.performance]
     blocks += [_extra_block(term, summary, extra) for extra in summary.sections]
     blocks += [_telemetry_block(term, summary, name) for name in summary.targets]
+    blocks += [_placement_block(term, summary, name) for name in summary.targets]
     blocks.append(_unselected_block(term, summary))
     blocks.append(_report_block(term, summary))
     lines: list[str] = []
