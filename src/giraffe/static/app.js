@@ -2515,15 +2515,24 @@ function useRecentEndpoint(url,model) {
   }catch(error){configError(error);}
 }
 function useRuntimeShortcut(runtime) {
-  const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:8080/v1'};
+  const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
   if(!urls[runtime])return;
   try {
     assertAppliedConfig();const form=$('#new-run-form');
-    if(form.elements.url.value.trim()===urls[runtime])return;
-    form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
-    clearAPIKey();
-    if(state.autoModel&&form.elements.model.value===state.autoModel)form.elements.model.value='';
-    state.autoModel=null;invalidateModelDiscovery();captureFormDraft();configChanged();updateBounds();
+    const urlChanged=form.elements.url.value.trim()!==urls[runtime];
+    const target=state.config?.targets?.[0];
+    const nextProfile=runtime==='mlx-lm'?'mlx-lm':target?.metrics_profile==='mlx-lm'?'unknown':null;
+    const profileChanged=nextProfile!==null&&target&&target.metrics_profile!==nextProfile;
+    if(!urlChanged&&!profileChanged)return;
+    if(urlChanged){
+      form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
+      clearAPIKey();
+      if(state.autoModel&&form.elements.model.value===state.autoModel)form.elements.model.value='';
+      state.autoModel=null;invalidateModelDiscovery();
+    }
+    captureFormDraft();
+    if(profileChanged&&state.config?.targets?.[0])state.config.targets[0].metrics_profile=nextProfile;
+    configChanged();updateBounds();
     form.elements.url.focus();
   }catch(error){configError(error);}
 }
@@ -2798,7 +2807,7 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   <section class="setup-step-content" id="setup-panel-1" data-setup-panel="1" aria-label="Connect">
   <div class="connection-layout"><section class="setup-section" id="setup-deployment"><h2 class="sr-only">Connection settings</h2><div class="setup-body"><div class="fields">
   <div class="endpoint-connect">${field('url','Server address',target.url,{type:'url',required:true,full:true,placeholder:'http://localhost:11434/v1',hint:''})}<button type="button" class="button primary" data-action="test-connection">Connect</button></div></div><div class="setup-connection-status" id="model-discovery-status" role="status" aria-live="polite"></div>
-  <div class="start-from"><div class="start-row"><span class="start-label">Quick fill</span><div class="runtime-shortcuts">${['Ollama','vLLM','SGLang','LM Studio','llama.cpp'].map(runtime=>`<button type="button" data-action="runtime-shortcut" data-runtime="${runtime}">${runtime}</button>`).join('')}</div></div>${renderRecentEndpoints()}<div class="start-row"><span class="start-label">Saved setup</span><div><button type="button" class="button small start-file" data-action="import-config"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V3.5M6.5 7 10 3.5 13.5 7M4 12.5v3A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-3"/></svg>Load from file…</button></div></div></div>
+  <div class="start-from"><div class="start-row"><span class="start-label">Quick fill</span><div class="runtime-shortcuts">${['Ollama','vLLM','SGLang','LM Studio','llama.cpp','mlx-lm'].map(runtime=>`<button type="button" data-action="runtime-shortcut" data-runtime="${runtime}">${runtime}</button>`).join('')}</div></div>${renderRecentEndpoints()}<div class="start-row"><span class="start-label">Saved setup</span><div><button type="button" class="button small start-file" data-action="import-config"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V3.5M6.5 7 10 3.5 13.5 7M4 12.5v3A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-3"/></svg>Load from file…</button></div></div></div>
   <div class="connection-details" id="connection-options">
   <div class="connection-row model-options" id="model-options"><label class="row-label" for="field-model">Model</label><div class="row-control"><label for="connection-model-choice" hidden>Available models</label><select id="connection-model-choice" hidden></select><div id="manual-model-field">${field('model','Model',target.model || '',{required:true,placeholder:'Found when you connect',hint:''})}</div><p class="hint" id="model-options-label"></p></div></div>
   <div class="setup-advanced"><div class="details-content">

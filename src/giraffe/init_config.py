@@ -13,10 +13,11 @@ ENGINES = {
     "ollama": (11434, "ollama"),
     "vllm": (8000, "vllm-v1"),
     "sglang": (30000, "sglang"),
-    "llamacpp": (8080, "llamacpp"),
+    "llamacpp": (9931, "llamacpp"),
     "tgi": (8080, "tgi"),
     "lmdeploy": (23333, "lmdeploy"),
     "tensorrt-llm": (8000, "tensorrt-llm"),
+    "mlx-lm": (8080, "mlx-lm"),
 }
 
 
