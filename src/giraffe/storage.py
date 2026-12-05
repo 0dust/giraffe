@@ -731,7 +731,8 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             report = report_facts(directory / "report.json")
         except ReportUnreadableError:
             return meta, {}, ()  # no change until it can be read
-    if isinstance(report, ForeignReport) or (report is not None and report_conflicts(directory, report)):
+    if isinstance(report, ForeignReport) or (report is not None and report_ownership(directory, report) in (
+            REPORT_CONFLICT, REPORT_UNKNOWN)):
         return meta, {}, ()  # never derived from another schema's report or another run's report
     # Lazy, in precedence order (F14): a lower-precedence file is read only when every
     # higher one is absent or invalid, so its transient error never blocks their decision.
@@ -782,7 +783,8 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
     for _ in range(RECONCILE_ATTEMPTS):
         try:
             report = report_facts(path)
-            if isinstance(report, ForeignReport) or (report is not None and report_conflicts(directory, report)):
+            if isinstance(report, ForeignReport) or (report is not None and report_ownership(directory, report) in (
+                    REPORT_CONFLICT, REPORT_UNKNOWN)):
                 return None
             meta = read_run_metadata(directory / ".web.json")
         except (UnreadableMetadataError, ReportUnreadableError) as error:
@@ -1603,7 +1605,7 @@ def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict |
     path = directory / "report.json"
     recorded = (meta or {}).get("report_identity") if report is _MISSING else None
     fields = _fields(path) if isinstance(recorded, list) and recorded == report_identity(path) else {}
-    if "run_id" in fields:
+    if "run_id" in fields and "journal_id" in fields:  # a null journal_id counts as present
         owner = fields.get("journal_id")  # unchanged since validated: read only its prefix
     else:  # no identity, or its prefix could not be read now: parse (unreadable -> unknown)
         if report is _MISSING:
@@ -1627,12 +1629,12 @@ def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict |
     return REPORT_OWNS
 
 
-def report_conflicts(directory: Path | str, report: Any = _MISSING) -> bool:
+def report_conflicts(directory: Path | str, report: Any = _MISSING, meta: dict | None = None) -> bool:
     """Whether a complete report.json sits beside a journal it does not own (``REPORT_CONFLICT``)."""
     journal = Path(directory) / "evidence.jsonl"
     if not journal.is_file() or journal.is_symlink():
         return False  # no journal: nothing to conflict with (and no report parse)
-    return report_ownership(directory, report) == REPORT_CONFLICT
+    return report_ownership(directory, report, meta) == REPORT_CONFLICT
 
 
 NO_RECOVERY: dict = {"state": states.RECOVERY_NONE, "attempts": 0,

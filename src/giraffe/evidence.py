@@ -97,7 +97,8 @@ class EvidenceWriter:
         self._stop = threading.Event()
         self.close_seconds = max(0.001, close_seconds)
         self.dropped_count = 0
-        self.journal_id: str | None = None  # the journal's own ID, set once the header is written
+        # Known before the journal opens, so a report finished while the open stalls still matches it.
+        self.journal_id: str | None = uuid.uuid4().hex
         context = contextvars.copy_context()
         self._thread = threading.Thread(target=context.run, args=(self._write,),
                                         name="giraffe-evidence", daemon=True)
@@ -206,7 +207,7 @@ class EvidenceWriter:
             with self._append_stream(create=True) as (stream, created):
                 # A new (or still empty) journal gets a fresh ID; an existing one keeps its own.
                 existing = not created and os.fstat(stream.fileno()).st_size > 0
-                identifier = journal_id(self.directory) if existing else uuid.uuid4().hex
+                identifier = journal_id(self.directory) if existing else self.journal_id
                 self.journal_id = identifier  # set first: a header that lands always matches the report
                 header = {**(_LOCKED_HEADER if created else {"type": "header"}),
                           **({"journal_id": identifier} if identifier else {}),

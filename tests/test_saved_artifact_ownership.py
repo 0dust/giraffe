@@ -247,3 +247,71 @@ def test_unreadable_report_with_recorded_identity_is_unknown(tmp_path, monkeypat
     monkeypatch.setattr(os, "open", flaky)
     assert storage.report_ownership(directory, meta=meta) == storage.REPORT_UNKNOWN
     assert storage.run_recovery(directory, meta)["state"] != states.RECOVERY_GIVEN_UP
+
+
+def test_writer_id_is_known_before_the_journal_opens(tmp_path):
+    value = report(RunConfig.model_validate(config(retention="all")))
+    writer = EvidenceWriter(tmp_path / "new", value.manifest, started_at=value.started_at)
+    early = writer.journal_id
+    assert isinstance(early, str) and len(early) == 32 and int(early, 16) >= 0
+    writer.close()
+    assert storage.journal_id(tmp_path / "new") == early == writer.journal_id
+    existing = journaled(tmp_path / "old").journal_id
+    again = EvidenceWriter(tmp_path / "old", value.manifest, started_at=value.started_at)
+    again.close()
+    assert again.journal_id == existing == storage.journal_id(tmp_path / "old")
+
+
+def record_identity(directory):
+    facts = storage.report_facts(directory / "report.json")
+    storage.update_metadata(directory, {"report_identity": storage.validated_report_identity(
+        directory / "report.json", facts)})
+    return storage.read_metadata(directory)
+
+
+def test_unreadable_journal_id_never_derives_metadata(tmp_path, monkeypatch):
+    directory = tmp_path / "saved"
+    build(directory, "other", "same", "saved")
+    before = storage.read_metadata(directory)
+
+    def eio(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(storage, "journal_id", eio)
+    assert storage.derived_run_metadata(directory)[1:] == ({}, ())
+    storage.reconcile_run_metadata(directory)
+    assert (directory / "summary.json").exists()
+    assert storage.read_metadata(directory)["run_id"] == before["run_id"]
+
+
+async def test_saved_report_gate_uses_the_recorded_identity(tmp_path, monkeypatch):
+    directory = tmp_path / "saved"
+    reporting.write_report(journaled(directory), directory, preserve_evidence=True)
+    storage.update_metadata(directory, {"id": directory.name, "state": states.RUN_COMPLETED})
+    record_identity(directory)
+    parsed = []
+    real = storage.report_facts
+
+    def counting(*args, **kwargs):
+        parsed.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "report_facts", counting)
+    async with client_for(tmp_path) as client:
+        assert (await client.get("/api/runs/saved/report.json")).status_code == 200
+    assert parsed == []
+
+
+def test_fast_path_falls_back_when_the_prefix_lacks_journal_id(tmp_path):
+    directory = tmp_path / "saved"
+    value = journaled(directory)
+    data = json.loads(value.model_dump_json())
+    owner = data.pop("journal_id")
+    keys = list(data)
+    data = {**{key: data[key] for key in keys[:keys.index("manifest") + 1]}, "journal_id": owner,
+            **{key: data[key] for key in keys[keys.index("manifest") + 1:]}}
+    (directory / "report.json").write_text(json.dumps(data))
+    storage.write_metadata(directory, {"id": directory.name, "state": states.RUN_COMPLETED})
+    meta = record_identity(directory)
+    assert meta["report_identity"] is not None
+    assert storage.report_ownership(directory, meta=meta) == storage.REPORT_OWNS

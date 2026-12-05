@@ -1549,7 +1549,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         path = directory / "report.json"
         if path.is_symlink() or not path.is_file():
             raise HTTPException(404, missing)
-        if report_conflicts(directory):
+        # The recorded report_identity lets an unchanged report skip a full parse here.
+        if report_conflicts(directory, meta=read_saved_metadata(directory / ".web.json") or None):
             raise HTTPException(404, RECOVERY_DESTINATION_GUIDANCE)
         return path
 
