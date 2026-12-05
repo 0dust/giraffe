@@ -300,3 +300,21 @@ def test_fast_path_falls_back_when_the_prefix_lacks_journal_id(tmp_path):
     meta = record_identity(directory)
     assert meta["report_identity"] is not None
     assert storage.report_ownership(directory, meta=meta) == storage.REPORT_OWNS
+
+
+def test_unknown_ownership_keeps_the_newer_runs_summary(tmp_path, monkeypatch):
+    # An older run's valid report beside the newer run's journal, whose report save failed.
+    directory = tmp_path / "run"
+    directory.mkdir()
+    build(directory, "other", "intact", "saved")
+    meta = json.loads((directory / ".web.json").read_text())
+    storage.write_metadata(directory, {**meta, "run_id": "newer"})
+
+    def unreadable(_directory):
+        raise OSError(errno.EIO, "transient read error")
+
+    monkeypatch.setattr(storage, "journal_id", unreadable)
+    assert storage.derived_run_metadata(directory)[1:] == ({}, ())
+    storage.reconcile_run_metadata(directory)
+    assert (directory / "summary.json").exists()
+    assert json.loads((directory / ".web.json").read_text())["run_id"] == "newer"
