@@ -28,8 +28,7 @@ from giraffe.concurrent_load import (
 )
 from giraffe.fixtures import deterministic_options
 from giraffe.request_outcome import (
-    count_outcomes, dispatched_count, dispatched_records, preparation_failure_reason,
-    request_outcome,
+    count_outcomes, dispatched_count, preparation_failure_reason, request_outcome,
 )
 from giraffe.models import (
     CheckResult,
@@ -1420,7 +1419,7 @@ def measurements(run, target, settings, point, records, shape):
             for spec in eligible
         }
     if getattr(run, "pack_specs", []) or getattr(run, "load_custom_specs", []):
-        group["cache_warmup"] = _cache_warmup(rows, valid, arrival)
+        group["cache_warmup"] = _cache_warmup(valid, arrival)
         group["saved_question_budgets"] = []
         seen = set()
         for record in rows:
@@ -1457,10 +1456,11 @@ def measurements(run, target, settings, point, records, shape):
 
 
 CACHE_WARMUP_METHOD = (
-    "First send = the earliest-dispatched request of each saved prompt in this load point; "
-    "repeat sends are the rest. Earlier passes (such as the quiet request-pack pass) may "
-    "already have warmed the cache. Cached input share = reported cached prompt tokens / "
-    "prompt tokens on valid responses that report both."
+    "Early = the first half of this group's valid responses by dispatch time; later = the "
+    "second half. A high cached share in the early half means the cache was already warm "
+    "when the load test started (for example from the quiet request-pack pass). Cached "
+    "input share = reported cached prompt tokens / prompt tokens on valid responses that "
+    "report both."
 )
 
 
@@ -1476,19 +1476,14 @@ def _cached_share(records):
     return share, len(usable)
 
 
-def _cache_warmup(rows, valid, arrival):
-    """Split a saved-prompt group into first and repeat sends of each prompt."""
-    sent = dispatched_records(rows)
+def _cache_warmup(valid, arrival):
+    """Split a saved-prompt group's valid responses into early and later halves."""
     order = sorted(
-        range(len(sent)),
-        key=lambda i: (sent[i].dispatch_ms is None, sent[i].dispatch_ms or 0, i),
+        range(len(valid)),
+        key=lambda i: (valid[i].dispatch_ms is None, valid[i].dispatch_ms or 0, i),
     )
-    seen, first_ids = set(), set()
-    for i in order:
-        key = sent[i].workload.get("case_id", sent[i].fixture_id)
-        if key not in seen:
-            seen.add(key)
-            first_ids.add(id(sent[i]))
+    ordered = [valid[i] for i in order]
+    half = math.ceil(len(ordered) / 2)
 
     def summary(records):
         first = [
@@ -1506,8 +1501,8 @@ def _cache_warmup(rows, valid, arrival):
 
     share, reported = _cached_share(valid)
     return {
-        "first_send": summary([r for r in valid if id(r) in first_ids]),
-        "repeat_send": summary([r for r in valid if id(r) not in first_ids]),
+        "early": summary(ordered[:half]),
+        "later": summary(ordered[half:]),
         "cached_input_share": share,
         "cache_reported": reported,
         "valid": len(valid),
