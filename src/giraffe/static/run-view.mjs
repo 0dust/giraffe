@@ -235,14 +235,16 @@ export function renderDeploymentChange(diff) {
   const settings=(launch.settings||[]).map(row=>`<li>${escape(`${row.flag} (${row.source}): ${JSON.stringify(row.baseline)} → ${JSON.stringify(row.current)} (${row.change}; ${row.change==='unverified'?'equivalence unverified':row.intended?'intended':'additional change'})`)}</li>`).join('');
   return `<p class="deployment-change">${escape(summary)}</p>${launch.status==='unverified'?'<p><strong>Launch setting comparison unverified.</strong></p>':''}${warnings.map(warning=>`<p class="hint">${escape(warning)}</p>`).join('')}${settings?`<ul>${settings}</ul>`:''}${diff.confounded?`<p><strong>Confounded: multiple unrelated changes.</strong></p>${intended?`<p class="hint">Intended change: ${escape(fields.join(', '))}</p>`:''}`:''}${diff.unknown_baseline?'<p class="hint">Baseline deployment configuration was not recorded.</p>':''}${diff.interpretation?`<p class="hint">${escape(diff.interpretation)}</p>`:''}`;
 }
-const placementMeasures={total_allocation:'Total allocation',gpu_allocation:'GPU memory (VRAM)',weights:'Weights',context_cache:'Context cache',compute_buffers:'Compute buffers'};
+const placementMeasures={total_allocation:'Total allocation',gpu_allocation:'GPU memory (VRAM)',weights:'Weights',context_cache:'Context cache',compute_buffers:'Compute buffers',weight_load_delta:'Weight load memory',kv_cache_pool:'KV cache pool'};
 const placementScope='Observed once after the first successful inference request, beside the workload, and collected when the run’s requests are finished, so it never shortens any check or target; read at the configured endpoint; other replicas unverified. llama.cpp can keep part of the weights in host memory even when every layer is offloaded; compare the GPU share between runs.';
+const scopeHelp=(...records)=>[...new Set(records.map(record=>record?.scope).filter(Boolean))].map(scope=>`Scope: ${scope}.`).concat(placementScope).join(' ');
 // Same rule as placement_visible in deployment.py.
 export const placementVisible=record=>!!record&&typeof record==='object'&&(record.state==='observed'||(record.runtime!==null&&record.runtime!==undefined));
 export function placementText(record) {
   if(!record||typeof record!=='object')return 'Unavailable · Not recorded.';
   const share=record.gpu_share;let label;
-  if(record.state!=='observed'||!['cpu','gpu','mixed'].includes(record.placement))label=`Unavailable · ${record.reason||'Not recorded.'}`;
+  if(record.state==='partial')label=`Memory only · ${record.reason||'Not recorded.'}`;
+  else if(record.state!=='observed'||!['cpu','gpu','mixed'].includes(record.placement))label=`Unavailable · ${record.reason||'Not recorded.'}`;
   else if(record.placement==='mixed'&&typeof share==='number'){const cpu=Math.round((1-share)*100);label=`Mixed · ${cpu}% CPU / ${100-cpu}% GPU${record.share_basis==='weights'?' of weights':''}`;}
   else label=record.placement==='mixed'?'Mixed':record.placement.toUpperCase();
   return [label,record.source,record.collected_at&&Number.isFinite(new Date(record.collected_at).getTime())?date(record.collected_at):''].filter(Boolean).join(' · ');
@@ -252,13 +254,13 @@ export const placementMemory=record=>(Array.isArray(record?.memory)?record.memor
 export function renderPlacement(record,name='placement') {
   if(!placementVisible(record))return '';
   const memory=placementMemory(record);
-  return `<p class="deployment-placement"><strong>Model placement</strong> ${escape(placementText(record))}${infoHelp(`placement-${name}`,'Model placement',placementScope)}</p>${memory?`<p class="hint">${escape(memory)}</p>`:''}`;
+  return `<p class="deployment-placement"><strong>Model placement</strong> ${escape(placementText(record))}${infoHelp(`placement-${name}`,'Model placement',scopeHelp(record))}</p>${memory?`<p class="hint">${escape(memory)}</p>`:''}`;
 }
 export function renderPlacementComparison(placement,name='placement') {
   if(!placement)return '';
   const signed=value=>`${value<0?'-':'+'}${memorySize(Math.abs(value))}`;
   const memory=(placement.memory||[]).map(row=>`<p class="hint">${escape(`${memoryLabel(row)}: ${memorySize(row.baseline)} → ${memorySize(row.current)} (${signed(row.difference)})`)}</p>`).join('');
-  return `<p class="deployment-placement">${escape(`Baseline model placement: ${placementText(placement.baseline)}`)}${infoHelp(`placement-comparison-${name}`,'Model placement',`${placement.interpretation||''} ${placementScope}`.trim())}</p><p class="deployment-placement">${escape(`Current model placement: ${placementText(placement.current)}`)}</p>${memory}${placement.memory_note?`<p class="hint">${escape(placement.memory_note)}</p>`:''}`;
+  return `<p class="deployment-placement">${escape(`Baseline model placement: ${placementText(placement.baseline)}`)}${infoHelp(`placement-comparison-${name}`,'Model placement',`${placement.interpretation||''} ${scopeHelp(placement.baseline,placement.current)}`.trim())}</p><p class="deployment-placement">${escape(`Current model placement: ${placementText(placement.current)}`)}</p>${memory}${placement.memory_note?`<p class="hint">${escape(placement.memory_note)}</p>`:''}`;
 }
 export function renderLogprobEvidence(record) {
   return record.logprob_evidence?`<h3>Token log probabilities</h3><pre>${escape(JSON.stringify(record.logprob_evidence,null,2))}</pre>`:'';

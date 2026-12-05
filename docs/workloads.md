@@ -1281,15 +1281,28 @@ finished, so it never shortens any check or target and never extends the run.
   compute buffers are recorded per device. Model file paths and device-wide totals
   are never saved.
 
-Other configured runtimes (vLLM, SGLang, TGI, LMDeploy, TensorRT-LLM) show placement
-as unavailable because they do not report it. A model that is not loaded or listed
-twice, invalid values, a failed request or a run with no successful inference request
-also leave placement unavailable with a short reason. With discovery disabled,
+- `deployment.discovery: sglang` reads `GET /get_server_info`: `served_model_name`
+  must equal the tested model, `device` labels each row, and each `internal_states`
+  entry's `memory_usage.weight` and `kvcache` (GiB, rounded to 3 decimals) are saved
+  as bytes; non-positive readings are omitted. There is one entry per data-parallel
+  rank, measured on that rank's first tensor-parallel GPU, not a total across GPUs.
+  Readings from several ranks are kept but not compared, because SGLang does not
+  identify which rank sent each. `weight` is the drop in free device
+  memory while weights loaded, not an exact weight size. Placement shows as
+  "Memory only": no CPU/GPU split is inferred. Server arguments and paths are never saved.
+
+Other runtimes keep placement unavailable with a specific reason: vLLM reports
+KV-cache usage only as a fraction; TensorRT-LLM reports model memory only through its
+opt-in signed `/memory_report`, which Giraffe does not read; TGI `/info` names the
+model but reports no device or memory; LMDeploy reports model identity only. mlx-lm
+has no discovery mode because its server reports no memory or device. A model that
+is not loaded or listed twice, invalid values, a failed request or a run with no
+successful inference request also leave placement unavailable with a short reason. With discovery disabled,
 placement is not shown.
-A baseline comparison shows both runs' placement and memory differences only for
-values with the same source, measure and device. Placement never changes a check
-status, verdict, comparability or outcome; issue #13 tracks asserting an expected
-placement.
+A baseline comparison shows both runs' placement and, for observed and memory-only
+readings, memory differences only for values with the same source, measure and
+device; readings that repeat a measure and device have no worker identity and are not compared. Placement never changes a check status, verdict, comparability or outcome;
+issue #13 tracks asserting an expected placement.
 
 
 ## Persistent multi-user work
