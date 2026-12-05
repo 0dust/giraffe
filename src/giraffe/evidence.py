@@ -8,6 +8,7 @@ import contextlib
 import contextvars
 from datetime import datetime, timezone
 import json
+import uuid
 import logging
 import math
 import os
@@ -22,7 +23,7 @@ from . import states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
 from .run_files import open_regular
-from .storage import NotRegularFileError, evidence_lock, fsync_directory, open_run_file
+from .storage import JOURNAL_ID_PATTERN, NotRegularFileError, evidence_lock, fsync_directory, journal_id, open_run_file
 from .timeout_warning import format_timeout_warning
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,8 @@ class EvidenceWriter:
         self._stop = threading.Event()
         self.close_seconds = max(0.001, close_seconds)
         self.dropped_count = 0
+        # Known before the journal opens, so a report finished while the open stalls still matches it.
+        self.journal_id: str | None = uuid.uuid4().hex
         context = contextvars.copy_context()
         self._thread = threading.Thread(target=context.run, args=(self._write,),
                                         name="giraffe-evidence", daemon=True)
@@ -203,7 +206,13 @@ class EvidenceWriter:
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             with self._append_stream(create=True) as (stream, created):
-                header = {**(_LOCKED_HEADER if created else {"type": "header"}), "run_id": self.run_id, "started_at": self.started_at,
+                # A new (or still empty) journal gets a fresh ID; an existing one keeps its own.
+                existing = not created and os.fstat(stream.fileno()).st_size > 0
+                identifier = journal_id(self.directory) if existing else self.journal_id
+                self.journal_id = identifier  # set first: a header that lands always matches the report
+                header = {**(_LOCKED_HEADER if created else {"type": "header"}),
+                          **({"journal_id": identifier} if identifier else {}),
+                          "run_id": self.run_id, "started_at": self.started_at,
                           "manifest": self._retained().manifest}
                 stream.write(_json_line(header, non_finite=_has_non_finite(self.manifest)))
                 stream.flush()
@@ -391,8 +400,11 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
     timeout_warnings = {}
     dropped = meta.get("evidence_dropped_count", 0)
     preflight, snapshot = {}, None
+    identifier = None
     with stream:
-        for line in stream:
+        for number, line in enumerate(stream):
+            if number == 0 and (match := JOURNAL_ID_PATTERN.match(line)):
+                identifier = match.group(1)
             if pause is not None and pause.is_set():
                 return None
             if not line.endswith("\n"):
@@ -455,11 +467,13 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
     if not header and not records:
         return None
     try:
-        return _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
-                                 scale_down, timeout_warnings, dropped, preflight, snapshot)
+        report = _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
+                                   scale_down, timeout_warnings, dropped, preflight, snapshot)
     except (ValueError, TypeError, KeyError, AttributeError, ValidationError):
         logger.warning("Evidence journal in %s cannot be rebuilt into a report", directory.name)
         return None
+    report.journal_id = identifier
+    return report
 
 
 def _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,

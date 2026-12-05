@@ -23,9 +23,8 @@ from giraffe.models import RunReport, known_request_counts, report_schema_error,
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
-from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnreadableError, is_link,
-                             journal_intact, open_run_file, read_metadata, report_facts,
-                             run_recovery as storage_run_recovery, run_size)
+from giraffe.storage import (NO_RECOVERY, is_link, RECOVERY_DESTINATION_GUIDANCE, report_conflicts, run_recovery as storage_run_recovery, ForeignReport, ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
+                             report_facts, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
 COMPACT_REQUEST_FIELDS = frozenset({
@@ -233,8 +232,10 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     summary_path = directory / "summary.json" if directory is not None else None
     summary = None
     summary_present = summary_path is not None and summary_path.is_file()
+    # report.json of another run (a different journal ID) is never read or served.
+    conflict = journal_present and report_conflicts(directory)
     report_valid = False
-    if summary_present and report_path.is_file() and not is_link(report_path):
+    if not conflict and summary_present and report_path.is_file() and not is_link(report_path):
         # A valid report.json outranks a stale summary.json, as in derivation (F14).
         with contextlib.suppress(ReportUnreadableError):
             report_valid = isinstance(report_facts(report_path), ReportFacts)
@@ -242,7 +243,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
         try:
             summary = deepcopy(read_summary(summary_path))
             # An intact journal of a run with its own metadata is still recoverable (F14).
-            if not journal_present or not meta:
+            if conflict or not journal_present or not meta:
                 meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
                         or "The report could not be saved. Only check summaries are available."}
         except (OSError, ValueError):
@@ -250,7 +251,9 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     if not meta and not report_path.is_file():
         raise HTTPException(404, "Unknown run")
     persisted, unsupported = None, False
-    if report_path.is_file() and summary is None:
+    if conflict and summary is None:
+        meta = {**meta, "state": states.RUN_ERROR, "error": RECOVERY_DESTINATION_GUIDANCE}
+    if not conflict and report_path.is_file() and summary is None:
         try:
             if listing or not report_content:
                 if not listing:

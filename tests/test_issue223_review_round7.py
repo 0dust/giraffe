@@ -59,7 +59,9 @@ def build(directory, report_case, journal_case, summary_case):
     elif journal_case == "invalid":
         (directory / "evidence.jsonl").write_text("")
     if report_case in ("valid", "unreadable", "foreign"):
-        write_report(report(RunConfig.model_validate(config())), directory, preserve_evidence=True)
+        saved = report(RunConfig.model_validate(config()))
+        saved.journal_id = storage.journal_id(directory)  # the report owns the run's journal
+        write_report(saved, directory, preserve_evidence=True)
         if report_case == "foreign":
             value = json.loads((directory / "report.json").read_text())
             value["schema_version"] = "5"

@@ -496,8 +496,9 @@ def _snapshot_meta(kind):
     }[kind]
 
 
-def _report_bytes(kind):
+def _report_bytes(kind, journal_id=None):
     value = json.loads(report(RunConfig.model_validate(config())).model_dump_json())
+    value["journal_id"] = journal_id
     if kind == "other_schema":
         value["schema_version"] = "5"
     return json.dumps(value).encode()
@@ -527,7 +528,7 @@ def build_case(directory, r, j, m, s):
     elif m == "stale":
         update_metadata(directory, {"released_evidence": [version[0], version[1], version[2] - 1, version[3] + 1]})
     if r in ("valid", "other_schema"):
-        (directory / "report.json").write_bytes(_report_bytes(r))
+        (directory / "report.json").write_bytes(_report_bytes(r, storage.journal_id(directory)))
     elif r in ("corrupt", "unreadable"):
         (directory / "report.json").write_text('{"run_id": "trunc')
     if r == "unreadable":
@@ -556,7 +557,8 @@ def expected_protected(r, j, m, s):
     live writer's run, and a folder not proven to be a Giraffe run, are always protected."""
     if s == "live_owner" or s == "not_adoptable" and r not in OWNING:
         return True
-    return j != "absent" and r not in OWNING and m != "current"
+    # A journal whose ID cannot be read now leaves ownership unknown (#247): protected.
+    return j != "absent" and (r not in OWNING or j == "unreadable") and m != "current"
 
 
 @pytest.fixture
@@ -668,7 +670,7 @@ def _inject(directory, event, monkeypatch):
         (directory / "report.json").write_text("{")
         (directory / "report.json").chmod(0)
     elif event == "cli_publishes":
-        (directory / "report.json").write_bytes(_report_bytes("valid"))
+        (directory / "report.json").write_bytes(_report_bytes("valid", storage.journal_id(directory)))
     elif event == "metadata_save_fails":
         real = storage._write_metadata
 
@@ -762,7 +764,7 @@ async def test_interleaving_matrix(tmp_path, monkeypatch, restore_modes, point, 
     if event == "cli_publishes":
         # I8: the CLI's report stays; the sweep adopts it and never counts.
         assert counted <= 0, meta
-        assert (directory / "report.json").read_bytes() == _report_bytes("valid")
+        assert (directory / "report.json").read_bytes() == _report_bytes("valid", storage.journal_id(directory))
         assert storage.run_recovery(directory, meta) == NONE
         return
     # release, append, unreadable_report: the selection no longer holds, so nothing is
@@ -921,17 +923,21 @@ async def test_unreadable_journal_settles_at_the_cap(tmp_path, monkeypatch, rest
     assert storage.storage_summary(tmp_path, limits={})["runs"][0]["protected"] is True  # I1: J unknown
 
 
-# F4: a report that owns the evidence, or a release of the current version, overrides an
-# unreadable journal for protection.
+# F4: a release of the current version overrides an unreadable journal for protection; a
+# report cannot, since the journal's ID (its ownership) cannot be read.
 @pytest.mark.parametrize("case", ["released", "valid_report"])
 def test_owning_report_or_release_overrides_unreadable_journal(tmp_path, restore_modes, case):
     directory = interrupted(tmp_path)
     if case == "released":
         set_kept(directory, False)
     else:
-        (directory / "report.json").write_bytes(_report_bytes("valid"))
+        (directory / "report.json").write_bytes(_report_bytes("valid", storage.journal_id(directory)))
     (directory / "evidence.jsonl").chmod(0)
     row = storage.storage_summary(tmp_path, limits={})["runs"][0]
+    if case == "valid_report":  # #247: a journal ID that cannot be read leaves ownership unknown
+        assert row["protected"] is True and row["recovery"] == NONE
+        assert storage.apply_cleanup(tmp_path, ["saved"], keep_latest=0)["deleted"] == []
+        return
     assert row["protected"] is False and row["recovery"] == NONE
     assert storage.apply_cleanup(tmp_path, ["saved"], keep_latest=0)["deleted"] == ["saved"]
 
@@ -1012,7 +1018,7 @@ async def test_check_that_raises_counts_nothing(tmp_path, monkeypatch):
 async def test_saved_report_commit_backs_off_when_the_report_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     directory = interrupted(tmp_path, attempts=2)
-    (directory / "report.json").write_bytes(_report_bytes("valid"))
+    (directory / "report.json").write_bytes(_report_bytes("valid", storage.journal_id(directory)))
     (directory / "summary.json").write_text(json.dumps({"error": "summary text"}))
     real = storage.validated_report_identity
 
@@ -1039,7 +1045,7 @@ async def test_listing_trusts_a_validated_report_without_parsing(tmp_path, monke
     for index in range(3):
         directory = tmp_path / f"run{index}"
         journal(directory, {"state": states.RUN_COMPLETED, "finished_at": "2000-01-01T00:00:01Z"})
-        (directory / "report.json").write_bytes(_report_bytes("valid"))  # not written by Giraffe
+        (directory / "report.json").write_bytes(_report_bytes("valid", storage.journal_id(directory)))  # not written by Giraffe
     calls = []
     original = models.RunReport.model_validate_json
     monkeypatch.setattr(models.RunReport, "model_validate_json",
@@ -1111,7 +1117,7 @@ def test_legacy_report_identity_is_revalidated(tmp_path):
 def test_recorded_identity_never_makes_an_unreadable_report_owner(tmp_path):
     directory = tmp_path / "saved"
     journal(directory, {"state": states.RUN_COMPLETED, "finished_at": "2000-01-01T00:00:01Z"})
-    (directory / "report.json").write_bytes(_report_bytes("valid"))
+    (directory / "report.json").write_bytes(_report_bytes("valid", storage.journal_id(directory)))
     update_metadata(directory, {"report_identity": storage.report_identity(directory / "report.json")})
     storage.report_facts.cache_clear()
     assert storage.report_ownership(directory, meta=meta_of(directory)) == storage.REPORT_OWNS
@@ -1137,7 +1143,7 @@ async def test_terminal_feed_polls_never_parse_an_unchanged_report(tmp_path, mon
         identifier = await start(client)
         assert (await finished(client, identifier))["state"] == "completed"
         if retained:
-            (tmp_path / "runs" / identifier / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+            retain_journal(source, tmp_path / "runs" / identifier)
         await client.get(f"/api/runs/{identifier}/events")  # warm
         calls = []
         original = models.RunReport.model_validate_json
@@ -1250,6 +1256,13 @@ async def test_terminal_feed_validation_error_uses_last_unstable_snapshot(tmp_pa
         assert repaired["seq"] > stable["seq"]
 
 
+def retain_journal(source, directory):
+    """Leave ``source``'s journal in ``directory`` as the journal its report owns (same ID)."""
+    owner = json.loads((directory / "report.json").read_text())["journal_id"]
+    data = (source / "evidence.jsonl").read_bytes()
+    (directory / "evidence.jsonl").write_bytes(data.replace(storage.journal_id(source).encode(), owner.encode(), 1))
+
+
 async def _completed_feed_with_journal(tmp_path, client):
     from tests.test_web import finished, start
 
@@ -1257,7 +1270,7 @@ async def _completed_feed_with_journal(tmp_path, client):
     identifier = await start(client)
     assert (await finished(client, identifier))["state"] == "completed"
     directory = tmp_path / "runs" / identifier
-    (directory / "evidence.jsonl").write_bytes((source / "evidence.jsonl").read_bytes())
+    retain_journal(source, directory)
     return identifier, directory
 
 
@@ -1350,7 +1363,7 @@ async def test_unreadable_run_row_has_the_same_shape_and_the_rest_still_list(tmp
         assert "good-run" in out and "bad-run" in out, (command, out)
     monkeypatch.setattr(web, "_RECOVERY_SECONDS", 3600)
     for directory in (good, bad):  # a valid report owns each journal: the startup sweep has nothing to do
-        (directory / "report.json").write_bytes(_report_bytes("valid"))
+        (directory / "report.json").write_bytes(_report_bytes("valid", storage.journal_id(directory)))
     async with served(tmp_path) as (app, client):
         # A status the server could not save for that run: the recompute never fails the listing.
         closure_value(app, "unsaved_metadata")["bad-run"] = meta_of(bad)
@@ -1395,7 +1408,8 @@ async def test_final_writer_waits_for_recovery_metadata(tmp_path, monkeypatch, p
     from giraffe import reporting
 
     directory = interrupted(tmp_path, attempts=1)
-    replacement = report(RunConfig.model_validate(config())).model_copy(update={"run_id": "authoritative"})
+    replacement = report(RunConfig.model_validate(config())).model_copy(
+        update={"run_id": "authoritative", "journal_id": storage.journal_id(directory)})
     commit_started, probed = threading.Event(), threading.Event()
     original_write = storage._write_metadata
 
@@ -1446,6 +1460,7 @@ def test_cli_reconciles_the_current_report_after_its_read(tmp_path, monkeypatch)
 
     directory = interrupted(tmp_path)
     earlier = report(RunConfig.model_validate(config()))
+    earlier.journal_id = storage.journal_id(directory)
     reporting.write_report(earlier, directory)
     replacement = earlier.model_copy(update={"run_id": "later-writer", "abort_reason": "later stop"})
     original_load = cli.load_report
@@ -1468,6 +1483,7 @@ async def test_first_validated_identity_names_the_report_on_disk(tmp_path):
 
     directory = interrupted(tmp_path, run_id="previous")
     current = report(RunConfig.model_validate(config()))
+    current.journal_id = storage.journal_id(directory)
     reporting.write_report(current, directory)
     assert "report_identity" not in meta_of(directory)
 

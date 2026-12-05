@@ -55,6 +55,7 @@ def published_with_journal(directory: Path) -> bytes:
     """An interrupted run whose journal `giraffe report` already published (journal kept)."""
     journal(directory, {"state": states.RUN_INTERRUPTED, "owner_host": "other-host"})
     saved = report(RunConfig.model_validate(config()))
+    saved.journal_id = storage.journal_id(directory)
     write_report(saved, directory, preserve_evidence=True)
     return (directory / "report.json").read_bytes()
 

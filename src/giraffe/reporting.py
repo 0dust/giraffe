@@ -38,9 +38,8 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      is_supported_schema, parse_target_url, CURRENT_SCHEMA)
 from .stats import median, percentile
 from .run_files import is_link, replace_run_file
-from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version,
-                      fsync_directory, is_baseline_path, journal_intact, open_run_file,
-                      run_folder_lock, update_metadata, write_metadata)
+from .storage import (DEFAULT_LIMITS, RECOVERY_DESTINATION_GUIDANCE, JournalInUseOrChanged, evidence_lock, evidence_version, fsync_directory,
+                      is_baseline_path, journal_id, journal_intact, open_run_file, run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 
@@ -3575,6 +3574,13 @@ def _remove_previous_page(directory: Path) -> None:
     remove_giraffe_page(directory / "report.html")
 
 
+def _owns_journal(directory: Path, owner: str | None) -> bool:
+    try:
+        return journal_id(directory) in (None, owner)  # a journal without an ID is never another run's
+    except OSError:
+        return False  # unknown now: keep the journal
+
+
 def write_report(report: RunReport, directory: Path, *, max_run_storage: int = DEFAULT_LIMITS["max_run_storage"],
                  preserve_evidence: bool = False, create_directory: bool = True,
                  expected_evidence_version: tuple[int, ...] | None = None) -> Path:
@@ -3643,8 +3649,9 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
         # journal needs no second fsync: _atomic_write_chunks already synced the rename.
         # An older writer that does not participate in the lease can still have
         # changed the journal during serialization. Leave those bytes available.
-        if not preserve_evidence and (expected_evidence_version is None
-                                      or evidence_version(directory) == list(expected_evidence_version)):
+        # Only evidence this report owns (the same journal ID) is ever removed.
+        if not preserve_evidence and _owns_journal(directory, retained.journal_id) and (
+                expected_evidence_version is None or evidence_version(directory) == list(expected_evidence_version)):
             try:
                 (directory / "evidence.jsonl").unlink(missing_ok=True)
                 fsync_directory(directory)
@@ -3671,12 +3678,19 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
         kept = True  # unreadable now, not gone: recovery retries it
     prefix = (f"Report could not be saved ({reason}). Request evidence for "
               f"{len(report.requests)} requests was {'kept for recovery' if kept else 'lost'}; ")
-    for name in ("report.json", "report.html"):
+    # A failed atomic replace never changed the destination: report.json and report.html
+    # stay. Only an orphaned Giraffe page (no report.json) is removed.
+    existing = os.path.lexists(directory / "report.json")
+    if not existing:
         try:
-            (directory / name).unlink(missing_ok=True)
+            with run_folder_lock(directory, blocking=False):
+                if not os.path.lexists(directory / "report.json"):
+                    _remove_previous_page(directory)
         except OSError:
-            pass
+            logger.debug("Could not remove an orphaned report page in %s", directory, exc_info=True)
     message = prefix + "a summary was saved."
+    if existing and kept:
+        message += " " + RECOVERY_DESTINATION_GUIDANCE
     summary = {**finished_fields(cause_of(report), report.abort_reason), "run_id": report.run_id, "overall": report.overall, "state": states.RUN_ERROR,
                "started_at": report.started_at, "finished_at": report.finished_at,
                "request_counts": report.observations.get("request_counts"), "summary_saved": True, "error": message,
@@ -3690,7 +3704,7 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
     except PublishedWriteError:
         return message  # summary.json is in place; only the directory fsync failed
     except OSError:
-        return prefix + "no summary could be saved."
+        return message.replace("a summary was saved.", "no summary could be saved.", 1)
     return message
 
 

@@ -80,13 +80,13 @@ from giraffe.runner import (record_sink, request_counts_sink, stop_cause_sink, S
 from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe import report_html, run_wire
-from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
+from giraffe.storage import (DEFAULT_LIMITS, RECOVERY_DESTINATION_GUIDANCE, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
                              is_giraffe_run, remove_abandoned_pages, run_alive, set_kept, storage_summary, update_metadata,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
-                             RecoverySelection, committing, select_recovery, validated_report_identity,
+                             RecoverySelection, committing, report_conflicts, report_not_this_runs, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
                              run_recovery, UNREADABLE_RUN_REASON,
                              _read as read_saved_metadata)
@@ -1550,6 +1550,17 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             meta["released_evidence"] = deepcopy(saved["released_evidence"])
         return meta
 
+    def saved_report_path(directory: Path, missing: str = "Report is not available") -> Path:
+        """report.json of a run, the one gate for every saved-artifact endpoint: 404 when
+        missing or when it does not own the run's journal (another run's report)."""
+        path = directory / "report.json"
+        if _storage.is_link(path) or not path.is_file():
+            raise HTTPException(404, missing)
+        # The recorded report_identity lets an unchanged report skip a full parse here.
+        if report_conflicts(directory, meta=read_saved_metadata(directory / ".web.json") or None):
+            raise HTTPException(404, RECOVERY_DESTINATION_GUIDANCE)
+        return path
+
     def merge_resources(current: dict, saved: dict) -> dict:
         resources = {**saved, **current}
         peaks = dict(saved.get("sampled_peak_rss_bytes", {}))
@@ -1720,8 +1731,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             # Never replaced or downgraded on a failed read; the next sweep retries.
             logger.warning("Could not read the report of %s (%s)", directory.name, type(error.__cause__).__name__)
             return True
+        if saved is not None and report_conflicts(directory, saved):
+            return False  # another run's report: the user moves it aside before recovery here
         if saved is not None and not isinstance(saved, ReportFacts):
             return False  # A complete report from another schema is never rewritten.
+        if report_not_this_runs(directory, saved, meta):
+            return True  # ownership unknown and another run ID: never replaced; the next sweep retries
         now = _now()
 
         def derived(current, report=saved):
@@ -1792,6 +1807,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
         with run_folder_lock(directory, blocking=False), committing(token) as holds:
             if holds and directory.is_dir():
+                if report_not_this_runs(directory, token.report, token.meta):
+                    return False
                 if isinstance(token.report, ReportFacts):
                     with contextlib.suppress(OSError):
                         (directory / "summary.json").unlink(missing_ok=True)
@@ -2294,8 +2311,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         live = snapshot if snapshot and snapshot.get("id") == identifier and snapshot.get("state") in states.RUN_OWNED_STATES else None
         path = directory / "report.json"
         if live is None:
-            if _storage.is_link(path) or not path.is_file():
-                raise HTTPException(404, "Report is not available")
+            path = saved_report_path(directory)
             revision = _file_revision(path)
         else:
             revision = "live"
@@ -2545,6 +2561,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     except (OSError, TimeoutError):
                         logger.exception("Could not journal cancellation received while closing evidence")
                         report.warnings.append("The final stop cause could not be written to the evidence journal.")
+                report.journal_id = writer.journal_id
                 report.observations["evidence_dropped_count"] = writer.dropped_count
                 if writer.dropped_count:
                     report.warnings.append(f"{writer.dropped_count} evidence records not written to evidence.jsonl")
@@ -3191,7 +3208,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         @_gone_as_404
         def select():
             if snapshot.get("id") != identifier or snapshot.get("state") not in states.RUN_OWNED_STATES:
-                path = _directory(root, identifier) / "report.json"
+                path = saved_report_path(_directory(root, identifier))
                 try:
                     revision = _file_revision(path)
                 except FileNotFoundError:
@@ -3257,9 +3274,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @app.get("/api/runs/{identifier}/requests/{request_id}")
     def request_evidence(identifier: str, request_id: str):
         directory = _directory(root, identifier)
-        path = directory / "report.json"
-        if _storage.is_link(path) or not path.is_file():
-            raise HTTPException(404, "Saved request evidence is not available yet")
+        path = saved_report_path(directory, "Saved request evidence is not available yet")
         from .report_stream import load_request
         try:
             record = load_request(path, request_id)
@@ -3285,9 +3300,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @_gone_as_404
     def saved_condition_page(directory, condition_id, target, status, page, page_size):
-        path = directory / "report.json"
-        if _storage.is_link(path) or not path.is_file():
-            raise HTTPException(404, "Report is not available")
+        path = saved_report_path(directory)
         index = saved_condition_requests(str(path), *_file_revision(path))
         meta = metadata(directory)
         for summary in run_wire.merged_condition_rows(meta.get("conditions", []), list(index.summaries.values()),
@@ -3305,7 +3318,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.get("/api/runs/{identifier}/config.json")
     def download_config(identifier: str):
-        saved = _report(_directory(root, identifier) / "report.json")
+        saved = _report(saved_report_path(_directory(root, identifier)))
         config = saved.manifest.get("config")
         if not isinstance(config, dict):
             raise HTTPException(404, "Saved configuration is unavailable")
@@ -3348,15 +3361,13 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if extension not in {"json", "html"}:
             raise HTTPException(404, "Unknown report format")
         directory = _directory(root, identifier)
-        path = directory / "report.json"
-        if _storage.is_link(path) or not path.is_file():
-            raise HTTPException(404, "Report is not available yet")
+        path = saved_report_path(directory, "Report is not available yet")
         return _ReportDownload(path, extension, identifier, json_download_lock, page_renders.render,
                                record_download_resources, render_admission)
 
     @app.get("/api/runs/{identifier}/reproduction.json")
     def export_reproduction(identifier: str):
-        return reproduction_export(_report(_directory(root, identifier) / "report.json"))
+        return reproduction_export(_report(saved_report_path(_directory(root, identifier))))
 
     @app.get("/api/baselines")
     def list_baselines():
@@ -3373,6 +3384,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(422, "Choose a baseline name")
         detail = run_detail(body.run_id, snapshot=snapshot)
         if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
+            raise HTTPException(409, "Wait for the run report before saving a baseline")
+        if _storage.report_ownership(_directory(root, body.run_id)) == _storage.REPORT_UNKNOWN:
             raise HTTPException(409, "Wait for the run report before saving a baseline")
         try:
             return baselines.save_named_baseline(root, _directory(root, body.run_id) / "report.json",

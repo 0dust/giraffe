@@ -545,10 +545,11 @@ class ReportFacts:
     parsed once per file revision instead of on every sweep, listing and detail.
     """
 
-    __slots__ = ("run_id", "finished_at", "abort_reason", "_interrupted", "_stop_cause")
+    __slots__ = ("run_id", "finished_at", "abort_reason", "journal_id", "_interrupted", "_stop_cause")
 
     def __init__(self, report: "models.RunReport"):
         self.run_id = report.run_id
+        self.journal_id = report.journal_id
         self.finished_at = report.finished_at
         self.abort_reason = report.abort_reason
         self._interrupted = bool(report.observations.get("interrupted"))
@@ -719,8 +720,8 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             report = report_facts(directory / "report.json")
         except ReportUnreadableError:
             return meta, {}, ()  # no change until it can be read
-    if isinstance(report, ForeignReport):
-        return meta, {}, ()  # a complete report from another schema is never derived from
+    if isinstance(report, ForeignReport) or report_not_this_runs(directory, report, meta):
+        return meta, {}, ()  # never derived from another schema's report or another (maybe) run's report
     # Lazy, in precedence order (F14): a lower-precedence file is read only when every
     # higher one is absent or invalid, so its transient error never blocks their decision.
     journal = False
@@ -749,6 +750,16 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
     return meta, changes, remove
 
 
+def report_not_this_runs(directory: Path, report: Any, meta: dict) -> bool:
+    """A report that conflicts with the journal, or whose ownership is unknown while the
+    metadata records a different run ID: never derive the metadata from it."""
+    if report is None:
+        return False
+    ownership = report_ownership(directory, report)
+    return ownership == REPORT_CONFLICT or (
+        ownership == REPORT_UNKNOWN and meta.get("run_id") not in (None, report.run_id))
+
+
 RECONCILE_ATTEMPTS = 3
 
 
@@ -774,6 +785,8 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
             if isinstance(report, ForeignReport):
                 return None
             meta = read_run_metadata(directory / ".web.json")
+            if report_not_this_runs(directory, report, meta):
+                return None  # another run's report, or maybe one while the journal is unreadable
         except (UnreadableMetadataError, ReportUnreadableError) as error:
             logger.warning("Not reconciling %s: %s", directory.name, error)
             return None
@@ -1190,7 +1203,7 @@ def _recognized(directory: Path) -> bool:
 
 
 @lru_cache(maxsize=256)
-def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
+def _report_fields(path: str, mtime_ns: int, size: int, ino: int, ctime_ns: int) -> dict:
     # Giraffe writes identity fields before requests; avoid decoding retained bodies.
     decoder = json.JSONDecoder()
     fields = {}
@@ -1220,7 +1233,7 @@ def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
                 return fields
             value, index = decoder.raw_decode(prefix, index)
             if key in {"run_id", "source_run_id", "started_at", "schema_version", "suite_version",
-                       "finished_at", "overall"}:
+                       "finished_at", "overall", "journal_id"}:
                 fields[key] = value
         return fields
     except (FileNotFoundError, NotADirectoryError, ValueError, IndexError):
@@ -1233,7 +1246,7 @@ def _fields(path: Path) -> dict:
         if is_link(path):
             return {}
         info = path.stat()
-        return _report_fields(str(path), info.st_mtime_ns, info.st_size)
+        return _report_fields(str(path), info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
     except OSError:
         return {}  # not cached: the next read retries
 
@@ -1524,6 +1537,26 @@ def journal_released(directory: Path, meta: dict) -> bool:
 REPORT_OWNS: Final = "owns"
 REPORT_NOT_OWNS: Final = "not_owns"
 REPORT_UNKNOWN: Final = "unknown"
+REPORT_CONFLICT: Final = "conflict"
+
+RECOVERY_DESTINATION_GUIDANCE: Final = (
+    "Move the existing report.json and any companion report.html to a safe location, "
+    "then run giraffe report on the run directory to recover the journal.")
+
+# The ID an evidence writer puts first in the first header line of a journal it creates.
+JOURNAL_ID_PATTERN: Final = re.compile(r'^\{"type":"header"(?:,"journal_lock":1)?,"journal_id":"([0-9a-f]{32})"')
+
+
+def journal_id(directory: Path | str) -> str | None:
+    """evidence.jsonl's journal ID, from a bounded prefix of its first line; None when the
+    journal is missing or its first line has none. An OSError reading it propagates."""
+    try:
+        descriptor = open_run_file(Path(directory) / "evidence.jsonl")
+    except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
+        return None
+    with os.fdopen(descriptor, "rb") as stream:
+        match = JOURNAL_ID_PATTERN.match(stream.read(128).decode("utf-8", "replace"))
+    return match.group(1) if match else None
 
 
 def report_identity(path: Path | str) -> list[int] | None:
@@ -1557,9 +1590,12 @@ def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:
 def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict | None = None) -> str:
     """Whether report.json owns the run's evidence: the one report-validity decision.
 
-    - ``REPORT_OWNS``: a valid report, or a complete one from another schema.
+    - ``REPORT_OWNS``: a valid report, or a complete one from another schema, whose
+      ``journal_id`` equals evidence.jsonl's (or no journal).
     - ``REPORT_NOT_OWNS``: missing, corrupt, truncated or invalid (recovery may replace it).
-    - ``REPORT_UNKNOWN``: it exists but cannot be read now. Never "owns" for cleanup
+    - ``REPORT_CONFLICT``: complete, but evidence.jsonl carries a different journal ID
+      (another run's report): never owns, never replaced; the journal stays protected.
+    - ``REPORT_UNKNOWN``: it (or the journal's ID) cannot be read now. Never "owns" for cleanup
       protection, never replaced or counted against the retry budget, and a release
       records the journal version.
 
@@ -1569,15 +1605,40 @@ def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict |
     again (listing, storage and cleanup across processes); it is still opened, so one that
     cannot be read now is unknown.
     """
-    if report is _MISSING:
-        recorded = (meta or {}).get("report_identity")
-        if isinstance(recorded, list) and recorded == report_identity(Path(directory) / "report.json"):
-            return REPORT_OWNS
-        try:
-            report = report_facts(Path(directory) / "report.json")
-        except ReportUnreadableError:
-            return REPORT_UNKNOWN
-    return REPORT_NOT_OWNS if report is None else REPORT_OWNS
+    directory = Path(directory)
+    path = directory / "report.json"
+    recorded = (meta or {}).get("report_identity") if report is _MISSING else None
+    fields = _fields(path) if isinstance(recorded, list) and recorded == report_identity(path) else {}
+    if "run_id" in fields and "journal_id" in fields:  # a null journal_id counts as present
+        owner = fields.get("journal_id")  # unchanged since validated: read only its prefix
+    else:  # no identity, or its prefix could not be read now: parse (unreadable -> unknown)
+        if report is _MISSING:
+            try:
+                report = report_facts(path)
+            except ReportUnreadableError:
+                return REPORT_UNKNOWN
+        if report is None:
+            return REPORT_NOT_OWNS
+        # Another schema's report, or a caller's validated marker: read the ID from its prefix.
+        owner = (report.journal_id if isinstance(report, (ReportFacts, models.RunReport))
+                 else _fields(path).get("journal_id"))
+    try:
+        journal = directory / "evidence.jsonl"
+        # Only a journal that carries an ID can belong to another run.
+        found = journal_id(directory) if journal.is_file() and not is_link(journal) else None
+        if found is not None and found != owner:
+            return REPORT_CONFLICT
+    except OSError:
+        return REPORT_UNKNOWN
+    return REPORT_OWNS
+
+
+def report_conflicts(directory: Path | str, report: Any = _MISSING, meta: dict | None = None) -> bool:
+    """Whether a complete report.json sits beside a journal it does not own (``REPORT_CONFLICT``)."""
+    journal = Path(directory) / "evidence.jsonl"
+    if not journal.is_file() or is_link(journal):
+        return False  # no journal: nothing to conflict with (and no report parse)
+    return report_ownership(directory, report, meta) == REPORT_CONFLICT
 
 
 NO_RECOVERY: dict = {"state": states.RECOVERY_NONE, "attempts": 0,
@@ -1601,13 +1662,19 @@ def run_recovery(directory: Path | str, meta: dict, *, report: Any = _MISSING,
     intact unreleased journal reads ``given_up``.
     """
     directory = Path(directory)
-    if not meta or is_link(directory / "evidence.jsonl") or not (directory / "evidence.jsonl").exists():
+    if is_link(directory / "evidence.jsonl") or not (directory / "evidence.jsonl").exists():
         return dict(NO_RECOVERY)  # no journal: nothing to recover (and nothing more to read)
+    ownership = report_ownership(directory, report, meta)
+    if ownership == REPORT_CONFLICT and not journal_released(directory, meta or {}):
+        # Another run's report sits on this journal: never replaced; the user moves it aside.
+        return {**NO_RECOVERY, "state": states.RECOVERY_GIVEN_UP, "attempts": recovery_attempts(meta or {})}
+    if not meta:
+        return dict(NO_RECOVERY)
     try:
         journal = journal_intact(directory)
     except OSError:
         journal = True  # unreadable now: the sweep's rebuild of it counts as a failed attempt
-    complete = journal and report_ownership(directory, report, meta) != REPORT_NOT_OWNS
+    complete = journal and ownership != REPORT_NOT_OWNS
     attempts = recovery_attempts(meta)
     state = meta.get("state")
     if state in states.RUN_IN_PROGRESS_STATES and not run_alive(directory, meta, active_id=active_id):

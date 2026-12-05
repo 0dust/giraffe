@@ -2711,6 +2711,7 @@ class RunReport(PersistedModel):
     started_at: str
     finished_at: str
     overall: Status
+    journal_id: str | None = None
     manifest: dict[str, Any]
     checks: list[CheckResult] = Field(default_factory=list)
     conditions: list[dict[str, Any]] = Field(default_factory=list)

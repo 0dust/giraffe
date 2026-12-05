@@ -103,7 +103,7 @@ def test_export_rejects_invalid_storage_limits(tmp_path, limit):
         write_report(report_with_bodies(), tmp_path, max_run_storage=limit)
 
 
-def test_failure_summary_removes_partial_pass_report_and_reports_error(tmp_path):
+def test_failure_summary_reports_error_and_preserves_unrelated_files(tmp_path):
     report = report_with_bodies()
     report.overall = "pass"
     (tmp_path / "report.json").write_text('{"overall":"pass"}')
@@ -115,8 +115,8 @@ def test_failure_summary_removes_partial_pass_report_and_reports_error(tmp_path)
     assert summary["state"] == "error" and summary["overall"] == "pass"
     assert summary["error"] == message and summary["request_counts"] == report.observations.get("request_counts")
     assert summary["checks"][0]["summary"] == "One wrong answer"
-    assert not (tmp_path / "report.json").exists()
-    assert not (tmp_path / "report.html").exists()
+    assert (tmp_path / "report.json").read_text() == '{"overall":"pass"}'
+    assert (tmp_path / "report.html").read_text() == "pass"
     assert not list(tmp_path.glob("*.tmp"))
 
 

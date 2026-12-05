@@ -7,6 +7,7 @@ import signal
 import pytest
 import yaml
 
+from giraffe import storage
 from giraffe.cli import main, parser
 from giraffe.models import CheckResult, RunConfig, RunReport
 
@@ -538,7 +539,7 @@ def test_report_keeps_final_artifacts_authoritative(interrupted_cli_run, monkeyp
     directory = interrupted_cli_run
     if saved == 'complete':
         final = RunReport(run_id='final', started_at='now', finished_at='now',
-                          overall='pass', manifest={})
+                          overall='pass', manifest={}, journal_id=storage.journal_id(directory))
         (directory / 'report.json').write_text(final.model_dump_json())
     elif saved == 'corrupt':
         (directory / 'report.json').write_text('{broken')
