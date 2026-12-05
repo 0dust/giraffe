@@ -37,7 +37,9 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, parse_target_url, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version, fsync_directory, is_baseline_path, journal_intact, open_run_file,
+from .run_files import is_link, replace_run_file
+from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version,
+                      fsync_directory, is_baseline_path, journal_intact, open_run_file,
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
@@ -2918,7 +2920,7 @@ def save_baseline_report(source: Path, destination: Path, *, replace: bool = Fal
         if portable:
             _atomic_write_chunks(temporary, _portable_json_chunks(retained))
             os.chmod(temporary, 0o644)
-        elif (source.name == "report.json" and not source.is_symlink() and retained == report
+        elif (source.name == "report.json" and not is_link(source) and retained == report
               and report._source_schema == CURRENT_SCHEMA):
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as outgoing, os.fdopen(open_run_file(source), "rb") as incoming:
@@ -2929,9 +2931,13 @@ def save_baseline_report(source: Path, destination: Path, *, replace: bool = Fal
             # Never chmod an inode shared with the source report. Managed
             # baselines are independent mode-0600 snapshots.
             _atomic_write_chunks(temporary, _report_json_chunks(retained))
-        with temporary.open("rb") as stream:
+        with temporary.open("r+b") as stream:
             os.fsync(stream.fileno())
-        if replace:
+        if os.name == "nt":
+            from ._windows_files import move_file
+
+            move_file(temporary, destination, replace=replace)
+        elif replace:
             temporary.replace(destination)
         else:
             # Exclusive publication keeps the CLI's no-overwrite contract.
@@ -3494,14 +3500,14 @@ def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]
 def _atomic_write_chunks(path: Path, chunks) -> None:
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=path.name + ".",
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", prefix=path.name + ".",
                                          suffix=".tmp", dir=path.parent, delete=False) as file:
             temporary = Path(file.name)
             for chunk in chunks:
                 file.write(chunk)
             file.flush()
             os.fsync(file.fileno())
-        temporary.replace(path)
+        replace_run_file(temporary, path)
         temporary = None
         try:
             fsync_directory(path.parent)

@@ -25,6 +25,7 @@ export function nextRunCommand(next,{checks=null,portable=false,extra=''}={}) {
   if(!portable)return `${next.from}${checks?` --checks ${checks.join(',')}`:''}${extra}`;
   const command=next.portable;if(!command)return null;
   if(command.kind==='flags')return `${command.command}${checks?` --checks ${checks.join(',')}`:` --checks ${next.checks.join(',')}`}${extra}`;
+  if(command.kind==='powershell-config')return command.before+command.command+(checks?' --checks '+checks.join(','):'')+extra+command.after;
   const config={...command.config,...(checks?{checks}:{})};
   return `${command.command}${extra} <<'${command.delimiter}'\n${JSON.stringify(config,null,2)}\n${command.delimiter}\n`;
 }

@@ -278,7 +278,7 @@ def load_metadata(path):
     if path.stat().st_size > MAX_DEPLOYMENT_BODY_BYTES:
         raise ValueError("deployment metadata file exceeds 64 KiB")
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_bytes())
         result = safe_metadata(data)
         for key in ("scope", "collected_at"):
             if key in data and data[key] is not None:

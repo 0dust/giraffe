@@ -12,9 +12,14 @@ from . import reporting
 from .caps import MAX_BASELINE_NAME_CHARS, MAX_WEB_IDENTIFIER_CHARS
 from .models import RunReport, parse_target_url
 from .storage import (BASELINES_DIRECTORY, MAX_METADATA_BYTES, NAMED_REFERENCE_PREFIX, fsync_directory,
-                      named_reference_summary, open_run_file, read_json_object, run_folder_lock)
+                      is_link, is_reserved_run_name, named_reference_summary, open_run_file,
+                      read_json_object, run_folder_lock)
 
 RUN_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0," + str(MAX_WEB_IDENTIFIER_CHARS - 1) + r"}\Z")
+
+
+def valid_identifier(identifier: str) -> bool:
+    return RUN_IDENTIFIER.fullmatch(identifier) is not None and not is_reserved_run_name(identifier)
 
 
 class NamedBaselineExists(ValueError):
@@ -23,7 +28,7 @@ class NamedBaselineExists(ValueError):
 
 def baseline_directory(runs_dir: Path) -> Path:
     directory = runs_dir / BASELINES_DIRECTORY
-    if directory.is_symlink():
+    if is_link(directory):
         raise ValueError("Baseline directory cannot be a symlink")
     return directory
 
@@ -34,7 +39,7 @@ def saved_baselines(runs_dir: Path, *, for_save: bool = False) -> list[dict]:
         return []
     rows = []
     for entry in root.iterdir():
-        if not RUN_IDENTIFIER.fullmatch(entry.name) or entry.is_symlink() or not entry.is_dir():
+        if not valid_identifier(entry.name) or is_link(entry) or not entry.is_dir():
             continue
         try:
             row = named_reference_summary(entry / "report.json")
@@ -60,7 +65,7 @@ def resolve_reference(reference: str | None, name: str | None, runs_dir: Path) -
         raise ValueError("Choose a baseline name or report path")
     path = Path(value)
     if name is None:
-        if path.is_absolute() or value.startswith(("./", "../")):
+        if path.anchor or value.startswith(("./", "../", "." + os.sep, ".." + os.sep)):
             return report_file(path), None
         try:
             path_exists = path.is_symlink() or path.exists()

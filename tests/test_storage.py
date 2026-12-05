@@ -275,8 +275,8 @@ def test_run_liveness_uses_host_pid_and_recent_heartbeat(tmp_path, monkeypatch, 
     old = (datetime.now(timezone.utc) - timedelta(minutes=3)).timestamp()
     if not kind.startswith("recent"):
         os.utime(run / ".web.json", (old, old))
-    def kill(pid, signal):
-        assert signal == 0 and pid > 0 and pid != os.getpid()
+    def probe(pid):
+        assert pid > 0 and pid != os.getpid()
         assert metadata.get("owner_host") == socket.gethostname()
         if kind in {"overflow", "recent-overflow"}:
             raise OverflowError()
@@ -286,7 +286,8 @@ def test_run_liveness_uses_host_pid_and_recent_heartbeat(tmp_path, monkeypatch, 
             raise ProcessLookupError()
         if kind == "denied":
             raise PermissionError()
-    monkeypatch.setattr("giraffe.storage.os.kill", kill)
+        return True
+    monkeypatch.setattr("giraffe.storage._probe_pid", probe)
     active_id = "run" if kind in {"active", "active-dead"} else None
     assert run_alive(run, active_id=active_id) is alive
     plan = cleanup_plan(tmp_path, keep_latest=0, active_id=active_id)
@@ -302,7 +303,7 @@ def test_unknown_owner_pid_uses_freshness_without_probing_process_groups(tmp_pat
     run = saved(tmp_path, "unknown", state="running", owner_pid=pid, owner_host=socket.gethostname())
     if not recent:
         os.utime(run / ".web.json", (1, 1))
-    monkeypatch.setattr("giraffe.storage.os.kill", lambda *args: pytest.fail("invalid PID was probed"))
+    monkeypatch.setattr("giraffe.storage._probe_pid", lambda *args: pytest.fail("invalid PID was probed"))
     assert run_alive(run) is recent
     assert bool(cleanup_plan(tmp_path, keep_latest=0)["protected"]) is recent
 
