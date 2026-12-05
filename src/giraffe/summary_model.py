@@ -264,7 +264,7 @@ def _telemetry(report: RunReport, targets: list[str]) -> dict[str, list[str]]:
 def _placement(report: RunReport, targets: list[str]) -> dict[str, dict]:
     found = {}
     for target in targets:
-        record = report.observations.get("targets", {}).get(target, {}).get("deployment", {}).get("model_placement")
+        record = (report.observations.get("targets", {}).get(target, {}).get("deployment") or {}).get("model_placement")
         if placement_visible(record):
             found[target] = record
     return found

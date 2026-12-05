@@ -145,13 +145,86 @@ async def test_llamacpp_unclassifiable_inventory_is_unavailable(monkeypatch, pay
     assert "/home/private" not in json.dumps(record)
 
 
+UNSUPPORTED = [("vllm", "vLLM"), ("sglang", "SGLang"), ("tgi", "TGI"), ("lmdeploy", "LMDeploy"),
+               ("tensorrt-llm", "TensorRT-LLM")]
+
+
 @pytest.mark.parametrize("discovery,runtime,reason", [
-    ("vllm", "vllm", "This runtime does not report model placement."),
+    *[(engine, engine, f"{name} does not report where it loaded the model.") for engine, name in UNSUPPORTED],
     ("none", None, "Runtime discovery is not enabled.")])
 async def test_unsupported_runtime_sends_no_request(monkeypatch, discovery, runtime, reason):
+    from giraffe.deployment import placement_visible
     record, calls = await observe(monkeypatch, ollama(1, 1), discovery)
     assert not calls
     assert (record["state"], record["runtime"], record["source"], record["reason"]) == ("unavailable", runtime, None, reason)
+    assert placement_visible(record) is (discovery != "none")
+    comparison = placement_comparison(record, record)
+    if discovery == "none":
+        assert comparison is None
+    else:
+        assert comparison["baseline"]["reason"] == comparison["current"]["reason"] == reason
+        assert comparison["changed"] is None and comparison["memory"] == []
+
+
+def alias_row(model_id, aliases, gpu=10):
+    row = llamacpp([device("device", "CUDA0", gpu)], model_id=model_id)["data"][0]
+    return {**row, "aliases": aliases}
+
+
+@REALTIME
+@pytest.mark.parametrize("rows,state,detail", [
+    ([alias_row("org/tiny-Q4.gguf", ["other", 7, "tiny"])], "observed", "org/tiny-Q4.gguf"),
+    ([alias_row("a", ["tiny"]), alias_row("b", ["tiny"])], "unavailable",
+     "Runtime listed the requested model more than once; placement is ambiguous."),
+    ([alias_row("other", ["tiny"], gpu=0) | {"memory": None}, alias_row("tiny", [])], "observed", "tiny"),
+    ([alias_row("canonical", "tiny")], "unavailable", "Runtime did not list the requested model."),
+])
+async def test_llamacpp_router_matches_id_then_aliases(monkeypatch, rows, state, detail):
+    record, _ = await observe(monkeypatch, {"data": rows}, "llamacpp")
+    assert record["state"] == state
+    if state == "observed":
+        assert record["placement"] == "gpu" and record["model"] == detail and record["requested_model"] == "tiny"
+    else:
+        assert record["reason"] == detail
+
+
+PARSED_FIELDS = {
+    "ollama": ("models", "name", "model", "size", "size_vram"),
+    "llamacpp": ("data", "id", "aliases", "status", "value", "memory", "effective", "devices", "kind", "name",
+                 "model", "context", "compute"),
+}
+
+
+def _replace_field(value, field, bad):
+    """Replace ``field`` at every depth of a JSON value."""
+    if isinstance(value, dict):
+        return {key: bad if key == field else _replace_field(item, field, bad) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_replace_field(item, field, bad) for item in value]
+    return value
+
+
+def _valid_inventory(discovery):
+    if discovery == "ollama":
+        return ollama(10, 10, name="tiny")
+    payload = llamacpp([device("device", "CUDA0", 10)])
+    payload["data"][0]["aliases"] = ["tiny"]
+    return payload
+
+
+@REALTIME
+@pytest.mark.parametrize("bad", [[], {}, None, True, "x", 1.5], ids=repr)
+@pytest.mark.parametrize("discovery,field", [(d, f) for d, fields in PARSED_FIELDS.items() for f in fields])
+async def test_wrong_typed_runtime_fields_never_raise(monkeypatch, discovery, field, bad):
+    record, calls = await observe(monkeypatch, _replace_field(_valid_inventory(discovery), field, bad), discovery)
+    assert len(calls) == 1
+    # Ollama prefers ``model`` over ``name``; an exact llama.cpp id needs no aliases, and
+    # another string id still matches through the ``tiny`` alias; any string is a device name.
+    if ((discovery, field) in {("ollama", "name"), ("llamacpp", "aliases")}
+            or (discovery, bad) == ("llamacpp", "x") and field in {"id", "name"}):
+        assert record["state"] == "observed" and record["placement"] == "gpu"
+    else:
+        assert (record["state"], record["placement"]) == ("unavailable", None) and record["reason"]
 
 
 @pytest.mark.parametrize("discovery", ["ollama", "llamacpp"])
@@ -195,7 +268,7 @@ def test_placement_comparison_never_mixes_sources_or_invents_changes():
     one_side = placement_comparison(record(state="unavailable"), record())
     assert one_side["changed"] is None and one_side["baseline"] and one_side["current"] and one_side["memory"] == []
     assert placement_comparison(record(), None)["baseline"] is None
-    assert placement_comparison(record(state="unavailable", runtime="vllm"), None) is None
+    assert placement_comparison(record(state="unavailable", runtime=None), None) is None
     assert placement_comparison(None, None) is None
 
 
@@ -247,3 +320,140 @@ async def test_run_saves_one_placement_per_run(monkeypatch, tmp_path):
     assert second.observations["targets"]["local"]["deployment"]["model_placement"]["placement"] == "gpu"
     write_report(first, tmp_path)
     assert reproduction_export(first)["deployments"]["local"]["model_placement"]["placement"] == "cpu"
+
+
+
+def _virtual_run(monkeypatch, discovery, respond, *, endpoint_kwargs=None, **extra):
+    """Run the suite on virtual time against a SimEndpoint.
+
+    ``respond(request, endpoint)`` answers discovery GETs; returns the report and the placement calls.
+    """
+    from giraffe import deployment, runner
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+    real, calls, live = deployment.model_placement, [], {}
+
+    async def counted(target, cfg, **kwargs):
+        calls.append(target.name)
+        return await real(target, cfg, **kwargs)
+    monkeypatch.setattr("giraffe.deployment.model_placement", counted)
+
+    async def handle(request):
+        return await respond(request, live["endpoint"])
+    monkeypatch.setattr("giraffe.deployment._discovery_client",
+                        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+
+    async def scenario():
+        with SimEndpoint(**(endpoint_kwargs or {})) as endpoint:
+            live["endpoint"] = endpoint
+            cfg = RunConfig.model_validate({
+                "targets": [{"name": "local", "url": endpoint.url, "model": "fake-model",
+                             "deployment": {"discovery": discovery}}],
+                "checks": ["correctness"], "concurrency": 2, "samples": 2, "context_limit": 2048,
+                "max_output_tokens": 128, "max_requests": 150, "request_timeout_seconds": 3,
+                "limits": {"min_samples": 2}, **extra})
+            return await runner.run_suite(cfg), list(endpoint.requests)
+    report, requests = run_virtual(monkeypatch, scenario())
+    return report, requests, calls
+
+
+def _placement(report):
+    return report.observations["targets"]["local"]["deployment"]["model_placement"]
+
+
+def _status(report, check_id="correctness"):
+    return next(c.status for c in report.checks if c.id == check_id)
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_slow_placement_inventory_never_eats_the_run_budget(monkeypatch):
+    def run(delay):
+        async def respond(request, endpoint):
+            if request.url.path != "/models":
+                return httpx.Response(404, json={})
+            await asyncio.sleep(delay)
+            return httpx.Response(200, json=llamacpp([device("device", "CUDA0", 10)], model_id="fake-model"))
+        return _virtual_run(monkeypatch, "llamacpp", respond, max_duration_seconds=1.75, metrics_timeout_seconds=2)
+
+    control, control_requests, _ = run(0)
+    slow, slow_requests, calls = run(3)
+    assert _status(control) == "pass" and _placement(control)["placement"] == "gpu"
+    assert _status(slow) == "pass" and len(slow_requests) == len(control_requests) > 0
+    assert calls == ["local"]
+    assert _placement(slow)["state"] == "unavailable" and _placement(slow)["placement"] is None
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("discovery", ["ollama", "llamacpp"])
+def test_cold_model_is_read_after_the_first_successful_inference(monkeypatch, discovery):
+    async def respond(request, endpoint):
+        warm = bool(endpoint.requests)
+        if discovery == "ollama" and request.url.path == "/api/ps":
+            return httpx.Response(200, json=ollama(10, 10, name="fake-model") if warm else {"models": []})
+        if discovery == "llamacpp" and request.url.path == "/models":
+            return httpx.Response(200, json=llamacpp([device("device", "CUDA0", 10)], model_id="fake-model",
+                                                     status="loaded" if warm else "unloaded"))
+        return httpx.Response(404, json={})
+    report, requests, calls = _virtual_run(monkeypatch, discovery, respond, stream=False)
+    assert requests and calls == ["local"]
+    assert _placement(report)["state"] == "observed" and _placement(report)["placement"] == "gpu"
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_run_without_successful_inference_keeps_the_default_reason(monkeypatch):
+    async def respond(request, endpoint):
+        return httpx.Response(200, json=llamacpp([device("device", "CUDA0", 10)], model_id="fake-model"))
+    report, requests, calls = _virtual_run(monkeypatch, "llamacpp", respond, endpoint_kwargs={"mode": "http_error"})
+    assert requests and calls == []
+    assert _placement(report)["state"] == "unavailable"
+    assert _placement(report)["reason"] == "No inference request succeeded, so placement was not observed."
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_summaries_render_when_the_run_stops_before_deployment_discovery(monkeypatch, tmp_path):
+    from giraffe import runner
+    from giraffe.ci_output import write_summary_md
+    from giraffe.terminal_summary import print_run_summary
+    from tests.virtual_clock import run_virtual
+
+    async def scenario():
+        stop = asyncio.Event()
+        stop.set()
+        cfg = config("llamacpp")
+        return await runner.run_suite(cfg, stop_event=stop)
+    report = run_virtual(monkeypatch, scenario())
+    assert report.observations["targets"]["local"]["deployment"] is None
+    print_run_summary(report, tmp_path / "report.json", None)
+    write_summary_md(report, tmp_path / "summary.md")
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_wrong_typed_runtime_field_never_breaks_the_run(monkeypatch):
+    async def respond(request, endpoint):
+        return httpx.Response(200, json=llamacpp([device([], "CUDA0", 10)], model_id="fake-model"))
+    report, _, calls = _virtual_run(monkeypatch, "llamacpp", respond)
+    assert _status(report) == "pass" and calls == ["local"]
+    assert _placement(report)["reason"] == "Runtime reported invalid placement values."
+
+
+def test_no_placement_read_starts_after_target_teardown(monkeypatch):
+    from types import SimpleNamespace
+    from giraffe import runner
+    from tests.virtual_clock import run_virtual
+    calls = []
+
+    async def observe_placement(target, cfg, **kwargs):
+        calls.append(target.name)
+    monkeypatch.setattr("giraffe.deployment.model_placement", observe_placement)
+    monkeypatch.setattr(runner, "request_outcome", lambda record: "ok")
+
+    async def scenario():
+        cfg = config("llamacpp")
+        run = runner._Run(cfg, None, None)
+        run.observations["local"]["deployment"] = {"model_placement": "default"}
+        await runner._finish_placement(run, cfg.targets[0], False)
+        run._observe_placement(cfg.targets[0], SimpleNamespace())
+        assert run.placement_tasks == {"local": None}
+        assert run.observations["local"]["deployment"]["model_placement"] == "default"
+    run_virtual(monkeypatch, scenario())
+    assert calls == []

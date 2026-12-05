@@ -134,13 +134,19 @@ PLACEMENTS = {
                       "runtime": "llamacpp", "source": "llamacpp /models", "memory": []},
     "unavailable": {"state": "unavailable", "placement": None, "runtime": "ollama", "source": "ollama /api/ps",
                     "reason": "Requested model was not loaded when placement was observed.", "memory": []},
-    "vllm": {"state": "unavailable", "placement": None, "runtime": "vllm", "source": None,
-             "reason": "This runtime does not report model placement.", "memory": []},
+    **{engine: {"state": "unavailable", "placement": None, "runtime": engine, "source": None,
+                "reason": f"{name} does not report where it loaded the model.", "memory": []}
+       for engine, name in (("vllm", "vLLM"), ("sglang", "SGLang"), ("tgi", "TGI"), ("lmdeploy", "LMDeploy"),
+                            ("tensorrt-llm", "TensorRT-LLM"))},
+    "disabled": {"state": "unavailable", "placement": None, "runtime": None, "source": None,
+                 "reason": "Runtime discovery is not enabled.", "memory": []},
 }
+UNSUPPORTED_PLACEMENTS = ("vllm", "sglang", "tgi", "lmdeploy", "tensorrt-llm")
 PLACEMENT_TEXT = {
     "cpu": "CPU · ollama /api/ps", "gpu": "GPU · llamacpp /models", "mixed": "Mixed · 19% CPU / 81% GPU · ollama /api/ps",
     "mixed_weights": "Mixed · 5% CPU / 95% GPU of weights · llamacpp /models",
     "unavailable": "Unavailable · Requested model was not loaded when placement was observed. · ollama /api/ps",
+    **{engine: f"Unavailable · {PLACEMENTS[engine]['reason']}" for engine in UNSUPPORTED_PLACEMENTS},
 }
 PLACEMENT_MEMORY = {"cpu": "Total allocation 4 GiB · GPU memory (VRAM) 0 MiB", "gpu": "Weights (CUDA0) 512 MiB"}
 PLACEMENT_COMPARISON = {"baseline": PLACEMENTS["cpu"], "current": {**PLACEMENTS["cpu"], "memory": [
@@ -183,7 +189,7 @@ assert(timed.includes('CPU · ollama /api/ps · '));
 def test_comparison_shows_both_placements_and_comparable_memory():
     import json
     run_render_checks(r'''
-const placement=%s,expected=%s;
+const placement=%s,expected=%s,unsupported=%s;
 const container=document.createElement('div');
 container.innerHTML=renderPlacementComparison(placement,'local');
 const text=[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
@@ -192,4 +198,10 @@ assert(container.querySelector('.field-help').textContent.includes(placement.int
 container.innerHTML=renderPlacementComparison({...placement,memory:[],memory_note:'Memory values come from different sources and are not compared.'},'local');
 assert.equal(container.querySelectorAll('p.hint')[0].textContent,'Memory values come from different sources and are not compared.');
 assert.equal(renderPlacementComparison(null),'');
-''' % (json.dumps(PLACEMENT_COMPARISON), json.dumps(PLACEMENT_COMPARISON_LINES)), dom=True)
+for(const [record,line] of unsupported){
+  container.innerHTML=renderPlacementComparison({baseline:record,current:record,changed:null,memory:[],memory_note:null},'local');
+  assert.deepEqual([...container.querySelectorAll('p.deployment-placement')].map(node=>node.childNodes[0].textContent),
+    [`Baseline model placement: ${line}`,`Current model placement: ${line}`]);
+}
+''' % (json.dumps(PLACEMENT_COMPARISON), json.dumps(PLACEMENT_COMPARISON_LINES),
+       json.dumps([[PLACEMENTS[e], PLACEMENT_TEXT[e]] for e in UNSUPPORTED_PLACEMENTS])), dom=True)

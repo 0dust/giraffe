@@ -1263,23 +1263,28 @@ between observations. This is one endpoint’s inventory, not proof about every 
 
 ### Model placement
 
-After preparation (warm-up done), Giraffe reads once where the runtime loaded the
-tested model and saves it as `deployment.model_placement`: `cpu`, `gpu`, `mixed` or
-unavailable, with the runtime, reported model, source, time and memory values
-labelled by what the runtime measures. No inference request is sent.
+After the target's first successful inference request, Giraffe reads once where the
+runtime loaded the tested model and saves it as `deployment.model_placement`: `cpu`,
+`gpu`, `mixed` or unavailable, with the runtime, reported model, source, time and
+memory values labelled by what the runtime measures. The read runs beside the
+workload, sends no inference request and never extends the run.
 
 - `deployment.discovery: ollama` reads [`GET /api/ps`](https://docs.ollama.com/api/ps).
   `size` is the model's total allocation and `size_vram` the part in GPU memory,
   classified like the `ollama ps` PROCESSOR column (100% CPU, 100% GPU or a split).
 - `deployment.discovery: llamacpp` reads the router's `GET /models`
-  `memory.effective` devices, which llama-server reports only when started with
+  `memory.effective` devices for the row whose `id` (or, failing that, one of its
+  `aliases`) is the tested model, which llama-server reports only when started with
   [`--models-memory-margin`](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#memory-based-unloading).
   Placement uses weights on GPU devices versus host memory; context cache and
   compute buffers are recorded per device. Model file paths and device-wide totals
   are never saved.
 
-Other runtimes, disabled discovery, a model that is not loaded or listed twice,
-invalid values or a failed request leave placement unavailable with a short reason.
+Other configured runtimes (vLLM, SGLang, TGI, LMDeploy, TensorRT-LLM) show placement
+as unavailable because they do not report it. A model that is not loaded or listed
+twice, invalid values, a failed request or a run with no successful inference request
+also leave placement unavailable with a short reason. With discovery disabled,
+placement is not shown.
 A baseline comparison shows both runs' placement and memory differences only for
 values with the same source, measure and device. Placement never changes a check
 status, verdict, comparability or outcome; issue #13 tracks asserting an expected

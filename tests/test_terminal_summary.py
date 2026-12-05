@@ -1281,7 +1281,13 @@ def test_model_placement_block_matches_the_run_page(monkeypatch, tmp_path):
     markdown = tmp_path / "summary.md"
     write_summary_md(value, markdown, tmp_path / "report.json")
     assert "### Model placement\n\n- CPU · ollama /api/ps\n- Total allocation 4 GiB" in markdown.read_text()
-    value.observations["targets"]["local"]["deployment"]["model_placement"] = PLACEMENTS["vllm"]
+    for engine in ("vllm", "sglang", "tgi", "lmdeploy", "tensorrt-llm"):
+        value.observations["targets"]["local"]["deployment"]["model_placement"] = PLACEMENTS[engine]
+        text = render_summary(value, monkeypatch=monkeypatch, width=120)[0]
+        assert f"Model placement\n  {PLACEMENT_TEXT[engine]}" in text
+        write_summary_md(value, markdown, tmp_path / "report.json")
+        assert f"### Model placement\n\n- {PLACEMENT_TEXT[engine]}" in markdown.read_text()
+    value.observations["targets"]["local"]["deployment"]["model_placement"] = PLACEMENTS["disabled"]
     assert "Model placement" not in render_summary(value, monkeypatch=monkeypatch)[0]
 
 

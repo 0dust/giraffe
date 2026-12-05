@@ -587,11 +587,12 @@ async def model_residency(target, config, *, deadline=None, stop=None):
 
 
 PLACEMENT_RUNTIMES = {"ollama": "/api/ps", "llamacpp": "/models"}
+_ENGINE_NAMES = {"vllm": "vLLM", "sglang": "SGLang", "tgi": "TGI", "lmdeploy": "LMDeploy", "tensorrt-llm": "TensorRT-LLM"}
 
 
 def placement_visible(record):
-    """Shown when observed or when the runtime can report placement (``placementVisible`` in run-view.mjs)."""
-    return isinstance(record, dict) and (record.get("state") == "observed" or record.get("runtime") in PLACEMENT_RUNTIMES)
+    """Shown when observed or when runtime discovery is configured (``placementVisible`` in run-view.mjs)."""
+    return isinstance(record, dict) and (record.get("state") == "observed" or record.get("runtime") is not None)
 
 
 _PLACEMENT_INVALID_INVENTORY = "Runtime placement inventory unavailable or invalid."
@@ -654,10 +655,16 @@ def _llamacpp_placement(payload, target):
     items = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
         raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY)
+    # Same lookup as llama-server's router: canonical id first, then aliases.
     matches = [item for item in items if item.get("id") == target.model]
+    if not matches:
+        matches = [item for item in items if isinstance(item.get("aliases"), list)
+                   and any(isinstance(alias, str) and alias == target.model for alias in item["aliases"])]
     if not matches:
         raise _PlacementUnavailable("Runtime did not list the requested model.")
     item = _single_match(matches)
+    if not isinstance(item.get("id"), str):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
     status = item.get("status")
     if not isinstance(status, dict) or status.get("value") != "loaded":
         raise _PlacementUnavailable(_PLACEMENT_NOT_LOADED)
@@ -669,7 +676,7 @@ def _llamacpp_placement(payload, target):
             "Runtime did not report the loaded model's device memory (llama.cpp router with --models-memory-margin).")
     weights, rows = {"device": 0, "host": 0}, []
     for device in devices:
-        if (not isinstance(device, dict) or device.get("kind") not in weights
+        if (not isinstance(device, dict) or not isinstance(device.get("kind"), str) or device["kind"] not in weights
                 or not isinstance(device.get("name"), str) or not _byte_count(device.get("model"))
                 or any(key in device and not _byte_count(device[key]) for key in ("context", "compute"))):
             raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
@@ -695,14 +702,17 @@ async def model_placement(target, config, *, deadline=None, stop=None):
         return unknown_placement(target, "Runtime discovery is not enabled.")
     route = PLACEMENT_RUNTIMES.get(discovery)
     if route is None:
-        return unknown_placement(target, "This runtime does not report model placement.")
+        return unknown_placement(target, f"{_ENGINE_NAMES.get(discovery, discovery)} does not report where it loaded the model.")
     result = unknown_placement(target, _PLACEMENT_INVALID_INVENTORY)
     result["source"] = f"{discovery} {route}"
     try:
         payload = await _read_runtime_route(target, config, route, deadline=deadline, stop=stop)
         result["collected_at"] = now()
-        result.update(_PLACEMENT_PARSERS[discovery](payload, target), state="observed",
-                      reason="Runtime reported placement for the requested model.")
+        try:
+            parsed = _PLACEMENT_PARSERS[discovery](payload, target)
+        except (TypeError, AttributeError, KeyError):
+            raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES) from None
+        result.update(parsed, state="observed", reason="Runtime reported placement for the requested model.")
     except _RunStopped:
         result.update(source=None, reason="Run stopped before placement could be observed.")
     except _PlacementUnavailable as error:

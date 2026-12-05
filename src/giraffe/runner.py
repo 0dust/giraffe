@@ -456,6 +456,7 @@ class _Run:
             base, extra = divmod(config.max_requests, len(config.targets))
             self.quotas = {t.name: base + (i < extra) for i, t in enumerate(config.targets)}
         self.preparation_residency = {}
+        self.placement_tasks: dict[str, asyncio.Task | None] = {}
         self.unfinished = defaultdict(set)
         self.observations = {t.name: {
                                      "restart": None, "metrics": []}
@@ -1055,6 +1056,14 @@ class _Run:
                 return "check", check, None
         return "run", None, None
 
+    def _observe_placement(self, target, record):
+        """Read placement once, beside the workload, after the target's first successful inference."""
+        if target.name in self.placement_tasks or request_outcome(record) != "ok":
+            return
+        from .deployment import model_placement
+        self.placement_tasks[target.name] = asyncio.create_task(
+            model_placement(target, self.config, deadline=self.deadline, stop=self.stop))
+
     async def request(self, target, client, spec, event=None, on_start=None, timeout_override=None,
                       *, slot_reserved=False, budget_reserved=False, deadline_override=None,
                       admission_deadline=None, prepared_admission=False, admission_check=None,
@@ -1475,6 +1484,7 @@ class _Run:
                     failure = failure or exc
                 finally:
                     self.records.append(record)
+                    self._observe_placement(target, record)
                     if record.scenario not in states.SETUP_PROBE_SCENARIOS:
                         self.saved_counts[record.target] += 1
                         self._publish_request_counts()
@@ -1859,6 +1869,25 @@ def _deferred_identity_client(run, target):
                      max_connections=run.connection_limits[target.name], **tls_options)
 
 
+async def _finish_placement(run, target, cancelled):
+    """Store the background placement read; it is already bounded by the run budget."""
+    from giraffe import deployment
+    # Teardown closes the trigger: deferred phases after this never start a read.
+    task = run.placement_tasks.setdefault(target.name, None)
+    current = run.observations[target.name].get("deployment")
+    if task is None:
+        return
+    if cancelled:
+        task.cancel()
+    result = (await asyncio.gather(task, return_exceptions=True))[0]
+    if not current:
+        return
+    if isinstance(result, BaseException):
+        result = deployment.unknown_placement(target, "Run stopped before placement could be observed." if cancelled
+                                              else "Runtime placement inventory unavailable or invalid.")
+    current["model_placement"] = result
+
+
 async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attribution=False, defer_policy=False,
                   defer_access=False):
     config, enabled = run.config, set(run.config.checks)
@@ -1870,6 +1899,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
         enabled.discard("gateway_access")
     telemetry_task = None
     telemetry_stop = asyncio.Event()
+    cancelled = False
     from giraffe import deployment, telemetry, workloads
     try:
         reason = run.stop_reason(target.name)
@@ -1883,7 +1913,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             "after_preparation": deployment.unknown_residency(target, "Preparation did not reach the second observation."),
         }
         run.observations[target.name]["deployment"]["model_placement"] = deployment.unknown_placement(
-            target, "Preparation did not reach the placement observation.")
+            target, "No inference request succeeded, so placement was not observed.")
         if not await _restart(run, target):
             run.stop_reason(target.name)
             return
@@ -2003,8 +2033,6 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                          verdict="pass" if complete_evidence else "inconclusive")
             run.observations[target.name]["deployment"]["model_residency"]["after_preparation"] = (
                 await deployment.model_residency(target, config, deadline=run.deadline, stop=run.stop))
-            run.observations[target.name]["deployment"]["model_placement"] = (
-                await deployment.model_placement(target, config, deadline=run.deadline, stop=run.stop))
             if enabled & {"serving", "first_output"}:
                 response_config = _response_config(config)
                 response_specs = builtin_fixtures(response_config)["short"]
@@ -2187,6 +2215,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                     defer_policy=defer_policy, defer_access=defer_access)
             run.finish_checks(target.name, enabled - {"gpu"})
     except asyncio.CancelledError:
+        cancelled = True
         gateway_deadline = (run.duration_limit_scope == "gateway"
                             and states.STOP_REASON_KIND.get(run.reason) == states.STOP_KIND_DURATION)
         run.unfinished[target.name].update(check for (name, check), phase in run.pending_checks.items()
@@ -2210,6 +2239,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 telemetry_stop.set()
                 telemetry_task.cancel()
                 await asyncio.gather(telemetry_task, return_exceptions=True)
+            await _finish_placement(run, target, cancelled)
             data = run.observations[target.name]["serving_telemetry"]
             if "gpu" in enabled and "gpu_observation_window" not in run.observations[target.name]:
                 await _finish_gpu_observation(run, target)
