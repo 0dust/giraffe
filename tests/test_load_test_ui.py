@@ -343,3 +343,35 @@ assert(coverage.includes('at least 410 tokens (80% of Long output cap 512)'));
 assert(coverage.includes('actual sent budgets: 24 tokens'));
 assert(!coverage.includes('20 tokens'));
 ''', config=configuration)
+
+
+@pytest.mark.realtime(reason="runs the Node render harness as a subprocess")
+def test_saved_prompt_cache_warmup_table_renders_only_when_reported():
+    run_render_checks(r'''
+const side=(p50,share,n)=>({requests:n,first_answer_p50_ms:p50,first_answer_p95_ms:p50+10,cached_input_share:share,cache_reported:n});
+const base={id:'load_primary_concurrent_c2',type:'concurrent',workload:'combinations',pattern:'concurrent',level:2,groups:[{id:'short',shape:'short_short'}]};
+const plain=renderLoadTestResults({points:[base]});
+assert.doesNotMatch(plain,/cache warm-up/);
+const point={...base,groups:[{id:'short',shape:'short_short',cache_warmup:{early:side(400,0,2),later:side(110,null,5),cached_input_share:0.5,cache_reported:4,valid:7,method:'Earliest dispatch per saved prompt.'}}]};
+const html=renderLoadTestResults({points:[point]});
+assert.match(html,/aria-label="Saved-prompt cache warm-up"/);
+assert.match(html,/data-live-key="cache:short"/);
+assert.match(html,/400 ms \/ 410 ms<small>2 valid responses<\/small>/);
+assert.match(html,/110 ms \/ 120 ms<small>5 valid responses<\/small>/);
+assert.match(html,/0% \/ not reported \/ 50% \(partial\)<small>Responses reporting cached tokens: early 2 \/ 2 · later 5 \/ 5 · all 4 \/ 7<\/small>/);
+assert.doesNotMatch(html,/0% \(partial\) \/ not reported \(partial\)/);
+assert.doesNotMatch(html,/not reported \(partial\)/);
+const partial=renderLoadTestResults({points:[{...base,groups:[{id:'short',shape:'short_short',cache_warmup:{early:{...side(400,0.9,100),cache_reported:10},later:{...side(110,0.9,100),cache_reported:90},cached_input_share:0.9,cache_reported:100,valid:200,method:'m'}}]}]});
+assert.match(partial,/90% \(partial\) \/ 90% \(partial\) \/ 90% \(partial\)<small>Responses reporting cached tokens: early 10 \/ 100 · later 90 \/ 100 · all 100 \/ 200<\/small>/);
+const full=renderLoadTestResults({points:[{...base,groups:[{id:'short',shape:'short_short',cache_warmup:{early:side(400,0.9,100),later:side(110,0.9,100),cached_input_share:0.9,cache_reported:200,valid:200,method:'m'}}]}]});
+assert.match(full,/90% \/ 90% \/ 90%<small>/);
+assert.doesNotMatch(full,/partial/);
+const cache=html.match(/<div[^>]*aria-label="Saved-prompt cache warm-up">[\s\S]*?<\/table><\/div>/)[0];
+assert.match(cache,/Early half of sends[\s\S]*Later half of sends[\s\S]*early \/ later \/ all/);
+assert.doesNotMatch(cache,/not reported%/);
+assert.match(html,/id="field-load-cache-load_primary_concurrent_c2-help"/);
+assert.match(html,/<div class="hint">Saved-prompt cache warm-up <button[^>]*field-load-cache[\s\S]*?<\/div><\/div><div[^>]*aria-label="Saved-prompt cache warm-up">/);
+assert.doesNotMatch(html,/<p class="hint">Saved-prompt cache warm-up/);
+const strip=text=>text.replace(/\n  [^\n]*Saved-prompt cache warm-up[^\n]*/,'\n  ').replace(/<pre[\s\S]*?<\/pre>/g,'');
+assert.equal(strip(html),strip(plain));
+''')
