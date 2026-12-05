@@ -18,10 +18,14 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .live_progress import LiveProgress
 
 from . import states
 
-REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken")
+REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken", "rich")
 
 
 def _required_modules_available() -> bool:
@@ -258,7 +262,8 @@ def _export_failure(result, destination: Path) -> str | None:
 
 
 async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool = False, quiet: bool = False,
-               directory: Path | None = None, preflight_counts: dict[str, int] | None = None) -> RunReport:
+               directory: Path | None = None, preflight_counts: dict[str, int] | None = None,
+               live_progress: LiveProgress | None = None) -> RunReport:
     from giraffe.runner import run_suite, stop_cause_sink
 
     stop = asyncio.Event()
@@ -292,7 +297,8 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
             writer.record_stop_cause(cause)
 
     stage_lines = None
-    if not (quiet or json_progress):
+    live = live_progress
+    if live is None and not (quiet or json_progress):
         from .terminal_summary import ProgressLines
 
         stage_lines = ProgressLines(_console(), config, verbose=verbose)
@@ -324,7 +330,10 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                     _progress_print("  Press Ctrl+C to stop; completed results are kept.")
                 timeout_warning_counts[key] = count
             return
-        stage_lines(event)
+        if live is not None:
+            live(event)
+        else:
+            stage_lines(event)
 
     try:
         stop_cause_token = stop_cause_sink.set(record_cause)
@@ -346,13 +355,33 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                 adapter = ScaleDownFileControl(directory)
                 options["on_scale_down_control"] = adapter.bind
         try:
-            report = await run_suite(config, progress=progress, stop_event=stop, **options)
+            with ExitStack() as screen:
+                if live is not None:
+                    from giraffe.runner import record_sink
+
+                    persist_record = record_sink.get()
+
+                    def on_record(record):
+                        persist_record(record)
+                        live.observe_record(record)
+
+                    screen.callback(record_sink.reset, record_sink.set(on_record))
+                    screen.enter_context(live.display(sys.stdin))
+                    screen.enter_context(live.keyboard(sys.stdin))
+                report = await run_suite(config, progress=progress, stop_event=stop, **options)
+                if live is not None:
+                    live.finish(report)
         except asyncio.CancelledError as error:
             report = getattr(error, "giraffe_report", None)
             if report is not None and (counts := known_request_counts(report.observations.get("request_counts"))) is not None:
                 counts["complete"] = False
                 report.observations["request_counts"] = counts
             raise
+        except Exception:
+            if live is None or report is None:
+                raise
+            live.scored = False
+            logger.warning("Live display could not finish. Saving the completed report.", exc_info=True)
     finally:
         if stage_lines is not None:
             stage_lines.close()
@@ -1062,12 +1091,20 @@ def _main(argv: list[str] | None = None) -> int:
         from giraffe.reporting import _retained, compare_baseline, report_write_warning, save_failure_summary, write_report
 
         cancelled = None
+        live = None
 
         async def run_with_partial_report():
-            nonlocal interrupted
+            nonlocal interrupted, live
             cancellation = None
             try:
                 control = {"directory": directory}
+                if (args.command == "run" and not (json_output or args.quiet or args.verbose)
+                        and sys.stderr.isatty() and sys.stdout.isatty()
+                        and os.environ.get("TERM") != "dumb" and not os.environ.get("CI")):
+                    from .live_progress import LiveProgress
+
+                    live = LiveProgress(sys.stderr, config)
+                    control["live_progress"] = live
                 if preflight_counts:
                     control["preflight_counts"] = preflight_counts
                 report = await (_run(config, quiet=True, **control) if getattr(args, "quiet", False) else
@@ -1245,6 +1282,8 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 _print_result(report, json_path, html_path, resources, directory=directory, verbose=getattr(args, "verbose", False),
                               quiet=getattr(args, "quiet", False), after_progress=_console().printed)
+                if live is not None and (hint := live.rerun_hint(directory, skip_preflight=args.skip_preflight)):
+                    _say(hint)
             sys.stdout.flush()
             return states.EXIT_CODE_CANCELLED if interrupted["requested"] else exit_code
     except (KeyboardInterrupt, asyncio.CancelledError):
