@@ -68,6 +68,13 @@ class Terminal:
     def bold(self, text: str) -> str:
         return self.paint(text, "1")
 
+    def check_name(self, text: str) -> str:
+        return self.paint(text, "1;36")
+
+    def condition_title(self, title: str) -> str:
+        name, separator, detail = title.partition(" · ")
+        return self.check_name(name) + separator + detail
+
     def status(self, text: str, status: str) -> str:
         return self.paint(text, {states.CHECK_PASS: "32", states.CHECK_FAIL: "31"}.get(status, "33"))
 
@@ -146,7 +153,8 @@ def pack(packed: Packed, width: int, indent: str) -> list[str]:
 
 
 def aligned_rows(term: Terminal, pairs: Sequence[tuple[str, str | Packed]], *, indent: int = 2, gap: int = 3,
-                 whole: bool = False, notes: Sequence[Sequence[Hint]] = ()) -> list[str]:
+                 whole: bool = False, notes: Sequence[Sequence[Hint]] = (),
+                 value_styles: Mapping[str, Callable[[str], str]] | None = None) -> list[str]:
     """Label/value rows. With ``whole`` a value (a path or command) is never wrapped or moved below its label.
 
     ``notes[i]`` are hint texts wrapped under row ``i``'s value, indented two further columns."""
@@ -160,6 +168,8 @@ def aligned_rows(term: Terminal, pairs: Sequence[tuple[str, str | Packed]], *, i
             body = pack(value, term.width, value_indent)
         else:
             body = [value_indent + value] if whole else wrap(value, term.width, value_indent)
+        if value_styles and label in value_styles:
+            body = [value_indent + value_styles[label](line[len(value_indent):]) for line in body]
         if crowded:
             lines += [" " * indent + label, *body]
         else:
@@ -205,11 +215,11 @@ def _checks_block(term: Terminal, summary: RunSummary, target: str) -> list[str]
         finding = (check.finding if check.status in {states.CHECK_PASS, states.CHECK_FAIL}
                    else f"{check_status_label(check.status)} · {check.finding}")
         if column > term.width // 2:
-            lines.append(f"  {glyph} {check.name}")
+            lines.append(f"  {glyph} {term.check_name(check.name)}")
             lines.extend(wrap(finding, term.width, "    "))
         else:
             body = wrap(finding, term.width, " " * column)
-            lines.append(f"  {glyph} {pad(check.name, name_width)}   " + body[0][column:])
+            lines.append(f"  {glyph} {term.check_name(pad(check.name, name_width))}   " + body[0][column:])
             lines.extend(body[1:])
     return section(term, checks_title(summary, target), lines)
 
@@ -400,7 +410,7 @@ class ProgressLines:
         if self.held:
             target, title, seconds = self.held
             self.held = None
-            self._line(seconds, self._where(target) + title)
+            self._line(seconds, self._where(target) + self.console.term.condition_title(title))
 
     def close(self) -> None:
         """Print a held-back stage line; call when the run is over, however it ended."""
@@ -426,7 +436,7 @@ class ProgressLines:
             if kind == "scenario_started":
                 self.held = (target, title, seconds)
             else:
-                self._line(seconds, self._where(target) + title)
+                self._line(seconds, self._where(target) + self.console.term.condition_title(title))
             return
         if target in self.stage and now - self.last[target] >= HEARTBEAT_SECONDS:
             parts = [f"{self._where(target)}still running"]
@@ -461,4 +471,4 @@ def run_header_lines(config, term: Terminal) -> list[str]:
          + (" (checks override some values)" if overrides else ""))]
     if overrides:
         pairs.append(("Timeouts", " · ".join(overrides) + " (saved requests may override these)"))
-    return [title, *aligned_rows(term, pairs), "  Ctrl-C stops the run and saves a partial report."]
+    return [title, *aligned_rows(term, pairs, value_styles={"Checks": term.check_name}), "  Ctrl-C stops the run and saves a partial report."]

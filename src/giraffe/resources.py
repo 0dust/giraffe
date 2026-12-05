@@ -13,6 +13,34 @@ from typing import Callable
 SAMPLING = "about once per second; short spikes between samples can be missed"
 
 
+class _ProcessMemoryCounters(ctypes.Structure):
+    """Windows PROCESS_MEMORY_COUNTERS from psapi.h. Working sets are in bytes."""
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def _windows_memory_counters() -> _ProcessMemoryCounters | None:
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    query = kernel.K32GetProcessMemoryInfo
+    query.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessMemoryCounters), ctypes.c_uint32]
+    counters = _ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    if query(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        return counters
+    return None
+
+
 def current_rss_bytes() -> int | None:
     try:
         if sys.platform.startswith("linux"):
@@ -35,6 +63,9 @@ def current_rss_bytes() -> int | None:
             if library.task_info(library.mach_task_self(), 20, ctypes.byref(info), ctypes.byref(count)):
                 return None
             value = info.resident_size
+        elif sys.platform == "win32":
+            counters = _windows_memory_counters()
+            value = counters.WorkingSetSize if counters else 0
         else:
             return None
         return int(value) if value > 0 else None
@@ -44,9 +75,14 @@ def current_rss_bytes() -> int | None:
 
 def peak_rss_bytes() -> int | None:
     try:
-        import resource
+        if sys.platform == "win32":
+            counters = _windows_memory_counters()
+            if counters and counters.PeakWorkingSetSize:
+                return counters.PeakWorkingSetSize
+            return None
         if sys.platform not in {"linux", "darwin"}:
             return None
+        import resource
         value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         value *= 1 if sys.platform == "darwin" else 1024
         return int(value) if value > 0 else None

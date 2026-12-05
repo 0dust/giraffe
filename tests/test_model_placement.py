@@ -703,3 +703,220 @@ def test_every_discovery_engine_has_exactly_one_placement_outcome():
     for engine in engines:
         if engine != "none":
             assert (engine in deployment.PLACEMENT_RUNTIMES) != (engine in deployment._PLACEMENT_UNREPORTED), engine
+
+
+def _stop_during_collection(monkeypatch, release_after=None, *, targets=("local",), finished=(), discovery="llamacpp"):
+    """Set Stop 0.1 s into run-level collection while reads are pending; ``finished`` targets answer at once."""
+    from giraffe import runner
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+    stop, seen = asyncio.Event(), {}
+    real_collect = runner._collect_placement
+
+    async def collect(run, *args):
+        async def stopper():
+            await asyncio.sleep(.1)
+            stop.set()
+            seen["stop_at"] = asyncio.get_running_loop().time()
+        helper = asyncio.create_task(stopper())
+        await real_collect(run, *args)
+        await helper
+    monkeypatch.setattr(runner, "_collect_placement", collect)
+
+    async def respond(request):
+        if request.url.path != "/models":
+            return httpx.Response(404, json={})
+        if request.url.netloc not in seen["finished_hosts"]:
+            await stop.wait()
+            await asyncio.sleep(3600 if release_after is None else release_after)
+        return httpx.Response(200, json=llamacpp([device("device", "CUDA0", 10)], model_id="fake-model"))
+    monkeypatch.setattr("giraffe.deployment._discovery_client",
+                        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+
+    async def scenario():
+        endpoints = [SimEndpoint() for _ in targets]
+        for endpoint in endpoints:
+            endpoint.__enter__()
+        try:
+            seen["finished_hosts"] = {httpx.URL(e.url).netloc for name, e in zip(targets, endpoints) if name in finished}
+            cfg = RunConfig.model_validate({
+                "targets": [{"name": name, "url": e.url, "model": "fake-model", "deployment": {"discovery": discovery}}
+                            for name, e in zip(targets, endpoints)],
+                "checks": ["correctness"], "stream": False, "max_duration_seconds": 15,
+                "metrics_timeout_seconds": 1.25, "context_limit": 2048, "max_output_tokens": 128})
+            report = await runner.run_suite(cfg, stop_event=stop)
+            seen["after_stop"] = asyncio.get_running_loop().time() - seen["stop_at"]
+            seen["pending"] = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+            return report, [len(e.requests) for e in endpoints]
+        finally:
+            for endpoint in endpoints:
+                endpoint.__exit__(None, None, None)
+    report, counts = run_virtual(monkeypatch, scenario())
+    return report, counts, seen
+
+
+STOPPED = "Run stopped before placement could be observed."
+
+
+def _outcome(report):
+    return (report.observations.get("stop_cause"), str(report.overall), report.abort_reason,
+            {c.id: c.status for c in report.checks})
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("release_after", [None, .25])
+def test_stop_during_placement_collection_cancels_the_pending_read(monkeypatch, release_after):
+    control, control_counts, _ = _stop_during_collection(monkeypatch, discovery="none")
+    report, counts, seen = _stop_during_collection(monkeypatch, release_after)
+    assert counts == control_counts == [6] and _status(report) == "pass"
+    assert _outcome(report) == _outcome(control)
+    assert _placement(report)["state"] == "unavailable" and _placement(report)["reason"] == STOPPED
+    assert seen["after_stop"] < .2 and seen["pending"] == []
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_stop_during_collection_keeps_reads_that_finished_first(monkeypatch):
+    names = ("one", "two", "three")
+    control, _, _ = _stop_during_collection(monkeypatch, targets=names, discovery="none")
+    report, counts, seen = _stop_during_collection(monkeypatch, targets=names, finished=("one",))
+    places = {name: report.observations["targets"][name]["deployment"]["model_placement"] for name in names}
+    assert counts == [6, 6, 6] and _outcome(report) == _outcome(control)
+    assert places["one"]["state"] == "observed"
+    assert places["two"]["reason"] == places["three"]["reason"] == STOPPED
+    assert seen["after_stop"] < .2 and seen["pending"] == []
+
+
+def _instant_inventory(monkeypatch):
+    async def respond(request):
+        return httpx.Response(200, json=llamacpp([device("device", "CUDA0", 10)], model_id="fake-model"))
+    monkeypatch.setattr("giraffe.deployment._discovery_client",
+                        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+
+
+def _cfg(url, discovery, **extra):
+    return RunConfig.model_validate({
+        "targets": [{"name": "local", "url": url, "model": "fake-model", "deployment": {"discovery": discovery}}],
+        "checks": ["correctness"], "stream": False, "context_limit": 2048, "max_output_tokens": 128,
+        "max_duration_seconds": 15, "metrics_timeout_seconds": 1.25, **extra})
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("discovery", ["llamacpp", "none"])
+def test_stop_after_inference_never_changes_the_outcome(monkeypatch, discovery):
+    from giraffe import resources, runner
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+    _instant_inventory(monkeypatch)
+    stop = asyncio.Event()
+    real_set_phase = resources.PhaseSampler.set_phase
+
+    def set_phase(self, phase):
+        real_set_phase(self, phase)
+        if phase == "scoring":
+            stop.set()
+    monkeypatch.setattr(resources.PhaseSampler, "set_phase", set_phase)
+
+    async def scenario():
+        with SimEndpoint() as endpoint:
+            return await runner.run_suite(_cfg(endpoint.url, discovery), stop_event=stop)
+    report = run_virtual(monkeypatch, scenario())
+    assert stop.is_set() and _status(report) == "pass" and report.observations.get("stop_cause") is None
+    if discovery == "none":
+        assert _placement(report)["reason"] == "Runtime discovery is not enabled."
+    else:
+        assert _placement(report)["state"] == "observed"
+
+
+def _interrupt_mid_inference(monkeypatch, outer_cancel):
+    from giraffe import runner
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+    _instant_inventory(monkeypatch)
+
+    async def scenario():
+        stop = asyncio.Event()
+        with SimEndpoint(first_token_delay=0.2) as endpoint:
+            cfg = _cfg(endpoint.url, "llamacpp", samples=30, concurrency=1, limits={"min_samples": 2})
+            task = asyncio.create_task(runner.run_suite(cfg, stop_event=stop))
+            while len(endpoint.requests) < 4:
+                await asyncio.sleep(.01)
+            task.cancel() if outer_cancel else stop.set()
+            try:
+                return await task
+            except asyncio.CancelledError as exc:
+                return exc.giraffe_report
+    return run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("outer_cancel", [False, True])
+def test_interrupt_during_inference_keeps_a_finished_read(monkeypatch, outer_cancel):
+    report = _interrupt_mid_inference(monkeypatch, outer_cancel)
+    assert _placement(report)["state"] == "observed"
+
+
+class _CancelSuiteWhenWaitIsCancelled(asyncio.Event):
+    """An outer cancellation landing while collection tears down its Stop helper."""
+    suite = None
+
+    async def wait(self):
+        try:
+            await super().wait()
+        except asyncio.CancelledError:
+            if self.suite is not None and not self.suite.done():
+                self.suite.cancel()
+                self.suite = None
+            raise
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("discovery", ["none", "llamacpp"])
+def test_cancel_during_collection_teardown_still_returns_a_report(monkeypatch, discovery):
+    from giraffe import runner
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+    _instant_inventory(monkeypatch)
+
+    async def scenario():
+        with SimEndpoint() as endpoint:
+            stop = _CancelSuiteWhenWaitIsCancelled()
+            task = asyncio.create_task(runner.run_suite(_cfg(endpoint.url, discovery), stop_event=stop))
+            stop.suite = task
+            try:
+                return await task
+            except asyncio.CancelledError as exc:
+                return getattr(exc, "giraffe_report", None)
+    assert run_virtual(monkeypatch, scenario()) is not None
+
+
+def _held_inventory_run(monkeypatch, discovery, **extra):
+    from giraffe import runner
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    async def respond(request):
+        if request.url.path != "/models":
+            return httpx.Response(404, json={})
+        await asyncio.sleep(3600)
+    monkeypatch.setattr("giraffe.deployment._discovery_client",
+                        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+
+    async def scenario():
+        with SimEndpoint() as endpoint:
+            return await runner.run_suite(_cfg(endpoint.url, discovery, **extra))
+    return run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_deadline_cutting_a_pending_read_saves_the_stopped_reason(monkeypatch):
+    budget = {"max_duration_seconds": 1, "metrics_timeout_seconds": 5}
+    control = _held_inventory_run(monkeypatch, "none", **budget)
+    report = _held_inventory_run(monkeypatch, "llamacpp", **budget)
+    assert _placement(report)["reason"] == STOPPED
+    assert _outcome(report) == _outcome(control)
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_metrics_timeout_before_the_deadline_keeps_the_generic_reason(monkeypatch):
+    report = _held_inventory_run(monkeypatch, "llamacpp", max_duration_seconds=15, metrics_timeout_seconds=.5)
+    assert _placement(report)["reason"] == "Runtime placement inventory unavailable or invalid."

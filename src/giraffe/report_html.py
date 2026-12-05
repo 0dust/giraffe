@@ -31,9 +31,7 @@ import json
 import logging
 import os
 import re
-import resource
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -43,8 +41,9 @@ from pathlib import Path
 from typing import Callable
 
 from giraffe import states
+from giraffe.resources import peak_rss_bytes
 from giraffe.storage import (NotRegularFileError, format_size, fsync_directory, open_run_file, read_run_metadata,
-                             run_folder_lock, run_lock, update_metadata)
+                             is_link, replace_run_file, run_folder_lock, run_lock, update_metadata)
 
 logger = logging.getLogger(__name__)
 
@@ -90,14 +89,6 @@ def _open_regular(path: Path):
         raise
 
 
-def _is_symlink(path: Path) -> bool:
-    """Whether the destination itself is a symbolic link, dangling or not (lstat; never follows it)."""
-    try:
-        return stat.S_ISLNK(os.lstat(path).st_mode)
-    except OSError:
-        return False
-
-
 def html_run_id(path: Path) -> str | None:
     """The run id a Giraffe HTML report was rendered from; ``None`` when ``path`` is not one (a symbolic link
     never is one, whatever it points to)."""
@@ -130,7 +121,7 @@ def html_write_refusal(destination: Path, source: Path, run_id: str | None, *, d
     A destination is judged by what it is (lstat), never by what it points to: a symbolic link there, dangling
     or not, is refused before anything else is looked at, and is never replaced.
     """
-    if _is_symlink(destination):
+    if is_link(destination):
         return f"{destination} is a symbolic link, not a Giraffe HTML report"
     if destination.resolve() == source.resolve() or (
             destination.exists() and source.exists() and os.path.samefile(destination, source)):
@@ -148,7 +139,7 @@ def html_write_refusal(destination: Path, source: Path, run_id: str | None, *, d
 def remove_giraffe_page(page: Path) -> None:
     """Remove `page` only when it is Giraffe HTML (never a symlink, nor any other file); logs a failure."""
     try:
-        if _is_symlink(page) or html_run_id(page) is None:
+        if is_link(page) or html_run_id(page) is None:
             return
         page.unlink(missing_ok=True)
     except OSError:
@@ -164,7 +155,7 @@ def output_collision(outputs: dict[str, Path | None], inputs: dict[str, Path | N
 
     items = [(label, path) for label, path in outputs.items() if path is not None]
     for label, path in items:
-        if _is_symlink(path):
+        if is_link(path):
             return (f"{label} {path} is a symbolic link; pass a different "
                     f"{'--output' if label == 'HTML' else 'path'}.")
     for label, path in items:
@@ -270,7 +261,8 @@ def render_file(report_path: Path, temporary: Path) -> dict:
 
     directory = report_path.parent
     try:
-        data = report_path.read_bytes()  # The render needs the whole report; its hash is of these bytes.
+        with os.fdopen(open_run_file(report_path, follow_symlinks=True), "rb") as stream:
+            data = stream.read()  # Hash the exact bytes being rendered.
     except (FileNotFoundError, NotADirectoryError):
         return {"sha256": None}
     digest = hashlib.sha256(data).hexdigest()
@@ -285,7 +277,7 @@ def render_file(report_path: Path, temporary: Path) -> dict:
         stream.flush()
         os.fsync(stream.fileno())
     return {"sha256": digest, "size": len(encoded), "run_id": report.run_id,
-            "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
+            "peak_rss_bytes": peak_rss_bytes()}
 
 
 class RenderFailed(Exception):
@@ -344,7 +336,11 @@ class ChildRenders:
         with self._guard:
             if self.stopped:
                 raise HTMLInterrupted(SERVER_STOPPED)
-            process = subprocess.Popen(arguments, start_new_session=True, **options)
+            if os.name == "nt":
+                options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                options["start_new_session"] = True
+            process = subprocess.Popen(arguments, **options)
             self._processes.add(process)
             return process
 
@@ -554,7 +550,7 @@ class RenderedPage:
                     warning = html_warning(SKIPPED, directory=directory, detail=(rendered["size"], self.max_run_storage))
                     return HTMLResult(SKIPPED, warning=warning, peak_rss_bytes=peak, detail=warning)
                 try:
-                    temporary.replace(output)
+                    replace_run_file(temporary, output)
                     fsync_directory(output.parent)
                 except OSError as error:
                     if self.in_folder and isinstance(error, (FileNotFoundError, NotADirectoryError)):
