@@ -603,7 +603,7 @@ def _main(argv: list[str] | None = None) -> int:
             return exit_code
         if args.command == "init":
             from giraffe.init_config import write_config
-            write_config(args.output, engine=args.engine, url=args.url, force=args.force)
+            write_config(args.output, engine=args.engine, url=args.url, model=args.model, force=args.force)
             print(f"Configuration: {args.output}")
             return 0
         if args.command == "sglang-traces":

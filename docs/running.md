@@ -116,6 +116,9 @@ giraffe preview --config giraffe.yaml
 giraffe run --config giraffe.yaml
 ```
 
+With `--url`, `init` fills in the model when the server lists exactly one; when it
+lists several, `init` prints their IDs. Pass `--model ID` to write a specific one.
+
 Validate and preview send no test traffic. Preview shows effective settings,
 request estimates and limit warnings.
 
