@@ -193,8 +193,8 @@ async def test_llamacpp_router_matches_id_then_aliases(monkeypatch, rows, state,
 
 
 GIB = 1 << 30
-SGLANG_SCOPE = ("configured endpoint; per data-parallel rank, measured on each rank's first tensor-parallel device; "
-                "other replicas unverified")
+SGLANG_SCOPE = ("configured endpoint; one reading per data-parallel rank in reply order, ranks not identified, "
+                "each measured on that rank's first tensor-parallel device; other replicas unverified")
 
 
 def sglang(*usages, device="cuda", model="tiny"):
@@ -212,18 +212,59 @@ async def test_sglang_reports_memory_only(monkeypatch, device, location):
         "state": "partial", "placement": None, "gpu_share": None, "share_basis": None, "runtime": "sglang",
         "model": "tiny", "source": "sglang /get_server_info", "scope": SGLANG_SCOPE,
         "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
-        "memory": [{"measure": "weight_load_delta", "device": f"{device} DP0", "location": location, "bytes": 3 * GIB // 2},
-                   {"measure": "kv_cache_pool", "device": f"{device} DP0", "location": location, "bytes": 9 * GIB // 4}]}
+        "memory": [{"measure": "weight_load_delta", "device": device, "location": location, "bytes": 3 * GIB // 2},
+                   {"measure": "kv_cache_pool", "device": device, "location": location, "bytes": 9 * GIB // 4}]}
     assert record["collected_at"]
     assert "/home/private" not in json.dumps(record) and "model_path" not in json.dumps(record)
 
 
 @REALTIME
-async def test_sglang_records_each_data_parallel_rank(monkeypatch):
-    record, _ = await observe(monkeypatch, sglang((1, 2), (0.001, 0)), "sglang")
+async def test_sglang_records_each_data_parallel_rank_without_inventing_ranks(monkeypatch):
+    record, _ = await observe(monkeypatch, sglang((1, 2), (0.001, 3)), "sglang")
     assert [(row["measure"], row["device"], row["bytes"]) for row in record["memory"]] == [
-        ("weight_load_delta", "cuda DP0", GIB), ("kv_cache_pool", "cuda DP0", 2 * GIB),
-        ("weight_load_delta", "cuda DP1", round(0.001 * GIB)), ("kv_cache_pool", "cuda DP1", 0)]
+        ("weight_load_delta", "cuda", GIB), ("kv_cache_pool", "cuda", 2 * GIB),
+        ("weight_load_delta", "cuda", round(0.001 * GIB)), ("kv_cache_pool", "cuda", 3 * GIB)]
+
+
+@REALTIME
+@pytest.mark.parametrize("weight", [0, -0.5])
+async def test_sglang_omits_non_positive_readings(monkeypatch, weight):
+    payload = {"served_model_name": "tiny", "device": "cpu",
+               "internal_states": [{"memory_usage": {"weight": weight, "kvcache": 2}}]}
+    record, _ = await observe(monkeypatch, payload, "sglang")
+    assert record["state"] == "partial"
+    assert record["memory"] == [{"measure": "kv_cache_pool", "device": "cpu", "location": "cpu", "bytes": 2 * GIB}]
+
+
+@REALTIME
+async def test_sglang_with_no_positive_readings_is_unavailable(monkeypatch):
+    record, _ = await observe(monkeypatch, sglang((0, 0), (-1, 0)), "sglang")
+    assert (record["state"], record["memory"]) == ("unavailable", [])
+    assert record["reason"] == "Runtime reported no usable memory readings for the model."
+
+
+def _padded_sglang(ranks, pad):
+    payload = sglang(*[(1, 2)] * ranks)
+    for state in payload["internal_states"]:
+        state.update({f"server_arg_{i}": "x" * 100 for i in range(pad // 100)})
+    return payload
+
+
+@REALTIME
+async def test_sglang_placement_reads_beyond_the_discovery_bound(monkeypatch):
+    payload = _padded_sglang(8, 10_000)
+    assert 64 * 1024 < len(json.dumps(payload)) < 1 << 20
+    record, _ = await observe(monkeypatch, payload, "sglang")
+    assert record["state"] == "partial" and len(record["memory"]) == 16
+
+
+@REALTIME
+async def test_oversized_placement_response_is_unavailable(monkeypatch):
+    payload = _padded_sglang(8, 140_000)
+    assert len(json.dumps(payload)) > 1 << 20
+    record, _ = await observe(monkeypatch, payload, "sglang")
+    assert (record["state"], record["memory"]) == ("unavailable", [])
+    assert record["reason"] == "Runtime placement response exceeds 1 MiB."
 
 
 def _without(payload, key):
@@ -243,9 +284,9 @@ INVALID_VALUES = "Runtime reported invalid placement values."
     (sglang() | {"internal_states": [{"memory_usage": [1, 2]}]}, INVALID_VALUES),
     (sglang() | {"internal_states": ["x"]}, INVALID_VALUES),
     (sglang((True, 1)), INVALID_VALUES),
-    (sglang((-1, 1)), INVALID_VALUES),
+    (sglang((1, None)), INVALID_VALUES),
     (sglang(("1", 1)), INVALID_VALUES),
-    (sglang((0, 1), (0, 2)), INVALID_VALUES),
+    (sglang() | {"internal_states": [{"memory_usage": {"weight": 1}}]}, INVALID_VALUES),
     (_without(sglang(), "device"), INVALID_VALUES),
 ], ids=range(12))
 async def test_sglang_unusable_server_info_is_unavailable(monkeypatch, payload, reason):
@@ -359,19 +400,46 @@ def test_placement_comparison_never_mixes_sources_or_invents_changes():
 
 
 def test_placement_comparison_compares_memory_only_readings():
-    rows = [{"measure": "weight_load_delta", "device": "cuda DP0", "bytes": 100},
-            {"measure": "kv_cache_pool", "device": "cuda DP0", "bytes": 50}]
+    rows = [{"measure": "weight_load_delta", "device": "cuda", "bytes": 100},
+            {"measure": "kv_cache_pool", "device": "cuda", "bytes": 50}]
     partial = record(state="partial", source="sglang /get_server_info", runtime="sglang", memory=rows)
     grown = record(state="partial", source="sglang /get_server_info", runtime="sglang",
                    memory=[rows[0], {**rows[1], "bytes": 80}])
     value = placement_comparison(grown, partial)
     assert value["changed"] is None and value["memory_note"] is None
     assert value["memory"] == [
-        {"measure": "weight_load_delta", "device": "cuda DP0", "baseline": 100, "current": 100, "difference": 0},
-        {"measure": "kv_cache_pool", "device": "cuda DP0", "baseline": 50, "current": 80, "difference": 30}]
+        {"measure": "weight_load_delta", "device": "cuda", "baseline": 100, "current": 100, "difference": 0},
+        {"measure": "kv_cache_pool", "device": "cuda", "baseline": 50, "current": 80, "difference": 30}]
     mixed = placement_comparison(partial, record())
     assert mixed["changed"] is None and mixed["memory"] == []
     assert mixed["memory_note"] == "Memory values come from different sources and are not compared."
+
+
+def _sglang_rows(*usages):
+    return [{"measure": measure, "device": "cuda", "bytes": value * GIB}
+            for weight, kv in usages for measure, value in (("weight_load_delta", weight), ("kv_cache_pool", kv))]
+
+
+def test_placement_comparison_skips_readings_without_worker_identity():
+    def partial(*usages):
+        return record(state="partial", source="sglang /get_server_info", runtime="sglang", memory=_sglang_rows(*usages))
+    value = placement_comparison(partial((5, 2), (3, 1)), partial((3, 1), (5, 2)))
+    assert value["memory"] == []
+    assert value["memory_note"] == "Memory readings without a worker identity are not compared."
+    single = placement_comparison(partial((5, 2)), partial((3, 1)))
+    assert single["memory_note"] is None
+    assert [row["difference"] for row in single["memory"]] == [2 * GIB, GIB]
+
+
+def test_placement_comparison_with_unique_devices_is_unchanged():
+    baseline = record(memory=[{"measure": "weights", "device": "CUDA0", "bytes": 100},
+                              {"measure": "weights", "device": "CUDA1", "bytes": 20}], source="llamacpp /models")
+    current = record(memory=[{"measure": "weights", "device": "CUDA1", "bytes": 30},
+                             {"measure": "weights", "device": "CUDA0", "bytes": 90}], source="llamacpp /models")
+    value = placement_comparison(current, baseline)
+    assert value["memory_note"] is None
+    assert value["memory"] == [{"measure": "weights", "device": "CUDA1", "baseline": 20, "current": 30, "difference": 10},
+                               {"measure": "weights", "device": "CUDA0", "baseline": 100, "current": 90, "difference": -10}]
 
 
 def test_placement_never_changes_the_comparison_outcome():

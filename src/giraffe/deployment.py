@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import logging
 import hashlib
 import json
@@ -25,7 +26,7 @@ from .launch_settings import (
 )
 
 from .caps import (
-    MAX_DEPLOYMENT_BODY_BYTES, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_LAUNCH_ARGUMENTS,
+    MAX_DEPLOYMENT_BODY_BYTES, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLACEMENT_BODY_BYTES, MAX_LAUNCH_ARGUMENTS,
     MAX_REPORT_SANITIZE_DEPTH, MAX_SANITIZE_DEPTH, MAX_SANITIZE_ITEMS,
     MAX_SANITIZE_KEYS, MAX_SANITIZE_KEY_CHARS, MAX_SANITIZE_STRING_CHARS,
 )
@@ -318,14 +319,18 @@ def _fact(value, source, scope, stamp, status=None):
     }
 
 
-async def _read(client, url, *, body=None):
+class _ResponseTooLarge(ValueError):
+    """A discovery response body exceeded its byte bound."""
+
+
+async def _read(client, url, *, body=None, limit=MAX_DEPLOYMENT_BODY_BYTES):
     async with client.stream("POST" if body is not None else "GET", url, json=body) as response:
         response.raise_for_status()
         data = bytearray()
         async with aclosing(response.aiter_bytes()) as chunks:
             async for chunk in chunks:
-                if len(data) + len(chunk) > MAX_DEPLOYMENT_BODY_BYTES:
-                    raise ValueError("discovery response exceeds 64 KiB")
+                if len(data) + len(chunk) > limit:
+                    raise _ResponseTooLarge(f"discovery response exceeds {limit // 1024} KiB")
                 data.extend(chunk)
     return json.loads(data)
 
@@ -543,7 +548,7 @@ class _RunStopped(Exception):
     """The run stopped or its deadline passed before a runtime route could be read."""
 
 
-async def _read_runtime_route(target, config, route, *, deadline=None, stop=None):
+async def _read_runtime_route(target, config, route, *, deadline=None, stop=None, limit=MAX_DEPLOYMENT_BODY_BYTES):
     """GET one route on the target's origin within the run budget; no inference request."""
     from .client import _headers
 
@@ -558,7 +563,7 @@ async def _read_runtime_route(target, config, route, *, deadline=None, stop=None
         client = await asyncio.to_thread(_discovery_client, config, remaining)
         async with client:
             client.headers.update(_headers(target))
-            return await _read(client, url)
+            return await _read(client, url, limit=limit)
 
 
 async def model_residency(target, config, *, deadline=None, stop=None):
@@ -705,7 +710,10 @@ _GIB = 1 << 30  # SGLang memory_usage is in GiB (get_available_gpu_memory divide
 
 
 def _gib_amount(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+_SGLANG_MEASURES = (("weight", "weight_load_delta"), ("kvcache", "kv_cache_pool"))
 
 
 def _sglang_placement(payload, target):
@@ -718,17 +726,20 @@ def _sglang_placement(payload, target):
     if not isinstance(device, str) or not isinstance(states, list) or not states:
         raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
     usages = [state.get("memory_usage") if isinstance(state, dict) else None for state in states]
-    if any(not isinstance(usage, dict) or not _gib_amount(usage.get("weight")) or not _gib_amount(usage.get("kvcache"))
-           for usage in usages) or all(usage["weight"] == 0 for usage in usages):
+    if any(not isinstance(usage, dict) or not all(_gib_amount(usage.get(key)) for key, _ in _SGLANG_MEASURES)
+           for usage in usages):
         raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
     location = "cpu" if device == "cpu" else "gpu" if device in _SGLANG_GPU_DEVICES else None
     label = sanitize(device)
-    rows = [{"measure": measure, "device": f"{label} DP{rank}", "location": location, "bytes": round(usage[key] * _GIB)}
-            for rank, usage in enumerate(usages)
-            for key, measure in (("weight", "weight_load_delta"), ("kvcache", "kv_cache_pool"))]
+    # Entries arrive in reply order without a rank, so rows carry the device only. A weight
+    # delta can be <= 0 where free memory is system-wide; non-positive readings are not usable.
+    rows = [{"measure": measure, "device": label, "location": location, "bytes": round(usage[key] * _GIB)}
+            for usage in usages for key, measure in _SGLANG_MEASURES if usage[key] > 0]
+    if not rows:
+        raise _PlacementUnavailable("Runtime reported no usable memory readings for the model.")
     return {"state": "partial", "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
-            "scope": "configured endpoint; per data-parallel rank, measured on each rank's first tensor-parallel device; "
-                     "other replicas unverified",
+            "scope": "configured endpoint; one reading per data-parallel rank in reply order, ranks not identified, "
+                     "each measured on that rank's first tensor-parallel device; other replicas unverified",
             "model": sanitize(payload["served_model_name"]), "memory": rows}
 
 
@@ -746,7 +757,8 @@ async def model_placement(target, config, *, deadline=None, stop=None):
     result = unknown_placement(target, _PLACEMENT_INVALID_INVENTORY)
     result["source"] = f"{discovery} {route}"
     try:
-        payload = await _read_runtime_route(target, config, route, deadline=deadline, stop=stop)
+        payload = await _read_runtime_route(target, config, route, deadline=deadline, stop=stop,
+                                            limit=MAX_PLACEMENT_BODY_BYTES)
         result["collected_at"] = now()
         try:
             parsed = _PLACEMENT_PARSERS[discovery](payload, target)
@@ -757,6 +769,8 @@ async def model_placement(target, config, *, deadline=None, stop=None):
         result.update(source=None, reason="Run stopped before placement could be observed.")
     except _PlacementUnavailable as error:
         result["reason"] = str(error)
+    except _ResponseTooLarge:
+        result["reason"] = f"Runtime placement response exceeds {MAX_PLACEMENT_BODY_BYTES >> 20} MiB."
     except (httpx.TimeoutException, TimeoutError):
         if deadline is not None and clock.monotonic() >= deadline:
             result.update(source=None, reason="Run stopped before placement could be observed.")
@@ -1168,12 +1182,21 @@ def placement_comparison(current, baseline):
     measured = bool(current and baseline and {current.get("state"), baseline.get("state")} <= {"observed", "partial"})
     memory, note = [], None
     if measured and current.get("source") == baseline.get("source"):
-        old = {(row.get("measure"), row.get("device")): row.get("bytes") for row in baseline.get("memory") or []}
-        for row in current.get("memory") or []:
+        def readings(record):
+            rows = record.get("memory") or []
+            return rows, Counter((row.get("measure"), row.get("device")) for row in rows)
+        old_rows, old_counts = readings(baseline)
+        new_rows, new_counts = readings(current)
+        # A repeated (measure, device) key has no worker identity: pairing by position would invent differences.
+        old = {key: row.get("bytes") for row in old_rows
+               if old_counts[key := (row.get("measure"), row.get("device"))] == 1}
+        for row in new_rows:
             key = (row.get("measure"), row.get("device"))
-            if key in old:
+            if new_counts[key] == 1 and key in old:
                 memory.append({"measure": key[0], "device": key[1], "baseline": old[key],
                                "current": row.get("bytes"), "difference": row.get("bytes") - old[key]})
+        if any(count > 1 for count in (*old_counts.values(), *new_counts.values())):
+            note = "Memory readings without a worker identity are not compared."
     elif measured:
         note = "Memory values come from different sources and are not compared."
     return {"baseline": baseline, "current": current,

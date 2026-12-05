@@ -1284,8 +1284,10 @@ finished, so it never shortens any check or target and never extends the run.
 - `deployment.discovery: sglang` reads `GET /get_server_info`: `served_model_name`
   must equal the tested model, `device` labels each row, and each `internal_states`
   entry's `memory_usage.weight` and `kvcache` (GiB, rounded to 3 decimals) are saved
-  as bytes. There is one entry per data-parallel rank, measured on that rank's first
-  tensor-parallel GPU, not a total across GPUs. `weight` is the drop in free device
+  as bytes; non-positive readings are omitted. There is one entry per data-parallel
+  rank, measured on that rank's first tensor-parallel GPU, not a total across GPUs.
+  Readings from several ranks are kept but not compared, because SGLang does not
+  identify which rank sent each. `weight` is the drop in free device
   memory while weights loaded, not an exact weight size. Placement shows as
   "Memory only": no CPU/GPU split is inferred. Server arguments and paths are never saved.
 
@@ -1299,7 +1301,7 @@ successful inference request also leave placement unavailable with a short reaso
 placement is not shown.
 A baseline comparison shows both runs' placement and, for observed and memory-only
 readings, memory differences only for values with the same source, measure and
-device. Placement never changes a check status, verdict, comparability or outcome;
+device; readings that repeat a measure and device have no worker identity and are not compared. Placement never changes a check status, verdict, comparability or outcome;
 issue #13 tracks asserting an expected placement.
 
 
