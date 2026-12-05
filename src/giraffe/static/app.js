@@ -528,9 +528,9 @@ async function pollOwedList(version,{generation=state.pollGeneration}={}) {
   connectionError();applyPollMode(3000);
 }
 async function readOwedListBeside() {
-  const owed=state.listOwed;if(state.listRead||Date.now()<state.listRetryAt)return;
+  const owed=state.listOwed,active=state.active;if(state.listRead||Date.now()<state.listRetryAt)return;
   state.listRead=true;
-  try{const data=await refreshRuns({current:()=>!state.accessExpired&&pageVisible()&&state.listOwed===owed});if(data&&state.listOwed===owed)state.listOwed=null;}
+  try{const data=await refreshRuns({current:()=>!state.accessExpired&&pageVisible()&&state.listOwed===owed&&state.active===active});if(data&&state.listOwed===owed)state.listOwed=null;}
   catch{state.listRetryAt=Date.now()+3000;}
   finally{state.listRead=false;}
 }

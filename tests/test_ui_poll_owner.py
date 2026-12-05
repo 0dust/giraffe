@@ -526,3 +526,42 @@ def test_owed_runs_list_does_not_block_live_events(list_mode):
   void old;
 })()
 """.replace("MODE", repr(list_mode)))
+
+
+@pytest.mark.parametrize("release", ["before", "during"])
+def test_beside_list_read_cannot_drop_a_newer_active_run(release):
+    run_poll_script(r"""
+(async()=>{
+  state.detail={id:'old',state:'completed',seq:9,config:state.config};
+  location.hash='#runs/old';state.reportRouteActive=true;setActive('live');
+  state.runs=[{id:'live',state:'running'}];
+  let listCalls=0,held=null;const originalFetch=fetch;
+  fetch=(path,options)=>{
+    if(path!=='/api/runs')return originalFetch(path,options);
+    listCalls++;reads.push(path);
+    if(listCalls===1)return Promise.reject(new Error('offline'));
+    if(listCalls===2)return new Promise(resolve=>{held=resolve;});
+    return Promise.resolve(response(runList));
+  };
+  const old=pollRunStatus(state.routeVersion);await flush();
+  events[0].deliver({seq:4,state:'completed',events:[],records:[],checks:[]});await old;await flush();
+  assert.equal(state.active,null);assert(state.listOwed);
+  location.hash='#new';applyPollMode();await flush();
+  assert(held,'the beside list read is held');
+  state.detail={id:'b',state:'running',seq:1,config:state.config};
+  location.hash='#runs/b';state.reportRouteActive=true;setActive('b');state.routeVersion++;applyPollMode();await flush();
+  state.detail={id:'old',state:'completed',seq:9,config:state.config};
+  location.hash='#runs/old';state.routeVersion++;applyPollMode();await flush();
+  const stale=response({runs:[{id:'live',state:'completed'}],active_run_id:null});
+  runList={runs:[{id:'live',state:'completed'},{id:'b',state:'running'}],active_run_id:'b'};
+  if(RELEASE==='before'){held(stale);await flush();await fire();}
+  else{await fire();held(stale);await flush();}
+  assert.equal(state.active,'b');assert.equal(nodes['#active-run-link'].hidden,false);assert(state.listOwed,'a dropped read must not clear the owed list');
+  assert(reads.filter(p=>p.startsWith('/api/runs/b/events?')).length,'B status poll is running');
+  events.at(-1).deliver({seq:2,state:'running',events:[],records:[],checks:[]});await flush();
+  assert.equal(state.active,'b');assert.equal(timers.size,1);
+  await fire();assert(reads.at(-1).startsWith('/api/runs/b/events?'));
+  events.at(-1).deliver({seq:3,state:'running',events:[],records:[],checks:[]});await flush();
+  assert.equal(state.listOwed,null);assert.equal(state.active,'b');assert.equal(timers.size,1);
+})()
+""".replace("RELEASE", repr(release)))
