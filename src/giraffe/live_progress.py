@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import signal
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -99,10 +100,120 @@ class LiveProgress:
         self.latest = None
         self.first_failure = None
         self.scored = False
-        console = Console(file=stream, color_system="auto" if self.term.color else None,
-                          force_terminal=True, highlight=False)
-        self.live = Live(console=console, get_renderable=self.frame, refresh_per_second=2,
-                         redirect_stdout=False)
+        self.console = Console(file=stream, color_system="auto" if self.term.color else None,
+                               force_terminal=True, highlight=False)
+        self.live = self._new_live()
+        self._showing = False  # Inside display(); the Live itself pauses while the job is in the background.
+        self._fd = self._loop = self._original = None
+        self._reading = self._cbreak = self._job_control = False
+        self._poll = None
+
+    def _new_live(self):
+        return Live(console=self.console, get_renderable=self.frame, refresh_per_second=2,
+                    redirect_stdout=False)
+
+    def _refresh(self):
+        if self.live.is_started:
+            self.live.refresh()
+
+    @staticmethod
+    def _foreground(fd):
+        try:
+            return os.tcgetpgrp(fd) == os.getpgrp()
+        except OSError:
+            return False
+
+    @contextmanager
+    def display(self, stream=None):
+        """Show the live frame; a run started in the background waits for `fg` to draw it."""
+        try:
+            fd = stream.fileno() if stream is not None else None
+            background = fd is not None and os.isatty(fd) and not self._foreground(fd)
+        except (AttributeError, OSError, ValueError):
+            background = False
+        self._showing = True
+        if not background:
+            self.live.start()
+        try:
+            yield
+        finally:
+            self._showing = False
+            if self.live.is_started:
+                self.live.stop()
+            else:
+                self.console.print(self.frame())
+
+    def _pause_display(self):
+        self.live.stop()  # The final frame stays in scrollback.
+
+    def _resume_display(self):
+        if self._showing and not self.live.is_started:
+            # A restarted Live would move the cursor up over the shell's "Stopped" line.
+            self.live = self._new_live()
+            self.live.start()
+
+    def _pause_input(self):
+        if self._reading:
+            self._loop.remove_reader(self._fd)
+            self._reading = False
+        self.keyboard_enabled = False
+
+    def _sync_terminal(self):
+        """Match input, terminal mode and display to whether this job owns the terminal."""
+        import termios
+        import tty
+
+        if not self._job_control:
+            return  # A signal queued before keyboard() exited.
+        if not self._foreground(self._fd):
+            # The shell owns the terminal mode while this job runs in the background.
+            self._pause_input()
+            self._cbreak = False
+            self._pause_display()
+            if self._poll is None:
+                self._poll = self._loop.call_later(0.5, self._poll_foreground)
+            return
+        self._cancel_poll()
+        try:
+            tty.setcbreak(self._fd, termios.TCSANOW)
+        except termios.error:
+            self._pause_input()
+            return
+        self._cbreak = True
+        if not self._reading:
+            self._loop.add_reader(self._fd, self._read_key, self._fd, self._loop)
+            self._reading = True
+        self.keyboard_enabled = True
+        self._resume_display()
+
+    def _cancel_poll(self):
+        if self._poll is not None:
+            self._poll.cancel()
+            self._poll = None
+
+    def _poll_foreground(self):
+        # Shells send no SIGCONT when `fg` takes back a running background job.
+        self._poll = None
+        if self._job_control:
+            self._sync_terminal()
+
+    def _suspend(self):
+        import termios
+
+        if not self._job_control:
+            return
+        self._pause_display()
+        if self._cbreak and self._foreground(self._fd):
+            termios.tcsetattr(self._fd, termios.TCSANOW, self._original)
+        self._cbreak = False
+        self._pause_input()
+        self._loop.remove_signal_handler(signal.SIGTSTP)
+        os.kill(os.getpid(), signal.SIGTSTP)
+        # Continued by fg, bg or SIGCONT.
+        if not self._job_control:
+            return
+        self._loop.add_signal_handler(signal.SIGTSTP, self._suspend)
+        self._sync_terminal()
 
     def _name(self, target, title):
         title = self.term.condition_title(title)
@@ -212,7 +323,7 @@ class LiveProgress:
             self.inspection = FailureInspection(target, row.get("condition_id") or title, owner, evidence)
             self.first_failure = self.latest
             self.request_reasons.clear()
-            self.live.refresh()
+            self._refresh()
 
     def finish(self, report: RunReport) -> None:
         self.scored = True
@@ -252,26 +363,27 @@ class LiveProgress:
     def keyboard(self, stream):
         """Read inspection keys on the event loop; leave terminal signals and piped stdin alone."""
         import termios
-        import tty
 
         loop = asyncio.get_running_loop()
-
-        def restore_mode(fd, original):
-            # The shell owns the terminal mode after resuming this job in the background.
-            if os.tcgetpgrp(fd) == os.getpgrp():
-                termios.tcsetattr(fd, termios.TCSANOW, original)
-
+        job_signals = [sig for sig in ("SIGTSTP", "SIGCONT") if hasattr(signal, sig)]
         with ExitStack() as cleanup:
             try:
                 fd = stream.fileno()
-                if os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp():
-                    original = termios.tcgetattr(fd)
-                    loop.add_reader(fd, self._read_key, fd, loop)
-                    cleanup.callback(loop.remove_reader, fd)
-                    tty.setcbreak(fd, termios.TCSANOW)
-                    cleanup.callback(restore_mode, fd, original)
-                    self.keyboard_enabled = True
-            except (AttributeError, OSError, ValueError, NotImplementedError, termios.error):
+                if os.isatty(fd):
+                    self._fd, self._loop = fd, loop
+                    self._original = termios.tcgetattr(fd)
+                    cleanup.callback(self._release)
+                    for name in job_signals:
+                        sig = getattr(signal, name)
+                        previous = signal.getsignal(sig)
+                        loop.add_signal_handler(sig, self._suspend if name == "SIGTSTP" else self._sync_terminal)
+                        cleanup.callback(signal.signal, sig, previous if previous is not None else signal.SIG_DFL)
+                        cleanup.callback(loop.remove_signal_handler, sig)
+                    # Cleared first on exit so queued signal callbacks become no-ops.
+                    self._job_control = True
+                    cleanup.callback(self._end_job_control)
+                    self._sync_terminal()
+            except (AttributeError, OSError, ValueError, NotImplementedError, RuntimeError, termios.error):
                 pass
             try:
                 yield
@@ -280,22 +392,37 @@ class LiveProgress:
                 if not self.scored:
                     self.details = ()
 
+    def _end_job_control(self):
+        self._job_control = False
+        self._cancel_poll()
+
+    def _release(self):
+        import termios
+
+        if self._cbreak and self._foreground(self._fd):
+            termios.tcsetattr(self._fd, termios.TCSANOW, self._original)
+        self._cbreak = False
+        # Unregister after restoring: on macOS this clears the PENDIN flag that the restore sets.
+        self._pause_input()
+
     def _read_key(self, fd, loop):
         try:
             # A suspended run can resume in the background while stdin is still registered.
-            keys = os.read(fd, 64) if os.tcgetpgrp(fd) == os.getpgrp() else b""
+            keys = os.read(fd, 64) if self._foreground(fd) else b""
         except OSError:
             keys = b""
         if not keys:
-            loop.remove_reader(fd)
-            self.keyboard_enabled = False
+            # Pause only: SIGCONT re-arms input when the job returns to the foreground.
+            if self._loop is None:
+                self._fd, self._loop, self._reading = fd, loop, True
+            self._pause_input()
             return
         # Pairs of toggles cancel out when several keypresses arrive in one read.
         if self.inspection and len(keys) % 2 and not keys.lower().strip(b"i"):
             self.details_open = not self.details_open
             self.details = (tuple(self.inspection.lines(self.config, format_check=self.term.check_name))
                             if self.details_open else ())
-            self.live.refresh()
+            self._refresh()
 
     def rerun_hint(self, source: Path, *, skip_preflight: bool) -> str | None:
         if not self.scored or not self.inspection:

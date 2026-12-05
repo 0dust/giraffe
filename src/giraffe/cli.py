@@ -366,7 +366,7 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                         live.observe_record(record)
 
                     screen.callback(record_sink.reset, record_sink.set(on_record))
-                    screen.enter_context(live.live)
+                    screen.enter_context(live.display(sys.stdin))
                     screen.enter_context(live.keyboard(sys.stdin))
                 report = await run_suite(config, progress=progress, stop_event=stop, **options)
                 if live is not None:

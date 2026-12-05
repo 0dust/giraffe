@@ -149,22 +149,154 @@ def test_completed_run_saves_report_when_live_finish_raises(monkeypatch, tmp_pat
     assert "\x1b[?25h" in err.getvalue()
 
 
-def test_background_job_disarms_keyboard_without_reading(monkeypatch):
+def test_background_read_pauses_keyboard_until_foreground_sync(monkeypatch):
     from unittest.mock import Mock
 
     view = LiveProgress(Stream(tty=True), config())
-    view.keyboard_enabled = True
     loop = Mock()
     read = Mock()
+    pgrp = {"tty": 100}
     monkeypatch.setattr("giraffe.live_progress.os.read", read)
-    monkeypatch.setattr("giraffe.live_progress.os.tcgetpgrp", lambda fd: 100)
+    monkeypatch.setattr("giraffe.live_progress.os.tcgetpgrp", lambda fd: pgrp["tty"])
     monkeypatch.setattr("giraffe.live_progress.os.getpgrp", lambda: 200)
+    monkeypatch.setattr("tty.setcbreak", Mock())
+    view._fd, view._loop, view._reading, view.keyboard_enabled = 5, loop, True, True
+    view._job_control = True
 
     view._read_key(5, loop)
 
     read.assert_not_called()
     loop.remove_reader.assert_called_once_with(5)
     assert not view.keyboard_enabled
+    pgrp["tty"] = 200
+    view._sync_terminal()
+    loop.add_reader.assert_called_once_with(5, view._read_key, 5, loop)
+    assert view.keyboard_enabled
+
+
+def test_sigcont_in_background_pauses_and_foreground_resumes_with_fresh_live(monkeypatch):
+    import termios
+    from unittest.mock import Mock
+
+    pgrp = {"tty": 100}
+    monkeypatch.setattr("giraffe.live_progress.os.tcgetpgrp", lambda fd: pgrp["tty"])
+    monkeypatch.setattr("giraffe.live_progress.os.getpgrp", lambda: 200)
+    setcbreak = Mock()
+    monkeypatch.setattr("tty.setcbreak", setcbreak)
+    view = LiveProgress(Stream(tty=True), config())
+    view._fd, view._loop, view._job_control = 5, Mock(), True
+    with view.display():
+        first = view.live
+        assert first.is_started
+        view._sync_terminal()  # SIGCONT after `bg`
+        view._loop.remove_reader.assert_not_called()
+        view._loop.add_reader.assert_not_called()
+        setcbreak.assert_not_called()
+        assert not view.keyboard_enabled and not view.live.is_started
+        pgrp["tty"] = 200
+        view._sync_terminal()  # SIGCONT after `fg`
+        view._loop.add_reader.assert_called_once_with(5, view._read_key, 5, view._loop)
+        setcbreak.assert_called_once_with(5, termios.TCSANOW)
+        assert view.keyboard_enabled and view.live.is_started and view.live is not first
+        view._sync_terminal()
+        view._loop.add_reader.assert_called_once()
+    assert not view.live.is_started
+
+
+JOB_CONTROL_CHILD = """
+import asyncio, os, signal, sys
+child = os.fork()
+if child:
+    # Stand in for the shell: report the job's pid and when it stops.
+    print("CHILD", child, flush=True)
+    while True:
+        _, status = os.waitpid(child, os.WUNTRACED)
+        if os.WIFSTOPPED(status):
+            print("STOPPED", flush=True)
+        else:
+            os._exit(os.waitstatus_to_exitcode(status))
+os.setpgid(0, 0)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+os.tcsetpgrp(0, os.getpgrp())
+signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+from giraffe.live_progress import LiveProgress
+from tests.test_live_progress import condition, config
+view = LiveProgress(sys.stderr, config())
+view(condition("warm", "failed", reason="HTTP 503"))
+
+async def main():
+    with view.display(sys.stdin), view.keyboard(sys.stdin):
+        print("READY", flush=True)
+        while not view.details_open:
+            await asyncio.sleep(0.01)
+        print("INSPECTOR-OPEN", flush=True)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+@pytest.mark.realtime(reason="Stop and continue a real job on a PTY to verify terminal mode and key input recover.")
+def test_ctrl_z_then_continue_restores_cbreak_and_inspector():
+    import os
+    import pty
+    import select
+    import signal
+    import termios
+    import time
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(root)
+        os.execv(sys.executable, [sys.executable, "-c", JOB_CONTROL_CHILD])
+    output = b""
+
+    def wait_for(predicate, timeout=10):
+        nonlocal output
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            assert time.monotonic() < deadline, output.decode(errors="replace")[-2000:]
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    output += os.read(master, 4096)
+                except OSError:
+                    pass
+
+    def canonical():
+        return bool(termios.tcgetattr(master)[3] & termios.ICANON)
+
+    try:
+        wait_for(lambda: b"READY" in output)
+        job = int(re.search(rb"CHILD (\d+)", output).group(1))
+        assert not canonical()
+        os.write(master, b"\x1a")
+        wait_for(lambda: b"STOPPED" in output)
+        restored = termios.tcgetattr(master)
+        assert restored[3] & termios.ICANON and restored[3] & termios.ECHO
+        os.kill(job, signal.SIGCONT)
+        wait_for(lambda: not canonical())
+        os.write(master, b"i")
+        wait_for(lambda: b"INSPECTOR-OPEN" in output)
+        status = None
+
+        def exited():
+            nonlocal status
+            done, raw = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = raw
+            return status is not None
+        wait_for(exited)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert termios.tcgetattr(master) == restored
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+        os.close(master)
 
 
 def test_waiting_updates_without_new_events_and_failure_keeps_second_row(monkeypatch):
@@ -438,3 +570,73 @@ async def test_keyboard_toggles_without_enter_and_restores_terminal(monkeypatch)
             assert not view.keyboard_enabled and not view.details_open
     finally:
         os.close(master)
+
+
+@pytest.mark.realtime(reason="Verify queued job-control signals after keyboard exit leave a real PTY alone.")
+async def test_job_control_callbacks_after_keyboard_exit_do_nothing(monkeypatch):
+    import asyncio
+    import os
+    import pty
+    import signal
+    import termios
+    from unittest.mock import Mock
+
+    view = LiveProgress(Stream(tty=True), config())
+    loop = asyncio.get_running_loop()
+    previous = signal.getsignal(signal.SIGTSTP)
+    master, slave = pty.openpty()
+    try:
+        with os.fdopen(slave, "r") as keyboard:
+            original = termios.tcgetattr(slave)
+            monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
+            with view.keyboard(keyboard):
+                assert view._reading
+            kill = Mock()
+            monkeypatch.setattr(os, "kill", kill)
+            add_reader = Mock()
+            monkeypatch.setattr(loop, "add_reader", add_reader)
+            view._suspend()
+            view._sync_terminal()
+            kill.assert_not_called()
+            add_reader.assert_not_called()
+            assert not loop.remove_signal_handler(signal.SIGTSTP)
+            assert signal.getsignal(signal.SIGTSTP) == previous
+            assert termios.tcgetattr(slave) == original
+            assert not view.keyboard_enabled
+    finally:
+        os.close(master)
+
+
+@pytest.mark.realtime(reason="Wait for the real foreground poll timer that re-arms a backgrounded run.")
+async def test_background_run_rearms_when_fg_sends_no_signal(monkeypatch):
+    import asyncio
+    import time
+    from unittest.mock import Mock
+
+    pgrp = {"tty": 100}
+    monkeypatch.setattr("giraffe.live_progress.os.isatty", lambda fd: True)
+    monkeypatch.setattr("giraffe.live_progress.os.tcgetpgrp", lambda fd: pgrp["tty"])
+    monkeypatch.setattr("giraffe.live_progress.os.getpgrp", lambda: 200)
+    monkeypatch.setattr("termios.tcgetattr", lambda fd: [0] * 7)
+    monkeypatch.setattr("termios.tcsetattr", Mock())
+    monkeypatch.setattr("tty.setcbreak", Mock())
+    loop = asyncio.get_running_loop()
+    added = []
+    monkeypatch.setattr(loop, "add_reader", lambda fd, *args: added.append(fd))
+    monkeypatch.setattr(loop, "remove_reader", lambda fd: True)
+    stdin = Mock()
+    stdin.fileno.return_value = 5
+    view = LiveProgress(Stream(tty=True), config())
+    with view.display(stdin), view.keyboard(stdin):
+        assert not view.keyboard_enabled and not view.live.is_started and view._poll
+        pgrp["tty"] = 200  # `fg` on a running job: no SIGCONT.
+        deadline = time.monotonic() + 2
+        while not (view.keyboard_enabled and added and view.live.is_started):
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.05)
+        assert view._poll is None
+        pgrp["tty"] = 100
+        view._sync_terminal()
+        assert view._poll is not None
+        handle = view._poll
+    assert view._poll is None and handle.cancelled()

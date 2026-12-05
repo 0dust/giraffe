@@ -48,6 +48,7 @@ these live excerpts.
 Press **i** in the live terminal to inspect the pinned failure. Press **i** again to close it.
 The suite continues in both views. The inspector shows the target, condition and check,
 plus the matching request ID, fixture, timings and available prompt and answer excerpts.
+**Ctrl+Z** suspends the run; the live view and the **i** key resume after `fg`.
 After the report is saved, copy the printed `giraffe run --from … --checks …` command to
 rerun the failed check on the saved targets. When selecting that check alone would
 change shared request settings or drop the Load traffic used to score request-pack
