@@ -14,7 +14,7 @@ from typing import Any
 
 from . import states
 from .conditions import condition_labels
-from .deployment import redact_url
+from .deployment import placement_visible, redact_url
 from .models import CHECK_NAMES, CheckResult, RunReport
 from .performance import UnavailableKpis, default_window_summaries
 from .reporting import comparison_summary, request_count_lines
@@ -74,6 +74,7 @@ class RunSummary:
     performance: list[PerformanceBlock] = field(default_factory=list)
     sections: list[ExtraSection] = field(default_factory=list)
     telemetry: dict[str, list[str]] = field(default_factory=dict)  # target -> snapshot statuses
+    placement: dict[str, dict] = field(default_factory=dict)  # target -> model_placement record, when shown
     unselected: list[tuple[str, str]] = field(default_factory=list)  # (id, name)
     selected_ids: list[str] = field(default_factory=list)
     # Where the report was actually saved or opened from, as the caller knows it; never derived from a name.
@@ -260,6 +261,15 @@ def _telemetry(report: RunReport, targets: list[str]) -> dict[str, list[str]]:
     return found
 
 
+def _placement(report: RunReport, targets: list[str]) -> dict[str, dict]:
+    found = {}
+    for target in targets:
+        record = (report.observations.get("targets", {}).get(target, {}).get("deployment") or {}).get("model_placement")
+        if placement_visible(record):
+            found[target] = record
+    return found
+
+
 def _sections(report: RunReport) -> list[ExtraSection]:
     sections = []
     for check in report.checks:
@@ -293,5 +303,6 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
         optional=[OptionalItem(target_name, name, reason) for target_name in targets
                   for name, reason in _optional_measurements(report, target_name)],
         performance=_performance(report), sections=_sections(report), telemetry=_telemetry(report, targets),
+        placement=_placement(report, targets),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
         directory=directory)

@@ -8,11 +8,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from . import states
 from .conditions import condition_display_name, condition_for
-from .display_format import elapsed
+from .display_format import elapsed, memory_size
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
@@ -58,6 +59,64 @@ def optional_title(summary: RunSummary, target: str) -> str:
 
 def telemetry_title(summary: RunSummary, target: str) -> str:
     return titled("Serving telemetry", target if summary.multi else "")
+
+
+def placement_title(summary: RunSummary, target: str) -> str:
+    return titled("Model placement", target if summary.multi else "")
+
+
+MEMORY_MEASURES = {"total_allocation": "Total allocation", "gpu_allocation": "GPU memory (VRAM)", "weights": "Weights",
+                   "context_cache": "Context cache", "compute_buffers": "Compute buffers"}
+
+
+def _placement_time(value: Any) -> str:
+    try:
+        return datetime.fromisoformat(value).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (TypeError, ValueError):
+        return ""
+
+
+def placement_text(record: dict | None) -> str:
+    """Label and provenance, worded as ``placementText`` in run-view.mjs."""
+    if not isinstance(record, dict):
+        return "Unavailable · Not recorded."
+    placement, share = record.get("placement"), record.get("gpu_share")
+    if record.get("state") != "observed" or placement not in {"cpu", "gpu", "mixed"}:
+        label = f"Unavailable · {record.get('reason') or 'Not recorded.'}"
+    elif placement == "mixed" and isinstance(share, (int, float)):
+        cpu = int((1 - share) * 100 + 0.5)
+        label = f"Mixed · {cpu}% CPU / {100 - cpu}% GPU" + (" of weights" if record.get("share_basis") == "weights" else "")
+    else:
+        label = placement.upper() if placement != "mixed" else "Mixed"
+    return titled(label, record.get("source") or "", _placement_time(record.get("collected_at")))
+
+
+def memory_label(row: dict) -> str:
+    label = MEMORY_MEASURES.get(row.get("measure"), str(row.get("measure")))
+    return f"{label} ({row['device']})" if row.get("device") else label
+
+
+def placement_memory(record: dict | None) -> str:
+    rows = record.get("memory") if isinstance(record, dict) else None
+    return " · ".join(f"{memory_label(row)} {memory_size(row['bytes'])}" for row in rows or []
+                      if isinstance(row, dict) and isinstance(row.get("bytes"), int))
+
+
+def _signed_size(value: int) -> str:
+    return ("+" if value >= 0 else "-") + memory_size(abs(value))
+
+
+def placement_comparison_lines(placement: dict | None) -> list[str]:
+    """Both sides and comparable memory differences, worded as ``renderPlacementComparison``."""
+    if not placement:
+        return []
+    lines = [f"Baseline model placement: {placement_text(placement.get('baseline'))}",
+             f"Current model placement: {placement_text(placement.get('current'))}"]
+    lines.extend(f"{memory_label(row)}: {memory_size(row['baseline'])} → {memory_size(row['current'])} "
+                 f"({_signed_size(row['difference'])})" for row in placement.get("memory") or [])
+    if placement.get("memory_note"):
+        lines.append(placement["memory_note"])
+    return lines
 
 
 def performance_title(summary: RunSummary, block: PerformanceBlock, *, verbose: bool = False) -> str:
@@ -366,6 +425,7 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
             lines.append((1, "Baseline deployment configuration was not recorded."))
         if diff.get("interpretation"):
             lines.append((1, diff["interpretation"]))
+        lines.extend((1, line) for line in placement_comparison_lines(target.get("placement")))
     return f"Baseline comparison vs {comparison['reference']['name']}", lines
 
 
