@@ -2509,8 +2509,8 @@ function renderRecentEndpoints() {
 // Telemetry parsing follows the metrics source; a form edit that moves it never keeps another server's profile.
 const metricsProfiles=new Map();
 function metricsSource(target) {return String(target?.metrics_url || target?.url || '').trim().replace(/\/+$/,'');}
-// 'unknown' is the auto-detect fallback, never a known profile.
-function rememberMetricsProfiles(targets) {for(const target of targets || [])if(target?.metrics_profile&&target.metrics_profile!=='unknown')metricsProfiles.set(metricsSource(target),target.metrics_profile);}
+// 'unknown' is the auto-detect fallback, never a known profile; a newer 'unknown' forgets an older one.
+function rememberMetricsProfiles(targets) {for(const target of targets || []){const source=metricsSource(target);if(target?.metrics_profile&&target.metrics_profile!=='unknown')metricsProfiles.set(source,target.metrics_profile);else metricsProfiles.delete(source);}}
 function knownMetricsProfile(source) {
   if(metricsProfiles.has(source))return metricsProfiles.get(source);
   for(const run of state.runs || [])for(const target of run.targets || [])if(target.metrics_profile&&target.metrics_profile!=='unknown'&&metricsSource(target)===source)return target.metrics_profile;

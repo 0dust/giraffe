@@ -189,6 +189,11 @@ useRecentEndpoint('http://gpu-d/v1','m');assert.equal(profile(),'sglang');
 const plain=structuredClone(state.config);Object.assign(plain.targets[0],{url:'http://gpu-d/v1',metrics_profile:'unknown'});
 await applyConfig(JSON.stringify(plain));assert.equal(profile(),'unknown');
 form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://gpu-d/v1';captureFormDraft();assert.equal(profile(),'sglang');
+// A newer authoritative 'unknown' replaces an older profile for the same source.
+const older=structuredClone(state.config);Object.assign(older.targets[0],{url:'http://gpu-u/v1',metrics_profile:'sglang'});
+await applyConfig(JSON.stringify(older));const newer=structuredClone(state.config);newer.targets[0].metrics_profile='unknown';
+await applyConfig(JSON.stringify(newer));
+form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://gpu-u/v1';captureFormDraft();assert.equal(profile(),'unknown');
 ''')
 
 
