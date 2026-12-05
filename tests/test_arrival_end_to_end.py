@@ -1,9 +1,12 @@
-"""Arrival pressure and upgrade decisions through real loopback HTTP sockets."""
+"""Arrival pressure and upgrade decisions through the real HTTP client on virtual time.
+
+Each scenario runs against a SimEndpoint under ``run_virtual``, so arrival pacing,
+overlap and service time are exact and runner stalls cannot drop or overlap requests.
+"""
 
 import asyncio
 import json
 from types import SimpleNamespace
-import time
 import uuid
 
 import pytest
@@ -14,6 +17,8 @@ from giraffe.models import Limits, RequestRecord, TrafficConfig, required_concur
 from giraffe.reporting import compare_baseline
 from giraffe.runner import run_suite
 from tests.fake_endpoint import FakeEndpoint
+from tests.sim_endpoint import SimEndpoint
+from tests.virtual_clock import run_virtual
 from giraffe import clock
 
 
@@ -56,6 +61,15 @@ def traffic_records(report):
     return [r for r in report.requests if (r.load_point or {}).get('type') not in {None,'calibration'}]
 
 
+HOST_PAUSE_SECONDS = .12
+
+
+def _host_stall(seconds):
+    """A blocking host stall as the virtual loop sees it: its clock jumps without running anything."""
+    loop = asyncio.get_running_loop()
+    loop.now = loop.time() + seconds
+
+
 def arrival_host_pause(monkeypatch, enabled, rate):
     from giraffe.client import LLMClient
 
@@ -65,7 +79,7 @@ def arrival_host_pause(monkeypatch, enabled, rate):
     async def execute_with_host_pause(self, spec, **kwargs):
         if enabled and not evidence["paused"] and (spec.load_point or {}).get("rate") == rate:
             evidence["paused"] = True
-            asyncio.get_running_loop().call_later(.015, time.sleep, .12)
+            asyncio.get_running_loop().call_later(.015, _host_stall, HOST_PAUSE_SECONDS)
         return await execute(self, spec, **kwargs)
 
     monkeypatch.setattr(LLMClient, "execute", execute_with_host_pause)
@@ -149,15 +163,20 @@ def test_traffic_records_excludes_optional_metadata_on_quiet_and_other_check_rec
     assert traffic_records(SimpleNamespace(requests=[quiet, calibration, loaded])) == [loaded]
 
 
-async def test_arrivals_reach_http_server_before_prior_requests_complete():
-    with FakeEndpoint(first_token_delay=.25,chunk_delay=0) as endpoint:
-        cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[20],duration_seconds=.3,max_in_flight=32,mix={'short':1,'long_input':0,'long_output':0}),limits=Limits(latency_ms=1000,min_samples=5))
-        assert required_concurrency(cfg)['per_target_peak'] == 32
-        report=await run_suite(cfg)
-        setup=sum(r.scenario == 'performance_evidence_probe' for r in report.requests)
-        assert endpoint.request_started_at[setup+2] < min(endpoint.request_finished_at[setup:])
-        assert endpoint.peak_active >= 3
-        assert len(endpoint.requests) == 6 + setup
+def test_arrivals_reach_http_server_before_prior_requests_complete(monkeypatch):
+    async def scenario():
+        with SimEndpoint(first_token_delay=.25,chunk_delay=0) as endpoint:
+            cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[20],duration_seconds=.3,max_in_flight=32,mix={'short':1,'long_input':0,'long_output':0}),limits=Limits(latency_ms=1000,min_samples=5))
+            assert required_concurrency(cfg)['per_target_peak'] == 32
+            return endpoint, await run_suite(cfg)
+
+    endpoint, report = run_virtual(monkeypatch, scenario())
+    setup=sum(r.scenario == 'performance_evidence_probe' for r in report.requests)
+    assert endpoint.request_started_at[setup+2] < min(endpoint.request_finished_at[setup:])
+    assert setup == 1
+    # Exact on virtual time: each 250 ms request outlives the 50 ms arrival gaps, so all six overlap.
+    assert endpoint.peak_active == 6
+    assert len(endpoint.requests) == 6 + setup
     p=capacity(report).metrics['points'][0]
     g=p['groups'][0]
     assert p['scheduled'] == p['dispatched'] == g['correct_work_meeting_limits'] == 6
@@ -166,11 +185,15 @@ async def test_arrivals_reach_http_server_before_prior_requests_complete():
 
 
 @pytest.mark.parametrize("pause", [False, True])
-async def test_mixed_http_workload_scores_short_long_input_and_long_output(monkeypatch, pause):
+def test_mixed_http_workload_scores_short_long_input_and_long_output(monkeypatch, pause):
     pause_evidence = arrival_host_pause(monkeypatch, pause, 30)
-    with FakeEndpoint(first_token_delay=.001,chunk_delay=0) as endpoint:
-        cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[30],duration_seconds=1,seed=42,max_in_flight=32),limits=Limits(latency_ms=1000,min_samples=2))
-        report=await run_suite(cfg)
+
+    async def scenario():
+        with SimEndpoint(first_token_delay=.001,chunk_delay=0) as endpoint:
+            cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[30],duration_seconds=1,seed=42,max_in_flight=32),limits=Limits(latency_ms=1000,min_samples=2))
+            return endpoint, await run_suite(cfg)
+
+    endpoint, report = run_virtual(monkeypatch, scenario())
     rows=traffic_records(report)
     p=capacity(report).metrics['points'][0]
     # The host pause may drop every late arrival of one shape, so coverage is claimed on the
@@ -183,6 +206,8 @@ async def test_mixed_http_workload_scores_short_long_input_and_long_output(monke
     assert pause_evidence["paused"] == pause
     if pause:
         assert p["late_arrivals"] > 0
+    else:
+        assert p["late_arrivals"] == p["not_sent"] == 0 and p["dispatched"] == p["scheduled"] == 30
     assert_http_arrival_accounting(report, endpoint.requests, [30], other_requests=len(report.requests) - len(rows))
     assert len(rows) == p['dispatched']
     assert all(r.score is True for r in rows)
@@ -191,16 +216,13 @@ async def test_mixed_http_workload_scores_short_long_input_and_long_output(monke
     assert {g['shape'] for g in p['groups']} == {'short_short','long_short','short_long'}
 
 
-async def test_slower_upgrade_reduces_accepted_rate_as_http_queue_grows(monkeypatch):
-    # Shared CI runners stall the event loop for 100+ ms. The product then correctly drops
-    # late backlog (above SCHEDULER_LAG_MS) and marks stall-overlapped limit violations as
-    # client_delay rather than endpoint failures. This test compares server service rates,
-    # so it tolerates scheduler lag and re-measures when the product attributes a verdict to the host.
-    monkeypatch.setattr(load_test, "SCHEDULER_LAG_MS", 2000)
-    for attempt in range(5):
-        with FakeEndpoint(first_token_delay=.002,chunk_delay=0,service_slots=1) as endpoint:
-            # Keep start/end telemetry; periodic scrapes must not inject client-side
-            # scheduling stalls into this comparison of server service rates.
+def test_slower_upgrade_reduces_accepted_rate_as_http_queue_grows(monkeypatch):
+    # On virtual time there are no host stalls, so the product's default scheduler-lag
+    # tolerance applies and no verdict may be attributed to the host.
+    async def scenario():
+        with SimEndpoint(first_token_delay=.002,chunk_delay=0,service_slots=1) as endpoint:
+            # Keep start/end telemetry; periodic scrapes are not part of this comparison
+            # of server service rates.
             cfg=traffic_config(endpoint,metrics_max_samples=2)
             baseline=await run_suite(cfg)
             baseline_payloads=list(endpoint.requests)
@@ -209,14 +231,13 @@ async def test_slower_upgrade_reduces_accepted_rate_as_http_queue_grows(monkeypa
             candidate_payloads=endpoint.requests[len(baseline_payloads):]
             assert endpoint.metrics_reads == 4
             assert endpoint.peak_active >= 3
-        for report,payloads in ((baseline,baseline_payloads),(candidate,candidate_payloads)):
-            assert_http_arrival_accounting(report,payloads,[6,30],other_requests=1,tolerance_ms=2000)
-            assert all(record.valid and record.score is True for record in traffic_records(report))
-        if not host_caused_verdicts(baseline) and not host_caused_verdicts(candidate):
-            break
-    else:
-        pytest.fail("Every attempt had host-caused verdicts: "
-                    f"{host_caused_verdicts(baseline) + host_caused_verdicts(candidate)}")
+            return baseline, baseline_payloads, candidate, candidate_payloads
+
+    baseline, baseline_payloads, candidate, candidate_payloads = run_virtual(monkeypatch, scenario(), exporter=True)
+    for report,payloads in ((baseline,baseline_payloads),(candidate,candidate_payloads)):
+        assert_http_arrival_accounting(report,payloads,[6,30],other_requests=1,tolerance_ms=load_test.SCHEDULER_LAG_MS)
+        assert all(record.valid and record.score is True for record in traffic_records(report))
+        assert host_caused_verdicts(report) == []
     for report in (baseline,candidate):
         assert all(p['late_arrivals'] == 0 and p['dispatched'] == p['scheduled'] for p in capacity(report).metrics['points'])
     old,current=capacity(baseline).metrics,capacity(candidate).metrics
@@ -232,31 +253,44 @@ async def test_slower_upgrade_reduces_accepted_rate_as_http_queue_grows(monkeypa
     assert compared.baseline['status']=='fail' and compared.overall=='fail'
 
 
-async def test_stop_during_http_arrivals_preserves_partial_accounting():
-    stop=asyncio.Event()
+def test_stop_during_http_arrivals_preserves_partial_accounting(monkeypatch):
     started = 0
-    def progress(event):
-        nonlocal started
-        if event['event'] == 'request_started':
-            started += 1
-            if event['scenario'].startswith('load_primary_') and started >= 4:
-                stop.set()
-    with FakeEndpoint(first_token_delay=.3,chunk_delay=0) as endpoint:
-        cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[20],duration_seconds=2,max_in_flight=32,mix={'short':1,'long_input':0,'long_output':0}))
-        report=await asyncio.wait_for(run_suite(cfg,progress=progress,stop_event=stop),3)
+
+    async def scenario():
+        stop=asyncio.Event()
+
+        def progress(event):
+            nonlocal started
+            if event['event'] == 'request_started':
+                started += 1
+                if event['scenario'].startswith('load_primary_') and started >= 4:
+                    stop.set()
+
+        with SimEndpoint(first_token_delay=.3,chunk_delay=0) as endpoint:
+            cfg=traffic_config(endpoint,traffic=TrafficConfig(rates=[20],duration_seconds=2,max_in_flight=32,mix={'short':1,'long_input':0,'long_output':0}))
+            return await asyncio.wait_for(run_suite(cfg,progress=progress,stop_event=stop),3)
+
+    report = run_virtual(monkeypatch, scenario())
     p=capacity(report).metrics['points'][0]
     assert report.abort_reason=='cancelled by user'
     assert p['scheduled']==p['dispatched']+p['not_sent']
     assert p['not_sent']>0 and p['status']=='inconclusive'
     assert len(traffic_records(report))==p['dispatched']<=3
+    # Exact on virtual time: the stop lands on the third load arrival (after the probe).
+    assert p['dispatched'] == 3 and p['not_sent'] == 37 and p['scheduled'] == 40
 
 
 @pytest.mark.parametrize("pause", [False, True])
-async def test_request_pack_quiet_passes_but_loaded_wrong_answer_is_case_failure(monkeypatch, pause):
+def test_request_pack_quiet_passes_but_loaded_wrong_answer_is_case_failure(monkeypatch, pause):
     pause_evidence = arrival_host_pause(monkeypatch, pause, 40)
     # The actual HTTP handler varies only the answer of one request while another
     # is active. No runner scenario metadata is sent to the service.
-    with FakeEndpoint(first_token_delay=.07, chunk_delay=0) as endpoint:
+    report, payloads = run_virtual(monkeypatch, _request_pack_scenario())
+    _check_request_pack(report, payloads, pause_evidence, pause)
+
+
+async def _request_pack_scenario():
+    with SimEndpoint(first_token_delay=.07, chunk_delay=0) as endpoint:
         normal_answer = endpoint._answer
 
         def answer_under_load(prompt):
@@ -278,9 +312,10 @@ async def test_request_pack_quiet_passes_but_loaded_wrong_answer_is_case_failure
             traffic=TrafficConfig(rates=[5, 40], duration_seconds=.4, max_in_flight=32),
             limits=Limits(latency_ms=1000, min_samples=2),
         )
-        report = await run_suite(config)
-        payloads = endpoint.requests
+        return await run_suite(config), endpoint.requests
 
+
+def _check_request_pack(report, payloads, pause_evidence, pause):
     result = capacity(report)
     low, high = result.metrics['points']
     hg = high['groups'][0]
@@ -296,6 +331,9 @@ async def test_request_pack_quiet_passes_but_loaded_wrong_answer_is_case_failure
     assert pause_evidence["paused"] == pause
     if pause:
         assert high["late_arrivals"] > 0
+    else:
+        assert high["late_arrivals"] == high["not_sent"] == 0 and high["dispatched"] == 16
+    assert low["late_arrivals"] == low["not_sent"] == 0 and low["dispatched"] == 2
     assert_http_arrival_accounting(report, payloads, [2, 16], other_requests=2 + len(probes))
     with pytest.raises(AssertionError):
         assert_http_arrival_accounting(report, payloads[:-1], [2, 16], other_requests=2 + len(probes))
@@ -327,10 +365,14 @@ def reference_judging_config(endpoint, judge, **overrides):
     return traffic_config(endpoint, **(values | overrides))
 
 
-async def test_reference_judging_waits_for_all_http_answers_and_preserves_payloads():
+def test_reference_judging_waits_for_all_http_answers_and_preserves_payloads(monkeypatch):
     """A finite control plus three loaded calls exercise real transport and ordering."""
+    report = run_virtual(monkeypatch, _reference_judging_scenario())
+    _check_reference_judging(report)
 
-    with FakeEndpoint(first_token_delay=.005, chunk_delay=0) as endpoint, FakeEndpoint(
+
+async def _reference_judging_scenario():
+    with SimEndpoint(first_token_delay=.005, chunk_delay=0) as endpoint, SimEndpoint(
         first_token_delay=.09, chunk_delay=0,
     ) as judge:
         endpoint._answer = lambda _: "Within thirty days." if len(endpoint.requests) == 1 else "Within 60 days."
@@ -356,7 +398,10 @@ async def test_reference_judging_waits_for_all_http_answers_and_preserves_payloa
         assert all(data["messages"] == [{"role": "user", "content": "What is the refund window?"}]
                    and data["reference_answer"] == "Within 30 days."
                    and data["rubric"] == "The number of days must agree." for data in seen_inputs)
+    return report
 
+
+def _check_reference_judging(report):
     evaluation = report.observations["judging"]
     assert evaluation["judge_calls_completed"] == evaluation["judge_calls_total"] == 4
     assert evaluation["passed_requests"] == 1 and evaluation["failed_requests"] == 3
