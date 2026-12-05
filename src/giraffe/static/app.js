@@ -2506,6 +2506,19 @@ function renderRecentEndpoints() {
   if(!recent.length)return '';
   return `<div class="start-row recent-endpoints"><span class="start-label">Recent</span><div class="recent-list">${recent.map(target=>{let host=target.url;try{host=new URL(target.url).host;}catch{}return `<button type="button" data-action="recent-endpoint" data-url="${escape(target.url)}" data-model="${escape(target.model)}" title="${escape(target.url)}"><span class="status-spot ${escape(target.outcome)}" aria-hidden="true"></span><span class="recent-model">${escape(target.model)}</span><span class="recent-host">${escape(host)}</span></button>`;}).join('')}</div></div>`;
 }
+// Telemetry parsing follows the metrics source; a form edit that moves it never keeps another server's profile.
+const metricsProfiles=new Map();
+function metricsSource(target) {return String(target?.metrics_url || target?.url || '').trim().replace(/\/+$/,'');}
+function rememberMetricsProfiles(config) {for(const target of config?.targets || [])metricsProfiles.set(metricsSource(target),target.metrics_profile || 'unknown');}
+function knownMetricsProfile(source) {
+  if(metricsProfiles.has(source))return metricsProfiles.get(source);
+  for(const run of state.runs || [])for(const target of run.targets || [])if(target.metrics_profile&&metricsSource(target)===source)return target.metrics_profile;
+  return 'unknown';
+}
+function retargetMetricsProfile(previous,next,profile=null) {
+  profile ||= metricsSource(previous)===metricsSource(next)?null:knownMetricsProfile(metricsSource(next));
+  if(profile&&profile!==(next.metrics_profile || 'unknown'))next.metrics_profile=profile;
+}
 function useRecentEndpoint(url,model) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
@@ -2520,18 +2533,15 @@ function useRuntimeShortcut(runtime) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
     const urlChanged=form.elements.url.value.trim()!==urls[runtime];
-    const target=state.config?.targets?.[0];
-    const nextProfile=runtime==='mlx-lm'?'mlx-lm':target?.metrics_profile==='mlx-lm'?'unknown':null;
-    const profileChanged=nextProfile!==null&&target&&target.metrics_profile!==nextProfile;
-    if(!urlChanged&&!profileChanged)return;
+    const metricsProfile=runtime==='mlx-lm'?'mlx-lm':null;
+    if(!urlChanged&&(!metricsProfile||state.config?.targets?.[0]?.metrics_profile===metricsProfile))return;
     if(urlChanged){
       form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
       clearAPIKey();
       if(state.autoModel&&form.elements.model.value===state.autoModel)form.elements.model.value='';
       state.autoModel=null;invalidateModelDiscovery();
     }
-    captureFormDraft();
-    if(profileChanged&&state.config?.targets?.[0])state.config.targets[0].metrics_profile=nextProfile;
+    captureFormDraft({metricsProfile});
     configChanged();updateBounds();
     form.elements.url.focus();
   }catch(error){configError(error);}
@@ -2842,14 +2852,15 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   if(state.jsonDraft===null){state.jsonDraft=JSON.stringify(portableConfig(readForm(true)),null,2);state.jsonBase=state.jsonDraft;$('#config-editor').value=state.jsonDraft;}
   syncTestControls();updateBounds();updateRestart();syncConfigView();syncPackControls();renderRequestPreview();syncSetupStep();renderModelDiscovery();watchPlanViewport();scheduleTokenizerSelection({immediate:true});renderTokenizerSelection();
 }
-function readForm(allowEmpty=false,{gatewayAccessDraft=null}={}) {
+function readForm(allowEmpty=false,{gatewayAccessDraft=null,metricsProfile=null}={}) {
   const form=$('#new-run-form'),data=new FormData(form);let config=clone(state.config);
   // Disabled editors still retain their values when a test is unchecked.
   for(const input of form.querySelectorAll('[data-test-editor] input, [data-test-editor] select, [data-test-editor] textarea')){if(input.type==='radio'&&!input.checked)continue;data.set(input.name,input.type==='checkbox'?(input.checked?'on':'off'):input.value);}
   if(!config.targets?.length)throw new Error('Configuration must contain at least one target.');
-  const first=config.targets[0],previousTargetName=first.name;for(const key of ['url','model','name'])first[key]=String(data.get(key) || '').trim();
+  const first=config.targets[0],previous={...first},previousTargetName=first.name;for(const key of ['url','model','name'])first[key]=String(data.get(key) || '').trim();
   if(form.elements.api_key_env)first.api_key_env=form.elements.api_key_env.value.trim() || (apiKeyFor(first.url)?'GIRAFFE_API_KEY':null);
   if(form.elements.metrics_url)first.metrics_url=form.elements.metrics_url.value.trim() || null;
+  retargetMetricsProfile(previous,first,metricsProfile);
   first.tokenizer=tokenizerChoice();
   if(form.elements.host_metrics_url)first.host_metrics_url=form.elements.host_metrics_url.value.trim() || null;
   for(const [key] of numericFields)if(data.has(key))config[key]=data.get(key)===''?null:Number(data.get(key));
@@ -3203,26 +3214,26 @@ async function rerun({step=1,baseline,focusPath=null}={}){
     return;
   }
   source=normalizeRateThreshold(source);
-  replaceMigrationNotes(notes);state.config=clone(source);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
+  replaceMigrationNotes(notes);state.config=clone(source);rememberMetricsProfiles(source);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
   if(step===2){state.returnToReview=false;state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
   invalidateModelDiscovery();state.datasetSelection=[];state.config.restart_target=null;state.formMode='normal';state.formRestartTarget=null;resetJsonDraft();state.configView='form';configChanged();state.prefillBaseline=baseline ?? (detail.baseline_id || '');pendingTimeoutSetting=focusPath;location.hash='#new';
 }
 function portableConfig(payload) {return {...payload.config,restart_target:payload.mode==='cold-start'?payload.restart_target:null};}
 function hasJsonChanges() {return state.jsonDraft!==null&&state.jsonDraft!==state.jsonBase;}
 function assertAppliedConfig() {if(hasJsonChanges())throw new Error('Apply or discard the JSON changes first.');}
-function captureFormDraft() {
+function captureFormDraft({metricsProfile=null}={}) {
   const form=$('#new-run-form');if(!form)return;
   state.prefillBaseline=form.elements.baseline_id.value;
   state.formMode=form.elements.mode.value;state.formRestartTarget=form.elements.restart_target.value;
   const gatewayAccessDraft={};
-  try{state.config=readForm(true,{gatewayAccessDraft}).config;state.gatewayAccessDraft=gatewayAccessDraft;}catch{}
+  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;}catch{}
 }
 async function restoreDraft() {
   try{
     const draft=JSON.parse(sessionStorage.getItem('giraffe-draft-v1'));
     if(draft&&draft.config?.targets?.length&&sameConfig(draft.bootstrap&&normalizeRateThreshold(draft.bootstrap),normalizeRateThreshold(state.bootstrap.config))){
       const gatewayAccessDraft=draft.gatewayAccessDraft || {};
-      state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;state.dismissedMigrationNotes=draft.dismissedMigrationNotes || [];
+      state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;state.dismissedMigrationNotes=draft.dismissedMigrationNotes || [];rememberMetricsProfiles(state.config);
       state.migrationNotes=[...new Set([...(draft.migrationNotes || []),...state.dismissedMigrationNotes])];
     }else sessionStorage.removeItem('giraffe-draft-v1');
   }catch{}
@@ -3280,7 +3291,7 @@ async function applyConfig(text=state.jsonDraft,{importing=false,intent}={}) {
     if(!intent.current())return;
     captureFormDraft();
     replaceMigrationNotes(result.migration_notes);
-    state.config=result.config;state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
+    state.config=result.config;rememberMetricsProfiles(result.config);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
     // An explicit restart target in imported/edited JSON remains visible and intentional.
     state.formMode=result.config.restart_target?'cold-start':'normal';state.formRestartTarget=result.config.restart_target;
     state.config.restart_target=null;
@@ -3640,5 +3651,5 @@ document.addEventListener('visibilitychange',()=>{
   else if(location.hash==='#new')schedulePoll(pollNew,version,state.active?300:10000);
   else if(state.active)schedulePoll(pollRunStatus,version,300);
 });
-async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);replaceMigrationNotes(bootstrap.migration_notes);await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
+async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);rememberMetricsProfiles(state.config);replaceMigrationNotes(bootstrap.migration_notes);await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
 init();

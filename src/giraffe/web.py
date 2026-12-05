@@ -1109,6 +1109,7 @@ class _ReportDownload(Response):
 
 def _targets(config: dict) -> list[dict]:
     return [{key: target.get(key, "") for key in ("name", "model", "url")}
+            | {key: target.get(key) for key in ("metrics_profile", "metrics_url")}
             for target in config.get("targets", [])]
 
 

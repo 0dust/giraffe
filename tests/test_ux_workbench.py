@@ -1,5 +1,7 @@
 """Behavior contracts for the redesigned endpoint-check workbench."""
 
+import pytest
+
 from tests.test_ux_catalogue import browser_logic
 from tests.test_ux_setup import run_browser_logic
 
@@ -105,8 +107,8 @@ const original=structuredClone(state.config);
 state.jsonDraft=state.jsonBase='synced';
 state.requestPreview={status:'current'};state.modelDiscovery={status:'connected'};
 renderModelDiscovery=renderRequestPreview=updateBounds=()=>{};
-readForm=()=>{const draft=structuredClone(state.config);draft.targets[0].url=form.elements.url.value;
- draft.targets[0].model=form.elements.model.value;return {config:draft};};
+readForm=(allowEmpty,{metricsProfile}={})=>{const draft=structuredClone(state.config);draft.targets[0].url=form.elements.url.value;
+ draft.targets[0].model=form.elements.model.value;retargetMetricsProfile(state.config.targets[0],draft.targets[0],metricsProfile);return {config:draft};};
 api=()=>{throw new Error('A runtime shortcut must not send traffic');};
 await listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action:'runtime-shortcut'}}:
  q==='[data-runtime]'?{dataset:{runtime:'Ollama'}}:null}});
@@ -136,6 +138,44 @@ assert.equal(state.config.targets[0].metrics_profile,'unknown');
 state.jsonDraft='unapplied';const before=JSON.stringify(state.config);useRuntimeShortcut('SGLang');
 assert.equal(JSON.stringify(state.config),before);assert.match(nodes['#config-error'].textContent,/Apply or discard/);
 """)
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_server_switches_through_the_form_follow_the_metrics_source():
+    from tests.test_concurrent_load_ui_review import FORM
+    browser_logic(FORM + r'''
+const remount=()=>{mount();for(const name of ['url','model'])form.elements[name].setCustomValidity=()=>{};};remount();
+updateBounds=renderModelDiscovery=syncConfigView=toast=()=>{};renderNew=remount;configError=error=>{if(error)throw error;};
+const vllm='http://localhost:8000/v1',sglang='http://localhost:30000/v1',profile=()=>state.config.targets[0].metrics_profile;
+const loaded=structuredClone(state.config);Object.assign(loaded.targets[0],{url:vllm,metrics_profile:'vllm-v1',metrics_url:null});
+loaded.targets.push({...structuredClone(loaded.targets[0]),name:'other',url:'http://other/v1',metrics_profile:'sglang'});
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body),migration_notes:[]};};
+await applyConfig(JSON.stringify(loaded),{importing:true});assert.equal(profile(),'vllm-v1');
+// Typing goes through the real form reader; leaving and returning restores the known profile.
+form.elements.url.value=sglang;captureFormDraft();assert.equal(profile(),'unknown');
+assert.equal(state.config.targets[1].metrics_profile,'sglang');
+form.elements.url.value=vllm+'/';captureFormDraft();assert.equal(profile(),'vllm-v1');
+form.elements.url.value=' '+vllm+' ';form.elements.model.value='other-model';captureFormDraft();assert.equal(profile(),'vllm-v1');
+// A past run's recorded profile is reused only for the same metrics source.
+state.runs=[{targets:[{url:'http://gpu-a/v1',model:'m',metrics_profile:'sglang',metrics_url:null},
+ {url:'http://gpu-b/v1',model:'m',metrics_profile:'sglang',metrics_url:'http://gpu-b:9/metrics'},{url:'http://gpu-c/v1',model:'m'}]}];
+useRecentEndpoint('http://gpu-a/v1','m');assert.equal(profile(),'sglang');
+useRecentEndpoint('http://gpu-b/v1','m');assert.equal(profile(),'unknown');
+useRecentEndpoint('http://gpu-c/v1','m');assert.equal(profile(),'unknown');
+// An explicit metrics URL owns the source: server moves keep it, metrics moves reset it.
+state.config.targets[0].metrics_profile='vllm-v1';form.elements.metrics_url.value='http://scrape/metrics';captureFormDraft();assert.equal(profile(),'unknown');
+state.config.targets[0].metrics_profile='vllm-v1';form.elements.url.value=sglang;captureFormDraft();assert.equal(profile(),'vllm-v1');
+form.elements.metrics_url.value='http://scrape-2/metrics';captureFormDraft();assert.equal(profile(),'unknown');
+form.elements.metrics_url.value='';
+// Quick fill shares the same choke point and keeps its no-op guarantee.
+useRuntimeShortcut('mlx-lm');assert.equal(profile(),'mlx-lm');
+const revision=state.configRevision;useRuntimeShortcut('mlx-lm');assert.equal(state.configRevision,revision);
+useRuntimeShortcut('vLLM');assert.equal(profile(),'vllm-v1');useRuntimeShortcut('SGLang');assert.equal(profile(),'unknown');
+// Whole-config replacements are authoritative, even when the server changes too.
+const applied=structuredClone(state.config);Object.assign(applied.targets[0],{url:'http://new/v1',metrics_profile:'sglang'});
+await applyConfig(JSON.stringify(applied));assert.equal(profile(),'sglang');
+form.elements.url.value='http://elsewhere/v1';captureFormDraft();form.elements.url.value='http://new/v1';captureFormDraft();assert.equal(profile(),'sglang');
+''')
 
 
 def test_history_search_combines_with_outcome_and_escapes_terms():
