@@ -636,6 +636,14 @@ def test_cli_accepts_mtplx_json_metrics_profile():
     assert config.targets[0].metrics_profile == "mtplx"
 
 
+def test_cli_accepts_mlx_lm_metrics_profile():
+    config = configuration(parser().parse_args([
+        "run", "--url", "http://localhost:8080/v1", "--model", "mlx-community/Qwen1.5-0.5B-Chat-4bit",
+        "--metrics-profile", "mlx-lm",
+    ]))
+    assert config.targets[0].metrics_profile == "mlx-lm"
+
+
 def test_cli_and_saved_config_accept_api_version_without_network(tmp_path, monkeypatch, capsys):
     url = "http://server/openai/deployments/example?api-version=2024-02-01"
     config = configuration(parser().parse_args(["run", "--url", url, "--model", "tiny"]))
