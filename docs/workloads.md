@@ -970,8 +970,8 @@ metric names, JSON fields and units:
   partial-stream rates as completed-request decode rates.
   Live scheduler counts, KV occupancy, GPU memory and cumulative/histogram metrics
   remain unsupported. Request text, previews and request/session IDs are not saved.
-- `ollama` and `tensorrt-llm`: no serving Prometheus counter mapping is assumed.
-  Native APIs can supply deployment information, but do not establish scheduler
+- `ollama`, `tensorrt-llm` and `mlx-lm`: no serving Prometheus counter mapping is assumed.
+  Native APIs (where available) can supply deployment information, but do not establish scheduler
   or KV-cache counter coverage at `/metrics`.
 - `unknown`: attempts automatic contract detection; ambiguous or unrecognized
   metric names leave serving counters unmapped.
