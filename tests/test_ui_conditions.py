@@ -122,7 +122,12 @@ def test_dialog_keyboard_navigation_tooltips_request_evidence_and_escape_focus_r
  patchHTML($('#main'),renderTests([],{live:true,conditions:[{...aggregate,condition:{...condition,id:'first'}},aggregate]}));
  const cells=$$('.condition-spot');let prevented=0;const key=(target,key)=>handleConditionKeydown({target,key,preventDefault(){prevented++;}});
  cells[0].focus({preventScroll:true});key(cells[0],'ArrowRight');assert.equal(document.activeElement,cells[1]);assert.equal(cells[1].getAttribute('tabindex'),'0');assert.equal(cells[0].getAttribute('tabindex'),'-1');
- assert.match($('title',cells[1]).textContent,/Concurrent load|Input|output|1,000/);
+ assert.equal($('title',cells[1]),null);
+ assert.match(cells[1].getAttribute('aria-label'),/Concurrent load|Input|output|1,000/);
+ showSpotTip(cells[1],100,100);
+ assert(!$('#spot-tip').hidden);
+ assert.match($('strong',$('#spot-tip')).textContent,/Condition #02/);
+ assert.equal($$('small',$('#spot-tip')).length,2);
  key(cells[1],'Enter');await settle();assert($('#test-dialog').open);
  if(!$('#request-dialog')){const dialog=document.createElement('dialog');dialog.setAttribute('id','request-dialog');document.body.insertBefore(dialog,null);}
  let request=null;const loadRequest=runViewData.loadRequest;runViewData.loadRequest=id=>{request=id;return new Promise(()=>{});};
