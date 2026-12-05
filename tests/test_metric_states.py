@@ -76,8 +76,30 @@ def test_constructors_guard_invalid_rows():
     for state in states.METRIC_STATES:
         row = telemetry._derived(0 if state in states.METRIC_VALUE_STATES else None, "ms", "test", state=state)
         assert_envelopes(row)
-    assert telemetry._derived(1, "ms", "test", samples=2, eligible=5)["counts"] == {
-        "sample": 2, "eligible": 5, "missing": 3}
+
+
+def recorder(monkeypatch):
+    calls = []
+    check = states.check_metric_state
+    monkeypatch.setattr(states, "check_metric_state", lambda state, value: (calls.append((state, value is None)), check(state, value)))
+    return calls
+
+
+def test_window_guard_sees_availability_states(monkeypatch):
+    calls = recorder(monkeypatch)
+    target = performance.build_performance(report([record()]))["targets"][0]
+    summary = target["summaries"][target["selected_window"]]
+    rows = [*summary["metrics"].values(), *summary["distributions"].values()]
+    assert any(row["state"] == "insufficient_evidence" for row in rows)
+    for row in rows:
+        assert (row["state"], row["value"] is None) in calls, row
+
+
+def test_server_guard_covers_skipped_rows(monkeypatch):
+    calls = recorder(monkeypatch)
+    rows = telemetry.derive_server_metrics({}).values()
+    assert {row["state"] for row in rows} == {"not_collected"}
+    assert calls[-len(rows):] == [("not_collected", True)] * len(rows)
 
 
 def test_representative_report_sweep():

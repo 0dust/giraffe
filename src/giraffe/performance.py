@@ -554,8 +554,6 @@ def _window_summary(report, target, window, records, series, observation):
     _bind_existing(report, target, window, population, observation, put)
     _server_rows(report, target, window, observation, put, metrics)
     _baseline_rows(report, target, window, population, put)
-    for row in (*metrics.values(), *distributions.values()):
-        states.check_metric_state(row["state"], row["value"])
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
         "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
@@ -572,6 +570,8 @@ def _window_summary(report, target, window, records, series, observation):
     facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
                         cohort=records, dispatched=dispatched)
     availability = explain_window(metrics, distributions, facts)
+    for row in (*metrics.values(), *distributions.values()):
+        states.check_metric_state(row["state"], row["value"])
     return {"availability": availability, "metrics": metrics, "kpis": list(KPI_IDS), "distributions": distributions,
             "sections": {name: [metrics[key] for key in keys] for name, keys in sections.items()},
             "request_row_indices": [row["number"] - 1 for row in selected_series],
