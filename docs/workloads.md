@@ -1267,7 +1267,8 @@ After the target's first successful inference request, Giraffe reads once where 
 runtime loaded the tested model and saves it as `deployment.model_placement`: `cpu`,
 `gpu`, `mixed` or unavailable, with the runtime, reported model, source, time and
 memory values labelled by what the runtime measures. The read runs beside the
-workload, sends no inference request and never extends the run.
+workload, sends no inference request and is collected once the run's requests are
+finished, so it never shortens any check or target and never extends the run.
 
 - `deployment.discovery: ollama` reads [`GET /api/ps`](https://docs.ollama.com/api/ps).
   `size` is the model's total allocation and `size_vram` the part in GPU memory,

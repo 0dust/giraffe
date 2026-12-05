@@ -1869,23 +1869,35 @@ def _deferred_identity_client(run, target):
                      max_connections=run.connection_limits[target.name], **tls_options)
 
 
-async def _finish_placement(run, target, cancelled):
-    """Store the background placement read; it is already bounded by the run budget."""
+async def _collect_placement(run, cancelled, absorb_cancellation):
+    """Collect every placement read once the run's requests are finished; each read is bounded by the run budget."""
     from giraffe import deployment
-    # Teardown closes the trigger: deferred phases after this never start a read.
-    task = run.placement_tasks.setdefault(target.name, None)
-    current = run.observations[target.name].get("deployment")
-    if task is None:
-        return
-    if cancelled:
-        task.cancel()
-    result = (await asyncio.gather(task, return_exceptions=True))[0]
-    if not current:
-        return
-    if isinstance(result, BaseException):
-        result = deployment.unknown_placement(target, "Run stopped before placement could be observed." if cancelled
-                                              else "Runtime placement inventory unavailable or invalid.")
-    current["model_placement"] = result
+    # Close the trigger for every target: no read starts after collection.
+    tasks = {target.name: run.placement_tasks.setdefault(target.name, None) for target in run.config.targets}
+    stopped = cancelled or run.stop.is_set()
+    for target in run.config.targets:
+        task = tasks[target.name]
+        if task is None:
+            continue
+        if stopped and not task.done():
+            task.cancel()
+        try:
+            result = (await asyncio.gather(task, return_exceptions=True))[0]
+        except asyncio.CancelledError as exc:
+            absorb_cancellation(exc)
+            stopped = True
+            for pending in tasks.values():
+                if pending is not None:
+                    pending.cancel()
+            result = (await asyncio.gather(task, return_exceptions=True))[0]
+        current = run.observations[target.name].get("deployment")
+        if not current:
+            continue
+        if isinstance(result, asyncio.CancelledError):
+            result = deployment.unknown_placement(target, "Run stopped before placement could be observed.")
+        elif isinstance(result, BaseException):
+            result = deployment.unknown_placement(target, "Runtime placement inventory unavailable or invalid.")
+        current["model_placement"] = result
 
 
 async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attribution=False, defer_policy=False,
@@ -1899,7 +1911,6 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
         enabled.discard("gateway_access")
     telemetry_task = None
     telemetry_stop = asyncio.Event()
-    cancelled = False
     from giraffe import deployment, telemetry, workloads
     try:
         reason = run.stop_reason(target.name)
@@ -2215,7 +2226,6 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                     defer_policy=defer_policy, defer_access=defer_access)
             run.finish_checks(target.name, enabled - {"gpu"})
     except asyncio.CancelledError:
-        cancelled = True
         gateway_deadline = (run.duration_limit_scope == "gateway"
                             and states.STOP_REASON_KIND.get(run.reason) == states.STOP_KIND_DURATION)
         run.unfinished[target.name].update(check for (name, check), phase in run.pending_checks.items()
@@ -2239,7 +2249,6 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 telemetry_stop.set()
                 telemetry_task.cancel()
                 await asyncio.gather(telemetry_task, return_exceptions=True)
-            await _finish_placement(run, target, cancelled)
             data = run.observations[target.name]["serving_telemetry"]
             if "gpu" in enabled and "gpu_observation_window" not in run.observations[target.name]:
                 await _finish_gpu_observation(run, target)
@@ -3570,9 +3579,11 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     tasks = ([asyncio.create_task(shared_then_gateway())] if defer_attribution or defer_policy or defer_access
              else start_targets(shared_target))
     monitor = asyncio.create_task(run.monitor(tasks))
+    cancelled = False
     try:
         await asyncio.gather(*tasks)
     except asyncio.CancelledError as exc:
+        cancelled = True
         # Child cleanup can propagate the monitor's cancellation. An older
         # cancellation count on the caller is not a new cancellation request.
         absorb_outer_cancellation(exc)
@@ -3599,6 +3610,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     sampler.set_phase("scoring")
     consume_samples()
     run.inference_finished = True
+    await _collect_placement(run, cancelled, absorb_outer_cancellation)
     judging_summary = None
     if any(spec.scorer == "judge" for spec in run.pack_specs) and not run.stop.is_set() and not run.memory_limit_reached:
         from .judging import judge_records

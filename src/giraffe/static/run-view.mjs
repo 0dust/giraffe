@@ -236,7 +236,7 @@ export function renderDeploymentChange(diff) {
   return `<p class="deployment-change">${escape(summary)}</p>${launch.status==='unverified'?'<p><strong>Launch setting comparison unverified.</strong></p>':''}${warnings.map(warning=>`<p class="hint">${escape(warning)}</p>`).join('')}${settings?`<ul>${settings}</ul>`:''}${diff.confounded?`<p><strong>Confounded: multiple unrelated changes.</strong></p>${intended?`<p class="hint">Intended change: ${escape(fields.join(', '))}</p>`:''}`:''}${diff.unknown_baseline?'<p class="hint">Baseline deployment configuration was not recorded.</p>':''}${diff.interpretation?`<p class="hint">${escape(diff.interpretation)}</p>`:''}`;
 }
 const placementMeasures={total_allocation:'Total allocation',gpu_allocation:'GPU memory (VRAM)',weights:'Weights',context_cache:'Context cache',compute_buffers:'Compute buffers'};
-const placementScope='Observed once after the first successful inference request, beside the workload, at the configured endpoint; other replicas unverified. llama.cpp can keep part of the weights in host memory even when every layer is offloaded; compare the GPU share between runs.';
+const placementScope='Observed once after the first successful inference request, beside the workload, and collected when the run’s requests are finished, so it never shortens any check or target; read at the configured endpoint; other replicas unverified. llama.cpp can keep part of the weights in host memory even when every layer is offloaded; compare the GPU share between runs.';
 // Same rule as placement_visible in deployment.py.
 export const placementVisible=record=>!!record&&typeof record==='object'&&(record.state==='observed'||(record.runtime!==null&&record.runtime!==undefined));
 export function placementText(record) {

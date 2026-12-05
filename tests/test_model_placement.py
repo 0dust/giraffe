@@ -436,7 +436,7 @@ def test_wrong_typed_runtime_field_never_breaks_the_run(monkeypatch):
     assert _placement(report)["reason"] == "Runtime reported invalid placement values."
 
 
-def test_no_placement_read_starts_after_target_teardown(monkeypatch):
+def test_no_placement_read_starts_after_run_level_collection(monkeypatch):
     from types import SimpleNamespace
     from giraffe import runner
     from tests.virtual_clock import run_virtual
@@ -451,9 +451,127 @@ def test_no_placement_read_starts_after_target_teardown(monkeypatch):
         cfg = config("llamacpp")
         run = runner._Run(cfg, None, None)
         run.observations["local"]["deployment"] = {"model_placement": "default"}
-        await runner._finish_placement(run, cfg.targets[0], False)
+        await runner._collect_placement(run, False, None)
         run._observe_placement(cfg.targets[0], SimpleNamespace())
         assert run.placement_tasks == {"local": None}
         assert run.observations["local"]["deployment"]["model_placement"] == "default"
     run_virtual(monkeypatch, scenario())
     assert calls == []
+
+
+def _slow_models(monkeypatch, delay):
+    original = httpx.AsyncClient
+
+    async def respond(request):
+        if request.url.path != "/models":
+            return httpx.Response(404, json={})
+        await asyncio.sleep(delay)
+        return httpx.Response(200, json=llamacpp([device("device", "CUDA0", 10)], model_id="fake-model"))
+    monkeypatch.setattr("giraffe.deployment._discovery_client",
+                        lambda *_: original(transport=httpx.MockTransport(respond)))
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_slow_placement_never_delays_the_next_sequential_target(monkeypatch):
+    from giraffe import runner
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    def run(delay):
+        _slow_models(monkeypatch, delay)
+
+        async def scenario():
+            with SimEndpoint() as first, SimEndpoint() as second:
+                cfg = RunConfig.model_validate({
+                    "targets": [{"name": "one", "url": first.url, "model": "fake-model",
+                                 "deployment": {"discovery": "llamacpp"}},
+                                {"name": "two", "url": second.url, "model": "fake-model"}],
+                    "checks": ["correctness"], "overlap_models": False, "context_limit": 2048,
+                    "max_output_tokens": 128, "max_duration_seconds": 1.75, "metrics_timeout_seconds": 2})
+                return await runner.run_suite(cfg), len(first.requests), len(second.requests)
+        return run_virtual(monkeypatch, scenario())
+
+    control, *control_counts = run(0)
+    slow, *slow_counts = run(3)
+    assert slow_counts == control_counts and min(control_counts) > 0
+    assert all(c.status == "pass" for c in control.checks if c.id == "correctness")
+    assert all(c.status == "pass" for c in slow.checks if c.id == "correctness")
+    assert slow.observations["targets"]["one"]["deployment"]["model_placement"]["state"] in {"observed", "unavailable"}
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_slow_placement_never_delays_deferred_gateway_access(monkeypatch):
+    from giraffe import runner
+    from tests.virtual_clock import run_virtual
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    monkeypatch.setenv("DENY_KEY", "deny-secret")
+    original = httpx.AsyncClient
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        if request.headers.get("authorization") == "Bearer deny-secret":
+            return httpx.Response(401, json={"error": {"type": "token_not_found_in_db"}})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"},
+                                                      "finish_reason": "stop"}]})
+
+    def run(delay):
+        _slow_models(monkeypatch, delay)
+        sent = []
+
+        def counted(request):
+            sent.append(request)
+            return handler(request)
+        monkeypatch.setattr(httpx, "AsyncClient",
+                            lambda **kw: original(transport=httpx.MockTransport(counted), **kw))
+        cfg = RunConfig.model_validate({
+            "targets": [{"name": "proxy", "url": "http://proxy/v1", "model": "fake-model", "route": "gateway",
+                         "deployment": {"discovery": "llamacpp"},
+                         "test_identities": {"allowed": {"api_key_env": "ALLOW_KEY"},
+                                             "denied": {"api_key_env": "DENY_KEY"}}}],
+            "checks": ["access", "gateway_access"], "stream": False, "max_duration_seconds": 1.75,
+            "metrics_timeout_seconds": 2, "gateway_access": {"profile": "litellm", "cases": [
+                {"name": "valid", "identity": "allowed", "expected": "allow"},
+                {"name": "invalid", "identity": "denied", "expected": "deny"}]}})
+        report = run_virtual(monkeypatch, runner.run_suite(cfg))
+        monkeypatch.setattr(httpx, "AsyncClient", original)
+        return report, len([r for r in sent if r.method == "POST"])
+
+    control, control_sent = run(0)
+    slow, slow_sent = run(3)
+    assert slow_sent == control_sent == 3
+    for report in (control, slow):
+        assert {c.id: c.status for c in report.checks if c.id in {"access", "gateway_access"}} == {
+            "access": "pass", "gateway_access": "pass"}
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_cancelled_run_leaves_no_placement_task_running(monkeypatch):
+    from giraffe import runner
+    started = asyncio.Event()
+
+    async def respond(request, endpoint):
+        if request.url.path != "/models":
+            return httpx.Response(404, json={})
+        started.set()
+        await asyncio.sleep(3600)
+
+    real_run_suite = runner.run_suite
+    seen = {}
+
+    async def cancel_after_read(cfg, **kwargs):
+        task = asyncio.create_task(real_run_suite(cfg, **kwargs))
+        await started.wait()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError as exc:
+            report = exc.giraffe_report
+        seen["pending"] = [t for t in asyncio.all_tasks() if "counted" in repr(t.get_coro())
+                           and not t.done()]
+        return report
+    monkeypatch.setattr(runner, "run_suite", cancel_after_read)
+    report, _, calls = _virtual_run(monkeypatch, "llamacpp", respond, max_duration_seconds=60,
+                                    metrics_timeout_seconds=10)
+    assert calls == ["local"] and seen["pending"] == []
+    assert _placement(report)["reason"] == "Run stopped before placement could be observed."
