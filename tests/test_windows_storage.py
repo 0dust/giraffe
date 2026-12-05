@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -214,3 +215,66 @@ def test_publish_gives_up_after_retry_budget(tmp_path, monkeypatch):
             replace_run_file(source, destination)
     assert source.read_bytes() == b"new"
     assert destination.read_bytes() == b"old"
+
+
+def _scripted_kernel(monkeypatch, *, move_errors, create_error=None, rename_error=None):
+    """Fake kernel32: each falsy result sets the next scripted last-error code."""
+    from giraffe import _windows_files
+
+    calls = {"move": 0}
+    last = []
+    sleeps = []
+    moves = list(move_errors)
+
+    def move(source, destination, flags):
+        calls["move"] += 1
+        code = moves.pop(0) if len(moves) > 1 else moves[0]
+        last.append(code)
+        return code is None
+
+    def create(*args):
+        if create_error is None:
+            return 42
+        last.append(create_error)
+        return _windows_files._INVALID_HANDLE
+
+    def rename(*args):
+        last.append(rename_error)
+        return rename_error is None
+
+    kernel = types.SimpleNamespace(MoveFileExW=move, CreateFileW=create,
+                                   SetFileInformationByHandle=rename, CloseHandle=lambda handle: True)
+    monkeypatch.setattr(_windows_files, "_kernel", kernel)
+    monkeypatch.setattr(_windows_files.ctypes, "get_last_error", lambda: last[-1])
+    monkeypatch.setattr(_windows_files.clock, "thread_sleep", sleeps.append)
+    return _windows_files, calls, sleeps
+
+
+@pytest.mark.skipif(os.name != "nt", reason="_windows_files loads kernel32")
+def test_unsupported_rename_fallback_keeps_retrying(monkeypatch):
+    windows, calls, sleeps = _scripted_kernel(monkeypatch, move_errors=[32, None], rename_error=87)
+    monkeypatch.setattr(windows, "PUBLISH_RETRY_SECONDS", 60.0)
+    windows.move_file("a.tmp", "a.json", replace=True)
+    assert calls["move"] == 2
+    assert len(sleeps) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="_windows_files loads kernel32")
+def test_unsupported_rename_fallback_reports_sharing_error_after_budget(monkeypatch):
+    windows, calls, sleeps = _scripted_kernel(monkeypatch, move_errors=[32], rename_error=50)
+    now = [0.0]
+    monkeypatch.setattr(windows.clock, "monotonic", lambda: now[0])
+    monkeypatch.setattr(windows.clock, "thread_sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(windows, "PUBLISH_RETRY_SECONDS", 0.5)
+    with pytest.raises(PermissionError) as raised:
+        windows.move_file("a.tmp", "a.json", replace=True)
+    assert raised.value.winerror == 32
+    assert calls["move"] > 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="_windows_files loads kernel32")
+def test_real_rename_fallback_error_is_raised_immediately(monkeypatch):
+    windows, calls, sleeps = _scripted_kernel(monkeypatch, move_errors=[32], create_error=2)
+    with pytest.raises(FileNotFoundError):
+        windows.move_file("a.tmp", "a.json", replace=True)
+    assert not sleeps

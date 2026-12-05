@@ -61,6 +61,9 @@ _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _RETRYABLE_PUBLISH_ERRORS = (5, 32, 33)  # access denied, sharing violation, lock violation
 PUBLISH_RETRY_SECONDS = 2.0
+# FAT/exFAT, many SMB shares and Windows before 1709 lack FileRenameInfoEx; there the
+# MoveFileEx sharing error is the real cause and stays retryable.
+_RENAME_FALLBACK_UNSUPPORTED = (1, 50, 87)  # invalid function, not supported, invalid parameter
 
 
 def reparse_tag(handle):
@@ -199,10 +202,12 @@ def _publish_once(source, destination, replace):
     handle = _kernel.CreateFileW(os.fspath(source), _DELETE, _SHARE_READ_WRITE_DELETE, None,
                                  _OPEN_EXISTING, _WRITE_THROUGH | _OPEN_REPARSE_POINT, None)
     if handle == _INVALID_HANDLE:
-        return ctypes.get_last_error()
+        fallback_error = ctypes.get_last_error()
+        return error if fallback_error in _RENAME_FALLBACK_UNSUPPORTED else fallback_error
     try:
         if not _kernel.SetFileInformationByHandle(handle, _FILE_RENAME_INFO_EX, buffer, len(buffer)):
-            return ctypes.get_last_error()
+            fallback_error = ctypes.get_last_error()
+            return error if fallback_error in _RENAME_FALLBACK_UNSUPPORTED else fallback_error
     finally:
         _kernel.CloseHandle(handle)
     return None
