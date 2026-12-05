@@ -3,7 +3,7 @@ config_version: 2
 # Omitting checks uses the shared access, serving, correctness, first_output defaults.
 targets:
   - name: llamacpp
-    url: http://127.0.0.1:8080/v1
+    url: http://127.0.0.1:9931/v1
     model: replace-with-served-model-id
     metrics_profile: llamacpp
-    metrics_url: http://127.0.0.1:8080/metrics
+    metrics_url: http://127.0.0.1:9931/metrics

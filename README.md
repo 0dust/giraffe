@@ -104,8 +104,8 @@ giraffe run --config giraffe.yaml
 
 `init` discovers the model when exactly one is served; otherwise edit the model
 placeholder. It refuses to overwrite `giraffe.yaml` without `--force`.
-Supported engines are `ollama`, `vllm`, `sglang`, `llamacpp`, `tgi`, `lmdeploy`
-and `tensorrt-llm`. The repository also has detailed examples:
+Supported engines are `ollama`, `vllm`, `sglang`, `llamacpp`, `tgi`, `lmdeploy`,
+`tensorrt-llm` and `mlx-lm`. The repository also has detailed examples:
 
 | Engine | YAML configuration |
 | --- | --- |
@@ -116,6 +116,7 @@ and `tensorrt-llm`. The repository also has detailed examples:
 | TensorRT-LLM | [`tensorrt-llm.yaml`](https://github.com/0dust/giraffe/blob/main/examples/tensorrt-llm.yaml) |
 | LMDeploy | [`lmdeploy.yaml`](https://github.com/0dust/giraffe/blob/main/examples/lmdeploy.yaml) |
 | Hugging Face TGI | [`tgi.yaml`](https://github.com/0dust/giraffe/blob/main/examples/tgi.yaml) |
+| mlx-lm (`mlx_lm.server`) | [`mlx-lm.yaml`](https://github.com/0dust/giraffe/blob/main/examples/mlx-lm.yaml) |
 
 Edit the generated `giraffe.yaml` for your endpoint, model, checks and limits:
 
