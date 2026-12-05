@@ -1,5 +1,7 @@
 """Behavior contracts for the redesigned endpoint-check workbench."""
 
+import json
+
 import pytest
 
 from tests.test_ux_catalogue import browser_logic
@@ -295,6 +297,13 @@ type({url:'http://away/v1'});assert.equal(type({url:'http://new/v1'}),'unknown')
 await load({url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/service/%2E/metrics',metrics_profile:'vllm-v1'});
 assert.equal(type({metrics_url:'http://localhost:9400/service/metrics'}),'unknown');
 assert.equal(type({metrics_url:'http://LOCALHOST:9400/service/%2E/metrics#frag'}),'vllm-v1');
+// Review 4810976028: compare as HTTPX requests it; dot segments clear, UTF-8 escapes match, %2E stays distinct.
+await load({url:'http://localhost/v1',metrics_url:null,metrics_profile:'vllm-v1'});
+assert.equal(type({metrics_url:'http://LOCALHOST:80/monitor/../metrics'}),'vllm-v1');
+await load({url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/café/metrics',metrics_profile:'sglang'});
+assert.equal(type({metrics_url:'http://localhost:9400/caf%C3%A9/metrics'}),'sglang');
+await load({url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/service/metrics',metrics_profile:'vllm-v1'});
+assert.equal(type({metrics_url:'http://localhost:9400/service/%2E/metrics'}),'unknown');
 // Review 4810897508: Quick fill decides on the edited form, not the last captured config.
 await load({url:'http://unrelated/v1',metrics_profile:'unknown'});
 state.runs=[{targets:[{url:'http://localhost:8000/v1',model:'m',metrics_profile:'mlx-lm'}]}];
@@ -311,6 +320,31 @@ assert(!metricsProfiles.has('http://shared:8000/metrics'));
 await load({url:'http://unrelated/v1',metrics_profile:'unknown'});state.runs=[{targets:[vllmTarget]},{targets:[sglangTarget]}];
 useRecentEndpoint(sglangTarget.url,'s');assert.equal(profile(),'sglang');
 """)
+
+HTTPX_PARITY_URLS = [
+    "http://LOCALHOST:80/monitor/../metrics", "http://localhost:9400/café/metrics",
+    "http://localhost:9400/caf%C3%A9/metrics", "http://localhost:9400/service/%2E/metrics",
+    "http://localhost:9400/a b/metrics?x=1#f", "http://localhost:9400/a/./metrics", "http://localhost:9400/a/..",
+    "http://localhost:9400/../../metrics", "http://localhost:9400/a/%2e/metrics", "http://localhost:9400/a%2Fb/metrics",
+    "http://localhost:9400/a%c3%a9/%C3%A9/metrics", "http://Exporter.LOCAL:9400/metrics", "http://localhost:80/metrics",
+    "http://localhost:8080/metrics", "https://localhost:443/metrics", "http://localhost:9400/metrics?q=a b&n=é",
+    "http://localhost:9400", "http://localhost:9400/metrics#section", "http://localhost:9400/a//../b",
+]
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_explicit_metrics_source_matches_httpx_request_url():
+    httpx = pytest.importorskip("httpx")
+    expected = []
+    for raw in HTTPX_PARITY_URLS:
+        url = httpx.URL(raw)
+        # The request line HTTPX sends: normalized netloc plus raw path (an empty path is requested as "/").
+        expected.append(f"{url.scheme}://{url.netloc.decode()}{url.raw_path.decode()}")
+    browser_logic(f"""
+const urls={json.dumps(HTTPX_PARITY_URLS)},expected={json.dumps(expected)};
+assert.deepEqual(urls.map(metrics_url=>metricsSource({{metrics_url}})),expected);
+""")
+
 
 def test_history_search_combines_with_outcome_and_escapes_terms():
     run_browser_logic(r"""

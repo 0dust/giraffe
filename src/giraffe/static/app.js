@@ -2565,14 +2565,19 @@ function renderRecentEndpoints() {
 // Remembers the form target's authoritative profile (whole-config loads, Quick fill) per scrape URL; typing records nothing.
 const metricsProfiles=new Map();
 // The URL the runner scrapes (telemetry._scrape_runtime), as its HTTP client normalizes it: metrics_url, else the server origin's /metrics.
-// An explicit metrics_url keeps its path and query as written (HTTPX sends /a/%2E/b and /a/b distinctly); only the origin is normalized.
+// An explicit metrics_url is compared as HTTPX requests it (httpx._urlparse): origin normalized, literal ./.. segments
+// dropped (never %2E), characters outside its path/query safe sets UTF-8 percent-encoded, existing %XX kept, fragment dropped.
+const httpxQuote=(text,unsafe)=>text.replace(/%[0-9A-Fa-f]{2}|./gsu,c=>c.length===3||/^[\x21-\x7e]$/.test(c)&&!unsafe.includes(c)?c:encodeURIComponent(c));
+function httpxRequestPath(explicit) {
+  const rest=explicit.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i,'').split('#')[0],q=rest.indexOf('?'),out=[];
+  for(const part of (q<0?rest:rest.slice(0,q)).split('/'))if(part==='..'){if(out.length&&!(out.length===1&&out[0]===''))out.pop();}else if(part!=='.')out.push(part);
+  const path=httpxQuote(out.join('/'),'"<>`{}');
+  return `${path.startsWith('/')?path:`/${path}`}${q<0?'':`?${httpxQuote(rest.slice(q+1),'"<>')}`}`;
+}
 function metricsSource(target) {
   const explicit=String(target?.metrics_url || '').trim(),raw=String(target?.url || '').trim();
-  try{
-    if(!explicit)return `${new URL(raw).origin}/metrics`;
-    const rest=explicit.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i,'').split('#')[0];
-    return `${new URL(explicit).origin}${rest.startsWith('/')?rest:`/${rest}`}`;
-  }catch{return explicit || raw;}
+  try{return explicit?`${new URL(explicit).origin}${httpxRequestPath(explicit)}`:`${new URL(raw).origin}/metrics`;}
+  catch{return explicit || raw;}
 }
 function rememberMetricsProfiles(targets) {const target=targets?.[0];if(target)metricsProfiles.set(metricsSource(target),target.metrics_profile || 'unknown');}
 // Session memory first, then the newest run on the same source: its target with this url and model, else its agreed
