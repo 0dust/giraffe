@@ -1075,3 +1075,17 @@ async def test_web_conditions_keep_scheduled_cell_visible_while_awaiting_verdict
         saved, = [row for row in detail["report"]["conditions"] if row["condition_id"] == identifier]
         assert saved["aggregate_status"] == "passed"
         assert saved["planned"] == 2 and saved["planned_kind"] == "exact"
+
+
+def test_inconclusive_scheduled_window_condition_records_why():
+    from giraffe.conditions import aggregate_conditions
+
+    reason = "Some max_completion_ms measurements are missing or affected by client scheduling delay."
+    window = {"id": "multi_user_2_arrivals", "scheduled_offers": 2, "status": "inconclusive",
+              "users": [{"user_id": "u1", "reasons": [reason]}, {"user_id": "u2", "reasons": [reason]}]}
+    report = {"observations": {"targets": {}}, "requests": [],
+              "checks": [{"id": "multi_user", "target": "t", "status": "inconclusive",
+                          "metrics": {"multi_user": {"windows": [window]}}}]}
+    row, = aggregate_conditions(report)
+    assert row["aggregate_status"] == "inconclusive"
+    assert row["reasons"] == [reason]
