@@ -456,6 +456,7 @@ class _Run:
             base, extra = divmod(config.max_requests, len(config.targets))
             self.quotas = {t.name: base + (i < extra) for i, t in enumerate(config.targets)}
         self.preparation_residency = {}
+        self.placement_tasks: dict[str, asyncio.Task | None] = {}
         self.unfinished = defaultdict(set)
         self.observations = {t.name: {
                                      "restart": None, "metrics": []}
@@ -1055,6 +1056,14 @@ class _Run:
                 return "check", check, None
         return "run", None, None
 
+    def _observe_placement(self, target, record):
+        """Read placement once, beside the workload, after the target's first successful inference."""
+        if target.name in self.placement_tasks or request_outcome(record) != "ok":
+            return
+        from .deployment import model_placement
+        self.placement_tasks[target.name] = asyncio.create_task(
+            model_placement(target, self.config, deadline=self.deadline, stop=self.stop))
+
     async def request(self, target, client, spec, event=None, on_start=None, timeout_override=None,
                       *, slot_reserved=False, budget_reserved=False, deadline_override=None,
                       admission_deadline=None, prepared_admission=False, admission_check=None,
@@ -1475,6 +1484,7 @@ class _Run:
                     failure = failure or exc
                 finally:
                     self.records.append(record)
+                    self._observe_placement(target, record)
                     if record.scenario not in states.SETUP_PROBE_SCENARIOS:
                         self.saved_counts[record.target] += 1
                         self._publish_request_counts()
@@ -1859,6 +1869,47 @@ def _deferred_identity_client(run, target):
                      max_connections=run.connection_limits[target.name], **tls_options)
 
 
+async def _collect_placement(run, cancelled, absorb_cancellation):
+    """Collect every placement read once the run's requests are finished; each read is bounded by the run budget."""
+    from giraffe import deployment
+    # Close the trigger for every target: no read starts after collection.
+    tasks = {target.name: run.placement_tasks.setdefault(target.name, None) for target in run.config.targets}
+    pending = {task for task in tasks.values() if task is not None and not task.done()}
+    if pending:
+        stop_wait = asyncio.create_task(run.stop.wait())
+        try:
+            # Race every pending read against Stop; once Stop is seen, every unfinished read is cancelled.
+            while pending and not cancelled and not run.stop.is_set():
+                try:
+                    await asyncio.wait(pending | {stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+                except asyncio.CancelledError as exc:
+                    absorb_cancellation(exc)
+                    cancelled = True
+                pending = {task for task in pending if not task.done()}
+            for task in pending:
+                task.cancel()
+            stop_wait.cancel()
+            try:
+                await asyncio.gather(stop_wait, *pending, return_exceptions=True)
+            except asyncio.CancelledError as exc:
+                absorb_cancellation(exc)
+                await asyncio.gather(stop_wait, *pending, return_exceptions=True)
+        finally:
+            stop_wait.cancel()
+    for target in run.config.targets:
+        task = tasks[target.name]
+        current = run.observations[target.name].get("deployment")
+        if task is None or not current:
+            continue
+        if task in pending or task.cancelled():
+            result = deployment.unknown_placement(target, "Run stopped before placement could be observed.")
+        elif task.exception() is not None:
+            result = deployment.unknown_placement(target, "Runtime placement inventory unavailable or invalid.")
+        else:
+            result = task.result()
+        current["model_placement"] = result
+
+
 async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attribution=False, defer_policy=False,
                   defer_access=False):
     config, enabled = run.config, set(run.config.checks)
@@ -1882,6 +1933,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             "before_preparation": run.preparation_residency.get(target.name, deployment.unknown_residency(target, "Initial observation unavailable.")),
             "after_preparation": deployment.unknown_residency(target, "Preparation did not reach the second observation."),
         }
+        run.observations[target.name]["deployment"]["model_placement"] = deployment.unknown_placement(
+            target, "No inference request succeeded, so placement was not observed.")
         if not await _restart(run, target):
             run.stop_reason(target.name)
             return
@@ -3536,9 +3589,11 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     tasks = ([asyncio.create_task(shared_then_gateway())] if defer_attribution or defer_policy or defer_access
              else start_targets(shared_target))
     monitor = asyncio.create_task(run.monitor(tasks))
+    cancelled = False
     try:
         await asyncio.gather(*tasks)
     except asyncio.CancelledError as exc:
+        cancelled = True
         # Child cleanup can propagate the monitor's cancellation. An older
         # cancellation count on the caller is not a new cancellation request.
         absorb_outer_cancellation(exc)
@@ -3565,6 +3620,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     sampler.set_phase("scoring")
     consume_samples()
     run.inference_finished = True
+    await _collect_placement(run, cancelled, absorb_outer_cancellation)
     judging_summary = None
     if any(spec.scorer == "judge" for spec in run.pack_specs) and not run.stop.is_set() and not run.memory_limit_reached:
         from .judging import judge_records

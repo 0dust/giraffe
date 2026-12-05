@@ -1,5 +1,9 @@
 """Behavior contracts for the redesigned endpoint-check workbench."""
 
+import json
+
+import pytest
+
 from tests.test_ux_catalogue import browser_logic
 from tests.test_ux_setup import run_browser_logic
 
@@ -105,8 +109,8 @@ const original=structuredClone(state.config);
 state.jsonDraft=state.jsonBase='synced';
 state.requestPreview={status:'current'};state.modelDiscovery={status:'connected'};
 renderModelDiscovery=renderRequestPreview=updateBounds=()=>{};
-readForm=()=>{const draft=structuredClone(state.config);draft.targets[0].url=form.elements.url.value;
- draft.targets[0].model=form.elements.model.value;return {config:draft};};
+readForm=(allowEmpty,{metricsProfile}={})=>{const draft=structuredClone(state.config);draft.targets[0].url=form.elements.url.value;
+ draft.targets[0].model=form.elements.model.value;retargetMetricsProfile(state.config.targets[0],draft.targets[0],metricsProfile);return {config:draft};};
 api=()=>{throw new Error('A runtime shortcut must not send traffic');};
 await listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action:'runtime-shortcut'}}:
  q==='[data-runtime]'?{dataset:{runtime:'Ollama'}}:null}});
@@ -135,6 +139,210 @@ assert.equal(form.elements.url.value,'http://localhost:8000/v1');
 assert.equal(state.config.targets[0].metrics_profile,'unknown');
 state.jsonDraft='unapplied';const before=JSON.stringify(state.config);useRuntimeShortcut('SGLang');
 assert.equal(JSON.stringify(state.config),before);assert.match(nodes['#config-error'].textContent,/Apply or discard/);
+""")
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_server_switches_through_the_form_follow_the_metrics_source():
+    from tests.test_concurrent_load_ui_review import FORM
+    browser_logic(FORM + r'''
+const remount=()=>{mount();for(const name of ['url','model'])form.elements[name].setCustomValidity=()=>{};};remount();
+updateBounds=renderModelDiscovery=syncConfigView=toast=()=>{};renderNew=remount;configError=error=>{if(error)throw error;};
+const vllm='http://localhost:8000/v1',sglang='http://localhost:30000/v1',profile=()=>state.config.targets[0].metrics_profile;
+const loaded=structuredClone(state.config);Object.assign(loaded.targets[0],{url:vllm,metrics_profile:'vllm-v1',metrics_url:null});
+loaded.targets.push({...structuredClone(loaded.targets[0]),name:'other',url:'http://other/v1',metrics_profile:'sglang'});
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body),migration_notes:[]};};
+await applyConfig(JSON.stringify(loaded),{importing:true});assert.equal(profile(),'vllm-v1');
+// Typing goes through the real form reader; leaving and returning restores the known profile.
+form.elements.url.value=sglang;captureFormDraft();assert.equal(profile(),'unknown');
+assert.equal(state.config.targets[1].metrics_profile,'sglang');
+form.elements.url.value=vllm+'/';captureFormDraft();assert.equal(profile(),'vllm-v1');
+form.elements.url.value=' '+vllm+' ';form.elements.model.value='other-model';captureFormDraft();assert.equal(profile(),'vllm-v1');
+// A past run's recorded profile is reused only for the same metrics source.
+state.runs=[{targets:[{url:'http://gpu-a/v1',model:'m',metrics_profile:'sglang',metrics_url:null},
+ {url:'http://gpu-b/v1',model:'m',metrics_profile:'sglang',metrics_url:'http://gpu-b:9/metrics'},{url:'http://gpu-c/v1',model:'m'}]}];
+useRecentEndpoint('http://gpu-a/v1','m');assert.equal(profile(),'sglang');
+useRecentEndpoint('http://gpu-b/v1','m');assert.equal(profile(),'unknown');
+useRecentEndpoint('http://gpu-c/v1','m');assert.equal(profile(),'unknown');
+// An explicit metrics URL owns the source: server moves keep it, metrics moves reset it.
+state.config.targets[0].metrics_profile='vllm-v1';form.elements.metrics_url.value='http://scrape/metrics';captureFormDraft();assert.equal(profile(),'unknown');
+state.config.targets[0].metrics_profile='vllm-v1';form.elements.url.value=sglang;captureFormDraft();assert.equal(profile(),'vllm-v1');
+form.elements.metrics_url.value='http://scrape-2/metrics';captureFormDraft();assert.equal(profile(),'unknown');
+form.elements.metrics_url.value='';
+// Quick fill shares the same choke point and keeps its no-op guarantee.
+useRuntimeShortcut('mlx-lm');assert.equal(profile(),'mlx-lm');
+const revision=state.configRevision;useRuntimeShortcut('mlx-lm');assert.equal(state.configRevision,revision);
+useRuntimeShortcut('vLLM');assert.equal(profile(),'vllm-v1');useRuntimeShortcut('SGLang');assert.equal(profile(),'unknown');
+// Whole-config replacements are authoritative, even when the server changes too.
+const applied=structuredClone(state.config);Object.assign(applied.targets[0],{url:'http://new/v1',metrics_profile:'sglang'});
+await applyConfig(JSON.stringify(applied));assert.equal(profile(),'sglang');
+form.elements.url.value='http://elsewhere/v1';captureFormDraft();form.elements.url.value='http://new/v1';captureFormDraft();assert.equal(profile(),'sglang');
+// A non-mlx Quick fill on the same URL clears a stale mlx-lm profile, once.
+form.elements.url.value='http://localhost:8000/v1';captureFormDraft();state.config.targets[0].metrics_profile='mlx-lm';
+let quickRevision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(profile(),'unknown');assert.notEqual(state.configRevision,quickRevision);
+quickRevision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(state.configRevision,quickRevision);
+// A profile chosen through the form survives a URL round trip.
+const mlx=structuredClone(state.config);Object.assign(mlx.targets[0],{url:'http://localhost:8080/v1',metrics_profile:'unknown'});
+await applyConfig(JSON.stringify(mlx));useRuntimeShortcut('mlx-lm');assert.equal(profile(),'mlx-lm');
+form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://localhost:8080/v1';captureFormDraft();assert.equal(profile(),'mlx-lm');
+// The most recent run on a source decides, including 'unknown'; an authoritative 'unknown' load is remembered too.
+state.runs=[{targets:[{url:'http://gpu-d/v1',model:'m',metrics_profile:'unknown'}]},{targets:[{url:'http://gpu-d/v1',model:'m',metrics_profile:'sglang'}]}];
+useRecentEndpoint('http://gpu-d/v1','m');assert.equal(profile(),'unknown');
+state.runs=[];const plain=structuredClone(state.config);Object.assign(plain.targets[0],{url:'http://gpu-e/v1',metrics_profile:'sglang'});
+await applyConfig(JSON.stringify(plain));plain.targets[0].metrics_profile='unknown';await applyConfig(JSON.stringify(plain));
+form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://gpu-e/v1';captureFormDraft();assert.equal(profile(),'unknown');
+// A newer authoritative 'unknown' replaces an older profile for the same source.
+const older=structuredClone(state.config);Object.assign(older.targets[0],{url:'http://gpu-u/v1',metrics_profile:'sglang'});
+await applyConfig(JSON.stringify(older));const newer=structuredClone(state.config);newer.targets[0].metrics_profile='unknown';
+await applyConfig(JSON.stringify(newer));
+form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://gpu-u/v1';captureFormDraft();assert.equal(profile(),'unknown');
+// Review 4810587967: the source is the URL the runner scrapes, not the address text.
+const proxied=structuredClone(state.config);Object.assign(proxied.targets[0],{url:'http://localhost:8000/v1',metrics_profile:'vllm-v1',metrics_url:null});
+await applyConfig(JSON.stringify(proxied));form.elements.url.value='http://localhost:8000/proxy/v1';captureFormDraft();assert.equal(profile(),'vllm-v1');
+Object.assign(proxied.targets[0],{metrics_url:'http://localhost:9400/metrics'});await applyConfig(JSON.stringify(proxied));
+form.elements.metrics_url.value='http://localhost:9400/metrics/';captureFormDraft();assert.equal(profile(),'unknown');
+// Review 4810587968: Quick fill leaves an explicit exporter's profile alone.
+const exporter=structuredClone(state.config);Object.assign(exporter.targets[0],{url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'vllm-v1'});
+await applyConfig(JSON.stringify(exporter));
+form.elements.metrics_url.value='http://localhost:9400/metrics';captureFormDraft();assert.equal(profile(),'vllm-v1');
+useRuntimeShortcut('mlx-lm');assert.equal(profile(),'vllm-v1');useRuntimeShortcut('vLLM');assert.equal(profile(),'vllm-v1');
+assert.equal(form.elements.url.value,'http://localhost:8000/v1');
+// Review 4810587972: Recent follows the newest run's 'unknown', not an older override.
+form.elements.metrics_url.value='';captureFormDraft();
+state.runs=[{targets:[{url:'http://sglang-host:30000/v1',model:'m',metrics_profile:'unknown'}]},{targets:[{url:'http://sglang-host:30000/v1',model:'m',metrics_profile:'vllm-v1'}]}];
+useRecentEndpoint('http://sglang-host:30000/v1','m');assert.equal(profile(),'unknown');
+// Review 4810587978: two targets sharing an exporter keep their own profiles.
+const shared=structuredClone(state.config);shared.targets=[{...shared.targets[0],url:'http://a/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'sglang'},
+ {...shared.targets[0],name:'second',url:'http://b/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'vllm-v1'}];
+await applyConfig(JSON.stringify(shared));
+form.elements.metrics_url.value='http://localhost:9401/metrics';captureFormDraft();form.elements.metrics_url.value='http://localhost:9400/metrics';captureFormDraft();
+assert.equal(profile(),'sglang');assert.equal(state.config.targets[1].metrics_profile,'vllm-v1');
+''')
+
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_metrics_profile_matrix_follows_target_and_normalized_scrape_url():
+    from tests.test_concurrent_load_ui_review import FORM
+    browser_logic(FORM + r"""
+const remount=()=>{mount();for(const name of ['url','model'])form.elements[name].setCustomValidity=()=>{};};remount();
+updateBounds=renderModelDiscovery=syncConfigView=toast=()=>{};renderNew=remount;configError=error=>{if(error)throw error;};
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body),migration_notes:[]};};
+const base=structuredClone(state.config.targets[0]),profile=()=>state.config.targets[0].metrics_profile;
+const load=async(...targets)=>{metricsProfiles.clear();state.runs=[];const config=structuredClone(state.config);
+ config.targets=targets.map((t,i)=>({...structuredClone(base),name:i?'t'+i:'local',model:'m',metrics_url:null,...t}));
+ await applyConfig(JSON.stringify(config));form.elements.metrics_url.value=config.targets[0].metrics_url || '';};
+const type=(fields)=>{for(const [k,v] of Object.entries(fields))form.elements[k].value=v;captureFormDraft();return profile();};
+// Typing a new server, the same server, a path-only change, and host case / default-port variants.
+await load({url:'http://localhost/v1',metrics_profile:'vllm-v1'});
+assert.equal(type({url:'http://localhost/v1'}),'vllm-v1');assert.equal(type({url:'http://localhost/proxy/v1'}),'vllm-v1');
+assert.equal(type({url:'http://LOCALHOST:80/v1'}),'vllm-v1');assert.equal(type({url:'http://elsewhere/v1'}),'unknown');
+assert.equal(type({url:'http://localhost/v1'}),'vllm-v1');
+// Explicit metrics_url: set to a new exporter, trailing slash is distinct, equivalent spelling and clearing keep it.
+assert.equal(type({metrics_url:'http://scrape/metrics'}),'unknown');assert.equal(type({metrics_url:'http://localhost/metrics/'}),'unknown');
+assert.equal(type({metrics_url:'http://localhost:80/metrics'}),'vllm-v1');assert.equal(type({metrics_url:''}),'vllm-v1');
+// Review 4810702906: an explicit, differently spelled scrape URL equal to the inferred one keeps the profile when cleared.
+await load({url:'http://localhost/v1',metrics_url:'http://LOCALHOST:80/metrics',metrics_profile:'vllm-v1'});
+assert.equal(type({metrics_url:''}),'vllm-v1');
+// Quick fill for every runtime without metrics_url: mlx-lm forces its parser, the others resolve normally, repeats are no-ops.
+const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
+for(const runtime of Object.keys(urls)){
+ await load({url:'http://start/v1',metrics_profile:'sglang'});useRuntimeShortcut(runtime);
+ assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),runtime==='mlx-lm'?'mlx-lm':'unknown');
+ const revision=state.configRevision;useRuntimeShortcut(runtime);assert.equal(state.configRevision,revision);
+ // A stale mlx-lm on the runtime's own source is cleared once by any other runtime.
+ if(runtime!=='mlx-lm'){await load({url:urls[runtime],metrics_profile:'mlx-lm'});useRuntimeShortcut(runtime);assert.equal(profile(),'unknown');
+  const again=state.configRevision;useRuntimeShortcut(runtime);assert.equal(state.configRevision,again);}
+ // With an explicit metrics URL Quick fill never touches the profile.
+ await load({url:'http://start/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'mlx-lm'});useRuntimeShortcut(runtime);
+ assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),'mlx-lm');
+}
+// Review 4810702896: a different URL on the same scrape source clears mlx-lm on the first vLLM click; the second is a no-op.
+await load({url:'http://localhost:8000/proxy/v1',metrics_profile:'mlx-lm'});
+useRuntimeShortcut('vLLM');assert.equal(form.elements.url.value,'http://localhost:8000/v1');assert.equal(profile(),'unknown');
+let revision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(state.configRevision,revision);assert.equal(profile(),'unknown');
+// Quick fill's known profile still comes back when the source has memory.
+await load({url:'http://localhost:8000/v1',metrics_profile:'vllm-v1'});type({url:'http://away/v1'});useRuntimeShortcut('vLLM');assert.equal(profile(),'vllm-v1');
+// Review 4810702893: Recent on a shared exporter picks the target with the same url and model.
+await load({url:'http://unrelated/v1',metrics_profile:'unknown'});
+state.runs=[{targets:[{url:'http://shared:8000/vllm/v1',model:'v',metrics_profile:'vllm-v1'},{url:'http://shared:8000/sglang/v1',model:'s',metrics_profile:'sglang'}]}];
+useRecentEndpoint('http://shared:8000/sglang/v1','s');assert.equal(profile(),'sglang');
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://shared:8000/vllm/v1','v');assert.equal(profile(),'vllm-v1');
+// No exact match: disagreeing targets keep auto-detection, agreeing targets give their profile.
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://shared:8000/other/v1','s');assert.equal(profile(),'unknown');
+state.runs=[{targets:[{url:'http://agree:8000/a/v1',model:'a',metrics_profile:'sglang'},{url:'http://agree:8000/b/v1',model:'b',metrics_profile:'sglang'}]}];
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://agree:8000/c/v1','c');assert.equal(profile(),'sglang');
+// Single-target runs: the newest run on the source decides, even with 'unknown' over an older explicit profile.
+state.runs=[{targets:[{url:'http://solo/v1',model:'m',metrics_profile:'unknown'}]},{targets:[{url:'http://solo/v1',model:'m',metrics_profile:'vllm-v1'}]}];
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://solo/v1','m');assert.equal(profile(),'unknown');
+state.runs=[{targets:[{url:'http://solo2/v1',model:'m',metrics_profile:'vllm-v1'}]}];
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://SOLO2:80/v1','m');assert.equal(profile(),'vllm-v1');
+// Review 4810702901: renaming the endpoint keeps its memory across a Quick fill round trip.
+await load({url:'http://localhost:8000/v1',metrics_profile:'vllm-v1'});
+assert.equal(type({name:'renamed'}),'vllm-v1');useRuntimeShortcut('SGLang');assert.equal(profile(),'unknown');
+assert.equal(type({url:'http://localhost:8000/v1'}),'vllm-v1');form.elements.name.value='local';
+// A multi-target config sharing an exporter: only the form's target is remembered, in either order.
+await load({url:'http://a/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'sglang'},{url:'http://b/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'vllm-v1'});
+type({metrics_url:'http://localhost:9401/metrics'});assert.equal(type({metrics_url:'http://localhost:9400/metrics'}),'sglang');
+assert.equal(state.config.targets[1].metrics_profile,'vllm-v1');
+// JSON apply with a new url and explicit profile is authoritative, and a later whole load overrides memory and history.
+await load({url:'http://first/v1',metrics_profile:'unknown'});
+const applied=structuredClone(state.config);Object.assign(applied.targets[0],{url:'http://new/v1',metrics_profile:'sglang'});
+await applyConfig(JSON.stringify(applied));assert.equal(profile(),'sglang');
+state.runs=[{targets:[{url:'http://new/v1',model:'m',metrics_profile:'vllm-v1'}]}];
+type({url:'http://away/v1'});assert.equal(type({url:'http://new/v1'}),'sglang');
+applied.targets[0].metrics_profile='unknown';await applyConfig(JSON.stringify(applied));
+type({url:'http://away/v1'});assert.equal(type({url:'http://new/v1'}),'unknown');
+// Review 4810897513: an explicit exporter path is kept as written; only the origin is normalized.
+await load({url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/service/%2E/metrics',metrics_profile:'vllm-v1'});
+assert.equal(type({metrics_url:'http://localhost:9400/service/metrics'}),'unknown');
+assert.equal(type({metrics_url:'http://LOCALHOST:9400/service/%2E/metrics#frag'}),'vllm-v1');
+// Review 4810976028: compare as HTTPX requests it; dot segments clear, UTF-8 escapes match, %2E stays distinct.
+await load({url:'http://localhost/v1',metrics_url:null,metrics_profile:'vllm-v1'});
+assert.equal(type({metrics_url:'http://LOCALHOST:80/monitor/../metrics'}),'vllm-v1');
+await load({url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/café/metrics',metrics_profile:'sglang'});
+assert.equal(type({metrics_url:'http://localhost:9400/caf%C3%A9/metrics'}),'sglang');
+await load({url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/service/metrics',metrics_profile:'vllm-v1'});
+assert.equal(type({metrics_url:'http://localhost:9400/service/%2E/metrics'}),'unknown');
+// Review 4810897508: Quick fill decides on the edited form, not the last captured config.
+await load({url:'http://unrelated/v1',metrics_profile:'unknown'});
+state.runs=[{targets:[{url:'http://localhost:8000/v1',model:'m',metrics_profile:'mlx-lm'}]}];
+form.elements.url.value='http://localhost:8000/v1';useRuntimeShortcut('vLLM');captureFormDraft();assert.equal(profile(),'unknown');
+revision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(state.configRevision,revision);
+await load({url:'http://remote-mlx:8080/v1',metrics_profile:'mlx-lm'});
+form.elements.url.value='http://localhost:8080/v1';useRuntimeShortcut('mlx-lm');captureFormDraft();assert.equal(profile(),'mlx-lm');
+revision=state.configRevision;useRuntimeShortcut('mlx-lm');assert.equal(state.configRevision,revision);
+// Review 4810897502: a Recent pick on the form's scrape source uses that saved target's profile, without remembering it.
+const vllmTarget={url:'http://shared:8000/vllm/v1',model:'v',metrics_profile:'vllm-v1'},sglangTarget={url:'http://shared:8000/sglang/v1',model:'s',metrics_profile:'sglang'};
+await load({url:'http://unrelated/v1',metrics_profile:'unknown'});state.runs=[{targets:[vllmTarget,sglangTarget]}];
+useRecentEndpoint(vllmTarget.url,'v');assert.equal(profile(),'vllm-v1');useRecentEndpoint(sglangTarget.url,'s');assert.equal(profile(),'sglang');
+assert(!metricsProfiles.has('http://shared:8000/metrics'));
+await load({url:'http://unrelated/v1',metrics_profile:'unknown'});state.runs=[{targets:[vllmTarget]},{targets:[sglangTarget]}];
+useRecentEndpoint(sglangTarget.url,'s');assert.equal(profile(),'sglang');
+""")
+
+HTTPX_PARITY_URLS = [
+    "http://LOCALHOST:80/monitor/../metrics", "http://localhost:9400/café/metrics",
+    "http://localhost:9400/caf%C3%A9/metrics", "http://localhost:9400/service/%2E/metrics",
+    "http://localhost:9400/a b/metrics?x=1#f", "http://localhost:9400/a/./metrics", "http://localhost:9400/a/..",
+    "http://localhost:9400/../../metrics", "http://localhost:9400/a/%2e/metrics", "http://localhost:9400/a%2Fb/metrics",
+    "http://localhost:9400/a%c3%a9/%C3%A9/metrics", "http://Exporter.LOCAL:9400/metrics", "http://localhost:80/metrics",
+    "http://localhost:8080/metrics", "https://localhost:443/metrics", "http://localhost:9400/metrics?q=a b&n=é",
+    "http://localhost:9400", "http://localhost:9400/metrics#section", "http://localhost:9400/a//../b",
+]
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_explicit_metrics_source_matches_httpx_request_url():
+    httpx = pytest.importorskip("httpx")
+    expected = []
+    for raw in HTTPX_PARITY_URLS:
+        url = httpx.URL(raw)
+        # The request line HTTPX sends: normalized netloc plus raw path (an empty path is requested as "/").
+        expected.append(f"{url.scheme}://{url.netloc.decode()}{url.raw_path.decode()}")
+    browser_logic(f"""
+const urls={json.dumps(HTTPX_PARITY_URLS)},expected={json.dumps(expected)};
+assert.deepEqual(urls.map(metrics_url=>metricsSource({{metrics_url}})),expected);
 """)
 
 
