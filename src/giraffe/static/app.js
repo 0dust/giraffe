@@ -2509,10 +2509,11 @@ function renderRecentEndpoints() {
 // Telemetry parsing follows the metrics source; a form edit that moves it never keeps another server's profile.
 const metricsProfiles=new Map();
 function metricsSource(target) {return String(target?.metrics_url || target?.url || '').trim().replace(/\/+$/,'');}
-function rememberMetricsProfiles(config) {for(const target of config?.targets || [])metricsProfiles.set(metricsSource(target),target.metrics_profile || 'unknown');}
+// 'unknown' is the auto-detect fallback, never a known profile.
+function rememberMetricsProfiles(targets) {for(const target of targets || [])if(target?.metrics_profile&&target.metrics_profile!=='unknown')metricsProfiles.set(metricsSource(target),target.metrics_profile);}
 function knownMetricsProfile(source) {
   if(metricsProfiles.has(source))return metricsProfiles.get(source);
-  for(const run of state.runs || [])for(const target of run.targets || [])if(target.metrics_profile&&metricsSource(target)===source)return target.metrics_profile;
+  for(const run of state.runs || [])for(const target of run.targets || [])if(target.metrics_profile&&target.metrics_profile!=='unknown'&&metricsSource(target)===source)return target.metrics_profile;
   return 'unknown';
 }
 function retargetMetricsProfile(previous,next,profile=null) {
@@ -2533,7 +2534,7 @@ function useRuntimeShortcut(runtime) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
     const urlChanged=form.elements.url.value.trim()!==urls[runtime];
-    const metricsProfile=runtime==='mlx-lm'?'mlx-lm':null;
+    const metricsProfile=runtime==='mlx-lm'?'mlx-lm':!urlChanged&&state.config?.targets?.[0]?.metrics_profile==='mlx-lm'?'unknown':null;
     if(!urlChanged&&(!metricsProfile||state.config?.targets?.[0]?.metrics_profile===metricsProfile))return;
     if(urlChanged){
       form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
@@ -3214,7 +3215,7 @@ async function rerun({step=1,baseline,focusPath=null}={}){
     return;
   }
   source=normalizeRateThreshold(source);
-  replaceMigrationNotes(notes);state.config=clone(source);rememberMetricsProfiles(source);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
+  replaceMigrationNotes(notes);state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
   if(step===2){state.returnToReview=false;state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
   invalidateModelDiscovery();state.datasetSelection=[];state.config.restart_target=null;state.formMode='normal';state.formRestartTarget=null;resetJsonDraft();state.configView='form';configChanged();state.prefillBaseline=baseline ?? (detail.baseline_id || '');pendingTimeoutSetting=focusPath;location.hash='#new';
 }
@@ -3226,14 +3227,14 @@ function captureFormDraft({metricsProfile=null}={}) {
   state.prefillBaseline=form.elements.baseline_id.value;
   state.formMode=form.elements.mode.value;state.formRestartTarget=form.elements.restart_target.value;
   const gatewayAccessDraft={};
-  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;}catch{}
+  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
 }
 async function restoreDraft() {
   try{
     const draft=JSON.parse(sessionStorage.getItem('giraffe-draft-v1'));
     if(draft&&draft.config?.targets?.length&&sameConfig(draft.bootstrap&&normalizeRateThreshold(draft.bootstrap),normalizeRateThreshold(state.bootstrap.config))){
       const gatewayAccessDraft=draft.gatewayAccessDraft || {};
-      state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;state.dismissedMigrationNotes=draft.dismissedMigrationNotes || [];rememberMetricsProfiles(state.config);
+      state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;state.dismissedMigrationNotes=draft.dismissedMigrationNotes || [];rememberMetricsProfiles(state.config.targets);
       state.migrationNotes=[...new Set([...(draft.migrationNotes || []),...state.dismissedMigrationNotes])];
     }else sessionStorage.removeItem('giraffe-draft-v1');
   }catch{}
@@ -3291,7 +3292,7 @@ async function applyConfig(text=state.jsonDraft,{importing=false,intent}={}) {
     if(!intent.current())return;
     captureFormDraft();
     replaceMigrationNotes(result.migration_notes);
-    state.config=result.config;rememberMetricsProfiles(result.config);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
+    state.config=result.config;rememberMetricsProfiles(result.config.targets);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
     // An explicit restart target in imported/edited JSON remains visible and intentional.
     state.formMode=result.config.restart_target?'cold-start':'normal';state.formRestartTarget=result.config.restart_target;
     state.config.restart_target=null;
@@ -3651,5 +3652,5 @@ document.addEventListener('visibilitychange',()=>{
   else if(location.hash==='#new')schedulePoll(pollNew,version,state.active?300:10000);
   else if(state.active)schedulePoll(pollRunStatus,version,300);
 });
-async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);rememberMetricsProfiles(state.config);replaceMigrationNotes(bootstrap.migration_notes);await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
+async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);rememberMetricsProfiles(state.config.targets);replaceMigrationNotes(bootstrap.migration_notes);await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
 init();

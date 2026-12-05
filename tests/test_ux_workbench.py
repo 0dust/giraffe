@@ -175,6 +175,20 @@ useRuntimeShortcut('vLLM');assert.equal(profile(),'vllm-v1');useRuntimeShortcut(
 const applied=structuredClone(state.config);Object.assign(applied.targets[0],{url:'http://new/v1',metrics_profile:'sglang'});
 await applyConfig(JSON.stringify(applied));assert.equal(profile(),'sglang');
 form.elements.url.value='http://elsewhere/v1';captureFormDraft();form.elements.url.value='http://new/v1';captureFormDraft();assert.equal(profile(),'sglang');
+// A non-mlx Quick fill on the same URL clears a stale mlx-lm profile, once.
+form.elements.url.value='http://localhost:8000/v1';captureFormDraft();state.config.targets[0].metrics_profile='mlx-lm';
+let quickRevision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(profile(),'unknown');assert.notEqual(state.configRevision,quickRevision);
+quickRevision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(state.configRevision,quickRevision);
+// A profile chosen through the form survives a URL round trip.
+const mlx=structuredClone(state.config);Object.assign(mlx.targets[0],{url:'http://localhost:8080/v1',metrics_profile:'unknown'});
+await applyConfig(JSON.stringify(mlx));useRuntimeShortcut('mlx-lm');assert.equal(profile(),'mlx-lm');
+form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://localhost:8080/v1';captureFormDraft();assert.equal(profile(),'mlx-lm');
+// 'unknown' is never a known profile: neither a newer run nor a loaded config hides a recorded one.
+state.runs=[{targets:[{url:'http://gpu-d/v1',model:'m',metrics_profile:'unknown'}]},{targets:[{url:'http://gpu-d/v1',model:'m',metrics_profile:'sglang'}]}];
+useRecentEndpoint('http://gpu-d/v1','m');assert.equal(profile(),'sglang');
+const plain=structuredClone(state.config);Object.assign(plain.targets[0],{url:'http://gpu-d/v1',metrics_profile:'unknown'});
+await applyConfig(JSON.stringify(plain));assert.equal(profile(),'unknown');
+form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://gpu-d/v1';captureFormDraft();assert.equal(profile(),'sglang');
 ''')
 
 
