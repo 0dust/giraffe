@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from . import states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport, known_request_counts
+from .run_files import open_regular
 from .storage import JOURNAL_ID_PATTERN, NotRegularFileError, evidence_lock, fsync_directory, journal_id, open_run_file
 from .timeout_warning import format_timeout_warning
 
@@ -186,19 +187,19 @@ class EvidenceWriter:
 
     @contextlib.contextmanager
     def _append_stream(self, *, create=False):
-        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+        flags = os.O_WRONLY | os.O_APPEND
         path = self.directory / "evidence.jsonl"
         with evidence_lock(self.directory, appending=True):
             created = False
             if create:
                 try:
-                    descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                    descriptor = open_regular(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
                     created = True
                 except FileExistsError:
-                    descriptor = os.open(path, flags)
+                    descriptor = open_regular(path, flags)
             else:
-                descriptor = os.open(path, flags)
-            with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                descriptor = open_regular(path, flags)
+            with os.fdopen(descriptor, "a", encoding="utf-8", newline="\n") as stream:
                 yield stream, created
 
     def _write(self):

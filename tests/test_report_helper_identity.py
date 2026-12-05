@@ -57,7 +57,8 @@ try:
 finally:
     helper.close()
 '''
-    result = subprocess.run([str(environment / "bin" / "python"), "-P", "-c", code, str(tmp_path)],
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    result = subprocess.run([str(python), "-P", "-c", code, str(tmp_path)],
         env=dict(os.environ, PYTHONPATH=os.pathsep.join([package_root, *dependencies])),
         timeout=30, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr

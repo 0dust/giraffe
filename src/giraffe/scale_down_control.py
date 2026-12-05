@@ -61,7 +61,12 @@ def _publish(path: Path, value: dict, *, exclusive=False):
             stream.flush()
             os.fsync(stream.fileno())
         identity = _identity(Path(temporary))
-        if exclusive:
+        if os.name == "nt":
+            # Windows can publish an exclusive rename even on volumes without hard links.
+            from ._windows_files import move_file
+
+            move_file(temporary, path, replace=not exclusive)
+        elif exclusive:
             # Atomic publication without overwriting a pending/accepted marker.
             os.link(temporary, path)
         else:

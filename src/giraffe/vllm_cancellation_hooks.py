@@ -7,10 +7,10 @@ The scheduler API is version-sensitive; validated against vLLM 0.30.0.
 import json
 import os
 import re
-import stat
 
 from vllm.v1.core.sched.scheduler import Scheduler
 from giraffe import clock
+from giraffe.run_files import open_regular
 from giraffe.sglang_traces import MAX_FILE_BYTES, MAX_LINE_BYTES
 
 
@@ -38,10 +38,10 @@ class CancellationScheduler(Scheduler):
         data = json.dumps(row).encode() + b"\n"
         # Observability must never prevent the runtime from freeing a request.
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            fd = open_regular(path, os.O_WRONLY | os.O_APPEND)
             try:
                 info = os.fstat(fd)
-                if stat.S_ISREG(info.st_mode) and info.st_size + len(data) <= MAX_FILE_BYTES and len(data) <= MAX_LINE_BYTES:
+                if info.st_size + len(data) <= MAX_FILE_BYTES and len(data) <= MAX_LINE_BYTES:
                     os.write(fd, data)
             finally:
                 os.close(fd)

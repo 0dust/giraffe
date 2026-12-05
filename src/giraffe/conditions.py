@@ -573,6 +573,12 @@ def aggregate_conditions(report: Any) -> list[dict[str, Any]]:
             summary.update(planned=planned, planned_kind="exact", planned_condition=True)
             if window.get("status"):
                 verdicts[key] = window["status"]
+                if window["status"] in {"fail", "inconclusive"} and not summary.get("reason"):
+                    # A non-passing window verdict must carry why, e.g. client scheduling delay.
+                    why = list(dict.fromkeys([*window.get("reasons", []), *(
+                        reason for user in window.get("users", []) for reason in user.get("reasons", []))]))
+                    if why:
+                        summary["reason"] = " ".join(why)
     counts = {}
     for item in records:
         record = plain(item)

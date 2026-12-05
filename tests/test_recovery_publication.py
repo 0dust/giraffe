@@ -3,12 +3,11 @@
 import json
 import multiprocessing
 import threading
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from giraffe import evidence, storage
+from giraffe import evidence, reporting, storage
 from giraffe.models import RequestRecord
 from giraffe.reporting import write_report
 from tests.test_web_metadata_reconcile import journal, meta_of
@@ -89,7 +88,7 @@ def test_recovery_defers_while_another_process_can_still_append(tmp_path):
 def test_uncoordinated_append_after_report_rename_preserves_journal(tmp_path, monkeypatch):
     journal(tmp_path, {"state": "interrupted"})
     recovered, selection = _rebuild(tmp_path)
-    replace = Path.replace
+    replace = reporting.replace_run_file
 
     def append_after_rename(source, target):
         result = replace(source, target)
@@ -98,7 +97,7 @@ def test_uncoordinated_append_after_report_rename_preserves_journal(tmp_path, mo
                 stream.write(json.dumps({"type": "record", "record": _late_record().model_dump(mode="json")}) + "\n")
         return result
 
-    monkeypatch.setattr(Path, "replace", append_after_rename)
+    monkeypatch.setattr(reporting, "replace_run_file", append_after_rename)
     assert storage.publish_recovered_report(tmp_path, recovered, selection=selection)
     retained = evidence.recover_evidence(tmp_path, meta_of(tmp_path))
     assert retained and "late" in [request.id for request in retained.requests]
@@ -136,7 +135,7 @@ def test_unversioned_recovery_preserves_the_source(tmp_path):
 def test_writer_starting_during_commit_opens_a_new_journal(tmp_path, monkeypatch):
     journal(tmp_path, {"state": "interrupted"})
     recovered, selection = _rebuild(tmp_path)
-    replace = Path.replace
+    replace = reporting.replace_run_file
     attempt = threading.Event()
     writer = None
 
@@ -156,7 +155,7 @@ def test_writer_starting_during_commit_opens_a_new_journal(tmp_path, monkeypatch
             assert attempt.wait(5)
         return result
 
-    monkeypatch.setattr(Path, "replace", start_after_rename)
+    monkeypatch.setattr(reporting, "replace_run_file", start_after_rename)
     try:
         assert storage.publish_recovered_report(tmp_path, recovered, selection=selection)
     finally:
