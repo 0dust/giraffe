@@ -38,6 +38,10 @@ useful answer. The default p95 first-output limit is 10,000 ms; override it with
 Results appear in the terminal and in `runs/<timestamp>/report.json` and
 `report.html`. The command exits when done.
 
+On native Windows, preview and launch can warn that the open-file guard was skipped.
+Windows uses a different resource model from the Unix open-file limit. The run
+continues with the configured concurrency and request limits.
+
 In an interactive terminal, `giraffe run` updates the current stage, finished request count
 and elapsed time in place. A progress bar appears for conditions with an exact planned request
 count. The latest condition shows its result in colour. The first condition with
@@ -48,7 +52,7 @@ these live excerpts.
 Press **i** in the live terminal to inspect the pinned failure. Press **i** again to close it.
 The suite continues in both views. The inspector shows the target, condition and check,
 plus the matching request ID, fixture, timings and available prompt and answer excerpts.
-**Ctrl+Z** suspends the run; the live view and the **i** key resume after `fg`.
+**Ctrl+Z** suspends the run; the live view and the **i** key resume after `fg`. On native Windows the live view runs without the **i** inspector and **Ctrl+Z**; the rerun command is still printed after the report is saved.
 After the report is saved, copy the printed `giraffe run --from … --checks …` command to
 rerun the failed check on the saved targets. When selecting that check alone would
 change shared request settings or drop the Load traffic used to score request-pack

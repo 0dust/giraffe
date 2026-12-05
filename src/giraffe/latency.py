@@ -217,7 +217,7 @@ def load_observations(runs_dir: Path, config: RunConfig, *, now: datetime | None
                 _deployment_fingerprint(target.deployment.model_dump(mode="json")))
         except httpx.InvalidURL:
             continue
-    from .storage import read_json_object
+    from .storage import is_link, read_json_object
 
     try:
         paths = list(Path(runs_dir).glob("*/.web.json"))
@@ -226,7 +226,7 @@ def load_observations(runs_dir: Path, config: RunConfig, *, now: datetime | None
     seen = set()
     for path in paths:
         try:
-            if path.is_symlink() or path.parent.is_symlink():
+            if is_link(path) or is_link(path.parent):
                 continue
             key = (str(path), path.stat().st_mtime_ns)
             seen.add(key)

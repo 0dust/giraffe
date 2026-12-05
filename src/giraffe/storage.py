@@ -12,7 +12,7 @@ from functools import lru_cache
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import socket
@@ -28,12 +28,13 @@ from pydantic import ValidationError
 
 from . import states
 from . import models
+from .run_files import NonRegularFileError, is_link, open_regular, replace_run_file
 from .stop_cause import cause_of, finished_fields
 
-try:
+if os.name == "nt":
+    from . import _windows_files
+else:
     import fcntl
-except ImportError:  # Native Windows: the CLI and UI do not run there; reports are read and exported only.
-    fcntl = None
 
 
 DEFAULT_LIMITS = {"max_total_storage": 5 * 1024 ** 3, "min_free_disk": 1024 ** 3,
@@ -59,6 +60,9 @@ HEARTBEAT_CLOSE_SECONDS = 5.0
 
 
 def fsync_directory(directory: Path | str) -> None:
+    if os.name == "nt":
+        # Win32 publishes the rename with MOVEFILE_WRITE_THROUGH.
+        return
     descriptor = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(descriptor)
@@ -82,36 +86,24 @@ def open_run_file(path: Path | str, *, follow_symlinks: bool = False) -> int:
     state because of it. The one exception is the recovery sweep's journal read: a journal
     that cannot be read counts as a failed attempt, so it settles (``JournalUnreadableError``).
     """
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-    if not follow_symlinks:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(path, flags)
+        return open_regular(path, os.O_RDONLY, follow_symlinks=follow_symlinks)
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise NotRegularFileError(f"{path} is a symbolic link") from None
+        if isinstance(error, NonRegularFileError):
+            raise NotRegularFileError(f"{path} is not a regular file") from None
         raise
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise NotRegularFileError(f"{path} is not a regular file")
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
 
 
-def _open_lock(path: Path, mode: int) -> int:
-    """A lock file opened (created if missing) for flock: never through a link, never blocking on a
-    FIFO, and only a regular file."""
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_NONBLOCK", 0), mode)
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise OSError(errno.EINVAL, "Lock file is not a regular file", str(path))
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
+def is_reserved_run_name(name: str) -> bool:
+    if os.name != "nt":
+        return False
+    # isreserved includes trailing dots/spaces and alternate data streams on 3.13+.
+    isreserved = getattr(os.path, "isreserved", None)
+    if isreserved is not None:
+        return isreserved(name)
+    return name.endswith((".", " ")) or ":" in name or PureWindowsPath(name).is_reserved()
 
 
 # All three tables are guarded by _run_locks_guard. An entry lives only while some
@@ -160,7 +152,7 @@ def _refuse_baseline(path: Path | str) -> None:
 def _run_lock(directory: Path):
     """Hold one run's metadata transaction across threads and processes.
 
-    A per-run RLock serializes this process's threads; an flock on
+    A per-run RLock serializes this process's threads; a file lock on
     ``<dir>/.web.json.lock`` serializes processes. Neither touches the global
     ``metadata_lock``, so a stalled lock on one run never blocks another run's
     writers or heartbeat. Reentrant per thread. Opening the lock file never creates
@@ -169,15 +161,12 @@ def _run_lock(directory: Path):
     run_lock before metadata_lock, never the reverse.
     """
     _refuse_baseline(directory)  # before the lock file could be created
-    key = os.path.realpath(directory)
+    key = _lock_key(directory)
     with _run_locks_guard:
         thread_lock = _run_locks.setdefault(key, threading.RLock())
         _run_lock_users[key] = _run_lock_users.get(key, 0) + 1
     try:
         with thread_lock:
-            if fcntl is None:
-                yield
-                return
             with _run_locks_guard:
                 held = _file_locks.get(key)
                 if held is not None:
@@ -189,9 +178,9 @@ def _run_lock(directory: Path):
                     with _run_locks_guard:
                         held[1] -= 1
                 return
-            descriptor = _open_lock(Path(directory) / ".web.json.lock", 0o600)
+            descriptor = open_regular(Path(directory) / ".web.json.lock", os.O_RDWR | os.O_CREAT)
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                _try_lock(descriptor, blocking=True)
                 with _run_locks_guard:
                     _file_locks[key] = [descriptor, 1]
                 try:
@@ -200,7 +189,7 @@ def _run_lock(directory: Path):
                     with _run_locks_guard:
                         del _file_locks[key]
             finally:
-                os.close(descriptor)  # closing releases the flock
+                os.close(descriptor)  # closing releases the file lock
     finally:
         with _run_locks_guard:
             users = _run_lock_users[key] - 1
@@ -226,7 +215,7 @@ def _write_metadata(directory: Path, values: dict) -> None:
             json.dump(values, stream, ensure_ascii=False, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(directory / ".web.json")
+        replace_run_file(temporary, directory / ".web.json")
         fsync_directory(directory)
     finally:
         if temporary is not None:
@@ -723,7 +712,7 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
     directory = Path(directory)
     meta = _read(directory / ".web.json") if meta is None else meta
     if (not meta or meta.get("id") != directory.name or is_baseline_path(directory)
-            or directory.is_symlink() or not directory.is_dir()):
+            or is_link(directory) or not directory.is_dir()):
         return meta, {}, ()
     if report is None:
         try:
@@ -775,7 +764,8 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
     this caller just recovered together with its run ID.
     """
     directory = Path(directory)
-    if is_baseline_path(directory) or directory.is_symlink() or not directory.is_dir():
+    # Nothing, not even the summary.json removal, touches a baseline directory.
+    if is_baseline_path(directory) or is_link(directory) or not directory.is_dir():
         return None
     path = directory / "report.json"
     for _ in range(RECONCILE_ATTEMPTS):
@@ -832,10 +822,6 @@ def read_metadata(directory: Path | str) -> dict:
     return _read(Path(directory) / ".web.json")
 
 
-_process_locks: dict[Path, threading.Lock] = {}
-_process_locks_guard = threading.Lock()
-
-
 class FolderBusy(BlockingIOError):
     """Another holder has the run folder's lock and the caller asked not to wait for it."""
 
@@ -857,30 +843,23 @@ _held_folder_locks: contextvars.ContextVar[dict] = contextvars.ContextVar("held_
 
 
 def _lock_key(directory: Path | str) -> str:
-    return os.path.realpath(directory)
+    return os.path.normcase(os.path.realpath(directory))
 
 
 def _open_lock_file(directory: Path | str) -> int:
-    return _open_lock(Path(directory) / RUN_LOCK_FILE, 0o644)
+    return open_regular(Path(directory) / RUN_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
 
 
-def _try_lock(descriptor: int, directory: Path | str, *, blocking: bool) -> bool:
-    """Take the lock on an open lock file; False when `blocking` is off and another holder has it."""
-    if fcntl is not None:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        except BlockingIOError:
-            return False
-        return True
-    with _process_locks_guard:
-        lock = _process_locks.setdefault(Path(_lock_key(directory)), threading.Lock())
-    return lock.acquire(blocking=blocking)
-
-
-def _unlock(descriptor: int, directory: Path | str) -> None:
-    if fcntl is None:
-        _process_locks[Path(_lock_key(directory))].release()
-    os.close(descriptor)  # Closing the descriptor releases the flock.
+def _try_lock(descriptor: int, *, blocking: bool, shared: bool = False) -> bool:
+    """Lock the open file across processes. Closing its descriptor releases the lock."""
+    if os.name == "nt":
+        return _windows_files.lock_file(descriptor, blocking=blocking, shared=shared)
+    try:
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(descriptor, mode | (0 if blocking else fcntl.LOCK_NB))
+    except BlockingIOError:
+        return False
+    return True
 
 
 class JournalInUseOrChanged(Exception):
@@ -896,27 +875,20 @@ def evidence_lock(directory: Path, *, appending: bool):
     The kernel releases the lock if the writer or recovery process exits.
     """
     path = directory / EVIDENCE_LOCK_FILE
-    descriptor = _open_lock(path, 0o600)
+    descriptor = open_regular(path, os.O_RDWR | os.O_CREAT)
     try:
-        # Concurrent appenders may coexist, but recovery needs exclusive access.
-        if fcntl is not None and appending:
-            fcntl.flock(descriptor, fcntl.LOCK_SH)
-        elif not _try_lock(descriptor, path, blocking=appending):
+        if not _try_lock(descriptor, blocking=appending, shared=appending):
             raise JournalInUseOrChanged
-    except BaseException:
-        os.close(descriptor)
-        raise
-    try:
         yield
     finally:
-        _unlock(descriptor, path)
+        os.close(descriptor)
 
 
 def _locked_descriptor(directory: Path | str, *, blocking: bool) -> int:
     """An open lock file holding the folder's lock; FolderBusy when `blocking` is off and it is taken."""
     descriptor = _open_lock_file(directory)
     try:
-        locked = _try_lock(descriptor, directory, blocking=blocking)
+        locked = _try_lock(descriptor, blocking=blocking)
     except BaseException:
         os.close(descriptor)
         raise
@@ -943,7 +915,7 @@ def run_folder_lock(directory: Path | str, *, blocking: bool = True):
 
     Every writer of report.json and report.html replaces its file while holding
     it, so a page is published only for the report.json it was rendered from.
-    The lock is an `flock` on RUN_LOCK_FILE inside the folder; the folder itself
+    The lock is on RUN_LOCK_FILE inside the folder; the folder itself
     is never created, so a deleted run raises FileNotFoundError. Hold it only
     briefly: never while rendering. Reading a page never takes it (pages are only
     ever replaced by rename). Re-entrant within a context that already holds it
@@ -963,7 +935,7 @@ def run_folder_lock(directory: Path | str, *, blocking: bool = True):
         with _holding(key):
             yield
     finally:
-        _unlock(descriptor, directory)
+        os.close(descriptor)
 
 
 class FolderLock:
@@ -988,7 +960,7 @@ class FolderLock:
         finally:
             if self.descriptor is not None:
                 descriptor, self.descriptor = self.descriptor, None
-                _unlock(descriptor, self.directory)
+                os.close(descriptor)
 
 
 def take_run_folder_lock(directory: Path | str) -> FolderLock | None:
@@ -1088,7 +1060,7 @@ def format_size(size: int) -> str:
 
 
 def _file_sizes(directory: Path) -> dict[tuple[int, int], int]:
-    if directory.is_symlink() or not directory.is_dir():
+    if is_link(directory) or not directory.is_dir():
         return {}
     sizes = {}
     try:
@@ -1196,7 +1168,7 @@ def is_giraffe_run(directory: Path, meta: dict | None = None, report: dict | Non
 
 
 def _recognized(directory: Path) -> bool:
-    if directory.is_symlink() or not directory.is_dir() or not is_giraffe_run(directory):
+    if is_link(directory) or not directory.is_dir() or not is_giraffe_run(directory):
         return False
     try:
         children = list(directory.iterdir())
@@ -1258,7 +1230,7 @@ def _report_fields(path: str, mtime_ns: int, size: int) -> dict:
 
 def _fields(path: Path) -> dict:
     try:
-        if path.is_symlink():
+        if is_link(path):
             return {}
         info = path.stat()
         return _report_fields(str(path), info.st_mtime_ns, info.st_size)
@@ -1286,7 +1258,7 @@ def named_reference_summary(path: Path) -> dict | None:
 
 def _baseline_sources(root: Path) -> tuple[set[str], bool]:
     directory = root / ".baselines"
-    if directory.is_symlink():
+    if is_link(directory):
         return set(), True
     try:
         baselines = list(directory.iterdir())
@@ -1295,7 +1267,7 @@ def _baseline_sources(root: Path) -> tuple[set[str], bool]:
     sources = set()
     unknown = False
     for baseline in baselines:
-        if baseline.is_symlink():
+        if is_link(baseline):
             unknown = True
             continue
         if baseline.name.startswith("."):
@@ -1316,7 +1288,7 @@ def _baseline_sources(root: Path) -> tuple[set[str], bool]:
                     unknown = True
                 continue
             paths = [baseline / name for name in ("baseline.json", "report.json")
-                     if (baseline / name).exists() or (baseline / name).is_symlink()]
+                     if (baseline / name).exists() or is_link(baseline / name)]
             if not paths:
                 continue
         elif baseline.is_file() and baseline.suffix == ".json":
@@ -1477,15 +1449,37 @@ def pid_alive(pid: int, *, uncertain: bool) -> bool:
     if pid == os.getpid():
         return uncertain
     try:
-        os.kill(pid, 0)
+        return _probe_pid(pid)
     except PermissionError:
         return True
     except ProcessLookupError:
         return False
     except (OSError, OverflowError):
         return uncertain
-    # kill(pid, 0) succeeds while the parent has yet to reap an exited writer.
-    return _process_state(pid) != "exited"
+
+
+def _probe_pid(pid: int) -> bool:
+    if os.name != "nt":
+        os.kill(pid, 0)
+        # An exited writer can retain its PID until its parent reaps it.
+        return _process_state(pid) != "exited"
+
+    # Signal zero is a console control event on Windows. Poll a process handle
+    # with wait access only, so probing cannot signal or terminate its owner.
+    import _winapi
+
+    if not 0 < pid <= 0xFFFFFFFF:
+        return False
+    try:
+        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+    except OSError as error:
+        if error.winerror == 87:  # ERROR_INVALID_PARAMETER: no such PID.
+            return False
+        raise
+    try:
+        return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+    finally:
+        _winapi.CloseHandle(handle)
 
 
 def evidence_version(directory: Path) -> list[int] | None:
@@ -1607,7 +1601,7 @@ def run_recovery(directory: Path | str, meta: dict, *, report: Any = _MISSING,
     intact unreleased journal reads ``given_up``.
     """
     directory = Path(directory)
-    if not meta or (directory / "evidence.jsonl").is_symlink() or not (directory / "evidence.jsonl").exists():
+    if not meta or is_link(directory / "evidence.jsonl") or not (directory / "evidence.jsonl").exists():
         return dict(NO_RECOVERY)  # no journal: nothing to recover (and nothing more to read)
     try:
         journal = journal_intact(directory)
@@ -1713,9 +1707,9 @@ def committing(selection: RecoverySelection):
 
 
 def _run(directory: Path, active_id: str | None, sources: set[str], unknown_source: bool) -> dict | None:
-    if directory.name.startswith(".") or directory.is_symlink() or not directory.is_dir():
+    if directory.name.startswith(".") or is_link(directory) or not directory.is_dir():
         return None
-    if not any((directory / name).exists() or (directory / name).is_symlink()
+    if not any((directory / name).exists() or is_link(directory / name)
                for name in ("report.json", ".web.json")):
         return None
     try:
@@ -1729,7 +1723,7 @@ def _run(directory: Path, active_id: str | None, sources: set[str], unknown_sour
             or (sources and meta_run_id not in sources and directory.name not in sources)):
         report = _fields(directory / "report.json")
     started = _timestamp(meta.get("started_at"), _timestamp(report.get("started_at"), modified))
-    kept = (directory / ".keep").exists() or (directory / ".keep").is_symlink()
+    kept = (directory / ".keep").exists() or is_link(directory / ".keep")
     reason = None
     if not is_giraffe_run(directory, meta, report):
         reason = "not a Giraffe run"
@@ -1760,7 +1754,7 @@ UNREADABLE_RUN_REASON = "run files are unreadable"
 
 def _unreadable_run(directory: Path) -> dict | None:
     try:
-        if directory.is_symlink() or not directory.is_dir():
+        if is_link(directory) or not directory.is_dir():
             return None
         started = directory.stat().st_mtime
         kept = (directory / ".keep").exists()
@@ -1815,7 +1809,7 @@ def remove_abandoned_pages(root: Path | str) -> None:
         return
     for directory in directories:
         # The folders `_run` lists: visible, real directories with a report or run status.
-        if (not directory.name.startswith(".") and not directory.is_symlink() and directory.is_dir()
+        if (not directory.name.startswith(".") and not is_link(directory) and directory.is_dir()
                 and any((directory / name).exists() for name in ("report.json", ".web.json"))):
             remove_abandoned_page_temporaries(directory)
 
@@ -1933,7 +1927,7 @@ def apply_cleanup(root: Path | str, ids: list[str], *,
         if stop_requested is not None and stop_requested():
             skipped.append({"id": identifier, "reason": "cleanup cancelled"})
             continue
-        if not isinstance(identifier, str) or not _ID.fullmatch(identifier):
+        if not isinstance(identifier, str) or not _ID.fullmatch(identifier) or is_reserved_run_name(identifier):
             skipped.append({"id": identifier, "reason": "invalid run id"})
             continue
         candidate = candidates.get(identifier)
@@ -1965,10 +1959,10 @@ def apply_cleanup(root: Path | str, ids: list[str], *,
 
 def set_kept(directory: Path | str, kept: bool) -> None:
     directory = Path(directory)
-    if directory.is_symlink() or not directory.is_dir() or is_baseline_path(directory):
+    if is_link(directory) or not directory.is_dir() or is_baseline_path(directory):
         raise ValueError("Run directory unavailable")
     marker = directory / ".keep"
-    if marker.is_symlink():
+    if is_link(marker):
         raise ValueError("Keep marker must not be a symlink")
     if kept:
         marker.touch()

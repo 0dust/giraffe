@@ -1,0 +1,3 @@
+# Preserve the bytes verified by the packaged tokenizer and UI asset checks.
+src/giraffe/data/*.tiktoken -text
+src/giraffe/static/app.js text eol=lf

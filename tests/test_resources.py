@@ -22,7 +22,7 @@ def test_rss_helpers_are_optional_positive_byte_counts(helper):
 def test_linux_resident_pages_and_read_failure(monkeypatch):
     monkeypatch.setattr(resources.sys, "platform", "linux")
     monkeypatch.setattr(resources.Path, "read_text", lambda _: "999 13 4 1")
-    monkeypatch.setattr(resources.os, "sysconf", lambda _: 4096)
+    monkeypatch.setattr(resources.os, "sysconf", lambda _: 4096, raising=False)
     assert resources.current_rss_bytes() == 13 * 4096
     monkeypatch.setattr(resources.Path, "read_text", lambda _: "invalid")
     assert resources.current_rss_bytes() is None
@@ -51,6 +51,14 @@ def test_process_lifetime_peak_units(monkeypatch, platform, multiplier):
     assert resources.peak_rss_bytes() == 123 * multiplier
     monkeypatch.setitem(sys.modules, "resource", None)
     assert resources.peak_rss_bytes() is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows working-set counters")
+def test_windows_working_set_and_lifetime_peak():
+    working_set = resources.current_rss_bytes()
+    peak = resources.peak_rss_bytes()
+    assert working_set is not None and working_set > 0
+    assert peak is not None and peak >= working_set
 
 
 def test_unsupported_rss_is_unavailable(monkeypatch):

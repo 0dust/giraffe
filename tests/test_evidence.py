@@ -196,10 +196,10 @@ def test_liveness_heartbeat_first_and_stale_requires_dead_or_foreign(tmp_path, m
     from datetime import datetime, timezone
     base = {"state": "running", "owner_pid": os.getpid() + 1, "owner_host": socket.gethostname()}
     fresh = datetime.now(timezone.utc).isoformat()
-    monkeypatch.setattr("giraffe.storage.os.kill", lambda *args: (_ for _ in ()).throw(ProcessLookupError()))
+    monkeypatch.setattr("giraffe.storage._probe_pid", lambda *args: (_ for _ in ()).throw(ProcessLookupError()))
     assert run_alive(tmp_path, base | {"heartbeat_at": fresh})
     assert not run_alive(tmp_path, base | {"heartbeat_at": "2000-01-01T00:00:00Z"})
-    monkeypatch.setattr("giraffe.storage.os.kill", lambda *args: None)
+    monkeypatch.setattr("giraffe.storage._probe_pid", lambda *args: True)
     assert run_alive(tmp_path, base | {"heartbeat_at": "2000-01-01T00:00:00Z"})
     assert not run_alive(tmp_path, base | {"owner_host": "another-host", "heartbeat_at": "2000-01-01T00:00:00Z"})
     assert not run_alive(tmp_path, base | {"owner_pid": os.getpid(), "heartbeat_at": "2000-01-01T00:00:00Z"})

@@ -368,29 +368,33 @@ class LiveProgress:
     @contextmanager
     def keyboard(self, stream):
         """Read inspection keys on the event loop; leave terminal signals and piped stdin alone."""
-        import termios
+        try:
+            import termios
+        except ImportError:  # Native Windows has no POSIX terminal modes; run without the inspector key.
+            termios = None
 
         loop = asyncio.get_running_loop()
         job_signals = [sig for sig in ("SIGTSTP", "SIGCONT") if hasattr(signal, sig)]
         with ExitStack() as cleanup:
-            try:
-                fd = stream.fileno()
-                if os.isatty(fd):
-                    self._fd, self._loop = fd, loop
-                    self._original = termios.tcgetattr(fd)
-                    cleanup.callback(self._release)
-                    for name in job_signals:
-                        sig = getattr(signal, name)
-                        previous = signal.getsignal(sig)
-                        loop.add_signal_handler(sig, self._suspend if name == "SIGTSTP" else self._sync_terminal)
-                        cleanup.callback(signal.signal, sig, previous if previous is not None else signal.SIG_DFL)
-                        cleanup.callback(loop.remove_signal_handler, sig)
-                    # Cleared first on exit so queued signal callbacks become no-ops.
-                    self._job_control = True
-                    cleanup.callback(self._end_job_control)
-                    self._sync_terminal()
-            except (AttributeError, OSError, ValueError, NotImplementedError, RuntimeError, termios.error):
-                pass
+            if termios is not None:
+                try:
+                    fd = stream.fileno()
+                    if os.isatty(fd):
+                        self._fd, self._loop = fd, loop
+                        self._original = termios.tcgetattr(fd)
+                        cleanup.callback(self._release)
+                        for name in job_signals:
+                            sig = getattr(signal, name)
+                            previous = signal.getsignal(sig)
+                            loop.add_signal_handler(sig, self._suspend if name == "SIGTSTP" else self._sync_terminal)
+                            cleanup.callback(signal.signal, sig, previous if previous is not None else signal.SIG_DFL)
+                            cleanup.callback(loop.remove_signal_handler, sig)
+                        # Cleared first on exit so queued signal callbacks become no-ops.
+                        self._job_control = True
+                        cleanup.callback(self._end_job_control)
+                        self._sync_terminal()
+                except (AttributeError, OSError, ValueError, NotImplementedError, RuntimeError, termios.error):
+                    pass
             try:
                 yield
             finally:

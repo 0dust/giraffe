@@ -659,3 +659,55 @@ async def test_background_run_rearms_when_fg_sends_no_signal(monkeypatch):
         assert view._poll is not None
         handle = view._poll
     assert view._poll is None and handle.cancelled()
+
+
+def _hide_posix_terminal(monkeypatch):
+    monkeypatch.setitem(sys.modules, "termios", None)
+    monkeypatch.setitem(sys.modules, "tty", None)
+
+
+async def test_keyboard_without_termios_runs_without_inspector(monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    _hide_posix_terminal(monkeypatch)
+    monkeypatch.setattr("giraffe.live_progress.os.isatty", lambda fd: True)
+    loop = asyncio.get_running_loop()
+    registered = []
+    monkeypatch.setattr(loop, "add_reader", lambda *args: registered.append(args))
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *args: registered.append(args))
+    stdin = Mock()
+    stdin.fileno.return_value = 5
+    view = LiveProgress(Stream(tty=True), config())
+    with view.keyboard(stdin):
+        assert not view.keyboard_enabled
+    assert not registered and not view._job_control
+
+
+def test_interactive_run_without_termios_saves_report(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    _hide_posix_terminal(monkeypatch)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("NO_COLOR", "")
+    monkeypatch.setenv("CI", "")
+    out, err = Stream(tty=True), Stream(tty=True)
+    stdin = Mock()
+    stdin.fileno.return_value = 5
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    monkeypatch.setattr(sys, "stdin", stdin)
+
+    async def run(config, *, progress, **kwargs):
+        progress({**condition("Serving", "failed", failed=1, check_id="correctness"), "target": "local"})
+        progress({"event": "run_finished", "completed": 1})
+        return report([check("correctness", "fail")], overall="fail")
+
+    monkeypatch.setattr("giraffe.runner.run_suite", run)
+    output = tmp_path / "run"
+    assert cli.main(["run", "--url", "http://localhost:9/v1", "--model", "tiny", "--checks", "correctness",
+                     "--skip-preflight", "--output", str(output)]) == 1
+    assert json.loads((output / "report.json").read_text())["overall"] == "fail"
+    text = err.getvalue()
+    assert "requests finished" in text and "\x1b[?25l" in text
+    assert "Rerun this check: giraffe run --from " in text
