@@ -10,6 +10,7 @@ from giraffe import traffic
 from giraffe.models import RequestRecord, RequestSpec, TrafficConfig
 from tests.virtual_clock import run_virtual
 from tests.clock_helpers import seam_time
+from tests.test_concurrent_load import run_load_virtual
 
 
 def profile(**overrides):
@@ -205,12 +206,15 @@ def test_seeded_poisson_profile_does_not_drop_healthy_nearby_arrivals(monkeypatc
     run_virtual(monkeypatch, scenario())
 
 
-async def test_local_ceiling_drops_arrivals_without_waiting_or_exceeding_bound():
-    harness = Harness(slots=2, delay=.15)
-    result = await harness.run(profile(rates=[100], duration_seconds=.1, max_in_flight=2))
-    assert result["started"] == result["peak_in_flight"] == 2
-    assert result["dropped_local"] > 0
-    assert harness.budget == 100 - result["scheduled"]
+def test_local_ceiling_drops_arrivals_without_waiting_or_exceeding_bound(monkeypatch):
+    async def virtual_body():
+        harness = Harness(slots=2, delay=.15)
+        result = await harness.run(profile(rates=[100], duration_seconds=.1, max_in_flight=2))
+        assert result["started"] == result["peak_in_flight"] == 2
+        assert result["dropped_local"] > 0
+        assert harness.budget == 100 - result["scheduled"]
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_budget_exhaustion_counts_exact_remainder_and_drains_admitted_requests(monkeypatch):
@@ -246,7 +250,7 @@ def test_stop_cancels_active_tasks_and_preserves_exact_plan(monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-async def test_global_deadline_cancels_drain_without_leaking_tasks():
+async def test_global_deadline_cancels_drain_without_leaking_tasks(monkeypatch):
     harness = Harness(delay=1)
     result = await harness.run(profile(rates=[10], duration_seconds=.2),
                                deadline=time.monotonic() + .025)
@@ -254,76 +258,96 @@ async def test_global_deadline_cancels_drain_without_leaking_tasks():
     assert result["not_offered"] == 1
 
 
-async def test_outer_cancellation_is_preserved_as_partial_stage_evidence():
-    harness = Harness(delay=1)
-    task = asyncio.create_task(harness.run(profile(duration_seconds=.2)))
-    while not harness.starts:
-        await asyncio.sleep(0)
-    task.cancel()
-    result = await task
-    assert result["started"] == result["cancelled"] == 1
-    assert "Traffic stage cancelled." in result["reasons"]
-
-
-async def test_cancellation_before_request_coroutine_starts_still_releases_slot(monkeypatch):
-    create_task = asyncio.create_task
-
-    def cancel_before_start(coroutine):
-        task = create_task(coroutine)
+def test_outer_cancellation_is_preserved_as_partial_stage_evidence(monkeypatch):
+    async def virtual_body():
+        harness = Harness(delay=1)
+        task = asyncio.create_task(harness.run(profile(duration_seconds=.2)))
+        while not harness.starts:
+            await asyncio.sleep(0)
         task.cancel()
-        return task
+        result = await task
+        assert result["started"] == result["cancelled"] == 1
+        assert "Traffic stage cancelled." in result["reasons"]
 
-    monkeypatch.setattr(traffic.asyncio, "create_task", cancel_before_start)
-    harness = Harness()
-    drops = []
-    result = await harness.run(on_drop=lambda: drops.append(harness.budget))
-    assert result["not_offered"] == result["scheduled"] and result["started"] == 0
-    assert len(drops) == 100 - harness.budget == result["scheduled"]
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_monitor_cancellation_during_stop_cleanup_keeps_partial_stage():
-    harness = Harness(delay=1)
-    execute = harness.execute
-    cleanup_started = asyncio.Event()
+def test_cancellation_before_request_coroutine_starts_still_releases_slot(monkeypatch):
+    async def virtual_body():
+        create_task = asyncio.create_task
 
-    async def slow_cleanup(spec, finalize_record):
-        try:
-            return await execute(spec, finalize_record)
-        finally:
-            cleanup_started.set()
-            await asyncio.sleep(.02)
+        def cancel_before_start(coroutine):
+            task = create_task(coroutine)
+            task.cancel()
+            return task
 
-    harness.execute = slow_cleanup
-    harness.on_start = lambda: setattr(harness, "stop", "Stopped by user.")
-    task = asyncio.create_task(harness.run(profile(duration_seconds=.2)))
-    await cleanup_started.wait()
-    task.cancel()
-    result = await task
-    assert result["started"] == result["cancelled"] == 1
-    assert result["not_offered"] == result["scheduled"] - 1
-    assert "Traffic stage cancelled." in result["reasons"]
+        monkeypatch.setattr(traffic.asyncio, "create_task", cancel_before_start)
+        harness = Harness()
+        drops = []
+        result = await harness.run(on_drop=lambda: drops.append(harness.budget))
+        assert result["not_offered"] == result["scheduled"] and result["started"] == 0
+        assert len(drops) == 100 - harness.budget == result["scheduled"]
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_drain_expiry_cancels_unfinished_answers():
-    harness = Harness(delay=1)
-    result = await harness.run(profile(duration_seconds=.04, drain_timeout_seconds=.02))
-    assert result["drain_expired"] and result["cancelled"] == 2 and result["completed"] == 0
+def test_monitor_cancellation_during_stop_cleanup_keeps_partial_stage(monkeypatch):
+    async def virtual_body():
+        harness = Harness(delay=1)
+        execute = harness.execute
+        cleanup_started = asyncio.Event()
+
+        async def slow_cleanup(spec, finalize_record):
+            try:
+                return await execute(spec, finalize_record)
+            finally:
+                cleanup_started.set()
+                await asyncio.sleep(.02)
+
+        harness.execute = slow_cleanup
+        harness.on_start = lambda: setattr(harness, "stop", "Stopped by user.")
+        task = asyncio.create_task(harness.run(profile(duration_seconds=.2)))
+        await cleanup_started.wait()
+        task.cancel()
+        result = await task
+        assert result["started"] == result["cancelled"] == 1
+        assert result["not_offered"] == result["scheduled"] - 1
+        assert "Traffic stage cancelled." in result["reasons"]
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_missed_ticks_are_dropped_instead_of_sent_in_a_catchup_burst():
-    harness = Harness()
-    block_once = True
+def test_drain_expiry_cancels_unfinished_answers(monkeypatch):
+    async def virtual_body():
+        harness = Harness(delay=1)
+        result = await harness.run(profile(duration_seconds=.04, drain_timeout_seconds=.02))
+        assert result["drain_expired"] and result["cancelled"] == 2 and result["completed"] == 0
 
-    def block_event_loop_once():
-        nonlocal block_once
-        if block_once:
-            block_once = False
-            time.sleep(.045)
+    run_load_virtual(monkeypatch, virtual_body())
 
-    harness.on_start = block_event_loop_once
-    result = await harness.run(profile(rates=[100], duration_seconds=.1,
-                                       scheduler_lag_tolerance_ms=10))
-    assert result["dropped_late"] >= 4
+
+def test_missed_ticks_are_dropped_instead_of_sent_in_a_catchup_burst(monkeypatch):
+    async def scenario():
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
+        harness = Harness()
+        block_once = True
+
+        def block_event_loop_once():
+            nonlocal block_once
+            if block_once:
+                block_once = False
+                # A 45 ms loop block on the virtual timeline, as a synchronous stall would cost.
+                asyncio.get_running_loop().now += .045
+
+        harness.on_start = block_event_loop_once
+        result = await harness.run(profile(rates=[100], duration_seconds=.1,
+                                           scheduler_lag_tolerance_ms=10))
+        return harness, result
+
+    harness, result = run_virtual(monkeypatch, scenario())
+    # Virtual time makes the missed 10-40 ms ticks exact.
+    assert result["dropped_late"] == 4
+    assert [record.scheduled_offset_ms for record in harness.records] == [0, 50, 60, 70, 80, 90]
     assert harness.records[1].scheduled_offset_ms >= 50
     assert not any(0 < record.scheduled_offset_ms < 50 for record in harness.records)
 
@@ -336,29 +360,35 @@ async def test_poisson_schedule_overflow_is_bounded_and_never_dispatched(monkeyp
     assert result["started"] == 0
 
 
-async def test_callback_that_does_not_start_request_releases_reserved_slot():
-    harness = Harness()
+def test_callback_that_does_not_start_request_releases_reserved_slot(monkeypatch):
+    async def virtual_body():
+        harness = Harness()
 
-    async def no_request(_, finalize_record):
-        return None
+        async def no_request(_, finalize_record):
+            return None
 
-    harness.execute = no_request
-    drops = []
-    result = await harness.run(on_drop=lambda: drops.append(harness.budget))
-    assert result["not_offered"] == result["scheduled"] and result["started"] == 0
-    assert len(drops) == 100 - harness.budget == result["scheduled"]
+        harness.execute = no_request
+        drops = []
+        result = await harness.run(on_drop=lambda: drops.append(harness.budget))
+        assert result["not_offered"] == result["scheduled"] and result["started"] == 0
+        assert len(drops) == 100 - harness.budget == result["scheduled"]
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_escaped_callback_failure_is_not_reported_as_success():
-    harness = Harness()
+def test_escaped_callback_failure_is_not_reported_as_success(monkeypatch):
+    async def virtual_body():
+        harness = Harness()
 
-    async def broken_callback(_, finalize_record):
-        raise RuntimeError("private transport details")
+        async def broken_callback(_, finalize_record):
+            raise RuntimeError("private transport details")
 
-    harness.execute = broken_callback
-    result = await harness.run()
-    assert result["failed"] == result["started"] > 0 and result["completed"] == 0
-    assert "private transport" not in str(result)
+        harness.execute = broken_callback
+        result = await harness.run()
+        assert result["failed"] == result["started"] > 0 and result["completed"] == 0
+        assert "private transport" not in str(result)
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize("kind", ["local", "late"])

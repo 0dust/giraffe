@@ -90,54 +90,60 @@ async def test_recovery_absolute_only_pass_discloses_slowdown(monkeypatch, ratio
 
 
 @pytest.mark.parametrize('access_timeout', [None, .05])
-async def test_blackholed_connect_fails_access_before_request_deadline(monkeypatch, access_timeout):
-    original = httpx.AsyncClient
-    observed = []
+def test_blackholed_connect_fails_access_before_request_deadline(monkeypatch, access_timeout):
+    async def scenario():
+        original = httpx.AsyncClient
+        observed = []
 
-    async def never_connect(request):
-        if request.method == "GET":
-            return httpx.Response(404)
-        payload = json.loads(request.content)
-        if payload.get("max_tokens") == 16 and payload["messages"] == [{"role": "user", "content": "Reply with 1."}]:
-            field = "logprobs" if "logprobs" in payload else "stream_options"
-            return httpx.Response(400, json={"error": {"param": field}})
-        timeout = request.extensions['timeout']['connect']
-        observed.append(timeout)
-        # A network backend consumes this extension before opening a socket.
-        await asyncio.sleep(timeout if timeout is not None else 1)
-        raise httpx.ConnectTimeout('simulated blackhole', request=request)
+        async def never_connect(request):
+            if request.method == "GET":
+                return httpx.Response(404)
+            payload = json.loads(request.content)
+            if payload.get("max_tokens") == 16 and payload["messages"] == [{"role": "user", "content": "Reply with 1."}]:
+                field = "logprobs" if "logprobs" in payload else "stream_options"
+                return httpx.Response(400, json={"error": {"param": field}})
+            timeout = request.extensions['timeout']['connect']
+            observed.append(timeout)
+            # A network backend consumes this extension before opening a socket.
+            await asyncio.sleep(timeout if timeout is not None else 1)
+            raise httpx.ConnectTimeout('simulated blackhole', request=request)
 
-    def client(**kwargs):
-        return original(**kwargs, transport=httpx.MockTransport(never_connect))
+        def client(**kwargs):
+            return original(**kwargs, transport=httpx.MockTransport(never_connect))
 
-    monkeypatch.setattr(httpx, 'AsyncClient', client)
-    outcome = check(await runner.run_suite(config(checks=['access'], samples=2,
-        targets=[{'name': 'service', 'url': 'http://192.0.2.1/v1', 'model': 'test'}],
-        request_timeout_seconds=.05 if access_timeout is None else 2,
-        test_options={} if access_timeout is None else {'access': {'request_timeout_seconds': access_timeout}})), 'access')
-    assert outcome.status == 'blocked'
-    assert 'transport continuity failed' in outcome.summary
-    assert observed and all(0 < value < .05 for value in observed)
+        monkeypatch.setattr(httpx, 'AsyncClient', client)
+        outcome = check(await runner.run_suite(config(checks=['access'], samples=2,
+            targets=[{'name': 'service', 'url': 'http://192.0.2.1/v1', 'model': 'test'}],
+            request_timeout_seconds=.05 if access_timeout is None else 2,
+            test_options={} if access_timeout is None else {'access': {'request_timeout_seconds': access_timeout}})), 'access')
+        assert outcome.status == 'blocked'
+        assert 'transport continuity failed' in outcome.summary
+        assert observed and all(0 < value < .05 for value in observed)
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_sustained_allowance_needs_successes_not_only_attempts(monkeypatch):
-    class Client(FakeClient):
-        sustained = 0
+def test_sustained_allowance_needs_successes_not_only_attempts(monkeypatch):
+    async def scenario():
+        class Client(FakeClient):
+            sustained = 0
 
-        async def execute(self, spec, **kwargs):
-            result = await super().execute(spec, **kwargs)
-            if spec.scenario == 'sustained':
-                type(self).sustained += 1
-                if self.sustained % 2:
-                    result.status, result.valid = 'timeout', False
-            return result
+            async def execute(self, spec, **kwargs):
+                result = await super().execute(spec, **kwargs)
+                if spec.scenario == 'sustained':
+                    type(self).sustained += 1
+                    if self.sustained % 2:
+                        result.status, result.valid = 'timeout', False
+                return result
 
-    monkeypatch.setattr(runner, 'LLMClient', Client)
-    outcome = check(await runner.run_suite(config(checks=['recovery'], max_requests=11,
-        sustained_seconds=.5, limits=Limits(min_samples=5, max_error_rate=1, latency_ms=1000))), 'recovery')
-    assert outcome.metrics['sustained']['attempted'] >= 5
-    assert outcome.metrics['sustained']['completed'] < 5
-    assert outcome.status == 'inconclusive'
+        monkeypatch.setattr(runner, 'LLMClient', Client)
+        outcome = check(await runner.run_suite(config(checks=['recovery'], max_requests=11,
+            sustained_seconds=.5, limits=Limits(min_samples=5, max_error_rate=1, latency_ms=1000))), 'recovery')
+        assert outcome.metrics['sustained']['attempted'] >= 5
+        assert outcome.metrics['sustained']['completed'] < 5
+        assert outcome.status == 'inconclusive'
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('client_stall', [0, .2])
@@ -359,43 +365,52 @@ def test_gpu_temperature_limit_requires_repeated_observation(temperatures, limit
     ('text_drift', False, 'inconclusive'), ('text_drift', True, 'fail'),
     ('logprob_drift', False, 'inconclusive'), ('healthy', False, 'pass'),
 ])
-async def test_nonstrict_consistency_does_not_certify_variation(monkeypatch, mode, strict, expected):
-    endpoint = MemoryEndpoint(monkeypatch, mode=mode)
-    settings = {'shapes': ['short'], 'repetitions': 3, 'strict': strict}
-    if mode == 'logprob_drift':
-        settings['logprobs'] = {'response_mode': 'complete', 'top_logprobs': 0, 'tolerance': .01}
-    outcome = next(c for c in (await runner.run_suite(workload_config(endpoint,
-        checks=['consistency'], stream=True, consistency=settings))).checks if c.id == 'consistency')
-    assert outcome.status == expected
-    if expected == 'inconclusive':
-        assert ('server-side concurrency needs streamed output timing' if mode == 'logprob_drift'
-                else 'variation observed; enable strict to enforce') in outcome.summary.lower()
+def test_nonstrict_consistency_does_not_certify_variation(monkeypatch, mode, strict, expected):
+    async def scenario():
+        endpoint = MemoryEndpoint(monkeypatch, mode=mode)
+        settings = {'shapes': ['short'], 'repetitions': 3, 'strict': strict}
+        if mode == 'logprob_drift':
+            settings['logprobs'] = {'response_mode': 'complete', 'top_logprobs': 0, 'tolerance': .01}
+        outcome = next(c for c in (await runner.run_suite(workload_config(endpoint,
+            checks=['consistency'], stream=True, consistency=settings))).checks if c.id == 'consistency')
+        assert outcome.status == expected
+        if expected == 'inconclusive':
+            assert ('server-side concurrency needs streamed output timing' if mode == 'logprob_drift'
+                    else 'variation observed; enable strict to enforce') in outcome.summary.lower()
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_consistency_summary_discloses_incorrect_answers(monkeypatch):
-    endpoint = MemoryEndpoint(monkeypatch, mode='wrong_copy')
-    outcome = next(c for c in (await runner.run_suite(workload_config(endpoint,
-        checks=['consistency'], stream=False,
-        consistency={'shapes': ['short'], 'repetitions': 3}))).checks if c.id == 'consistency')
-    assert outcome.metrics['correctness_observed'] == 0
-    assert 'correctness_observed: 0' in outcome.summary
+def test_consistency_summary_discloses_incorrect_answers(monkeypatch):
+    async def scenario():
+        endpoint = MemoryEndpoint(monkeypatch, mode='wrong_copy')
+        outcome = next(c for c in (await runner.run_suite(workload_config(endpoint,
+            checks=['consistency'], stream=False,
+            consistency={'shapes': ['short'], 'repetitions': 3}))).checks if c.id == 'consistency')
+        assert outcome.metrics['correctness_observed'] == 0
+        assert 'correctness_observed: 0' in outcome.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('threshold,wait,achieved', [(None, 17, True), (10, 17, False), (50, 60, False)])
-async def test_arrivals_dispatch_wait_tolerance(threshold,wait,achieved):
-    from giraffe import load_test
-    from tests.test_concurrent_load import configuration
-    from tests.test_load_executor_regressions import record as load_record
-    c=configuration(load={'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':True},'rates':[16]},'pass_criteria':{'max_first_answer_ms':None,'max_completion_ms':threshold if threshold is not None else 1000}})
-    run=runner._Run(c,None,None)
-    p=load_test.test_points(c.load_test)[0]
-    p.update(sending_start_ms=0,sending_end_ms=1000,delivered_window_seconds=1,observation_seconds=1,cut_short=False,not_run=False)
-    rows=[load_record(str(i),arrival_elapsed_ms=wait+2,arrival_first_output_ms=wait+1,dispatch_lag_ms=wait,load_point={'shape':'short_short'}) for i in range(16)]
-    load_test.assess_point(run,c.targets[0],c.load_test,p,rows)
-    assert p['dispatched'] == 16
-    assert (p['status'] == 'pass') is achieved
-    assert p['groups'][0]['timing_clock'] == 'planned arrival (includes dispatch delay)'
-    assert p['groups'][0]['dispatch_delay_ms']['median'] == wait
+def test_arrivals_dispatch_wait_tolerance(monkeypatch, threshold, wait, achieved):
+    async def scenario():
+        from giraffe import load_test
+        from tests.test_concurrent_load import configuration
+        from tests.test_load_executor_regressions import record as load_record
+        c=configuration(load={'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':True},'rates':[16]},'pass_criteria':{'max_first_answer_ms':None,'max_completion_ms':threshold if threshold is not None else 1000}})
+        run=runner._Run(c,None,None)
+        p=load_test.test_points(c.load_test)[0]
+        p.update(sending_start_ms=0,sending_end_ms=1000,delivered_window_seconds=1,observation_seconds=1,cut_short=False,not_run=False)
+        rows=[load_record(str(i),arrival_elapsed_ms=wait+2,arrival_first_output_ms=wait+1,dispatch_lag_ms=wait,load_point={'shape':'short_short'}) for i in range(16)]
+        load_test.assess_point(run,c.targets[0],c.load_test,p,rows)
+        assert p['dispatched'] == 16
+        assert (p['status'] == 'pass') is achieved
+        assert p['groups'][0]['timing_clock'] == 'planned arrival (includes dispatch delay)'
+        assert p['groups'][0]['dispatch_delay_ms']['median'] == wait
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('tokens,stream,missing', [(1, True, False), (2, True, False),
@@ -407,22 +422,31 @@ def test_single_chunk_gap_is_inapplicable_only_for_known_short_stream(tokens, st
 
 
 @pytest.mark.parametrize('tokens,expected', [(2, 'pass'), (3, 'inconclusive')])
-async def test_capacity_single_chunk_gap_qualification(monkeypatch,tokens,expected,local_tokenizer):
-    from giraffe import load_test
-    from tests.test_concurrent_load import Client as TokenClient,configuration,short_windows
-    class Client(TokenClient):
-        async def execute(self,spec,**kwargs):
-            r=await super().execute(spec,**kwargs)
-            r.completion_tokens,r.output_tokens,r.answer_chunks,r.max_stream_gap_ms=tokens,tokens,1,None
-            r.answer_reads=1
-            return r
-    c=short_windows(configuration(load={'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':True},'rates':[20]},'pass_criteria':{'max_first_answer_ms':1000,'max_stream_pause_ms':50}}),.2)
-    run=runner._Run(c,None,None)
-    await load_test.execute(run,c.targets[0],Client())
-    outcome=load_test.result(run,c.targets[0])
-    assert outcome.status == expected
-    g=outcome.metrics['points'][0]['groups'][0]
-    assert ('stream_gap_ms' in g['missing_timing']) is (tokens > 2)
+def test_capacity_single_chunk_gap_qualification(monkeypatch, tokens, expected, local_tokenizer):
+    import types
+    from giraffe import clock
+    from tests import test_concurrent_load
+    # The shared token client times itself with time.monotonic; put it on the virtual clock.
+    monkeypatch.setattr(test_concurrent_load, 'time', types.SimpleNamespace(monotonic=clock.monotonic))
+
+    async def scenario():
+        from giraffe import load_test
+        from tests.test_concurrent_load import Client as TokenClient,configuration,short_windows
+        class Client(TokenClient):
+            async def execute(self,spec,**kwargs):
+                r=await super().execute(spec,**kwargs)
+                r.completion_tokens,r.output_tokens,r.answer_chunks,r.max_stream_gap_ms=tokens,tokens,1,None
+                r.answer_reads=1
+                return r
+        c=short_windows(configuration(load={'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':True},'rates':[20]},'pass_criteria':{'max_first_answer_ms':1000,'max_stream_pause_ms':50}}),.2)
+        run=runner._Run(c,None,None)
+        await load_test.execute(run,c.targets[0],Client())
+        outcome=load_test.result(run,c.targets[0])
+        assert outcome.status == expected
+        g=outcome.metrics['points'][0]['groups'][0]
+        assert ('stream_gap_ms' in g['missing_timing']) is (tokens > 2)
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize('tag', ['think', 'thinking', 'reasoning', 'ThInK'])

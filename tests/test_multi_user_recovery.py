@@ -610,12 +610,13 @@ def test_unqualified_recovery_cannot_pass(fault):
 
 
 @pytest.mark.usefixtures("local_tokenizer")
-def test_http_same_users_continue_work_and_one_recovers_slowly():
+def test_http_same_users_continue_work_and_one_recovers_slowly(monkeypatch):
     from giraffe import runner
     from giraffe.client import LLMClient
     from giraffe.models import Target
     from giraffe.multi_user import execute, result
-    from tests.fake_endpoint import FakeEndpoint
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
 
     async def run(endpoint):
         cfg = settings(levels=[3], scenarios=["recovery"], shapes=["short_long"], profile=PROFILE, recovery={
@@ -656,8 +657,8 @@ def test_http_same_users_continue_work_and_one_recovers_slowly():
         assert len(endpoint.requests) == len(state.records) == 12
         assert len({payload["messages"][0]["content"] for payload in endpoint.requests}) == 12
 
-    with FakeEndpoint(first_token_delay=.01, chunk_delay=.005) as endpoint:
-        asyncio.run(run(endpoint))
+    with SimEndpoint(first_token_delay=.01, chunk_delay=.005) as endpoint:
+        run_virtual(monkeypatch, run(endpoint))
 
 
 @pytest.mark.usefixtures("local_tokenizer")

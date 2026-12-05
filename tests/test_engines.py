@@ -222,6 +222,27 @@ async def test_optional_discovery_http_failure_keeps_configured_evidence(monkeyp
     assert "reported" not in result["fields"]["runtime.engine"]
 
 
+async def test_mlx_lm_profile_keeps_unmapped_metrics_and_cancellation_inconclusive():
+    from giraffe.backend_cancellation import exercise, server_stop_result
+    from giraffe.runner import _Run
+
+    target = Target(name="mlx-lm", url="http://localhost:8080/v1", model="mlx-community/Qwen1.5-0.5B-Chat-4bit",
+                    metrics_profile="mlx-lm")
+    parsed = telemetry.parse("vllm:num_requests_running 99\n", target, RunConfig(targets=[target]))
+    assert parsed["samples"] == []
+    assert "running" in parsed["missing_families"]
+    assert "mlx_lm.server" in parsed["mapping_reference"]
+
+    config = RunConfig(targets=[target], checks=["cancellation"],
+                       test_options={"cancellation": {"backend_verification": "required"}})
+    run = _Run(config, asyncio.Event(), None)
+    await exercise(run, target, None, {})
+    evidence = run.observations["mlx-lm"]["backend_cancellation"]
+    assert evidence["status"] == "inconclusive" and evidence["attempted"] == 0
+    assert "unavailable" in evidence["summary"]
+    assert server_stop_result(evidence)["status"] == "inconclusive"
+
+
 @pytest.mark.parametrize("engine", [item[0] for item in DISCOVERY])
 async def test_native_cancellation_without_an_adapter_remains_inconclusive(engine):
     from giraffe.backend_cancellation import exercise, server_stop_result

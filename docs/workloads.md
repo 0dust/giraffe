@@ -970,8 +970,8 @@ metric names, JSON fields and units:
   partial-stream rates as completed-request decode rates.
   Live scheduler counts, KV occupancy, GPU memory and cumulative/histogram metrics
   remain unsupported. Request text, previews and request/session IDs are not saved.
-- `ollama` and `tensorrt-llm`: no serving Prometheus counter mapping is assumed.
-  Native APIs can supply deployment information, but do not establish scheduler
+- `ollama`, `tensorrt-llm` and `mlx-lm`: no serving Prometheus counter mapping is assumed.
+  Native APIs (where available) can supply deployment information, but do not establish scheduler
   or KV-cache counter coverage at `/metrics`.
 - `unknown`: attempts automatic contract detection; ambiguous or unrecognized
   metric names leave serving counters unmapped.
@@ -1508,5 +1508,5 @@ All identifiers are nonempty strings up to 256 characters. Evidence remains a
 claim from its named backend source. Wrong target/incarnation, conflicting IDs,
 backwards sequences, source clock changes, malformed data and exceeded bounds
 leave explicit limitations; none supplies missing proof. For an executable source
-example see [the controlled router fixture](../tests/fake_replica_router.py). It is
+example see [the controlled router fixture](../tests/sim_replica_router.py). It is
 not an adapter for Kubernetes, vLLM or GPUStack.

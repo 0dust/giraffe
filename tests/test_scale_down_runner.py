@@ -125,9 +125,14 @@ def make_run(*, answer=True, long_seconds=.15, global_limits=None):
     return run, target, ObservedClient(target, answer=answer, long_seconds=long_seconds), fixtures, events
 
 
-@pytest.mark.asyncio
-async def test_active_long_answer_and_followups_overlap_until_finite_missing_event_exit():
+def test_active_long_answer_and_followups_overlap_until_finite_missing_event_exit(monkeypatch):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _active_long_answer_scenario(monkeypatch))
+
+
+async def _active_long_answer_scenario(monkeypatch):
     from giraffe.scale_down import execute, result
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     run, target, client, fixtures, events = make_run()
     await execute(run, target, client, fixtures)
     evidence = run.observations[target.name]['scale_down']
@@ -143,9 +148,14 @@ async def test_active_long_answer_and_followups_overlap_until_finite_missing_eve
     assert not any(not task.done() for task in asyncio.all_tasks() if task is not asyncio.current_task())
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('answer,long_seconds', [(False, .15), (True, 0)])
-async def test_no_active_real_answer_cannot_arm(answer, long_seconds):
+def test_no_active_real_answer_cannot_arm(monkeypatch, answer, long_seconds):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _no_active_real_answer_cannot_arm_scenario(monkeypatch, answer, long_seconds))
+
+
+async def _no_active_real_answer_cannot_arm_scenario(monkeypatch, answer, long_seconds):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from giraffe.scale_down import execute
     run, target, client, fixtures, _ = make_run(answer=answer, long_seconds=long_seconds)
     await execute(run, target, client, fixtures)
@@ -153,9 +163,14 @@ async def test_no_active_real_answer_cannot_arm(answer, long_seconds):
     assert run.slots.qsize() == run.slots.maxsize
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('limit', ['requests', 'duration', 'stop', 'memory'])
-async def test_global_limits_join_tasks_and_retain_records(limit):
+def test_global_limits_join_tasks_and_retain_records(monkeypatch, limit):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _global_limits_join_tasks_and_retain_records_scenario(monkeypatch, limit))
+
+
+async def _global_limits_join_tasks_and_retain_records_scenario(monkeypatch, limit):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from giraffe.scale_down import execute
     limits = {'max_requests': 4} if limit == 'requests' else {'max_duration_seconds': .025} if limit == 'duration' else {}
     run, target, client, fixtures, _ = make_run(global_limits=limits)
@@ -189,8 +204,13 @@ def test_fixture_resolution_rejects_missing_cancelled_or_nonstreaming():
             resolve_fixtures(settings, {'custom': [spec.model_copy(update=changes)]})
 
 
-@pytest.mark.asyncio
-async def test_marker_and_confirmed_removal_keep_one_followup_stage_through_post_window():
+def test_marker_and_confirmed_removal_keep_one_followup_stage_through_post_window(monkeypatch):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _marker_and_confirmed_removal_keep_one_followup_stage_through_post_window_scenario(monkeypatch))
+
+
+async def _marker_and_confirmed_removal_keep_one_followup_stage_through_post_window_scenario(monkeypatch):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from giraffe.models import ScaleDownSnapshot
     from giraffe.scale_down import execute
     run, target, client, fixtures, events = make_run(long_seconds=.035)
@@ -227,8 +247,13 @@ async def test_marker_and_confirmed_removal_keep_one_followup_stage_through_post
     assert sum(len(event['scale_down_snapshots']) for event in updates) == len(evidence['snapshots']) == 2
 
 
-@pytest.mark.asyncio
-async def test_wrong_marker_does_not_end_event_wait_or_arm_next_run():
+def test_wrong_marker_does_not_end_event_wait_or_arm_next_run(monkeypatch):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _wrong_marker_does_not_end_event_wait_or_arm_next_run_scenario(monkeypatch))
+
+
+async def _wrong_marker_does_not_end_event_wait_or_arm_next_run_scenario(monkeypatch):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from giraffe.scale_down import execute
     run, target, client, fixtures, _ = make_run()
     async def operator():
@@ -245,8 +270,13 @@ async def test_wrong_marker_does_not_end_event_wait_or_arm_next_run():
     assert run.slots.qsize() == run.slots.maxsize
 
 
-@pytest.mark.asyncio
-async def test_late_record_scoring_recomputes_the_scale_down_verdict():
+def test_late_record_scoring_recomputes_the_scale_down_verdict(monkeypatch):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _late_record_scoring_recomputes_the_scale_down_verdict_scenario(monkeypatch))
+
+
+async def _late_record_scoring_recomputes_the_scale_down_verdict_scenario(monkeypatch):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from giraffe.models import ScaleDownEvidence
     from giraffe.scale_down import result
     from tests.test_scale_down import scenario
@@ -260,8 +290,13 @@ async def test_late_record_scoring_recomputes_the_scale_down_verdict():
     assert result(run, target).metrics['results']['continuity']['status'] == 'fail'
 
 
-@pytest.mark.asyncio
-async def test_suite_loads_custom_fixtures_for_selected_target_and_binds_control(monkeypatch, tmp_path):
+def test_suite_loads_custom_fixtures_for_selected_target_and_binds_control(monkeypatch, tmp_path):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _suite_loads_custom_fixtures_for_selected_target_and_binds_control_scenario(monkeypatch, tmp_path))
+
+
+async def _suite_loads_custom_fixtures_for_selected_target_and_binds_control_scenario(monkeypatch, tmp_path):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     import json
     from giraffe import runner, telemetry
     run, target, _, fixtures, _ = make_run()
@@ -293,8 +328,13 @@ async def test_suite_loads_custom_fixtures_for_selected_target_and_binds_control
                                              target='service', source='test'))['accepted']
 
 
-@pytest.mark.asyncio
-async def test_control_closes_when_fixture_preparation_fails(monkeypatch):
+def test_control_closes_when_fixture_preparation_fails(monkeypatch):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _control_closes_when_fixture_preparation_fails_scenario(monkeypatch))
+
+
+async def _control_closes_when_fixture_preparation_fails_scenario(monkeypatch):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from giraffe import runner
     run, _, _, _, _ = make_run()
     controls = []
@@ -303,8 +343,13 @@ async def test_control_closes_when_fixture_preparation_fails(monkeypatch):
     assert len(controls) == 1 and controls[0].phase == 'finished'
 
 
-@pytest.mark.asyncio
-async def test_ordinary_suite_does_not_add_scale_down_result_rows(monkeypatch):
+def test_ordinary_suite_does_not_add_scale_down_result_rows(monkeypatch):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _ordinary_suite_does_not_add_scale_down_result_rows_scenario(monkeypatch))
+
+
+async def _ordinary_suite_does_not_add_scale_down_result_rows_scenario(monkeypatch):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from giraffe import runner, telemetry
     from tests.test_runner import FakeClient
     async def no_metrics(*args, **kwargs):
@@ -319,9 +364,14 @@ async def test_ordinary_suite_does_not_add_scale_down_result_rows(monkeypatch):
     assert all(check.id != 'scale_down' for check in report.checks)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('later_change', ['limitation', 'another_removal'])
-async def test_finished_scenario_ignores_later_collector_observations(later_change):
+def test_finished_scenario_ignores_later_collector_observations(monkeypatch, later_change):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _finished_scenario_ignores_later_collector_observations_scenario(monkeypatch, later_change))
+
+
+async def _finished_scenario_ignores_later_collector_observations_scenario(monkeypatch, later_change):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from copy import deepcopy
     from giraffe.models import ScaleDownEvidence
     from giraffe.scale_down import result
@@ -353,8 +403,13 @@ async def test_finished_scenario_ignores_later_collector_observations(later_chan
     assert result(run, target).metrics['results']['continuity']['status'] == 'fail'
 
 
-@pytest.mark.asyncio
-async def test_unstarted_scenario_cannot_adopt_later_collector_history():
+def test_unstarted_scenario_cannot_adopt_later_collector_history(monkeypatch):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _unstarted_scenario_cannot_adopt_later_collector_history_scenario(monkeypatch))
+
+
+async def _unstarted_scenario_cannot_adopt_later_collector_history_scenario(monkeypatch):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     from giraffe.scale_down import result
     from tests.test_scale_down import scenario
     run, target, _, _, _ = make_run()
@@ -367,10 +422,15 @@ async def test_unstarted_scenario_cannot_adopt_later_collector_history():
     assert 'Scale-down traffic did not start.' in evidence['limitations']
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('unavailable', ['no_collector', 'sample_cap', 'finished_sampler', 'failed_sampler'])
-async def test_final_observation_does_not_wait_for_unavailable_collector(unavailable):
+def test_final_observation_does_not_wait_for_unavailable_collector(monkeypatch, unavailable):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _unavailable_collector_scenario(monkeypatch, unavailable))
+
+
+async def _unavailable_collector_scenario(monkeypatch, unavailable):
     from giraffe.scale_down import execute
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     run, target, client, fixtures, _ = make_run(long_seconds=.015)
     run.config.scale_down.completion_seconds = .5
     if unavailable != 'no_collector':
