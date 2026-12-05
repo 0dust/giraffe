@@ -9,12 +9,22 @@ if os.name == "nt":
     from . import _windows_files
 
 
+_NAME_SURROGATE_BIT = 0x20000000
+
+
+def is_name_surrogate(tag: int) -> bool:
+    """IsReparseTagNameSurrogate: symlinks, junctions and WSL links, not OneDrive or dedup data."""
+    return bool(tag & _NAME_SURROGATE_BIT)
+
+
 def is_link(path: Path) -> bool:
-    """Include Windows junctions and other reparse points in managed path checks."""
+    """Include Windows junctions and other name-surrogate reparse points in managed path checks."""
     if os.name != "nt":
         return path.is_symlink()
     try:
-        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        info = path.lstat()
+        return bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and is_name_surrogate(info.st_reparse_tag))
     except (FileNotFoundError, NotADirectoryError):
         return False
 
@@ -41,8 +51,10 @@ def open_regular(path: Path | str, flags: int, mode: int = 0o600, *, follow_syml
         fd = os.open(path, flags, mode)
     try:
         info = os.fstat(fd)
-        if os.name == "nt" and not follow_symlinks and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise OSError(errno.ELOOP, "Refusing a reparse point", os.fspath(path))
+        if os.name == "nt" and not follow_symlinks:
+            tag = _windows_files.descriptor_reparse_tag(fd)
+            if tag is not None and is_name_surrogate(tag):
+                raise OSError(errno.ELOOP, "Refusing a symbolic link or junction", os.fspath(path))
         if not stat.S_ISREG(info.st_mode):
             raise NonRegularFileError(errno.EINVAL, "Not a regular file", os.fspath(path))
     except BaseException:

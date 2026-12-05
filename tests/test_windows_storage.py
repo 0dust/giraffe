@@ -1,13 +1,17 @@
 """Run-file guarantees needed by the native Windows CLI and UI."""
 
+import errno
 import os
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
 from giraffe import storage
-from giraffe.run_files import open_regular
+from giraffe import run_files
+from giraffe.run_files import is_name_surrogate, open_regular, replace_run_file
 
 
 def test_report_can_be_replaced_while_a_reader_holds_old_contents(tmp_path):
@@ -96,3 +100,117 @@ def test_journal_and_lock_reject_symbolic_links(tmp_path):
 def test_reserved_run_identifiers(name):
     assert storage.is_reserved_run_name(name)
     assert not storage.is_reserved_run_name("run-2026.01")
+
+
+@pytest.mark.parametrize("tag, expected", [
+    (0xA000000C, True),   # IO_REPARSE_TAG_SYMLINK
+    (0xA0000003, True),   # IO_REPARSE_TAG_MOUNT_POINT
+    (0xA000001D, True),   # IO_REPARSE_TAG_LX_SYMLINK
+    (0x9000001A, False),  # IO_REPARSE_TAG_CLOUD
+    (0x9000601A, False),  # IO_REPARSE_TAG_CLOUD_6
+    (0x80000013, False),  # IO_REPARSE_TAG_DEDUP
+    (0x8000001B, False),  # IO_REPARSE_TAG_APPEXECLINK
+    (0, False),
+])
+def test_only_name_surrogate_reparse_tags_are_links(tag, expected):
+    assert is_name_surrogate(tag) is expected
+
+
+def _set_third_party_reparse_point(path):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.DeviceIoControl.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                       wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                       wintypes.LPVOID)
+    kernel.DeviceIoControl.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.CreateFileW(str(path), 0x40000000, 0, None, 3, 0x02000000 | 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        payload = b"giraffe"
+        # REPARSE_GUID_DATA_BUFFER: tag, data length, reserved, 16-byte GUID, data.
+        tag = 0x00000123  # third-party: Microsoft bit 31 and name-surrogate bit 29 clear
+        header = tag.to_bytes(4, "little") + len(payload).to_bytes(2, "little") + bytes(2)
+        buffer = header + bytes(range(1, 17)) + payload
+        returned = wintypes.DWORD()
+        if not kernel.DeviceIoControl(handle, 0x000900A4, buffer, len(buffer), None, 0,
+                                      ctypes.byref(returned), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows reparse points")
+def test_data_reparse_point_is_not_a_link_but_junction_is(tmp_path):
+    import _winapi
+
+    data = tmp_path / "report.json"
+    data.write_bytes(b"{}")
+    try:
+        _set_third_party_reparse_point(data)
+    except OSError as error:
+        if error.winerror in (5, 1314):
+            pytest.skip(f"cannot set a reparse point here: {error}")
+        raise
+    assert not run_files.is_link(data)
+    try:
+        os.close(open_regular(data, os.O_RDONLY))
+    except OSError as error:
+        # No filter driver services the made-up tag; only the link refusal is wrong.
+        assert error.errno != errno.ELOOP
+    target = tmp_path / "outside"
+    target.mkdir()
+    junction = tmp_path / "alias"
+    _winapi.CreateJunction(str(target), str(junction))
+    assert run_files.is_link(junction)
+
+
+def _hold_open(path, seconds):
+    ready = threading.Event()
+
+    def hold():
+        with open(path, "rb"):  # Python's open does not share delete access.
+            ready.set()
+            time.sleep(seconds)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+    return thread
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing violations")
+@pytest.mark.realtime(reason="another handle blocks the destination for a wall-clock interval")
+def test_publish_retries_until_a_non_sharing_reader_closes(tmp_path):
+    destination = tmp_path / "report.json"
+    destination.write_bytes(b"old")
+    source = tmp_path / "report.tmp"
+    source.write_bytes(b"new")
+    thread = _hold_open(destination, 0.2)
+    replace_run_file(source, destination)
+    thread.join(10)
+    assert destination.read_bytes() == b"new"
+    assert not source.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing violations")
+@pytest.mark.realtime(reason="publish retries for a wall-clock budget")
+def test_publish_gives_up_after_retry_budget(tmp_path, monkeypatch):
+    from giraffe import _windows_files
+
+    monkeypatch.setattr(_windows_files, "PUBLISH_RETRY_SECONDS", 0.2)
+    destination = tmp_path / "report.json"
+    destination.write_bytes(b"old")
+    source = tmp_path / "report.tmp"
+    source.write_bytes(b"new")
+    with open(destination, "rb"):
+        with pytest.raises(PermissionError):
+            replace_run_file(source, destination)
+    assert source.read_bytes() == b"new"
+    assert destination.read_bytes() == b"old"

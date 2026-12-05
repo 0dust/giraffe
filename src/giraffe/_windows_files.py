@@ -2,8 +2,11 @@
 
 import ctypes
 from ctypes import wintypes
+import errno
 import msvcrt
 import os
+
+from . import clock
 
 
 _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -18,6 +21,24 @@ _kernel.MoveFileExW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWO
 _kernel.MoveFileExW.restype = wintypes.BOOL
 _kernel.SetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
 _kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+_kernel.GetFileInformationByHandleEx.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+_kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+
+
+class _AttributeTagInfo(ctypes.Structure):
+    _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+
+class _HandleInfo(ctypes.Structure):  # BY_HANDLE_FILE_INFORMATION
+    _fields_ = [("FileAttributes", wintypes.DWORD), ("CreationTime", wintypes.FILETIME),
+                ("LastAccessTime", wintypes.FILETIME), ("LastWriteTime", wintypes.FILETIME),
+                ("VolumeSerialNumber", wintypes.DWORD), ("FileSizeHigh", wintypes.DWORD),
+                ("FileSizeLow", wintypes.DWORD), ("NumberOfLinks", wintypes.DWORD),
+                ("FileIndexHigh", wintypes.DWORD), ("FileIndexLow", wintypes.DWORD)]
+
+
+_kernel.GetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.POINTER(_HandleInfo))
+_kernel.GetFileInformationByHandle.restype = wintypes.BOOL
 
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
@@ -35,7 +56,75 @@ _OPEN_REPARSE_POINT = 0x00200000  # Inspect the final link itself on the opened 
 _WRITE_THROUGH = 0x80000000
 _DELETE = 0x10000
 _FILE_RENAME_INFO_EX = 22
+_FILE_ATTRIBUTE_TAG_INFO = 9
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
+_RETRYABLE_PUBLISH_ERRORS = (5, 32, 33)  # access denied, sharing violation, lock violation
+PUBLISH_RETRY_SECONDS = 2.0
+
+
+def reparse_tag(handle):
+    """Return the handle's reparse tag, or None when it is not a reparse point."""
+    info = _AttributeTagInfo()
+    if not _kernel.GetFileInformationByHandleEx(handle, _FILE_ATTRIBUTE_TAG_INFO,
+                                                ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not info.FileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    return info.ReparseTag
+
+
+def descriptor_reparse_tag(descriptor):
+    return reparse_tag(msvcrt.get_osfhandle(descriptor))
+
+
+def _identity(handle):
+    info = _HandleInfo()
+    if not _kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow
+
+
+def _create(path, access, disposition, attributes):
+    handle = _kernel.CreateFileW(path, access, _SHARE_READ_WRITE_DELETE, None,
+                                 disposition, attributes, None)
+    if handle == _INVALID_HANDLE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _refuse_link(path):
+    return OSError(errno.ELOOP, "Refusing a symbolic link or junction", path)
+
+
+def _open_handle(path, access, disposition, follow_symlinks):
+    if follow_symlinks:
+        return _create(path, access, disposition, _BACKUP_SEMANTICS)
+    from .run_files import is_name_surrogate
+
+    # Only name surrogates (symlinks, junctions) are links. Data reparse points such
+    # as OneDrive placeholders or deduplicated files must be reopened without
+    # FILE_FLAG_OPEN_REPARSE_POINT so their filter driver serves the real contents.
+    handle = _create(path, access, disposition, _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT)
+    second = None
+    try:
+        tag = reparse_tag(handle)
+        if tag is None:
+            result, handle = handle, None
+            return result
+        if is_name_surrogate(tag):
+            raise _refuse_link(path)
+        second = _create(path, access, _OPEN_EXISTING, _BACKUP_SEMANTICS)
+        second_tag = reparse_tag(second)
+        if (second_tag is not None and is_name_surrogate(second_tag)) or _identity(handle) != _identity(second):
+            raise _refuse_link(path)
+        result, second = second, None
+        return result
+    finally:
+        if handle is not None:
+            _kernel.CloseHandle(handle)
+        if second is not None:
+            _kernel.CloseHandle(second)
 
 
 def open_file(path, flags, *, follow_symlinks=False):
@@ -54,13 +143,7 @@ def open_file(path, flags, *, follow_symlinks=False):
     disposition = _OPEN_EXISTING
     if flags & os.O_CREAT:
         disposition = _CREATE_NEW if flags & os.O_EXCL else _OPEN_ALWAYS
-    attributes = _BACKUP_SEMANTICS
-    if not follow_symlinks:
-        attributes |= _OPEN_REPARSE_POINT
-    handle = _kernel.CreateFileW(os.fspath(path), access, _SHARE_READ_WRITE_DELETE, None,
-                                 disposition, attributes, None)
-    if handle == _INVALID_HANDLE:
-        raise ctypes.WinError(ctypes.get_last_error())
+    handle = _open_handle(os.fspath(path), access, disposition, follow_symlinks)
     try:
         return msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_NOINHERIT | (flags & os.O_APPEND))
     except BaseException:
@@ -75,14 +158,33 @@ class _RenameInfo(ctypes.Structure):
 
 def move_file(source, destination, *, replace):
     """Publish on the same volume, including over a Giraffe reader holding the old file."""
+    # Antivirus, search indexers and editors briefly open files without
+    # FILE_SHARE_DELETE; retry such transient denials for a bounded time.
+    deadline = clock.monotonic() + PUBLISH_RETRY_SECONDS
+    delay = 0.005
+    while True:
+        error = _publish_once(source, destination, replace)
+        if error is None:
+            return
+        if error not in _RETRYABLE_PUBLISH_ERRORS:
+            raise ctypes.WinError(error)
+        remaining = deadline - clock.monotonic()
+        if remaining <= 0:
+            raise ctypes.WinError(error)
+        clock.thread_sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.1)
+
+
+def _publish_once(source, destination, replace):
+    """Return None on success or the Win32 error code of the failed attempt."""
     flags = 0x8  # MOVEFILE_WRITE_THROUGH
     if replace:
         flags |= 0x1  # MOVEFILE_REPLACE_EXISTING
     if _kernel.MoveFileExW(os.fspath(source), os.fspath(destination), flags):
-        return
+        return None
     error = ctypes.get_last_error()
     if not replace or error not in (5, 32):  # access denied or sharing violation
-        raise ctypes.WinError(error)
+        return error
 
     # MoveFileEx cannot replace an open destination even when the reader shared
     # delete access. FileRenameInfoEx keeps the old file alive for existing readers
@@ -97,12 +199,13 @@ def move_file(source, destination, *, replace):
     handle = _kernel.CreateFileW(os.fspath(source), _DELETE, _SHARE_READ_WRITE_DELETE, None,
                                  _OPEN_EXISTING, _WRITE_THROUGH | _OPEN_REPARSE_POINT, None)
     if handle == _INVALID_HANDLE:
-        raise ctypes.WinError(ctypes.get_last_error())
+        return ctypes.get_last_error()
     try:
         if not _kernel.SetFileInformationByHandle(handle, _FILE_RENAME_INFO_EX, buffer, len(buffer)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            return ctypes.get_last_error()
     finally:
         _kernel.CloseHandle(handle)
+    return None
 
 
 class _Overlapped(ctypes.Structure):
