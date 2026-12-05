@@ -1,4 +1,6 @@
 """Known-answer verdicts include loaded outcomes and qualify actual overlap."""
+from copy import deepcopy
+
 import pytest
 from pydantic import ValidationError
 
@@ -32,7 +34,15 @@ async def test_pack_loaded_wrong_answers_fail_correctness(client, monkeypatch, c
     assert all(record.score is False for record in report.requests if record.id in injected)
     assert result.status == "fail"
     assert result.metrics["request_pack"]["control_status"] == "pass"
-    assert result.metrics["request_pack"]["loaded_status"] == "fail"
+    pack = result.metrics["request_pack"]
+    assert pack["loaded_status"] == "fail"
+    repeat = "Load test traffic" if capacity else "Concurrent requests"
+    assert pack["repeat_label"] == repeat
+    assert repeat in result.summary
+    if capacity:
+        for case in pack["cases"]:
+            if case["loaded"]["attempted"]:
+                assert any("requests/second" in label for label in case["load_traffic"])
 
 
 async def test_pack_case_failure_cannot_hide_in_aggregate_allowance(client, monkeypatch):
@@ -63,7 +73,10 @@ async def test_pack_without_capacity_covers_all_cases_quietly_and_concurrently(c
     assert len(quiet) == 2 and len(loaded) == 4
     assert all(r.overlap == 1 for r in quiet) and max(r.overlap for r in loaded) == 4
     assert {r.fixture_id for r in loaded} == {r.fixture_id for r in quiet}
-    assert check(report, "correctness").status == "pass"
+    result = check(report, "correctness")
+    assert result.status == "pass"
+    assert "one request at a time" in result.summary
+    assert "concurrent requests" in result.summary
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
@@ -148,3 +161,61 @@ async def test_serial_wrong_scores_do_not_claim_concurrent_failure(client, monke
     result = check(report, check_id)
     assert result.metrics["accuracy"] == 0
     assert result.status == "fail" and "scoring failed" in result.summary
+
+
+@pytest.mark.parametrize(("level", "expected"), [(1, "One request at a time (repeat)"), (4, "Concurrent requests")])
+def test_saved_pack_reports_refresh_generated_labels_without_mutating_evidence(level, expected):
+    from giraffe.models import RunReport
+    from tests.test_report_write_failures import tiny_report
+
+    saved = tiny_report().model_dump(mode="json")
+    row = saved["checks"][0]
+    row.update(summary="Every request-pack case passed quiet and loaded scoring.",
+               finding_summary="Operator-provided summary.",
+               metrics={"request_pack": {"cases": [{"case_id": "tiny", "loaded": {"configured_concurrency": level}}]}})
+    saved["manifest"]["config"]["checks"] = 42  # Opaque recorded config cannot supply a schedule.
+    condition = {"id": "pack_loaded", "label": "Your questions under load"}
+    saved["conditions"] = [{"target": "local", "name": condition["label"], "condition": condition}]
+    saved["observations"]["targets"] = {"local": {"conditions": [{"condition": condition}]}}
+    saved["warnings"] = ["Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.",
+                         "Operator-provided warning."]
+    original = deepcopy(saved)
+    report = RunReport.model_validate(saved)
+    check = report.checks[0]
+    assert check.metrics["request_pack"]["repeat_label"] == expected
+    assert expected.lower() in check.summary
+    assert check.finding_summary == "Operator-provided summary."
+    assert report.conditions[0]["name"] == expected
+    assert report.observations["targets"]["local"]["conditions"][0]["condition"]["label"] == expected
+    assert "quiet" not in report.warnings[0] and report.warnings[-1] == "Operator-provided warning."
+    assert saved == original
+
+
+def test_pack_traffic_only_labels_dispatched_requests_for_each_case():
+    from giraffe.pack_results import describe_pack_passes
+    from tests.test_report_write_failures import tiny_report
+
+    base = tiny_report().requests[0]
+    def record(case, point, **options):
+        return base.model_copy(update={"fixture_id": f"pack:{case}", "load_point": point, **options})
+    rate = {"pattern": "constant", "rate": 2.5, "bursts": {"size": 3}}
+    probe = {"pattern": "interference", "phase": "probe", "level": 2, "interference_mode": "short_during_long"}
+    pack = {"cases": [{"case_id": "a"}, {"case_id": "b"}]}
+    describe_pack_passes(pack, [record("a", rate), record("a", rate), record("b", probe),
+                                record("b", rate, not_dispatched=True), record("a", probe, sent=False)],
+                         use_load=True, concurrency=4)
+    assert pack["repeat_label"] == "Load test traffic"
+    assert pack["cases"][0]["load_traffic"] == ["Constant + bursts · 2.5 requests/second"]
+    assert pack["cases"][1]["load_traffic"] == ["Short request during an active long answer · concurrency 2"]
+
+
+def test_pack_load_with_scored_answers_and_no_overlap_explains_missing_overlap(client, monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    monkeypatch.setattr(runner, "max_evidenced_overlap", lambda *args: 1)
+    report = run_virtual(monkeypatch, runner.run_suite(pack_config(checks=["correctness", "load"])))
+    result = check(report, "correctness")
+    assert result.status == "inconclusive"
+    assert "lack evidence of overlapping responses" in result.summary
+    assert "enable parallel serving" in result.summary
+    assert "requests/second" in result.summary

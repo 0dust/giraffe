@@ -1763,7 +1763,7 @@ main > #report-results { padding-top:20px; }
 .baseline-delta a { color:var(--accent); text-decoration:underline; text-underline-offset:3px; }
 .comparison-summary { margin:8px 0 12px; padding:8px 12px; border:1px solid var(--line); border-radius:var(--r-lg); min-width:0; overflow-wrap:anywhere; }
 .comparison-summary-verdicts { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 20px; }
-.comparison-summary-verdicts p, .comparison-summary-verdicts h2 { margin:0; font-size:14px; font-weight:400; }
+.comparison-summary-verdicts p, .comparison-summary > h2:not(.comparison-summary-line) { margin:0; font-size:14px; font-weight:400; }
 .comparison-summary .field-info { display:inline-grid; vertical-align:middle; }
 .comparison-summary.comparison-summary-absent { padding:4px 0; border:0; color:var(--text-2); }
 .comparison-summary-line { margin:0; font-size:12px; font-weight:400; }

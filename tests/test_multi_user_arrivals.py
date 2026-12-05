@@ -410,10 +410,10 @@ def test_arrival_schedule_reports_steady_activation_stages_and_burst_offers(monk
     run_virtual(monkeypatch, run())
 
 
-def test_http_single_user_burst_overlaps_under_global_cap():
+def test_http_single_user_burst_overlaps_under_global_cap(monkeypatch):
     from giraffe.client import LLMClient
     from giraffe.models import Target, required_concurrency
-    from tests.fake_endpoint import FakeEndpoint
+    from tests.sim_endpoint import SimEndpoint
 
     async def run(endpoint):
         cfg = settings(levels=[1], scenarios=["arrivals"], duration_seconds=.5, profile=PROFILE,
@@ -436,9 +436,14 @@ def test_http_single_user_burst_overlaps_under_global_cap():
         assert len({r.workload["request_sequence"] for r in state.records}) == len(state.records)
         assert all(r.workload["ready_ms"] == r.workload["scheduled_ms"] for r in state.records)
         assert all(r.workload["ready_ms"] >= window["start_ms"] for r in state.records)
-        assert any(a.dispatch_ms < b.dispatch_ms < a.completed_ms for a in state.records for b in state.records)
-    with FakeEndpoint(first_token_delay=.05, chunk_delay=.03) as endpoint:
-        asyncio.run(run(endpoint))
+        # Virtual time dispatches a burst at the same instant; overlap still needs a distinct request in flight.
+        assert any(a is not b and a.dispatch_ms <= b.dispatch_ms < a.completed_ms
+                   for a in state.records for b in state.records)
+    async def scenario():
+        with SimEndpoint(first_token_delay=.05, chunk_delay=.03) as endpoint:
+            await run(endpoint)
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_generator_stall_discards_due_user_offers_without_catchup(monkeypatch):
@@ -1037,7 +1042,7 @@ async def test_web_conditions_keep_scheduled_cell_visible_while_awaiting_verdict
     scoring, release = threading.Event(), threading.Event()
     identifier = "multi_user_2_arrivals"
     cfg = settings(levels=[2], scenarios=["arrivals"], duration_seconds=.1, profile=PROFILE,
-                   arrivals={"requests_per_second": 10}, pass_criteria={"max_completion_ms": 500})
+                   arrivals={"requests_per_second": 10}, pass_criteria={"max_error_percent": 0})
 
     async def measured(config, *, progress, stop_event):
         def observe(event):

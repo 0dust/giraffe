@@ -12,6 +12,7 @@ from giraffe import runner
 from giraffe.models import Limits, RequestRecord
 from tests.test_runner import check, config
 from tests.clock_helpers import seam_time
+from tests.test_concurrent_load import run_load_virtual
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -77,35 +78,41 @@ def endpoint(monkeypatch):
 
 
 @pytest.mark.parametrize("slow_metric", ["latency", "first_output"])
-async def test_recovery_ratio_compares_same_fixture_before_and_after_load(endpoint, monkeypatch, slow_metric):
-    def timing(spec, elapsed):
-        if spec.scenario == "recovery_baseline":
-            return 2, 8, 10
-        if spec.scenario == "recovery":
-            return (8, 9, 10) if slow_metric == "first_output" else (2, 8, 40)
-        return 1, elapsed-1, elapsed
-    monkeypatch.setattr(endpoint, "timing", staticmethod(timing))
-    report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.045,
-        limits=Limits(recovery_max_ratio=2, min_samples=2)))
-    before = [item[0] for item in endpoint.calls if item[0].scenario == "recovery_baseline"]
-    after = [item[0] for item in endpoint.calls if item[0].scenario == "recovery"]
-    assert len(before) == len(after) == 2
-    assert len({spec.fixture_id for spec in before+after}) == 1
-    assert all(before[0].messages == spec.messages for spec in before+after)
-    result = check(report, "recovery")
-    assert result.status == "fail"
-    assert result.metrics[f"{slow_metric}_ratio"] == 4
+def test_recovery_ratio_compares_same_fixture_before_and_after_load(endpoint, monkeypatch, slow_metric):
+    async def virtual_body():
+        def timing(spec, elapsed):
+            if spec.scenario == "recovery_baseline":
+                return 2, 8, 10
+            if spec.scenario == "recovery":
+                return (8, 9, 10) if slow_metric == "first_output" else (2, 8, 40)
+            return 1, elapsed-1, elapsed
+        monkeypatch.setattr(endpoint, "timing", staticmethod(timing))
+        report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.045,
+            limits=Limits(recovery_max_ratio=2, min_samples=2)))
+        before = [item[0] for item in endpoint.calls if item[0].scenario == "recovery_baseline"]
+        after = [item[0] for item in endpoint.calls if item[0].scenario == "recovery"]
+        assert len(before) == len(after) == 2
+        assert len({spec.fixture_id for spec in before+after}) == 1
+        assert all(before[0].messages == spec.messages for spec in before+after)
+        result = check(report, "recovery")
+        assert result.status == "fail"
+        assert result.metrics[f"{slow_metric}_ratio"] == 4
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_recovery_without_timing_acceptance_limit_passes_correct_answers(endpoint):
-    # Amortize worker startup/refill delays so occupancy is not the inconclusive reason.
-    report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.25, limits=Limits(first_output_ms=None, min_samples=2)))
-    result = check(report, "recovery")
-    assert result.metrics["sustained"]["completed"] > 0
-    assert result.metrics["recovery"]["correct"] == 2
-    assert result.status == "pass"
-    assert "no ratio limit configured" in result.summary
-    assert result.metrics["latency_ratio"] is not None
+def test_recovery_without_timing_acceptance_limit_passes_correct_answers(monkeypatch, endpoint):
+    async def virtual_body():
+        # Amortize worker startup/refill delays so occupancy is not the inconclusive reason.
+        report = await runner.run_suite(config(checks=["recovery"], sustained_seconds=.25, limits=Limits(first_output_ms=None, min_samples=2)))
+        result = check(report, "recovery")
+        assert result.metrics["sustained"]["completed"] > 0
+        assert result.metrics["recovery"]["correct"] == 2
+        assert result.status == "pass"
+        assert "no ratio limit configured" in result.summary
+        assert result.metrics["latency_ratio"] is not None
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_recovery_refills_workers_while_slow_peer_is_still_running(endpoint, monkeypatch):
@@ -131,19 +138,22 @@ def test_recovery_refills_workers_while_slow_peer_is_still_running(endpoint, mon
     run_virtual(monkeypatch, scenario())
 
 
-async def test_recovery_reserves_later_fixed_checks_and_caps_remaining_budget_share(endpoint, monkeypatch):
-    monkeypatch.setattr(endpoint, "delay", staticmethod(lambda spec, index: .004))
-    report = await runner.run_suite(config(checks=["recovery", "consistency"], max_requests=26,
-        sustained_seconds=.1, consistency={"shapes": ["short"], "levels": [1, 2], "repetitions": 2, "prompts_per_shape": 2},
-        limits=Limits(recovery_max_ratio=10, min_samples=2)))
-    sustained = [record for record in report.requests if record.scenario == "sustained"]
-    budget = check(report, "recovery").metrics["sustained_budget"]
-    assert len(sustained) <= (26-2)//2
-    assert len(sustained) <= budget["allowance"]
-    assert budget["reserved_later"] > 2
-    assert check(report, "consistency").metrics["attempted"] > 0
-    assert len([record for record in report.requests if record.scenario == "recovery"]) == 2
-    assert report.abort_reason is None
+def test_recovery_reserves_later_fixed_checks_and_caps_remaining_budget_share(endpoint, monkeypatch):
+    async def virtual_body():
+        monkeypatch.setattr(endpoint, "delay", staticmethod(lambda spec, index: .004))
+        report = await runner.run_suite(config(checks=["recovery", "consistency"], max_requests=26,
+            sustained_seconds=.1, consistency={"shapes": ["short"], "levels": [1, 2], "repetitions": 2, "prompts_per_shape": 2},
+            limits=Limits(recovery_max_ratio=10, min_samples=2)))
+        sustained = [record for record in report.requests if record.scenario == "sustained"]
+        budget = check(report, "recovery").metrics["sustained_budget"]
+        assert len(sustained) <= (26-2)//2
+        assert len(sustained) <= budget["allowance"]
+        assert budget["reserved_later"] > 2
+        assert check(report, "consistency").metrics["attempted"] > 0
+        assert len([record for record in report.requests if record.scenario == "recovery"]) == 2
+        assert report.abort_reason is None
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_recovery_tiny_load_allowance_cannot_claim_configured_concurrency(endpoint, monkeypatch):
@@ -165,36 +175,42 @@ def test_recovery_tiny_load_allowance_cannot_claim_configured_concurrency(endpoi
 
 
 
-async def test_recovery_consumed_allowance_can_qualify_before_duration(endpoint):
-    report = await runner.run_suite(config(checks=['recovery'], max_requests=40,
-        sustained_seconds=10, limits=Limits(recovery_max_ratio=10, min_samples=2)))
-    result = check(report, 'recovery')
-    assert result.status == 'pass'
-    assert result.metrics['sustained_budget']['allowance'] == 35
-    assert result.metrics['sustained']['attempted'] == 35
-    assert len([r for r in report.requests if r.scenario == 'recovery_prime']) == 1
-    assert result.metrics['sustained_completion']['reason'] == 'allowance consumed with sustained concurrency'
-    assert result.metrics['sustained_completion']['time_weighted_in_flight'] >= 1.8
+def test_recovery_consumed_allowance_can_qualify_before_duration(monkeypatch, endpoint):
+    async def virtual_body():
+        report = await runner.run_suite(config(checks=['recovery'], max_requests=40,
+            sustained_seconds=10, limits=Limits(recovery_max_ratio=10, min_samples=2)))
+        result = check(report, 'recovery')
+        assert result.status == 'pass'
+        assert result.metrics['sustained_budget']['allowance'] == 35
+        assert result.metrics['sustained']['attempted'] == 35
+        assert len([r for r in report.requests if r.scenario == 'recovery_prime']) == 1
+        assert result.metrics['sustained_completion']['reason'] == 'allowance consumed with sustained concurrency'
+        assert result.metrics['sustained_completion']['time_weighted_in_flight'] >= 1.8
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize('failure,status', [('timeout', 'fail'), ('failed', 'fail')])
-async def test_recovery_sustained_timeouts_and_errors_fail(endpoint, monkeypatch, failure, status):
-    original = endpoint.execute
-    async def fail_load(self, spec, **kwargs):
-        result = await original(self, spec, **kwargs)
-        if spec.scenario == 'sustained':
-            result.status, result.valid = failure, False
-            result.http_status = None if failure == 'timeout' else 503
-        return result
-    monkeypatch.setattr(endpoint, 'execute', fail_load)
-    report = await runner.run_suite(config(checks=['recovery'], max_requests=40,
-        sustained_seconds=10, stop_after_errors=100, limits=Limits(recovery_max_ratio=10, min_samples=2)))
-    result = check(report, 'recovery')
-    assert result.status == status
-    assert result.metrics['sustained']['error_rate'] == 1
-    assert result.metrics['sustained_error_rate'] == 1
-    assert result.metrics['recovery']['error_rate'] == 0
-    assert result.metrics['sustained_non_timeout_error_rate'] == (0 if failure == 'timeout' else 1)
+def test_recovery_sustained_timeouts_and_errors_fail(endpoint, monkeypatch, failure, status):
+    async def virtual_body():
+        original = endpoint.execute
+        async def fail_load(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario == 'sustained':
+                result.status, result.valid = failure, False
+                result.http_status = None if failure == 'timeout' else 503
+            return result
+        monkeypatch.setattr(endpoint, 'execute', fail_load)
+        report = await runner.run_suite(config(checks=['recovery'], max_requests=40,
+            sustained_seconds=10, stop_after_errors=100, limits=Limits(recovery_max_ratio=10, min_samples=2)))
+        result = check(report, 'recovery')
+        assert result.status == status
+        assert result.metrics['sustained']['error_rate'] == 1
+        assert result.metrics['sustained_error_rate'] == 1
+        assert result.metrics['recovery']['error_rate'] == 0
+        assert result.metrics['sustained_non_timeout_error_rate'] == (0 if failure == 'timeout' else 1)
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize('check_id,scenario,expected', [
@@ -202,25 +218,28 @@ async def test_recovery_sustained_timeouts_and_errors_fail(endpoint, monkeypatch
     ('recovery', 'recovery', 'inconclusive'),
     ('recovery', 'sustained', 'pass'),
 ])
-async def test_matched_ratio_qualifies_client_delay_in_both_controls_and_probes(
+def test_matched_ratio_qualifies_client_delay_in_both_controls_and_probes(
     endpoint, monkeypatch, check_id, scenario, expected,
 ):
-    original = runner._checks
+    async def virtual_body():
+        original = runner._checks
 
-    def delayed(run, target):
-        record = next(row for row in run.records if row.scenario == scenario)
-        run.timing_health.windows[:] = [{
-            'start_ms': record.dispatch_ms, 'end_ms': record.completed_ms, 'lag_ms': 500,
-        }]
-        return original(run, target)
+        def delayed(run, target):
+            record = next(row for row in run.records if row.scenario == scenario)
+            run.timing_health.windows[:] = [{
+                'start_ms': record.dispatch_ms, 'end_ms': record.completed_ms, 'lag_ms': 500,
+            }]
+            return original(run, target)
 
-    monkeypatch.setattr(runner, '_checks', delayed)
-    limits = Limits(min_samples=2, recovery_max_ratio=100)
-    report = await runner.run_suite(config(checks=[check_id], sustained_seconds=.25, limits=limits))
-    outcome = check(report, check_id)
-    assert outcome.status == expected
-    assert outcome.metrics['timing_quality']['status'] == (
-        'qualified' if expected == 'pass' else 'client_delayed')
+        monkeypatch.setattr(runner, '_checks', delayed)
+        limits = Limits(min_samples=2, recovery_max_ratio=100)
+        report = await runner.run_suite(config(checks=[check_id], sustained_seconds=.25, limits=limits))
+        outcome = check(report, check_id)
+        assert outcome.status == expected
+        assert outcome.metrics['timing_quality']['status'] == (
+            'qualified' if expected == 'pass' else 'client_delayed')
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 # Fake inference clients in this module use the matching local tokenizer.

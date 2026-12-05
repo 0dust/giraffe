@@ -8,6 +8,7 @@ from giraffe.fixtures import builtin_fixtures
 from giraffe.latency import input_bucket, latency_summary
 from giraffe.models import ConfigDraft, RunConfig
 from giraffe.planning import request_plan
+from tests.virtual_clock import run_virtual
 
 
 TARGET = {"name": "service", "url": "http://endpoint.invalid/v1", "model": "model"}
@@ -215,19 +216,22 @@ def test_duration_requests_only_show_observation_counts_with_fully_comparable_me
     assert "estimated_requests_per_target" not in request_plan(configured, observations=differing)["rows"][0]
 
 
-async def test_no_budget_recovery_prime_count_matches_inprocess_run(monkeypatch):
-    from collections import Counter
-    from giraffe import runner
-    from tests.test_runner import FakeClient
+def test_no_budget_recovery_prime_count_matches_inprocess_run(monkeypatch):
+    async def scenario():
+        from collections import Counter
+        from giraffe import runner
+        from tests.test_runner import FakeClient
 
-    monkeypatch.setattr(runner, "LLMClient", FakeClient)
-    configured = config(checks=["recovery"], sustained_seconds=0, max_requests=None)
-    preview = request_plan(configured)
-    report = await runner.run_suite(configured)
-    counts = Counter(record.scenario for record in report.requests)
-    assert counts["recovery_prime"] == 1
-    assert preview["planned_total"] == len(report.requests) == 13
-    assert {row["id"]: row["requests_per_target"] for row in preview["rows"]} == counts
+        monkeypatch.setattr(runner, "LLMClient", FakeClient)
+        configured = config(checks=["recovery"], sustained_seconds=0, max_requests=None)
+        preview = request_plan(configured)
+        report = await runner.run_suite(configured)
+        counts = Counter(record.scenario for record in report.requests)
+        assert counts["recovery_prime"] == 1
+        assert preview["planned_total"] == len(report.requests) == 13
+        assert {row["id"]: row["requests_per_target"] for row in preview["rows"]} == counts
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("confidence", ["high", "medium"])
@@ -314,20 +318,23 @@ def test_fixed_latency_httpx_endpoint_finishes_inside_estimated_range(monkeypatc
 
     run_virtual(monkeypatch, scenario())
 
-async def test_report_latency_summary_drives_next_finite_plan(monkeypatch):
-    from giraffe import runner
-    from tests.test_runner import FakeClient
+def test_report_latency_summary_drives_next_finite_plan(monkeypatch):
+    async def scenario():
+        from giraffe import runner
+        from tests.test_runner import FakeClient
 
-    monkeypatch.setattr(runner, "LLMClient", FakeClient)
-    configured = config(test_options={"correctness": {"samples": 8, "concurrency": 2,
-                                                     "max_output_tokens": 512}})
-    report = await runner.run_suite(configured)
-    summary = latency_summary(report)
-    measured = {target["name"]: target["measurements"] for target in summary["targets"]}
-    plan = request_plan(configured, observations=measured)
-    assert plan["confidence"] == "low"
-    assert plan["unknown_time_components"] == []
-    assert plan["estimated_high_seconds"] > 0
+        monkeypatch.setattr(runner, "LLMClient", FakeClient)
+        configured = config(test_options={"correctness": {"samples": 8, "concurrency": 2,
+                                                         "max_output_tokens": 512}})
+        report = await runner.run_suite(configured)
+        summary = latency_summary(report)
+        measured = {target["name"]: target["measurements"] for target in summary["targets"]}
+        plan = request_plan(configured, observations=measured)
+        assert plan["confidence"] == "low"
+        assert plan["unknown_time_components"] == []
+        assert plan["estimated_high_seconds"] > 0
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_long_traffic_plan_cap_and_optional_budgets_are_independent():
@@ -365,55 +372,61 @@ def test_budget_action_counts_other_checks_and_all_endpoints():
     assert configured.max_requests == 20
 
 
-async def test_issue_example_suite_fixed_counts_match_inprocess_run(monkeypatch):
-    from collections import Counter
-    from giraffe import runner
-    from tests.test_runner import FakeClient
+def test_issue_example_suite_fixed_counts_match_inprocess_run(monkeypatch):
+    async def scenario():
+        from collections import Counter
+        from giraffe import runner
+        from tests.test_runner import FakeClient
 
-    monkeypatch.setattr(runner, "LLMClient", FakeClient)
-    configured = config(checks=["cancellation", "recovery", "prefix", "load", "sessions", "consistency", "tools"],
-        max_requests=None, max_duration_seconds=None, stop_after_errors=100,
-        forced_tool_diagnostic=True, sustained_seconds=.02,
-        sessions={"delay_seconds": 0}, consistency={"levels": [1, 2]},
-        test_options={"cancellation": {"cleanup_seconds": .001, "deadline_probe_ms": 5}},
-        load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
-                   "patterns": {"concurrent": {"levels": [1, 2]}, "constant": {"enabled": False}},
-                   "schedule": {"duration_seconds": 1}})
-    # Keep the duration-based part short; all finite counts retain issue settings.
-    configured.load_test.schedule.duration_seconds = .02
-    preview = request_plan(configured)
-    report = await runner.run_suite(configured)
-    counts = Counter(record.scenario for record in report.requests)
-    mapping = {"limits.stop_control": ["stop_control"], "cancellation": ["limits", "cancellation_baseline", "client_cancel", "client_deadline", "cancellation_probe"],
-               "prefix": [name for name in counts if name.startswith("prefix_")],
-               "consistency": [name for name in counts if name.startswith("consistency_")],
-               "tools": [name for name in counts if name.startswith("tools_")]}
-    for row in preview["rows"]:
-        if row["kind"] == "exact" and row["requests_per_target"]:
-            assert sum(counts[name] for name in mapping.get(row["id"], [row["id"]])) == row["requests_per_target"], row
-    assert counts["recovery_prime"] == 1
-    assert preview["planned_total"] is None
-    assert {row["kind"] for row in preview["rows"] if row["id"].startswith("load_") and row["id"] != "load_calibration"} == {"duration"}
+        monkeypatch.setattr(runner, "LLMClient", FakeClient)
+        configured = config(checks=["cancellation", "recovery", "prefix", "load", "sessions", "consistency", "tools"],
+            max_requests=None, max_duration_seconds=None, stop_after_errors=100,
+            forced_tool_diagnostic=True, sustained_seconds=.02,
+            sessions={"delay_seconds": 0}, consistency={"levels": [1, 2]},
+            test_options={"cancellation": {"cleanup_seconds": .001, "deadline_probe_ms": 5}},
+            load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                       "patterns": {"concurrent": {"levels": [1, 2]}, "constant": {"enabled": False}},
+                       "schedule": {"duration_seconds": 1}})
+        # Keep the duration-based part short; all finite counts retain issue settings.
+        configured.load_test.schedule.duration_seconds = .02
+        preview = request_plan(configured)
+        report = await runner.run_suite(configured)
+        counts = Counter(record.scenario for record in report.requests)
+        mapping = {"limits.stop_control": ["stop_control"], "cancellation": ["limits", "cancellation_baseline", "client_cancel", "client_deadline", "cancellation_probe"],
+                   "prefix": [name for name in counts if name.startswith("prefix_")],
+                   "consistency": [name for name in counts if name.startswith("consistency_")],
+                   "tools": [name for name in counts if name.startswith("tools_")]}
+        for row in preview["rows"]:
+            if row["kind"] == "exact" and row["requests_per_target"]:
+                assert sum(counts[name] for name in mapping.get(row["id"], [row["id"]])) == row["requests_per_target"], row
+        assert counts["recovery_prime"] == 1
+        assert preview["planned_total"] is None
+        assert {row["kind"] for row in preview["rows"] if row["id"].startswith("load_") and row["id"] != "load_calibration"} == {"duration"}
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_concurrent_load_plan_windows_and_calibration_bounds_match_inprocess_run():
-    from giraffe.load_test import execute
-    from giraffe.runner import _Run
-    from tests.test_load_test_phase_a import Client, config as load_configuration
-    configured = load_configuration()
-    configured.load_test.schedule.duration_seconds = .06
-    preview = request_plan(configured)
-    run = _Run(configured, None, None)
-    load = await execute(run, configured.targets[0], Client())
-    rows = {row["id"]: row for row in preview["rows"]}
-    calibration_count = sum("calibration" in record.scenario for record in run.records)
-    assert calibration_count == rows["load_calibration"]["requests_per_target"] == 0
-    assert rows["load_calibration"]["kind"] == "exact"
-    assert load["plan"]["configured_load_seconds"] == preview["configured_load_seconds"] == .06
-    assert len(load["points"]) == 1
-    assert rows["load_combinations"]["kind"] == "duration"
-    assert rows["load_combinations"]["requests_per_target"] is None
-    assert len(run.records) > calibration_count
+def test_concurrent_load_plan_windows_and_calibration_bounds_match_inprocess_run(monkeypatch):
+    async def scenario():
+        from giraffe.load_test import execute
+        from giraffe.runner import _Run
+        from tests.test_load_test_phase_a import Client, config as load_configuration
+        configured = load_configuration()
+        configured.load_test.schedule.duration_seconds = .06
+        preview = request_plan(configured)
+        run = _Run(configured, None, None)
+        load = await execute(run, configured.targets[0], Client())
+        rows = {row["id"]: row for row in preview["rows"]}
+        calibration_count = sum("calibration" in record.scenario for record in run.records)
+        assert calibration_count == rows["load_calibration"]["requests_per_target"] == 0
+        assert rows["load_calibration"]["kind"] == "exact"
+        assert load["plan"]["configured_load_seconds"] == preview["configured_load_seconds"] == .06
+        assert len(load["points"]) == 1
+        assert rows["load_combinations"]["kind"] == "duration"
+        assert rows["load_combinations"]["requests_per_target"] is None
+        assert len(run.records) > calibration_count
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_finite_gather_batches_use_slowest_comparable_fixture_per_batch(monkeypatch):
@@ -436,26 +449,29 @@ def test_finite_gather_batches_use_slowest_comparable_fixture_per_batch(monkeypa
     assert plan["confidence"] == "low"
 
 
-async def test_nonstream_consistency_summary_drives_its_next_estimate(monkeypatch):
-    from giraffe import runner
-    from tests.test_runner import FakeClient
+def test_nonstream_consistency_summary_drives_its_next_estimate(monkeypatch):
+    async def scenario():
+        from giraffe import runner
+        from tests.test_runner import FakeClient
 
-    class NonstreamClient(FakeClient):
-        async def execute(self, spec, **kwargs):
-            record = await super().execute(spec, **kwargs)
-            record.stream = self.config.stream and spec.stream
-            return record
+        class NonstreamClient(FakeClient):
+            async def execute(self, spec, **kwargs):
+                record = await super().execute(spec, **kwargs)
+                record.stream = self.config.stream and spec.stream
+                return record
 
-    monkeypatch.setattr(runner, "LLMClient", NonstreamClient)
-    configured = config(checks=["consistency"], stream=False, consistency={"levels": [1, 2],
-                        "shapes": ["short"], "prompts_per_shape": 2, "repetitions": 2})
-    report = await runner.run_suite(configured)
-    summary = latency_summary(report)
-    measured = {target["name"]: target["measurements"] for target in summary["targets"]}
-    plan = request_plan(configured, observations=measured)
-    assert plan["confidence"] == "low"
-    assert plan["unknown_time_components"] == []
-    assert plan["estimated_high_seconds"] > 0
+        monkeypatch.setattr(runner, "LLMClient", NonstreamClient)
+        configured = config(checks=["consistency"], stream=False, consistency={"levels": [1, 2],
+                            "shapes": ["short"], "prompts_per_shape": 2, "repetitions": 2})
+        report = await runner.run_suite(configured)
+        summary = latency_summary(report)
+        measured = {target["name"]: target["measurements"] for target in summary["targets"]}
+        plan = request_plan(configured, observations=measured)
+        assert plan["confidence"] == "low"
+        assert plan["unknown_time_components"] == []
+        assert plan["estimated_high_seconds"] > 0
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_context_preparation_keeps_locally_sized_batch_duration_unknown():
@@ -541,26 +557,29 @@ def test_overlapping_targets_keep_concurrency_bounds_while_refilling(monkeypatch
     run_virtual(monkeypatch, scenario())
 
 
-async def test_arrival_pending_queue_needs_multiple_drain_waves(monkeypatch):
-    from giraffe.load_test import execute
-    from giraffe.runner import _Run
-    from tests.test_load_test_phase_a import Client
-    from tests.test_planning import load_config
-    configured = load_config(duration=1, finish=.2, rates=[10000], concurrency=1)
-    preview = request_plan(configured)
-    assert preview["estimated_low_seconds"] == 1
-    assert preview["estimated_high_seconds"] == 1.2
-    assert preview["unknown_time_components"] == []
-    assert not any(item["id"] == "arrivals_pending" for item in preview["time_timeline"])
-    # Admission never queues full-slot arrivals. Run a tiny point after validating
-    # its one-second public config so this regression does not wait on wall time.
-    configured.load_test.schedule.duration_seconds = .02
-    run = _Run(configured, None, None)
-    observation = await execute(run, configured.targets[0], Client((.01,)))
-    point = observation["points"][0]
-    assert point["local_drops"] > 0
-    assert point["dispatched"] + point["not_sent"] == point["scheduled"]
-    assert all(record.overlap <= 1 for record in run.records)
+def test_arrival_pending_queue_needs_multiple_drain_waves(monkeypatch):
+    async def scenario():
+        from giraffe.load_test import execute
+        from giraffe.runner import _Run
+        from tests.test_load_test_phase_a import Client
+        from tests.test_planning import load_config
+        configured = load_config(duration=1, finish=.2, rates=[10000], concurrency=1)
+        preview = request_plan(configured)
+        assert preview["estimated_low_seconds"] == 1
+        assert preview["estimated_high_seconds"] == 1.2
+        assert preview["unknown_time_components"] == []
+        assert not any(item["id"] == "arrivals_pending" for item in preview["time_timeline"])
+        # Admission never queues full-slot arrivals. Run a tiny point after validating
+        # its one-second public config so this regression does not wait on wall time.
+        configured.load_test.schedule.duration_seconds = .02
+        run = _Run(configured, None, None)
+        observation = await execute(run, configured.targets[0], Client((.01,)))
+        point = observation["points"][0]
+        assert point["local_drops"] > 0
+        assert point["dispatched"] + point["not_sent"] == point["scheduled"]
+        assert all(record.overlap <= 1 for record in run.records)
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_canonical_warnings_include_time_coverage_and_estimate_risk_once():
@@ -603,23 +622,26 @@ def test_more_endpoints_than_slots_accounts_for_serial_finite_traffic(monkeypatc
     run_virtual(monkeypatch, scenario())
 
 
-async def test_spaced_arrivals_do_not_assume_the_pending_queue_is_full(monkeypatch):
-    from giraffe.load_test import execute
-    from giraffe.runner import _Run
-    from tests.test_load_test_phase_a import Client
-    from tests.test_planning import load_config
-    configured = load_config(duration=1, finish=.2, rates=[25], concurrency=1)
-    preview = request_plan(configured)
-    assert preview["unknown_time_components"] == []
-    assert preview["estimated_low_seconds"] == 1
-    assert preview["estimated_high_seconds"] == 1.2
-    configured.load_test.schedule.duration_seconds = .1
-    run = _Run(configured, None, None)
-    observation = await execute(run, configured.targets[0], Client((.005,)))
-    point = observation["points"][0]
-    assert point["local_drops"] == point["not_sent"] == 0
-    assert point["dispatched"] == point["scheduled"] == 3
-    assert not any(item["id"] == "arrivals_pending" for item in preview["time_timeline"])
+def test_spaced_arrivals_do_not_assume_the_pending_queue_is_full(monkeypatch):
+    async def scenario():
+        from giraffe.load_test import execute
+        from giraffe.runner import _Run
+        from tests.test_load_test_phase_a import Client
+        from tests.test_planning import load_config
+        configured = load_config(duration=1, finish=.2, rates=[25], concurrency=1)
+        preview = request_plan(configured)
+        assert preview["unknown_time_components"] == []
+        assert preview["estimated_low_seconds"] == 1
+        assert preview["estimated_high_seconds"] == 1.2
+        configured.load_test.schedule.duration_seconds = .1
+        run = _Run(configured, None, None)
+        observation = await execute(run, configured.targets[0], Client((.005,)))
+        point = observation["points"][0]
+        assert point["local_drops"] == point["not_sent"] == 0
+        assert point["dispatched"] == point["scheduled"] == 3
+        assert not any(item["id"] == "arrivals_pending" for item in preview["time_timeline"])
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("global_stream", [False, True])
