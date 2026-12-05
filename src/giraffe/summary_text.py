@@ -66,7 +66,8 @@ def placement_title(summary: RunSummary, target: str) -> str:
 
 
 MEMORY_MEASURES = {"total_allocation": "Total allocation", "gpu_allocation": "GPU memory (VRAM)", "weights": "Weights",
-                   "context_cache": "Context cache", "compute_buffers": "Compute buffers"}
+                   "context_cache": "Context cache", "compute_buffers": "Compute buffers",
+                   "weight_load_delta": "Weight load memory", "kv_cache_pool": "KV cache pool"}
 
 
 def _placement_time(value: Any) -> str:
@@ -81,7 +82,9 @@ def placement_text(record: dict | None) -> str:
     if not isinstance(record, dict):
         return "Unavailable · Not recorded."
     placement, share = record.get("placement"), record.get("gpu_share")
-    if record.get("state") != "observed" or placement not in {"cpu", "gpu", "mixed"}:
+    if record.get("state") == "partial":
+        label = f"Memory only · {record.get('reason') or 'Not recorded.'}"
+    elif record.get("state") != "observed" or placement not in {"cpu", "gpu", "mixed"}:
         label = f"Unavailable · {record.get('reason') or 'Not recorded.'}"
     elif placement == "mixed" and isinstance(share, (int, float)):
         cpu = int((1 - share) * 100 + 0.5)

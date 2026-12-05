@@ -586,8 +586,13 @@ async def model_residency(target, config, *, deadline=None, stop=None):
     return result
 
 
-PLACEMENT_RUNTIMES = {"ollama": "/api/ps", "llamacpp": "/models"}
-_ENGINE_NAMES = {"vllm": "vLLM", "sglang": "SGLang", "tgi": "TGI", "lmdeploy": "LMDeploy", "tensorrt-llm": "TensorRT-LLM"}
+PLACEMENT_RUNTIMES = {"ollama": "/api/ps", "llamacpp": "/models", "sglang": "/get_server_info"}
+_PLACEMENT_UNREPORTED = {
+    "vllm": "vLLM reports KV-cache usage only as a fraction, not where it loaded the model.",
+    "tensorrt-llm": "TensorRT-LLM reports model memory only through its opt-in signed /memory_report, which Giraffe does not read.",
+    "tgi": "TGI /info names the model but reports no device or memory.",
+    "lmdeploy": "LMDeploy reports model identity only, not device or memory.",
+}
 
 
 def placement_visible(record):
@@ -599,6 +604,7 @@ _PLACEMENT_INVALID_INVENTORY = "Runtime placement inventory unavailable or inval
 _PLACEMENT_INVALID_VALUES = "Runtime reported invalid placement values."
 _PLACEMENT_NOT_LOADED = "Requested model was not loaded when placement was observed."
 _PLACEMENT_AMBIGUOUS = "Runtime listed the requested model more than once; placement is ambiguous."
+_PLACEMENT_OBSERVED = "Runtime reported placement for the requested model."
 
 
 class _PlacementUnavailable(Exception):
@@ -642,7 +648,8 @@ def _ollama_placement(payload, target):
     if not _byte_count(size) or size == 0 or not _byte_count(vram) or vram > size:
         raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
     placement = "cpu" if vram == 0 else "gpu" if vram == size else "mixed"
-    return {"placement": placement, "gpu_share": vram / size, "share_basis": "total_allocation",
+    return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
+            "placement": placement, "gpu_share": vram / size, "share_basis": "total_allocation",
             "model": sanitize(entry.get("model", entry.get("name"))),
             "memory": [{"measure": "total_allocation", "device": None, "location": None, "bytes": size},
                        {"measure": "gpu_allocation", "device": None, "location": "gpu", "bytes": vram}]}
@@ -688,11 +695,44 @@ def _llamacpp_placement(payload, target):
     if gpu == 0 and host == 0:
         raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
     placement = "gpu" if host == 0 else "cpu" if gpu == 0 else "mixed"
-    return {"placement": placement, "gpu_share": gpu / (gpu + host), "share_basis": "weights",
+    return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
+            "placement": placement, "gpu_share": gpu / (gpu + host), "share_basis": "weights",
             "model": sanitize(item["id"]), "memory": rows}
 
 
-_PLACEMENT_PARSERS = {"ollama": _ollama_placement, "llamacpp": _llamacpp_placement}
+_SGLANG_GPU_DEVICES = {"cuda", "xpu", "musa", "mps"}
+_GIB = 1 << 30  # SGLang memory_usage is in GiB (get_available_gpu_memory divides by 1 << 30).
+
+
+def _gib_amount(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def _sglang_placement(payload, target):
+    # /get_server_info also carries server args (keys, paths): read only the fields below.
+    if not isinstance(payload, dict) or not isinstance(payload.get("served_model_name"), str):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY)
+    if payload["served_model_name"] != target.model:
+        raise _PlacementUnavailable("Runtime serves a different model than the one tested.")
+    device, states = payload.get("device"), payload.get("internal_states")
+    if not isinstance(device, str) or not isinstance(states, list) or not states:
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    usages = [state.get("memory_usage") if isinstance(state, dict) else None for state in states]
+    if any(not isinstance(usage, dict) or not _gib_amount(usage.get("weight")) or not _gib_amount(usage.get("kvcache"))
+           for usage in usages) or all(usage["weight"] == 0 for usage in usages):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    location = "cpu" if device == "cpu" else "gpu" if device in _SGLANG_GPU_DEVICES else None
+    label = sanitize(device)
+    rows = [{"measure": measure, "device": f"{label} DP{rank}", "location": location, "bytes": round(usage[key] * _GIB)}
+            for rank, usage in enumerate(usages)
+            for key, measure in (("weight", "weight_load_delta"), ("kvcache", "kv_cache_pool"))]
+    return {"state": "partial", "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
+            "scope": "configured endpoint; per data-parallel rank, measured on each rank's first tensor-parallel device; "
+                     "other replicas unverified",
+            "model": sanitize(payload["served_model_name"]), "memory": rows}
+
+
+_PLACEMENT_PARSERS = {"ollama": _ollama_placement, "llamacpp": _llamacpp_placement, "sglang": _sglang_placement}
 
 
 async def model_placement(target, config, *, deadline=None, stop=None):
@@ -702,7 +742,7 @@ async def model_placement(target, config, *, deadline=None, stop=None):
         return unknown_placement(target, "Runtime discovery is not enabled.")
     route = PLACEMENT_RUNTIMES.get(discovery)
     if route is None:
-        return unknown_placement(target, f"{_ENGINE_NAMES.get(discovery, discovery)} does not report where it loaded the model.")
+        return unknown_placement(target, _PLACEMENT_UNREPORTED[discovery])
     result = unknown_placement(target, _PLACEMENT_INVALID_INVENTORY)
     result["source"] = f"{discovery} {route}"
     try:
@@ -712,7 +752,7 @@ async def model_placement(target, config, *, deadline=None, stop=None):
             parsed = _PLACEMENT_PARSERS[discovery](payload, target)
         except (TypeError, AttributeError, KeyError):
             raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES) from None
-        result.update(parsed, state="observed", reason="Runtime reported placement for the requested model.")
+        result.update(parsed)
     except _RunStopped:
         result.update(source=None, reason="Run stopped before placement could be observed.")
     except _PlacementUnavailable as error:
@@ -1122,15 +1162,16 @@ def placement_comparison(current, baseline):
     if not (placement_visible(current) or placement_visible(baseline)):
         return None
     observed = bool(current and baseline and current.get("state") == baseline.get("state") == "observed")
+    measured = bool(current and baseline and {current.get("state"), baseline.get("state")} <= {"observed", "partial"})
     memory, note = [], None
-    if observed and current.get("source") == baseline.get("source"):
+    if measured and current.get("source") == baseline.get("source"):
         old = {(row.get("measure"), row.get("device")): row.get("bytes") for row in baseline.get("memory") or []}
         for row in current.get("memory") or []:
             key = (row.get("measure"), row.get("device"))
             if key in old:
                 memory.append({"measure": key[0], "device": key[1], "baseline": old[key],
                                "current": row.get("bytes"), "difference": row.get("bytes") - old[key]})
-    elif observed:
+    elif measured:
         note = "Memory values come from different sources and are not compared."
     return {"baseline": baseline, "current": current,
             "changed": (baseline.get("placement") != current.get("placement")
