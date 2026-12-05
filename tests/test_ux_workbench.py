@@ -291,6 +291,25 @@ state.runs=[{targets:[{url:'http://new/v1',model:'m',metrics_profile:'vllm-v1'}]
 type({url:'http://away/v1'});assert.equal(type({url:'http://new/v1'}),'sglang');
 applied.targets[0].metrics_profile='unknown';await applyConfig(JSON.stringify(applied));
 type({url:'http://away/v1'});assert.equal(type({url:'http://new/v1'}),'unknown');
+// Review 4810897513: an explicit exporter path is kept as written; only the origin is normalized.
+await load({url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/service/%2E/metrics',metrics_profile:'vllm-v1'});
+assert.equal(type({metrics_url:'http://localhost:9400/service/metrics'}),'unknown');
+assert.equal(type({metrics_url:'http://LOCALHOST:9400/service/%2E/metrics#frag'}),'vllm-v1');
+// Review 4810897508: Quick fill decides on the edited form, not the last captured config.
+await load({url:'http://unrelated/v1',metrics_profile:'unknown'});
+state.runs=[{targets:[{url:'http://localhost:8000/v1',model:'m',metrics_profile:'mlx-lm'}]}];
+form.elements.url.value='http://localhost:8000/v1';useRuntimeShortcut('vLLM');captureFormDraft();assert.equal(profile(),'unknown');
+revision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(state.configRevision,revision);
+await load({url:'http://remote-mlx:8080/v1',metrics_profile:'mlx-lm'});
+form.elements.url.value='http://localhost:8080/v1';useRuntimeShortcut('mlx-lm');captureFormDraft();assert.equal(profile(),'mlx-lm');
+revision=state.configRevision;useRuntimeShortcut('mlx-lm');assert.equal(state.configRevision,revision);
+// Review 4810897502: a Recent pick on the form's scrape source uses that saved target's profile, without remembering it.
+const vllmTarget={url:'http://shared:8000/vllm/v1',model:'v',metrics_profile:'vllm-v1'},sglangTarget={url:'http://shared:8000/sglang/v1',model:'s',metrics_profile:'sglang'};
+await load({url:'http://unrelated/v1',metrics_profile:'unknown'});state.runs=[{targets:[vllmTarget,sglangTarget]}];
+useRecentEndpoint(vllmTarget.url,'v');assert.equal(profile(),'vllm-v1');useRecentEndpoint(sglangTarget.url,'s');assert.equal(profile(),'sglang');
+assert(!metricsProfiles.has('http://shared:8000/metrics'));
+await load({url:'http://unrelated/v1',metrics_profile:'unknown'});state.runs=[{targets:[vllmTarget]},{targets:[sglangTarget]}];
+useRecentEndpoint(sglangTarget.url,'s');assert.equal(profile(),'sglang');
 """)
 
 def test_history_search_combines_with_outcome_and_escapes_terms():

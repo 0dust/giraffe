@@ -2510,7 +2510,15 @@ function renderRecentEndpoints() {
 // Remembers the form target's authoritative profile (whole-config loads, Quick fill) per scrape URL; typing records nothing.
 const metricsProfiles=new Map();
 // The URL the runner scrapes (telemetry._scrape_runtime), as its HTTP client normalizes it: metrics_url, else the server origin's /metrics.
-function metricsSource(target) {const explicit=String(target?.metrics_url || '').trim(),raw=String(target?.url || '').trim();try{return explicit?new URL(explicit).href:`${new URL(raw).origin}/metrics`;}catch{return explicit || raw;}}
+// An explicit metrics_url keeps its path and query as written (HTTPX sends /a/%2E/b and /a/b distinctly); only the origin is normalized.
+function metricsSource(target) {
+  const explicit=String(target?.metrics_url || '').trim(),raw=String(target?.url || '').trim();
+  try{
+    if(!explicit)return `${new URL(raw).origin}/metrics`;
+    const rest=explicit.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i,'').split('#')[0];
+    return `${new URL(explicit).origin}${rest.startsWith('/')?rest:`/${rest}`}`;
+  }catch{return explicit || raw;}
+}
 function rememberMetricsProfiles(targets) {const target=targets?.[0];if(target)metricsProfiles.set(metricsSource(target),target.metrics_profile || 'unknown');}
 // Session memory first, then the newest run on the same source: its target with this url and model, else its agreed
 // profile, else auto-detect ('unknown' recorded there means auto-detect ran again).
@@ -2533,7 +2541,11 @@ function useRecentEndpoint(url,model) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
     form.elements.url.value=url;form.elements.url.setCustomValidity('');form.elements.model.value=model;form.elements.model.setCustomValidity('');
-    state.autoModel=null;invalidateModelDiscovery();captureFormDraft();configChanged();updateBounds();
+    state.autoModel=null;invalidateModelDiscovery();
+    // A Recent pick selects a saved target: on the source the form will scrape, its recorded profile wins (history, not memory).
+    const trimmed=value=>String(value || '').trim(),saved=(state.runs || []).flatMap(run=>run.targets || []).find(past=>trimmed(past.url)===trimmed(url)&&trimmed(past.model)===trimmed(model));
+    const forced=saved&&metricsSource(saved)===metricsSource({url,metrics_url:form.elements.metrics_url?.value})?saved.metrics_profile || 'unknown':null;
+    captureFormDraft({metricsProfile:forced,remember:false});configChanged();updateBounds();
     $('[data-action="test-connection"]')?.focus();
   }catch(error){configError(error);}
 }
@@ -2541,7 +2553,7 @@ function useRuntimeShortcut(runtime) {
   const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
   if(!urls[runtime])return;
   try {
-    assertAppliedConfig();const form=$('#new-run-form');
+    assertAppliedConfig();const form=$('#new-run-form');captureFormDraft();
     const urlChanged=form.elements.url.value.trim()!==urls[runtime];
     // An explicit metrics URL keeps its own source, so only a URL-derived source takes the shortcut's profile;
     // other runtimes never keep mlx-lm on the source they resolve to.
@@ -3234,12 +3246,12 @@ async function rerun({step=1,baseline,focusPath=null}={}){
 function portableConfig(payload) {return {...payload.config,restart_target:payload.mode==='cold-start'?payload.restart_target:null};}
 function hasJsonChanges() {return state.jsonDraft!==null&&state.jsonDraft!==state.jsonBase;}
 function assertAppliedConfig() {if(hasJsonChanges())throw new Error('Apply or discard the JSON changes first.');}
-function captureFormDraft({metricsProfile=null}={}) {
+function captureFormDraft({metricsProfile=null,remember=true}={}) {
   const form=$('#new-run-form');if(!form)return;
   state.prefillBaseline=form.elements.baseline_id.value;
   state.formMode=form.elements.mode.value;state.formRestartTarget=form.elements.restart_target.value;
   const gatewayAccessDraft={};
-  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;if(metricsProfile)rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
+  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;if(metricsProfile&&remember)rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
 }
 async function restoreDraft() {
   try{
