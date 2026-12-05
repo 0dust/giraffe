@@ -362,6 +362,8 @@ assert.match(html,/0% \/ not reported \/ 50%<small>4 \/ 7 responses report cache
 const cache=html.match(/<div[^>]*aria-label="Saved-prompt cache warm-up">.*?<\/div>/)[0];
 assert.doesNotMatch(cache,/not reported%/);
 assert.match(html,/id="field-load-cache-load_primary_concurrent_c2-help"/);
+assert.match(html,/<div class="hint">Saved-prompt cache warm-up <button[^>]*field-load-cache[\s\S]*?<\/div><\/div><div[^>]*aria-label="Saved-prompt cache warm-up">/);
+assert.doesNotMatch(html,/<p class="hint">Saved-prompt cache warm-up/);
 const strip=text=>text.replace(/\n  [^\n]*Saved-prompt cache warm-up[^\n]*/,'\n  ').replace(/<pre[\s\S]*?<\/pre>/g,'');
 assert.equal(strip(html),strip(plain));
 ''')
