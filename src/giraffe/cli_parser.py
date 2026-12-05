@@ -337,11 +337,23 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     return app
 
 
+def run_folder_of(source: Path) -> Path | None:
+    """The run folder whose report.json is ``source``, including through a symlink or case alias."""
+    try:
+        folder = source.resolve().parent
+        if (folder / "report.json").exists() and os.path.samefile(source, folder / "report.json"):
+            return folder
+    except OSError:
+        pass
+    return source.parent if source.name == "report.json" else None
+
+
 def load_report(path: Path, *, follow_symlinks: bool = True) -> RunReport:
     source = path / "report.json" if path.is_dir() else path
     # A run folder's report.json that does not own the folder's journal is another run's
     # report: every CLI loader refuses it (the web answers 404).
-    if source.name == "report.json" and report_conflicts(source.parent):
+    folder = run_folder_of(source)
+    if folder is not None and report_conflicts(folder):
         raise ValueError(RECOVERY_DESTINATION_GUIDANCE)
     try:
         # A report file the user names may be a link; it is still never a FIFO or directory.

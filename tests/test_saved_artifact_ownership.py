@@ -371,3 +371,36 @@ def test_cli_baseline_waits_while_ownership_is_unknown(tmp_path, monkeypatch, ca
     assert code not in (0, None)
     assert "try again" in output.out + output.err
     assert no_baselines(tmp_path)
+
+
+@pytest.mark.parametrize("form", ["name", "destination"])
+@pytest.mark.parametrize("alias", ["symlink", "uppercase"])
+def test_cli_baseline_waits_for_an_aliased_report(tmp_path, monkeypatch, capsys, alias, form):
+    directory = unknown_owner_run(tmp_path, monkeypatch)
+    if alias == "uppercase":
+        source = directory / "REPORT.JSON"
+        if not source.exists():
+            pytest.skip("case-sensitive file system")
+    else:
+        source = tmp_path / "saved-report.json"
+        source.symlink_to(directory / "report.json")
+    destination = tmp_path / "out.json"
+    target = ["--name", "x"] if form == "name" else [str(destination)]
+    code = main(["baseline", "save", str(source), *target, "--runs-dir", str(tmp_path)])
+    output = capsys.readouterr()
+    assert code not in (0, None)
+    assert "try again" in output.out + output.err
+    assert no_baselines(tmp_path) and not destination.exists()
+
+
+def test_load_report_refuses_a_conflict_report_through_a_symlink(tmp_path):
+    from giraffe.cli_parser import load_report
+
+    directory = tmp_path / "saved"
+    build(directory, "other", "different", "saved")
+    assert storage.report_ownership(directory) == storage.REPORT_CONFLICT
+    alias = tmp_path / "saved-report.json"
+    alias.symlink_to(directory / "report.json")
+    with pytest.raises(ValueError) as caught:
+        load_report(alias)
+    assert storage.RECOVERY_DESTINATION_GUIDANCE in str(caught.value)
