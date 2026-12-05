@@ -34,7 +34,7 @@ function updateAPIKeySummary() {
   const key=apiKeyFor(form.elements.url.value),ref=form.elements.api_key_env?.value.trim();
   $('.row-value',summary).textContent=key?'Set for this tab':ref||'Not set';
 }
-const state = {bootstrap:null, runs:[], storage:null, storageUnavailable:false, cleanup:null, cleanupResult:null, baselines:[], detail:null, config:null, active:null, diskActive:null, routeVersion:0, setupNavigationSequence:0, poll:null, pollGeneration:0, handoff:null, filter:'all', historySearch:'', submitting:false, openTest:null, configView:'form', jsonDraft:null, jsonBase:null, configRevision:0, configBusy:false, showAvailableTests:false, formMode:'normal', formRestartTarget:null, requestPreview:null, previewSequence:0, planTimer:null, setupPreset:null, catalogueFilter:'all', catalogueCategory:'all', catalogueSearch:'', setupStep:1, focusSetupOnEntry:false, returnToReview:false, modelDiscovery:null, modelDiscoverySequence:0, connectionTestsInFlight:0, autoModel:null, datasetSelection:[], datasetImportSequence:0, judgeEditorOpen:null, datasetImport:null, datasetEditor:null, datasetTry:null, migrationNotes:[], dismissedMigrationNotes:[], loadPanels:{}, limitValues:{}, jsonValidation:null};
+const state = {bootstrap:null, runs:[], storage:null, storageUnavailable:false, cleanup:null, cleanupResult:null, baselines:[], detail:null, config:null, active:null, diskActive:null, routeVersion:0, setupNavigationSequence:0, poll:null, pollGeneration:0, handoff:null, listOwed:null, filter:'all', historySearch:'', submitting:false, openTest:null, configView:'form', jsonDraft:null, jsonBase:null, configRevision:0, configBusy:false, showAvailableTests:false, formMode:'normal', formRestartTarget:null, requestPreview:null, previewSequence:0, planTimer:null, setupPreset:null, catalogueFilter:'all', catalogueCategory:'all', catalogueSearch:'', setupStep:1, focusSetupOnEntry:false, returnToReview:false, modelDiscovery:null, modelDiscoverySequence:0, connectionTestsInFlight:0, autoModel:null, datasetSelection:[], datasetImportSequence:0, judgeEditorOpen:null, datasetImport:null, datasetEditor:null, datasetTry:null, migrationNotes:[], dismissedMigrationNotes:[], loadPanels:{}, limitValues:{}, jsonValidation:null};
 // The run report view reads app data only through this source and its own view state.
 const runViewSource={get detail(){return state.detail;},get bootstrap(){return state.bootstrap;},get baselines(){return state.baselines;},get runs(){return state.runs;},
   get routeVersion(){return state.routeVersion;},get reportRouteActive(){return state.reportRouteActive;},plannedRequests:detail=>plannedRequests(detail),keepPending:id=>keepPending(id)};
@@ -219,15 +219,15 @@ function applyPollMode(delay) {
   if(delay===undefined&&pageVisible())state.pollStatusOnly=location.hash!=='#runs'&&location.hash!=='#new'&&!reportRoute();
   if(delay===null||state.accessExpired||!pageVisible())return;
   let callback,nextDelay=300;
-  if(state.pollStatusOnly){if(state.active)callback=pollRunStatus;}
+  if(state.listOwed)callback=pollOwedList;
+  else if(state.pollStatusOnly){if(state.active)callback=pollRunStatus;}
   else if(location.hash==='#new'){callback=pollNew;nextDelay=state.active?300:10000;}
   else if(!reportRoute())callback=pollRuns;
   else if(state.reportRouteActive&&state.detail?.id===reportRoute().id&&(activeState(state.detail)||handoffOwed()))callback=pollDetail;
   else if(state.active)callback=pollRunStatus;
   if(callback)schedulePoll(callback,state.routeVersion,delay??nextDelay);
 }
-// A finished run still owes its final report and a fresh runs list to the detail view
-// that watched it; the handoff belongs to that run and that route visit.
+// A run that finished in view still owes that route visit its final report.
 function handoffOwed() { const h=state.handoff;return Boolean(h&&h.id===state.detail?.id&&h.version===state.routeVersion); }
 async function refreshStorage(current=()=>true) {
   if(!storageVisible())return;
@@ -308,7 +308,7 @@ async function refreshRuns({includeStorage=true,current=()=>true}={}) {
     }
   }finally{runListReads.delete(start);for(const [id,entry] of runWrites)retireRunWrites(id,entry);}
   if(runs.status==='rejected')throw runs.reason;
-  const data=runs.value;state.runs=data.runs || [];
+  const data=runs.value;state.runs=data.runs || [];if(state.listOwed&&start>state.listOwed)state.listOwed=null;
   // A storage scan may see a folder that History omits, or one created after this list read began.
   listedDirectoryIds=new Set([...diskRowsAtStart,...state.runs].map(row=>row.id));
   state.diskActive=data.disk_active_id || null;setActive(data.active_run_id);$('#run-count').textContent=state.runs.length || '';renderRailRuns();return data;
@@ -470,7 +470,7 @@ async function pollRunStatus(version,{schedule=true,generation=state.pollGenerat
     if(state.active!==id){if(schedule)applyPollMode(300);return;}
     state.statusRun=status;
     const saved=state.runs.find(run=>run.id===id);if(saved)saved.state=state.statusRun.state;
-    if(!activeState(state.statusRun)){setActive(null);await refreshRuns({current});if(!current())return;}
+    if(!activeState(state.statusRun)){setActive(null);oweRunList();await refreshRuns({current});if(!current())return;}
     connectionError();renderRailRuns();
   }catch(error){if(error.name==='AbortError')return;delay=3000;if(current())connectionError(error.message);}
   if(schedule&&current())applyPollMode(delay);
@@ -487,7 +487,6 @@ let detailEpoch=0,detailSequence=0,lastDetailSequence=0;
 async function pollDetail(version,{generation=state.pollGeneration}={}) {
   const current=()=>pollCurrent(version,generation);if(!current())return;
   const key=reportRouteKey(),id=state.detail.id,epoch=detailEpoch,sequence=++detailSequence;
-  if(handoffOwed()&&state.handoff.reportShown)return finishHandoff(id,key,current);
   try {
     const delta=await runEvents(id,state.detail.seq,generation);if(!current() || state.detail?.id!==id || sequence<lastDetailSequence||reportRouteKey()!==key)return;
     if(!activeState(state.detail)&&activeState({state:delta.state}))return;
@@ -495,7 +494,7 @@ async function pollDetail(version,{generation=state.pollGeneration}={}) {
     let detail=delta.reset?reconcileRunDetail(await fetchRunDetail(id,{handoff:true})):mergeRunEvents(state.detail,delta);
     if(!current() || state.detail?.id!==id || sequence<lastDetailSequence||reportRouteKey()!==key)return;
     const completed=!activeState(detail);
-    if(completed&&!handoffOwed())state.handoff={id,version,reportShown:false};
+    if(completed&&!handoffOwed())state.handoff={id,version};
     if(completed&&!delta.reset){detail=reconcileRunDetail(await fetchRunDetail(id,{handoff:true}));if(!current()||state.detail?.id!==id||sequence<lastDetailSequence||reportRouteKey()!==key)return;}
     detail.state=nextLiveRunState(wasStopping?RUN.STOPPING:null,detail.state);
     if([RUN.RUNNING,RUN.QUEUED].includes(detail.state)&&(epoch!==detailEpoch||state.stopPending?.id===id)){
@@ -512,15 +511,19 @@ async function pollDetail(version,{generation=state.pollGeneration}={}) {
     else if(summaryFocus){const disclosure=$('.all-requests');disclosure?.querySelector('summary')?.focus({preventScroll:true});}
     else if(action==='stop')$('[data-action="stop"]')?.focus({preventScroll:true});
     if(activeState(detail))applyPollMode(delta.reset||delta.idle?1800:300);
-    else {if(handoffOwed())state.handoff.reportShown=true;await finishHandoff(id,key,current);}
+    else {state.handoff=null;if(state.active===id)setActive(null);oweRunList();await pollOwedList(version,{generation});}
   } catch(error) {if(error.name==='AbortError'||!current()||state.detail?.id!==id||sequence<lastDetailSequence||reportRouteKey()!==key)return;if(epoch!==detailEpoch){applyPollMode(500);return;}connectionError(error.message+' Reconnecting; the suite may still be running.');applyPollMode(3000);}
 }
-async function finishHandoff(id,key,current) {
-  if(state.active===id)setActive(null);
+// A finished run owes the sidebar and History a runs list read after it ended. That
+// belongs to the app, not one view: whichever polling mode is current finishes it.
+function oweRunList() { state.listOwed=++runWriteClock; }
+async function pollOwedList(version,{generation=state.pollGeneration}={}) {
+  const current=()=>pollCurrent(version,generation);if(!current())return;
+  const owed=state.listOwed;
   try{await refreshRuns({current});}
-  catch(error){if(error.name==='AbortError'||!current()||reportRouteKey()!==key)return;connectionError(error.message+' Your saved runs have not changed.');applyPollMode(3000);return;}
-  if(!current()||reportRouteKey()!==key)return;
-  if(state.handoff?.id===id)state.handoff=null;
+  catch(error){if(error.name==='AbortError'||!current())return;connectionError(error.message+' Your saved runs have not changed.');applyPollMode(3000);return;}
+  if(!current())return;
+  if(state.listOwed===owed)state.listOwed=null;
   connectionError();applyPollMode(3000);
 }
 function suiteList() { return `<ol class="suite-list">${(state.bootstrap.checks || []).map((c,i)=>`<li><span class="index">${String(i+1).padStart(2,'0')}</span><span>${escape(c.title)}</span>${c.optional?'<small>OPT</small>':''}</li>`).join('')}</ol>`; }

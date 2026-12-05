@@ -430,7 +430,7 @@ def test_final_report_stays_owed_until_it_renders(interruption):
 
 
 @pytest.mark.parametrize("leave", [False, True])
-def test_final_runs_refresh_stays_owed_to_the_same_route_visit(leave):
+def test_final_runs_refresh_stays_owed_after_leaving_the_report(leave):
     run_poll_script(r"""
 (async()=>{
   readRun=async id=>({id,state:'completed',seq:4,config:state.config});
@@ -445,7 +445,7 @@ def test_final_runs_refresh_stays_owed_to_the_same_route_visit(leave):
   assert.equal(renders.at(-1),'completed');assert.equal(state.active,null);
   assert.notEqual(nodes['#connection-error'].textContent,'');
   assert.equal(timers.size,1,'the final list refresh must stay owed');
-  if(LEAVE){state.routeVersion++;applyPollMode();assert.equal(timers.size,0,'another visit owes nothing');return;}
+  if(LEAVE){state.routeVersion++;applyPollMode();assert.equal(timers.size,1,'the runs list stays owed after the visit ends');}
   const before=detailReads,renderCount=renders.length;
   await fire();
   assert.equal(reads.filter(path=>path==='/api/runs').length,2);
@@ -454,3 +454,32 @@ def test_final_runs_refresh_stays_owed_to_the_same_route_visit(leave):
   assert.equal(timers.size,0);
 })()
 """.replace("LEAVE", "true" if leave else "false"))
+
+
+@pytest.mark.parametrize("new_active", [False, True])
+@pytest.mark.parametrize("interruption", ["hidden", "route"])
+def test_background_completion_keeps_the_runs_list_owed(interruption, new_active):
+    run_poll_script(r"""
+(async()=>{
+  state.detail={id:'old',state:'completed',seq:9,config:state.config};
+  location.hash='#runs/old';state.reportRouteActive=true;setActive('live');
+  state.runs=[{id:'live',state:'running'}];
+  let finishRuns=null;const originalFetch=fetch;
+  fetch=(path,options)=>path==='/api/runs'?new Promise(resolve=>{finishRuns=resolve;}):originalFetch(path,options);
+  const old=pollRunStatus(state.routeVersion);await flush();
+  events[0].deliver({seq:4,state:'completed',events:[],records:[],checks:[]});await flush();
+  assert.equal(state.active,null);assert(finishRuns,'the final list read is pending');
+  if(INTERRUPTION==='hidden'){document.visibilityState='hidden';listeners.visibilitychange();document.visibilityState='visible';listeners.visibilitychange();}
+  else{location.hash='#runs/older';state.routeVersion++;applyPollMode();}
+  assert.equal(timers.size,1,'the final list refresh stays owed');
+  const stale=finishRuns;
+  stale(response({runs:[{id:'live',state:'completed',overall:'fail'}],active_run_id:null}));await old;await flush();
+  assert.equal(state.runs[0].overall,undefined,'a superseded list read must not publish');
+  await fire();assert.notEqual(finishRuns,stale,'the owed list refresh runs again');
+  finishRuns(response({runs:[{id:'live',state:'completed',overall:'pass'}],active_run_id:NEW_ACTIVE?'next':null}));await flush();
+  assert.equal(state.runs[0].overall,'pass');assert.equal(state.active,NEW_ACTIVE?'next':null);
+  assert.equal(nodes['#connection-error'].textContent,'');
+  if(NEW_ACTIVE){assert.equal(timers.size,1);await fire();assert(reads.at(-1).startsWith('/api/runs/next/events?'));}
+  else assert.equal(timers.size,0);
+})()
+""".replace("INTERRUPTION", repr(interruption)).replace("NEW_ACTIVE", "true" if new_active else "false"))
