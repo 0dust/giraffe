@@ -426,6 +426,21 @@ def test_placement_comparison_skips_readings_without_worker_identity():
     value = placement_comparison(partial((5, 2), (3, 1)), partial((3, 1), (5, 2)))
     assert value["memory"] == []
     assert value["memory_note"] == "Memory readings without a worker identity are not compared."
+
+
+@REALTIME
+async def test_placement_comparison_skips_multi_entry_rows_left_unique_by_omission(monkeypatch):
+    baseline, _ = await observe(monkeypatch, sglang((0, 2), (5, 2)), "sglang")
+    current, _ = await observe(monkeypatch, sglang((3, 2), (0, 2)), "sglang")
+    assert all(row["identified"] is False for row in baseline["memory"] + current["memory"])
+    value = placement_comparison(current, baseline)
+    assert value["memory"] == []
+    assert value["memory_note"] == "Memory readings without a worker identity are not compared."
+
+
+def test_placement_comparison_compares_single_entry_readings():
+    def partial(*usages):
+        return record(state="partial", source="sglang /get_server_info", runtime="sglang", memory=_sglang_rows(*usages))
     single = placement_comparison(partial((5, 2)), partial((3, 1)))
     assert single["memory_note"] is None
     assert [row["difference"] for row in single["memory"]] == [2 * GIB, GIB]

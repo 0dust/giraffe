@@ -737,6 +737,9 @@ def _sglang_placement(payload, target):
             for usage in usages for key, measure in _SGLANG_MEASURES if usage[key] > 0]
     if not rows:
         raise _PlacementUnavailable("Runtime reported no usable memory readings for the model.")
+    if len(usages) > 1:
+        # Several unranked entries: even a key that ends up unique cannot be tied to one worker.
+        rows = [row | {"identified": False} for row in rows]
     return {"state": "partial", "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
             "scope": "configured endpoint; one reading per data-parallel rank in reply order, ranks not identified, "
                      "each measured on that rank's first tensor-parallel device; other replicas unverified",
@@ -1182,9 +1185,14 @@ def placement_comparison(current, baseline):
     measured = bool(current and baseline and {current.get("state"), baseline.get("state")} <= {"observed", "partial"})
     memory, note = [], None
     if measured and current.get("source") == baseline.get("source"):
+        unidentified = False
+
         def readings(record):
+            nonlocal unidentified
             rows = record.get("memory") or []
-            return rows, Counter((row.get("measure"), row.get("device")) for row in rows)
+            identified = [row for row in rows if row.get("identified") is not False]
+            unidentified = unidentified or len(identified) < len(rows)
+            return identified, Counter((row.get("measure"), row.get("device")) for row in identified)
         old_rows, old_counts = readings(baseline)
         new_rows, new_counts = readings(current)
         # A repeated (measure, device) key has no worker identity: pairing by position would invent differences.
@@ -1195,7 +1203,7 @@ def placement_comparison(current, baseline):
             if new_counts[key] == 1 and key in old:
                 memory.append({"measure": key[0], "device": key[1], "baseline": old[key],
                                "current": row.get("bytes"), "difference": row.get("bytes") - old[key]})
-        if any(count > 1 for count in (*old_counts.values(), *new_counts.values())):
+        if unidentified or any(count > 1 for count in (*old_counts.values(), *new_counts.values())):
             note = "Memory readings without a worker identity are not compared."
     elif measured:
         note = "Memory values come from different sources and are not compared."
