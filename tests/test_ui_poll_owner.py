@@ -81,11 +81,11 @@ def test_completion_handoff_cannot_be_replaced_by_stale_detail(another_active):
   const old=pollDetail(state.routeVersion);await flush();
   events[0].deliver({seq:4,state:'completed',events:[],records:[],checks:[]});await flush();
   assert.equal(state.detail.state,'completed');assert(finishRuns);
-  state.active=ANOTHER?'other':null;
+  state.active=ANOTHER?'other':null;const stale=finishRuns;
   document.visibilityState='hidden';listeners.visibilitychange();
   document.visibilityState='visible';listeners.visibilitychange();
   assert.equal(timers.size,1,'the final list refresh stays owed to this view');assert.equal(delay(),300);
-  const renderCount=renders.length,stale=finishRuns;
+  const renderCount=renders.length;
   stale(response({runs:[],active_run_id:ANOTHER?'other':'obsolete'}));await old;await flush();
   assert.equal(renders.length,renderCount,'stale completion must not render');
   assert.equal(state.active,ANOTHER?'other':null,'stale completion must not publish its active run');
@@ -93,7 +93,8 @@ def test_completion_handoff_cannot_be_replaced_by_stale_detail(another_active):
   await fire();assert.notEqual(finishRuns,stale,'the owed list refresh runs again');
   finishRuns(response({runs:[],active_run_id:ANOTHER?'other':null}));await flush();
   assert.equal(renders.length,renderCount,'the list refresh must not re-render the report');
-  if(ANOTHER){assert.equal(timers.size,1);await fire();assert(reads.at(-1).startsWith('/api/runs/other/events?'));}
+  assert.equal(state.listOwed,null);
+  if(ANOTHER){events.at(-1).deliver({seq:1,state:'running',events:[],records:[],checks:[]});await flush();assert.equal(timers.size,1);await fire();assert(reads.at(-1).startsWith('/api/runs/other/events?'));}
   else{assert.equal(timers.size,0);assert.equal(inFlight,0);}
 })()
 """.replace("ANOTHER", str(another_active).lower()))
@@ -483,3 +484,45 @@ def test_background_completion_keeps_the_runs_list_owed(interruption, new_active
   else assert.equal(timers.size,0);
 })()
 """.replace("INTERRUPTION", repr(interruption)).replace("NEW_ACTIVE", "true" if new_active else "false"))
+
+
+@pytest.mark.parametrize("list_mode", ["delayed", "failing"])
+def test_owed_runs_list_does_not_block_live_events(list_mode):
+    run_poll_script(r"""
+(async()=>{
+  state.detail={id:'old',state:'completed',seq:9,config:state.config};
+  location.hash='#runs/old';state.reportRouteActive=true;setActive('live');
+  state.runs=[{id:'live',state:'running'}];
+  let pendingRuns=[],listOk=false;const originalFetch=fetch;
+  fetch=(path,options)=>{
+    if(path!=='/api/runs')return originalFetch(path,options);
+    if(listOk)return originalFetch(path,options);
+    reads.push(path);
+    if(MODE==='failing')return Promise.resolve({ok:false,status:503,json:async()=>({detail:'busy'})});
+    return new Promise(resolve=>{pendingRuns.push(resolve);});
+  };
+  const listReads=()=>reads.filter(path=>path==='/api/runs').length;
+  const old=pollRunStatus(state.routeVersion);await flush();
+  events[0].deliver({seq:4,state:'completed',events:[],records:[],checks:[]});await flush();
+  assert.equal(state.active,null);assert(state.listOwed,'the final list is owed');
+  // Run B starts in another tab; this tab opens its live report.
+  state.detail={id:'b',state:'running',seq:1,config:state.config};
+  location.hash='#runs/b';state.reportRouteActive=true;setActive('b');state.routeVersion++;applyPollMode();await flush();
+  const afterNav=listReads();
+  for(let tick=0;tick<3;tick++){
+    await fire();
+    assert(reads.filter(path=>path.startsWith('/api/runs/b/events?')).length===tick+1,'B events are polled while the list is owed');
+    assert(state.listOwed,'the list is still owed');
+    events.at(-1).deliver({seq:2+tick,state:'running',events:[],records:[],checks:[]});await flush();
+    assert.equal(timers.size,1);
+  }
+  assert.equal(listReads(),afterNav,'no list read per tick: single flight or throttled');
+  if(MODE==='delayed')assert.equal(pendingRuns.length,2,'one beside read in flight');
+  runList={runs:[{id:'live',state:'completed',overall:'pass'},{id:'b',state:'running'}],active_run_id:'b'};
+  if(MODE==='delayed'){pendingRuns.at(-1)(response(runList));await flush();}
+  else{listOk=true;Date.now=()=>5000;await fire();events.at(-1).deliver({seq:9,state:'running',events:[],records:[],checks:[]});await flush();}
+  assert.equal(state.listOwed,null);assert.equal(state.runs[0].overall,'pass');assert.equal(state.active,'b');
+  assert.equal(timers.size,1);await fire();assert(reads.at(-1).startsWith('/api/runs/b/events?'));
+  void old;
+})()
+""".replace("MODE", repr(list_mode)))

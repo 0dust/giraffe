@@ -34,7 +34,7 @@ function updateAPIKeySummary() {
   const key=apiKeyFor(form.elements.url.value),ref=form.elements.api_key_env?.value.trim();
   $('.row-value',summary).textContent=key?'Set for this tab':ref||'Not set';
 }
-const state = {bootstrap:null, runs:[], storage:null, storageUnavailable:false, cleanup:null, cleanupResult:null, baselines:[], detail:null, config:null, active:null, diskActive:null, routeVersion:0, setupNavigationSequence:0, poll:null, pollGeneration:0, handoff:null, listOwed:null, filter:'all', historySearch:'', submitting:false, openTest:null, configView:'form', jsonDraft:null, jsonBase:null, configRevision:0, configBusy:false, showAvailableTests:false, formMode:'normal', formRestartTarget:null, requestPreview:null, previewSequence:0, planTimer:null, setupPreset:null, catalogueFilter:'all', catalogueCategory:'all', catalogueSearch:'', setupStep:1, focusSetupOnEntry:false, returnToReview:false, modelDiscovery:null, modelDiscoverySequence:0, connectionTestsInFlight:0, autoModel:null, datasetSelection:[], datasetImportSequence:0, judgeEditorOpen:null, datasetImport:null, datasetEditor:null, datasetTry:null, migrationNotes:[], dismissedMigrationNotes:[], loadPanels:{}, limitValues:{}, jsonValidation:null};
+const state = {bootstrap:null, runs:[], storage:null, storageUnavailable:false, cleanup:null, cleanupResult:null, baselines:[], detail:null, config:null, active:null, diskActive:null, routeVersion:0, setupNavigationSequence:0, poll:null, pollGeneration:0, handoff:null, listOwed:null, listRead:false, listRetryAt:0, filter:'all', historySearch:'', submitting:false, openTest:null, configView:'form', jsonDraft:null, jsonBase:null, configRevision:0, configBusy:false, showAvailableTests:false, formMode:'normal', formRestartTarget:null, requestPreview:null, previewSequence:0, planTimer:null, setupPreset:null, catalogueFilter:'all', catalogueCategory:'all', catalogueSearch:'', setupStep:1, focusSetupOnEntry:false, returnToReview:false, modelDiscovery:null, modelDiscoverySequence:0, connectionTestsInFlight:0, autoModel:null, datasetSelection:[], datasetImportSequence:0, judgeEditorOpen:null, datasetImport:null, datasetEditor:null, datasetTry:null, migrationNotes:[], dismissedMigrationNotes:[], loadPanels:{}, limitValues:{}, jsonValidation:null};
 // The run report view reads app data only through this source and its own view state.
 const runViewSource={get detail(){return state.detail;},get bootstrap(){return state.bootstrap;},get baselines(){return state.baselines;},get runs(){return state.runs;},
   get routeVersion(){return state.routeVersion;},get reportRouteActive(){return state.reportRouteActive;},plannedRequests:detail=>plannedRequests(detail),keepPending:id=>keepPending(id)};
@@ -219,12 +219,13 @@ function applyPollMode(delay) {
   if(delay===undefined&&pageVisible())state.pollStatusOnly=location.hash!=='#runs'&&location.hash!=='#new'&&!reportRoute();
   if(delay===null||state.accessExpired||!pageVisible())return;
   let callback,nextDelay=300;
-  if(state.listOwed)callback=pollOwedList;
-  else if(state.pollStatusOnly){if(state.active)callback=pollRunStatus;}
+  if(state.pollStatusOnly){if(state.active)callback=pollRunStatus;}
   else if(location.hash==='#new'){callback=pollNew;nextDelay=state.active?300:10000;}
   else if(!reportRoute())callback=pollRuns;
   else if(state.reportRouteActive&&state.detail?.id===reportRoute().id&&(activeState(state.detail)||handoffOwed()))callback=pollDetail;
   else if(state.active)callback=pollRunStatus;
+  // An owed runs list must not hold up live events for a known active run: read it beside them.
+  if(state.listOwed){if(callback)readOwedListBeside();else callback=pollOwedList;}
   if(callback)schedulePoll(callback,state.routeVersion,delay??nextDelay);
 }
 // A run that finished in view still owes that route visit its final report.
@@ -525,6 +526,13 @@ async function pollOwedList(version,{generation=state.pollGeneration}={}) {
   if(!current())return;
   if(state.listOwed===owed)state.listOwed=null;
   connectionError();applyPollMode(3000);
+}
+async function readOwedListBeside() {
+  const owed=state.listOwed;if(state.listRead||Date.now()<state.listRetryAt)return;
+  state.listRead=true;
+  try{const data=await refreshRuns({current:()=>!state.accessExpired&&pageVisible()&&state.listOwed===owed});if(data&&state.listOwed===owed)state.listOwed=null;}
+  catch{state.listRetryAt=Date.now()+3000;}
+  finally{state.listRead=false;}
 }
 function suiteList() { return `<ol class="suite-list">${(state.bootstrap.checks || []).map((c,i)=>`<li><span class="index">${String(i+1).padStart(2,'0')}</span><span>${escape(c.title)}</span>${c.optional?'<small>OPT</small>':''}</li>`).join('')}</ol>`; }
 function filteredRuns() {
