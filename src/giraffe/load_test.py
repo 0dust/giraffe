@@ -1461,7 +1461,8 @@ CACHE_WARMUP_METHOD = (
     "same clock as the Response timing table. A high early-half cached share means prompts "
     "were already cached early in this load test, from earlier passes or from earlier sends "
     "in this test. Cached input share = reported cached prompt tokens / prompt tokens on "
-    "valid responses that report both."
+    "valid responses that report both. Some servers omit cached tokens on a cache miss; a "
+    "share marked partial covers only the responses that report them."
 )
 
 

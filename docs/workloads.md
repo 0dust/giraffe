@@ -449,7 +449,8 @@ second half of the group's valid responses by dispatch time), each with first-an
 `null` when the endpoint reports none. The UI shows the same values in the
 "Saved-prompt cache warm-up" table. Halves can overlap in time under
 concurrency. A high early share means prompts were already cached early in the
-load test, from earlier passes or earlier sends in it.
+load test, from earlier passes or earlier sends in it. Some servers omit cached tokens on a cache
+miss; a share marked partial covers only the responses that report them.
 
 Explicit cold-start runs use `readiness_timeout_seconds` (default 180 seconds)
 after the restart hook, bounded by the global deadline. GET `/v1/models` polls
