@@ -731,8 +731,7 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             report = report_facts(directory / "report.json")
         except ReportUnreadableError:
             return meta, {}, ()  # no change until it can be read
-    if isinstance(report, ForeignReport) or (report is not None and report_ownership(directory, report) in (
-            REPORT_CONFLICT, REPORT_UNKNOWN)):
+    if isinstance(report, ForeignReport) or (report is not None and report_conflicts(directory, report)):
         return meta, {}, ()  # never derived from another schema's report or another run's report
     # Lazy, in precedence order (F14): a lower-precedence file is read only when every
     # higher one is absent or invalid, so its transient error never blocks their decision.
@@ -783,8 +782,7 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
     for _ in range(RECONCILE_ATTEMPTS):
         try:
             report = report_facts(path)
-            if isinstance(report, ForeignReport) or (report is not None and report_ownership(directory, report) in (
-                    REPORT_CONFLICT, REPORT_UNKNOWN)):
+            if isinstance(report, ForeignReport) or (report is not None and report_conflicts(directory, report)):
                 return None
             meta = read_run_metadata(directory / ".web.json")
         except (UnreadableMetadataError, ReportUnreadableError) as error:

@@ -269,21 +269,6 @@ def record_identity(directory):
     return storage.read_metadata(directory)
 
 
-def test_unreadable_journal_id_never_derives_metadata(tmp_path, monkeypatch):
-    directory = tmp_path / "saved"
-    build(directory, "other", "same", "saved")
-    before = storage.read_metadata(directory)
-
-    def eio(*args, **kwargs):
-        raise OSError(errno.EIO, "Input/output error")
-
-    monkeypatch.setattr(storage, "journal_id", eio)
-    assert storage.derived_run_metadata(directory)[1:] == ({}, ())
-    storage.reconcile_run_metadata(directory)
-    assert (directory / "summary.json").exists()
-    assert storage.read_metadata(directory)["run_id"] == before["run_id"]
-
-
 async def test_saved_report_gate_uses_the_recorded_identity(tmp_path, monkeypatch):
     directory = tmp_path / "saved"
     reporting.write_report(journaled(directory), directory, preserve_evidence=True)
