@@ -6,7 +6,6 @@ Section lines carry a depth (0 is the section's own level) and each renderer ind
 from __future__ import annotations
 
 import re
-import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from . import states
 from .conditions import condition_display_name, condition_for
 from .display_format import elapsed, memory_size
+from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
 
@@ -196,7 +196,7 @@ def report_files(summary: RunSummary) -> list[tuple[str, str]]:
     elif summary.json_path or summary.directory:
         reopen = (summary.directory if summary.directory and summary.json_path in {None, summary.directory / "report.json"}
                   else summary.json_path)
-        files.append(("HTML", f"giraffe report {shlex.quote(str(reopen.resolve()))} --html"))
+        files.append(("HTML", f"giraffe report {shell_word(str(reopen.resolve()))} --html"))
     return files
 
 

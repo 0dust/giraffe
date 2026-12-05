@@ -175,25 +175,43 @@ async def test_run_start_does_not_wait_for_recovery_parse(tmp_path, monkeypatch)
 def test_helper_deadline_scales_with_report_size(tmp_path, monkeypatch):
     path = save_report(tmp_path, 1024)
     timeouts = []
-    selector = web.selectors.DefaultSelector
-    class TimedSelector:
-        def __enter__(self):
-            self.value = selector()
-            return self
-        def __exit__(self, *args):
-            self.value.close()
-        def register(self, *args):
-            return self.value.register(*args)
-        def select(self, timeout):
-            timeouts.append(timeout)
-            return self.value.select(timeout)
-    monkeypatch.setattr(web.selectors, 'DefaultSelector', TimedSelector)
+    original = web.Future.result
+    def capture_timeout(future, timeout=None):
+        timeouts.append(timeout)
+        return original(future, timeout)
+    monkeypatch.setattr(web.Future, 'result', capture_timeout)
     helper = web._ReportProcess()
     try:
         assert helper.read(tmp_path, 'saved', 'detail')[0] == 200
     finally:
         helper.close()
     assert 30 < timeouts[0] <= 30 + path.stat().st_size / (10 * 1024**2)
+
+
+@pytest.mark.realtime(reason="stalled report subprocess must be killed on an I/O deadline")
+def test_stalled_report_reader_is_reaped_and_next_read_recovers(tmp_path, monkeypatch):
+    import sys
+    from fastapi import HTTPException
+    save_report(tmp_path)
+    helper = web._ReportProcess()
+    start = web.subprocess.Popen
+    result = web.Future.result
+    launched = []
+    def stalled(_command, **options):
+        child = start([sys.executable, '-c', 'import time; time.sleep(60)'], **options)
+        launched.append(child)
+        return child
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(web.subprocess, 'Popen', stalled)
+            patch.setattr(web.Future, 'result', lambda future, timeout=None: result(future, .1))
+            with pytest.raises(HTTPException) as exc:
+                helper.read(tmp_path, 'saved', 'detail')
+        assert exc.value.status_code == 504
+        assert helper.process is None and launched[0].poll() is not None
+        assert helper.read(tmp_path, 'saved', 'detail')[0] == 200
+    finally:
+        helper.close()
 
 
 async def test_cli_owner_does_not_block_web_run(tmp_path, monkeypatch):

@@ -87,7 +87,7 @@ def test_crashed_cli_baseline_source_uses_saved_report_identity(tmp_path, monkey
     os.utime(marker, (1, 1))
     (tmp_path / ".baselines").mkdir()
     (tmp_path / ".baselines" / "chosen.json").write_text('{"source_run_id":"synthetic"}')
-    monkeypatch.setattr("giraffe.storage.os.kill", lambda *a: (_ for _ in ()).throw(ProcessLookupError()))
+    monkeypatch.setattr("giraffe.storage._probe_pid", lambda *a: (_ for _ in ()).throw(ProcessLookupError()))
     plan = cleanup_plan(tmp_path, older_than_days=30)
     assert not plan["candidates"]
     assert plan["protected"][0]["reason"] == "source run of a saved baseline"

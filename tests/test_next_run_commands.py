@@ -54,7 +54,7 @@ const next=%s,choices=%s,out={};
 for(const [name,checks] of Object.entries(choices))out[name]={portable:module.nextRunCommand(next,{checks,portable:true}),from:module.nextRunCommand(next,{checks})};
 console.log(JSON.stringify(out));
 """ % (json.dumps(str(ROOT / "src/giraffe/static/report-view.mjs")), json.dumps(next_value), json.dumps(choices))
-    result = subprocess.run([node, "--input-type=module", "-"], input=script, capture_output=True, text=True, timeout=60)
+    result = subprocess.run([node, "--input-type=module", "-"], input=script, capture_output=True, encoding="utf-8", timeout=60)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 

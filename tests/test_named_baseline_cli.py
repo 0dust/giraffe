@@ -1,5 +1,6 @@
 import errno
 import json
+import os
 from pathlib import Path
 
 import httpx
@@ -83,6 +84,18 @@ def test_explicit_name_selects_path_like_baseline_for_a_new_run(tmp_path, monkey
     baseline = load_report(output).baseline
     assert baseline["saved_baseline_name"] == name
     assert baseline["run_id"] == "before"
+
+
+def test_explicit_relative_path_uses_platform_separator_even_when_a_saved_name_matches(tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    saved_comparison_fixture(root, "before")
+    reference = "." + os.sep + "unavailable.json"
+    source = root / "before" / "report.json"
+    saved = baselines.save_named_baseline(root, source, reference)
+    monkeypatch.chdir(tmp_path)
+    assert baselines.resolve_reference(reference, None, root) == (Path("unavailable.json"), None)
+    assert baselines.resolve_reference(None, reference, root) == (
+        root / ".baselines" / saved["id"] / "report.json", saved)
 
 
 def test_replacing_legacy_snapshot_publishes_metadata_and_evidence_together(tmp_path, monkeypatch):

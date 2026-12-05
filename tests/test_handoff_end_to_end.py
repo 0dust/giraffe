@@ -160,12 +160,16 @@ async def test_copied_command_replays_ui_configuration_and_baseline(
             env = dict(os.environ)
             env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
             env["NO_PROXY"] = "127.0.0.1,localhost"
-            # Paste into the shell via stdin: embedded baselines can exceed
-            # Linux's per-argument limit when passed through `sh -c`.
-            result = await asyncio.to_thread(
-                subprocess.run, ["/bin/sh"], input=command, cwd=tmp_path,
-                env=env, capture_output=True, text=True, timeout=30,
-            )
+            # Embedded baselines can exceed the OS argument limit. Stream the POSIX command;
+            # feed Windows PowerShell a BOM-marked script to preserve Unicode on version 5.1.
+            shell, script_input = ["/bin/sh"], command
+            if os.name == "nt":
+                script = tmp_path / "replay.ps1"
+                script.write_text(command + "\nexit $LASTEXITCODE\n", encoding="utf-8-sig")
+                shell = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+                script_input = None
+            result = await asyncio.to_thread(subprocess.run, shell, input=script_input, cwd=tmp_path,
+                                             env=env, capture_output=True, text=True, timeout=30)
             envelope = json.loads(result.stdout)
             replay = json.loads(Path(envelope["report_paths"]["json"]).read_text())
             assert_handoff_outcome(result.returncode, envelope, replay, source_report, compare=compare)
