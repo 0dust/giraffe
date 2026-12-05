@@ -87,7 +87,7 @@ from giraffe.storage import (DEFAULT_LIMITS, RECOVERY_DESTINATION_GUIDANCE, appl
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
-                             RecoverySelection, committing, report_conflicts, select_recovery, validated_report_identity,
+                             RecoverySelection, committing, report_conflicts, report_not_this_runs, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
                              run_recovery, UNREADABLE_RUN_REASON,
                              _read as read_saved_metadata)
@@ -1728,6 +1728,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return False  # another run's report: the user moves it aside before recovery here
         if saved is not None and not isinstance(saved, ReportFacts):
             return False  # A complete report from another schema is never rewritten.
+        if report_not_this_runs(directory, saved, meta):
+            return True  # ownership unknown and another run ID: never replaced; the next sweep retries
         now = _now()
 
         def derived(current, report=saved):
@@ -1798,7 +1800,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
         with run_folder_lock(directory, blocking=False), committing(token) as holds:
             if holds and directory.is_dir():
-                if token.report is not None and report_conflicts(directory, token.report):
+                if report_not_this_runs(directory, token.report, token.meta):
                     return False
                 if isinstance(token.report, ReportFacts):
                     with contextlib.suppress(OSError):

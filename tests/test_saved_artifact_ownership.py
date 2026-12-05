@@ -16,6 +16,8 @@ from giraffe.evidence import EvidenceWriter
 from giraffe.models import RunConfig
 from giraffe.report_html import write_report_html
 from tests.test_web import config, report
+from tests.test_issue223_review_round7 import unreadable
+from tests.test_web_recovery_review import WEB_THREADS_REALTIME, served
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
@@ -316,5 +318,21 @@ def test_unknown_ownership_keeps_the_newer_runs_summary(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "journal_id", unreadable)
     assert storage.derived_run_metadata(directory)[1:] == ({}, ())
     storage.reconcile_run_metadata(directory)
+    assert (directory / "summary.json").exists()
+    assert json.loads((directory / ".web.json").read_text())["run_id"] == "newer"
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+async def test_startup_sweep_keeps_the_newer_runs_summary_while_ownership_is_unknown(tmp_path, monkeypatch):
+    directory = tmp_path / "run"
+    directory.mkdir()
+    build(directory, "other", "intact", "saved")
+    meta = json.loads((directory / ".web.json").read_text())
+    storage.write_metadata(directory, {**meta, "run_id": "newer"})
+    storage.report_facts.cache_clear()
+    storage._journal_probes.clear()
+    unreadable(monkeypatch, "evidence.jsonl")
+    async with served(tmp_path):  # the startup sweep runs here
+        pass
     assert (directory / "summary.json").exists()
     assert json.loads((directory / ".web.json").read_text())["run_id"] == "newer"

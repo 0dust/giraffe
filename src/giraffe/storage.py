@@ -731,7 +731,7 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
             report = report_facts(directory / "report.json")
         except ReportUnreadableError:
             return meta, {}, ()  # no change until it can be read
-    if isinstance(report, ForeignReport) or _report_not_this_runs(directory, report, meta):
+    if isinstance(report, ForeignReport) or report_not_this_runs(directory, report, meta):
         return meta, {}, ()  # never derived from another schema's report or another (maybe) run's report
     # Lazy, in precedence order (F14): a lower-precedence file is read only when every
     # higher one is absent or invalid, so its transient error never blocks their decision.
@@ -761,7 +761,7 @@ def derived_run_metadata(directory: Path | str, *, meta: dict | None = None,
     return meta, changes, remove
 
 
-def _report_not_this_runs(directory: Path, report: Any, meta: dict) -> bool:
+def report_not_this_runs(directory: Path, report: Any, meta: dict) -> bool:
     """A report that conflicts with the journal, or whose ownership is unknown while the
     metadata records a different run ID: never derive the metadata from it."""
     if report is None:
@@ -795,7 +795,7 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
             if isinstance(report, ForeignReport):
                 return None
             meta = read_run_metadata(directory / ".web.json")
-            if _report_not_this_runs(directory, report, meta):
+            if report_not_this_runs(directory, report, meta):
                 return None  # another run's report, or maybe one while the journal is unreadable
         except (UnreadableMetadataError, ReportUnreadableError) as error:
             logger.warning("Not reconciling %s: %s", directory.name, error)
