@@ -43,15 +43,26 @@ Start your inference server separately and have a model ready to use.
 
 ### 1. Install
 
-Install [`giraffe-llm` from PyPI](https://pypi.org/project/giraffe-llm/) in a virtual environment. The command is `giraffe`:
-
-Giraffe runs on macOS and Linux with Python 3.11 or newer. Windows is not supported.
+Giraffe requires Python 3.11 or newer. On macOS and Linux, install the current [PyPI release](https://pypi.org/project/giraffe-llm/) in a virtual environment.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install "giraffe-llm==0.1.0a3"
 ```
+
+Native Windows support starts with the source version after `0.1.0a3`. From the
+root of this checkout on Windows x64, use PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+$env:Path = "$(Resolve-Path .\.venv\Scripts);$env:Path"
+```
+
+Use the same PowerShell session for the commands below and for commands copied
+from the UI. To use `giraffe` in a new session, repeat the PATH step from this
+checkout.
 
 ### 2. Start your run
 

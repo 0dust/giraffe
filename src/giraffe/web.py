@@ -13,7 +13,6 @@ import os
 import queue
 import re
 import secrets
-import selectors
 import struct
 import subprocess
 import sys
@@ -24,7 +23,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from concurrent.futures import Future, InvalidStateError
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
@@ -252,76 +251,83 @@ class _ReportProcess:
     """Isolate large cold parses/JSON encoding from the measurement thread's GIL."""
     def __init__(self):
         self.lock = threading.Lock()
+        self.state_lock = threading.RLock()  # Shutdown can interrupt a read in another thread.
         self.process = None
         self.release = None
 
     def close(self):
-        self.process = None
-        if self.release is not None:
-            self.release()
-            self.release = None
+        with self.state_lock:
+            if self.release is not None:
+                self.release()
+                self.release = None
+            self.process = None
+
+    def _child(self):
+        with self.state_lock:
+            if self.process is not None and self.process.poll() is None:
+                return self.process, False
+            self.close()
+            import giraffe
+            package_file = str(Path(giraffe.__file__).resolve())
+            # Pin only Giraffe; do not promote its site-packages over stdlib.
+            self.process = subprocess.Popen([sys.executable, "-P", "-c",
+                "import importlib.util,os,sys; protocol=os.fdopen(os.dup(1),'wb'); "
+                "os.dup2(2,1); sys.stdout=sys.stderr; "
+                f"spec=importlib.util.spec_from_file_location('giraffe',{package_file!r}); "
+                "package=importlib.util.module_from_spec(spec); "
+                "sys.modules['giraffe']=package; spec.loader.exec_module(package); "
+                "from giraffe.web import _report_process_main; _report_process_main(protocol)"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.release = weakref.finalize(self, _close_report_process, self.process)
+            return self.process, True
 
     def read(self, root, identifier, kind, target=None, window=None):
         with self.lock:
-            if self.process is None or self.process.poll() is not None:
-                self.close()
-                import giraffe
-                package_file = str(Path(giraffe.__file__).resolve())
-                # Pin only Giraffe; do not promote its site-packages over stdlib.
-                self.process = subprocess.Popen([sys.executable, "-P", "-c",
-                    "import importlib.util,os,sys; protocol=os.fdopen(os.dup(1),'wb'); "
-                    "os.dup2(2,1); sys.stdout=sys.stderr; "
-                    f"spec=importlib.util.spec_from_file_location('giraffe',{package_file!r}); "
-                    "package=importlib.util.module_from_spec(spec); "
-                    "sys.modules['giraffe']=package; spec.loader.exec_module(package); "
-                    "from giraffe.web import _report_process_main; _report_process_main(protocol)"],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-                self.release = weakref.finalize(self, _close_report_process, self.process)
-                needs_identity = True
-            else:
-                needs_identity = False
-            process = self.process
-            try:
-                with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout, selectors.EVENT_READ)
-                    size = (root / identifier / "report.json").stat().st_size
-                    deadline = clock.monotonic() + 30 + size / (10 * 1024**2)
-                    def read_exact(size):
-                        chunks = []
-                        while size:
-                            if not selector.select(max(0, deadline - clock.monotonic())):
-                                raise HTTPException(504, "Report too large to open in the UI within "
-                                                    "its time limit; use giraffe report.")
-                            chunk = os.read(process.stdout.fileno(), min(size, 64 * 1024))
-                            if not chunk:
-                                raise HTTPException(503, "Report reader stopped; restart giraffe ui "
-                                                    "from the intended Giraffe installation.")
-                            chunks.append(chunk)
-                            size -= len(chunk)
-                        return b"".join(chunks)
-                    if needs_identity:
-                        import giraffe
-                        process.stdin.write(b'{"identity":true}\n')
-                        process.stdin.flush()
-                        status, length = struct.unpack("!II", read_exact(8))
-                        if status != 200 or length > 16 * 1024:
-                            raise HTTPException(503, "Report reader identity handshake failed. "
-                                                "Restart giraffe ui from the intended installation.")
-                        identity = json.loads(read_exact(length))
-                        expected = {"file": str(Path(giraffe.__file__).resolve()),
-                                    "version": giraffe.__version__}
-                        if identity != expected:
-                            raise HTTPException(503, "Report reader identity mismatch: "
-                                                f"expected {expected}, received {identity}. "
-                                                "Restart giraffe ui from the intended installation.")
-                    process.stdin.write((json.dumps([str(root), identifier, kind, target, window,
-                                                     _REPORT_CACHE_BYTES]) + "\n").encode())
-                    process.stdin.flush()
-                    status, length = struct.unpack("!II", read_exact(8))
-                    return status, read_exact(length)
-            except BaseException:
-                self.close()
-                raise
+            size = (root / identifier / "report.json").stat().st_size
+            timeout = 30 + size / (10 * 1024**2)
+            process, needs_identity = self._child()
+            request = [str(root), identifier, kind, target, window, _REPORT_CACHE_BYTES]
+            # Windows selectors cannot wait on a subprocess pipe. Bound the entire exchange,
+            # including a blocked write. Reap the child before joining the reader on timeout.
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="giraffe-report-reader") as worker:
+                try:
+                    return worker.submit(self._exchange, process, needs_identity, request).result(timeout=timeout)
+                except TimeoutError:
+                    self.close()
+                    raise HTTPException(504, "Report too large to open in the UI within "
+                                        "its time limit; use giraffe report.") from None
+                except BaseException:
+                    self.close()
+                    raise
+
+    @staticmethod
+    def _exchange(process, needs_identity, request):
+        def read_exact(size):
+            data = process.stdout.read(size)
+            if len(data) != size:
+                raise HTTPException(503, "Report reader stopped; restart giraffe ui "
+                                    "from the intended Giraffe installation.")
+            return data
+
+        def send(value):
+            process.stdin.write((json.dumps(value) + "\n").encode("utf-8"))
+            process.stdin.flush()
+            return struct.unpack("!II", read_exact(8))
+
+        if needs_identity:
+            import giraffe
+            status, length = send({"identity": True})
+            if status != 200 or length > 16 * 1024:
+                raise HTTPException(503, "Report reader identity handshake failed. "
+                                    "Restart giraffe ui from the intended installation.")
+            identity = json.loads(read_exact(length))
+            expected = {"file": str(Path(giraffe.__file__).resolve()), "version": giraffe.__version__}
+            if identity != expected:
+                raise HTTPException(503, "Report reader identity mismatch: "
+                                    f"expected {expected}, received {identity}. "
+                                    "Restart giraffe ui from the intended installation.")
+        status, length = send(request)
+        return status, read_exact(length)
 
 
 def _report_process_main(protocol):
@@ -834,17 +840,17 @@ def _read(path: Path) -> dict:
 
 
 def _directory(root: Path, identifier: str) -> Path:
-    if not baselines.RUN_IDENTIFIER.fullmatch(identifier):
+    if not baselines.valid_identifier(identifier):
         raise HTTPException(404, "Unknown run or baseline")
     path = root / identifier
-    if path.is_symlink() or path.resolve().parent != root.resolve():
+    if _storage.is_link(root) or _storage.is_link(path) or path.resolve().parent != root.resolve():
         raise HTTPException(404, "Unknown run or baseline")
     return path
 
 
 
 def _report(path: Path) -> RunReport:
-    if path.is_symlink():
+    if _storage.is_link(path):
         raise HTTPException(404, "Report unavailable")
     try:
         return _parsed_report(str(path), *_file_revision(path))
@@ -1196,7 +1202,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         nonlocal journal_cursor
         with live_journal_lock:
             path = directory / "evidence.jsonl"
-            if path.is_symlink():
+            if _storage.is_link(path):
                 return {}
             try:
                 stat = path.stat()
@@ -1321,7 +1327,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def journal_stop_fields(directory: Path) -> dict:
         """Find the latest journaled stop cause incrementally without parsing request rows."""
         path = directory / "evidence.jsonl"
-        if path.is_symlink():
+        if _storage.is_link(path):
             return {}
         needle = b'"stop_cause"'
         overlap = len(needle) - 1
@@ -1592,7 +1598,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def record_download_resources(directory: Path, sampler: PhaseSampler) -> None:
         path = directory / ".web.json"
         # A download never adopts a legacy directory or invents lifecycle state.
-        if path.is_symlink() or not path.is_file():
+        if _storage.is_link(path) or not path.is_file():
             return
         with run_lock(directory):
             try:
@@ -1892,7 +1898,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         _RECOVERY_PAUSED, or (_RECOVERY_WRITE, recovered report, context) for the loop to write."""
         if recovery_pause.is_set():
             return _RECOVERY_PAUSED
-        if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
+        if not directory.is_dir() or _storage.is_link(directory) or directory.name.startswith("."):
             return False
         if unsaved(directory.name) and not flush_unsaved(directory):
             return True
@@ -2288,7 +2294,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         live = snapshot if snapshot and snapshot.get("id") == identifier and snapshot.get("state") in states.RUN_OWNED_STATES else None
         path = directory / "report.json"
         if live is None:
-            if path.is_symlink() or not path.is_file():
+            if _storage.is_link(path) or not path.is_file():
                 raise HTTPException(404, "Report is not available")
             revision = _file_revision(path)
         else:
@@ -2726,7 +2732,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def disk_active_id():
         candidates = []
         for directory in root.iterdir() if root.exists() else ():
-            if (directory.is_dir() and not directory.is_symlink() and not directory.name.startswith(".")
+            if (directory.is_dir() and not _storage.is_link(directory) and not directory.name.startswith(".")
                     and directory.name != active.get("id")):
                 meta = metadata(directory)
                 if meta.get("state") in states.RUN_OWNED_STATES and run_alive(directory, meta):
@@ -2901,7 +2907,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def list_runs_saved(snapshot):
         rows = []
         for directory in (root.iterdir() if root.exists() else ()):
-            if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
+            if not directory.is_dir() or _storage.is_link(directory) or directory.name.startswith("."):
                 continue
             try:
                 rows.append(run_summary(run_detail(directory.name, listing=True, snapshot=snapshot)))
@@ -3030,7 +3036,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             path = directory / "report.json"
             meta = metadata(directory)
             # A cached unsaved status is not part of the file revision key (R-b).
-            if (snapshot.get("id") != identifier and path.is_file() and not path.is_symlink()
+            if (snapshot.get("id") != identifier and path.is_file() and not _storage.is_link(path)
                     and not unsaved(identifier)
                     and meta.get("state") not in states.RUN_IN_PROGRESS_STATES):
                 def revision(name):
@@ -3252,7 +3258,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def request_evidence(identifier: str, request_id: str):
         directory = _directory(root, identifier)
         path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
+        if _storage.is_link(path) or not path.is_file():
             raise HTTPException(404, "Saved request evidence is not available yet")
         from .report_stream import load_request
         try:
@@ -3280,7 +3286,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @_gone_as_404
     def saved_condition_page(directory, condition_id, target, status, page, page_size):
         path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
+        if _storage.is_link(path) or not path.is_file():
             raise HTTPException(404, "Report is not available")
         index = saved_condition_requests(str(path), *_file_revision(path))
         meta = metadata(directory)
@@ -3343,7 +3349,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(404, "Unknown report format")
         directory = _directory(root, identifier)
         path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
+        if _storage.is_link(path) or not path.is_file():
             raise HTTPException(404, "Report is not available yet")
         return _ReportDownload(path, extension, identifier, json_download_lock, page_renders.render,
                                record_download_resources, render_admission)
