@@ -48,6 +48,7 @@ def metric(value=None, *, label, unit, source, target, window, state=None, reaso
     state = state or ("measured" if value is not None else "not_measured")
     if value is None and state in {"measured", "estimated"}:
         state = "insufficient_evidence"
+    states.check_metric_state(state, value)
     return dict(value=value, label=label, unit=unit, source=source, state=state,
                 reason=reason, action=action, cause=cause, detail=detail,
                 sample_count=sample_count, eligible_count=eligible_count,
@@ -569,6 +570,8 @@ def _window_summary(report, target, window, records, series, observation):
     facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
                         cohort=records, dispatched=dispatched)
     availability = explain_window(metrics, distributions, facts)
+    for row in (*metrics.values(), *distributions.values()):
+        states.check_metric_state(row["state"], row["value"])
     return {"availability": availability, "metrics": metrics, "kpis": list(KPI_IDS), "distributions": distributions,
             "sections": {name: [metrics[key] for key in keys] for name, keys in sections.items()},
             "request_row_indices": [row["number"] - 1 for row in selected_series],
@@ -702,10 +705,10 @@ def _bind_existing(report, target, window, records, observation, put):
         eligible = user_window.get("population", len(users))
         samples = sum(_number(user.get("output_tokens_per_second")) for user in users)
         complete = eligible > 0 and samples == eligible
-        put("persistent_user_delivery", users, "Persistent user delivery", "tok/s",
+        put("persistent_user_delivery", users if samples else None, "Persistent user delivery", "tok/s",
             "Completed valid output tokens inside the common user window / its actual duration; all planned users retained",
             samples=samples, eligible=eligible,
-            state="measured" if complete else "insufficient_evidence",
+            state="measured" if samples else "insufficient_evidence", partial=bool(samples and not complete),
             reason=None if complete else "Not every planned user has a known shared-window output rate.",
             window_policy=user_summary.get("window_policy"))
     matched = [p for p in points if p.get("interference")]
