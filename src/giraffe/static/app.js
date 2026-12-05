@@ -2507,22 +2507,27 @@ function renderRecentEndpoints() {
   return `<div class="start-row recent-endpoints"><span class="start-label">Recent</span><div class="recent-list">${recent.map(target=>{let host=target.url;try{host=new URL(target.url).host;}catch{}return `<button type="button" data-action="recent-endpoint" data-url="${escape(target.url)}" data-model="${escape(target.model)}" title="${escape(target.url)}"><span class="status-spot ${escape(target.outcome)}" aria-hidden="true"></span><span class="recent-model">${escape(target.model)}</span><span class="recent-host">${escape(host)}</span></button>`;}).join('')}</div></div>`;
 }
 // Telemetry parsing follows the metrics source; a form edit that moves it never keeps another server's profile.
-// Remembers authoritative profiles (whole-config loads, Quick fill) per target name and scrape URL; typing records nothing.
+// Remembers the form target's authoritative profile (whole-config loads, Quick fill) per scrape URL; typing records nothing.
 const metricsProfiles=new Map();
-// The URL the runner scrapes (telemetry._scrape_runtime): metrics_url verbatim, else the server origin's /metrics.
-function metricsSource(target) {const explicit=String(target?.metrics_url || '').trim(),raw=String(target?.url || '').trim();if(explicit)return explicit;try{return `${new URL(raw).origin}/metrics`;}catch{return raw;}}
-function metricsKey(target) {return JSON.stringify([target?.name || '',metricsSource(target)]);}
-function rememberMetricsProfiles(targets) {for(const target of targets || [])metricsProfiles.set(metricsKey(target),target?.metrics_profile || 'unknown');}
-// Session memory first, then the most recent run on the same source ('unknown' there means auto-detect ran again).
+// The URL the runner scrapes (telemetry._scrape_runtime), as its HTTP client normalizes it: metrics_url, else the server origin's /metrics.
+function metricsSource(target) {const explicit=String(target?.metrics_url || '').trim(),raw=String(target?.url || '').trim();try{return explicit?new URL(explicit).href:`${new URL(raw).origin}/metrics`;}catch{return explicit || raw;}}
+function rememberMetricsProfiles(targets) {const target=targets?.[0];if(target)metricsProfiles.set(metricsSource(target),target.metrics_profile || 'unknown');}
+// Session memory first, then the newest run on the same source: its target with this url and model, else its agreed
+// profile, else auto-detect ('unknown' recorded there means auto-detect ran again).
 function knownMetricsProfile(target) {
-  if(metricsProfiles.has(metricsKey(target)))return metricsProfiles.get(metricsKey(target));
-  const source=metricsSource(target);
-  for(const run of state.runs || [])for(const past of run.targets || [])if(metricsSource(past)===source)return past.metrics_profile || 'unknown';
+  const source=metricsSource(target),url=String(target?.url || '').trim(),model=String(target?.model || '').trim();
+  if(metricsProfiles.has(source))return metricsProfiles.get(source);
+  for(const run of state.runs || []){
+    const matches=(run.targets || []).filter(past=>metricsSource(past)===source);if(!matches.length)continue;
+    const exact=matches.find(past=>String(past.url || '').trim()===url&&String(past.model || '').trim()===model),profiles=new Set(matches.map(past=>past.metrics_profile || 'unknown'));
+    return exact?exact.metrics_profile || 'unknown':profiles.size===1?[...profiles][0]:'unknown';
+  }
   return 'unknown';
 }
+function resolvedMetricsProfile(previous,next) {return metricsSource(previous)===metricsSource(next)?previous.metrics_profile || 'unknown':knownMetricsProfile(next);}
 function retargetMetricsProfile(previous,next,profile=null) {
-  profile ||= metricsSource(previous)===metricsSource(next)?null:knownMetricsProfile(next);
-  if(profile&&profile!==(next.metrics_profile || 'unknown'))next.metrics_profile=profile;
+  profile ||= resolvedMetricsProfile(previous,next);
+  if(profile!==(next.metrics_profile || 'unknown'))next.metrics_profile=profile;
 }
 function useRecentEndpoint(url,model) {
   try {
@@ -2538,9 +2543,11 @@ function useRuntimeShortcut(runtime) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
     const urlChanged=form.elements.url.value.trim()!==urls[runtime];
-    // An explicit metrics URL keeps its own source, so only a URL-derived source takes the shortcut's profile.
-    const metricsProfile=form.elements.metrics_url?.value.trim()?null:runtime==='mlx-lm'?'mlx-lm':!urlChanged&&state.config?.targets?.[0]?.metrics_profile==='mlx-lm'?'unknown':null;
-    if(!urlChanged&&(!metricsProfile||state.config?.targets?.[0]?.metrics_profile===metricsProfile))return;
+    // An explicit metrics URL keeps its own source, so only a URL-derived source takes the shortcut's profile;
+    // other runtimes never keep mlx-lm on the source they resolve to.
+    const current=state.config?.targets?.[0] || {},resolved=resolvedMetricsProfile(current,{...current,url:urls[runtime],metrics_url:null});
+    const metricsProfile=form.elements.metrics_url?.value.trim()?null:runtime==='mlx-lm'?'mlx-lm':resolved==='mlx-lm'?'unknown':null;
+    if(!urlChanged&&(!metricsProfile||current.metrics_profile===metricsProfile))return;
     if(urlChanged){
       form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
       clearAPIKey();

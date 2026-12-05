@@ -218,6 +218,81 @@ assert.equal(profile(),'sglang');assert.equal(state.config.targets[1].metrics_pr
 ''')
 
 
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_metrics_profile_matrix_follows_target_and_normalized_scrape_url():
+    from tests.test_concurrent_load_ui_review import FORM
+    browser_logic(FORM + r"""
+const remount=()=>{mount();for(const name of ['url','model'])form.elements[name].setCustomValidity=()=>{};};remount();
+updateBounds=renderModelDiscovery=syncConfigView=toast=()=>{};renderNew=remount;configError=error=>{if(error)throw error;};
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body),migration_notes:[]};};
+const base=structuredClone(state.config.targets[0]),profile=()=>state.config.targets[0].metrics_profile;
+const load=async(...targets)=>{metricsProfiles.clear();state.runs=[];const config=structuredClone(state.config);
+ config.targets=targets.map((t,i)=>({...structuredClone(base),name:i?'t'+i:'local',model:'m',metrics_url:null,...t}));
+ await applyConfig(JSON.stringify(config));form.elements.metrics_url.value=config.targets[0].metrics_url || '';};
+const type=(fields)=>{for(const [k,v] of Object.entries(fields))form.elements[k].value=v;captureFormDraft();return profile();};
+// Typing a new server, the same server, a path-only change, and host case / default-port variants.
+await load({url:'http://localhost/v1',metrics_profile:'vllm-v1'});
+assert.equal(type({url:'http://localhost/v1'}),'vllm-v1');assert.equal(type({url:'http://localhost/proxy/v1'}),'vllm-v1');
+assert.equal(type({url:'http://LOCALHOST:80/v1'}),'vllm-v1');assert.equal(type({url:'http://elsewhere/v1'}),'unknown');
+assert.equal(type({url:'http://localhost/v1'}),'vllm-v1');
+// Explicit metrics_url: set to a new exporter, trailing slash is distinct, equivalent spelling and clearing keep it.
+assert.equal(type({metrics_url:'http://scrape/metrics'}),'unknown');assert.equal(type({metrics_url:'http://localhost/metrics/'}),'unknown');
+assert.equal(type({metrics_url:'http://localhost:80/metrics'}),'vllm-v1');assert.equal(type({metrics_url:''}),'vllm-v1');
+// Review 4810702906: an explicit, differently spelled scrape URL equal to the inferred one keeps the profile when cleared.
+await load({url:'http://localhost/v1',metrics_url:'http://LOCALHOST:80/metrics',metrics_profile:'vllm-v1'});
+assert.equal(type({metrics_url:''}),'vllm-v1');
+// Quick fill for every runtime without metrics_url: mlx-lm forces its parser, the others resolve normally, repeats are no-ops.
+const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
+for(const runtime of Object.keys(urls)){
+ await load({url:'http://start/v1',metrics_profile:'sglang'});useRuntimeShortcut(runtime);
+ assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),runtime==='mlx-lm'?'mlx-lm':'unknown');
+ const revision=state.configRevision;useRuntimeShortcut(runtime);assert.equal(state.configRevision,revision);
+ // A stale mlx-lm on the runtime's own source is cleared once by any other runtime.
+ if(runtime!=='mlx-lm'){await load({url:urls[runtime],metrics_profile:'mlx-lm'});useRuntimeShortcut(runtime);assert.equal(profile(),'unknown');
+  const again=state.configRevision;useRuntimeShortcut(runtime);assert.equal(state.configRevision,again);}
+ // With an explicit metrics URL Quick fill never touches the profile.
+ await load({url:'http://start/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'mlx-lm'});useRuntimeShortcut(runtime);
+ assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),'mlx-lm');
+}
+// Review 4810702896: a different URL on the same scrape source clears mlx-lm on the first vLLM click; the second is a no-op.
+await load({url:'http://localhost:8000/proxy/v1',metrics_profile:'mlx-lm'});
+useRuntimeShortcut('vLLM');assert.equal(form.elements.url.value,'http://localhost:8000/v1');assert.equal(profile(),'unknown');
+let revision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(state.configRevision,revision);assert.equal(profile(),'unknown');
+// Quick fill's known profile still comes back when the source has memory.
+await load({url:'http://localhost:8000/v1',metrics_profile:'vllm-v1'});type({url:'http://away/v1'});useRuntimeShortcut('vLLM');assert.equal(profile(),'vllm-v1');
+// Review 4810702893: Recent on a shared exporter picks the target with the same url and model.
+await load({url:'http://unrelated/v1',metrics_profile:'unknown'});
+state.runs=[{targets:[{url:'http://shared:8000/vllm/v1',model:'v',metrics_profile:'vllm-v1'},{url:'http://shared:8000/sglang/v1',model:'s',metrics_profile:'sglang'}]}];
+useRecentEndpoint('http://shared:8000/sglang/v1','s');assert.equal(profile(),'sglang');
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://shared:8000/vllm/v1','v');assert.equal(profile(),'vllm-v1');
+// No exact match: disagreeing targets keep auto-detection, agreeing targets give their profile.
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://shared:8000/other/v1','s');assert.equal(profile(),'unknown');
+state.runs=[{targets:[{url:'http://agree:8000/a/v1',model:'a',metrics_profile:'sglang'},{url:'http://agree:8000/b/v1',model:'b',metrics_profile:'sglang'}]}];
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://agree:8000/c/v1','c');assert.equal(profile(),'sglang');
+// Single-target runs: the newest run on the source decides, even with 'unknown' over an older explicit profile.
+state.runs=[{targets:[{url:'http://solo/v1',model:'m',metrics_profile:'unknown'}]},{targets:[{url:'http://solo/v1',model:'m',metrics_profile:'vllm-v1'}]}];
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://solo/v1','m');assert.equal(profile(),'unknown');
+state.runs=[{targets:[{url:'http://solo2/v1',model:'m',metrics_profile:'vllm-v1'}]}];
+type({url:'http://unrelated/v1'});useRecentEndpoint('http://SOLO2:80/v1','m');assert.equal(profile(),'vllm-v1');
+// Review 4810702901: renaming the endpoint keeps its memory across a Quick fill round trip.
+await load({url:'http://localhost:8000/v1',metrics_profile:'vllm-v1'});
+assert.equal(type({name:'renamed'}),'vllm-v1');useRuntimeShortcut('SGLang');assert.equal(profile(),'unknown');
+assert.equal(type({url:'http://localhost:8000/v1'}),'vllm-v1');form.elements.name.value='local';
+// A multi-target config sharing an exporter: only the form's target is remembered, in either order.
+await load({url:'http://a/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'sglang'},{url:'http://b/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'vllm-v1'});
+type({metrics_url:'http://localhost:9401/metrics'});assert.equal(type({metrics_url:'http://localhost:9400/metrics'}),'sglang');
+assert.equal(state.config.targets[1].metrics_profile,'vllm-v1');
+// JSON apply with a new url and explicit profile is authoritative, and a later whole load overrides memory and history.
+await load({url:'http://first/v1',metrics_profile:'unknown'});
+const applied=structuredClone(state.config);Object.assign(applied.targets[0],{url:'http://new/v1',metrics_profile:'sglang'});
+await applyConfig(JSON.stringify(applied));assert.equal(profile(),'sglang');
+state.runs=[{targets:[{url:'http://new/v1',model:'m',metrics_profile:'vllm-v1'}]}];
+type({url:'http://away/v1'});assert.equal(type({url:'http://new/v1'}),'sglang');
+applied.targets[0].metrics_profile='unknown';await applyConfig(JSON.stringify(applied));
+type({url:'http://away/v1'});assert.equal(type({url:'http://new/v1'}),'unknown');
+""")
+
 def test_history_search_combines_with_outcome_and_escapes_terms():
     run_browser_logic(r"""
 nodes['#main']=element();nodes['#run-filter']=element();nodes['#run-search']=element();
