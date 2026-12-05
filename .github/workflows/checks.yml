@@ -108,6 +108,8 @@ jobs:
         run: >-
           uv run --no-sync python -m pytest -q -ra --tb=short
           tests/test_windows_cli.py tests/test_windows_storage.py
+          tests/test_live_progress.py::test_keyboard_without_termios_runs_without_inspector
+          tests/test_live_progress.py::test_interactive_run_without_termios_saves_report
           tests/test_recovery_publication.py
           tests/test_powershell_handoff.py tests/test_report_helper_identity.py
           tests/test_metadata_reconcile.py::test_cross_process_compare_and_set_has_one_winner
