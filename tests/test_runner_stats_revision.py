@@ -1,6 +1,5 @@
 """Sustained dispatch and terminal records at cancellation boundaries."""
 import asyncio
-import time
 import uuid
 
 import httpx
@@ -9,6 +8,7 @@ import pytest
 from giraffe import runner
 from giraffe.models import RequestRecord, RequestSpec
 from tests.test_runner import client as client, config, judged_pack_config
+from tests.virtual_clock import run_virtual
 
 
 def spec(index=0):
@@ -30,7 +30,7 @@ class VariableClient:
         self.order.append(request.fixture_id)
         self.active += 1
         self.peak = max(self.peak, self.active)
-        self.events.append((time.monotonic(), self.active))
+        self.events.append((asyncio.get_running_loop().time(), self.active))
         status = "completed"
         try:
             if self.failure and index == 1:
@@ -42,24 +42,28 @@ class VariableClient:
             status = "cancelled"
         finally:
             self.active -= 1
-            self.events.append((time.monotonic(), self.active))
+            self.events.append((asyncio.get_running_loop().time(), self.active))
         return RequestRecord(id=uuid.uuid4().hex, target="service", fixture_id=request.fixture_id,
                              scenario=request.scenario, check_ids=request.check_ids,
                              started_at=runner._now(), status=status, valid=status == "completed")
 
 
-async def test_group_refills_each_slot_and_preserves_spec_order():
-    state = runner._Run(config(checks=["correctness"], concurrency=3), None, None)
-    transport = VariableClient()
-    records = await state.group(state.config.targets[0], transport, [spec(i) for i in range(4)],
-                                "warm", count=40, concurrency=3, checks=["serving"])
-    assert len(records) == 40 and transport.peak == 3 and transport.active == 0
-    assert transport.order == [f"case-{i % 4}" for i in range(40)]
-    # Exclude the final drain. Slow requests must not hold up the other two slots.
-    events = transport.events[:77]
-    duration = events[-1][0] - events[0][0]
-    full = sum(b[0] - a[0] for a, b in zip(events, events[1:]) if a[1] == 3)
-    assert full / duration > .85
+def test_group_refills_each_slot_and_preserves_spec_order(monkeypatch):
+    async def scenario():
+        state = runner._Run(config(checks=["correctness"], concurrency=3), None, None)
+        transport = VariableClient()
+        records = await state.group(state.config.targets[0], transport, [spec(i) for i in range(4)],
+                                    "warm", count=40, concurrency=3, checks=["serving"])
+        assert len(records) == 40 and transport.peak == 3 and transport.active == 0
+        assert transport.order == [f"case-{i % 4}" for i in range(40)]
+        # Exclude the final drain. Slow requests must not hold up the other two slots.
+        events = transport.events[:77]
+        duration = events[-1][0] - events[0][0]
+        full = sum(b[0] - a[0] for a, b in zip(events, events[1:]) if a[1] == 3)
+        # Virtual time refills a slot at the instant it frees, so all three stay full.
+        assert full / duration >= 1 - 1e-9
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("suppress_cancel", [False, True])

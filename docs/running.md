@@ -311,20 +311,27 @@ with `{"baseline_id": "<saved-baseline-id>"}`. List references with
 You can also choose **Compare a new run with this baseline** to open a new run
 using that reference and the saved setup. Review settings before **Launch**.
 
-From the CLI, save a completed run with `giraffe baseline save`, then pass the
-saved file to `giraffe run --baseline`:
-
-Edit `examples/local.yaml` for your endpoint and acceptance limits. Use the same
-configuration for both runs:
+The CLI and UI share named baselines in the same Runs directory. The default
+directory is `runs` in the current working directory. Pass `--runs-dir PATH` to
+each command when the UI uses another directory.
 
 ```sh
-giraffe run --config examples/local.yaml --output runs/before
-giraffe baseline save runs/before baselines/local.json
-
-# After changing your deployment:
-giraffe run --config examples/local.yaml --baseline baselines/local.json \
-  --output runs/after
+giraffe baseline save runs/before --name "Before upgrade"
+giraffe compare runs/after --baseline "Before upgrade"
+giraffe run --config examples/local.yaml --baseline "Before upgrade"
 ```
+
+`compare` reads the two saved reports and prints each run's acceptance verdict,
+the comparison verdict, and its reason. It sends no model requests and leaves
+both reports untouched. Use `--output-format json` for the evidence summary.
+Its exit code is 0 for a passing comparison, 1 for a regression, 2 for an
+inconclusive comparison and 4 for invalid input.
+
+Both `run` and `compare` accept a run folder or standalone JSON file in
+`--baseline`. An existing path takes precedence over a name. Use
+`--baseline-name NAME` to choose a saved name explicitly, including a name
+that looks like a path. To export a portable reference for another machine,
+use `giraffe baseline save runs/before baselines/local.json`.
 
 Saving is explicit. Later runs do not replace the baseline; replacement requires
 `baseline save ... --replace`. A baseline may contain failures. Absolute checks

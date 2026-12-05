@@ -16,6 +16,7 @@ from giraffe.workloads import results, spec
 from tests.fake_endpoint import FakeEndpoint
 from tests.measurement_clock import MeasurementClock
 from tests.virtual_clock import run_virtual
+from tests.test_concurrent_load import run_load_virtual
 
 
 def configuration(**extra):
@@ -142,25 +143,28 @@ def test_loaded_pack_requires_server_evidence(concurrent, delayed):
 
 @pytest.mark.parametrize('concurrent', [False, True])
 @pytest.mark.parametrize('delayed', [False, True])
-async def test_refill_keeps_client_load_separate_from_server_evidence(concurrent, delayed):
-    issued = 0
-    async def request(target, client, request, *, on_start):
-        nonlocal issued
-        index = issued
-        issued += 1
-        on_start()
-        await asyncio.sleep(.001)
-        return record(str(index), index * (5 if concurrent else 20))
-    from giraffe.timing import TimingHealth
-    health = TimingHealth(0)
-    if delayed:
-        health.windows = [{'start_ms': 0, 'end_ms': 1000, 'lag_ms': 150}]
-    run = SimpleNamespace(allowed=lambda _: True, request=request, unfinished=defaultdict(set), timing_health=health)
-    rows = await refill(run, SimpleNamespace(name='local'), None, [spec('Copy exactly: two words', 'bucket', 'buckets')], 4, 2, condition_plan=False)
-    assert max(r.workload['client_peak_inflight'] for r in rows) == 2
-    assert all(r.workload['cell_evidenced_concurrency'] == (0 if delayed else 2 if concurrent else 1) for r in rows)
-    assert any(r.workload['load_qualified'] for r in rows) is (concurrent and not delayed)
-    assert all('client_time_weighted_inflight' in r.workload and 'time_weighted_inflight' not in r.workload for r in rows)
+def test_refill_keeps_client_load_separate_from_server_evidence(monkeypatch, concurrent, delayed):
+    async def virtual_body():
+        issued = 0
+        async def request(target, client, request, *, on_start):
+            nonlocal issued
+            index = issued
+            issued += 1
+            on_start()
+            await asyncio.sleep(.001)
+            return record(str(index), index * (5 if concurrent else 20))
+        from giraffe.timing import TimingHealth
+        health = TimingHealth(0)
+        if delayed:
+            health.windows = [{'start_ms': 0, 'end_ms': 1000, 'lag_ms': 150}]
+        run = SimpleNamespace(allowed=lambda _: True, request=request, unfinished=defaultdict(set), timing_health=health)
+        rows = await refill(run, SimpleNamespace(name='local'), None, [spec('Copy exactly: two words', 'bucket', 'buckets')], 4, 2, condition_plan=False)
+        assert max(r.workload['client_peak_inflight'] for r in rows) == 2
+        assert all(r.workload['cell_evidenced_concurrency'] == (0 if delayed else 2 if concurrent else 1) for r in rows)
+        assert any(r.workload['load_qualified'] for r in rows) is (concurrent and not delayed)
+        assert all('client_time_weighted_inflight' in r.workload and 'time_weighted_inflight' not in r.workload for r in rows)
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize('concurrency,concurrent', [(1, False), (2, False), (2, True)])
@@ -254,11 +258,17 @@ async def test_http_known_answers_require_concurrent_output(serial):
 
 
 @pytest.mark.parametrize('concurrency,serial', [(1, False), (2, True), (2, False)])
-async def test_http_sessions_require_concurrent_conversations(concurrency, serial):
-    with FakeEndpoint(service_slots=1 if serial else None, first_token_delay=.02, chunk_delay=.02) as endpoint:
-        report = await run_suite(configuration(checks=['sessions'], concurrency=concurrency,
-            targets=[{'name': 'local', 'url': endpoint.url, 'model': 'fake-model'}],
-            sessions={'sessions': 2, 'concurrency': concurrency, 'modes': ['live']}))
+def test_http_sessions_require_concurrent_conversations(concurrency, serial, monkeypatch):
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    async def scenario():
+        with SimEndpoint(service_slots=1 if serial else None, first_token_delay=.02, chunk_delay=.02) as endpoint:
+            return await run_suite(configuration(checks=['sessions'], concurrency=concurrency,
+                targets=[{'name': 'local', 'url': endpoint.url, 'model': 'fake-model'}],
+                sessions={'sessions': 2, 'concurrency': concurrency, 'modes': ['live']}))
+
+    report = run_virtual(monkeypatch, scenario())
     result = next(c for c in report.checks if c.id == 'sessions')
     assert result.status == ('pass' if concurrency == 2 and not serial else 'inconclusive'), result
 
@@ -366,35 +376,38 @@ def test_single_chunk_packs_and_sessions_have_repeatable_evidence(monkeypatch, s
 
 
 @pytest.mark.parametrize('levels,expected', [([1], 'pass'), ([1, 2], 'inconclusive')])
-async def test_complete_logprob_pass_needs_depth_and_serial_scope(monkeypatch, levels, expected):
-    import httpx
-    import re
-    from tests.test_workload_reliability import MemoryEndpoint
-    class TokenEndpoint(MemoryEndpoint):
-        async def handle(self, request):
-            response = await super().handle(request)
-            # Warm-up requests may stream; only complete responses carry JSON logprobs.
-            if response.headers.get("content-type") != "application/json":
-                return response
-            data = response.json()
-            choice = data['choices'][0]
-            output = choice['message']['content']
-            choice['logprobs'] = {'content': [
-                {'token': piece, 'bytes': list(piece.encode()), 'logprob': -.1, 'top_logprobs': []}
-                for piece in re.findall(r'\S+\s*', output)]}
-            return httpx.Response(200, json=data)
-    endpoint = TokenEndpoint(monkeypatch)
-    report = await run_suite(configuration(checks=['consistency'], targets=[{'name': 'local', 'url': endpoint.url, 'model': 'fake-model'}],
-        consistency={'levels': levels, 'shapes': ['short'], 'repetitions': 3,
-                     'logprobs': {'response_mode': 'complete', 'top_logprobs': 0, 'strict': True, 'tolerance': 0}}))
-    result = next(c for c in report.checks if c.id == 'consistency')
-    assert result.status == expected, result
-    assert result.metrics['logprobs']['conditions'][0]['compared_positions'] >= 64
-    assert result.metrics['logprobs']['conditions'][0]['coverage_complete']
-    if 2 in levels:
-        loaded = result.metrics['logprobs']['conditions'][1]
-        assert not loaded['qualified_samples'] and not loaded['coverage_complete']
-        assert 'server-side concurrency needs streamed output timing' in result.summary.lower()
+def test_complete_logprob_pass_needs_depth_and_serial_scope(monkeypatch, levels, expected):
+    async def virtual_body():
+        import httpx
+        import re
+        from tests.test_workload_reliability import MemoryEndpoint
+        class TokenEndpoint(MemoryEndpoint):
+            async def handle(self, request):
+                response = await super().handle(request)
+                # Warm-up requests may stream; only complete responses carry JSON logprobs.
+                if response.headers.get("content-type") != "application/json":
+                    return response
+                data = response.json()
+                choice = data['choices'][0]
+                output = choice['message']['content']
+                choice['logprobs'] = {'content': [
+                    {'token': piece, 'bytes': list(piece.encode()), 'logprob': -.1, 'top_logprobs': []}
+                    for piece in re.findall(r'\S+\s*', output)]}
+                return httpx.Response(200, json=data)
+        endpoint = TokenEndpoint(monkeypatch)
+        report = await run_suite(configuration(checks=['consistency'], targets=[{'name': 'local', 'url': endpoint.url, 'model': 'fake-model'}],
+            consistency={'levels': levels, 'shapes': ['short'], 'repetitions': 3,
+                         'logprobs': {'response_mode': 'complete', 'top_logprobs': 0, 'strict': True, 'tolerance': 0}}))
+        result = next(c for c in report.checks if c.id == 'consistency')
+        assert result.status == expected, result
+        assert result.metrics['logprobs']['conditions'][0]['compared_positions'] >= 64
+        assert result.metrics['logprobs']['conditions'][0]['coverage_complete']
+        if 2 in levels:
+            loaded = result.metrics['logprobs']['conditions'][1]
+            assert not loaded['qualified_samples'] and not loaded['coverage_complete']
+            assert 'server-side concurrency needs streamed output timing' in result.summary.lower()
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 

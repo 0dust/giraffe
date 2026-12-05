@@ -196,15 +196,26 @@ const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   schedulePoll=()=>{};renderRuns=()=>{};location.hash='#runs';
-  const paths=[];api=async path=>{paths.push(path);
-    if(path==='/api/runs')return {runs:[{id:'live',state:'running'}],active_run_id:'live'};
-    if(path==='/api/storage')return {};
+  const paths=[],webRun={id:'live',state:'running'},cliRun={id:'cli',state:'running',activity:'suspended'};
+  let cliStarted=false,unlistedDirectory=false;
+  api=async path=>{paths.push(path);
+    if(path==='/api/runs')return {runs:cliStarted?[webRun,cliRun]:[webRun],
+      active_run_id:'live',disk_active_id:cliStarted?'cli':null};
+    if(path==='/api/storage')return {runs:[webRun,...(cliStarted?[cliRun]:[]),...(unlistedDirectory?[{id:'unlisted'}]:[])]};
     if(path.includes('/events?'))return {seq:3,state:'running',events:[],records:[],checks:[]};
     throw Error('Unexpected request '+path);
   };
   await pollRuns(state.routeVersion);assert.equal(state.active,'live');
   paths.length=0;await pollRuns(state.routeVersion);
   assert.deepEqual([...paths].sort(),['/api/runs/live/events?after=0','/api/storage']);
+  // Storage can see an unlisted folder. Reading history once is enough for that folder.
+  unlistedDirectory=true;
+  paths.length=0;await pollRuns(state.routeVersion);assert.equal(paths.filter(p=>p==='/api/runs').length,1);
+  paths.length=0;await pollRuns(state.routeVersion);assert.ok(!paths.includes('/api/runs'));
+  // The CLI starts while the same web run is still active and History stays open.
+  cliStarted=true;paths.length=0;await pollRuns(state.routeVersion);
+  assert.equal(state.diskActive,'cli');assert.equal(state.runs.find(row=>row.id==='cli').activity,'suspended');
+  assert.equal(paths.filter(p=>p==='/api/storage').length,1);
 })()
 `);
 """)

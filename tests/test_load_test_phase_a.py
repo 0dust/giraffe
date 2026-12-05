@@ -28,6 +28,8 @@ from giraffe.models import (
 )
 from giraffe.planning import request_plan
 from giraffe.runner import _Run, _checks
+from tests.clock_helpers import seam_time
+from tests.test_concurrent_load import run_load_virtual
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -411,100 +413,112 @@ class Client:
         return r
 
 
-async def test_sustained_individual_replenishment_and_not_sample_count():
-    c = config()
-    c.load_test.patterns.concurrent.levels = [2]
-    c.load_test.schedule.duration_seconds = 0.06
-    run, client = _Run(c, None, None), Client((0.003, 0.035))
-    obs = await execute(run, c.targets[0], client)
-    assert len(client.started) > 3
-    assert (
-        client.started[2] < client.started[1] + 0.035
-    )  # One completion refills without slow peer.
-    assert obs["points"][0]["delivered_window_seconds"] >= 0.059
-    assert not obs["points"][0]["cut_short"]
-    sending, drain = run.observations["local"]["schedule_transitions"]
-    assert sending["intended_concurrency"] == 2
-    assert sending["start_ms"] == obs["points"][0]["sending_start_ms"]
-    assert sending["end_ms"] == obs["points"][0]["sending_end_ms"]
-    assert drain["start_ms"] == sending["end_ms"]
-    assert drain["intended_concurrency"] == 0
-    assert drain["end_ms"] >= drain["start_ms"]
-    assert run.slots.qsize() == run.slots.maxsize
-    assert (
-        _checks(run, c.targets[0])[
-            list(
-                k for k in __import__("giraffe.models", fromlist=["CORE_CHECKS"]).CORE_CHECKS
-            ).index("load")
-        ].id
-        == "load"
-    )
+def test_sustained_individual_replenishment_and_not_sample_count(monkeypatch):
+    async def virtual_body():
+        c = config()
+        c.load_test.patterns.concurrent.levels = [2]
+        c.load_test.schedule.duration_seconds = 0.06
+        run, client = _Run(c, None, None), Client((0.003, 0.035))
+        obs = await execute(run, c.targets[0], client)
+        assert len(client.started) > 3
+        assert (
+            client.started[2] < client.started[1] + 0.035
+        )  # One completion refills without slow peer.
+        assert obs["points"][0]["delivered_window_seconds"] >= 0.059
+        assert not obs["points"][0]["cut_short"]
+        sending, drain = run.observations["local"]["schedule_transitions"]
+        assert sending["intended_concurrency"] == 2
+        assert sending["start_ms"] == obs["points"][0]["sending_start_ms"]
+        assert sending["end_ms"] == obs["points"][0]["sending_end_ms"]
+        assert drain["start_ms"] == sending["end_ms"]
+        assert drain["intended_concurrency"] == 0
+        assert drain["end_ms"] >= drain["start_ms"]
+        assert run.slots.qsize() == run.slots.maxsize
+        assert (
+            _checks(run, c.targets[0])[
+                list(
+                    k for k in __import__("giraffe.models", fromlist=["CORE_CHECKS"]).CORE_CHECKS
+                ).index("load")
+            ].id
+            == "load"
+        )
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_active_requests_finish_after_sending_stops_and_points_stay_sequential():
-    c = config()
-    c.load_test.schedule.duration_seconds = 0.015
-    c.load_test.patterns.concurrent.levels = [1, 2]
-    run, client = _Run(c, None, None), Client((0.2,))
-    obs = await execute(run, c.targets[0], client)
-    assert len(client.started) == 3
-    for p in obs["points"]:
-        assert sum(g["cancelled"] for g in p["groups"]) == 0
-        assert sum(g["completed"] for g in p["groups"]) == p["level"]
-        assert p["drain_seconds"] >= 0.15
-    a, b = obs["points"]
-    assert (
-        max(r.completed_ms for r in run.records if r.load_point.get("point_id") == a["id"])
-        <= b["sending_start_ms"]
-    )
-    assert run.slots.qsize() == run.slots.maxsize
+def test_active_requests_finish_after_sending_stops_and_points_stay_sequential(monkeypatch):
+    async def virtual_body():
+        c = config()
+        c.load_test.schedule.duration_seconds = 0.015
+        c.load_test.patterns.concurrent.levels = [1, 2]
+        run, client = _Run(c, None, None), Client((0.2,))
+        obs = await execute(run, c.targets[0], client)
+        assert len(client.started) == 3
+        for p in obs["points"]:
+            assert sum(g["cancelled"] for g in p["groups"]) == 0
+            assert sum(g["completed"] for g in p["groups"]) == p["level"]
+            assert p["drain_seconds"] >= 0.15
+        a, b = obs["points"]
+        assert (
+            max(r.completed_ms for r in run.records if r.load_point.get("point_id") == a["id"])
+            <= b["sending_start_ms"]
+        )
+        assert run.slots.qsize() == run.slots.maxsize
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_arrival_local_drops_not_sent_not_endpoint_errors_and_group_mix():
-    c = config()
-    p = c.load_test.patterns
-    p.concurrent.enabled = False
-    p.bursts.enabled = True
-    p.bursts.size = 8
-    p.bursts.first_seconds = 0
-    p.bursts.gap_seconds = 1
-    c.concurrency = 2
-    c.load_test.schedule.duration_seconds = 0.02
-    c.load_test.workloads.combinations.enabled = False
-    w = c.load_test.workloads.mixed
-    w.enabled = True
-    w.selected = ["short_short", "long_long"]
-    run, client = _Run(c, None, None), Client((0.05,))
-    obs = await execute(run, c.targets[0], client)
-    point = obs["points"][0]
-    assert len(point["groups"]) == 2
-    assert sum(g["scheduled"] for g in point["groups"]) == 8
-    assert sum(g["local_drops"] for g in point["groups"]) == 6
-    assert sum(g["failed"] for g in point["groups"]) == 0
-    assert all(g["error_percent"] in {0, None} for g in point["groups"])
-    assert all(
-        r.dispatch_lag_ms is not None and r.arrival_elapsed_ms >= r.elapsed_ms
-        for r in run.records
-        if r.load_point.get("point_id")
-    )
-    assert all(r.check_ids == ["load"] for r in run.records)
-    assert run.slots.qsize() == run.slots.maxsize
+def test_arrival_local_drops_not_sent_not_endpoint_errors_and_group_mix(monkeypatch):
+    async def virtual_body():
+        c = config()
+        p = c.load_test.patterns
+        p.concurrent.enabled = False
+        p.bursts.enabled = True
+        p.bursts.size = 8
+        p.bursts.first_seconds = 0
+        p.bursts.gap_seconds = 1
+        c.concurrency = 2
+        c.load_test.schedule.duration_seconds = 0.02
+        c.load_test.workloads.combinations.enabled = False
+        w = c.load_test.workloads.mixed
+        w.enabled = True
+        w.selected = ["short_short", "long_long"]
+        run, client = _Run(c, None, None), Client((0.05,))
+        obs = await execute(run, c.targets[0], client)
+        point = obs["points"][0]
+        assert len(point["groups"]) == 2
+        assert sum(g["scheduled"] for g in point["groups"]) == 8
+        assert sum(g["local_drops"] for g in point["groups"]) == 6
+        assert sum(g["failed"] for g in point["groups"]) == 0
+        assert all(g["error_percent"] in {0, None} for g in point["groups"])
+        assert all(
+            r.dispatch_lag_ms is not None and r.arrival_elapsed_ms >= r.elapsed_ms
+            for r in run.records
+            if r.load_point.get("point_id")
+        )
+        assert all(r.check_ids == ["load"] for r in run.records)
+        assert run.slots.qsize() == run.slots.maxsize
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_interference_trigger_missing_is_inconclusive_and_two_full_windows():
-    c = config()
-    w = c.load_test.workloads
-    w.combinations.enabled = False
-    w.interference.enabled = True
-    c.load_test.patterns.concurrent.levels = [2]
-    c.load_test.schedule.duration_seconds = 0.03
-    run, client = _Run(c, None, None), Client(trigger=False)
-    obs = await execute(run, c.targets[0], client)
-    point = obs["points"][0]
-    assert [w["phase"] for w in point["measurement_windows"]] == ["baseline", "probe"]
-    assert all(w["delivered_window_seconds"] >= 0.029 for w in point["measurement_windows"])
-    assert point["interference"]["triggered"] == 0
-    assert point["status"] == "inconclusive"
+def test_interference_trigger_missing_is_inconclusive_and_two_full_windows(monkeypatch):
+    async def virtual_body():
+        c = config()
+        w = c.load_test.workloads
+        w.combinations.enabled = False
+        w.interference.enabled = True
+        c.load_test.patterns.concurrent.levels = [2]
+        c.load_test.schedule.duration_seconds = 0.03
+        run, client = _Run(c, None, None), Client(trigger=False)
+        obs = await execute(run, c.targets[0], client)
+        point = obs["points"][0]
+        assert [w["phase"] for w in point["measurement_windows"]] == ["baseline", "probe"]
+        assert all(w["delivered_window_seconds"] >= 0.029 for w in point["measurement_windows"])
+        assert point["interference"]["triggered"] == 0
+        assert point["status"] == "inconclusive"
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def record(**updates):
@@ -728,15 +742,18 @@ def test_stress_long_long_and_ceil_coverage():
     assert score_group(c.load_test, p, g, [r])["status"] == "pass"
 
 
-async def test_html_report_data_and_measure_only_has_no_accepted_capacity():
-    c = config()
-    c.load_test.schedule.duration_seconds = 0.02
-    c.load_test.pass_criteria.max_first_answer_ms = None
-    c.load_test.pass_criteria.max_completion_ms = None
-    run, client = _Run(c, None, None), Client()
-    await execute(run, c.targets[0], client)
-    check = result(run, c.targets[0])
-    assert check.id == "load" and not check.metrics["highest_accepted"]
+def test_html_report_data_and_measure_only_has_no_accepted_capacity(monkeypatch):
+    async def virtual_body():
+        c = config()
+        c.load_test.schedule.duration_seconds = 0.02
+        c.load_test.pass_criteria.max_first_answer_ms = None
+        c.load_test.pass_criteria.max_completion_ms = None
+        run, client = _Run(c, None, None), Client()
+        await execute(run, c.targets[0], client)
+        check = result(run, c.targets[0])
+        assert check.id == "load" and not check.metrics["highest_accepted"]
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_virtual_clock_run_suite_uses_unified_load_and_preserves_accounting(monkeypatch):
@@ -792,7 +809,7 @@ def test_virtual_clock_budgets_truncate_and_cancel_without_endpoint_failure(monk
     run_virtual(monkeypatch, scenario())
 
 
-async def test_stream_interference_trigger_and_matching_compare_completion_times():
+async def test_stream_interference_trigger_and_matching_compare_completion_times(monkeypatch):
     c = config()
     c.load_test.workloads.combinations.enabled = False
     c.load_test.workloads.interference.enabled = True
@@ -896,33 +913,36 @@ def test_client_delay_qualification_uses_real_timing_health():
     assert score_group(c.load_test, p, g, [r])["reason_code"] == "client_delay"
 
 
-async def test_saved_questions_and_scoring_are_used_without_silent_prompt_replacement():
-    v = values()
-    v.update(
-        request_source="request_pack",
-        request_pack={
-            "version": 1,
-            "cases": [
-                {
-                    "fixture_id": "mine",
-                    "messages": [{"role": "user", "content": "My original saved question"}],
-                    "scorer": "exact",
-                    "expected": "K7P4",
-                    "max_tokens": 24,
-                }
-            ],
-        },
-    )
-    c = RunConfig.model_validate(v)
-    c.load_test.schedule.duration_seconds = 0.02
-    run, client = _Run(c, None, None), Client()
-    observation = await execute(run, c.targets[0], client)
-    assert client.specs and all(
-        s.messages[0]["content"] == "My original saved question" for s in client.specs
-    )
-    assert all(s.max_tokens == 24 and s.scorer == "exact" for s in client.specs)
-    assert observation["workload_source"] == "request_pack" and not observation["calibrations"]
-    assert "load_calibration" not in [r["id"] for r in request_plan(c)["rows"]]
+def test_saved_questions_and_scoring_are_used_without_silent_prompt_replacement(monkeypatch):
+    async def virtual_body():
+        v = values()
+        v.update(
+            request_source="request_pack",
+            request_pack={
+                "version": 1,
+                "cases": [
+                    {
+                        "fixture_id": "mine",
+                        "messages": [{"role": "user", "content": "My original saved question"}],
+                        "scorer": "exact",
+                        "expected": "K7P4",
+                        "max_tokens": 24,
+                    }
+                ],
+            },
+        )
+        c = RunConfig.model_validate(v)
+        c.load_test.schedule.duration_seconds = 0.02
+        run, client = _Run(c, None, None), Client()
+        observation = await execute(run, c.targets[0], client)
+        assert client.specs and all(
+            s.messages[0]["content"] == "My original saved question" for s in client.specs
+        )
+        assert all(s.max_tokens == 24 and s.scorer == "exact" for s in client.specs)
+        assert observation["workload_source"] == "request_pack" and not observation["calibrations"]
+        assert "load_calibration" not in [r["id"] for r in request_plan(c)["rows"]]
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_all_shapes_mixed_and_stress_expand_as_separate_workloads():
@@ -966,18 +986,21 @@ def test_accepted_timeout_can_exceed_response_limit_even_when_errors_allowed():
     assert score_group(c.load_test, p, g, [r])["reason_code"] == "timing"
 
 
-async def test_active_request_finishes_inside_allowance_without_cancellation():
-    c = config()
-    c.load_test.schedule.duration_seconds = 0.01
-    run, client = _Run(c, None, None), Client((0.015,))
-    obs = await execute(run, c.targets[0], client)
-    group = obs["points"][0]["groups"][0]
-    assert group["completed_during_finish"] == 1
-    assert group["cancelled"] == 0
-    assert group["throughput_window_seconds"] > 0.01
-    assert group["completed_requests_per_second"] == pytest.approx(
-        1 / group["throughput_window_seconds"]
-    )
+def test_active_request_finishes_inside_allowance_without_cancellation(monkeypatch):
+    async def virtual_body():
+        c = config()
+        c.load_test.schedule.duration_seconds = 0.01
+        run, client = _Run(c, None, None), Client((0.015,))
+        obs = await execute(run, c.targets[0], client)
+        group = obs["points"][0]["groups"][0]
+        assert group["completed_during_finish"] == 1
+        assert group["cancelled"] == 0
+        assert group["throughput_window_seconds"] > 0.01
+        assert group["completed_requests_per_second"] == pytest.approx(
+            1 / group["throughput_window_seconds"]
+        )
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_defaults_follow_mock_except_the_smaller_default_schedule():
@@ -1008,46 +1031,58 @@ def test_explicit_parallel_endpoint_concurrency_must_fit_shared_run_ceiling():
     assert "concurrency" in configuration_errors(exc.value.errors(), v)[0]["fields"]
 
 
-async def test_repeated_cancellation_preserves_partial_window_records_and_slots():
-    class SlowCleanup(Client):
-        async def execute(self, spec, first_output_event=None):
-            try:
-                return await super().execute(spec, first_output_event)
-            except asyncio.CancelledError:
-                await asyncio.sleep(0.01)
-                raise
+def test_repeated_cancellation_preserves_partial_window_records_and_slots(monkeypatch):
+    async def virtual_body():
+        class SlowCleanup(Client):
+            async def execute(self, spec, first_output_event=None):
+                try:
+                    return await super().execute(spec, first_output_event)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.01)
+                    raise
 
-    c = config()
-    c.load_test.schedule.duration_seconds = 0.1
-    run, client = _Run(c, None, None), SlowCleanup((0.2,))
-    task = asyncio.create_task(execute(run, c.targets[0], client))
-    await asyncio.sleep(0.006)
-    task.cancel()
-    await asyncio.sleep(0.001)
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
-    check = result(run, c.targets[0])
-    point = check.metrics["points"][0]
-    assert point["cancelled"] == 1
-    assert point["delivered_window_seconds"] > 0
-    assert point["cut_short"] and point["status"] == "inconclusive"
-    sending, drain = run.observations["local"]["schedule_transitions"]
-    assert sending["end_ms"] == point["sending_end_ms"]
-    assert drain["start_ms"] == sending["end_ms"]
-    assert drain["end_ms"] >= drain["start_ms"]
-    assert drain["intended_concurrency"] == 0
-    assert run.slots.qsize() == run.slots.maxsize
+        c = config()
+        c.load_test.schedule.duration_seconds = 0.1
+        run, client = _Run(c, None, None), SlowCleanup((0.2,))
+        task = asyncio.create_task(execute(run, c.targets[0], client))
+        await asyncio.sleep(0.006)
+        task.cancel()
+        await asyncio.sleep(0.001)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        check = result(run, c.targets[0])
+        point = check.metrics["points"][0]
+        assert point["cancelled"] == 1
+        assert point["delivered_window_seconds"] > 0
+        assert point["cut_short"] and point["status"] == "inconclusive"
+        sending, drain = run.observations["local"]["schedule_transitions"]
+        assert sending["end_ms"] == point["sending_end_ms"]
+        assert drain["start_ms"] == sending["end_ms"]
+        assert drain["end_ms"] >= drain["start_ms"]
+        assert drain["intended_concurrency"] == 0
+        assert run.slots.qsize() == run.slots.maxsize
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 # Fake inference clients in this module use the matching local tokenizer.
 
 
 @pytest.mark.parametrize("minimum,extended", [(5, True), (3, False)])
-async def test_concurrent_window_extends_until_minimum_requests_start(minimum, extended, tmp_path, capsys):
+def test_concurrent_window_extends_until_minimum_requests_start(minimum, extended, tmp_path, capsys, monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    monkeypatch.setattr("tests.test_load_test_phase_a.time", seam_time())
     c = config()
     c.load_test.pass_criteria.min_valid_responses = minimum
-    run, client = _Run(c, None, None), Client((0.3,))
-    obs = await execute(run, c.targets[0], client)
+    client = Client((0.3,))
+
+    async def scenario():
+        # The run deadline starts on the virtual clock, not before the loop.
+        run = _Run(c, None, None)
+        return run, await execute(run, c.targets[0], client)
+
+    run, obs = run_virtual(monkeypatch, scenario())
     point, = obs["points"]
     assert len(client.started) == (5 if extended else 4)
     assert point["status"] == "pass"
@@ -1078,12 +1113,21 @@ async def test_concurrent_window_extends_until_minimum_requests_start(minimum, e
         assert "window_extension" not in point
 
 
-async def test_concurrent_extension_respects_maximum_duration():
+def test_concurrent_extension_respects_maximum_duration(monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    monkeypatch.setattr("tests.test_load_test_phase_a.time", seam_time())
     c = config()
     c.max_duration_seconds = 1.1
     c.load_test.pass_criteria.min_valid_responses = 5
-    run, client = _Run(c, None, None), Client((0.3,))
-    obs = await execute(run, c.targets[0], client)
+    client = Client((0.3,))
+
+    async def scenario():
+        # The run deadline starts on the virtual clock, not before the loop.
+        run = _Run(c, None, None)
+        return run, await execute(run, c.targets[0], client)
+
+    run, obs = run_virtual(monkeypatch, scenario())
     point, = obs["points"]
     assert len(client.started) == 4
     assert point["status"] == "inconclusive"
@@ -1093,103 +1137,115 @@ async def test_concurrent_extension_respects_maximum_duration():
 
 
 @pytest.mark.parametrize("phase", [None, "baseline", "control", "probe"])
-async def test_mixed_and_interference_windows_never_extend(phase, monkeypatch):
-    from giraffe import load_test
-    from giraffe.models import RequestSpec
+def test_mixed_and_interference_windows_never_extend(phase, monkeypatch):
+    async def virtual_body():
+        from giraffe import load_test
+        from giraffe.models import RequestSpec
 
-    c = config()
-    c.load_test.schedule.duration_seconds = .05
-    c.load_test.pass_criteria.min_valid_responses = 5
-    run, client = _Run(c, None, None), Client((.03,))
-    point, = load_points(c.load_test)
-    point.update(type="interference" if phase else "mixed", level=2 if phase else 1, budget_start=0)
+        c = config()
+        c.load_test.schedule.duration_seconds = .05
+        c.load_test.pass_criteria.min_valid_responses = 5
+        run, client = _Run(c, None, None), Client((.03,))
+        point, = load_points(c.load_test)
+        point.update(type="interference" if phase else "mixed", level=2 if phase else 1, budget_start=0)
 
-    def build(*args, **kwargs):
-        return RequestSpec(fixture_id="short", scenario=point["id"] + ("." + phase if phase else ""),
-                           check_ids=["load"], messages=[{"role": "user", "content": "x"}],
-                           max_tokens=32, load_point=dict(point))
+        def build(*args, **kwargs):
+            return RequestSpec(fixture_id="short", scenario=point["id"] + ("." + phase if phase else ""),
+                               check_ids=["load"], messages=[{"role": "user", "content": "x"}],
+                               max_tokens=32, load_point=dict(point))
 
-    monkeypatch.setattr(load_test, "build_spec", build)
-    await load_test.concurrent_window(run, c.targets[0], client, c.load_test, point, {}, phase=phase)
-    assert "window_extension" not in point
-    assert point["delivered_window_seconds"] == pytest.approx(.05)
+        monkeypatch.setattr(load_test, "build_spec", build)
+        await load_test.concurrent_window(run, c.targets[0], client, c.load_test, point, {}, phase=phase)
+        assert "window_extension" not in point
+        assert point["delivered_window_seconds"] == pytest.approx(.05)
 
-
-async def test_extension_counts_failed_dispatches_without_claiming_valid_samples():
-    c = config()
-    c.load_test.schedule.duration_seconds = .05
-    c.load_test.pass_criteria.min_valid_responses = 5
-    c.load_test.pass_criteria.max_error_percent = 100
-
-    class FailingClient(Client):
-        async def execute(self, *args, **kwargs):
-            record = await super().execute(*args, **kwargs)
-            record.status, record.valid = "failed", False
-            return record
-
-    run, client = _Run(c, None, None), FailingClient((.03,))
-    obs = await execute(run, c.targets[0], client)
-    point, = obs["points"]
-    assert len(client.started) == 5
-    assert point["valid"] == 0
-    assert point["status"] == "inconclusive"
-    assert point["window_extension"]["sending_seconds"] > .05
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_extension_refreshes_slot_admission_deadline():
-    c = config()
-    c.load_test.schedule.duration_seconds = .05
-    c.load_test.pass_criteria.min_valid_responses = 2
-    run, client = _Run(c, None, None), Client((.03,))
-    await run.slots.get()
+def test_extension_counts_failed_dispatches_without_claiming_valid_samples(monkeypatch):
+    async def virtual_body():
+        c = config()
+        c.load_test.schedule.duration_seconds = .05
+        c.load_test.pass_criteria.min_valid_responses = 5
+        c.load_test.pass_criteria.max_error_percent = 100
 
-    async def release():
-        await asyncio.sleep(.08)
-        run.release_slot()
+        class FailingClient(Client):
+            async def execute(self, *args, **kwargs):
+                record = await super().execute(*args, **kwargs)
+                record.status, record.valid = "failed", False
+                return record
 
-    release_task = asyncio.create_task(release())
-    obs = await execute(run, c.targets[0], client)
-    await release_task
-    point, = obs["points"]
-    assert len(client.started) == 2
-    assert point["window_extension"]["sending_seconds"] >= .1
-    assert point["status"] == "pass"
+        run, client = _Run(c, None, None), FailingClient((.03,))
+        obs = await execute(run, c.targets[0], client)
+        point, = obs["points"]
+        assert len(client.started) == 5
+        assert point["valid"] == 0
+        assert point["status"] == "inconclusive"
+        assert point["window_extension"]["sending_seconds"] > .05
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+def test_extension_refreshes_slot_admission_deadline(monkeypatch):
+    async def virtual_body():
+        c = config()
+        c.load_test.schedule.duration_seconds = .05
+        c.load_test.pass_criteria.min_valid_responses = 2
+        run, client = _Run(c, None, None), Client((.03,))
+        await run.slots.get()
+
+        async def release():
+            await asyncio.sleep(.08)
+            run.release_slot()
+
+        release_task = asyncio.create_task(release())
+        obs = await execute(run, c.targets[0], client)
+        await release_task
+        point, = obs["points"]
+        assert len(client.started) == 2
+        assert point["window_extension"]["sending_seconds"] >= .1
+        assert point["status"] == "pass"
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize("stop", ["budget", "user", "point_allowance"])
-async def test_extension_honors_existing_stops(stop, monkeypatch):
-    from giraffe import load_test
+def test_extension_honors_existing_stops(stop, monkeypatch):
+    async def virtual_body():
+        from giraffe import load_test
 
-    c = config()
-    c.load_test.schedule.duration_seconds = .05
-    c.load_test.pass_criteria.min_valid_responses = 5
-    if stop == "budget":
-        c.max_requests = 3
-    run = _Run(c, None, None)
+        c = config()
+        c.load_test.schedule.duration_seconds = .05
+        c.load_test.pass_criteria.min_valid_responses = 5
+        if stop == "budget":
+            c.max_requests = 3
+        run = _Run(c, None, None)
 
-    class StoppingClient(Client):
-        async def execute(self, *args, **kwargs):
-            record = await super().execute(*args, **kwargs)
-            if stop == "user" and len(self.started) == 3:
-                run.stop.set()
-            return record
+        class StoppingClient(Client):
+            async def execute(self, *args, **kwargs):
+                record = await super().execute(*args, **kwargs)
+                if stop == "user" and len(self.started) == 3:
+                    run.stop.set()
+                return record
 
-    if stop == "point_allowance":
-        original = load_test.concurrent_window
+        if stop == "point_allowance":
+            original = load_test.concurrent_window
 
-        async def limited(*args, **kwargs):
-            args[4]["request_allowance"] = 3
-            return await original(*args, **kwargs)
+            async def limited(*args, **kwargs):
+                args[4]["request_allowance"] = 3
+                return await original(*args, **kwargs)
 
-        monkeypatch.setattr(load_test, "concurrent_window", limited)
-    client = StoppingClient((.03,))
-    obs = await execute(run, c.targets[0], client)
-    point, = obs["points"]
-    assert len(client.started) == 3
-    assert point["status"] == "inconclusive"
-    assert point["cut_short"]
-    assert point["window_extension"]["sending_seconds"] > .05
-    assert f"It stopped early: {point['window_reason']}." in point["reason"]
+            monkeypatch.setattr(load_test, "concurrent_window", limited)
+        client = StoppingClient((.03,))
+        obs = await execute(run, c.targets[0], client)
+        point, = obs["points"]
+        assert len(client.started) == 3
+        assert point["status"] == "inconclusive"
+        assert point["cut_short"]
+        assert point["window_extension"]["sending_seconds"] > .05
+        assert f"It stopped early: {point['window_reason']}." in point["reason"]
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 @pytest.mark.parametrize("field,code", [("blocked", "context_exceeded"),

@@ -125,11 +125,15 @@ _FORMER_CHECK_NAMES = {
 }
 
 
-def _display_performance_names(value):
+def _display_performance_names(value, report):
     """Refresh generated names in a display payload without changing saved data."""
     from .conditions import condition_for
     from .models import CHECK_NAMES
 
+    from .pack_results import SERIAL_PASS
+
+    repeat_labels = {check.target: pack.get("repeat_label") for check in report.checks
+                     if check.id == "correctness" and isinstance(pack := check.metrics.get("request_pack"), dict)}
     for target in value.get("targets", []):
         renamed = {}
         for cohort in target.get("cohorts", []):
@@ -139,7 +143,11 @@ def _display_performance_names(value):
             current = CHECK_NAMES[check]
             names = (current, *_FORMER_CHECK_NAMES.get(check, ()))
             display = label
-            if all(scenario == check for scenario in scenarios):
+            if scenarios == ["pack_control"] and label in ("Quiet baseline", f"{current} · Quiet baseline"):
+                display = label.removesuffix("Quiet baseline") + SERIAL_PASS
+            elif scenarios == ["pack_loaded"] and label in ("Your questions under load", f"{current} · Your questions under load"):
+                display = label.removesuffix("Your questions under load") + (repeat_labels.get(target.get("target")) or "Repeat requests")
+            elif all(scenario == check for scenario in scenarios):
                 default = condition_for(check, {})["label"]
                 if label in (*names, default, *(name + " · " + default for name in names)):
                     display = current + (" · Recovery check" if check == "recovery" else "")
@@ -917,7 +925,7 @@ def build_performance(report, *, target=None, window=None):
             records = sorted((r for r in report.requests if r.target == entry["target"] and r.identity is None),
                              key=lambda r: (r.dispatch_ms is None, r.dispatch_ms or 0, r.started_at, r.id))
             entry["request_series"] = _request_series(records)
-        return _display_performance_names(stored)
+        return _display_performance_names(stored, report)
     requested_window = window
     config_targets = report.manifest.get("config", {}).get("targets", [])
     names = list(dict.fromkeys([t["name"] for t in config_targets if t.get("name")] + [r.target for r in report.requests]))
@@ -1023,7 +1031,7 @@ def build_performance(report, *, target=None, window=None):
             scope_note="Headlines use one comparable workload across its recorded load stages; shapes, sources and control/probe roles remain separate. Every request remains in the dispatch-ordered series; observed throughput does not establish capacity."))
     return _display_performance_names(dict(performance_schema=PERFORMANCE_SCHEMA, timing_schema=1,
                 percentile_convention=PERCENTILES, default_target=names[0] if names else None,
-                selected_target=selected, available_targets=available, targets=targets))
+                selected_target=selected, available_targets=available, targets=targets), report)
 
 
 def refresh_performance(report, *, force=False):

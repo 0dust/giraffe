@@ -102,6 +102,13 @@ def auto_cleanup_flags(command: argparse.ArgumentParser) -> None:
                          help="After each run, delete oldest eligible runs to reach SIZE (default: off)")
 
 
+def _baseline_argument(command, *, required=False):
+    reference = command.add_mutually_exclusive_group(required=required)
+    reference.add_argument("--baseline", metavar="NAME_OR_PATH",
+                           help="Named baseline, reference run folder, or report JSON file")
+    reference.add_argument("--baseline-name", metavar="NAME", help="Always select by name, even if a path matches")
+
+
 def parser() -> argparse.ArgumentParser:
     app = ArgumentParser(
         prog="giraffe", description="Run a bounded, built-in health suite against your LLM endpoint."
@@ -245,7 +252,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
-        run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx"], help="Metrics format used by the statistics endpoint")
+        run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
         run.add_argument("--tool-calling", action="store_true", default=None, help="Include tool-calling capability checks")
         run.add_argument("--metrics", action="store_true", default=None, help="Include GPU metrics observations")
         run.add_argument("--nonstream", action=LegacyNonstream, nargs=0, default=None, dest="stream", help=argparse.SUPPRESS)
@@ -261,7 +268,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
                        "min-output-tokens-per-second", "max-error-rate", "min-correctness",
                        "regression-percent", "regression-rate-points"):
             run.add_argument("--" + option, type=float, help="Threshold for " + option.replace("-", " "))
-        run.add_argument("--baseline", type=Path, help="Compare to this explicitly saved report")
+        _baseline_argument(run)
         run.add_argument("--output", type=Path, help="New report directory (never overwrites a run)")
         run.add_argument("--save-config", type=Path, help="Write the normalized version-2 run configuration as JSON")
         run.add_argument("--output-format", choices=["text", "json"], default="text", help="Result format on stdout; progress is written to stderr")
@@ -276,7 +283,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--verbose", action="store_true", help="Show internal stages and memory observations")
         storage_flags(run)
         auto_cleanup_flags(run)
-        run.add_argument("--runs-dir", type=Path, help="Explicit root for automatic cleanup; output must be a direct child")
+        run.add_argument("--runs-dir", type=Path, help="Root for runs and named baselines (default: runs); automatic cleanup requires output directly inside it")
         run.add_argument("--no-html", action="store_true",
                          help="Do not save report.html next to report.json (saved by default)")
         if name == "cold-start":
@@ -284,7 +291,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         legacy = {"--concurrency", "--metrics", "--structured-output", "--tool-calling", "--nonstream"}
         common = {"help", "help_all", "config", "url", "model", "api_key_env", "simultaneous_limit",
                   "default_concurrency", "max_requests", "max_duration_seconds", "request_timeout_seconds",
-                  "max_output_tokens", "checks", "stream", "baseline", "output", "output_format", "verbose",
+                  "max_output_tokens", "checks", "stream", "baseline", "baseline_name", "output", "output_format", "verbose",
                   "quiet", "fail_on", "junit", "summary_md", "no_html", "from_run", "skip_preflight", "restart"}
         advanced = run.add_argument_group("advanced (shown with --help-all)")
         for action in list(run._actions):
@@ -310,22 +317,30 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     export.add_argument("report", type=Path)
     inspect = commands.add_parser("inspect", help="Print recorded deployment, per-user outcomes, telemetry and comparison JSON")
     inspect.add_argument("report", type=Path)
+    compare = commands.add_parser("compare", help="Compare two saved reports without sending requests")
+    compare.add_argument("report", type=Path, help="Current run folder or report JSON file")
+    _baseline_argument(compare, required=True)
+    compare.add_argument("--runs-dir", type=Path, default=Path("runs"), help="Runs directory for named baselines")
+    compare.add_argument("--output-format", choices=["text", "json"], default="text")
     baseline = commands.add_parser("baseline", help="Explicitly save a run for future comparisons")
     actions = baseline.add_subparsers(dest="action", required=True)
     save = actions.add_parser("save", help="Save a chosen report; never changes it during runs")
     save.add_argument("report", type=Path)
-    save.add_argument("destination", type=Path)
+    output = save.add_mutually_exclusive_group(required=True)
+    output.add_argument("destination", nargs="?", type=Path, help="Write a portable report JSON file")
+    output.add_argument("--name", help="Save to the named baseline store shared with the UI")
+    save.add_argument("--runs-dir", type=Path, default=Path("runs"), help="Runs directory for named baselines")
     save.add_argument("--replace", action="store_true", help="Explicitly replace an existing baseline")
     save.add_argument("--output-format", choices=["text", "json"], default="text")
     commands.metavar = "{" + ",".join(name for name in commands.choices if name not in hidden_commands) + "}"
     return app
 
 
-def load_report(path: Path) -> RunReport:
+def load_report(path: Path, *, follow_symlinks: bool = True) -> RunReport:
     source = path / "report.json" if path.is_dir() else path
     try:
         # A report file the user names may be a link; it is still never a FIFO or directory.
-        with os.fdopen(open_run_file(source, follow_symlinks=True), encoding="utf-8") as stream:
+        with os.fdopen(open_run_file(source, follow_symlinks=follow_symlinks), encoding="utf-8") as stream:
             return RunReport.model_validate_json(stream.read())
     except NotRegularFileError:
         raise ValueError(f"Not a regular report file: {source}") from None

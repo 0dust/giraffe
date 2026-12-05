@@ -120,6 +120,19 @@ const revision=state.configRevision;useRuntimeShortcut('Ollama');assert.equal(st
 state.autoModel='manual-model';state.modelDiscovery={status:'connected'};useRuntimeShortcut('vLLM');
 assert.equal(form.elements.url.value,'http://localhost:8000/v1');assert.equal(form.elements.model.value,'');
 assert.equal(state.autoModel,null);assert.equal(state.modelDiscovery,null);
+useRuntimeShortcut('llama.cpp');
+assert.equal(form.elements.url.value,'http://localhost:9931/v1');
+state.config.targets[0].metrics_profile='vllm-v1';
+useRuntimeShortcut('mlx-lm');
+assert.equal(form.elements.url.value,'http://localhost:8080/v1');
+assert.equal(state.config.targets[0].metrics_profile,'mlx-lm');
+const mlxRevision=state.configRevision;useRuntimeShortcut('mlx-lm');assert.equal(state.configRevision,mlxRevision);
+state.config.targets[0].metrics_profile='unknown';
+useRuntimeShortcut('mlx-lm');
+assert.equal(state.config.targets[0].metrics_profile,'mlx-lm');
+useRuntimeShortcut('vLLM');
+assert.equal(form.elements.url.value,'http://localhost:8000/v1');
+assert.equal(state.config.targets[0].metrics_profile,'unknown');
 state.jsonDraft='unapplied';const before=JSON.stringify(state.config);useRuntimeShortcut('SGLang');
 assert.equal(JSON.stringify(state.config),before);assert.match(nodes['#config-error'].textContent,/Apply or discard/);
 """)

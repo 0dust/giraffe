@@ -11,6 +11,7 @@ from typing import Any
 
 from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE, MAX_REQUEST_PACK_BYTES,
                      RequestPack, RequestSpec, RunConfig)
+from .pack_results import CACHE_NOTE
 
 CASE_SELECTOR_VERSION = "largest-remainder-v1"
 CONTROL_POLICY = "one-serial-request-per-case-v1"
@@ -237,7 +238,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
     if config.request_source == "request_pack" and not active:
         warnings.append("Request pack is inactive: select Answer correctness or Load test to exercise it.")
     if active:
-        warnings.append("Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.")
+        warnings.append(CACHE_NOTE)
         if any(case.scorer == "none" for case in cases.values()):
             warnings.append("Unscored cases prevent a full-pack correct-capacity claim, including cases with zero offers.")
         if any(quota is not None and planned > quota for quota in quotas.values()):

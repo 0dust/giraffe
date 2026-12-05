@@ -371,8 +371,9 @@ def test_baseline_save_json_preserves_explicit_replace_boundary(tmp_path, capsys
 
 @pytest.mark.parametrize("strict", [True, False])
 def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatch, caplog, strict):
-    from giraffe import states
+    from giraffe import states, storage
 
+    monkeypatch.setattr(storage, "process_identity", lambda pid: "new-owner-created")
     metadata = tmp_path / ".web.json"
     latency_summary = {"source": "previous run"}
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
@@ -384,6 +385,7 @@ def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatc
     async def run(config, **kwargs):
         saved = json.loads(metadata.read_text())
         assert saved["state"] == "running"
+        assert saved["owner_process_identity"] == "new-owner-created"
         assert saved["latency_summary"] == latency_summary
         return RunReport(run_id="new-run", started_at="now", finished_at="now", overall="pass",
                          manifest={"config": config.model_dump(mode="json")})
@@ -394,6 +396,7 @@ def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatc
                  "--skip-preflight", "--output", str(tmp_path)]) == 0
     saved = json.loads(metadata.read_text())
     assert saved["state"] == "completed"
+    assert saved["owner_process_identity"] == "new-owner-created"
     assert saved["run_id"] == "new-run"
     assert "Undeclared run state transition" not in caplog.text
 
@@ -669,6 +672,14 @@ def test_cli_accepts_mtplx_json_metrics_profile():
         "--metrics-profile", "mtplx",
     ]))
     assert config.targets[0].metrics_profile == "mtplx"
+
+
+def test_cli_accepts_mlx_lm_metrics_profile():
+    config = configuration(parser().parse_args([
+        "run", "--url", "http://localhost:8080/v1", "--model", "mlx-community/Qwen1.5-0.5B-Chat-4bit",
+        "--metrics-profile", "mlx-lm",
+    ]))
+    assert config.targets[0].metrics_profile == "mlx-lm"
 
 
 def test_cli_and_saved_config_accept_api_version_without_network(tmp_path, monkeypatch, capsys):

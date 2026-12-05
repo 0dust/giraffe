@@ -459,21 +459,47 @@ def point_label(point):
     shape = load_shape_label(point["shape"]) if point["shape"] else LOAD_TITLES[point["type"]]
     if point.get("interference_mode") == "short_during_long":
         shape = "Short request during an active long answer"
-    traffic = (
-        "Maintain concurrent requests"
-        if point["pattern"] == "concurrent"
-        else "Short answers alone, then with a long request"
-        if point["pattern"] == "interference"
-        else point["pattern"].capitalize()
-    )
+    return f"{shape} · {point_traffic_label(point)}"
+
+
+def point_traffic_label(point):
+    pattern = point["pattern"]
+    level = point.get("level")
+    if pattern == "concurrent":
+        traffic = "One request at a time" if point.get("level") == 1 else "Maintain concurrent requests"
+    elif pattern == "interference":
+        if type(level) is not int or level < 2:
+            level = None
+        reverse = point.get("interference_mode") == "short_during_long"
+        phase = point.get("phase")
+        if not isinstance(phase, str):
+            phase = None
+        if reverse:
+            traffic = {"baseline": "Short requests alone", "probe": "Short request during an active long answer"}.get(
+                phase, "Short requests alone, then during long answers")
+            if phase == "probe" and point.get("role") == "long_stream":
+                traffic = "Long answer with short-request probes"
+        else:
+            traffic = {"baseline": "Short answers alone", "probe": "Short answers with a long request"}.get(
+                phase, "Short answers alone, then with a long request")
+            if phase == "probe" and point.get("role") == "probe":
+                traffic = "Long-input request alongside short answers"
+        if level:
+            baseline = 1 if reverse else level - 1
+            if phase == "baseline":
+                level = baseline
+            elif phase != "probe":
+                return f"{traffic} · baseline concurrency {baseline} · probe concurrency {level}"
+    else:
+        traffic = pattern.capitalize()
     return (
-        f"{shape} · {traffic}"
-        + (" + bursts" if point["bursts"] and point["pattern"] != "bursts" else "")
+        traffic
+        + (" + bursts" if point.get("bursts") and point["pattern"] != "bursts" else "")
         + (
-            f" · concurrency {point['level']}"
-            if point["level"]
+            f" · concurrency {level}"
+            if level
             else f" · {point['rate']:g} requests/second"
-            if point["rate"]
+            if isinstance(point.get("rate"), (int, float)) and point["rate"]
             else ""
         )
     )

@@ -137,13 +137,29 @@ def test_readme_catalog_matches_available_checks():
     assert {check_id: title.strip() for title, check_id in rows} == CHECK_NAMES
 
 
-@pytest.mark.parametrize('name', ['local', 'vllm', 'llamacpp', 'lmdeploy', 'tgi', 'tensorrt-llm', 'sglang'])
+@pytest.mark.parametrize('name', ['local', 'vllm', 'llamacpp', 'lmdeploy', 'tgi', 'tensorrt-llm', 'sglang', 'mlx-lm'])
 def test_engine_examples_inherit_shared_defaults(name):
     values = yaml.safe_load((ROOT / 'examples' / f'{name}.yaml').read_text())
     assert 'checks' not in values
     config = RunConfig.model_validate(values)
     assert config.checks == list(DEFAULT_CHECKS)
     assert not request_plan(config)['warnings']
+
+
+def test_mlx_lm_example_uses_default_port_and_metrics_profile():
+    values = yaml.safe_load((ROOT / 'examples' / 'mlx-lm.yaml').read_text())
+    target = RunConfig.model_validate(values).targets[0]
+    assert target.url == 'http://127.0.0.1:8080/v1'
+    assert target.metrics_profile == 'mlx-lm'
+    assert 'examples/mlx-lm.yaml' in README
+
+
+def test_llamacpp_example_uses_default_port_and_metrics_profile():
+    values = yaml.safe_load((ROOT / 'examples' / 'llamacpp.yaml').read_text())
+    target = RunConfig.model_validate(values).targets[0]
+    assert target.url == 'http://127.0.0.1:9931/v1'
+    assert target.metrics_url == 'http://127.0.0.1:9931/metrics'
+    assert target.metrics_profile == 'llamacpp'
 
 
 def test_sglang_example_uses_default_port_and_metrics_profile():

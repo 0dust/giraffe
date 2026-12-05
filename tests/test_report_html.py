@@ -64,6 +64,21 @@ def test_written_page_records_the_exact_report_json_it_was_rendered_from(tmp_pat
     assert write_report_html(copy).status == WRITTEN and is_current(copy)
 
 
+def test_export_with_older_embedded_renderer_is_stale(tmp_path, monkeypatch):
+    from giraffe import report_export
+
+    directory = saved_run(tmp_path)
+    assert write_report_html(directory).status == WRITTEN
+    assert is_current(directory)
+    css, run_view, report_view = report_export._assets()
+    monkeypatch.setattr(report_export, "_assets", lambda: (css, run_view + "changed", report_view))
+    report_export._renderer_version.cache_clear()
+    try:
+        assert not is_current(directory)
+    finally:
+        report_export._renderer_version.cache_clear()
+
+
 def test_an_export_page_of_another_format_is_never_current(tmp_path):
     directory = saved_run(tmp_path)
     (directory / "report.html").write_text('<!doctype html><meta name="giraffe-export" content="1"><title>old</title>')

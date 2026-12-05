@@ -127,6 +127,7 @@ ENGINE_METRIC_REFERENCES = {
     "lmdeploy": "LMDeploy lmdeploy/metrics/loggers.py; runtime/version qualification required",
     "tgi": "TGI router/src/server.rs duration histograms in seconds; runtime/version qualification required",
     "tensorrt-llm": "Native /metrics iteration JSON is not a Prometheus contract; use a separate Prometheus exporter for GPU observations.",
+    "mlx-lm": "mlx_lm.server does not expose a Prometheus /metrics endpoint; use a separate host/GPU exporter for system observations.",
 }
 GPU = {
     "DCGM_FI_DEV_FB_USED": ("memory", "gauge", "MiB"),

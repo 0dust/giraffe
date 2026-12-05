@@ -18,13 +18,14 @@ import re
 import shutil
 import tempfile
 from typing import Any
+from urllib.parse import SplitResult
 
 from pydantic import ValidationError
 
 from . import states
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
-from .deployment import deployment_diff, safe_config, sanitize
+from .deployment import REDACTED, deployment_diff, safe_config, sanitize
 from .display_format import number as _format_number
 from .report_inputs import input_ref as _input_ref
 from .request_outcome import request_outcome
@@ -34,9 +35,9 @@ from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _to
 from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
                      GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
-                     is_supported_schema, CURRENT_SCHEMA)
+                     is_supported_schema, parse_target_url, CURRENT_SCHEMA)
 from .stats import median, percentile
-from .storage import (DEFAULT_LIMITS, fsync_directory, is_baseline_path, journal_intact, open_run_file,
+from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version, fsync_directory, is_baseline_path, journal_intact, open_run_file,
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
@@ -278,6 +279,41 @@ def _load_point_comparability(load_tests):
                 for row in (load_tests or {}).get("points", [])
                 if row.get("acceptance_change") == states.LOAD_ACCEPTANCE_WORK_CHANGED]
     return states.worst_baseline_comparability(verdicts)
+
+
+def _recorded_url(value: Any) -> SplitResult | None:
+    if isinstance(value, str) and REDACTED not in value:
+        try:
+            return parse_target_url(value)
+        except ValueError:
+            pass
+    return None
+
+
+def _target_url_reason(current: SplitResult | None, baseline: SplitResult | None) -> str:
+    if current is None or baseline is None:
+        if current is None and baseline is None:
+            return "Neither report recorded a usable target URL."
+        side = "current" if current is None else "baseline"
+        return f"The {side} report did not record a usable target URL."
+
+    # Only the validated API-version query can be quoted. Describe other URL
+    # components without copying arbitrary endpoint paths into the headline.
+    components = [label for label, before, after in (
+        ("scheme", baseline.scheme, current.scheme), ("host or port", baseline.netloc, current.netloc),
+        ("path", baseline.path, current.path)) if before != after]
+    if components:
+        if baseline.query != current.query:
+            components.append("query")
+        return "The target URL changed (" + ", ".join(components) + ")."
+    reason = "The target URL changed."
+    if current.query != baseline.query:
+        if not baseline.query:
+            return f"{reason} The current run added ?{current.query}."
+        if not current.query:
+            return f"{reason} The current run removed ?{baseline.query}."
+        return f"{reason} The current run changed ?{baseline.query} to ?{current.query}."
+    return reason
 
 
 def _comparison_reason_details(reasons, details, ordered_details=()):
@@ -595,7 +631,7 @@ def _timing_quality(report, target, records, metrics):
 
 
 def _valid_completion(record: RequestRecord, check: str | None) -> bool:
-    if check == "multi_user" and record.workload.get("session_id"):
+    if check == "multi_user":
         return _user_valid_completion(record)
     return request_outcome(record) == "ok"
 
@@ -642,8 +678,7 @@ def _metric_values(records: list[RequestRecord], *, check: str | None = None,
     values = {name: timing_values(name, measure) for name, measure in timing.items()}
     return {
         "valid_completion_rate": [float(success) for success in valid],
-        "error_rate": [float(_user_error(r) if check == "multi_user" and r.workload.get("session_id")
-                             else outcome in states.REQUEST_OUTCOME_ERRORS)
+        "error_rate": [float(_user_error(r) if check == "multi_user" else outcome in states.REQUEST_OUTCOME_ERRORS)
                        for r in records if (outcome := request_outcome(r)) == "ok"
                        or outcome in states.REQUEST_OUTCOME_ERRORS],
         "correctness_rate": [float(r.score) for r in records if r.score is not None],
@@ -2222,12 +2257,19 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                "target_absent", side="baseline")
         else:
             for key in ("model", "url", "route", "parent"):
-                if key not in target or key not in old_target or target[key] != old_target[key]:
-                    text = f"Target {key} differs or is unknown."
+                current, previous = target.get(key), old_target.get(key)
+                current_known, previous_known = key in target, key in old_target
+                text = f"Target {key} differs or is unknown."
+                if key == "url":
+                    current_url, previous_url = _recorded_url(current), _recorded_url(previous)
+                    current_known, previous_known = current_url is not None, previous_url is not None
+                    text = _target_url_reason(current_url, previous_url)
+                    current = current if current_known else None
+                    previous = previous if previous_known else None
+                if not (current_known and previous_known) or current != previous:
                     _comparison_reason(identity_reasons, target_details, text,
-                                       "target_unknown" if key not in target or key not in old_target else "target_differs", key,
-                                       target.get(key), old_target.get(key),
-                                       side=_missing_side(key in target, key in old_target))
+                                       "target_differs" if current_known and previous_known else "target_unknown",
+                                       key, current, previous, side=_missing_side(current_known, previous_known))
             for key in set(target.get("identity", {})) | set(old_target.get("identity", {})):
                 previous, current = old_target.get("identity", {}).get(key), target.get("identity", {}).get(key)
                 if previous != current:
@@ -2687,7 +2729,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             summary += " " + load_tests["reason"]
         if excluded:
             summary += f" {excluded} metric(s) not comparable (low samples, undefined values or uncertain attribution); see comparison details."
-        if status == "inconclusive" and set(missing_checks) - {"gateway_access", "gateway_attribution"}:
+        if (status == "inconclusive" and not identity_reasons
+                and set(missing_checks) - {"gateway_access", "gateway_attribution"}):
             summary += (f" To conclude, collect at least {minimum} measured samples per metric in both the current and baseline runs,"
                         " using the same workload and settings; rerun longer if variation remains uncertain.")
         entry = {"target": name, "status": status, "summary": summary, "reasons": verdict_reasons,
@@ -3125,10 +3168,6 @@ def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> 
         if not load.get("points"):
             rows.append(dict(load, metric="Tested load acceptance", baseline=None, current=None,
                              _evidence_id=f"comparison-load-{target_index}"))
-    if not rows:
-        rows.append(dict(metric="Comparison unavailable", status="inconclusive",
-                         _evidence_id=None,
-                         reason=" ".join(target.get("reasons", []))))
     return rows
 
 
@@ -3193,6 +3232,47 @@ def _summary_change(row: dict[str, Any]) -> str:
     return f"{_summary_signed(delta * 100 / before)}%"
 
 
+def comparison_target_for_display(target: dict) -> dict:
+    """Expand a historical URL reason when its structured evidence survived retention."""
+    old = "Target url differs or is unknown."
+    if old not in target.get("reasons", []):
+        return target
+    detail = next((item for item in target.get("reason_details", [])
+                   if item.get("key") == "url" and item.get("text") == old), None)
+    if not detail:
+        return target
+    current, baseline = (_recorded_url(detail.get(side)) for side in ("current", "baseline"))
+    if detail.get("code") == "target_differs" and (current is None or baseline is None):
+        # The recorded decision survives redaction, but the changed component may not.
+        reason = "The target URL changed."
+    else:
+        reason = _target_url_reason(current, baseline)
+    result = {**target, "reasons": [reason if text == old else text for text in target["reasons"]],
+              "reason_details": [{**item, "text": reason} if item is detail else item
+                                 for item in target["reason_details"]]}
+    if target.get("summary"):
+        result["summary"] = target["summary"].replace(old, reason)
+    return result
+
+
+def _comparison_blockers(targets: list[dict]) -> str:
+    blockers = []
+    for target in targets:
+        if target.get("status", "inconclusive") != "inconclusive":
+            continue
+        target = comparison_target_for_display(target)
+        reasons = target.get("reasons") or []
+        if reasons:
+            reason = next((item["text"] for item in target.get("reason_details", [])
+                           if item.get("key") == "url" and item.get("text") in reasons), reasons[0])
+        else:
+            reason = target.get("summary") or next((row["reason"] for row in target.get("comparisons", [])
+                                                    if row.get("status") == "inconclusive" and row.get("reason")), None)
+        if reason:
+            blockers.append(f"{target['target']}: {reason}" if len(targets) > 1 and target.get("target") else reason)
+    return " ".join(dict.fromkeys(blockers))
+
+
 def comparison_summary(report: RunReport) -> dict[str, Any]:
     """Project recorded comparison evidence for the app and portable report, without rescoring it."""
     baseline = report.baseline
@@ -3211,6 +3291,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
     reason = {"pass": "No material regression was recorded in the comparable evidence.",
               "fail": "A material regression was recorded in the compared evidence."}.get(
                   status, "The evidence cannot confirm or rule out a regression.")
+    if status == "inconclusive":
+        reason = _comparison_blockers(baseline.get("targets", [])) or reason
     result["reason"] = reason
     labels = {"correctness_rate": "Correct answers", "valid_completion_rate": "Completed valid responses",
               "error_rate": "Request errors", "latency_ms": "Full response time",
@@ -3249,8 +3331,6 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             row_status = row.get("status") or "inconclusive"
             row_reason = " ".join(dict.fromkeys(filter(None, [row.get("reason"), *(
                 warning.get("message") for warning in row.get("warnings", []))])))
-            if not row_reason and metric == "Comparison unavailable":
-                row_reason = target.get("summary") or "No comparable metric evidence was recorded."
             label = labels.get(metric, str(metric).replace("_", " ").capitalize())
             if row.get("aggregation") == "median" and "p95" not in label:
                 label += " · median"
@@ -3487,7 +3567,8 @@ def _remove_previous_page(directory: Path) -> None:
 
 
 def write_report(report: RunReport, directory: Path, *, max_run_storage: int = DEFAULT_LIMITS["max_run_storage"],
-                 preserve_evidence: bool = False, create_directory: bool = True) -> Path:
+                 preserve_evidence: bool = False, create_directory: bool = True,
+                 expected_evidence_version: tuple[int, ...] | None = None) -> Path:
     """Save compact JSON. report.html is written afterwards by report_html.write_report_html.
 
     ``create_directory=False`` (and ``preserve_evidence=True``) only update an existing
@@ -3496,9 +3577,9 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     need it even without lifecycle metadata; reconciliation ignores such rows). A
     superseded summary.json is removed by ``storage.reconcile_run_metadata``.
     """
+    directory = Path(directory)
     if isinstance(max_run_storage, bool) or not isinstance(max_run_storage, int) or max_run_storage < 0:
         raise ValueError("max_run_storage must be a non-negative integer")
-    directory = Path(directory)
     try:
         if preserve_evidence or not create_directory:
             if not directory.is_dir():
@@ -3517,20 +3598,31 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     json_path = directory / "report.json"
     from .latency import latency_summary
 
-    try:
-        if not is_baseline_path(directory):
-            update_metadata(directory, {"latency_summary": latency_summary(report)})
-    except Exception as error:
-        logger.exception("Could not save latency summary for %s", report.run_id)
-        reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
-        warning = f"Latency summary could not be saved: {reason}"
-        report.warnings.append(warning)
-        if retained.warnings is not report.warnings:
-            retained.warnings.append(warning)
-    _storage_limited(retained, max_run_storage)
     with contextlib.ExitStack() as held:
+        if expected_evidence_version is not None:
+            from .evidence import created_with_evidence_lock
+
+            # A stream can hold buffered records even when its revision is unchanged.
+            held.enter_context(evidence_lock(directory, appending=False))
+            if evidence_version(directory) != list(expected_evidence_version):
+                raise JournalInUseOrChanged
+            preserve_evidence = preserve_evidence or not created_with_evidence_lock(directory)
         try:
             held.enter_context(run_folder_lock(directory))
+        except OSError as error:
+            raise ReportWriteError(error, "report.json", json_complete=False) from error
+        try:
+            if not is_baseline_path(directory):
+                update_metadata(directory, {"latency_summary": latency_summary(report)})
+        except Exception as error:
+            logger.exception("Could not save latency summary for %s", report.run_id)
+            reason = _write_failure_reason(error) if isinstance(error, OSError) else type(error).__name__
+            warning = f"Latency summary could not be saved: {reason}"
+            report.warnings.append(warning)
+            if retained.warnings is not report.warnings:
+                retained.warnings.append(warning)
+        _storage_limited(retained, max_run_storage)
+        try:
             _atomic_write_chunks(json_path, _report_json_chunks(retained))
         except PublishedWriteError as error:
             # report.json is durably renamed into place; only the directory fsync failed.
@@ -3540,7 +3632,10 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
         # The completed, durably published report now owns the evidence. A crash
         # before this point must leave the journal available for recovery. A preserved
         # journal needs no second fsync: _atomic_write_chunks already synced the rename.
-        if not preserve_evidence:
+        # An older writer that does not participate in the lease can still have
+        # changed the journal during serialization. Leave those bytes available.
+        if not preserve_evidence and (expected_evidence_version is None
+                                      or evidence_version(directory) == list(expected_evidence_version)):
             try:
                 (directory / "evidence.jsonl").unlink(missing_ok=True)
                 fsync_directory(directory)

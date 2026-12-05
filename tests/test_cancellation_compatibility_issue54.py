@@ -1,12 +1,14 @@
 """Compare cancellation workloads through the actual local HTTP transport."""
 
-from datetime import datetime
 import json
+
+import pytest
 
 from giraffe.models import RunConfig
 from giraffe.reporting import _settings_reasons, compare_baseline, write_report
 from giraffe.runner import run_suite
-from tests.fake_endpoint import FakeEndpoint
+from tests.virtual_clock import run_virtual
+from tests.sim_endpoint import SimEndpoint
 
 
 def cancellation_config(endpoint, *, chunks=5, cleanup=5, recovery=False):
@@ -34,41 +36,47 @@ def comparison_summary(reports):
     }
 
 
-async def test_http_chunk_cutoff_changes_executed_work_and_is_incompatible(tmp_path):
-    reports = []
-    with FakeEndpoint(first_token_delay=.002, chunk_delay=.003) as endpoint:
-        for chunks in (1, 10):
-            report = await run_suite(cancellation_config(endpoint, chunks=chunks))
-            write_report(report, tmp_path / f"chunks-{chunks}")
-            reports.append(report)
-    result, summary = comparison_summary(reports)
-    write_report(result, tmp_path / "comparison")
-    print(json.dumps(summary))
-    assert summary["cancelled_answer_chunks"] == [[1], [10]]
-    assert summary["fixture_hash_equal"]
-    assert "Recorded effective_checks differs." in summary["incompatible_reasons"]
-    assert summary["baseline_status"] == "inconclusive"
-    assert all(not target["comparisons"] for target in result.baseline["targets"])
+def test_http_chunk_cutoff_changes_executed_work_and_is_incompatible(monkeypatch, tmp_path):
+    async def scenario():
+        reports = []
+        with SimEndpoint(first_token_delay=.002, chunk_delay=.003) as endpoint:
+            for chunks in (1, 10):
+                report = await run_suite(cancellation_config(endpoint, chunks=chunks))
+                write_report(report, tmp_path / f"chunks-{chunks}")
+                reports.append(report)
+        result, summary = comparison_summary(reports)
+        write_report(result, tmp_path / "comparison")
+        print(json.dumps(summary))
+        assert summary["cancelled_answer_chunks"] == [[1], [10]]
+        assert summary["fixture_hash_equal"]
+        assert "Recorded effective_checks differs." in summary["incompatible_reasons"]
+        assert summary["baseline_status"] == "inconclusive"
+        assert all(not target["comparisons"] for target in result.baseline["targets"])
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_http_cleanup_wait_changes_executed_recovery_work_and_is_incompatible(tmp_path):
-    reports, waits = [], []
-    with FakeEndpoint(first_token_delay=.001, chunk_delay=.001) as endpoint:
-        for cleanup in (.03, .15):
-            report = await run_suite(cancellation_config(endpoint, cleanup=cleanup, recovery=True))
-            write_report(report, tmp_path / f"cleanup-{cleanup}")
-            reports.append(report)
-            deadline = next(record for record in report.requests if record.scenario == "client_deadline")
-            recovery = next(record for record in report.requests
-                            if record.scenario in {"recovery_prime", "recovery_baseline"})
-            waits.append(datetime.fromisoformat(recovery.started_at).timestamp() -
-                         datetime.fromisoformat(deadline.started_at).timestamp() - deadline.elapsed_ms / 1000)
-    result, summary = comparison_summary(reports)
-    summary["observed_cleanup_wait_seconds"] = waits
-    write_report(result, tmp_path / "comparison")
-    print(json.dumps(summary))
-    assert waits[0] >= .025 and waits[1] >= .145
-    assert waits[1] - waits[0] >= .08
-    assert summary["fixture_hash_equal"]
-    assert "Recorded effective_checks differs." in summary["incompatible_reasons"]
-    assert summary["baseline_status"] == "inconclusive"
+def test_http_cleanup_wait_changes_executed_recovery_work_and_is_incompatible(monkeypatch, tmp_path):
+    async def scenario():
+        reports, waits = [], []
+        with SimEndpoint(first_token_delay=.001, chunk_delay=.001) as endpoint:
+            for cleanup in (.03, .15):
+                report = await run_suite(cancellation_config(endpoint, cleanup=cleanup, recovery=True))
+                write_report(report, tmp_path / f"cleanup-{cleanup}")
+                reports.append(report)
+                deadline = next(record for record in report.requests if record.scenario == "client_deadline")
+                recovery = next(record for record in report.requests
+                                if record.scenario in {"recovery_prime", "recovery_baseline"})
+                # started_at is wall-clock text; dispatch_ms is on the product (virtual) clock.
+                waits.append((recovery.dispatch_ms - deadline.dispatch_ms - deadline.elapsed_ms) / 1000)
+        result, summary = comparison_summary(reports)
+        summary["observed_cleanup_wait_seconds"] = waits
+        write_report(result, tmp_path / "comparison")
+        print(json.dumps(summary))
+        assert waits == pytest.approx([.03, .15])  # exactly the configured cleanup waits on virtual time
+        assert waits[1] - waits[0] >= .08
+        assert summary["fixture_hash_equal"]
+        assert "Recorded effective_checks differs." in summary["incompatible_reasons"]
+        assert summary["baseline_status"] == "inconclusive"
+
+    run_virtual(monkeypatch, scenario())
