@@ -183,17 +183,38 @@ quickRevision=state.configRevision;useRuntimeShortcut('vLLM');assert.equal(state
 const mlx=structuredClone(state.config);Object.assign(mlx.targets[0],{url:'http://localhost:8080/v1',metrics_profile:'unknown'});
 await applyConfig(JSON.stringify(mlx));useRuntimeShortcut('mlx-lm');assert.equal(profile(),'mlx-lm');
 form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://localhost:8080/v1';captureFormDraft();assert.equal(profile(),'mlx-lm');
-// 'unknown' is never a known profile: neither a newer run nor a loaded config hides a recorded one.
+// The most recent run on a source decides, including 'unknown'; an authoritative 'unknown' load is remembered too.
 state.runs=[{targets:[{url:'http://gpu-d/v1',model:'m',metrics_profile:'unknown'}]},{targets:[{url:'http://gpu-d/v1',model:'m',metrics_profile:'sglang'}]}];
-useRecentEndpoint('http://gpu-d/v1','m');assert.equal(profile(),'sglang');
-const plain=structuredClone(state.config);Object.assign(plain.targets[0],{url:'http://gpu-d/v1',metrics_profile:'unknown'});
-await applyConfig(JSON.stringify(plain));assert.equal(profile(),'unknown');
-form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://gpu-d/v1';captureFormDraft();assert.equal(profile(),'sglang');
+useRecentEndpoint('http://gpu-d/v1','m');assert.equal(profile(),'unknown');
+state.runs=[];const plain=structuredClone(state.config);Object.assign(plain.targets[0],{url:'http://gpu-e/v1',metrics_profile:'sglang'});
+await applyConfig(JSON.stringify(plain));plain.targets[0].metrics_profile='unknown';await applyConfig(JSON.stringify(plain));
+form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://gpu-e/v1';captureFormDraft();assert.equal(profile(),'unknown');
 // A newer authoritative 'unknown' replaces an older profile for the same source.
 const older=structuredClone(state.config);Object.assign(older.targets[0],{url:'http://gpu-u/v1',metrics_profile:'sglang'});
 await applyConfig(JSON.stringify(older));const newer=structuredClone(state.config);newer.targets[0].metrics_profile='unknown';
 await applyConfig(JSON.stringify(newer));
 form.elements.url.value='http://away/v1';captureFormDraft();form.elements.url.value='http://gpu-u/v1';captureFormDraft();assert.equal(profile(),'unknown');
+// Review 4810587967: the source is the URL the runner scrapes, not the address text.
+const proxied=structuredClone(state.config);Object.assign(proxied.targets[0],{url:'http://localhost:8000/v1',metrics_profile:'vllm-v1',metrics_url:null});
+await applyConfig(JSON.stringify(proxied));form.elements.url.value='http://localhost:8000/proxy/v1';captureFormDraft();assert.equal(profile(),'vllm-v1');
+Object.assign(proxied.targets[0],{metrics_url:'http://localhost:9400/metrics'});await applyConfig(JSON.stringify(proxied));
+form.elements.metrics_url.value='http://localhost:9400/metrics/';captureFormDraft();assert.equal(profile(),'unknown');
+// Review 4810587968: Quick fill leaves an explicit exporter's profile alone.
+const exporter=structuredClone(state.config);Object.assign(exporter.targets[0],{url:'http://localhost:8000/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'vllm-v1'});
+await applyConfig(JSON.stringify(exporter));
+form.elements.metrics_url.value='http://localhost:9400/metrics';captureFormDraft();assert.equal(profile(),'vllm-v1');
+useRuntimeShortcut('mlx-lm');assert.equal(profile(),'vllm-v1');useRuntimeShortcut('vLLM');assert.equal(profile(),'vllm-v1');
+assert.equal(form.elements.url.value,'http://localhost:8000/v1');
+// Review 4810587972: Recent follows the newest run's 'unknown', not an older override.
+form.elements.metrics_url.value='';captureFormDraft();
+state.runs=[{targets:[{url:'http://sglang-host:30000/v1',model:'m',metrics_profile:'unknown'}]},{targets:[{url:'http://sglang-host:30000/v1',model:'m',metrics_profile:'vllm-v1'}]}];
+useRecentEndpoint('http://sglang-host:30000/v1','m');assert.equal(profile(),'unknown');
+// Review 4810587978: two targets sharing an exporter keep their own profiles.
+const shared=structuredClone(state.config);shared.targets=[{...shared.targets[0],url:'http://a/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'sglang'},
+ {...shared.targets[0],name:'second',url:'http://b/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'vllm-v1'}];
+await applyConfig(JSON.stringify(shared));
+form.elements.metrics_url.value='http://localhost:9401/metrics';captureFormDraft();form.elements.metrics_url.value='http://localhost:9400/metrics';captureFormDraft();
+assert.equal(profile(),'sglang');assert.equal(state.config.targets[1].metrics_profile,'vllm-v1');
 ''')
 
 

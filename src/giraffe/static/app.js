@@ -2507,17 +2507,21 @@ function renderRecentEndpoints() {
   return `<div class="start-row recent-endpoints"><span class="start-label">Recent</span><div class="recent-list">${recent.map(target=>{let host=target.url;try{host=new URL(target.url).host;}catch{}return `<button type="button" data-action="recent-endpoint" data-url="${escape(target.url)}" data-model="${escape(target.model)}" title="${escape(target.url)}"><span class="status-spot ${escape(target.outcome)}" aria-hidden="true"></span><span class="recent-model">${escape(target.model)}</span><span class="recent-host">${escape(host)}</span></button>`;}).join('')}</div></div>`;
 }
 // Telemetry parsing follows the metrics source; a form edit that moves it never keeps another server's profile.
+// Remembers authoritative profiles (whole-config loads, Quick fill) per target name and scrape URL; typing records nothing.
 const metricsProfiles=new Map();
-function metricsSource(target) {return String(target?.metrics_url || target?.url || '').trim().replace(/\/+$/,'');}
-// 'unknown' is the auto-detect fallback, never a known profile; a newer 'unknown' forgets an older one.
-function rememberMetricsProfiles(targets) {for(const target of targets || []){const source=metricsSource(target);if(target?.metrics_profile&&target.metrics_profile!=='unknown')metricsProfiles.set(source,target.metrics_profile);else metricsProfiles.delete(source);}}
-function knownMetricsProfile(source) {
-  if(metricsProfiles.has(source))return metricsProfiles.get(source);
-  for(const run of state.runs || [])for(const target of run.targets || [])if(target.metrics_profile&&target.metrics_profile!=='unknown'&&metricsSource(target)===source)return target.metrics_profile;
+// The URL the runner scrapes (telemetry._scrape_runtime): metrics_url verbatim, else the server origin's /metrics.
+function metricsSource(target) {const explicit=String(target?.metrics_url || '').trim(),raw=String(target?.url || '').trim();if(explicit)return explicit;try{return `${new URL(raw).origin}/metrics`;}catch{return raw;}}
+function metricsKey(target) {return JSON.stringify([target?.name || '',metricsSource(target)]);}
+function rememberMetricsProfiles(targets) {for(const target of targets || [])metricsProfiles.set(metricsKey(target),target?.metrics_profile || 'unknown');}
+// Session memory first, then the most recent run on the same source ('unknown' there means auto-detect ran again).
+function knownMetricsProfile(target) {
+  if(metricsProfiles.has(metricsKey(target)))return metricsProfiles.get(metricsKey(target));
+  const source=metricsSource(target);
+  for(const run of state.runs || [])for(const past of run.targets || [])if(metricsSource(past)===source)return past.metrics_profile || 'unknown';
   return 'unknown';
 }
 function retargetMetricsProfile(previous,next,profile=null) {
-  profile ||= metricsSource(previous)===metricsSource(next)?null:knownMetricsProfile(metricsSource(next));
+  profile ||= metricsSource(previous)===metricsSource(next)?null:knownMetricsProfile(next);
   if(profile&&profile!==(next.metrics_profile || 'unknown'))next.metrics_profile=profile;
 }
 function useRecentEndpoint(url,model) {
@@ -2534,7 +2538,8 @@ function useRuntimeShortcut(runtime) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
     const urlChanged=form.elements.url.value.trim()!==urls[runtime];
-    const metricsProfile=runtime==='mlx-lm'?'mlx-lm':!urlChanged&&state.config?.targets?.[0]?.metrics_profile==='mlx-lm'?'unknown':null;
+    // An explicit metrics URL keeps its own source, so only a URL-derived source takes the shortcut's profile.
+    const metricsProfile=form.elements.metrics_url?.value.trim()?null:runtime==='mlx-lm'?'mlx-lm':!urlChanged&&state.config?.targets?.[0]?.metrics_profile==='mlx-lm'?'unknown':null;
     if(!urlChanged&&(!metricsProfile||state.config?.targets?.[0]?.metrics_profile===metricsProfile))return;
     if(urlChanged){
       form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
@@ -3227,7 +3232,7 @@ function captureFormDraft({metricsProfile=null}={}) {
   state.prefillBaseline=form.elements.baseline_id.value;
   state.formMode=form.elements.mode.value;state.formRestartTarget=form.elements.restart_target.value;
   const gatewayAccessDraft={};
-  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
+  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;if(metricsProfile)rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
 }
 async function restoreDraft() {
   try{
