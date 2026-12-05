@@ -39,7 +39,7 @@ def test_first_failure_and_its_reason_survive_new_stages_and_verdicts():
     view(condition("Later", "failed", reason="a later error"))
     frame = rendered(view)
     assert "beta" in frame and "7 requests finished" in frame
-    assert "First failure  ERROR  alpha · Serving — HTTP 503" in frame
+    assert "First issue  ERROR  alpha · Serving — HTTP 503" in frame
     assert "Last condition  ERROR  alpha · Later — a later error" in frame
     view(condition("Final", "passed"))
     view.finish(report([check("serving", "fail").model_copy(update={"target": "alpha"})]))
@@ -124,6 +124,49 @@ async def test_runner_exception_restores_cursor_and_stderr(monkeypatch):
     assert "\x1b[?25h" in stream.getvalue()
 
 
+def test_completed_run_saves_report_when_live_finish_raises(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.delenv("CI", raising=False)
+    out, err = Stream(tty=True), Stream(tty=True)
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+
+    async def run(config, **kwargs):
+        return report([check("correctness", "pass")])
+
+    def broken_finish(self, report):
+        raise RuntimeError("display error")
+
+    monkeypatch.setattr("giraffe.runner.run_suite", run)
+    monkeypatch.setattr(LiveProgress, "finish", broken_finish)
+    output = tmp_path / "run"
+    assert cli.main(["run", "--url", "http://localhost:9/v1", "--model", "tiny",
+                     "--checks", "correctness", "--skip-preflight", "--output", str(output)]) == 0
+    saved = json.loads((output / "report.json").read_text())
+    assert saved["overall"] == "pass"
+    assert "Live display could not finish" in caplog.text
+    assert "Rerun this check" not in err.getvalue()
+    assert "\x1b[?25h" in err.getvalue()
+
+
+def test_background_job_disarms_keyboard_without_reading(monkeypatch):
+    from unittest.mock import Mock
+
+    view = LiveProgress(Stream(tty=True), config())
+    view.keyboard_enabled = True
+    loop = Mock()
+    read = Mock()
+    monkeypatch.setattr("giraffe.live_progress.os.read", read)
+    monkeypatch.setattr("giraffe.live_progress.os.tcgetpgrp", lambda fd: 100)
+    monkeypatch.setattr("giraffe.live_progress.os.getpgrp", lambda: 200)
+
+    view._read_key(5, loop)
+
+    read.assert_not_called()
+    loop.remove_reader.assert_called_once_with(5)
+    assert not view.keyboard_enabled
+
+
 def test_waiting_updates_without_new_events_and_failure_keeps_second_row(monkeypatch):
     now = 10
     monkeypatch.setattr("giraffe.live_progress.clock.monotonic", lambda: now)
@@ -140,11 +183,11 @@ def test_waiting_updates_without_new_events_and_failure_keeps_second_row(monkeyp
     now = 20
     frame = rendered(view)
     assert "1 in flight · oldest 7s · last completion 5s ago" in frame
-    assert frame.splitlines()[1].startswith("First failure  ERROR")
+    assert frame.splitlines()[1].startswith("First issue  ERROR")
     view({"event": "run_finished"})
     frame = rendered(view)
     assert "in flight" not in frame and "in this condition" not in frame
-    assert frame.splitlines()[1].startswith("First failure  ERROR")
+    assert frame.splitlines()[1].startswith("First issue  ERROR")
 
 
 @pytest.mark.parametrize("source,retention,show", [
@@ -192,7 +235,7 @@ def test_final_failure_uses_saved_check_reason_after_pinned_request_error():
           "condition_summary": {"failed": 1},
           "request": {"id": "initial-error", "status": "failed", "http_status": 503}})
     view({**condition("First request", "failed", condition_id="initial"), "scenario": "initial"})
-    assert "First failure  ERROR  alpha · First request — HTTP 503" in rendered(view)
+    assert "First issue  ERROR  alpha · First request — HTTP 503" in rendered(view)
 
     failed = check("first_output", "fail", "First answer limit exceeded.",
                    metrics={"violations": ["slow-warm"], "first_output_p95_ms": 72})
@@ -248,7 +291,7 @@ def test_tolerated_error_clears_pin_and_does_not_offer_rerun(tmp_path):
     settings = RunConfig(targets=config().targets, checks=["serving"], limits={"max_error_rate": .5})
     view = LiveProgress(Stream(tty=True), settings)
     view(condition("Warm-up", "failed", failed=1, reason="HTTP 503"))
-    assert "First failure  ERROR  alpha · Warm-up — HTTP 503" in rendered(view)
+    assert "First issue  ERROR  alpha · Warm-up — HTTP 503" in rendered(view)
     assert view.rerun_hint(tmp_path, skip_preflight=False) is None
 
     passed = check("serving", "pass", metrics={"error_rate": 1 / 3}).model_copy(update={"target": "alpha"})
@@ -377,8 +420,8 @@ async def test_keyboard_toggles_without_enter_and_restores_terminal(monkeypatch)
                     assert view.keyboard_enabled
                     assert "Press [i] to inspect failure" in rendered(view)
                     assert termios.tcgetattr(slave)[3] & termios.ISIG
-                    for expected in (True, False):
-                        os.write(master, b"i")
+                    for keys, expected in ((b"iii", True), (b"i", False), (b"i", True)):
+                        os.write(master, keys)
                         async with asyncio.timeout(2):
                             while view.details_open != expected:
                                 await asyncio.sleep(0)
@@ -386,7 +429,11 @@ async def test_keyboard_toggles_without_enter_and_restores_terminal(monkeypatch)
                         assert ("Target  alpha" in frame) == expected
                         action = "close details" if expected else "inspect failure"
                         assert f"Press [i] to {action}" in frame
+                    failed = check("serving", "fail").model_copy(update={"target": "alpha"})
+                    view.finish(report([failed]))
                     raise RuntimeError("interrupted")
+            assert "Target  alpha" in rendered(view)
+            assert "Press [i]" not in rendered(view)
             assert termios.tcgetattr(slave) == original
             assert not view.keyboard_enabled and not view.details_open
     finally:

@@ -377,6 +377,11 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                 counts["complete"] = False
                 report.observations["request_counts"] = counts
             raise
+        except Exception:
+            if live is None or report is None:
+                raise
+            live.scored = False
+            logger.warning("Live display could not finish. Saving the completed report.", exc_info=True)
     finally:
         if stage_lines is not None:
             stage_lines.close()

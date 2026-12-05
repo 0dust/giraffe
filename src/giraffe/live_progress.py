@@ -255,6 +255,12 @@ class LiveProgress:
         import tty
 
         loop = asyncio.get_running_loop()
+
+        def restore_mode(fd, original):
+            # The shell owns the terminal mode after resuming this job in the background.
+            if os.tcgetpgrp(fd) == os.getpgrp():
+                termios.tcsetattr(fd, termios.TCSANOW, original)
+
         with ExitStack() as cleanup:
             try:
                 fd = stream.fileno()
@@ -263,7 +269,7 @@ class LiveProgress:
                     loop.add_reader(fd, self._read_key, fd, loop)
                     cleanup.callback(loop.remove_reader, fd)
                     tty.setcbreak(fd, termios.TCSANOW)
-                    cleanup.callback(termios.tcsetattr, fd, termios.TCSANOW, original)
+                    cleanup.callback(restore_mode, fd, original)
                     self.keyboard_enabled = True
             except (AttributeError, OSError, ValueError, NotImplementedError, termios.error):
                 pass
@@ -271,18 +277,21 @@ class LiveProgress:
                 yield
             finally:
                 self.keyboard_enabled = self.details_open = False
-                self.details = ()
+                if not self.scored:
+                    self.details = ()
 
     def _read_key(self, fd, loop):
         try:
-            keys = os.read(fd, 64)
+            # A suspended run can resume in the background while stdin is still registered.
+            keys = os.read(fd, 64) if os.tcgetpgrp(fd) == os.getpgrp() else b""
         except OSError:
             keys = b""
         if not keys:
             loop.remove_reader(fd)
             self.keyboard_enabled = False
             return
-        if self.inspection and keys.lower() == b"i":
+        # Pairs of toggles cancel out when several keypresses arrive in one read.
+        if self.inspection and len(keys) % 2 and not keys.lower().strip(b"i"):
             self.details_open = not self.details_open
             self.details = (tuple(self.inspection.lines(self.config, format_check=self.term.check_name))
                             if self.details_open else ())
@@ -334,9 +343,10 @@ class LiveProgress:
         lines = [Text.from_ansi(self.term.render([self.stage]), no_wrap=True, overflow="ellipsis",
                                 style="bold" if self.term.color else "")]
         latest, first_failure = self.latest, self.first_failure
-        details = self.details if self.keyboard_enabled else ()
+        details = self.details if self.keyboard_enabled or self.scored else ()
         if first_failure:
-            lines.append(self._verdict("First failure", first_failure))
+            label = "First issue" if first_failure[0] == "error" else "First failure"
+            lines.append(self._verdict(label, first_failure))
             if self.keyboard_enabled:
                 shortcut = Text("Press ")
                 shortcut.append("[i]", style="bold reverse" if self.term.color else None)
