@@ -48,6 +48,7 @@ def metric(value=None, *, label, unit, source, target, window, state=None, reaso
     state = state or ("measured" if value is not None else "not_measured")
     if value is None and state in {"measured", "estimated"}:
         state = "insufficient_evidence"
+    states.check_metric_state(state, value)
     return dict(value=value, label=label, unit=unit, source=source, state=state,
                 reason=reason, action=action, cause=cause, detail=detail,
                 sample_count=sample_count, eligible_count=eligible_count,
@@ -553,6 +554,8 @@ def _window_summary(report, target, window, records, series, observation):
     _bind_existing(report, target, window, population, observation, put)
     _server_rows(report, target, window, observation, put, metrics)
     _baseline_rows(report, target, window, population, put)
+    for row in (*metrics.values(), *distributions.values()):
+        states.check_metric_state(row["state"], row["value"])
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
         "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
@@ -702,10 +705,10 @@ def _bind_existing(report, target, window, records, observation, put):
         eligible = user_window.get("population", len(users))
         samples = sum(_number(user.get("output_tokens_per_second")) for user in users)
         complete = eligible > 0 and samples == eligible
-        put("persistent_user_delivery", users, "Persistent user delivery", "tok/s",
+        put("persistent_user_delivery", users if samples else None, "Persistent user delivery", "tok/s",
             "Completed valid output tokens inside the common user window / its actual duration; all planned users retained",
             samples=samples, eligible=eligible,
-            state="measured" if complete else "insufficient_evidence",
+            state="measured" if samples else "insufficient_evidence", partial=bool(samples and not complete),
             reason=None if complete else "Not every planned user has a known shared-window output rate.",
             window_policy=user_summary.get("window_policy"))
     matched = [p for p in points if p.get("interference")]

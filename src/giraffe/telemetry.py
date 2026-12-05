@@ -866,10 +866,12 @@ async def scrape(run, target, phase, *, force=False):
 
 
 def _derived(value, unit, source, *, reason=None, action=None, cause=None, detail=None, state=None, samples=0, eligible=0, **details):
-    return {"value": value, "unit": unit, "source": source,
-            "state": state or ("measured" if value is not None else "insufficient_evidence"),
+    state = state or ("measured" if value is not None else "insufficient_evidence")
+    states.check_metric_state(state, value)
+    return {"value": value, "unit": unit, "source": source, "state": state,
             "reason": reason, "action": action, "cause": cause, "detail": detail,
             "sample_count": samples, "eligible_count": eligible, "scope": "server-wide",
+            "counts": {"sample": samples, "eligible": eligible, "missing": max(0, eligible - samples)},
             "details": details}
 
 
@@ -1304,6 +1306,7 @@ def derive_server_metrics(data, *, host_configured=False):
                     row["reason"] = f"The exporter returned no compatible {key} observations in {len(snapshots)} scrape(s)."
                 if not row.get("action"):
                     row["action"] = "Check the exporter samples for missing fields, counter resets or changing labels; rerun with more requests."
+        states.check_metric_state(row["state"], row["value"])
     return metrics
 
 
@@ -1362,4 +1365,5 @@ def _derive_host(snapshots, configured):
                                if row["unit"] == "percent" else "The host exporter returned no fresh matching total/available RAM samples."))
             if not row.get("action"):
                 row["action"] = "Check that node_exporter exposes fresh node_cpu_seconds_total samples; run more requests between scrapes."
+        states.check_metric_state(row["state"], row["value"])
     return rows

@@ -33,6 +33,8 @@ EXIT_CODE_USAGE: Final = 4
 # Performance metric availability: report.json performance summaries.
 METRIC_STATES: Final = ("measured", "estimated", "not_measured", "not_collected", "not_applicable",
                         "insufficient_evidence", "not_supported", "not_observed", "no_baseline")
+# Only these states carry a value; every other state has value None (check_metric_state).
+METRIC_VALUE_STATES: Final = frozenset({"measured", "estimated"})
 UNAVAILABLE_CAUSES: Final = CAUSES
 
 # Baseline workload comparability is independent of regression/acceptance status.
@@ -458,6 +460,16 @@ def check_check_phase_transition(current: str, new: str) -> None:
     logger.warning(message)
 
 
+def check_metric_state(state: str, value: object) -> None:
+    """Reject an undeclared metric state or a value that disagrees with it in tests; warn in production."""
+    if state in METRIC_STATES and (value is not None) == (state in METRIC_VALUE_STATES):
+        return
+    message = f"Invalid metric state: {state!r} (value present: {value is not None})"
+    if STRICT_TRANSITIONS:
+        raise AssertionError(message)
+    logger.warning(message)
+
+
 def check_reason_code(code: str | None, *, text: str = "") -> None:
     """Reject missing/undeclared reason coverage in tests; warn in production."""
     if code in BASELINE_REASON_CODES:
@@ -518,7 +530,9 @@ def describe() -> dict:
         "check_statuses": list(CHECK_STATUSES), "problem_statuses": sorted(PROBLEM_STATUSES),
         "exit_codes": {**EXIT_CODES, "cancelled": EXIT_CODE_CANCELLED,
                        "usage_error": EXIT_CODE_USAGE, "default": EXIT_CODE_DEFAULT},
-        "metric_states": list(METRIC_STATES), "unavailable_causes": list(UNAVAILABLE_CAUSES),
+        "metric_states": list(METRIC_STATES),
+        "metric_value_states": [s for s in METRIC_STATES if s in METRIC_VALUE_STATES],
+        "unavailable_causes": list(UNAVAILABLE_CAUSES),
         "request_statuses": list(REQUEST_STATUSES), "run_states": list(RUN_STATES),
         "recovery_states": list(RECOVERY_STATES), "recovery_max_attempts": RECOVERY_MAX_ATTEMPTS,
         "request_budget_exemptions": list(REQUEST_BUDGET_EXEMPTIONS),
