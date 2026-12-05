@@ -442,6 +442,14 @@ planner includes this second pass and recovery baselines, and the
 separate stop control. Adaptive traffic estimates warn when checks may be starved.
 The second pass still requires observed overlap when concurrency exceeds one.
 
+Load test groups that send saved prompts (request pack or custom fixtures) also
+report `cache_warmup` in `report.json`: `first_send` (the earliest-dispatched
+request of each saved prompt in that load point) and `repeat_send` (the rest),
+each with first-answer p50/p95 and `cached_input_share`, plus a group-wide
+`cached_input_share`. Shares use endpoint-reported cached prompt tokens and stay
+`null` when the endpoint reports none. The UI shows the same values in the
+"Saved-prompt cache warm-up" table. Earlier passes may already have warmed the cache.
+
 Explicit cold-start runs use `readiness_timeout_seconds` (default 180 seconds)
 after the restart hook, bounded by the global deadline. GET `/v1/models` polls
 (falling back to the origin's `/health` on 404) back off from 0.1 to 5 seconds,

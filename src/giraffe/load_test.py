@@ -28,7 +28,8 @@ from giraffe.concurrent_load import (
 )
 from giraffe.fixtures import deterministic_options
 from giraffe.request_outcome import (
-    count_outcomes, dispatched_count, preparation_failure_reason, request_outcome,
+    count_outcomes, dispatched_count, dispatched_records, preparation_failure_reason,
+    request_outcome,
 )
 from giraffe.models import (
     CheckResult,
@@ -1419,6 +1420,7 @@ def measurements(run, target, settings, point, records, shape):
             for spec in eligible
         }
     if getattr(run, "pack_specs", []) or getattr(run, "load_custom_specs", []):
+        group["cache_warmup"] = _cache_warmup(rows, valid, arrival)
         group["saved_question_budgets"] = []
         seen = set()
         for record in rows:
@@ -1452,6 +1454,65 @@ def measurements(run, target, settings, point, records, shape):
             "required": criteria.min_valid_responses,
         }
     return group
+
+
+CACHE_WARMUP_METHOD = (
+    "First send = the earliest-dispatched request of each saved prompt in this load point; "
+    "repeat sends are the rest. Earlier passes (such as the quiet request-pack pass) may "
+    "already have warmed the cache. Cached input share = reported cached prompt tokens / "
+    "prompt tokens on valid responses that report both."
+)
+
+
+def _cached_share(records):
+    """Return (share, reported) over records reporting both cached and prompt tokens."""
+    usable = [
+        r for r in records
+        if r.cached_prompt_tokens is not None and r.input_tokens is not None
+        and 0 <= r.cached_prompt_tokens <= r.input_tokens
+    ]
+    total = sum(r.input_tokens for r in usable)
+    share = sum(r.cached_prompt_tokens for r in usable) / total if total else None
+    return share, len(usable)
+
+
+def _cache_warmup(rows, valid, arrival):
+    """Split a saved-prompt group into first and repeat sends of each prompt."""
+    sent = dispatched_records(rows)
+    order = sorted(
+        range(len(sent)),
+        key=lambda i: (sent[i].dispatch_ms is None, sent[i].dispatch_ms or 0, i),
+    )
+    seen, first_ids = set(), set()
+    for i in order:
+        key = sent[i].workload.get("case_id", sent[i].fixture_id)
+        if key not in seen:
+            seen.add(key)
+            first_ids.add(id(sent[i]))
+
+    def summary(records):
+        first = [
+            r.arrival_first_output_ms if arrival else r.first_output_ms for r in records
+        ]
+        first = [v for v in first if v is not None]
+        share, reported = _cached_share(records)
+        return {
+            "requests": len(records),
+            "first_answer_p50_ms": percentile(first, 0.5),
+            "first_answer_p95_ms": percentile(first, 0.95),
+            "cached_input_share": share,
+            "cache_reported": reported,
+        }
+
+    share, reported = _cached_share(valid)
+    return {
+        "first_send": summary([r for r in valid if id(r) in first_ids]),
+        "repeat_send": summary([r for r in valid if id(r) not in first_ids]),
+        "cached_input_share": share,
+        "cache_reported": reported,
+        "valid": len(valid),
+        "method": CACHE_WARMUP_METHOD,
+    }
 
 
 def score_group(settings, point, group, records):

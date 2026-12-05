@@ -343,3 +343,25 @@ assert(coverage.includes('at least 410 tokens (80% of Long output cap 512)'));
 assert(coverage.includes('actual sent budgets: 24 tokens'));
 assert(!coverage.includes('20 tokens'));
 ''', config=configuration)
+
+
+@pytest.mark.realtime(reason="runs the Node render harness as a subprocess")
+def test_saved_prompt_cache_warmup_table_renders_only_when_reported():
+    run_render_checks(r'''
+const side=(p50,share,n)=>({requests:n,first_answer_p50_ms:p50,first_answer_p95_ms:p50+10,cached_input_share:share,cache_reported:n});
+const base={id:'load_primary_concurrent_c2',type:'concurrent',workload:'combinations',pattern:'concurrent',level:2,groups:[{id:'short',shape:'short_short'}]};
+const plain=renderLoadTestResults({points:[base]});
+assert.doesNotMatch(plain,/cache warm-up/);
+const point={...base,groups:[{id:'short',shape:'short_short',cache_warmup:{first_send:side(400,0,2),repeat_send:side(110,null,5),cached_input_share:0.5,cache_reported:4,valid:7,method:'Earliest dispatch per saved prompt.'}}]};
+const html=renderLoadTestResults({points:[point]});
+assert.match(html,/aria-label="Saved-prompt cache warm-up"/);
+assert.match(html,/data-live-key="cache:short"/);
+assert.match(html,/400 ms \/ 410 ms<small>2 requests<\/small>/);
+assert.match(html,/110 ms \/ 120 ms<small>5 requests<\/small>/);
+assert.match(html,/0% \/ not reported \/ 50%<small>4 \/ 7 responses report cached tokens<\/small>/);
+const cache=html.match(/<div[^>]*aria-label="Saved-prompt cache warm-up">.*?<\/div>/)[0];
+assert.doesNotMatch(cache,/not reported%/);
+assert.match(html,/id="field-load-cache-load_primary_concurrent_c2-help"/);
+const strip=text=>text.replace(/\n  [^\n]*Saved-prompt cache warm-up[^\n]*/,'\n  ').replace(/<pre[\s\S]*?<\/pre>/g,'');
+assert.equal(strip(html),strip(plain));
+''')
