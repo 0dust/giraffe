@@ -1874,29 +1874,39 @@ async def _collect_placement(run, cancelled, absorb_cancellation):
     from giraffe import deployment
     # Close the trigger for every target: no read starts after collection.
     tasks = {target.name: run.placement_tasks.setdefault(target.name, None) for target in run.config.targets}
-    stopped = cancelled or run.stop.is_set()
+    pending = {task for task in tasks.values() if task is not None and not task.done()}
+    if pending:
+        stop_wait = asyncio.create_task(run.stop.wait())
+        try:
+            # Race every pending read against Stop; once Stop is seen, every unfinished read is cancelled.
+            while pending and not cancelled and not run.stop.is_set():
+                try:
+                    await asyncio.wait(pending | {stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+                except asyncio.CancelledError as exc:
+                    absorb_cancellation(exc)
+                    cancelled = True
+                pending = {task for task in pending if not task.done()}
+            for task in pending:
+                task.cancel()
+            stop_wait.cancel()
+            try:
+                await asyncio.gather(stop_wait, *pending, return_exceptions=True)
+            except asyncio.CancelledError as exc:
+                absorb_cancellation(exc)
+                await asyncio.gather(stop_wait, *pending, return_exceptions=True)
+        finally:
+            stop_wait.cancel()
     for target in run.config.targets:
         task = tasks[target.name]
-        if task is None:
-            continue
-        if stopped and not task.done():
-            task.cancel()
-        try:
-            result = (await asyncio.gather(task, return_exceptions=True))[0]
-        except asyncio.CancelledError as exc:
-            absorb_cancellation(exc)
-            stopped = True
-            for pending in tasks.values():
-                if pending is not None:
-                    pending.cancel()
-            result = (await asyncio.gather(task, return_exceptions=True))[0]
         current = run.observations[target.name].get("deployment")
-        if not current:
+        if task is None or not current:
             continue
-        if isinstance(result, asyncio.CancelledError):
+        if task in pending or task.cancelled():
             result = deployment.unknown_placement(target, "Run stopped before placement could be observed.")
-        elif isinstance(result, BaseException):
+        elif task.exception() is not None:
             result = deployment.unknown_placement(target, "Runtime placement inventory unavailable or invalid.")
+        else:
+            result = task.result()
         current["model_placement"] = result
 
 

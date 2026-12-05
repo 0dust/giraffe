@@ -717,7 +717,10 @@ async def model_placement(target, config, *, deadline=None, stop=None):
         result.update(source=None, reason="Run stopped before placement could be observed.")
     except _PlacementUnavailable as error:
         result["reason"] = str(error)
-    except (httpx.HTTPError, ValueError, OSError, TimeoutError):
+    except (httpx.TimeoutException, TimeoutError):
+        if deadline is not None and clock.monotonic() >= deadline:
+            result.update(source=None, reason="Run stopped before placement could be observed.")
+    except (httpx.HTTPError, ValueError, OSError):
         pass
     return result
 
