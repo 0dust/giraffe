@@ -3384,6 +3384,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         detail = run_detail(body.run_id, snapshot=snapshot)
         if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
             raise HTTPException(409, "Wait for the run report before saving a baseline")
+        if _storage.report_ownership(_directory(root, body.run_id)) == _storage.REPORT_UNKNOWN:
+            raise HTTPException(409, "Wait for the run report before saving a baseline")
         try:
             return baselines.save_named_baseline(root, _directory(root, body.run_id) / "report.json",
                                                  name, replace=body.replace)

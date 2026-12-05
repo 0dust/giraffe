@@ -336,3 +336,38 @@ async def test_startup_sweep_keeps_the_newer_runs_summary_while_ownership_is_unk
         pass
     assert (directory / "summary.json").exists()
     assert json.loads((directory / ".web.json").read_text())["run_id"] == "newer"
+
+
+def unknown_owner_run(tmp_path, monkeypatch):
+    # An older run's valid report beside the newer run's journal; the journal ID cannot be read now.
+    directory = tmp_path / "run"
+    directory.mkdir()
+    build(directory, "other", "intact", "full_disk")
+    storage.write_metadata(directory, {"id": directory.name, "state": states.RUN_COMPLETED})
+    storage.report_facts.cache_clear()
+    storage._journal_probes.clear()
+    unreadable(monkeypatch, "evidence.jsonl")
+    assert storage.report_ownership(directory) == storage.REPORT_UNKNOWN
+    return directory
+
+
+def no_baselines(root):
+    return not (root / ".baselines").exists() or not any((root / ".baselines").rglob("*.json"))
+
+
+async def test_web_baseline_waits_while_ownership_is_unknown(tmp_path, monkeypatch):
+    unknown_owner_run(tmp_path, monkeypatch)
+    async with client_for(tmp_path) as client:
+        response = await client.post("/api/baselines", json={"run_id": "run", "name": "x"})
+    assert response.status_code == 409, response.text
+    assert "Wait for the run report" in response.text
+    assert no_baselines(tmp_path)
+
+
+def test_cli_baseline_waits_while_ownership_is_unknown(tmp_path, monkeypatch, capsys):
+    directory = unknown_owner_run(tmp_path, monkeypatch)
+    code = main(["baseline", "save", str(directory), "--name", "x", "--runs-dir", str(tmp_path)])
+    output = capsys.readouterr()
+    assert code not in (0, None)
+    assert "try again" in output.out + output.err
+    assert no_baselines(tmp_path)

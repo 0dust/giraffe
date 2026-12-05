@@ -922,6 +922,10 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == "baseline":
             source = report_file(args.report)
             report = load_report(source)  # refuses another run's report in a run folder
+            from giraffe.storage import REPORT_UNKNOWN, report_ownership
+
+            if source.name == "report.json" and report_ownership(source.parent) == REPORT_UNKNOWN:
+                raise ValueError("Cannot confirm this report belongs to the run's evidence journal right now; try again.")
             if args.name is not None:
                 from giraffe.baselines import save_named_baseline
 
