@@ -609,6 +609,8 @@ Performance values retain a state; unavailable values also give a cause, a reaso
 | `not_observed` | The event was not observed. |
 | `no_baseline` | No baseline report is attached. |
 
+Only `measured` and `estimated` carry a value; every other state has a null value. `states.check_metric_state` enforces this on every metric row.
+
 | Cause | Meaning |
 | --- | --- |
 | `check_not_selected` | The check that supplies the measure was not selected. |
