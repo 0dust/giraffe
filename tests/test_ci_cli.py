@@ -70,7 +70,7 @@ def test_concurrency_and_stream_aliases(capsys):
         assert flag in notes
 
 
-@pytest.mark.parametrize('engine', ['ollama', 'vllm', 'sglang', 'llamacpp', 'tgi', 'lmdeploy', 'tensorrt-llm'])
+@pytest.mark.parametrize('engine', ['ollama', 'vllm', 'sglang', 'llamacpp', 'tgi', 'lmdeploy', 'tensorrt-llm', 'mlx-lm'])
 def test_init_valid_without_warnings_and_no_overwrite(engine, tmp_path, capsys):
     output = tmp_path / 'giraffe.yaml'
     assert main(['init', '--engine', engine, '--output', str(output)]) == 0
