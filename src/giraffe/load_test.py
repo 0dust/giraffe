@@ -1457,10 +1457,11 @@ def measurements(run, target, settings, point, records, shape):
 
 CACHE_WARMUP_METHOD = (
     "Early = the first half of this group's valid responses by dispatch time; later = the "
-    "second half. A high cached share in the early half means the cache was already warm "
-    "when the load test started (for example from the quiet request-pack pass). Cached "
-    "input share = reported cached prompt tokens / prompt tokens on valid responses that "
-    "report both."
+    "second half. Halves can overlap in time under concurrency. First-answer times use the "
+    "same clock as the Response timing table. A high early-half cached share means prompts "
+    "were already cached early in this load test, from earlier passes or from earlier sends "
+    "in this test. Cached input share = reported cached prompt tokens / prompt tokens on "
+    "valid responses that report both."
 )
 
 

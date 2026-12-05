@@ -447,8 +447,9 @@ report `cache_warmup` in `report.json`: `early` and `later` (the first and
 second half of the group's valid responses by dispatch time), each with first-answer p50/p95 and `cached_input_share`, plus a group-wide
 `cached_input_share`. Shares use endpoint-reported cached prompt tokens and stay
 `null` when the endpoint reports none. The UI shows the same values in the
-"Saved-prompt cache warm-up" table. A high early share means the cache was
-already warm, for example from the quiet request-pack pass.
+"Saved-prompt cache warm-up" table. Halves can overlap in time under
+concurrency. A high early share means prompts were already cached early in the
+load test, from earlier passes or earlier sends in it.
 
 Explicit cold-start runs use `readiness_timeout_seconds` (default 180 seconds)
 after the restart hook, bounded by the global deadline. GET `/v1/models` polls
