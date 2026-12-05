@@ -335,7 +335,11 @@ class LiveProgress:
         # Reconcile the provisional condition with the report before the last frame.
         pinned = self.inspection
         check = failed.get((pinned.target, pinned.check)) if pinned else None
-        if check is None:
+        ids = set(check.metrics.get("violations") or check.evidence_ids) if check else set()
+        if check and ids and (pinned.request is None or pinned.request.id not in ids):
+            # The pinned request is not part of the scored verdict.
+            self.inspection = None
+        elif check is None:
             self.first_failure = self.inspection = None
             self.details_open = False
             self.details = ()
@@ -357,6 +361,8 @@ class LiveProgress:
             record = next((r for r in report.requests if r.target == check.target and r.id in ids), None)
             evidence = FailedRequest(record.id, detail, (check.id,), record) if record else None
             self.inspection = FailureInspection(check.target, check.title, check.id, evidence)
+            if self.details:
+                self.details = tuple(self.inspection.lines(self.config, format_check=self.term.check_name))
         self.first_failure = ("fail", self._name(check.target, check.title), detail)
 
     @contextmanager

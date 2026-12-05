@@ -360,7 +360,7 @@ def test_first_answer_p95_uses_effective_check_limit():
     assert "First answer p95 50 ms · limit 20 ms" in rendered(view)
 
 
-def test_final_failure_uses_saved_check_reason_after_pinned_request_error():
+def scored_first_output(violation):
     settings = RunConfig(targets=config().targets, checks=["first_output"], limits={"first_output_ms": 10})
     view = LiveProgress(Stream(tty=True), settings)
     view({"event": "request_completed", "target": "alpha", "condition_id": "initial",
@@ -368,15 +368,34 @@ def test_final_failure_uses_saved_check_reason_after_pinned_request_error():
           "request": {"id": "initial-error", "status": "failed", "http_status": 503}})
     view({**condition("First request", "failed", condition_id="initial"), "scenario": "initial"})
     assert "First issue  ERROR  alpha · First request — HTTP 503" in rendered(view)
+    view.keyboard_enabled = view.details_open = True
+    view.details = tuple(view.inspection.lines(settings))
 
+    from giraffe.models import RequestRecord
+
+    slow = RequestRecord(id="slow-warm", target="alpha", fixture_id="warm-case", scenario="warm", check_ids=["first_output"],
+                         started_at="now", status="completed", valid=True, elapsed_ms=71.3)
     failed = check("first_output", "fail", "First answer limit exceeded.",
-                   metrics={"violations": ["slow-warm"], "first_output_p95_ms": 72})
-    view.finish(report([failed.model_copy(update={"target": "alpha", "title": "First answer"})]))
+                   metrics={"violations": [violation], "first_output_p95_ms": 72})
+    view.finish(report([failed.model_copy(update={"target": "alpha", "title": "First answer"})], requests=[slow]))
+    view.keyboard_enabled = False
+    return view, settings
 
+
+def test_final_failure_uses_saved_check_reason_after_pinned_request_error():
+    view, settings = scored_first_output("slow-warm")
     frame = rendered(view)
     assert "First failure  FAIL  alpha · First answer — First answer p95 72 ms · limit 10 ms" in frame
-    assert "HTTP 503" not in frame
-    assert "HTTP 503" in view.inspection.lines(settings)
+    assert "Request  slow-warm" in view.inspection.lines(settings)
+    assert "Request  slow-warm" in frame
+    assert "HTTP 503" not in frame and "initial-error" not in frame
+
+
+def test_final_failure_keeps_pinned_request_that_is_a_scored_violation():
+    view, settings = scored_first_output("initial-error")
+    lines = view.inspection.lines(settings)
+    assert "Request  initial-error" in lines and "HTTP 503" in lines
+    assert "initial-error" in rendered(view)
 
 
 def test_final_scoring_respects_suppressed_live_excerpts():
