@@ -2561,11 +2561,51 @@ function renderRecentEndpoints() {
   if(!recent.length)return '';
   return `<div class="start-row recent-endpoints"><span class="start-label">Recent</span><div class="recent-list">${recent.map(target=>{let host=target.url;try{host=new URL(target.url).host;}catch{}return `<button type="button" data-action="recent-endpoint" data-url="${escape(target.url)}" data-model="${escape(target.model)}" title="${escape(target.url)}"><span class="status-spot ${escape(target.outcome)}" aria-hidden="true"></span><span class="recent-model">${escape(target.model)}</span><span class="recent-host">${escape(host)}</span></button>`;}).join('')}</div></div>`;
 }
+// Telemetry parsing follows the metrics source; a form edit that moves it never keeps another server's profile.
+// Remembers the form target's authoritative profile (whole-config loads, Quick fill) per scrape URL; typing records nothing.
+const metricsProfiles=new Map();
+// The URL the runner scrapes (telemetry._scrape_runtime), as its HTTP client normalizes it: metrics_url, else the server origin's /metrics.
+// An explicit metrics_url is compared as HTTPX requests it (httpx._urlparse): origin normalized, literal ./.. segments
+// dropped (never %2E), characters outside its path/query safe sets UTF-8 percent-encoded, existing %XX kept, fragment dropped.
+const httpxQuote=(text,unsafe)=>text.replace(/%[0-9A-Fa-f]{2}|./gsu,c=>c.length===3||/^[\x21-\x7e]$/.test(c)&&!unsafe.includes(c)?c:encodeURIComponent(c));
+function httpxRequestPath(explicit) {
+  const rest=explicit.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i,'').split('#')[0],q=rest.indexOf('?'),out=[];
+  for(const part of (q<0?rest:rest.slice(0,q)).split('/'))if(part==='..'){if(out.length&&!(out.length===1&&out[0]===''))out.pop();}else if(part!=='.')out.push(part);
+  const path=httpxQuote(out.join('/'),'"<>`{}');
+  return `${path.startsWith('/')?path:`/${path}`}${q<0?'':`?${httpxQuote(rest.slice(q+1),'"<>')}`}`;
+}
+function metricsSource(target) {
+  const explicit=String(target?.metrics_url || '').trim(),raw=String(target?.url || '').trim();
+  try{return explicit?`${new URL(explicit).origin}${httpxRequestPath(explicit)}`:`${new URL(raw).origin}/metrics`;}
+  catch{return explicit || raw;}
+}
+function rememberMetricsProfiles(targets) {const target=targets?.[0];if(target)metricsProfiles.set(metricsSource(target),target.metrics_profile || 'unknown');}
+// Session memory first, then the newest run on the same source: its target with this url and model, else its agreed
+// profile, else auto-detect ('unknown' recorded there means auto-detect ran again).
+function knownMetricsProfile(target) {
+  const source=metricsSource(target),url=String(target?.url || '').trim(),model=String(target?.model || '').trim();
+  if(metricsProfiles.has(source))return metricsProfiles.get(source);
+  for(const run of state.runs || []){
+    const matches=(run.targets || []).filter(past=>metricsSource(past)===source);if(!matches.length)continue;
+    const exact=matches.find(past=>String(past.url || '').trim()===url&&String(past.model || '').trim()===model),profiles=new Set(matches.map(past=>past.metrics_profile || 'unknown'));
+    return exact?exact.metrics_profile || 'unknown':profiles.size===1?[...profiles][0]:'unknown';
+  }
+  return 'unknown';
+}
+function resolvedMetricsProfile(previous,next) {return metricsSource(previous)===metricsSource(next)?previous.metrics_profile || 'unknown':knownMetricsProfile(next);}
+function retargetMetricsProfile(previous,next,profile=null) {
+  profile ||= resolvedMetricsProfile(previous,next);
+  if(profile!==(next.metrics_profile || 'unknown'))next.metrics_profile=profile;
+}
 function useRecentEndpoint(url,model) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
     form.elements.url.value=url;form.elements.url.setCustomValidity('');form.elements.model.value=model;form.elements.model.setCustomValidity('');
-    state.autoModel=null;invalidateModelDiscovery();captureFormDraft();configChanged();updateBounds();
+    state.autoModel=null;invalidateModelDiscovery();
+    // A Recent pick selects a saved target: on the source the form will scrape, its recorded profile wins (history, not memory).
+    const trimmed=value=>String(value || '').trim(),saved=(state.runs || []).flatMap(run=>run.targets || []).find(past=>trimmed(past.url)===trimmed(url)&&trimmed(past.model)===trimmed(model));
+    const forced=saved&&metricsSource(saved)===metricsSource({url,metrics_url:form.elements.metrics_url?.value})?saved.metrics_profile || 'unknown':null;
+    captureFormDraft({metricsProfile:forced,remember:false});configChanged();updateBounds();
     $('[data-action="test-connection"]')?.focus();
   }catch(error){configError(error);}
 }
@@ -2573,20 +2613,20 @@ function useRuntimeShortcut(runtime) {
   const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
   if(!urls[runtime])return;
   try {
-    assertAppliedConfig();const form=$('#new-run-form');
+    assertAppliedConfig();const form=$('#new-run-form');captureFormDraft();
     const urlChanged=form.elements.url.value.trim()!==urls[runtime];
-    const target=state.config?.targets?.[0];
-    const nextProfile=runtime==='mlx-lm'?'mlx-lm':target?.metrics_profile==='mlx-lm'?'unknown':null;
-    const profileChanged=nextProfile!==null&&target&&target.metrics_profile!==nextProfile;
-    if(!urlChanged&&!profileChanged)return;
+    // An explicit metrics URL keeps its own source, so only a URL-derived source takes the shortcut's profile;
+    // other runtimes never keep mlx-lm on the source they resolve to.
+    const current=state.config?.targets?.[0] || {},resolved=resolvedMetricsProfile(current,{...current,url:urls[runtime],metrics_url:null});
+    const metricsProfile=form.elements.metrics_url?.value.trim()?null:runtime==='mlx-lm'?'mlx-lm':resolved==='mlx-lm'?'unknown':null;
+    if(!urlChanged&&(!metricsProfile||current.metrics_profile===metricsProfile))return;
     if(urlChanged){
       form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
       clearAPIKey();
       if(state.autoModel&&form.elements.model.value===state.autoModel)form.elements.model.value='';
       state.autoModel=null;invalidateModelDiscovery();
     }
-    captureFormDraft();
-    if(profileChanged&&state.config?.targets?.[0])state.config.targets[0].metrics_profile=nextProfile;
+    captureFormDraft({metricsProfile});
     configChanged();updateBounds();
     form.elements.url.focus();
   }catch(error){configError(error);}
@@ -2897,14 +2937,15 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   if(state.jsonDraft===null){state.jsonDraft=JSON.stringify(portableConfig(readForm(true)),null,2);state.jsonBase=state.jsonDraft;$('#config-editor').value=state.jsonDraft;}
   syncTestControls();updateBounds();updateRestart();syncConfigView();syncPackControls();renderRequestPreview();syncSetupStep();renderModelDiscovery();watchPlanViewport();scheduleTokenizerSelection({immediate:true});renderTokenizerSelection();
 }
-function readForm(allowEmpty=false,{gatewayAccessDraft=null}={}) {
+function readForm(allowEmpty=false,{gatewayAccessDraft=null,metricsProfile=null}={}) {
   const form=$('#new-run-form'),data=new FormData(form);let config=clone(state.config);
   // Disabled editors still retain their values when a test is unchecked.
   for(const input of form.querySelectorAll('[data-test-editor] input, [data-test-editor] select, [data-test-editor] textarea')){if(input.type==='radio'&&!input.checked)continue;data.set(input.name,input.type==='checkbox'?(input.checked?'on':'off'):input.value);}
   if(!config.targets?.length)throw new Error('Configuration must contain at least one target.');
-  const first=config.targets[0],previousTargetName=first.name;for(const key of ['url','model','name'])first[key]=String(data.get(key) || '').trim();
+  const first=config.targets[0],previous={...first},previousTargetName=first.name;for(const key of ['url','model','name'])first[key]=String(data.get(key) || '').trim();
   if(form.elements.api_key_env)first.api_key_env=form.elements.api_key_env.value.trim() || (apiKeyFor(first.url)?'GIRAFFE_API_KEY':null);
   if(form.elements.metrics_url)first.metrics_url=form.elements.metrics_url.value.trim() || null;
+  retargetMetricsProfile(previous,first,metricsProfile);
   first.tokenizer=tokenizerChoice();
   if(form.elements.host_metrics_url)first.host_metrics_url=form.elements.host_metrics_url.value.trim() || null;
   for(const [key] of numericFields)if(data.has(key))config[key]=data.get(key)===''?null:Number(data.get(key));
@@ -3258,26 +3299,26 @@ async function rerun({step=1,baseline,focusPath=null}={}){
     return;
   }
   source=normalizeRateThreshold(source);
-  replaceMigrationNotes(notes);state.config=clone(source);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
+  replaceMigrationNotes(notes);state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
   if(step===2){state.returnToReview=false;state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
   invalidateModelDiscovery();state.datasetSelection=[];state.config.restart_target=null;state.formMode='normal';state.formRestartTarget=null;resetJsonDraft();state.configView='form';configChanged();state.prefillBaseline=baseline ?? (detail.baseline_id || '');pendingTimeoutSetting=focusPath;location.hash='#new';
 }
 function portableConfig(payload) {return {...payload.config,restart_target:payload.mode==='cold-start'?payload.restart_target:null};}
 function hasJsonChanges() {return state.jsonDraft!==null&&state.jsonDraft!==state.jsonBase;}
 function assertAppliedConfig() {if(hasJsonChanges())throw new Error('Apply or discard the JSON changes first.');}
-function captureFormDraft() {
+function captureFormDraft({metricsProfile=null,remember=true}={}) {
   const form=$('#new-run-form');if(!form)return;
   state.prefillBaseline=form.elements.baseline_id.value;
   state.formMode=form.elements.mode.value;state.formRestartTarget=form.elements.restart_target.value;
   const gatewayAccessDraft={};
-  try{state.config=readForm(true,{gatewayAccessDraft}).config;state.gatewayAccessDraft=gatewayAccessDraft;}catch{}
+  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;if(metricsProfile&&remember)rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
 }
 async function restoreDraft() {
   try{
     const draft=JSON.parse(sessionStorage.getItem('giraffe-draft-v1'));
     if(draft&&draft.config?.targets?.length&&sameConfig(draft.bootstrap&&normalizeRateThreshold(draft.bootstrap),normalizeRateThreshold(state.bootstrap.config))){
       const gatewayAccessDraft=draft.gatewayAccessDraft || {};
-      state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;state.dismissedMigrationNotes=draft.dismissedMigrationNotes || [];
+      state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;state.dismissedMigrationNotes=draft.dismissedMigrationNotes || [];rememberMetricsProfiles(state.config.targets);
       state.migrationNotes=[...new Set([...(draft.migrationNotes || []),...state.dismissedMigrationNotes])];
     }else sessionStorage.removeItem('giraffe-draft-v1');
   }catch{}
@@ -3335,7 +3376,7 @@ async function applyConfig(text=state.jsonDraft,{importing=false,intent}={}) {
     if(!intent.current())return;
     captureFormDraft();
     replaceMigrationNotes(result.migration_notes);
-    state.config=result.config;state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
+    state.config=result.config;rememberMetricsProfiles(result.config.targets);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
     // An explicit restart target in imported/edited JSON remains visible and intentional.
     state.formMode=result.config.restart_target?'cold-start':'normal';state.formRestartTarget=result.config.restart_target;
     state.config.restart_target=null;
@@ -3688,5 +3729,5 @@ document.addEventListener('pointermove',event=>{
 window.addEventListener('hashchange',()=>{if(state.bootstrap)return route();});
 window.addEventListener('pagehide',saveDraft);
 document.addEventListener('visibilitychange',()=>applyPollMode());
-async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);replaceMigrationNotes(bootstrap.migration_notes);await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
+async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);rememberMetricsProfiles(state.config.targets);replaceMigrationNotes(bootstrap.migration_notes);await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
 init();

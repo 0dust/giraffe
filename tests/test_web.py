@@ -194,6 +194,18 @@ async def test_short_time_budget_starts_partial_fixed_window_work(tmp_path, fake
         assert len((await client.get("/api/runs")).json()["runs"]) == 1
 
 
+def test_run_summary_targets_record_each_metrics_source_and_profile():
+    from giraffe.web import _targets
+    values = config(checks=["access"])
+    values["targets"].append({**values["targets"][0], "name": "other", "metrics_profile": "sglang",
+                              "metrics_url": "http://localhost:9000/metrics"})
+    assert _targets(RunConfig.model_validate(values).model_dump(mode="json")) == [
+        {"name": "local", "model": "test-model", "url": "http://localhost:11434/v1",
+         "metrics_profile": "unknown", "metrics_url": None},
+        {"name": "other", "model": "test-model", "url": "http://localhost:11434/v1",
+         "metrics_profile": "sglang", "metrics_url": "http://localhost:9000/metrics"}]
+
+
 def config(**updates):
     return RunConfig(targets=[{"name": "local", "url": "http://localhost:11434/v1",
                                "model": "test-model"}], **updates).model_dump(mode="json")
