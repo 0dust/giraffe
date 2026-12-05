@@ -691,3 +691,15 @@ def test_cancelled_run_leaves_no_placement_task_running(monkeypatch):
                                     metrics_timeout_seconds=10)
     assert calls == ["local"] and seen["pending"] == []
     assert _placement(report)["reason"] == "Run stopped before placement could be observed."
+
+
+def test_every_discovery_engine_has_exactly_one_placement_outcome():
+    from typing import get_args
+
+    from giraffe import deployment
+    from giraffe.models import Deployment
+    engines = get_args(Deployment.model_fields["discovery"].annotation)
+    assert engines and "none" in engines
+    for engine in engines:
+        if engine != "none":
+            assert (engine in deployment.PLACEMENT_RUNTIMES) != (engine in deployment._PLACEMENT_UNREPORTED), engine
