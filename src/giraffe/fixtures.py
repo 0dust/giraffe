@@ -713,8 +713,13 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
 
 
 def tool_call_reply(record: RequestRecord) -> bool:
-    """A completed saved-question reply that made tool calls, with or without text beside them."""
+    """A completed saved-question reply that made tool calls, with or without text beside them.
+
+    Same rule as the client: a call cut off by the output limit is not a tool-call reply; it
+    follows the truncation rules.
+    """
     return (record.status == "completed" and record.valid and bool(record.tool_calls)
+            and record.finish_reason != "length"
             and record.workload.get("request_source") == "request_pack")
 
 
