@@ -36,6 +36,8 @@ MESSAGE_FIELDS = {"role", "content", "tool_calls", "tool_call_id"}
 # Fields the OpenAI SDK adds to assistant messages it returns (message.model_dump()).
 RESPONSE_ONLY_FIELDS = {"refusal", "audio", "function_call", "annotations"}
 RESPONSE_ONLY_REASON = "Response-only field, not sent."
+NULL_TOOL_FIELDS = {"tool_calls", "tool_call_id"}
+NULL_TOOL_REASON = "Null means not set; not sent."
 ROLES = {"system", "user", "assistant", "tool"}
 TOKEN_FIELDS = ("max_tokens", "max_completion_tokens")
 IMAGE_PARTS = {"image_url", "input_image", "image"}
@@ -154,13 +156,19 @@ def _response_only(field: str, value: Any) -> bool:
     return field in RESPONSE_ONLY_FIELDS and (value is None or value == [])
 
 
+def _null_tool_field(field: str, value: Any) -> bool:
+    """Saved questions drop null tool_calls/tool_call_id, as SDK-dumped messages carry them."""
+    return field in NULL_TOOL_FIELDS and value is None
+
+
 def _sendable(body: dict[str, Any]) -> dict[str, Any]:
     """The pasted body without the fields classify() lists as Ignored for not being sent."""
     sendable = {field: value for field, value in body.items() if value is not None}
     messages = sendable.get("messages")
     if isinstance(messages, list):
         sendable["messages"] = [
-            {field: value for field, value in message.items() if not _response_only(field, value)}
+            {field: value for field, value in message.items()
+             if not _response_only(field, value) and not _null_tool_field(field, value)}
             if isinstance(message, dict) else message for message in messages]
     return sendable
 
@@ -189,6 +197,8 @@ def _message_rejections(index: int, message: Any, ignored: list[dict[str, str]])
     for field, value in message.items():
         if _response_only(field, value):
             ignored.append({"field": f"{where}.{field}", "reason": RESPONSE_ONLY_REASON})
+        elif _null_tool_field(field, value):
+            ignored.append({"field": f"{where}.{field}", "reason": NULL_TOOL_REASON})
         elif field not in MESSAGE_FIELDS:
             rejected.append({"field": f"{where}.{field}", "reason": (
                 f"Message field \"{field}\" is not supported; saving would drop it.")})

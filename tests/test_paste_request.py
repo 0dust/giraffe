@@ -174,8 +174,9 @@ def test_openai_sdk_response_only_fields_are_ignored_when_empty():
     pasted = body(messages=[{"role": "user", "content": "Hello"}, sdk, {"role": "user", "content": "More"}])
     preview = preview_paste(draft(), json.dumps(pasted))
     request = one(preview)
-    assert request["ignored"] == [{"field": f"messages[1].{field}", "reason": "Response-only field, not sent."}
-                                  for field in ("refusal", "audio", "function_call", "annotations")]
+    assert request["ignored"] == [*({"field": f"messages[1].{field}", "reason": "Response-only field, not sent."}
+                                    for field in ("refusal", "audio", "function_call", "annotations")),
+                                  {"field": "messages[1].tool_calls", "reason": "Null means not set; not sent."}]
     assert not RESPONSE_ONLY.intersection(preview["cases"][0]["messages"][1])
     assert request["match"]["clean"], request["match"]
     for field, value in (("refusal", "I can't"), ("annotations", [{"type": "url_citation"}]),
