@@ -267,10 +267,15 @@ def _median(values: list) -> float | None:
     return median(values) if values else None
 
 
+def _tool_call_reply(record: Any) -> bool:
+    """fixtures.tool_call_reply's rule: a call cut off by the output limit is not a tool-call reply."""
+    return bool(record.tool_calls) and record.finish_reason != "length"
+
+
 def _measures(record: Any, cache_reported: bool) -> dict:
     outcome = request_outcome(record)
     ok = outcome == "ok"
-    tool_call = ok and bool(record.tool_calls)
+    tool_call = ok and _tool_call_reply(record)
     first = None
     # Reasoning that used up the output limit still had a measured first output (O6: either kind).
     if (ok or outcome == "budget_exhausted") and record.stream and not tool_call:
@@ -300,7 +305,7 @@ def _answers(records: list) -> dict:
     scored = [record for record in ok if record.score is not None]
     correct = sum(record.score is True for record in scored)
     return {"replies": len(records), "errors": len(records) - len(ok),
-            "tool_call_replies": sum(bool(record.tool_calls) for record in ok),
+            "tool_call_replies": sum(_tool_call_reply(record) for record in ok),
             "scored": len(scored), "correct": correct, "not_scored": len(ok) - len(scored)}
 
 
@@ -485,10 +490,12 @@ def _reply_text(result: dict) -> str:
         return f"Error: {result['error']}" + ("" if result["reply_saved"] else f" · {REPLY_NOT_SAVED}")
     if not result["reply_saved"]:
         return REPLY_NOT_SAVED
-    if result["answered_with_tool_call"]:
+    if result["tool_calls"]:
         calls = ", ".join(f"{call.get('function', {}).get('name', '')}({call.get('function', {}).get('arguments', '')})"
                           for call in result["tool_calls"])
-        text = f"Answered with a tool call: {calls}"
+        # A call cut off by the output limit is shown, calls first as in the UI, but is not a tool-call reply.
+        text = (f"Answered with a tool call: {calls}" if result["answered_with_tool_call"]
+                else f"Tool call cut off at the output limit: {calls}")
         return text + (" · Reply: " + json.dumps(result["reply"], ensure_ascii=False) if result["reply"] else "")
     return "Reply: " + json.dumps(result["reply"] or "", ensure_ascii=False)
 

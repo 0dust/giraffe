@@ -324,7 +324,9 @@ settings and headers only, not tool definitions, tool-call arguments or messages
 Scoring applies to the final answer. A reply that makes tool calls, with or without
 text beside them, shows "Answered with a tool call" with the calls; a question with an
 answer check counts it as not correct, it is never sent to AI judges, and its
-first-output timing is unknown. When the server answers with an HTTP error, the
+first-output timing is unknown. A call cut off by the output limit is not a
+tool-call reply: it follows the truncation rules and counts as not scored, also in
+Compare variant. When the server answers with an HTTP error, the
 request shows "Server rejected the request" with the server's reason (for example
 llama.cpp without `--jinja`: `HTTP 500: tools param requires --jinja flag`). It
 counts as an error, not a wrong answer, and is left out of the pass rate; the error

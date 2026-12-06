@@ -961,3 +961,38 @@ assert.deepEqual(answers,['3/3 correct','0/0 correct · 2 not scored · 1 error 
 assert.equal(variantReply(saved,2).text,'K7');
 assert.equal(variantReply(trimmed,2).text,'Reply not saved');
 """, dom=True)
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_text_and_tool_call_cut_at_length_is_not_scored_not_a_tool_call_reply():
+    # fixtures.tool_call_reply: a call cut off by the output limit follows the truncation rules.
+    from giraffe.fixtures import TRUNCATED_ANSWER
+    from tests.test_ux_results import run_render_checks
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    cut = [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": '{"q":"cap'}}]
+    records = [record("refund", n, 0, score=True, elapsed_ms=10.0, input_tokens=5) for n in (1, 2, 3)]
+    records += [record("refund.v2", n, 1, score=None, score_message=TRUNCATED_ANSWER, output="Let me look",
+                       tool_calls=cut, finish_reason="length", stream=True, first_output_ms=4.0,
+                       elapsed_ms=10.0, input_tokens=5) for n in (1, 2, 3)]
+    section = cv.build_comparison(config, records)
+    answers = section["rows"][1]["answers"]
+    assert answers["tool_call_replies"] == 0 and answers["not_scored"] == 3
+    result = section["rounds"][0]["results"][1]
+    assert not result["answered_with_tool_call"] and result["first_output_ms"] == 4.0
+    lines = cv.comparison_lines(section, replies=True)
+    assert "  Answers: 0/0 correct · 3 not scored · Unknown" in lines
+    assert '      Tool call cut off at the output limit: lookup({"q":"cap) · Reply: "Let me look"' in lines
+    assert not any("answered with a tool call" in line.lower() for line in lines)
+    saved = json.loads(RunReport(
+        run_id="r1", started_at="2026-12-06T00:00:00+00:00", finished_at="2026-12-06T00:01:00+00:00",
+        overall="skipped", manifest={"config": config.model_dump(mode="json")}, requests=records,
+        observations={"compare_variant": section}).model_dump_json())
+    run_render_checks("const saved=" + json.dumps(saved) + r""";
+state.detail={id:'r1',state:'completed',kind:'compare_variant',report:saved};renderDetail();
+const main=document.querySelector('#main');
+const answers=[...main.querySelectorAll('.compare-answers')].map(cell=>cell.textContent);
+assert.deepEqual(answers,['3/3 correct','0/0 correct · 3 not scored']);
+const result=main.querySelectorAll('.compare-round')[0].querySelectorAll('.compare-result')[1].textContent;
+assert.match(result,/Unscored/);assert.doesNotMatch(result,/Answered with a tool call/);
+""", dom=True)
