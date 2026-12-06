@@ -21,12 +21,15 @@ ENGINES = {
 }
 
 
-def write_config(output: Path, *, engine: str, url: str | None = None, force: bool = False) -> None:
+def write_config(output: Path, *, engine: str, url: str | None = None, model: str | None = None,
+                 force: bool = False) -> None:
     if output.exists() and not force:
         raise ValueError(f"Configuration already exists: {output}; use --force to overwrite it")
+    if model is not None and not model.strip():
+        raise ValueError("--model must not be empty")
     port, profile = ENGINES[engine]
     target = {"name": engine, "url": url or f"http://127.0.0.1:{port}/v1",
-              "model": "replace-with-served-model-id", "metrics_profile": profile}
+              "model": model or "replace-with-served-model-id", "metrics_profile": profile}
     values = {"config_version": 2, "targets": [target], "checks": list(DEFAULT_CHECKS),
               "max_requests": None, "default_concurrency": 4}
     # Validate before discovery so invalid URLs cannot create an unusable file.
@@ -36,13 +39,21 @@ def write_config(output: Path, *, engine: str, url: str | None = None, force: bo
         try:
             discovered = asyncio.run(discover_models(ModelDiscovery(url=url), allow_manual=True))
             models = discovered["models"]
-            if len(models) == 1:
+            if model is not None:
+                if models and model not in models:
+                    print(f"Warning: {model} is not in the served model list: {', '.join(models)}",
+                          file=sys.stderr)
+            elif len(models) == 1:
                 target["model"] = models[0]
+            elif models:
+                print("Served models: " + ", ".join(models), file=sys.stderr)
+                print("Note: rerun with --model ID, or set targets[].model to one of them.", file=sys.stderr)
             else:
-                print("Note: set targets[].model to the served model ID; discovery did not return exactly one model.",
+                print("Note: set targets[].model to the served model ID; discovery returned no models.",
                       file=sys.stderr)
         except PreflightError:
-            print("Warning: model discovery unavailable; set targets[].model before running.", file=sys.stderr)
+            if model is None:
+                print("Warning: model discovery unavailable; set targets[].model before running.", file=sys.stderr)
     comments = ("# url: OpenAI-compatible API base for your running server.\n"
                 "# model: exact served model ID; replace the placeholder before running.\n"
                 "# checks: select the checks to run (giraffe describe lists all checks).\n"

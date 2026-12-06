@@ -165,6 +165,7 @@ def parser() -> argparse.ArgumentParser:
     from giraffe.init_config import ENGINES
     init.add_argument("--engine", choices=list(ENGINES), default="ollama")
     init.add_argument("--url", help="Endpoint to discover the served model from")
+    init.add_argument("--model", help="Served model ID to write; with --url, checked against the served model list")
     init.add_argument("--output", type=Path, default=Path("giraffe.yaml"))
     init.add_argument("--force", action="store_true", help="Replace an existing configuration")
     storage = commands.add_parser("storage", help=argparse.SUPPRESS)

@@ -101,6 +101,43 @@ def test_init_discovers_only_single_model(models, expected, tmp_path, monkeypatc
     assert yaml.safe_load(output.read_text())['targets'][0]['model'] == expected
 
 
+def test_init_lists_served_models_when_several(tmp_path, monkeypatch, capsys):
+    async def discover(body, **kwargs):
+        return {'models': ['one', 'two']}
+    monkeypatch.setattr('giraffe.preflight.discover_models', discover)
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--url', 'http://server/v1', '--output', str(output)]) == 0
+    err = capsys.readouterr().err
+    assert 'Served models: one, two' in err and '--model' in err
+
+
+@pytest.mark.parametrize('models,warned', [(['one', 'two'], False), (['other'], True), ([], False), (None, False)])
+def test_init_model_flag_writes_model(models, warned, tmp_path, monkeypatch, capsys):
+    from giraffe.preflight import PreflightError
+
+    async def discover(body, **kwargs):
+        if models is None:
+            raise PreflightError('unreachable')
+        return {'models': models}
+    monkeypatch.setattr('giraffe.preflight.discover_models', discover)
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--url', 'http://server/v1', '--model', 'two', '--output', str(output)]) == 0
+    assert yaml.safe_load(output.read_text())['targets'][0]['model'] == 'two'
+    err = capsys.readouterr().err
+    assert ('not in the served model list: other' in err) == warned
+    assert 'discovery unavailable' not in err
+
+
+def test_init_model_flag_without_url_skips_discovery(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr('giraffe.preflight.discover_models', lambda *a, **k: pytest.fail('discovered'))
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--engine', 'sglang', '--model', 'Qwen/Qwen3-8B', '--output', str(output)]) == 0
+    assert yaml.safe_load(output.read_text())['targets'][0]['model'] == 'Qwen/Qwen3-8B'
+    assert main(['validate', '--config', str(output), '--output-format', 'json']) == 0
+    assert main(['init', '--model', ' ', '--output', str(tmp_path / 'blank.yaml')]) == 4
+    assert not (tmp_path / 'blank.yaml').exists()
+
+
 def test_runs_list_and_hidden_legacy_alias(tmp_path, capsys):
     assert main(['runs', 'list', '--runs-dir', str(tmp_path)]) == 0
     current = capsys.readouterr()
