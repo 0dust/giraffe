@@ -1495,10 +1495,7 @@ def _questions(args: argparse.Namespace) -> int:
         pack = variants.rename_question(pack, args.fixture_id, args.new_name)
         message = f"Renamed {args.fixture_id} to {args.new_name}"
     elif action == "remove":
-        remaining = variants.remove_questions(pack, args.fixture_id)
-        if remaining is None:
-            raise ValueError("Cannot remove every saved question; keep at least one")
-        pack = remaining
+        pack = variants.remove_questions(pack, args.fixture_id)  # None: the questions list becomes empty.
         message = f"Removed {', '.join(dict.fromkeys(args.fixture_id))}"
     elif action == "note":
         pack = variants.set_note(pack, args.fixture_id, args.text)

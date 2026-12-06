@@ -1,12 +1,15 @@
 """Stack details for a saved question: one numbered row per message, sizes in chars.
 
 The size formula is shared with the web UI: content code points plus the code points
-of the compact JSON of any tool calls; offered tools count their compact JSON.
+of the compact JSON of any tool calls; offered tools count their compact JSON. Compact
+JSON is written as the browser's JSON.stringify writes it (numbers such as 1.0 as 1,
+integer-like keys first), so both sides count the same characters.
 """
 
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import Any
 
 from .models import RequestPackCase, RequestPackMessage
@@ -15,8 +18,38 @@ OPENING_CHARS = 60
 ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool result"}
 
 
+def _js_number(value: float) -> str:
+    """ECMAScript Number::toString for a finite float (shortest round-trip digits)."""
+    if value == 0:
+        return "0"
+    sign, digits, exponent = Decimal(repr(abs(value))).normalize().as_tuple()
+    text = "".join(map(str, digits))
+    size, point = len(text), len(text) + exponent
+    prefix = "-" if value < 0 else ""
+    if size <= point <= 21:
+        return prefix + text + "0" * (point - size)
+    if 0 < point <= 21:
+        return prefix + text[:point] + "." + text[point:]
+    if -6 < point <= 0:
+        return prefix + "0." + "0" * -point + text
+    power = point - 1
+    return f"{prefix}{text[0]}{'.' + text[1:] if size > 1 else ''}e{'+' if power >= 0 else '-'}{abs(power)}"
+
+
+def _js_key_order(key: str) -> tuple[int, int]:
+    index = key.isascii() and key.isdigit() and (key == "0" or key[0] != "0") and int(key) < 2**32 - 1
+    return (0, int(key)) if index else (1, 0)
+
+
 def _compact(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(value, dict):
+        items = sorted(value.items(), key=lambda item: _js_key_order(item[0]))
+        return "{" + ",".join(f"{_compact(key)}:{_compact(item)}" for key, item in items) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(_compact, value)) + "]"
+    if isinstance(value, float):
+        return _js_number(value)
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _message(message: RequestPackMessage | dict[str, Any]) -> dict[str, Any]:

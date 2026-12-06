@@ -1916,7 +1916,7 @@ function syncPackControls() {
   }
 }
 function renderJudging(config,{focused=false}={}) {
-  if(!focused&&(config.request_source!=='request_pack'||!config.request_pack?.cases.some(item=>item.scorer==='judge')))return '';
+  if(!focused&&(config.request_source!=='request_pack'||!config.request_pack?.cases.some(item=>item.scorer==='judge'&&inRuns(item))))return '';
   const settings={...state.bootstrap.judging.defaults,...config.judging};
   return `<div class="judging-editor"><div class="test-editor-heading"><h3>AI evaluator</h3><button type="button" class="text-button" data-action="add-judge" ${settings.judges.length>=state.bootstrap.limits['judging.judges'].maxItems?'disabled':''}>Add evaluator</button></div><p class="hint">An AI model compares each answer with your expected answer and accepts correct paraphrases.</p><input type="hidden" name="judge_count" value="${settings.judges.length}">${settings.judges.map((judge,index)=>`<fieldset class="judge-row"><legend>Evaluator ${index+1}</legend><div class="fields">${field(`judge_${index}_model`,'Evaluator model',judge.model,{required:focused})}${field(`judge_${index}_url`,'Evaluator endpoint URL',judge.url,{type:'url',full:true,required:focused,placeholder:'http://localhost:9000/v1'})}</div><details class="evaluator-options"><summary>Credentials & evaluator name</summary><div class="fields">${field(`judge_${index}_name`,'Name',judge.name,{required:focused})}${field(`judge_${index}_api_key_env`,'API key environment variable (optional)',judge.api_key_env,{full:true,placeholder:'JUDGE_API_KEY'})}</div></details><button type="button" class="text-button" data-action="remove-judge" data-judge-index="${index}" aria-label="Remove evaluator ${index+1}">Remove</button></fieldset>`).join('')}<details class="judge-limits"><summary>Evaluation limits</summary><div class="fields">${field('judging_concurrency','Evaluator requests in progress',settings.concurrency,{type:'number',step:1,includeLimitHelp:false,required:focused})}${field('judging_request_timeout_seconds','Timeout per evaluator response (seconds)',settings.request_timeout_seconds,{type:'number',step:'any',includeLimitHelp:false,required:focused})}${field('judging_max_duration_seconds','Total evaluation duration (seconds)',settings.max_duration_seconds,{type:'number',step:'any',includeLimitHelp:false,required:focused})}${field('judging_max_output_tokens','Evaluator output token limit',settings.max_output_tokens,{type:'number',step:1,includeLimitHelp:false,required:focused})}</div><p class="hint">More connection and authentication settings are available in JSON.</p></details><p class="hint judge-disclosure">Questions, expected answers and model answers are sent to your configured evaluators. With several evaluators, more than half must agree. A tie or missing vote leaves the result inconclusive.</p></div>`;
 }
@@ -1982,7 +1982,7 @@ function judgesReady(config) {
 }
 
 function evaluatorReadiness(config) {
-  const needed=config.request_source==='request_pack'&&(config.request_pack?.cases||[]).some(item=>item.scorer==='judge'),ready=judgesReady(config);
+  const needed=config.request_source==='request_pack'&&(config.request_pack?.cases||[]).some(item=>item.scorer==='judge'&&inRuns(item)),ready=judgesReady(config);
   return {needed,ready,label:needed?(ready?'Configured':'Configuration needed'):'Not needed'};
 }
 
@@ -1994,9 +1994,11 @@ function renderBuiltinQuestions(config,{expanded=false}={}) {
   const questions=state.bootstrap.builtin_questions || (state.bootstrap.builtin_question_example?[state.bootstrap.builtin_question_example]:[]);
   return `<p><strong>${questions.length} built-in questions</strong></p><p class="hint">Requests repeat these questions; they do not create new questions.${config.custom_fixtures?' Additional configured cases can increase the request count.':''}</p><details class="builtin-example" ${expanded?'open':''}><summary>View questions and expected answers</summary><ol>${questions.map(item=>`<li><p>${escape(item.question)}</p><p><strong>Expected answer:</strong> <code>${escape(item.expected)}</code></p></li>`).join('')}</ol></details>`;
 }
+// Originals always run; a variant runs only with Include in runs on (matches the server's run_cases).
+function inRuns(item){return !item?.parent||Boolean(item.include_in_runs);}
 function variantsLeftOutText(config) {
   const cases=config.request_pack?.cases;
-  const left=Array.isArray(cases)?cases.filter(item=>item?.parent&&!item.include_in_runs).length:0;
+  const left=Array.isArray(cases)?cases.filter(item=>item&&!inRuns(item)).length:0;
   return left?`${left} question ${left===1?'variant is':'variants are'} left out of runs`:'';
 }
 function renderQuestionSetupSummary(config) {
@@ -2050,7 +2052,8 @@ function questionFamilyRows(cases=datasetCases()) {
 }
 function visibleQuestionCases() {
   const query=questionManagerContext.search.trim().toLocaleLowerCase(),collapsed=questionManagerContext.collapsed;
-  return questionFamilyRows().filter(({item,ancestors})=>!ancestors.some(id=>collapsed.has(id))&&
+  // A search shows every match, including variants inside collapsed families.
+  return questionFamilyRows().filter(({item,ancestors})=>(query||!ancestors.some(id=>collapsed.has(id)))&&
     (questionManagerContext.scorer==='all'||item.scorer===questionManagerContext.scorer)&&
     (!query||[item.fixture_id,...item.messages.map(messageExcerpt),...(item.tools || []).map(tool=>tool?.function?.name || ''),Object.hasOwn(item,'expected')?JSON.stringify(item.expected):''].join(' ').toLocaleLowerCase().includes(query)));
 }
@@ -2897,7 +2900,7 @@ function validateSetupChecks() {
   readForm(false);
   if(config.request_source==='request_pack'&&config.checks.some(id=>['correctness','load'].includes(id))){
     if(!config.request_pack?.cases?.length){revealQuestionEditor(config);$('[data-action="manage-questions"]')?.focus();throw new Error('Add a question or choose built-in examples before continuing.');}
-    if(config.request_pack.cases.some(item=>item.scorer==='judge')&&!judgesReady(config)){focusSetting('judging');throw new Error('Set up the AI evaluator before reviewing questions that need an AI answer check.');}
+    if(config.request_pack.cases.some(item=>item.scorer==='judge'&&inRuns(item))&&!judgesReady(config)){focusSetting('judging');throw new Error('Set up the AI evaluator before reviewing questions that need an AI answer check.');}
   }
 }
 function supersedeSetupIntents(){state.setupNavigationSequence++;pendingTimeoutSetting=null;}
@@ -2954,7 +2957,7 @@ function renderReviewScope(payload) {
   if(targets.some(target=>!target.url?.trim()||!target.model?.trim()))problems.push({msg:'Enter an endpoint URL and model for every target.',fields:['targets.0.url','targets.0.model']});
   if(!config.checks.length)problems.push({msg:'Select at least one check.',fields:['checks']});
   if(usesPack&&!cases.length)problems.push({msg:'Add a question or choose built-in examples.',fields:['request_pack']});
-  if(usesPack&&cases.some(item=>item.scorer==='judge')&&!judgesReady(config))problems.push({msg:'Configure the AI evaluator for questions that need it.',fields:['judging']});
+  if(usesPack&&cases.some(item=>item.scorer==='judge'&&inRuns(item))&&!judgesReady(config))problems.push({msg:'Configure the AI evaluator for questions that need it.',fields:['judging']});
   const restart=payload.mode==='cold-start'?targets.find(target=>target.name===payload.restart_target):null;
   return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div></dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
 }
@@ -3406,7 +3409,7 @@ function updateDatasetReadiness(config) {
   const ready=judgesReady(config);
   for(const marker of $$('[data-evaluator-needed]'))marker.hidden=ready;
   const evaluator=$('#evaluator-status');if(!evaluator)return;
-  const count=(config.request_pack?.cases || []).filter(item=>item.scorer==='judge').length;
+  const count=(config.request_pack?.cases || []).filter(item=>item.scorer==='judge'&&inRuns(item)).length;
   $('p',evaluator).textContent=ready?'AI evaluator ready.':`${number(count)} ${count===1?'question needs':'questions need'} an AI evaluator.`;
   $('button',evaluator).textContent=ready?'Edit evaluator':'Configure evaluator';
 }
@@ -3435,7 +3438,7 @@ async function startRun(event) {
     const gatewayAccessDraft={},draft=readForm(true,{gatewayAccessDraft}).config;
     if(draft.request_source==='request_pack'&&draft.checks.some(id=>['correctness','load'].includes(id))){
       if(!draft.request_pack?.cases?.length){revealQuestionEditor(draft);$('[data-action="manage-questions"]')?.focus();throw new Error('Add a question or choose built-in examples before testing.');}
-      if(draft.request_pack.cases.some(item=>item.scorer==='judge')&&!judgesReady(draft)){focusSetting('judging');throw new Error('Set up the AI evaluator to check questions that accept paraphrased answers.');}
+      if(draft.request_pack.cases.some(item=>item.scorer==='judge'&&inRuns(item))&&!judgesReady(draft)){focusSetting('judging');throw new Error('Set up the AI evaluator to check questions that accept paraphrased answers.');}
     }
     if(currentSettingErrors().length){focusFirstSettingError();throw new Error(currentSettingErrors()[0].msg);}
     if(!currentRequestPlan())throw new Error('Wait for the current request plan before starting. If planning failed, use Retry request plan.');

@@ -111,7 +111,9 @@ def _server_reason(body: bytes) -> str:
         reason = reason.get("message")
     if not isinstance(reason, str) or not reason.strip():
         reason = next((data[key] for key in ("detail", "message") if isinstance(data.get(key), str)), "")
-    reason = " ".join(reason.split())
+    # Server text can echo credentials or credential-bearing URLs: redact before keeping it.
+    from .deployment import sanitize
+    reason = sanitize(" ".join(reason.split()))
     return reason[:_MAX_SERVER_REASON_CHARS - 1] + "…" if len(reason) > _MAX_SERVER_REASON_CHARS else reason
 
 
@@ -1463,16 +1465,21 @@ class LLMClient:
                             message += f" (finish_reason={reason})"
                         raise _ProtocolError(message)
                     record.tool_calls = [tool_parts[index] for index in sorted(tool_parts)]
-                    if spec.scorer == "tool" and record.tool_calls:
+                    def check_tool_calls():
                         ids = [call["id"] for call in record.tool_calls]
                         if any(not call["id"] or call["type"] != "function" or not call["function"]["name"] for call in record.tool_calls) or len(set(ids)) != len(ids):
                             raise _ProtocolError("incomplete tool-call ID/type/function structure")
+                    if spec.scorer == "tool" and record.tool_calls:
+                        check_tool_calls()
                     from .fixtures import final_answer
                     final, stripped, _ = final_answer(record.output)
                     if (spec.scorer != "tool" and not final.strip() and record.tool_calls
+                            and record.finish_reason != "length"
                             and spec.workload.get("request_source") == "request_pack"):
-                        # A saved question answered with a tool call: a valid reply
-                        # that is scored as such, with no first-answer timing.
+                        # A saved question answered with a complete tool call: a valid reply
+                        # that is scored as such, with no first-answer timing. A call cut off
+                        # by the output budget follows the truncation rules below.
+                        check_tool_calls()
                         tool_call_reply = True
                         record.status, record.valid = "completed", True
                         return record

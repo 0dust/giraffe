@@ -351,11 +351,15 @@ The preview sorts every pasted field into one of four lists:
 - **Kept**: stored exactly as pasted: messages (system, user, assistant, tool), tool
   calls and results, `tools`, `tool_choice`, the token limit under the name you
   pasted (`max_tokens` or `max_completion_tokens`) and every other request setting.
-- **Ignored**: `model`, `stream` and `n`. Each target's own model is used; a warning
-  shows when the pasted model differs from a target's.
+- **Ignored**: `model`, `stream` and `n`; any top-level setting set to `null` (null
+  means the server default, so it is not sent); and empty response-only message
+  fields copied from an SDK response (`refusal`, `audio`, `function_call`,
+  `annotations`). Each target's own model is used; a warning shows when the pasted
+  model differs from a target's.
 - **Added by run settings**: what Giraffe adds when sending, such as a token limit
-  when none was pasted, usage reporting while streaming, and run-level
-  `request_options` the request did not set. Shown for transparency; not a mismatch.
+  when none was pasted, usage reporting while streaming, run-level
+  `request_options` the request did not set, and `temperature: 0` when Load test is
+  selected. Shown for transparency; not a mismatch.
 - **Rejected**: anything Giraffe cannot send exactly as given, each with a reason:
   unknown roles or message fields, images, multi-part content, credential-like
   settings such as `api_key`, or both token limits. Nothing is silently dropped.
@@ -410,15 +414,17 @@ variants are saved exactly as before, so their identity hashes do not change.
   Other changes read `answer check changed` (scorer, expected answer, rubric or
   schema), `output limit changed` (`max_tokens` or `max_completion_tokens`),
   `request settings changed`, `tools changed` and `Load test frequency changed`.
-- **No identical copies.** A variant with the same request content as its
-  parent cannot be saved: `No changes from refund`. Parents must exist and
-  links cannot loop.
+- **No identical copies.** A new variant, or an edited variant, with the same
+  request content as its parent cannot be saved: `No changes from refund`.
+  Editing the parent or removing a question never fails for this reason.
+  Links cannot loop.
 - **Rename and remove.** Renaming keeps variants linked. Removing a variant
   links its own variants to its parent; removing an original makes its variants
-  ordinary questions (their note and Include in runs are dropped). A removal
-  that would leave a variant identical to its new parent is refused.
-- **Import.** A variant whose parent is missing from an imported file becomes
-  an ordinary question, with a warning such as
+  ordinary questions (their note and Include in runs are dropped). Removing
+  every question leaves the question list empty.
+- **Missing parents.** A variant whose parent is missing (in an imported file,
+  a request-pack JSON or a configuration's `request_pack`) becomes an ordinary
+  question, with a warning such as
   `Question 'refund.v2': parent 'refund' not found; imported as an ordinary question.`
 - **Runs.** Answer correctness and Load test leave variants out unless
   Include in runs is on; the preview and `giraffe validate` say how many were left out. Originals
@@ -426,6 +432,8 @@ variants are saved exactly as before, so their identity hashes do not change.
 - **Limits.** Variants count toward the 1,000-question and 1 MiB limits.
   Make variant refuses with the numbers, for example
   `Cannot make variant: Saved questions would hold 1,001 of 1,000 allowed questions.`
+  Size is checked after your edits, so a trimmed variant of a big question
+  fits; saving refuses with `Saved questions would use X of Y allowed bytes.`
   Paste request uses the same check with `Cannot paste request: `.
 
 In the web UI, **Manage questions** offers **Make variant** as a row action
@@ -456,8 +464,10 @@ giraffe questions remove --config giraffe.yaml --request-pack questions.json --c
 ```
 
 The `--from` object may set `messages`, `scorer`, `expected`, `rubric`,
-`schema`, `max_tokens`, `options` and `weight`; other fields are copied from
-the question. `--name`, `--note` and `--include-in-runs` set the rest.
+`schema`, `max_tokens`, `max_completion_tokens`, `options`, `tools` and
+`weight`; other fields are copied from the question. An output limit given as
+`max_tokens` or `max_completion_tokens` replaces the question's existing limit
+field, so a question saved with `max_completion_tokens` keeps that field. `--name`, `--note` and `--include-in-runs` set the rest.
 `--text ""` clears a note; repeat `--case` to remove several questions.
 
 ### Compare variant

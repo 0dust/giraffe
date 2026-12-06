@@ -188,8 +188,11 @@ assert.equal(questionChars({messages:[{role:'user',content:'👩‍👩‍👧'}
 def test_tool_call_reply_rejection_and_pack_errors_render_in_results():
     run_render_checks(r"""
 const call={id:'call_9',type:'function',function:{name:'get_order',arguments:'{"order_id":"A1"}'}};
-const scored={id:'scored',target:'local',check_ids:['correctness'],status:'completed',valid:true,score:false,elapsed_ms:30,output:'',tool_calls:[call],evaluation:{scorer:'contains',expected:'refunded',expected_provided:true}};
-const unscored={...scored,id:'unscored',score:null,evaluation:{scorer:'none'}};
+const scored={id:'scored',target:'local',check_ids:['correctness'],status:'completed',valid:true,score:false,score_message:'Answered with a tool call',first_token_reason:'Answered with a tool call',elapsed_ms:30,output:'<think>Look it up.</think>\n',tool_calls:[call],evaluation:{scorer:'contains',expected:'refunded',expected_provided:true}};
+const unscored={...scored,id:'unscored',score:null,score_message:'No semantic scorer.',output:'  ',evaluation:{scorer:'none'}};
+// The backend's decision, not the answer text, marks a tool-call reply.
+assert(!toolCallReply({...scored,score_message:'Answer does not contain the expected text.',first_token_reason:null,output:''}));
+assert(toolCallReply({...unscored,output:undefined}));
 const rejected={id:'rejected',target:'local',check_ids:['correctness'],status:'failed',valid:false,score:null,elapsed_ms:4,output_chars:0,error:'Server rejected the request: HTTP 500: tools param requires --jinja flag'};
 const value=report([check('correctness','fail',{evidence_ids:['scored','unscored','rejected'],metrics:{correct:0,scored:1,request_pack:{cases:[{case_id:'refund',quiet:{status:'fail',correct:0,scored:1,valid:1,errors:2},loaded:{status:'fail',attempted:3,completed:1,correct:0,scored:1,errors:1}},{case_id:'plain',quiet:{status:'pass',correct:1,scored:1,valid:1,errors:0}}]}}})],{overall:'fail',requests:[scored,unscored,rejected]});
 detail(value);

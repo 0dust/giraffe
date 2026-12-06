@@ -19,7 +19,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, f
 
 
 from . import __version__
-from .question_variants import run_cases, validate_families
+from .question_variants import detach_missing_parents, run_cases, size_error, validate_families
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -1126,30 +1126,33 @@ JUDGE_VOTING_RULE = "complete-panel-strict-majority-v1"
 
 _RESERVED_PACK_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n", "tools"}
 _CREDENTIAL_OPTION = re.compile(
-    r"(?i)(api[ _-]?key|authorization|password|passwd|credential|secret|access[ _-]?token|bearer|cookie)"
+    r"(?i)(api[ _-]?key|authorization|password|passwd|credential|secret|bearer|cookie|jwt|private[ _-]?key"
+    r"|(access|refresh|session|auth|id)[ _-]?token)"
 )
+# Response schemas name answer fields, not credentials; they sit under these settings only.
+_RESPONSE_SCHEMA_PARENTS = {"response_format", "json_schema"}
 
 
 def credential_option_paths(options: dict[str, Any]) -> list[str]:
     """Paths of credential-like request settings, such as `api_key` or `extra_body.headers`."""
     found: list[str] = []
 
-    def visit(value: Any, path: str) -> None:
+    def visit(value: Any, path: str, parent: str | None) -> None:
         if isinstance(value, dict):
             for key, child in value.items():
                 where = f"{path}.{key}" if path else key
                 if _CREDENTIAL_OPTION.search(key) or key.lower() in {
-                    "token", "tokens", "headers", "env", "environment"
+                    "token", "tokens", "headers", "env", "environment", "auth"
                 }:
                     found.append(where)
                 # Field names inside output schemas describe answers, not credentials.
-                elif key != "schema":
-                    visit(child, where)
+                elif not (key == "schema" and parent in _RESPONSE_SCHEMA_PARENTS):
+                    visit(child, where, key)
         elif isinstance(value, list):
             for index, child in enumerate(value):
-                visit(child, f"{path}[{index}]")
+                visit(child, f"{path}[{index}]", None)
 
-    visit(options, "")
+    visit(options, "", None)
     return found
 
 
@@ -1204,6 +1207,15 @@ class RequestPackMessage(Model):
     content: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_null_tool_fields(cls, data):
+        # An explicit null tool field means no tool field: never sent, never hashed.
+        if isinstance(data, dict) and any(key in data and data[key] is None for key in ("tool_calls", "tool_call_id")):
+            data = {key: value for key, value in data.items()
+                    if not (key in {"tool_calls", "tool_call_id"} and value is None)}
+        return data
 
     @model_serializer(mode="wrap")
     def only_set_fields(self, handler):
@@ -1280,6 +1292,8 @@ def validate_stack(messages: list[RequestPackMessage]) -> None:
             call_id = message.tool_call_id
             if not isinstance(call_id, str) or not call_id.strip():
                 raise ValueError(f"{where}: tool result needs the tool_call_id of the call it answers")
+            if not call_id.isprintable():
+                raise ValueError(f"{where}: tool_call_id must be printable text without control characters")
             if not isinstance(message.content, str):
                 raise ValueError(f"{where}: tool result content must be text (it may be empty)")
             if call_id in answered:
@@ -1302,10 +1316,14 @@ def validate_stack(messages: list[RequestPackMessage]) -> None:
             call_id = call["id"]
             if not isinstance(call_id, str) or not call_id.strip():
                 raise ValueError(f"{where}: tool call id must contain text")
+            if not call_id.isprintable():
+                raise ValueError(f"{where}: tool call id must be printable text without control characters")
             if call["type"] != "function":
                 raise ValueError(f"{where}: tool call type must be \"function\"")
             if not isinstance(function["name"], str) or not function["name"].strip():
                 raise ValueError(f"{where}: tool call {call_id!r} needs a function name")
+            if not function["name"].isprintable():
+                raise ValueError(f"{where}: tool call {call_id!r} function name must be printable text without control characters")
             arguments = function["arguments"]
             try:
                 if not isinstance(arguments, str):
@@ -1660,14 +1678,26 @@ class RequestPack(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     version: Literal[1]
     cases: list[RequestPackCase] = Field(min_length=1, max_length=MAX_REQUEST_PACK_CASES)
+    # Warnings for variants whose parent was missing and that became ordinary questions.
+    _detached: list[str] = PrivateAttr(default_factory=list)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def detach_orphans(cls, value, handler):
+        value, warnings = detach_missing_parents(value)
+        result = handler(value)
+        if warnings:
+            result._detached = warnings
+        return result
 
     @model_validator(mode="after")
     def validate_pack(self):
         ids = [case.fixture_id for case in self.cases]
         if len(ids) != len(set(ids)):
             raise ValueError("request pack case fixture_id values must be unique")
-        if request_pack_bytes(self) > MAX_REQUEST_PACK_BYTES:
-            raise ValueError("request pack exceeds 1 MiB")
+        size = request_pack_bytes(self)
+        if size > MAX_REQUEST_PACK_BYTES:
+            raise ValueError(size_error(size, MAX_REQUEST_PACK_BYTES))
         validate_families(self)
         return self
 
@@ -2005,7 +2035,8 @@ class RunConfig(Model):
         if isinstance(value, dict):
             value, notes = migrate_removed_restart_script(value)
             result = handler(value)
-            result._migration_notes = list(dict.fromkeys([*notes, *result._migration_notes]))
+            detached = result.request_pack._detached if result.request_pack is not None else []
+            result._migration_notes = list(dict.fromkeys([*notes, *detached, *result._migration_notes]))
             return result
         return handler(value)
 

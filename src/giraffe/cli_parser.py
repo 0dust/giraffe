@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from copy import deepcopy
@@ -166,7 +167,9 @@ def parser() -> argparse.ArgumentParser:
         "make-variant", help="Make variant: save an edited copy of a question as its question variant",
         description="Make variant: save an edited copy of the --case question, named <original>.v2, .v3... unless "
                     "--name is given. EDITED.json holds the fields to change (messages, scorer, expected, rubric, "
-                    "schema, max_tokens, options, weight); other fields are copied from the question.")
+                    "schema, max_tokens, max_completion_tokens, options, tools, weight); other fields are copied "
+                    "from the question. An output limit given as max_tokens or max_completion_tokens replaces the "
+                    "question's existing limit field.")
     question_source(variant)
     variant.add_argument("--case", required=True, dest="fixture_id", help="Question to copy")
     variant.add_argument("--from", dest="edited", required=True, metavar="EDITED.json",
@@ -500,7 +503,15 @@ def saved_run_configuration(path: Path, *, opened: dict[str, Path] | None = None
 def load_configuration(path: Path) -> dict:
     if path != Path("-") and not path.exists():
         raise ValueError(f"config file not found: {path}")
-    values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_bytes())
+    if path != Path("-") and path.suffix.lower() == ".json":
+        # YAML reads JSON floats such as 5e-05 as text and \ud83d\ude00 escapes as lone surrogates.
+        try:
+            values = json.loads(path.read_bytes())
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Invalid JSON configuration: {error.msg} (line {error.lineno}, "
+                             f"column {error.colno})") from None
+    else:
+        values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_bytes())
     if not isinstance(values, dict):
         raise ValueError("Configuration must be a YAML/JSON object")
     return values

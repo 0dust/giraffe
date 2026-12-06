@@ -265,11 +265,12 @@ export function renderPlacementComparison(placement,name='placement') {
 export function renderLogprobEvidence(record) {
   return record.logprob_evidence?`<h3>Token log probabilities</h3><pre>${escape(JSON.stringify(record.logprob_evidence,null,2))}</pre>`:'';
 }
-// A saved question answered with tool calls instead of text (not a Tool-call correctness check).
-export function toolCallReply(record) {
-  return Boolean(record?.tool_calls?.length&&!record.output&&!record.tool_evaluation&&!record.evaluation?.tool_expectation&&record.evaluation?.scorer!=='tool');
-}
 export const TOOL_CALL_REPLY='Answered with a tool call';
+// A saved question answered with tool calls instead of text, as the backend decided it
+// (it marks the record; the answer text alone cannot tell, e.g. whitespace or <think> only).
+export function toolCallReply(record) {
+  return Boolean(record?.tool_calls?.length&&(record.first_token_reason===TOOL_CALL_REPLY||record.score_message===TOOL_CALL_REPLY));
+}
 export const toolCallsText=calls=>(calls || []).map(call=>`${call?.function?.name || call?.name || 'unnamed tool'}(${call?.function?.arguments ?? call?.arguments ?? ''})`).join('\n');
 export const serverRejected=record=>typeof record?.error==='string'&&record.error.startsWith('Server rejected the request');
 function renderInputMessage(message) {
