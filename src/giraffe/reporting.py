@@ -2522,6 +2522,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 cache_split = bool(current_timing["first_output_cached_ms"] or old_timing["first_output_cached_ms"])
                 cache_unknown = {label: sum(_prompt_cache_reuse(r) is None for r in timing["first_output_ms"])
                                  for label, timing in (("current", current_timing), ("baseline", old_timing))}
+                cache_shares = [Fraction(len(timing["first_output_cached_ms"]), classified)
+                                for timing in (current_timing, old_timing)
+                                if (classified := len(timing["first_output_cached_ms"]) + len(timing["first_output_uncached_ms"]))]
+                cache_share_changed = len(cache_shares) == 2 and abs(cache_shares[0] - cache_shares[1]) > Fraction(1, 10)
                 for metric, values in current_metrics.items():
                     split = metric in _CACHE_SPLIT_METRICS
                     if split and not cache_split:
@@ -2548,29 +2552,32 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     generation_work_changed = visible_work_changed = recovery_work_changed = False
                     if (track_timing or is_tail or split) and timing_metric in TIMING_METRICS:
                         current_samples, old_samples = current_timing[cohort_metric], old_timing[cohort_metric]
-                        metric_work_reason, metric_mix_changed = (
-                            _load_work_comparison(current_samples, old_samples, compare_stream_options=False)
-                            if current_samples and old_samples else (None, False))
                         if split and check not in {"load", "multi_user"}:
                             metric_work_reason, metric_mix_changed = (
                                 "Missing or different request shapes or proportions."
                                 if current_samples and old_samples and shapes(current_samples) != shapes(old_samples)
                                 else None), False
+                        else:
+                            metric_work_reason, metric_mix_changed = (
+                                _load_work_comparison(current_samples, old_samples, compare_stream_options=False)
+                                if current_samples and old_samples else (None, False))
                         current_output = _output_work(current_samples, check=check)
                         old_output = _output_work(old_samples, check=check)
                         metric_output_changed = _different_output_work(
                             current_output, old_output, threshold) or (
                             is_tail and _output_tail_shifted(current_samples, old_samples, threshold, check=check))
-                    if split:
-                        metric_input_changed = _input_work_changed(current_samples, old_samples, threshold) or (
-                            metric == "first_output_cached_ms"
-                            and _uncached_input_work_changed(current_samples, old_samples, threshold))
                     if measured_conversation:
                         metric_input_changed = _input_work_changed(current_samples, old_samples, threshold)
                         metric_live_inputs = _live_input_work_changed(current_samples, old_samples, threshold)
                         metric_live_output = (not metric_live_inputs and _live_input_work_changed(
                             current_samples, old_samples, threshold, compare_output=True))
                         metric_fixed_output = _fixed_generation_work_changed(current_samples, old_samples, threshold)
+                    if split:
+                        # The point-level shape mix still qualifies each cohort, as it does tail rows.
+                        metric_mix_changed |= mix_changed
+                        metric_input_changed = _input_work_changed(current_samples, old_samples, threshold) or (
+                            metric == "first_output_cached_ms"
+                            and _uncached_input_work_changed(current_samples, old_samples, threshold))
                     if scheduled_user and timing_metric in TIMING_METRICS:
                         metric_input_changed = (_measured_token_work_changed(current_samples, old_samples, threshold,
                                                                              lambda r: r.input_tokens)
@@ -2671,6 +2678,11 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                  f"{cache_unknown['current']} current and {cache_unknown['baseline']} baseline first-answer "
                                  "samples lacked usable prompt-cache evidence and are excluded from cached and uncached rows.",
                                  preserve_failure=True)
+                        if cache_share_changed:
+                            warn("cache_share_changed",
+                                 f"The share of first answers with cached prompt tokens changed from "
+                                 f"{float(cache_shares[1]):.0%} to {float(cache_shares[0]):.0%}; cached and uncached "
+                                 "requests are different populations between the runs, so this row is not like-for-like.")
                     if warnings:
                         if initial_uncertainty:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})

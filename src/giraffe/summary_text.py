@@ -17,6 +17,7 @@ from .display_format import elapsed, memory_size
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
+from .reporting import _CACHE_SPLIT_METRICS
 
 if TYPE_CHECKING:  # annotations only
     from .summary_model import ExtraSection, PerformanceBlock, RunSummary
@@ -401,7 +402,8 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
         lines.append((0, comparison["reason"]))
     for row in comparison["rows"]:
         lines.append((0, f"{row['label']} ({comparison_scope(row)}): {row['baseline']} -> {row['current']} "
-                         f"({row['change']}); {row['verdict']}"))
+                         f"({row['change']}); {row['verdict']}"
+                         + (f"; {row['samples']}" if row["metric"] in _CACHE_SPLIT_METRICS else "")))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
     for target in data["targets"]:

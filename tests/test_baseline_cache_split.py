@@ -84,7 +84,8 @@ def test_no_reported_cache_hit_adds_no_rows_and_keeps_the_verdict(evidence):
 
 def test_too_few_cached_samples_is_inconclusive_without_a_not_comparable_count():
     # Equal timings keep the pooled rows comparable while current reports only two cache hits.
-    compared = compare_baseline(cache_report(cached=2, cached_ms=100), cache_report("baseline", cached_ms=100))
+    compared = compare_baseline(cache_report(count=8, cached=2, cached_ms=100),
+                                cache_report("baseline", cached=5, cached_ms=100))
     serving = rows(compared)
     cached = serving["first_output_cached_ms"]
     assert cached["status"] == "inconclusive"
@@ -105,9 +106,9 @@ def test_too_few_cached_samples_is_inconclusive_without_a_not_comparable_count()
 ])
 def test_unknown_cache_evidence_is_counted_and_qualifies_split_rows(unknown, uncached_ms, expected):
     compared = compare_baseline(cache_report(unknown=unknown, uncached_ms=uncached_ms, count=40, cached=24),
-                                cache_report("baseline", count=40, cached=24))
+                                cache_report("baseline", count=40, cached=24, unknown=unknown))
     row = rows(compared)["first_output_uncached_ms"]
-    assert row["cache_unknown_samples"] == {"current": unknown, "baseline": 0}
+    assert row["cache_unknown_samples"] == {"current": unknown, "baseline": unknown}
     assert row["current_samples"] == 16 - unknown
     codes = [warning["code"] for warning in row["warnings"]]
     assert ("cache_evidence_missing" in codes) is (unknown == 8)
@@ -212,7 +213,7 @@ def test_metric_values_split_uses_arrival_clock_and_partitions_first_answers():
     assert list(values).index("first_output_uncached_ms") == list(values).index("first_output_ms") + 1
 
 
-def scheduled_users(cached_count):
+def scheduled_users(cached_tokens):
     from tests.test_multi_user_reporting import user_report
 
     report = user_report()
@@ -225,7 +226,7 @@ def scheduled_users(cached_count):
     for request in report.requests:
         request.workload.update(scenario="arrivals", role="arrivals", population=window["population"])
         index = int(request.id.rsplit("-", 1)[1])
-        request.cached_prompt_tokens = 100 if index < cached_count else 0
+        request.cached_prompt_tokens = cached_tokens if index < 2 else 0
     source["settings"] = settings
     summary = summarize(source, report.requests)
     report.checks[0].metrics["multi_user"] = summary
@@ -233,8 +234,9 @@ def scheduled_users(cached_count):
     return report
 
 
-def test_scheduled_users_compare_uncached_first_answers_when_cache_share_changes():
-    compared = compare_baseline(scheduled_users(3), scheduled_users(1))
+def test_scheduled_users_compare_uncached_first_answers_when_cached_input_changes():
+    # Same cache-hit share; the hits reuse less of the prompt now, so pooled uncached input differs.
+    compared = compare_baseline(scheduled_users(20), scheduled_users(100))
     by_user = {}
     for row in compared.baseline["targets"][0]["comparisons"]:
         if row["check"] == "multi_user" and row["metric"] in {"first_output_ms", "first_output_uncached_ms"}:
@@ -300,5 +302,85 @@ for(const [metric,label] of [['first_output_uncached_ms','First useful output ·
  assert(html.includes('n=37 · 3 unknown cache'));
  assert(html.includes('<small>n=40</small>'));
  assert(html.includes('Some responses lack prompt-cache evidence.'));
+ const share=comparisonTable([{...row,warnings:[{code:'cache_share_changed',message:'The share changed.'}]}]);
+ assert(share.includes('Cache-hit share changed between runs.'));
 }
 """)
+
+
+def test_changed_cache_hit_share_does_not_fail_the_uncached_row():
+    # Baseline without prompt caching; current with it. Current's few uncached requests are the
+    # cold first ones, so the uncached row compares different populations rather than a slowdown.
+    compared = compare_baseline(cache_report(uncached_ms=200), cache_report("baseline", cached=0))
+    serving = rows(compared)
+    assert serving["first_output_ms"]["status"] == "pass"
+    uncached = serving["first_output_uncached_ms"]
+    assert (uncached["baseline"], uncached["current"]) == (100, 200)
+    assert uncached["status"] == "inconclusive"
+    assert "cache_share_changed" in [w["code"] for w in uncached["warnings"]]
+    assert not [row for row in compared.baseline["targets"][0]["comparisons"]
+                if row["metric"] in SPLIT and row["status"] == "fail"]
+
+
+def test_split_rows_keep_the_load_points_shape_mix_qualification():
+    import random
+
+    from tests.test_load_test_baseline import concurrent_report
+
+    def build(count, slow):
+        run = concurrent_report(count)
+        shapes = ["short_short", "long_short"]
+        for point in run.checks[0].metrics["points"]:
+            point.update(type="mixed", workload="mixed", shape=None,
+                         groups=[{"shape": shape, "status": "pass"} for shape in shapes])
+            rng = random.Random(42)
+            for index, record in enumerate(r for r in run.requests if r.id in point["request_ids"]):
+                shape = rng.choices(shapes, weights=[50, 50])[0]
+                record.load_point.update(type="mixed", workload="mixed", shape=shape)
+                record.fixture_id = "load." + shape
+                record.input_tokens = 100
+                cached = index % 3 != 0
+                record.cached_prompt_tokens = 80 if cached else 0
+                record.first_output_ms = 2 if cached or not slow else 4
+        return run
+
+    checked = 0
+    for old_count in (30, 40, 60):
+        for current_count in range(20, 121, 7):
+            target = compare_baseline(build(current_count, True), build(old_count, False)).baseline["targets"][0]
+            by_key = {(row["scenario"], row["metric"]): row for row in target["comparisons"]}
+            for (scenario, metric), row in by_key.items():
+                pooled = by_key.get((scenario, "first_output_ms"))
+                if metric in SPLIT and pooled and "request_mix_changed" in [w["code"] for w in pooled["warnings"]]:
+                    checked += 1
+                    assert "request_mix_changed" in [w["code"] for w in row["warnings"]]
+                    assert row["status"] != "fail"
+    assert checked
+
+
+def test_terminal_baseline_lines_show_split_samples_and_unknown_cache():
+    from tests.summary_fixtures import render_summary
+
+    compared = compare_baseline(cache_report(uncached_ms=200, count=40, cached=24, unknown=3),
+                                cache_report("baseline", count=40, cached=24, unknown=3))
+    text = " ".join(render_summary(compared)[0].split())
+    assert "First useful output · uncached prompt · median" in text
+    assert "; Baseline n=13 · 3 unknown cache · Current n=13 · 3 unknown cache" in text
+    assert text.count("; Baseline n=") == text.count("· uncached prompt") + text.count("· cached prompt")
+
+
+def test_conversation_cached_row_keeps_its_uncached_input_check():
+    from tests.test_multi_user_reporting import live_user_report
+
+    def conversation(cached_tokens):
+        report = live_user_report(session_ids=True)
+        for request in report.requests:
+            request.cached_prompt_tokens = cached_tokens if request.workload["turn_id"] == 1 else 0
+        return report
+
+    target = compare_baseline(conversation(20), conversation(100)).baseline["targets"][0]
+    cached = [row for row in target["comparisons"] if row["metric"] == "first_output_cached_ms"]
+    assert cached
+    for row in cached:
+        assert "input_work_changed" in [w["code"] for w in row["warnings"]]
+        assert row["status"] != "fail"

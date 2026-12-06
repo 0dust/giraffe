@@ -201,6 +201,7 @@ export function comparisonWarningSummary(row) {
     else if(warning.code==='missing_timing')notes.push('Some response timings are missing.');
     else if(warning.code==='timing_version')notes.push('Timing measurement methods differ.');
     else if(warning.code==='cache_evidence_missing')notes.push('Some responses lack prompt-cache evidence.');
+    else if(warning.code==='cache_share_changed')notes.push('Cache-hit share changed between runs.');
     else notes.push(warning.message);
   }
   return [...new Set(notes.length?notes:comparisonWarnings(row))];

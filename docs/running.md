@@ -318,8 +318,11 @@ regression in either can fail the baseline check. Split rows do not add
 coverage or change the comparable and not-comparable metric counts. Responses
 without usable cache evidence count as unknown and are left out of both rows;
 when more than 10% of a run's first-answer samples are unknown, the split rows
-carry a warning and a pass becomes inconclusive. Endpoints that never report
-cached tokens show no split rows.
+carry a warning and a pass becomes inconclusive. When the share of cached
+requests differs by more than 10 percentage points between the runs, the split
+rows compare different populations and are inconclusive. Endpoints that never
+report cached tokens show no split rows. The terminal summary prints each split
+row's sample counts, including unknown cache evidence.
 
 The local API provides the same operation: `POST /api/runs/{run_id}/compare`
 with `{"baseline_id": "<saved-baseline-id>"}`. List references with
