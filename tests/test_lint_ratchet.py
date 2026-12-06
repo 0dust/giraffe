@@ -71,10 +71,29 @@ def test_new_code_counts_as_rise(tmp_path: Path) -> None:
     assert lr.ratchet(path, {"ruff:E501": 2, "ruff:B006": 1}, update=False) == 1
 
 
-def test_drop_passes_without_rewriting(tmp_path: Path) -> None:
+def test_drop_without_update_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = _baseline(tmp_path, {"ruff:E501": 2, "custom:optional-bag": 1})
-    assert lr.ratchet(path, {"ruff:E501": 1}, update=False) == 0
+    assert lr.ratchet(path, {"ruff:E501": 1}, update=False) == 1
+    out = capsys.readouterr().out
+    assert "ruff:E501: 2 -> 1" in out and "custom:optional-bag: 1 -> 0" in out
     assert json.loads(path.read_text()) == {"ruff:E501": 2, "custom:optional-bag": 1}
+
+
+def test_missing_baseline_fails(tmp_path: Path) -> None:
+    path = tmp_path / "lint-baseline.json"
+    assert lr.ratchet(path, {"ruff:E501": 1}, update=False) == 1
+    assert not path.exists()
+
+
+def test_missing_baseline_update_writes(tmp_path: Path) -> None:
+    path = tmp_path / "lint-baseline.json"
+    assert lr.ratchet(path, {"ruff:E501": 1}, update=True) == 0
+    assert json.loads(path.read_text()) == {"ruff:E501": 1}
+
+
+def test_unchanged_passes(tmp_path: Path) -> None:
+    path = _baseline(tmp_path, {"ruff:E501": 2})
+    assert lr.ratchet(path, {"ruff:E501": 2}, update=False) == 0
 
 
 def test_update_lowers_and_removes(tmp_path: Path) -> None:

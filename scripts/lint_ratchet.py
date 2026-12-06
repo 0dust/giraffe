@@ -230,22 +230,31 @@ def write_baseline(path: Path, counts: Counts) -> None:
 
 
 def ratchet(path: Path, new: Counts, *, update: bool) -> int:
+    if not path.exists():
+        if update:
+            write_baseline(path, new)
+            print(f"lint ratchet: wrote {path.name}")
+            return 0
+        print(f"lint ratchet: {path.name} missing; run --update")
+        return 1
     old = load_baseline(path)
-    risen = rises(old, new) if path.exists() else []
+    risen = rises(old, new)
     if risen:
         print("lint ratchet: counts rose (fix them; the baseline may only go down):")
         for line in risen:
             print(f"  {line}")
         return 1
-    if update or not path.exists():
+    lowered = [f"{k}: {v} -> {new.get(k, 0)}" for k, v in sorted(old.items()) if new.get(k, 0) < v]
+    if lowered and not update:
+        print("lint ratchet: counts dropped; run --update to lock in:")
+        for line in lowered:
+            print(f"  {line}")
+        return 1
+    if update:
         write_baseline(path, new)
         print(f"lint ratchet: wrote {path.name}")
         return 0
-    lowered = [k for k in old if new.get(k, 0) < old[k]]
-    if lowered:
-        print(f"lint ratchet: ok; {len(lowered)} sensor(s) dropped, run --update to lock in")
-    else:
-        print("lint ratchet: ok")
+    print("lint ratchet: ok")
     return 0
 
 
