@@ -588,7 +588,12 @@ class QuestionFile:
         return ConfigDraft.model_validate(values)
 
     def check_writable(self) -> None:
-        """Refuse before previewing when saving could only fail: a YAML or stdin --config cannot be rewritten."""
+        """Refuse before previewing when saving could only fail or lose data: a YAML or stdin --config
+        cannot be rewritten, and --output never replaces an existing file."""
+        if self.output is not None and (self.output.exists() or self.output.is_symlink()):
+            raise ValueError(f"Configuration already exists: {self.output}; --output writes a new file. To add to "
+                             f"its saved questions, pass --config {self.output} (a JSON configuration is rewritten "
+                             "in place) instead of --output")
         if self.pack_path is not None or self.output is not None:
             return
         if self.config_path == Path("-") or self.config_path.suffix.lower() != ".json":

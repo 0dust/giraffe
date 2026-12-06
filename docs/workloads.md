@@ -390,6 +390,13 @@ prints the preview as JSON. Without `--request-pack`, `--save` rewrites the JSON
 `--config` file; for a YAML config pass `--request-pack PATH` (created if missing),
 or `--output PATH` to write the whole configuration with its saved questions as JSON,
 as the UI's Save setup does (needed when the YAML holds an inline `request_pack`).
+`--output` only creates a new file and refuses an existing one; after the first save,
+pass that JSON file as `--config` so later commands add to it in place:
+
+```sh
+giraffe questions paste --config giraffe.yaml --file a.json --output giraffe-config.json --save
+giraffe questions paste --config giraffe-config.json --file b.json --save
+```
 
 ### Question variants
 

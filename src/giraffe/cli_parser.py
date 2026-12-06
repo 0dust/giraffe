@@ -162,8 +162,9 @@ def parser() -> argparse.ArgumentParser:
                     "is on.")
     question_actions = questions.add_subparsers(dest="questions_action", required=True)
 
-    output = ("Write the configuration with its saved questions to this JSON file instead of rewriting "
-              "--config (needed for a YAML or stdin --config)")
+    output = ("Write the configuration with its saved questions to this new JSON file instead of rewriting "
+              "--config (needed for a YAML or stdin --config); an existing file is refused, so pass it as "
+              "--config in later commands")
 
     def question_source(command: argparse.ArgumentParser, *, saves: bool = True) -> None:
         command.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration")
