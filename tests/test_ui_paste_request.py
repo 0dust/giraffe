@@ -170,17 +170,59 @@ console.log(JSON.stringify(out));
         assert result["errors"] == 'Name "alpha" is already used by a saved question.'
 
 
-def test_editing_a_name_needs_a_new_preview_before_saving():
-    result = paste_browser(r"""
+NAME_STATE = r"""
+const nameState=index=>{const form=view(),input=form.elements[`paste_name_${index}`],error=form.querySelector(`#field-paste_name_${index}-error`);
+ return [error.hidden?null:error.textContent,input.getAttribute('aria-invalid'),input.getAttribute('placeholder')];};
+const topErrors=()=>view().querySelector('.notice.error')?.textContent??null;
+"""
+
+
+def test_renaming_keeps_the_preview_and_saves_the_new_name():
+    result = paste_browser(NAME_STATE + r"""
 await openPaste('{"messages":[]}');
 type(view().elements.paste_name_0,'refund');
-const stale=saveButton().disabled;
-await click('preview-paste-request');await until(()=>!state.questionPaste.loading);
-const names=requests.filter(item=>item.path==='/api/questions/paste/preview').at(-1).body.names,fresh=!saveButton().disabled;
+const out={disabled:saveButton().disabled,stale:view().textContent.includes('Changed since the preview'),field:nameState(0)};
 await submit(view());await until(()=>state.setupWorkspace?.view==='questions');
-console.log(JSON.stringify({stale,names,fresh,ids:datasetCases().map(item=>item.fixture_id)}));
-""", [response(request()), response(request("refund"))])
-    assert result == {"stale": True, "names": ["refund"], "fresh": True, "ids": ["alpha", "beta", "refund"]}
+out.previews=requests.filter(item=>item.path==='/api/questions/paste/preview').length;out.ids=datasetCases().map(item=>item.fixture_id);
+console.log(JSON.stringify(out));
+""", [response(request())])
+    assert result == {"disabled": False, "stale": False, "field": [None, None, "refund"], "previews": 1,
+                      "ids": ["alpha", "beta", "refund"]}
+
+
+def _real_preview(names):
+    from giraffe.paste_request import preview_paste
+
+    config = RunConfig(
+        targets=[{"name": "local", "url": "http://localhost/v1", "model": "test"}], checks=["correctness"],
+        request_source="request_pack", request_pack={"version": 1, "cases": [
+            {"fixture_id": item, "messages": [{"role": "user", "content": "Hi"}], "scorer": "none"}
+            for item in ("alpha", "beta")]},
+    )
+    return preview_paste(config, '{"messages":[{"role":"user","content":"Hi"}]}\n' * len(names), names)
+
+
+def test_name_clash_shows_under_its_field_and_blocks_save_only_while_it_exists():
+    clash, twice = _real_preview(["alpha", "x"]), _real_preview(["dup", "dup"])
+    assert not clash["can_save"] and clash["requests"][0]["name_error"] in clash["errors"]
+    result = paste_browser(NAME_STATE + r"""
+await openPaste('{"messages":[]}');
+const out={server:[nameState(0),nameState(1),topErrors(),saveButton().disabled]};
+type(view().elements.paste_name_0,'beta');out.saved=[nameState(0),saveButton().disabled];
+type(view().elements.paste_name_0,'x');out.lines=[nameState(0),nameState(1),topErrors(),saveButton().disabled];
+type(view().elements.paste_name_0,'');out.empty=[nameState(0),nameState(1),topErrors(),saveButton().disabled];
+await submit(view());await until(()=>state.setupWorkspace?.view==='questions');
+out.ids=datasetCases().map(item=>item.fixture_id);out.previews=requests.filter(item=>item.path==='/api/questions/paste/preview').length;
+console.log(JSON.stringify(out));
+""", [clash])
+    used = 'Name "{}" is already used by a saved question.'
+    # The UI checks renames locally with the CLI's exact wording.
+    assert result["server"] == [[clash["requests"][0]["name_error"], "true", "alpha"], [None, None, "x"], None, True]
+    assert result["saved"] == [[used.format("beta"), "true", "beta"], True]
+    assert result["lines"] == [[twice["requests"][0]["name_error"].replace("dup", "x"), "true", "x"],
+                               [twice["requests"][1]["name_error"].replace("dup", "x"), "true", "x"], None, True]
+    assert result["empty"] == [[None, None, "request-1"], [None, None, "x"], None, False]
+    assert result["ids"] == ["alpha", "beta", "request-1", "x"] and result["previews"] == 1
 
 
 def test_stale_preview_response_is_ignored_after_text_changes():
