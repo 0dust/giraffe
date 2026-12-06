@@ -115,7 +115,7 @@ assertValues();
 validateRunForm=()=>true;validateSetupChecks=()=>{};revealSetupStep=step=>state.setupStep=step;
 for(const step of [2,3,1]){navigateSetup(step);assert.equal(state.setupStep,step);renderNew();assertValues();}
 const saved=readForm(false).config;
-api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body),migration_notes:[]};};
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body)};};
 state.detail={report:{manifest:{config:saved}},baseline_id:null};await rerun();renderNew();assertValues();
 state.config=structuredClone(bootstrap.config);state.jsonDraft=state.jsonBase='synced';renderNew();
 toast=()=>{};

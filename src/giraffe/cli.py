@@ -49,7 +49,7 @@ if _required_modules_available():
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
-                                    load_configuration, load_report, migrated_configuration, parser, report_file)
+                                    load_configuration, load_report, parser, reject_removed_command, report_file)
 else:
     raise SystemExit(states.EXIT_CODE_USAGE)
 
@@ -615,13 +615,11 @@ def _main(argv: list[str] | None = None) -> int:
         return states.EXIT_CODE_USAGE
 
     try:
+        reject_removed_command(arguments)
         args = parser().parse_args(arguments)
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
-        if arguments and arguments[0] in {"storage", "cleanup", "keep"}:
-            replacement = {"storage": "list"}.get(arguments[0], arguments[0])
-            print(f"Deprecated: giraffe {arguments[0]}; use giraffe runs {replacement}.", file=sys.stderr)
         if args.command == "mark-scale-down":
             from giraffe.scale_down_control import submit_marker
             result = submit_marker(args.run_dir, event_id=args.event_id, replica_id=args.replica_id,
@@ -655,7 +653,7 @@ def _main(argv: list[str] | None = None) -> int:
             validation_input = load_configuration(args.config)
             if args.request_pack_file is not None:
                 embed_request_pack_file(validation_input, args.request_pack_file)
-            config = migrated_configuration(validation_input)
+            config = RunConfig.model_validate(validation_input)
             from giraffe.planning import request_plan
             from giraffe.latency import load_observations
 
@@ -664,7 +662,7 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError(plan["errors"][0]["msg"])
             warnings = plan["warnings"]
             if json_output:
-                emit("success", 0, config=config.model_dump(mode="json"), migration_notes=config._migration_notes, warnings=warnings)
+                emit("success", 0, config=config.model_dump(mode="json"), warnings=warnings)
             else:
                 print("Configuration is valid. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -686,7 +684,7 @@ def _main(argv: list[str] | None = None) -> int:
             validation_input = load_configuration(args.config)
             if args.request_pack_file is not None:
                 embed_request_pack_file(validation_input, args.request_pack_file)
-            config = migrated_configuration(validation_input, ConfigDraft)
+            config = ConfigDraft.model_validate(validation_input)
             preview = pack_preview(config)
             plan = request_plan(config, pack_details=preview,
                                 observations=load_observations(args.runs_dir or Path("runs"), config))
@@ -698,7 +696,7 @@ def _main(argv: list[str] | None = None) -> int:
             plan["warnings"].extend(item["msg"] for item in guard["warnings"])
             if args.output_format == "json":
                 print(json.dumps({"config": config.model_dump(mode="json"),
-                                  "migration_notes": config._migration_notes, "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
+                                  "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
             else:
                 print("Configuration preview. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -795,11 +793,9 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command in {"ui", "web"}:
             if not 1 <= args.port <= 65535:
                 raise ValueError("Port must be between 1 and 65535")
-            defaults, migration_notes = None, []
+            defaults = None
             if args.config:
-                resolved = migrated_configuration(load_configuration(args.config))
-                defaults = resolved.model_dump(mode="json")
-                migration_notes = resolved._migration_notes
+                defaults = RunConfig.model_validate(load_configuration(args.config)).model_dump(mode="json")
                 defaults["restart_target"] = None
             import uvicorn
             from giraffe.web import HTTP_SHUTDOWN_SECONDS, create_app
@@ -815,7 +811,7 @@ def _main(argv: list[str] | None = None) -> int:
                         raise ValueError(f"port {args.port} is in use; choose another with --port") from None
                     raise
                 token = secrets.token_urlsafe(32)
-                app = create_app(runs_dir=args.runs_dir, defaults=defaults, migration_notes=migration_notes,
+                app = create_app(runs_dir=args.runs_dir, defaults=defaults,
                                  token=token, host=args.host, port=args.port, allow_restart_command=args.allow_restart_command,
                                  auto_cleanup=_auto_cleanup_policy(args), **_storage_limits(args))
                 try:
@@ -963,7 +959,7 @@ def _main(argv: list[str] | None = None) -> int:
 
             validation_input = load_configuration(args.config)
             opened = {"the --config file": args.config}
-            config = try_example_config(migrated_configuration(validation_input, ConfigDraft),
+            config = try_example_config(ConfigDraft.model_validate(validation_input),
                                         args.fixture_id, args.target_name)
             baseline = None
         else:
