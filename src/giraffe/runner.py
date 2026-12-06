@@ -37,7 +37,7 @@ from .identities import gateway_identities_only
 from .check_verdicts import (answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
                              correctness_sentence, remedy_engine, load_pass, mechanism_remedy, misses, misses_text, parallel_remedy,
                              recovery_pass, serving_pass, timing_pass)
-from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows
+from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows, solo_flags
 from .pack_results import (CACHE_NOTE, LOAD_PASS, describe_pack_passes, observed_pack_traffic,
                            pack_overlap_missing, pack_schedule_note, pack_verdict_text, repeat_pass_label)
 from .request_pack import pack_identity, pack_preview, pack_specs
@@ -2451,9 +2451,9 @@ def _answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) ->
 def _concurrency_role(run, metrics: dict, records: list, warm: list, all_records: list) -> str:
     """Whether concurrency could explain wrong answers, from overlap evidence; returns the detail lines.
 
-    Each fixture wrong while overlapping is compared with its own evidenced solo runs (streamed, overlapping
-    nothing): ``suspected`` when one was right alone, ``untested`` when none ran alone, ``excluded`` when every
-    one was also wrong alone or no wrong answer overlapped. The role is the most concurrency-implicating one.
+    Each fixture wrong while overlapping is compared with its own runs sent alone (no other same-target request
+    in flight from dispatch to completion): ``suspected`` when one was right alone, ``untested`` when none ran
+    alone, ``excluded`` when every one was also wrong alone or no wrong answer overlapped. The role is the most concurrency-implicating one.
     """
     scored = [r for r in records + warm if r.score is not None]
     flags = overlap_flags(scored, all_records, scheduling_delay_windows(run))
@@ -2461,9 +2461,9 @@ def _concurrency_role(run, metrics: dict, records: list, warm: list, all_records
     if not overlapped:
         metrics["concurrency_role"] = "excluded"
         return ""
-    alone = defaultdict(list)
+    alone, solo = defaultdict(list), solo_flags(scored, all_records)
     for r in scored:
-        if flags[id(r)] is False:
+        if solo[id(r)]:
             alone[r.fixture_id].append(r.score)
     right = [f for f in overlapped if any(alone[f])]
     untested = [f for f in overlapped if not alone[f]]

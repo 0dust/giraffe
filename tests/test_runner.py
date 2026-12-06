@@ -3399,10 +3399,11 @@ def test_measure_only_load_keeps_detail_out_of_concise_stop_summary(monkeypatch)
     run_virtual(monkeypatch, scenario())
 
 
-def _timed(fixture, start, *, score, stream=True, target="service"):
+def _timed(fixture, start, *, score, stream=True, target="service", first=1, end=100, lifetime=True):
     return RequestRecord(id=uuid.uuid4().hex, target=target, fixture_id=fixture, scenario="known_answer",
                          check_ids=["correctness"], started_at="now", status="completed", valid=True, score=score,
-                         stream=stream, timing_start_ms=start, first_output_ms=1, stream_end_ms=100)
+                         stream=stream, timing_start_ms=start, first_output_ms=first, stream_end_ms=end,
+                         dispatch_ms=start if lifetime else None, completed_ms=start + end if lifetime else None)
 
 
 class _NoDelays:
@@ -3421,12 +3422,27 @@ def test_concurrency_attribution_compares_overlapping_misses_with_solo_runs_of_t
 
 
 def test_concurrency_attribution_needs_evidenced_solo_runs():
-    # Each fixture's other run has no streamed timing: missing overlap evidence is not "ran alone".
+    # Each fixture's other run has no dispatch-to-completion timing: missing lifetime evidence is not "ran alone".
     records = [_timed("a", 0, score=False), _timed("b", 10, score=False),
-               _timed("a", 500, score=False, stream=False), _timed("b", 900, score=True, stream=False)]
+               _timed("a", 500, score=False, stream=False, lifetime=False),
+               _timed("b", 900, score=True, stream=False, lifetime=False)]
     metrics = {}
     detail = runner._concurrency_role(_NoDelays(), metrics, records, [], records)
     assert metrics["concurrency_role"] == "untested" and "a, b" in detail
+
+
+def test_concurrency_attribution_needs_the_whole_request_lifetime_alone():
+    # Dispatched together at 4 ms; classification finished at 8 ms, extraction's first output came at 16 ms.
+    # Output windows never meet, yet extraction was in flight alongside classification: not a solo control.
+    records = [_timed("arithmetic", 0, score=False, end=3), _timed("arithmetic", 0, score=False, end=3),
+               _timed("extraction", 4, score=False, first=12, end=20), _timed("classification", 4, score=True, end=4),
+               _timed("extraction", 30, score=False, end=3), _timed("extraction", 30, score=False, end=3)]
+    metrics = {}
+    detail = runner._concurrency_role(_NoDelays(), metrics, records, [], records)
+    assert "not the cause" not in detail
+    from giraffe.overlap import solo_flags
+    assert solo_flags(records, records)[id(records[2])] is False
+    assert solo_flags(records, records)[id(records[3])] is False
 
 
 def test_concurrency_attribution_names_each_fixture_by_its_own_evidence():

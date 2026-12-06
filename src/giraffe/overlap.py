@@ -155,6 +155,35 @@ def overlap_flags(records, others, delay_windows=()):
     return flags
 
 
+def solo_flags(records, others):
+    """Per record, keyed by ``id()``: True only when its whole lifetime (dispatch to completion) intersects no other
+    same-target request's lifetime. Unknown lifetimes, its own or another same-target request's, never count as solo."""
+    def lifetime(record):
+        start, end = getattr(record, "dispatch_ms", None), getattr(record, "completed_ms", None)
+        if start is None or end is None or not (math.isfinite(start) and math.isfinite(end)) or end < start:
+            return None
+        return start, end
+
+    spans, unknown = defaultdict(list), defaultdict(int)
+    for record in ({id(r): r for r in others} | {id(r): r for r in records}).values():
+        span = lifetime(record)
+        if span is None:
+            unknown[record.target] += 1
+        else:
+            spans[record.target].append(span)
+    bounds = {target: (sorted(s for s, _ in items), sorted(e for _, e in items)) for target, items in spans.items()}
+    flags = {}
+    for record in records:
+        span = lifetime(record)
+        if span is None or unknown[record.target]:
+            flags[id(record)] = False
+            continue
+        starts, ends = bounds[record.target]
+        # Lifetimes strictly intersecting [start, end]: starting before its end, less those ending by its start.
+        flags[id(record)] = bisect_left(starts, span[1]) - bisect_right(ends, span[0]) <= 1
+    return flags
+
+
 def peak_evidenced_concurrency(records, delay_windows=()):
     """Peak simultaneously active responses outside scheduling-delay windows."""
     events = defaultdict(list)
