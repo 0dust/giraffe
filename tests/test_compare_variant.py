@@ -136,6 +136,21 @@ def test_preview_counts_minimum_rounds_and_request_limit_refusal():
                                   "(Max requests).")
 
 
+def test_preview_warns_about_max_duration_only_from_latency_evidence(monkeypatch):
+    import giraffe.latency as latency
+
+    config = cv.compare_config(draft(max_requests=None, max_duration_seconds=7200), target_name="local",
+                               questions=["refund.v2"], rounds=30)
+    # 60 requests × 300 s timeout exceeds 7,200 s, but with no observations that is no evidence.
+    assert cv.preview(config)["warnings"] == [] and cv.preview(config)["refusal"] is None
+    monkeypatch.setattr(latency, "comparable_latency",
+                        lambda *args, **kwargs: {"n": 200, "p50_ms": 105_000, "p90_ms": 160_000, "cohort": "x"})
+    result = cv.preview(config, observations={"local": [{}]})
+    assert result["refusal"] is None
+    assert result["warnings"] == ["The run's maximum duration (7,200 s, Max duration) may stop the comparison "
+                                  "early; completed rounds are kept."]
+
+
 def test_preview_counts_judge_requests_separately():
     pack = family_pack()
     pack["cases"][1] = case("refund.v2", "Say K7P4 please", parent="refund", scorer="judge")
@@ -265,6 +280,46 @@ def test_errors_tool_calls_and_answer_verdicts():
     assert timeout["error"] == "timed out" and timeout["total_ms"] is None
     tool = next(item for item in section["rounds"][1]["results"] if item["question"] == "refund.v2")
     assert tool["answered_with_tool_call"] and tool["first_output_ms"] is None
+    lines = cv.comparison_lines(section, replies=True)
+    # A request cut by Stop is cancelled and not received; an error without a reply is not received either.
+    assert "  [0] refund · cancelled · first output not measured · total not measured" in lines
+    assert "      Cancelled (cancelled) · Not received" in lines
+    assert "      Error: timed out · Not received" in lines
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_cancelled_request_is_not_received_and_runs_filter_by_kind():
+    from tests.test_ux_results import run_render_checks
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    records = [record(name, number, position, score=True, elapsed_ms=10.0, input_tokens=5)
+               for number in (1, 2, 3) for position, name in enumerate(("refund", "refund.v2"))]
+    records.append(record("refund", 4, 0, status="cancelled", valid=False, error="cancelled by user"))
+    saved = json.loads(RunReport(
+        run_id="r1", started_at="2026-12-06T00:00:00+00:00", finished_at="2026-12-06T00:01:00+00:00",
+        overall="skipped", manifest={"config": config.model_dump(mode="json")}, requests=records,
+        observations={"compare_variant": cv.build_comparison(config, records)}).model_dump_json())
+    run_render_checks("const saved=" + json.dumps(saved) + r""";
+state.detail={id:'r1',state:'completed',kind:'compare_variant',report:saved};renderDetail();
+const main=document.querySelector('#main');
+const head=Array.from(main.querySelectorAll('.compare-table thead tr:first-child th'),th=>th.textContent.trim());
+assert.deepEqual(head.slice(0,3).map(text=>text.split(/\s/)[0]),['Question','Answers','Verdicts']);
+assert.match(main.querySelector('tr[data-compare-question="refund.v2"] th .compare-change').textContent,/edited/);
+assert.equal(main.querySelector('tr[data-compare-question="refund"] th .compare-change'),null);
+const rounds=main.querySelectorAll('.compare-round');
+const cut=rounds[rounds.length-1].textContent;
+assert.match(cut,/Cancelled/);assert.match(cut,/Not received/);
+assert.doesNotMatch(cut,/Empty reply|not measured tokens/);
+assert.match(rounds[0].textContent,/input 5 tokens · output not measured/);
+assert.doesNotMatch(main.innerHTML,/not measured tokens/);
+state.runs=[{id:'a',kind:'compare_variant',state:'completed',abort_reason:'stopped',targets:[]},
+  {id:'b',kind:'compare_variant',state:'completed',overall:'skipped',targets:[]},
+  {id:'c',kind:'compare_variant',state:'completed',overall:'blocked',targets:[]},
+  {id:'d',state:'completed',overall:'pass',targets:[]}];
+state.historySearch='';state.filter='compare_variant';
+assert.equal(filteredRuns().map(run=>run.id).join(','),'a,b,c');
+state.filter='stopped';assert.equal(filteredRuns().map(run=>run.id).join(','),'a');
+""", dom=True)
 
 
 def test_answer_verdict_texts():

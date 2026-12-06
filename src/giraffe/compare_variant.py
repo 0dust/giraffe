@@ -45,6 +45,8 @@ NOT_A_RUN = ("This configuration is from a Compare variant run; run it with gira
              "or Compare variant in Try one.")
 REPLY_NOT_SAVED = "Reply not saved"
 NOT_MEASURED = "not measured"
+NOT_RECEIVED = "Not received"
+NOT_RECEIVED_OUTCOMES = {"cancelled", "not_dispatched", "intentional_stop"}  # cut by Stop or a run limit
 NO_SUCCESSFUL_REPLIES = "No successful replies"
 CACHE_NOT_REPORTED = "Cache use not reported"
 DEFINITIONS = {
@@ -173,7 +175,9 @@ def preview(config: Any, *, observations: dict | None = None) -> dict:
           and low > config.max_duration_seconds):
         refusal = (f"Cannot compare variant: {requests:,} requests are estimated to need at least {low:,g} s, "
                    f"more than the run's maximum of {config.max_duration_seconds:,g} s (Max duration).")
-    elif config.max_duration_seconds is not None and plan.get("could_exceed_limit"):
+    elif (config.max_duration_seconds is not None and plan.get("has_complete_time_estimate")
+          and (plan.get("estimated_high_seconds") or 0) > config.max_duration_seconds):
+        # Only latency-based estimates warn; the timeout worst case (requests × request timeout) alone does not.
         warnings.append(f"The run's maximum duration ({config.max_duration_seconds:,g} s, Max duration) may "
                         "stop the comparison early; completed rounds are kept.")
     return {"reference": settings.reference, "questions": [settings.reference, *settings.questions],
@@ -448,8 +452,11 @@ def _verdict_line(title: str, verdict: dict) -> str:
 
 
 def _reply_text(result: dict) -> str:
+    if result["outcome"] in NOT_RECEIVED_OUTCOMES:
+        return f"Cancelled ({result['error']}) · {NOT_RECEIVED}" if result["error"] else f"Cancelled · {NOT_RECEIVED}"
     if result["error"]:
-        return f"Error: {result['error']}"
+        received = result["reply"] or result["tool_calls"]
+        return f"Error: {result['error']}" + ("" if received else f" · {NOT_RECEIVED}")
     if not result["reply_saved"]:
         return REPLY_NOT_SAVED
     if result["answered_with_tool_call"]:
@@ -500,7 +507,8 @@ def comparison_lines(section: dict, *, replies: bool = False) -> list[str]:
             lines.append(f"Round {item['round']}" + ("" if item["complete"] else " (not completed)") + ": "
                          + ", ".join(item["order"]))
             for result in item["results"]:
-                score = {True: "correct", False: "not correct"}.get(result["score"], "not scored")
+                score = ("cancelled" if result["outcome"] in NOT_RECEIVED_OUTCOMES else
+                         {True: "correct", False: "not correct"}.get(result["score"], "not scored"))
                 lines.append(f"  [{result['position']}] {result['question']} · {score} · first output "
                              f"{_ms(result['first_output_ms'])} · total {_ms(result['total_ms'])}")
                 lines.append("      " + _reply_text(result))
