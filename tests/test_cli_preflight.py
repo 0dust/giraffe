@@ -275,8 +275,8 @@ def test_run_help_has_all_flags_examples_and_exit_codes(capsys):
     assert "(default: 300)" not in output
     help_text = " ".join(output.split())  # Argparse wraps the longer field labels.
     assert help_text.count("(default: Not set)") == 3
-    assert ("Maximum inference requests charged across all targets. Not charged: the connection preflight "
-            "and the readiness probe after a cold-start restart; the report lists them as exempt "
+    assert ("Maximum inference requests charged across all targets. Not charged: the connection preflight, "
+            "the readiness probe after a cold-start restart and Compare variant's resend without streaming; the report lists them as exempt "
             "(default: Not set)") in help_text
     for label in ["Simultaneous limit across the suite",
                   "Maximum duration in seconds"]:

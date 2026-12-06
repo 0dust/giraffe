@@ -1946,6 +1946,24 @@ class ScaleDownSubresult(Model):
     metrics: dict[str, Any] = Field(default_factory=dict)
 
 
+class CompareVariantSettings(Model):
+    """A Compare variant run: the reference and the other questions of one family, sent once per round."""
+
+    reference: str = Field(min_length=1, description="Question every other question is compared with.")
+    questions: list[str] = Field(min_length=1, max_length=10,
+                                 description="Other questions of the same family (up to 10).")
+    rounds: int = Field(default=10, ge=3, le=30, description="Each round sends every question once, in a new shuffled order.")
+    save_answers: bool = Field(default=True, description="Keep reply text in the report; off shows 'Reply not saved'.")
+
+    @model_validator(mode="after")
+    def distinct_questions(self):
+        if self.reference in self.questions:
+            raise ValueError(f"Question '{self.reference}' is the reference; choose other questions to compare")
+        if len(set(self.questions)) != len(self.questions):
+            raise ValueError("Choose each question once")
+        return self
+
+
 class RunConfig(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     targets: list[Target] = Field(min_length=1)
@@ -1955,7 +1973,7 @@ class RunConfig(Model):
     concurrency: int | None = Field(default=None, ge=1, le=MAX_SIMULTANEOUS_REQUESTS,
                              description="Maximum simultaneous target requests across the run, chosen by the user; not detected hardware capacity.")
     max_requests: int | None = Field(default=None, ge=1,
-                              description="Maximum inference requests charged across all targets; the connection preflight and readiness probe after a cold-start restart are not charged and are reported as exempt, while scheduled requests can use budget without being sent to the endpoint and AI judge calls use separate limits.")
+                              description="Maximum inference requests charged across all targets; the connection preflight, readiness probe after a cold-start restart and Compare variant's resend without streaming are not charged and are reported as exempt, while scheduled requests can use budget without being sent to the endpoint and AI judge calls use separate limits.")
     max_duration_seconds: float | None = Field(default=None, gt=0)
     max_memory_mb: int = Field(default=4096, ge=0,
         description="Maximum memory (RAM growth during this run) in MiB, sampled about once per second; 0 disables. Exceeding it stops unfinished work with partial evidence.")
@@ -2010,6 +2028,7 @@ class RunConfig(Model):
     restart_target: str | None = None
     limits: Limits = Field(default_factory=Limits)
     test_options: dict[str, CheckOptions] = Field(default_factory=dict)
+    compare_variant: CompareVariantSettings | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -2187,6 +2206,14 @@ class RunConfig(Model):
             errors = request_plan(self)["errors"]
             if errors:
                 load_validation_error(errors[0]["fields"], errors[0]["msg"])
+        if self.compare_variant is not None:
+            settings = self.compare_variant
+            if self.request_source != "request_pack" or self.checks != ["correctness"] or len(self.targets) != 1:
+                raise ValueError("compare_variant runs one target with saved questions and Answer correctness only")
+            ids = {case.fixture_id for case in self.request_pack.cases} if self.request_pack else set()
+            missing = [name for name in [settings.reference, *settings.questions] if name not in ids]
+            if missing:
+                raise ValueError(f"No saved question named '{missing[0]}'")
         from giraffe.deployment import sanitize
         if self.request_source != "request_pack":
             self.request_options = sanitize(self.request_options)
@@ -2353,6 +2380,8 @@ class RunConfig(Model):
             result.pop("gateway_attribution", None)
         if self.gateway_policy is None:
             result.pop("gateway_policy", None)
+        if self.compare_variant is None:
+            result.pop("compare_variant", None)
         return result
 
     @field_serializer("limits")
@@ -2398,6 +2427,13 @@ class ConfigDraft(RunConfig):
     targets: list[DraftTarget] = Field(min_length=1)
     checks: list[str] = Field(default_factory=lambda: list(DEFAULT_CHECKS))
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_compare_variant(cls, values: Any) -> Any:
+        """A Compare variant run's saved config opens as ordinary editable settings."""
+        if isinstance(values, dict) and "compare_variant" in values:
+            values = {key: value for key, value in values.items() if key != "compare_variant"}
+        return values
 
     def validate_request_pack_presence(self) -> None:
         # Selecting an empty dataset is a valid editing state, never a runnable one.
@@ -2844,7 +2880,7 @@ class TargetRequestCounts(TypedDict):
     budget_counted_unsent: Annotated[int, Field(ge=0, description="Charged offers not sent to the endpoint, including pending reservations and dropped offers without a refund.")]
     budget_exempt: Annotated[int, Field(ge=0, description="Sent inference requests exempt from max_requests.")]
     saved_observations: Annotated[int, Field(ge=0, description="Measurement records present in report.json requests after retention, excluding setup probes; evidence_dropped_count separately counts journal drops.")]
-    budget_exempt_by_reason: Annotated[dict[Literal["preflight", "restart_readiness"], Annotated[int, Field(ge=0)]], Field(description="Sent exempt inference requests grouped by connection preflight or restart readiness reason.")]
+    budget_exempt_by_reason: Annotated[dict[Literal["preflight", "restart_readiness", "stream_resend"], Annotated[int, Field(ge=0)]], Field(description="Sent exempt inference requests grouped by connection preflight, restart readiness or Compare variant non-streaming resend reason.")]
 
 
 class RequestCounts(TargetRequestCounts):

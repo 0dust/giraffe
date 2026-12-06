@@ -317,6 +317,7 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
     self-contained command: flags when they rebuild the exact configuration,
     otherwise the configuration embedded in a native shell command.
     `needs_settings` names, per catalog check, why `--from` cannot add it.
+    A Compare variant run gets neither command (`from` and `portable` are null).
     """
     saved = report.manifest.get("config") or {}
     restart_target = saved.get("restart_target")
@@ -328,6 +329,9 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
                               "source_shell": display_path(source), "source_kind": "file" if report_file else "folder",
                               "from": f"{program} --from {display_path(source)}",
                               "portable": None, "needs_settings": {}}
+    if saved.get("compare_variant"):
+        result["from"] = None  # Compare variant runs again only through giraffe compare-variant / Try one
+        return result
     try:
         values = deepcopy(saved)  # Validation must not change the report being exported.
         values.pop("restart_target", None)

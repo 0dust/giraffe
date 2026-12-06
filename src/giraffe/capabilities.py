@@ -226,6 +226,29 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
             "try_example_fields": ["config", "fixture_id", "target_name"],
             "try_example_cli": "giraffe try-example --config FILE --case ID --target NAME --output DIRECTORY",
             "try_example_behavior": "One selected dataset case and target; correctness only, no restart or traffic stages; configured judges run afterward.",
+            "compare_variant_api": "POST /api/runs/compare-variant",
+            "compare_variant_preview_api": "POST /api/runs/compare-variant/preview",
+            "compare_variant_fields": ["config", "target_name", "fixture_ids", "reference", "rounds", "save_answers"],
+            "compare_variant_cli": ("giraffe compare-variant --config FILE [--request-pack PATH] --target NAME "
+                                    "[--reference ID] --case ID [--case ID ...] [--rounds N] [--no-save-answers] "
+                                    "[--dry-run] [--replies] [--output DIRECTORY] [--runs-dir DIRECTORY] "
+                                    "[--output-format text|json]"),
+            "compare_variant_behavior": ("One target; the reference (default: the family's original) and up to 10 other "
+                                         "questions of its family; 3-30 rounds (default 10), each sending every question once "
+                                         "in a new shuffled order, one streamed request at a time. Requests = rounds × "
+                                         "questions; AI evaluator requests are separate. Refused before sending when Max requests, "
+                                         "or Max duration by latency estimates from earlier runs, cannot fit every round; "
+                                         "without an estimate the preview warns that Max duration may stop the run early. "
+                                         "If the server cannot stream, the request that found it is resent once without "
+                                         "streaming (one extra request, exempt from Max requests and listed as stream_resend) "
+                                         "and the rest of the run is not streamed; timings then show not "
+                                         "measured. Listed as Compare variant; no pass/fail result (blocked when no request "
+                                         "got a successful reply), never a baseline, never used for planning or previously "
+                                         "failed answers. giraffe run and POST /api/runs refuse a Compare variant configuration."),
+            "compare_variant_verdicts": ("Time to first output and time per output token: round-by-round two-sided sign test "
+                                         "at 5% divided by the number of questions compared (Bonferroni); rounds count only "
+                                         "when both are measured, ties count as neither. Faster/Slower or Inconclusive, "
+                                         "always with 'won X of Y rounds' and the median difference. Total time has no verdict."),
         },
         "request_pack": {
             "version": 1, "schema": RequestPack.model_json_schema(),

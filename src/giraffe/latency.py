@@ -87,7 +87,8 @@ def latency_summary(report: RunReport) -> dict:
     """Summarize actual specs and measured conditions without retaining answers."""
     config = report.manifest.get("config", {})
     summary = {"version": 3, "finished_at": report.finished_at, "targets": []}
-    if config.get("restart_target"):
+    if config.get("restart_target") or config.get("compare_variant"):
+        # Compare variant rounds never feed planning latency or "previously failed answers" warnings.
         return summary
     targets = config.get("targets", [])
     ceiling = config.get("concurrency")

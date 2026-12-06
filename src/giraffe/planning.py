@@ -1271,7 +1271,12 @@ def request_plan(config: RunConfig | ConfigDraft, *,
                          else "context_limit")
         warn_output_space(CHECK_NAMES[check], options.get("max_output_tokens", config.max_output_tokens),
                           options.get("context_limit", config.context_limit), output_field, context_field)
-    if pack_selected and "correctness" in selected:
+    compare = getattr(config, "compare_variant", None)
+    if pack_selected and "correctness" in selected and compare is not None:
+        count = len(run_cases(config.request_pack)) * compare.rounds
+        add("pack_control", count, f"Compare variant: {compare.rounds} rounds, each sending every selected question "
+            "once in a new shuffled order, one request at a time.", source="your dataset", title=SERIAL_PASS)
+    elif pack_selected and "correctness" in selected:
         count = len(run_cases(config.request_pack)) if pack else None
         add("pack_control", count, "Sends each of your questions once. The answer and arrival checks reuse these results."
             if pack else "Add your questions to calculate their request count.",
@@ -1279,7 +1284,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         if not pack:
             warnings.append("The selected dataset is empty; request counts and run readiness are incomplete.")
 
-    if pack_selected and "correctness" in selected and "load" not in selected and pack:
+    if pack_selected and "correctness" in selected and "load" not in selected and pack and compare is None:
         concurrency = config.effective_check("correctness")["concurrency"]
         count = max(len(run_cases(config.request_pack)), concurrency)
         add("pack_loaded", count, "Repeats your questions at the configured concurrency.",

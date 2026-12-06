@@ -89,8 +89,9 @@ independently.
   pending reservations and dropped offers without a refund; the report adds
   “counted but not sent” when this count is nonzero.
 - `budget_exempt`: sent inference requests outside the limit, grouped in
-  `budget_exempt_by_reason` as `preflight` (the connection preflight) or
-  `restart_readiness` (the readiness probe after a cold-start restart).
+  `budget_exempt_by_reason` as `preflight` (the connection preflight),
+  `restart_readiness` (the readiness probe after a cold-start restart) or
+  `stream_resend` (Compare variant's single resend without streaming).
 - `saved_observations`: measurement records present in the written report.json
   `requests` list, excluding the `readiness` and `performance_evidence_probe` setup
   probes. `evidence_dropped_count` covers journal drops; a record dropped from
@@ -323,7 +324,9 @@ settings and headers only, not tool definitions, tool-call arguments or messages
 Scoring applies to the final answer. A reply that makes tool calls, with or without
 text beside them, shows "Answered with a tool call" with the calls; a question with an
 answer check counts it as not correct, it is never sent to AI judges, and its
-first-output timing is unknown. When the server answers with an HTTP error, the
+first-output timing is unknown. A call cut off by the output limit is not a
+tool-call reply: it follows the truncation rules and counts as not scored, also in
+Compare variant. When the server answers with an HTTP error, the
 request shows "Server rejected the request" with the server's reason (for example
 llama.cpp without `--jinja`: `HTTP 500: tools param requires --jinja flag`). It
 counts as an error, not a wrong answer, and is left out of the pass rate; the error
@@ -488,6 +491,80 @@ The `--from` object may set `messages`, `scorer`, `expected`, `rubric`,
 `max_tokens` or `max_completion_tokens` replaces the question's existing limit
 field, so a question saved with `max_completion_tokens` keeps that field. `--name`, `--note` and `--include-in-runs` set the rest.
 `--text ""` clears a note; repeat `--case` to remove several questions.
+
+### Compare variant
+
+**Compare variant** sends questions from one family several times each and
+compares every chosen question with a reference, on one target. Open **Try one**
+on a question whose family has at least two questions, pick the target, the
+reference (default: the family's original), up to 10 other questions of the
+family, the rounds (3–30, default 10) and **Save answers**; the button shows the
+request count ("Send 30 requests"). From the CLI:
+
+```sh
+# Preview: request count, AI evaluator requests, minimum rounds and any refusal. Sends nothing.
+giraffe compare-variant --config giraffe.yaml --request-pack questions.json --target local \
+  --case refund.v2 --case refund.v3 --rounds 10 --dry-run
+giraffe compare-variant --config giraffe.yaml --request-pack questions.json --target local \
+  --reference refund --case refund.v2 --case refund.v3 --rounds 10 --no-save-answers
+# Read it again, with each round's replies, or as JSON.
+giraffe report runs/<run> --replies
+giraffe report runs/<run> --output-format json
+```
+
+- **Rounds.** Each round sends every selected question once, in a newly
+  shuffled order, one streamed request at a time, with the same settings except
+  what each question stores. There are no traffic stages or restarts.
+  Requests = rounds × questions; AI evaluator requests are counted separately.
+- **Limits.** The run keeps your Max requests and Max duration. When Max requests
+  cannot fit every round, the run is refused before sending and names the limit, for example
+  `Cannot compare variant: 30 requests exceed the run's maximum of 20 requests (Max requests).`
+  Max duration is refused the same way only when latency estimates from earlier runs
+  show the rounds cannot fit. Without such an estimate the preview warns
+  `No latency estimate from earlier runs: the run's maximum duration (60 s, Max duration) may stop the comparison early; completed rounds are kept.`
+  and a run cut short keeps its completed rounds.
+- **Stop.** Stopping keeps completed rounds ("4 of 10 rounds completed"); a round
+  cut short is listed but left out of the results.
+- **Server that cannot stream.** When the server answers a streamed request with
+  plain JSON, that request is sent once more without streaming and the rest of the
+  run is not streamed. The extra request does not count toward Max requests; it is
+  listed as exempt (`stream_resend`) in the request counts. Answers are still
+  scored; time to first output and time per output token show "not measured" and
+  their verdicts are "Inconclusive (Not measured)".
+- **No successful replies.** When requests were sent but none got a successful
+  reply, the run is shown as blocked ("No successful replies"), the per-round
+  errors stay listed, and `giraffe compare-variant` exits with the blocked exit code.
+- **Results.** One row per question, reference first: change summary, answers
+  (correct/scored, replies not scored, errors, tool-call replies), median time to first output, time
+  per output token and total time, input tokens, median uncached input tokens
+  (input minus cached, when the server reports cached tokens) and reasoning tokens
+  when reported. Each round's reply, score, timings and errors are kept; with Save
+  answers off, replies show "Reply not saved".
+- **Timing verdicts.** Time to first output (the first streamed output of either
+  kind, reasoning or answer) and time per output token ((last answer output − first
+  output) / (completion tokens − 1)) are judged separately. Rounds are compared
+  pairwise with the reference; a round counts only when both values are measured,
+  and equal values are neither a win nor a loss. "Faster" or "Slower" needs a
+  two-sided sign test at 5% divided by the number of questions compared
+  (Bonferroni); otherwise "Inconclusive". The minimum rounds for any verdict are
+  6 for one question, 7 for three and 9 for ten; fewer counted rounds are
+  "Inconclusive (Too few rounds)". Each verdict shows "won X of Y rounds" and the
+  median difference. Total time has no verdict, because it depends on answer length.
+  Errors, timeouts and tool-call replies leave that round's first-output timing unknown.
+- **Answers.** "More correct answers" or "Fewer correct answers" with counts
+  (4/5 vs 5/5), or "Same"; "Different answer checks" when the two questions check
+  answers differently, "Not checked" without an answer check, "Unknown" without
+  scored replies.
+- **Prompt cache.** When the server reports cached tokens, "Cache reuse differed in
+  K of N rounds" counts rounds where only one of the two questions reused cache; a
+  question reused the cache in a round when more than half of its input tokens were
+  cached. Otherwise "Cache use not reported".
+- **Not a check run.** Compare variant runs are listed in recent runs as
+  **Compare variant**, can be reopened and exported (report.html, `giraffe report`),
+  have no pass/fail result, are never baselines, and never feed request planning or
+  the "previously failed answers" warnings. Their settings run again only through
+  `giraffe compare-variant` or Try one: `giraffe run` (including `--from`) refuses
+  them, and opening them in Setup drops the Compare variant choices.
 
 ### Replay saved prompts against vLLM
 

@@ -22,6 +22,7 @@ export function conditionPage(conditions,{conditionId,target,status,page=1,pageS
 
 // The commands each export action offers. `checks` replaces the run's checks; null keeps them.
 export function nextRunCommand(next,{checks=null,portable=false,extra=''}={}) {
+  if(!next?.from)return null;
   if(!portable)return `${next.from}${checks?` --checks ${checks.join(',')}`:''}${extra}`;
   const command=next.portable;if(!command)return null;
   if(command.kind==='flags')return `${command.command}${checks?` --checks ${checks.join(',')}`:` --checks ${next.checks.join(',')}`}${extra}`;

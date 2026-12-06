@@ -356,6 +356,8 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             "live_request_count": request_feed.get("live_request_count", meta.get("live_request_count", 0)),
             "live_conditions": condition_rows,
             "live_checks": list(live.get("checks", {}).values()),
+            # Compare variant results after the latest finished round (rows without per-round detail).
+            "live_comparison": live.get("live_comparison"),
             "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
             "terminal": state in states.RUN_TERMINAL_STATES,
             "recovery": recovery_object,
@@ -369,6 +371,9 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                {"bytes": run_size(directory), "kept": (directory / ".keep").is_file()}),
             "started_at": (persisted or summary or {}).get("started_at", meta.get("started_at")),
             "finished_at": (persisted or summary or {}).get("finished_at", meta.get("finished_at"))}
+    from giraffe.compare_variant import run_kind
+
+    detail["kind"] = run_kind(detail["config"] or {})  # "compare_variant" (listed as Compare variant) or "run"
     if stable:
         for key in VOLATILE_METADATA:
             detail.pop(key, None)
