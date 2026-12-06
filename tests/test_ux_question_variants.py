@@ -1,0 +1,250 @@
+"""My questions shows variant families and the editor makes, explains and saves variants."""
+
+import json
+
+import pytest
+
+from tests.test_ui_question_navigation import navigation_browser
+
+
+pytestmark = pytest.mark.realtime(reason="runs the question manager in a Node subprocess")
+
+PACK = {"version": 1, "cases": [
+    {"fixture_id": "refund.v2", "parent": "refund", "note": "Shorter wording", "include_in_runs": True,
+     "messages": [{"role": "user", "content": "Refund rules?"}], "scorer": "exact", "expected": "30 days"},
+    {"fixture_id": "refund", "messages": [{"role": "user", "content": "What is the refund policy?"}],
+     "scorer": "exact", "expected": "30 days"},
+    {"fixture_id": "other", "messages": [{"role": "user", "content": "Other question"}],
+     "scorer": "judge", "expected": "Other"},
+    {"fixture_id": "refund.v3", "parent": "refund.v2",
+     "messages": [{"role": "user", "content": "Refund rules, briefly?"}], "scorer": "exact", "expected": "30 days"},
+    {"fixture_id": "refund.v4", "parent": "refund",
+     "messages": [{"role": "user", "content": "Refund window?"}], "scorer": "contains", "expected": "30"},
+]}
+
+SETUP = r"""
+const PACK=""" + json.dumps(PACK) + r""";
+state.config.request_source='request_pack';state.config.request_pack=structuredClone(PACK);
+const responses={};
+const same=(actual,expected)=>assert.equal(JSON.stringify(actual),JSON.stringify(expected));
+api=async(path,options={})=>{
+ const body=options.body?JSON.parse(options.body):null;requests.push({path,body});
+ if(path==='/api/config/draft')return {config:body};
+ if(responses[path])return responses[path](body);
+ throw Error('Unexpected request: '+path);
+};
+const names=()=>document.querySelectorAll('#question-manager-list tbody tr').map(row=>row.querySelector('strong').textContent);
+const row=id=>document.querySelectorAll('#question-manager-list tbody tr').find(row=>row.querySelector('strong').textContent===id);
+const button=(action,id)=>document.querySelector('[data-action="'+action+'"][data-case-index="'+datasetCases().findIndex(item=>item.fixture_id===id)+'"]');
+async function press(target){assert(target,'Missing button');return listeners.click({target,preventDefault(){}});}
+renderNew();await click('manage-questions');
+"""
+
+
+def run(body):
+    return navigation_browser(SETUP + body)
+
+
+def test_rows_follow_family_order_with_indent_label_and_include_state():
+    run(r"""
+same(names(),['refund','refund.v2','refund.v3','refund.v4','other']);
+assert.equal(row('refund').getAttribute('class'),null);
+assert.equal(row('refund.v2').getAttribute('class'),'question-variant');
+assert.equal(row('refund.v2').getAttribute('style'),'--variant-depth:1');
+assert.equal(row('refund.v3').getAttribute('style'),'--variant-depth:2');
+assert.equal(row('refund.v2').querySelector('.variant-label').textContent,'variant of refund');
+assert.equal(row('refund.v3').querySelector('.variant-label').textContent,'variant of refund.v2');
+assert.equal(row('refund.v2').querySelector('.variant-include').textContent,'Include in runs: on');
+assert.equal(row('refund.v4').querySelector('.variant-include').textContent,'Include in runs: off');
+assert.equal(row('refund').querySelector('.variant-label'),null);
+for(const id of names())same(row(id).querySelectorAll('.dataset-row-actions button').map(b=>b.textContent),['Try one','Make variant','Edit','Remove']);
+same(row('refund').querySelectorAll('.dataset-row-actions button').map(b=>b.dataset.action),['try-example','make-variant','edit-example','remove-example']);
+assert.equal(document.querySelector('.dataset-count').textContent,'5 of 5 questions');
+type(document.querySelector('[name="question_search"]'),'briefly');
+same(names(),['refund.v3']);assert.equal(row('refund.v3').getAttribute('style'),'--variant-depth:2');
+type(document.querySelector('[name="question_search"]'),'');
+await press(button('try-example','refund.v2'));
+assert.equal(state.datasetTry.fixture_id,'refund.v2');
+""")
+
+
+def test_family_collapses_and_stays_collapsed_across_rerender():
+    run(r"""
+const toggle=()=>row('refund').querySelector('[data-action="toggle-family"]');
+assert.equal(toggle().textContent,'Hide 3 variants');assert.equal(toggle().getAttribute('aria-expanded'),'true');
+assert.equal(row('refund.v2').querySelector('[data-action="toggle-family"]').textContent,'Hide 1 variant');
+assert.equal(row('refund.v4').querySelector('[data-action="toggle-family"]'),null);
+assert.equal(row('other').querySelector('[data-action="toggle-family"]'),null);
+await press(toggle());
+same(names(),['refund','other']);
+assert.equal(toggle().textContent,'Show 3 variants');assert.equal(toggle().getAttribute('aria-expanded'),'false');
+assert.equal(document.activeElement,toggle());
+updateQuestionManagerList();openQuestionManager();
+same(names(),['refund','other']);
+await press(toggle());same(names(),['refund','refund.v2','refund.v3','refund.v4','other']);
+await press(row('refund.v2').querySelector('[data-action="toggle-family"]'));
+same(names(),['refund','refund.v2','refund.v4','other']);
+""")
+
+
+def test_make_variant_opens_editor_with_summary_markers_and_saves():
+    run(r"""
+let changesCalls=0;
+responses['/api/questions/make-variant']=body=>({item:{...structuredClone(body.request_pack.cases[1]),fixture_id:'refund.v5',parent:'refund',
+ messages:[{role:'user',content:'What is the refund policy?'},{role:'user',content:'Answer briefly.'}]}});
+responses['/api/questions/changes']=()=>{changesCalls++;return {identical:false,summary:['message [0] edited','message added at [1]'],messages:['edited','added'],removed:[]};};
+await press(button('make-variant','refund'));
+const request=requests.find(r=>r.path==='/api/questions/make-variant');
+assert.equal(request.body.fixture_id,'refund');same(request.body.request_pack,PACK);
+assert.equal(state.setupWorkspace.view,'question-editor');
+assert.equal(document.querySelector('#setup-workspace-title').textContent,'Make variant');
+assert.equal(document.querySelector('.variant-of').textContent,'Variant of refund');
+const note=document.querySelector('[name="example_note"]');
+assert.equal(note.getAttribute('maxlength'),'200');assert(note.closest('.form-field').textContent.includes('What changed'));
+const toggle=document.querySelector('[name="example_include_in_runs"]');
+assert.equal(toggle.type,'checkbox');assert.equal(toggle.getAttribute('role'),'switch');assert.equal(toggle.checked,false);
+const field=toggle.closest('.form-field');assert(field.textContent.includes('Include in runs'));
+const help=field.querySelector('.field-help').textContent;
+assert(help.includes('Answer correctness')&&help.includes('Load test')&&help.includes('Try one always works'));
+await until(()=>document.querySelectorAll('#variant-changes li').length===2,'Change summary missing');
+const status=document.querySelector('#variant-changes');assert.equal(status.getAttribute('role'),'status');
+same(status.querySelectorAll('li').map(li=>li.textContent),['message [0] edited','message added at [1]']);
+const changesRequest=requests.find(r=>r.path==='/api/questions/changes');
+assert.equal(changesRequest.body.parent.fixture_id,'refund');assert.equal(changesRequest.body.variant.messages.length,2);
+const rows=document.querySelectorAll('#example-messages .example-message');
+assert(rows[0].classList.contains('message-changed'));assert(rows[1].classList.contains('message-changed'));
+assert.equal(rows[0].querySelector('.message-change-marker').textContent,'Edited');
+assert.equal(rows[1].querySelector('.message-change-marker').textContent,'Added');
+// Typing refreshes after the debounce; a failed refresh keeps the previous summary.
+const before=changesCalls;type(document.querySelector('[name="message_0_content"]'),'Refund policy?');
+assert.equal(changesCalls,before);
+responses['/api/questions/changes']=()=>{changesCalls++;throw Error('offline');};
+while(timers.length)timers.shift()();await until(()=>changesCalls>before);
+assert.equal(document.querySelectorAll('#variant-changes li').length,2);
+assert.equal(document.querySelectorAll('#example-messages .message-change-marker').length,2);
+type(note,'  Ask for brevity  ');toggle.checked=true;
+await submit(document.querySelector('#dataset-example-form'));
+await until(()=>state.setupWorkspace.view==='questions');
+const saved=requests.filter(r=>r.path==='/api/config/draft').at(-1).body.request_pack.cases;
+assert.equal(saved.length,6);
+const variant=saved.at(-1);
+assert.equal(variant.fixture_id,'refund.v5');assert.equal(variant.parent,'refund');
+assert.equal(variant.note,'Ask for brevity');assert.equal(variant.include_in_runs,true);
+assert.equal(state.setupWorkspace.view,'questions');
+same(names(),['refund','refund.v2','refund.v3','refund.v4','refund.v5','other']);
+""")
+
+
+def test_stale_change_summary_responses_are_ignored():
+    run(r"""
+const pending=[];
+responses['/api/questions/changes']=()=>new Promise(resolve=>pending.push(resolve));
+await press(button('edit-example','refund.v4'));
+assert.equal(document.querySelector('#setup-workspace-title').textContent,'Edit question');
+assert.equal(document.querySelector('.variant-of').textContent,'Variant of refund');
+await until(()=>pending.length===1);
+const editor=state.datasetEditor;refreshVariantChanges(editor);await until(()=>pending.length===2);
+pending[1]({identical:true,summary:[],messages:['same'],removed:[]});
+await until(()=>document.querySelectorAll('#variant-changes li').length===1);
+pending[0]({identical:false,summary:['message [0] edited'],messages:['edited'],removed:[]});
+for(let i=0;i<20;i++)await Promise.resolve();
+same(document.querySelectorAll('#variant-changes li').map(li=>li.textContent),['No changes from refund']);
+assert.equal(document.querySelectorAll('.message-change-marker').length,0);
+""")
+
+
+def test_capacity_refusal_is_shown_in_the_question_list():
+    run(r"""
+responses['/api/questions/make-variant']=()=>{throw Error('Cannot make variant: Saved questions would use 1,050,213 of 1,048,576 allowed bytes.');};
+await press(button('make-variant','other'));
+const error=document.querySelector('#question-manager-error');
+assert.equal(error.hidden,false);
+assert.equal(error.textContent,'Cannot make variant: Saved questions would use 1,050,213 of 1,048,576 allowed bytes.');
+assert.equal(state.setupWorkspace.view,'questions');assert.equal(state.datasetEditor,null);
+""")
+
+
+def test_editing_a_variant_saves_fields_and_rename_relinks_children():
+    run(r"""
+responses['/api/questions/changes']=()=>({identical:false,summary:['message [0] edited'],messages:['edited'],removed:[]});
+await press(button('edit-example','refund.v2'));
+assert.equal(document.querySelector('#setup-workspace-title').textContent,'Edit question');
+assert.equal(document.querySelector('[name="example_note"]').value,'Shorter wording');
+const toggle=document.querySelector('[name="example_include_in_runs"]');assert.equal(toggle.checked,true);
+type(document.querySelector('[name="example_id"]'),'refund-short');
+type(document.querySelector('[name="example_note"]'),'   ');toggle.checked=false;
+await submit(document.querySelector('#dataset-example-form'));
+await until(()=>state.setupWorkspace.view==='questions');
+const cases=requests.filter(r=>r.path==='/api/config/draft').at(-1).body.request_pack.cases;
+const byId=Object.fromEntries(cases.map(item=>[item.fixture_id,item]));
+assert.equal(cases[0].fixture_id,'refund-short');assert.equal(byId['refund-short'].parent,'refund');
+assert(!Object.hasOwn(byId['refund-short'],'note'));assert(!Object.hasOwn(byId['refund-short'],'include_in_runs'));
+assert.equal(byId['refund.v3'].parent,'refund-short');assert.equal(byId['refund.v4'].parent,'refund');
+assert(!Object.hasOwn(byId.refund,'parent'));
+""")
+
+
+def test_server_refusal_of_unchanged_variant_shows_in_editor():
+    run(r"""
+responses['/api/questions/changes']=()=>({identical:true,summary:[],messages:['same'],removed:[]});
+await press(button('edit-example','refund.v4'));
+api=async(path)=>{requests.push({path});if(path==='/api/config/draft')throw Error('No changes from refund');return {identical:true,summary:[],messages:['same'],removed:[]};};
+await submit(document.querySelector('#dataset-example-form'));
+const error=document.querySelector('#dataset-error');await until(()=>!error.hidden);
+const shown=document.querySelector('#dataset-error');
+assert.equal(shown,error);assert.equal(error.textContent,'No changes from refund');
+assert.equal(state.setupWorkspace.view,'question-editor');
+""")
+
+
+def test_unchanged_variant_is_refused_with_exact_text_before_saving():
+    run(r"""
+responses['/api/questions/changes']=()=>({identical:true,summary:[],messages:['same'],removed:[]});
+await press(button('edit-example','refund.v4'));
+let applied=0;const realApply=applyDataset;applyDataset=async(...args)=>{applied++;return realApply(...args);};
+const before=requests.length;
+await submit(document.querySelector('#dataset-example-form'));
+const error=document.querySelector('#dataset-error');await until(()=>!error.hidden);
+assert.equal(error.textContent,'No changes from refund');
+const sent=requests.slice(before);
+assert(sent.some(r=>r.path==='/api/questions/changes'&&r.body.parent.fixture_id==='refund'&&r.body.variant.fixture_id==='refund.v4'));
+assert(!sent.some(r=>r.path==='/api/config/draft'));assert.equal(applied,0);
+assert.equal(state.setupWorkspace.view,'question-editor');
+assert.equal(document.querySelector('#dataset-example-form button[type="submit"]').disabled,false);
+""")
+
+
+def test_remove_uses_the_server_relink_rules():
+    run(r"""
+const relinked={version:1,cases:PACK.cases.filter(item=>item.fixture_id!=='refund').map(item=>{
+ const copy=structuredClone(item);if(copy.parent==='refund'){delete copy.parent;delete copy.note;delete copy.include_in_runs;}return copy;})};
+responses['/api/questions/remove']=()=>({request_pack:relinked});
+await press(button('remove-example','refund'));
+const request=requests.find(r=>r.path==='/api/questions/remove');
+same(request.body,{request_pack:PACK,fixture_ids:['refund']});
+await until(()=>state.config.request_pack.cases.length===4);
+same(names(),['refund.v2','refund.v3','other','refund.v4']);
+assert.equal(row('refund.v4').querySelector('.variant-label'),null);
+assert.equal(row('refund.v3').querySelector('.variant-label').textContent,'variant of refund.v2');
+responses['/api/questions/remove']=()=>({request_pack:null});
+await press(button('remove-example','other'));
+await until(()=>state.config.request_pack===null);
+""")
+
+
+def test_setup_summary_reports_variants_left_out_of_runs():
+    run(r"""
+state.config.checks=['correctness'];
+const summary=()=>renderQuestionSetupSummary(state.config);
+const card=()=>effectiveCheckSummary(state.bootstrap.checks.find(check=>check.id==='correctness'),state.config);
+assert(summary().includes('<dd>5 saved questions<div class="hint variants-left-out">2 question variants are left out of runs <button type="button" class="field-info" id="field-variants_left_out-info"'));
+assert(summary().includes('Turn it on in the question editor'));
+assert(card().includes('5 saved questions · 2 question variants are left out of runs'));
+state.config.request_pack.cases.find(item=>item.fixture_id==='refund.v4').include_in_runs=true;
+assert(summary().includes('1 question variant is left out of runs'));
+for(const item of state.config.request_pack.cases)if(item.parent)item.include_in_runs=true;
+assert(summary().includes('<dd>5 saved questions</dd>'));
+assert(!summary().includes('left out'));assert(!card().includes('left out'));
+state.config.request_source='builtin';state.config.request_pack.cases[3].include_in_runs=false;
+assert(!summary().includes('left out'));
+""")

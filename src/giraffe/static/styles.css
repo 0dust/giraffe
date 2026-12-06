@@ -704,6 +704,16 @@ main:has(.new-run-layout.connecting) .setup-lede { font-size: 16px; margin-top: 
 .tool-call { padding-left: 12px; border-left: 2px solid var(--line); }
 .example-tools { margin-top: 8px; }
 .example-tools > summary { display: flex; align-items: center; gap: 8px; min-height: 34px; font-size: 13px; font-weight: 500; color: var(--text-2); cursor: pointer; }
+.question-name { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.question-variant td:nth-child(2) { padding-left: calc(12px + var(--variant-depth, 1) * 20px); border-left: 2px solid var(--line-2); }
+.variant-label, .variant-include { color: var(--text-2); font-size: 12px; }
+.family-toggle { margin-top: 4px; font-size: 12.5px; }
+.variant-editor { display: grid; gap: 12px; padding: 12px; border-radius: var(--r); background: var(--surface-2); border: 1px solid var(--line); }
+.variant-of { margin: 0; font-size: 14px; }
+.variant-changes ul { margin: 0; padding-left: 18px; color: var(--text-2); font-size: 12.5px; }
+.variant-include label { display: flex; align-items: center; gap: 8px; }
+.example-message.message-changed { border-color: var(--accent-line); }
+.message-change-marker { justify-self: start; padding: 1px 8px; border-radius: var(--r); background: var(--accent-soft); color: var(--text); font-size: 12px; font-weight: 600; }
 .builtin-example { font-size: 12.5px; color: var(--text-2); }
 .action-menu { position: fixed; inset: auto; margin: 0; min-width: 180px; padding: 6px; border-radius: var(--r); background: var(--surface-3); border: 1px solid var(--line-strong); box-shadow: var(--shadow-lg); }
 .action-menu:popover-open { display: grid; gap: 2px; }

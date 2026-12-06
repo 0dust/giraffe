@@ -645,6 +645,12 @@ export function datasetCaseFromValues(previous, values) {
     else item.max_completion_tokens = limit;
   } else item.max_tokens = limit;
   item.options = JSON.parse(values.get('example_options') || '{}');
+  delete item.note;delete item.include_in_runs;
+  if (item.parent) {
+    const note = String(values.get('example_note') || '').trim();
+    if (note) item.note = note;
+    if (values.get('example_include_in_runs')) item.include_in_runs = true;
+  }
   return item;
 }
 

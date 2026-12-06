@@ -168,7 +168,7 @@ async function api(path, options={}) {
   let body;
   try { body = await response.json(); } catch(error) { if(error.name==='AbortError')throw error;throw new Error(`The local server returned an unreadable response (${response.status}).`); }
   if (!response.ok) {
-    if(response.status===404 && (path.startsWith('/api/config/')||path==='/api/datasets/preview'||path==='/api/questions/paste/preview'||path==='/api/runs/try-example')){
+    if(response.status===404 && (path.startsWith('/api/config/')||path==='/api/datasets/preview'||path==='/api/runs/try-example'||path.startsWith('/api/questions/'))){
       const error=new Error('The running Giraffe server does not support this configuration operation. Restart giraffe ui from the updated installation, then refresh this page and try again.');
       error.status=response.status;throw error;
     }
@@ -1119,6 +1119,7 @@ function effectiveCheckSummary(check,config) {
   else if(check.id==='correctness'&&config.request_source==='request_pack'){
     const count=config.request_pack?.cases?.length;
     parts.push(count==null?'My questions':`${count} saved ${count===1?'question':'questions'}`);
+    const left=variantsLeftOutText(config);if(left)parts.push(left);
     parts.push(config.checks.includes('load')?'Individual pass, then Load test traffic':'Individual pass, then repeated pass');
   }
   else if(check.id==='correctness'){
@@ -1990,13 +1991,19 @@ function renderBuiltinQuestions(config,{expanded=false}={}) {
   const questions=state.bootstrap.builtin_questions || (state.bootstrap.builtin_question_example?[state.bootstrap.builtin_question_example]:[]);
   return `<p><strong>${questions.length} built-in questions</strong></p><p class="hint">Requests repeat these questions; they do not create new questions.${config.custom_fixtures?' Additional configured cases can increase the request count.':''}</p><details class="builtin-example" ${expanded?'open':''}><summary>View questions and expected answers</summary><ol>${questions.map(item=>`<li><p>${escape(item.question)}</p><p><strong>Expected answer:</strong> <code>${escape(item.expected)}</code></p></li>`).join('')}</ol></details>`;
 }
+function variantsLeftOutText(config) {
+  const cases=config.request_pack?.cases;
+  const left=Array.isArray(cases)?cases.filter(item=>item?.parent&&!item.include_in_runs).length:0;
+  return left?`${left} question ${left===1?'variant is':'variants are'} left out of runs`:'';
+}
 function renderQuestionSetupSummary(config) {
   const custom=config.request_source==='request_pack',count=config.request_pack?.cases?.length||0,readiness=evaluatorReadiness(config);
   if(!custom&&!config.checks.includes('correctness'))return '';
   const check=state.bootstrap.checks.find(check=>check.id==='correctness');
   const required=!config.checks.includes('correctness')&&config.checks.includes('load')?loadSettings(config).pass_criteria.min_correct_percent/100:limitValue(config,check,'min_correctness');
+  const leftOut=custom?variantsLeftOutText(config):'';
   const questions=custom?counted(count,'saved question'):`${state.bootstrap.builtin_questions?.length||3} built-in questions`;
-  return `<dl class="question-setup-status"><div><dt>Questions</dt><dd>${escape(questions)}</dd></div><div><dt>AI evaluator</dt><dd>${escape(readiness.label)}</dd></div><div><dt>Required correct answers</dt><dd>${Number.isFinite(required)?`${number(required*100,1)}%`:'Set a valid percentage'}</dd></div></dl><div class="actions"><button type="button" class="button small" data-action="${custom?'manage-questions':'view-builtin-examples'}">${custom?'Manage questions':'View examples'}</button>${custom&&(readiness.needed||readiness.ready)?`<button type="button" class="text-button" data-action="configure-evaluator">${readiness.ready?'Edit evaluator':'Configure evaluator'}</button>`:''}</div>`;
+  return `<dl class="question-setup-status"><div><dt>Questions</dt><dd>${escape(questions)}${leftOut?`<div class="hint variants-left-out">${escape(leftOut)} ${infoHelp('variants_left_out','Variants left out of runs','Include in runs is off by default for variants, so Answer correctness and Load test skip them. Turn it on in the question editor to run a variant.')}</div>`:''}</dd></div><div><dt>AI evaluator</dt><dd>${escape(readiness.label)}</dd></div><div><dt>Required correct answers</dt><dd>${Number.isFinite(required)?`${number(required*100,1)}%`:'Set a valid percentage'}</dd></div></dl><div class="actions"><button type="button" class="button small" data-action="${custom?'manage-questions':'view-builtin-examples'}">${custom?'Manage questions':'View examples'}</button>${custom&&(readiness.needed||readiness.ready)?`<button type="button" class="text-button" data-action="configure-evaluator">${readiness.ready?'Edit evaluator':'Configure evaluator'}</button>`:''}</div>`;
 }
 function renderRequestSource(config) {
   const custom=config.request_source==='request_pack';
@@ -2020,13 +2027,35 @@ function refreshQuestionSetupSummary() {
   syncPackControls();updateCorrectnessExecution(state.config);scheduleRequestPlan();
 }
 
-const questionManagerContext={search:'',scorer:'all',scrollY:0,returnFocus:null};
+const questionManagerContext={search:'',scorer:'all',scrollY:0,returnFocus:null,collapsed:new Set()};
 let questionDatasetOperation=null;
+function questionFamilyRows(cases=datasetCases()) {
+  const ids=new Set(cases.map(item=>item.fixture_id)),children=new Map(),roots=[],rows=[],seen=new Set();
+  cases.forEach((item,index)=>{
+    if(item.parent&&item.parent!==item.fixture_id&&ids.has(item.parent)){if(!children.has(item.parent))children.set(item.parent,[]);children.get(item.parent).push(index);}
+    else roots.push(index);
+  });
+  const visit=(index,depth,ancestors)=>{
+    if(seen.has(index))return 0;seen.add(index);
+    const item=cases[index],row={item,index,depth,ancestors,descendants:0};rows.push(row);
+    for(const child of children.get(item.fixture_id) || [])row.descendants+=1+visit(child,depth+1,[...ancestors,item.fixture_id]);
+    return row.descendants;
+  };
+  for(const index of roots)visit(index,0,[]);
+  cases.forEach((_,index)=>visit(index,0,[]));
+  return rows;
+}
 function visibleQuestionCases() {
-  const query=questionManagerContext.search.trim().toLocaleLowerCase();
-  return datasetCases().map((item,index)=>({item,index})).filter(({item})=>
+  const query=questionManagerContext.search.trim().toLocaleLowerCase(),collapsed=questionManagerContext.collapsed;
+  return questionFamilyRows().filter(({item,ancestors})=>!ancestors.some(id=>collapsed.has(id))&&
     (questionManagerContext.scorer==='all'||item.scorer===questionManagerContext.scorer)&&
     (!query||[item.fixture_id,...item.messages.map(messageExcerpt),...(item.tools || []).map(tool=>tool?.function?.name || ''),Object.hasOwn(item,'expected')?JSON.stringify(item.expected):''].join(' ').toLocaleLowerCase().includes(query)));
+}
+function toggleQuestionFamily(button) {
+  const id=datasetCases()[Number(button.dataset.caseIndex)]?.fixture_id;if(!id)return;
+  const collapsed=questionManagerContext.collapsed;if(collapsed.has(id))collapsed.delete(id);else collapsed.add(id);
+  updateQuestionManagerList();
+  $$('#question-manager-list [data-action="toggle-family"]').find(element=>datasetCases()[Number(element.dataset.caseIndex)]?.fixture_id===id)?.focus?.({preventScroll:true});
 }
 function rememberQuestionManagerContext({action=null,fixtureId=null}={}) {
   const manager=$('#question-manager');
@@ -2046,15 +2075,19 @@ function cleanupQuestionWorkspace({resetContext=false}={}) {
   state.datasetImportSequence++;state.datasetImport=null;state.questionPaste=null;state.datasetEditor=null;state.datasetTry=null;
   if(questionDatasetOperation){questionDatasetOperation=null;state.configBusy=false;}
   closeDatasetDialog();
-  if(resetContext){questionManagerContext.search='';questionManagerContext.scorer='all';questionManagerContext.scrollY=0;questionManagerContext.returnFocus=null;state.datasetSelection=[];}
+  if(resetContext){questionManagerContext.search='';questionManagerContext.scorer='all';questionManagerContext.collapsed=new Set();questionManagerContext.scrollY=0;questionManagerContext.returnFocus=null;state.datasetSelection=[];}
 }
 function questionManagerList() {
   const rows=visibleQuestionCases(),selected=new Set(state.datasetSelection);
-  return `<p class="hint dataset-count" role="status">${number(rows.length)} of ${number(datasetCases().length)} questions</p>${rows.length?`<div class="dataset-table question-table"><table><thead><tr><th><input type="checkbox" id="dataset-select-all" aria-label="Select all visible questions" ${rows.every(({item})=>selected.has(item.fixture_id))?'checked':''}></th><th>Question / expected answer</th><th>Answer check</th><th>Actions</th></tr></thead><tbody>${rows.map(({item,index})=>`<tr><td><input type="checkbox" data-dataset-select="${escape(item.fixture_id)}" aria-label="Select ${escape(item.fixture_id)}" ${selected.has(item.fixture_id)?'checked':''}></td><td><strong>${escape(item.fixture_id)}</strong><span class="dataset-excerpt">${escape(item.messages.map(messageExcerpt).filter(Boolean).join(' / '))}</span><small class="dataset-excerpt">Expected: ${Object.hasOwn(item,'expected')?escape(typeof item.expected==='string'?item.expected:JSON.stringify(item.expected)):'Not set'}${questionMessageCount(item)}</small></td><td>${answerChecks[item.scorer]}${item.scorer==='judge'?`<small data-evaluator-needed ${judgesReady(state.config)?'hidden':''}>Needs evaluator</small>`:''}</td><td><div class="dataset-row-actions"><button type="button" class="text-button" data-action="try-example" data-case-index="${index}" aria-label="Try ${escape(item.fixture_id)}">Try one</button><button type="button" class="text-button" data-action="edit-example" data-case-index="${index}" aria-label="Edit ${escape(item.fixture_id)}">Edit</button><button type="button" class="text-button" data-action="remove-example" data-case-index="${index}" aria-label="Remove ${escape(item.fixture_id)}">Remove</button></div></td></tr>`).join('')}</tbody></table></div>`:datasetCases().length?'<p>No questions match these filters.</p>':''}`;
+  return `<p class="hint dataset-count" role="status">${number(rows.length)} of ${number(datasetCases().length)} questions</p>${rows.length?`<div class="dataset-table question-table"><table><thead><tr><th><input type="checkbox" id="dataset-select-all" aria-label="Select all visible questions" ${rows.every(({item})=>selected.has(item.fixture_id))?'checked':''}></th><th>Question / expected answer</th><th>Answer check</th><th>Actions</th></tr></thead><tbody>${rows.map(({item,index,depth,descendants})=>`<tr${depth?` class="question-variant" style="--variant-depth:${depth}"`:''}><td><input type="checkbox" data-dataset-select="${escape(item.fixture_id)}" aria-label="Select ${escape(item.fixture_id)}" ${selected.has(item.fixture_id)?'checked':''}></td><td><div class="question-name"><strong>${escape(item.fixture_id)}</strong>${item.parent?`<small class="variant-label">variant of ${escape(item.parent)}</small><small class="variant-include">Include in runs: ${item.include_in_runs?'on':'off'}</small>`:''}</div><span class="dataset-excerpt">${escape(item.messages.map(messageExcerpt).filter(Boolean).join(' / '))}</span><small class="dataset-excerpt">Expected: ${Object.hasOwn(item,'expected')?escape(typeof item.expected==='string'?item.expected:JSON.stringify(item.expected)):'Not set'}${questionMessageCount(item)}</small>${descendants?familyToggle(item,index,descendants):''}</td><td>${answerChecks[item.scorer]}${item.scorer==='judge'?`<small data-evaluator-needed ${judgesReady(state.config)?'hidden':''}>Needs evaluator</small>`:''}</td><td><div class="dataset-row-actions"><button type="button" class="text-button" data-action="try-example" data-case-index="${index}" aria-label="Try ${escape(item.fixture_id)}">Try one</button><button type="button" class="text-button" data-action="make-variant" data-case-index="${index}" aria-label="Make variant of ${escape(item.fixture_id)}">Make variant</button><button type="button" class="text-button" data-action="edit-example" data-case-index="${index}" aria-label="Edit ${escape(item.fixture_id)}">Edit</button><button type="button" class="text-button" data-action="remove-example" data-case-index="${index}" aria-label="Remove ${escape(item.fixture_id)}">Remove</button></div></td></tr>`).join('')}</tbody></table></div>`:datasetCases().length?'<p>No questions match these filters.</p>':''}`;
 }
 function questionMessageCount(item) {
   const tools=usesTools(item),count=item.messages.length;
   return count>1||tools?` · ${number(count)} ${count===1?'message':'messages'}${tools?' · uses tools':''}`:'';
+}
+function familyToggle(item,index,count) {
+  const open=!questionManagerContext.collapsed.has(item.fixture_id),label=`${count} ${count===1?'variant':'variants'}`;
+  return `<button type="button" class="text-button family-toggle" data-action="toggle-family" data-case-index="${index}" aria-expanded="${open}" aria-label="${open?'Hide':'Show'} ${escape(label)} of ${escape(item.fixture_id)}">${open?'Hide':'Show'} ${escape(label)}</button>`;
 }
 function updateQuestionManagerList() {
   const list=$('#question-manager-list');if(!list)return;
@@ -2106,7 +2139,7 @@ function openQuestionImport(action='import-pack') {
   }catch(error){configError(error);}
 }
 function handleQuestionWorkspaceInput(event) {
-  if(event.target.closest?.('#dataset-example-form')){refreshExampleStack(event.target);return false;}
+  if(event.target.closest?.('#dataset-example-form')){refreshExampleStack(event.target);scheduleVariantChanges();return false;}
   if(event.target.closest?.('#paste-request-form')){handlePasteInput(event.target);return true;}
   if(event.target.name!=='question_search')return false;
   questionManagerContext.search=event.target.value;updateQuestionManagerList();return true;
@@ -2126,9 +2159,9 @@ function handleQuestionWorkspaceChange(event) {
     for(const input of $$('[data-dataset-select]'))input.checked=selected.has(input.dataset.datasetSelect);
     const checks=$('#question-manager-checks');if(checks)checks.innerHTML=renderAnswerChecks(state.config);return true;
   }
-  if(event.target.name==='example_scorer'){syncExampleScorer();return true;}
+  if(event.target.name==='example_scorer'){syncExampleScorer();scheduleVariantChanges();return true;}
   if(/^message_\d+_role$/.test(event.target.name || '')&&event.target.closest('#dataset-example-form')){editExampleStack('change-message-type',event.target);return true;}
-  if(event.target.closest?.('#dataset-example-form')){refreshExampleStack(event.target);return true;}
+  if(event.target.closest?.('#dataset-example-form')){refreshExampleStack(event.target);scheduleVariantChanges();return true;}
   if(event.target.closest('#dataset-import-form')){const draft=state.datasetImport;if(draft){draft.mapping=importMappingValues();draft.sequence++;draft.loading=false;draft.mappingDirty=true;renderDatasetImport();}return true;}
   return false;
 }
@@ -2272,19 +2305,72 @@ function editExampleStack(action,target) {
   if(action==='add-offered-tool'){tools.push({type:'function',function:{name:''}});focus.name=`offered_tool_${tools.length-1}_name`;}
   if(action==='remove-offered-tool')tools.splice(Number(target.closest('[data-tool-index]').dataset.toolIndex),1);
   if(action.endsWith('offered-tool'))renderEditorTools(tools);else renderEditorMessages(messages,open);
+  markChangedMessages(state.datasetEditor);scheduleVariantChanges();
   const field=focus.name?$(`[name="${focus.name}"]`):null;
   if(field){field.focus({preventScroll:true});field.scrollIntoView?.({block:'nearest'});}
 }
-function openExampleEditor(index=null) {
+function renderVariantEditor(item) {
+  if(!item.parent)return '';
+  const include=`<div class="form-field variant-include"><div class="field-label"><label for="field-example_include_in_runs"><input type="checkbox" id="field-example_include_in_runs" name="example_include_in_runs" role="switch" ${item.include_in_runs?'checked':''}><span>Include in runs</span></label>${infoHelp('example_include_in_runs','Include in runs','Variants are left out of Answer correctness and Load test unless this is on. Try one always works.')}</div></div>`;
+  return `<section class="variant-editor"><h2 class="variant-of">Variant of ${escape(item.parent)}</h2><div id="variant-changes" class="variant-changes" role="status" aria-live="polite"><p class="hint">Checking changes…</p></div>${textField('example_note','What changed',item.note || '',{rows:2,maxLength:state.bootstrap.limits['request_pack.note_chars'].maximum,hint:'',help:''})}${include}</section>`;
+}
+let variantChangesTimer=null;
+function renderVariantChanges(editor) {
+  const element=$('#variant-changes'),changes=editor?.changes;
+  if(element&&changes){
+    const summary=changes.identical?[`No changes from ${editor.item.parent}`]:changes.summary || [];
+    element.innerHTML=summary.length?`<ul>${summary.map(line=>`<li>${escape(line)}</li>`).join('')}</ul>`:'';
+  }
+  markChangedMessages(editor);
+}
+function markChangedMessages(editor) {
+  for(const marker of $$('#example-messages .message-change-marker'))marker.parentNode?.removeChild(marker);
+  const statuses=editor?.changes?.messages || [],labels={edited:'Edited',added:'Added'};
+  $$('#example-messages .example-message').forEach((row,index)=>{
+    const label=labels[statuses[index]];row.classList.toggle('message-changed',Boolean(label));
+    if(!label)return;
+    const marker=document.createElement('span');marker.setAttribute('class','message-change-marker');marker.textContent=label;
+    row.insertBefore(marker,row.firstChild);
+  });
+}
+async function refreshVariantChanges(editor) {
+  if(state.datasetEditor!==editor||!editor.item.parent)return;
+  const parent=datasetCases().find(item=>item.fixture_id===editor.item.parent);if(!parent)return;
+  let variant;try{variant=datasetCaseFromValues(editor.item,exampleEditorValues());}catch{return;}
+  const sequence=++editor.changesSequence;
   try{
-    datasetEditingAllowed();rememberQuestionManagerContext({action:index===null?'add-example':'edit-example',fixtureId:index===null?null:datasetCases()[index]?.fixture_id});cleanupQuestionWorkspace();openSetupWorkspace('question-editor',{returnTo:'questions'});
+    const result=await api('/api/questions/changes',{method:'POST',body:JSON.stringify({parent,variant})});
+    if(state.datasetEditor!==editor||sequence!==editor.changesSequence)return;
+    editor.changes=result;renderVariantChanges(editor);
+  }catch{}
+}
+function scheduleVariantChanges() {
+  const editor=state.datasetEditor;if(!editor?.item?.parent)return;
+  clearTimeout(variantChangesTimer);variantChangesTimer=setTimeout(()=>refreshVariantChanges(editor),300);
+}
+let makeVariantPending=false;
+async function makeVariant(index) {
+  const source=datasetCases()[index];if(!source||makeVariantPending)return;
+  const version=state.routeVersion,revision=state.configRevision;
+  try{
+    datasetEditingAllowed();datasetError('');makeVariantPending=true;
+    const result=await api('/api/questions/make-variant',{method:'POST',body:JSON.stringify({request_pack:state.config.request_pack,fixture_id:source.fixture_id})});
+    if(version!==state.routeVersion||revision!==state.configRevision||state.setupWorkspace?.view!=='questions')return;
+    openExampleEditor(null,{draft:result.item});
+  }catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}
+  finally{makeVariantPending=false;}
+}
+function openExampleEditor(index=null,{draft=null}={}) {
+  try{
+    datasetEditingAllowed();rememberQuestionManagerContext({action:draft?'make-variant':index===null?'add-example':'edit-example',fixtureId:draft?draft.parent:index===null?null:datasetCases()[index]?.fixture_id});cleanupQuestionWorkspace();openSetupWorkspace('question-editor',{returnTo:'questions'});
     const previous=index===null?null:datasetCases()[index];
     let suffix=1;while(datasetCases().some(item=>item.fixture_id===`example-${suffix}`))suffix++;
-    const item=clone(previous || {fixture_id:`example-${suffix}`,messages:[{role:'user',content:''}],scorer:'judge',expected:'',weight:1,options:{},max_tokens:null});
-    state.datasetEditor={index,item,expectedFormat:item.scorer==='json'?'json':'text',scorer:item.scorer,revision:state.configRevision,route:state.routeVersion};
-    const draft=withEditorOrigins(item),stackOpen=!usesTools(item);rememberToolCallIds(draft.messages);
-    renderSetupWorkspace(previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body"><p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(draft.messages,{open:draft.messages.map(()=>stackOpen)})}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div id="example-tools">${renderOfferedTools(draft.tools)}</div><div class="example-check">${selectField('example_scorer','Answer check',Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${item.scorer===key?'selected':''}>${label}</option>`).join(''),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_completion_tokens ?? item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
+    const item=clone(draft || previous || {fixture_id:`example-${suffix}`,messages:[{role:'user',content:''}],scorer:'judge',expected:'',weight:1,options:{},max_tokens:null});
+    state.datasetEditor={index,item,originalId:previous?.fixture_id ?? null,expectedFormat:item.scorer==='json'?'json':'text',scorer:item.scorer,revision:state.configRevision,route:state.routeVersion,changes:null,changesSequence:0};
+    const editing=withEditorOrigins(item),stackOpen=!usesTools(item);rememberToolCallIds(editing.messages);
+    renderSetupWorkspace(draft?'Make variant':previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body">${renderVariantEditor(item)}<p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(editing.messages,{open:editing.messages.map(()=>stackOpen)})}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div id="example-tools">${renderOfferedTools(editing.tools)}</div><div class="example-check">${selectField('example_scorer','Answer check',Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${item.scorer===key?'selected':''}>${label}</option>`).join(''),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_completion_tokens ?? item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
     syncExampleScorer();focusSetupWorkspace('[name="message_0_content"]');
+    if(item.parent)refreshVariantChanges(state.datasetEditor);
   }catch(error){configError(error);}
 }
 function syncExampleScorer(){
@@ -2315,11 +2401,27 @@ async function saveExample(event) {
     if(editor.revision!==state.configRevision||editor.route!==state.routeVersion)throw new Error('Configuration changed. Reopen this example before saving.');
     const item=datasetCaseFromValues(editor.item,exampleEditorValues()),cases=clone(datasetCases());
     if(editor.index===null)cases.push(item);else cases[editor.index]=item;
+    if(editor.originalId!=null&&editor.originalId!==item.fixture_id)for(const other of cases)if(other.parent===editor.originalId)other.parent=item.fixture_id;
     unlock=lockQuestionForm($('#dataset-example-form'));
+    const parent=item.parent!=null?datasetCases().find(other=>other.fixture_id===item.parent):null;
+    if(parent){
+      let changes=null;try{changes=await api('/api/questions/changes',{method:'POST',body:JSON.stringify({parent,variant:item})});}catch{}
+      if(state.datasetEditor!==editor)return;
+      if(editor.revision!==state.configRevision||editor.route!==state.routeVersion)throw new Error('Configuration changed. Reopen this example before saving.');
+      if(changes?.identical){datasetError(`No changes from ${item.parent}`);return;}
+    }
     if(await applyDataset({version:1,cases},{guard:()=>state.datasetEditor===editor})){openQuestionManager();toast('Question saved.');}
   }catch(error){if(state.datasetEditor===editor)datasetError(error.message);}finally{unlock();}
 }
-async function removeExample(index){try{const cases=clone(datasetCases());cases.splice(index,1);if(await applyDataset(cases.length?{version:1,cases}:null))updateQuestionManagerList();}catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}}
+async function removeExample(index){
+  try{
+    const item=datasetCases()[index];if(!item)return;datasetEditingAllowed();
+    const version=state.routeVersion,revision=state.configRevision;
+    const result=await api('/api/questions/remove',{method:'POST',body:JSON.stringify({request_pack:state.config.request_pack,fixture_ids:[item.fixture_id]})});
+    if(version!==state.routeVersion||revision!==state.configRevision)throw new Error('Configuration changed. Review the questions and try again.');
+    if(await applyDataset(result.request_pack || null))updateQuestionManagerList();
+  }catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}
+}
 async function applyAnswerCheck(){try{const scorer=$('#dataset-bulk-scorer').value;const selected=new Set(state.datasetSelection);const cases=datasetCases().map(item=>selected.has(item.fixture_id)?changeDatasetScorer(item,scorer):clone(item));if(await applyDataset({version:1,cases}))updateQuestionManagerList();}catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}}
 function datasetImportSample(format) {
   const rows=[{question:'What is 2 + 2? Reply with only the number.',answer:'4'},{question:'What is the capital of France? Reply with only the city name.',answer:'Paris'}];
@@ -3818,6 +3920,8 @@ document.addEventListener('click',async(event)=>{
   const caseIndex=Number(event.target.closest('[data-case-index]')?.dataset.caseIndex);
   if(action==='add-example')openExampleEditor();
   if(action==='edit-example')openExampleEditor(caseIndex);
+  if(action==='make-variant')await makeVariant(caseIndex);
+  if(action==='toggle-family')toggleQuestionFamily(event.target.closest('[data-action]'));
   if(action==='remove-example')await removeExample(caseIndex);
   if(action==='sample-dataset')await sampleDataset();
   if(action==='apply-answer-check')await applyAnswerCheck();
