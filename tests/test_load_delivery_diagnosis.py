@@ -432,6 +432,19 @@ def test_correctness_only_under_load_after_right_unloaded():
                        "(load.short_long.long_output), so concurrent load may be the cause. " + LOAD_REMEDY)
 
 
+def test_correctness_under_serialised_load_is_not_blamed_on_load():
+    # Real Ollama run: short_long at 4 concurrent ran one at a time and had a wrong answer; 1 concurrent was right.
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["long_short_concurrent_c1"], "load.long_short.short_answer")
+    _wrong(by_id["short_long_concurrent_c4"], "load.short_long.long_output")
+    by_id["short_long_concurrent_c4"]["delivery_cause"] = "serialised"
+    _right(by_id["short_long_concurrent_c1"])
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert "may be the cause" not in summary + detail and "batching" not in summary + detail
+    assert ("the model answered wrong (load.short_long.long_output) while the server ran requests one at a time, "
+            "so load is not the cause") in (summary + detail).lower()
+
+
 def test_correctness_at_1_req_per_second_is_not_unloaded():
     run, config, points, by_id = _clean_points()
     by_id["long_short_constant_r2"]["rate"] = 1

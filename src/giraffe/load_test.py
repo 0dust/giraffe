@@ -2256,7 +2256,8 @@ def _correctness_kind(point, points):
     """How one workload's wrong answers relate to load, from that workload's own conditions.
 
     Only 1 concurrent counts as unloaded: "unloaded" (wrong there), "unloaded_and_load" (wrong there
-    and under load), "load" (right there, wrong under load), "unchecked" (never scored there).
+    and under load), "load" (right there, wrong under load), "serial" (right there, wrong only where
+    the server ran requests one at a time), "unchecked" (never scored there).
     """
     same = [p for p in points if (p.get("type"), p.get("workload")) == (point.get("type"), point.get("workload"))]
     unloaded = [p for p in same if p.get("pattern") == "concurrent" and p.get("level") == 1]
@@ -2271,7 +2272,10 @@ def _correctness_kind(point, points):
 
     if any(wrong(p) for p in unloaded):
         return "unloaded_and_load" if any(wrong(p) for p in same if p not in unloaded) else "unloaded"
-    return "load" if any(right(p) for p in unloaded) else "unchecked"
+    if not any(right(p) for p in unloaded):
+        return "unchecked"
+    loaded = [p for p in same if p not in unloaded and wrong(p)]
+    return "serial" if loaded and all(p.get("delivery_cause") == "serialised" for p in loaded) else "load"
 
 
 def _cause_remedy(run, target, code, members, detail=None):
@@ -2300,6 +2304,8 @@ def _cause_remedy(run, target, code, members, detail=None):
             remedy = _LOAD_REMEDY.format(loaded)
         elif detail == "unchecked":
             cause += f" under load{named}; it was not checked at 1 concurrent"
+        elif detail == "serial":
+            cause += f"{named} while the server ran requests one at a time, so load is not the cause"
         else:
             where = "at 1 concurrent and under load" if detail == "unloaded_and_load" else "at 1 concurrent"
             cause += f" {where}{named}, so load is not the cause"
