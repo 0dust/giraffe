@@ -125,12 +125,19 @@ PROBLEMS = {"request_errors": "request or protocol failures were observed",
 
 
 def fixture_attribution(row: dict) -> str:
-    """One wrong fixture: ``model`` only when it missed about as often before the condition as under it."""
+    """One wrong fixture: ``model`` only when it missed, scored, both before the condition and under it, about as often.
+
+    ``baseline`` when every miss came before the condition and its answers under the condition were right;
+    ``uncertain`` when nothing under the condition was scored, so the two cannot be compared.
+    """
     if not row.get("control_scored"):
         return "uncontrolled"
+    if not row["condition_scored"]:
+        return "uncertain"
+    if not row["condition_failed"]:
+        return "baseline"
     control = row["control_failed"] / row["control_scored"]
-    scored = row.get("condition_scored") or row["scored"]
-    condition = (row.get("condition_failed", row["failed"]) / scored) if scored else 0
+    condition = row["condition_failed"] / row["condition_scored"]
     return "model" if row["control_failed"] and control >= condition / 2 else "condition"
 
 
@@ -174,7 +181,15 @@ def _control(row: dict) -> str:
     return f"{row['fixture_id']} wrong {row['control_failed']} of {row['control_scored']}"
 
 
+def _right(rows: list[dict]) -> str:
+    return "; ".join(f"{row['fixture_id']} right {row['condition_scored']} of {row['condition_scored']}" for row in rows)
+
+
 def _group_text(group: str, rows: list[dict], wrong: str, condition: str) -> str:
+    if group == "baseline":
+        return f"{'; '.join(_control(row) for row in rows)} (only before any {condition}; right with it: {_right(rows)})"
+    if group == "uncertain":
+        return f"{'; '.join(_control(row) for row in rows)} (before any {condition}; none scored with it)"
     if group == "model":
         return f"{wrong} (about as often before any {condition}: {'; '.join(_control(row) for row in rows)})"
     if group == "condition":
@@ -212,6 +227,12 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
         else:
             head = (f"Answers went wrong far more often with {condition}: {wrong(failures)}, versus "
                     f"{'; '.join(_control(row) for row in failures)} before it.")
+    elif kind == "baseline":
+        head = (f"Answers went wrong only before any {condition}: {'; '.join(_control(row) for row in failures)}; "
+                f"with {condition} they were right ({_right(failures)}).")
+    elif kind == "uncertain":
+        head = (f"Answers went wrong before any {condition}: {'; '.join(_control(row) for row in failures)}; "
+                f"no answers with {condition} were scored, so the cause is unknown.")
     elif kind == "uncontrolled":
         head = (f"Answers went wrong during {condition}: {wrong(failures)}; it never ran without {condition}, "
                 f"so the cause (model or {condition}) is unknown.")
@@ -258,13 +279,14 @@ def answer_remedy(check_id: str, kind: str, rows: list[dict], failures: list[dic
     """The next step for wrong answers, from the evidenced layer of each fixture.
 
     Mixed evidence takes the step for the most server-side group: condition-dependent, then uncontrolled,
-    then model, naming only that group's fixtures.
+    then uncertain, model, baseline-only, naming only that group's fixtures.
     """
     by_fixture = {row["fixture_id"]: row for row in rows}
     groups = {}
     for row in failures:
         groups.setdefault(fixture_attribution(row), []).append(by_fixture.get(row["fixture_id"], row))
-    group = kind if kind in groups else next(g for g in ("condition", "uncontrolled", "model") if g in groups)
+    group = kind if kind in groups else next(g for g in ("condition", "uncontrolled", "uncertain", "model", "baseline")
+                                             if g in groups)
     chosen = groups[group]
     fixtures = ", ".join(row["fixture_id"] for row in chosen)
     if group == "condition":
@@ -274,7 +296,10 @@ def answer_remedy(check_id: str, kind: str, rows: list[dict], failures: list[dic
     elif group == "uncontrolled":
         step = (f"send one failing {fixtures} prompt on its own; if it is right alone, check how the server "
                 f"handles {CONDITION[check_id]}, otherwise the model cannot answer it")
-    else:
+    elif group == "uncertain":
+        step = (f"get scored {fixtures} answers with {CONDITION[check_id]} to compare with those before it "
+                "(check for truncated or reasoning-only answers)")
+    else:  # model, or misses only before the condition: without it the model answered wrong
         step = _model_step(check_id, [row for row in chosen if "kinds" in row])
     return step + ", then rerun"
 

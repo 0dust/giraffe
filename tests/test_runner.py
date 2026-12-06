@@ -1234,6 +1234,28 @@ def test_answer_failure_summary_identifies_fixture_and_warmup_failure(client, mo
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("check_id", ["cancellation", "recovery"])
+def test_misses_confined_to_the_baseline_never_blame_the_model_regardless_of_the_condition(client, monkeypatch, check_id):
+    async def scenario():
+        original = client.execute
+
+        async def wrong_baseline(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario in {"cancellation_baseline", "recovery_baseline"}:
+                result.output = "wrong"
+            return result
+
+        monkeypatch.setattr(client, "execute", wrong_baseline)
+        report = await runner.run_suite(config(checks=[check_id]))
+        result = check(report, check_id)
+        assert result.status == "fail"
+        assert result.metrics["answer_verdict"]["kind"] == "baseline"
+        assert "regardless" not in result.summary and "about as often" not in result.summary
+        assert "only before any" in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
 def test_answer_failure_details_do_not_hide_timing_failure(client, monkeypatch):
     from tests.virtual_clock import run_virtual
 

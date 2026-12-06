@@ -69,6 +69,32 @@ def test_model_blame_needs_a_comparable_miss_rate_without_the_condition():
     assert answer_attribution([row("f", 3, 3, 3, 3)], PASSED, ["request_errors"]) == "mechanism"
 
 
+def test_model_blame_needs_scored_misses_in_both_phases():
+    assert answer_attribution([row("f", 2, 2, 0, 2)], PASSED, []) == "baseline"  # right every time under the condition
+    assert answer_attribution([row("f", 1, 1, 0, 0)], PASSED, []) == "uncertain"  # nothing scored under the condition
+    assert answer_attribution([row("f", 2, 2, 1, 2)], PASSED, []) == "model"
+
+
+def test_misses_confined_to_the_baseline_say_so():
+    records = [record(f"b{i}", "f", "Mip", expected="B", scenario="recovery_baseline") for i in range(2)]
+    failures = [row("f", 2, 2, 0, 2)]
+    head, _ = answer_verdict("recovery", "baseline", failures, records, {}, Limits(), PASSED, [])
+    assert head == ("Answers went wrong only before any sustained traffic: f wrong 2 of 2; "
+                    "with sustained traffic they were right (f right 2 of 2).")
+    remedy = answer_remedy("recovery", "baseline", misses(records), failures)
+    assert "sustained traffic" not in remedy.split(",")[0] and remedy.endswith(", then rerun")
+
+
+def test_misses_with_no_scored_answers_under_the_condition_keep_the_cause_open():
+    records = [record("b", "f", "Mip", expected="B", scenario="cancellation_baseline")]
+    failures = [row("f", 1, 1, 0, 0)]
+    head, _ = answer_verdict("cancellation", "uncertain", failures, records, {}, Limits(), PASSED, [])
+    assert head == ("Answers went wrong before any cancellation: f wrong 1 of 1; no answers with cancellation "
+                    "were scored, so the cause is unknown.")
+    assert answer_remedy("cancellation", "uncertain", misses(records), failures).startswith(
+        "get scored f answers with cancellation to compare with those before it")
+
+
 def test_thin_control_miss_reads_as_condition_dependent():
     records = [record(str(i), "f", "Mip", expected="B") for i in range(4)]
     head, _ = answer_verdict("recovery", "condition", [row("f", 1, 5, 4, 4)], records, {}, Limits(), PASSED, [])
