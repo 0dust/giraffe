@@ -839,7 +839,11 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError("Port must be between 1 and 65535")
             defaults = None
             if args.config:
-                defaults = RunConfig.model_validate(load_configuration(args.config)).model_dump(mode="json")
+                initial = RunConfig.model_validate(load_configuration(args.config))
+                # The saved configuration no longer names the missing parent, so the UI cannot show this later.
+                for warning in initial.request_pack._detached if initial.request_pack is not None else []:
+                    _say(f"Warning: {warning}")
+                defaults = initial.model_dump(mode="json")
                 defaults["restart_target"] = None
             import uvicorn
             from giraffe.web import HTTP_SHUTDOWN_SECONDS, create_app
@@ -1385,7 +1389,8 @@ def _main(argv: list[str] | None = None) -> int:
 
 def _json_config(path: Path) -> dict:
     """The configuration as a JSON object to write saved questions back to; YAML is never rewritten."""
-    keep_apart = "keep the questions in a request-pack JSON and pass --request-pack PATH"
+    # Only reached with inline questions, which --request-pack cannot be combined with.
+    keep_apart = "pass --output PATH to write the configuration with its saved questions to a JSON file instead"
     if path == Path("-"):
         raise ValueError(f"Cannot save questions to a configuration read from stdin; {keep_apart}")
     try:
@@ -1401,23 +1406,32 @@ def _questions(args: argparse.Namespace) -> int:
     """Edit saved questions and question variants: the configuration's request_pack or a --request-pack JSON."""
     from giraffe import question_variants as variants
     from giraffe.cli_parser import check_request_pack_file, load_configuration
+    from giraffe.paste_request import QuestionFile
 
     action = args.questions_action
-    values = load_configuration(args.config)
+    output = getattr(args, "output", None)
+    if action == "list":
+        values = load_configuration(args.config)
+    else:
+        # Saving routes as Paste request does: --request-pack PATH, --output PATH, or a JSON --config.
+        destination = QuestionFile(args.config, args.request_pack_file, output)
+        destination.check_writable()
+        values = destination.values
     if args.request_pack_file is not None:
         check_request_pack_file(values, args.request_pack_file)
         path, key = Path(args.request_pack_file), None
         document = variants.read_request_pack_json(path)
         pack, warnings = variants.saved_questions(document, str(path))
     else:
-        path, key = args.config, "request_pack"
+        path, key = output or args.config, "request_pack"
         if values.get(key) is None:
             raise ValueError(f"{args.config} has no saved questions (request_pack); keep them in a request-pack "
                              "JSON and pass --request-pack PATH")
-        document = values if action == "list" else _json_config(args.config)
+        document = values if action == "list" or output is not None else _json_config(args.config)
         pack, warnings = variants.saved_questions(document.get(key), str(args.config))
-    for warning in warnings:
-        _say(f"Warning: {warning}")
+    if action == "list":  # Saving actions warned when reading the saved questions.
+        for warning in warnings:
+            _say(f"Warning: {warning}")
     if action == "list":
         cases = {case["fixture_id"]: case for case in pack["cases"]}
         rows = []

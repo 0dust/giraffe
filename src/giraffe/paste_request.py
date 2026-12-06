@@ -24,7 +24,7 @@ from .fixtures import deterministic_options
 from .models import (MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES, ConfigDraft, RequestPack,
                      RequestPackCase, RunConfig, credential_option_paths, validate_tool_definitions)
 from .question_stack import stack_details
-from .question_variants import capacity_error
+from .question_variants import capacity_error, require_changes
 from .request_pack import pack_specs
 
 IGNORED = {
@@ -645,5 +645,9 @@ def change_answer_check(cases: list[dict[str, Any]], fixture_id: str, scorer: st
         case["schema"] = schema
     if rubric is not None:
         case["rubric"] = rubric
-    validated = RequestPackCase.model_validate(case)
-    return [*cases[:index], validated.model_dump(mode="json"), *cases[index + 1:]]
+    validated = RequestPackCase.model_validate(case).model_dump(mode="json")
+    parent = next((item for item in cases if isinstance(item, dict) and validated.get("parent") is not None
+                   and item.get("fixture_id") == validated["parent"]), None)
+    if parent is not None:  # A question variant must still differ from its parent, as in the web UI.
+        require_changes(parent, validated)
+    return [*cases[:index], validated, *cases[index + 1:]]

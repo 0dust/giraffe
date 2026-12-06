@@ -447,12 +447,15 @@ def write_questions_file(path: Path, document: dict, key: str | None, pack: dict
 
     ``key`` is the key holding the questions (``request_pack`` in a configuration), or None for a request-pack JSON."""
     from .models import RequestPack
+    from .paste_request import _json_numbers
     from .reporting import _atomic_write_chunks
 
     if pack is None:  # Every question removed: the questions list becomes empty, as in the web UI.
         value = {**document, "cases": []} if key is None else {**document, key: None}
     else:
-        pack = RequestPack.model_validate(pack).model_dump(mode="json", by_alias=True, exclude_defaults=True)
+        # Whole numbers saved as the web UI saves them, so CLI and UI edits give the same pack identity.
+        pack = _json_numbers(RequestPack.model_validate(pack).model_dump(mode="json", by_alias=True,
+                                                                        exclude_defaults=True))
         value = {**document, **pack} if key is None else {**document, key: pack}
     text = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     # Write through a symlink to its target, and keep the file's permissions, as Paste request does.

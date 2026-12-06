@@ -162,14 +162,19 @@ def parser() -> argparse.ArgumentParser:
                     "is on.")
     question_actions = questions.add_subparsers(dest="questions_action", required=True)
 
-    def question_source(command: argparse.ArgumentParser) -> None:
+    output = ("Write the configuration with its saved questions to this JSON file instead of rewriting "
+              "--config (needed for a YAML or stdin --config)")
+
+    def question_source(command: argparse.ArgumentParser, *, saves: bool = True) -> None:
         command.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration")
         command.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
                              help="Use the saved questions in this request-pack JSON, as run --request-pack would, "
                                   "instead of the configuration's request_pack")
+        if saves:
+            command.add_argument("--output", type=Path, metavar="PATH", help=output)
 
     listing = question_actions.add_parser("list", help="List saved questions with their question variants")
-    question_source(listing)
+    question_source(listing, saves=False)
     listing.add_argument("--output-format", choices=["text", "json"], default="text")
     variant = question_actions.add_parser(
         "make-variant", help="Make variant: save an edited copy of a question as its question variant",
@@ -213,8 +218,6 @@ def parser() -> argparse.ArgumentParser:
     show.add_argument("--output-format", choices=["text", "json"], default="text")
     destination = ("Saved questions: a local request-pack JSON (created if missing); "
                    "default: the JSON --config file's request_pack")
-    output = ("Write the configuration with its saved questions to this JSON file instead of rewriting "
-              "--config (needed for a YAML or stdin --config)")
     paste = question_actions.add_parser(
         "paste", help="Paste request: preview raw chat request bodies as saved questions; --save adds them")
     paste.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
