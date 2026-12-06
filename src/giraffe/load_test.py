@@ -2098,6 +2098,11 @@ def delivery_cause(point, stream, limit=None):
     return "serialised" if peak == 1 else "server_limited"
 
 
+def _overlap_text(level, peak):
+    """Measured overlap; "did not overlap" only when no two streamed answers did."""
+    return "answers did not overlap" if (peak or 0) <= 1 else f"at most {peak} of {level} answers overlapped"
+
+
 def _ms(value):
     return f"{value:,.0f} ms" if isinstance(value, (int, float)) else "unknown"
 
@@ -2120,9 +2125,9 @@ def delivery_reason(point):
                          f"({_ms(e.get('completion_p50_ms'))} each), so {level} requests were not kept open."),
         "few_streams": (f"Cause unknown: {e.get('multi_chunk_streams', 0)} of {e.get('required_streams', '?')} "
                         "needed multi-chunk streamed answers were received, too few to show whether answers overlapped."),
-        "no_baseline": ("Cause unknown: answers did not overlap, but no 1-concurrent condition of the same shape "
+        "no_baseline": (f"Cause unknown: {_overlap_text(level, peak)}, but no 1-concurrent condition of the same shape "
                         "was available to show requests waiting in a queue."),
-        "no_queue_growth": ("Cause unknown: answers did not overlap, but first-answer time did not grow with the "
+        "no_queue_growth": (f"Cause unknown: {_overlap_text(level, peak)}, but first-answer time did not grow with the "
                             "number of requests ahead, so a server queue is not shown."),
     }.get(cause, f"Cause unknown: the client kept {point.get('client_mean_inflight') or 0:.1f} of {level} requests "
                  "open on average without a recorded client stall, limit or short window.")
@@ -2178,9 +2183,9 @@ def _delivery_cause_remedy(run, target, cause, members):
         "few_streams": ("cause unknown, too few multi-chunk streamed answers to show whether answers overlapped",
                         "Use longer streamed answers (load_test.profile output tokens) or an endpoint that streams "
                         "tokens as they are generated, then rerun."),
-        "no_baseline": ("answers did not overlap but the cause is unknown without a 1-concurrent condition of the same shape",
+        "no_baseline": (f"{_overlap_text(level, peak)} but the cause is unknown without a 1-concurrent condition of the same shape",
                         "Add 1 to load_test.patterns.concurrent.levels and rerun."),
-        "no_queue_growth": ("answers did not overlap but first-answer time did not grow with queue position, so the cause is unknown",
+        "no_queue_growth": (f"{_overlap_text(level, peak)} but first-answer time did not grow with queue position, so the cause is unknown",
                             "Inspect the per-request timings of these conditions before changing server settings."),
     }.get(cause, (f"the client kept fewer than {level} requests open for an unidentified reason",
                   "Inspect the per-request timings of these conditions and rerun."))

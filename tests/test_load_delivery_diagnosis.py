@@ -334,3 +334,14 @@ def test_conditions_grouped_by_traffic():
               {**_point(8), "id": "load_primary_combinations_short_long_concurrent_c8", "shape": "short_long"}]
     assert load_test._named_conditions(points) == (
         "4 concurrent: Short input / short output, Long input / short output; 8 concurrent: Short input / long output")
+
+
+@pytest.mark.parametrize("evidence", [{"baseline_first_answer_p50_ms": None}, {"first_answer_p50_ms": 40}])
+def test_partial_overlap_is_not_called_no_overlap(evidence):
+    point = _point(mean=4, peak=2, **evidence)
+    point["delivery_cause"] = cause = load_test.delivery_cause(point, True)
+    assert cause in {"no_baseline", "no_queue_growth"}
+    text = load_test.delivery_reason(point) + " ".join(
+        load_test._delivery_cause_remedy(_fake_run(), _target(), cause, [point]))
+    assert "at most 2 of 4 answers overlapped" in text
+    assert "did not overlap" not in text and "parallel" not in text
