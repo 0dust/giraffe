@@ -1753,6 +1753,7 @@ main > #report-results { padding-top:20px; }
 .answer-difference { display:grid; grid-template-columns:1fr 1fr; gap:12px; min-width:0; }
 .answer-difference > span { min-width:0; overflow-wrap:anywhere; }
 .answer-difference strong { color:var(--text-2); font-weight:500; }
+.answer-difference .tool-call-reply { display:block; }
 .answer-excerpt { display:inline; }
 .answer-excerpt summary { display:inline-block; max-width:calc(100% - 70px); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; vertical-align:top; cursor:pointer; text-decoration:underline dotted; }
 .answer-excerpt pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow:auto; }
