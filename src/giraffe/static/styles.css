@@ -1631,6 +1631,13 @@ main > #report-results { padding-top:20px; }
 .comparison-acceptance h3 { font-size: 14px; margin-bottom: 8px; }
 .comparison-acceptance > div { display: flex; gap: 24px; flex-wrap: wrap; }
 .comparison-acceptance .hint { margin-top: 4px; }
+.answer-change-counts { display: flex; gap: 8px 24px; flex-wrap: wrap; }
+.answer-change-table td small { display: block; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .answer-change-table :is(table, thead, tbody, tr, th, td) { display: block; }
+  .answer-change-table thead { display: none; }
+  .answer-change-table tr { padding: 6px 0; border-bottom: 1px solid var(--line); }
+}
 .comparison-section > h3 { font-size: 18px; margin: 12px 0 6px; }
 .load-acceptance, .load-acceptance-target { min-width: 0; }
 .load-acceptance-target > h4 { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 6px; }

@@ -2208,6 +2208,7 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
 
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
+    from .answer_changes import answer_changes
     from .gateway_policy import VERSION as POLICY_VERSION
 
     result = report.model_copy(deep=True)
@@ -2754,6 +2755,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             _load_point_comparability(load_tests)])
         if load_tests is not None:
             entry["load_test"] = load_tests
+        # Observed per-question changes; computed for every target and never a verdict input.
+        if (changes := answer_changes(report.requests, baseline.requests, name)) is not None:
+            entry["answer_changes"] = changes
         comparison["targets"].append(entry)
         result.checks.append(CheckResult(
             id="baseline", target=name, title="Baseline comparison", required=True,
@@ -3389,6 +3393,10 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
         if len(selected) == 3:
             break
     result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - len(selected)))
+    from .answer_changes import total_answer_changes
+    from .summary_text import answer_change_counts
+    if (totals := total_answer_changes([target.get("answer_changes") for target in baseline.get("targets", [])])):
+        result["answer_changes"] = {**totals, "text": answer_change_counts(totals)}
     return result
 
 

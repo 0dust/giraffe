@@ -908,11 +908,20 @@ def _main(argv: list[str] | None = None) -> int:
             status = summary["comparison_status"]
             exit_code = states.EXIT_CODES[status]
             if json_output:
-                emit(status, exit_code, run_id=current.run_id, comparison=summary)
+                # compare writes no report.json, so the changed pairs travel with the JSON result.
+                answer_changes = [{"target": target.get("target"), "answer_changes": target["answer_changes"]}
+                                  for target in compared.baseline.get("targets", []) if target.get("answer_changes")]
+                emit(status, exit_code, run_id=current.run_id, comparison=summary,
+                     **({"answer_changes": answer_changes} if answer_changes else {}))
             else:
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                from giraffe.summary_text import answer_change_lines
+
+                targets = compared.baseline.get("targets", [])
+                for depth, line in answer_change_lines(targets, len(targets) > 1):
+                    print("  " * depth + line)
             return exit_code
         if args.command == "baseline":
             source = report_file(args.report)
