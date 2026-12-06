@@ -721,6 +721,10 @@ def _ri_offsets(text: str) -> list[int]:
     return offsets
 
 
+# Viramas that link conjuncts (UAX #29 InCB=Linker): Devanagari, Bengali, Gujarati, Oriya, Telugu, Malayalam.
+_INDIC_LINKERS = frozenset("\u094d\u09cd\u0acd\u0b4d\u0c4d\u0d4d")
+
+
 def _continues_cluster(text: str, index: int, ri: list[int] | None = None) -> bool:
     """Whether ``text[index]`` extends the grapheme cluster before it (approximate UAX #29).
 
@@ -733,6 +737,8 @@ def _continues_cluster(text: str, index: int, ri: list[int] | None = None) -> bo
     if (0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF or 0x1F3FB <= code <= 0x1F3FF
             or 0xE0020 <= code <= 0xE007F or 0x1160 <= code <= 0x11FF or 0xD7B0 <= code <= 0xD7FF):
         return True
+    if text[index - 1] in _INDIC_LINKERS and unicodedata.category(char) == "Lo":
+        return True  # GB9c: a consonant after a virama joins the conjunct
     if 0x1F1E6 <= code <= 0x1F1FF:  # regional indicators pair into flags
         if ri is not None:
             return ri[index] % 2 == 1

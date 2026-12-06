@@ -105,6 +105,9 @@ def test_final_answer_spans_keep_the_scorer_behaviour():
     ("café ok", "cafe ok", "é", "e"),                          # combining mark
     ("𠀀𠀁 end", "𠀀𠀂 end", "𠀁", "𠀂"),                                    # CJK extension B (surrogate pairs)
     ("wave 👋🏽 hi", "wave 👋🏿 hi", "👋🏽", "👋🏿"),                         # skin-tone modifier
+    ("क्ष", "क्य", "क्ष", "क्य"),                                              # Indic conjunct (GB9c)
+    ("\u1100\u1161\u11a8 a", "\u1100\u1161\u11a9 a", "\u1100\u1161\u11a8", "\u1100\u1161\u11a9"),  # Hangul L+V+T jamo
+    ("\uac00\u11a8 a", "\uac00\u11a9 a", "\uac00\u11a8", "\uac00\u11a9"),  # Hangul LV + T jamo
 ])
 def test_marks_and_excerpts_never_split_a_character(expected, received, marked_expected, marked_received):
     text, diff = exact_answer_difference(expected, received)
