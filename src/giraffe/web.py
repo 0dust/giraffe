@@ -794,6 +794,12 @@ class DatasetPreview(Model):
     scorer: Literal["judge", "exact"] = "judge"
 
 
+class PastePreview(Model):
+    config: ConfigDraft
+    text: str
+    names: list[str | None] = Field(default_factory=list)
+
+
 class TryExample(SessionCredentials):
     config: ConfigDraft
     fixture_id: str
@@ -2824,6 +2830,13 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         from giraffe.dataset_import import preview_dataset
 
         return preview_dataset(**body.model_dump())
+
+    @app.post("/api/questions/paste/preview")
+    def preview_pasted_request(body: PastePreview):
+        """Sort pasted request bodies into Kept / Ignored / Added / Rejected without traffic."""
+        from giraffe.paste_request import preview_paste
+
+        return preview_paste(body.config, body.text, body.names)
 
     @app.post("/api/runs/try-example", status_code=202)
     async def try_example(body: TryExample):

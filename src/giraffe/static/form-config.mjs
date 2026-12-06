@@ -638,7 +638,12 @@ export function datasetCaseFromValues(previous, values) {
   const rubric = String(values.get('example_rubric') || '').trim();
   if (item.scorer === 'judge' && rubric) item.rubric = rubric;
   item.weight = numeric(values.get('example_weight'), 'Example weight');
-  item.max_tokens = numeric(values.get('example_max_tokens'), 'Example output cap');
+  // A question keeps its token limit under the name it was saved with: max_tokens, or max_completion_tokens.
+  const limit = numeric(values.get('example_max_tokens'), 'Example output cap');
+  if (previous?.max_completion_tokens != null) {
+    if (limit == null) { delete item.max_completion_tokens; item.max_tokens = null; }
+    else item.max_completion_tokens = limit;
+  } else item.max_tokens = limit;
   item.options = JSON.parse(values.get('example_options') || '{}');
   return item;
 }

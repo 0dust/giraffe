@@ -3500,7 +3500,7 @@ def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]
     return lines
 
 
-def _atomic_write_chunks(path: Path, chunks) -> None:
+def _atomic_write_chunks(path: Path, chunks, *, mode: int | None = None) -> None:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", prefix=path.name + ".",
@@ -3509,6 +3509,8 @@ def _atomic_write_chunks(path: Path, chunks) -> None:
             for chunk in chunks:
                 file.write(chunk)
             file.flush()
+            if mode is not None:
+                os.chmod(temporary, mode)
             os.fsync(file.fileno())
         replace_run_file(temporary, path)
         temporary = None

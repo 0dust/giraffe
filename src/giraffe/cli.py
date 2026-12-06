@@ -709,6 +709,43 @@ def _main(argv: list[str] | None = None) -> int:
                 for warning in plan["warnings"]:
                     print(f"Warning: {warning}")
             return 0
+        if args.command == "questions" and args.questions_command == "paste":
+            from giraffe.paste_request import QuestionFile, preview_paste, preview_text, read_request_text
+
+            if args.config == Path("-") and args.file == Path("-"):
+                raise ValueError("--config and --file cannot both read stdin; pass one of them as a file path")
+            if args.output is not None and not args.save:
+                raise ValueError("--output is used with --save")
+            destination = QuestionFile(args.config, args.request_pack_file, args.output)
+            if args.save:
+                destination.check_writable()
+            preview = preview_paste(destination.config(), read_request_text(args.file), args.names)
+            print(json.dumps(preview, ensure_ascii=False, allow_nan=False) if json_output else preview_text(preview))
+            if not preview["can_save"]:
+                return states.EXIT_CODE_USAGE
+            if args.save:
+                path = destination.write([*destination.cases, *preview["cases"]])
+                count = len(preview["cases"])
+                _say(f"Saved {count} question{'' if count == 1 else 's'} to {path}.")
+            return 0
+        if args.command == "questions" and args.questions_command == "answer-check":
+            from giraffe.paste_request import SCORER_LABELS, QuestionFile, change_answer_check
+
+            destination = QuestionFile(args.config, args.request_pack_file, args.output)
+            destination.check_writable()
+            schema = None
+            if args.schema is not None:
+                try:
+                    schema = json.loads(args.schema.read_bytes())
+                except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                    raise ValueError("--schema must be a local JSON schema file") from error
+            cases = change_answer_check(destination.cases, args.fixture_id, args.scorer, expected=args.expected,
+                                        schema=schema, rubric=args.rubric)
+            path = destination.write(cases)
+            case = next(case for case in cases if case["fixture_id"] == args.fixture_id)
+            print(json.dumps(case, ensure_ascii=False, allow_nan=False) if json_output else
+                  f"{args.fixture_id}: answer check is now {SCORER_LABELS[args.scorer]}. Saved to {path}.")
+            return 0
         if args.command == "questions":
             from giraffe.question_stack import stack_details, stack_text
 

@@ -1117,30 +1117,52 @@ JUDGE_VOTING_RULE = "complete-panel-strict-majority-v1"
 
 _RESERVED_PACK_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n", "tools"}
 _CREDENTIAL_OPTION = re.compile(
-    r"(?i)(api[ _-]?key|authorization|password|passwd|credential|secret|access[ _-]?token|bearer|cookie)"
+    r"(?i)(api[ _-]?key|authorization|password|passwd|credential|secret|bearer|cookie|jwt|private[ _-]?key"
+    r"|(access|refresh|session|auth|id)[ _-]?token"
+    # Any name ending in token (api_token, hf_token, X-Api-Token); max_tokens and token_ids count tokens.
+    r"|token$)"
 )
+# Response schemas name answer fields, not credentials; they sit under these settings only:
+# OpenAI response_format / text.format, vLLM guided_json / guided_decoding / structured_outputs,
+# llama.cpp json_schema, and TGI grammar.value.
+_RESPONSE_SCHEMA_KEYS = {"guided_json", "json_schema"}
+_RESPONSE_SCHEMA_PARENTS = {"response_format": "schema", "json_schema": "schema", "guided_decoding": "schema",
+                            "format": "schema", "structured_outputs": "json", "grammar": "value"}
+# Chat templates take special tokens such as eos_token; those are text, not credentials.
+_TEMPLATE_TOKEN = re.compile(r"(?i)(bos|eos|pad|unk|sep|cls|mask)_token")
+
+
+def credential_option_paths(options: dict[str, Any]) -> list[str]:
+    """Paths of credential-like request settings, such as `api_key` or `extra_body.headers`."""
+    found: list[str] = []
+
+    def visit(value: Any, path: str, parent: str | None) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                where = f"{path}.{key}" if path else key
+                if parent == "chat_template_kwargs" and _TEMPLATE_TOKEN.fullmatch(key):
+                    continue
+                if _CREDENTIAL_OPTION.search(key) or key.lower() in {
+                    "token", "tokens", "headers", "extra_headers", "env", "environment", "auth"
+                }:
+                    found.append(where)
+                # Field names inside output schemas describe answers, not credentials.
+                elif not (key in _RESPONSE_SCHEMA_KEYS or _RESPONSE_SCHEMA_PARENTS.get(parent or "") == key):
+                    visit(child, where, key)
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                visit(child, f"{path}[{index}]", None)
+
+    visit(options, "", None)
+    return found
 
 
 def validate_pack_options(options: dict[str, Any]) -> None:
     """Reject credential fields; leave request text and response schemas untouched."""
     if _RESERVED_PACK_OPTIONS.intersection(options):
         raise ValueError("options cannot override model/messages/tools/stream/token budget/n")
-
-    def visit(value: Any) -> None:
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if _CREDENTIAL_OPTION.search(key) or key.lower() in {
-                    "token", "tokens", "headers", "env", "environment"
-                }:
-                    raise ValueError("credential-bearing request options are not allowed")
-                # Field names inside output schemas describe answers, not credentials.
-                if key != "schema":
-                    visit(child)
-        elif isinstance(value, list):
-            for child in value:
-                visit(child)
-
-    visit(options)
+    if paths := credential_option_paths(options):
+        raise ValueError(f"credential-bearing request options are not allowed: {', '.join(paths)}")
 
 
 def validated_json_schema(schema: dict[str, Any], expected: Any = None, *,
@@ -1556,6 +1578,8 @@ class RequestPackCase(Model):
     rubric: str | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
+    # Sent under its own name instead of max_tokens; never both.
+    max_completion_tokens: int | None = Field(default=None, ge=1)
     options: dict[str, Any] = Field(default_factory=dict)
     # Tools offered to the model, sent as the request's `tools`; Giraffe never runs them.
     tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
@@ -1565,6 +1589,8 @@ class RequestPackCase(Model):
         value = handler(self)
         if self.tools is None:
             value.pop("tools", None)
+        if self.max_completion_tokens is None:
+            value.pop("max_completion_tokens", None)
         if "expected" not in self.model_fields_set:
             value.pop("expected", None)
         elif self.expected is None:
@@ -1576,6 +1602,8 @@ class RequestPackCase(Model):
     def validate_case(self):
         if not self.fixture_id.strip():
             raise ValueError("fixture_id must contain text")
+        if self.max_tokens is not None and self.max_completion_tokens is not None:
+            raise ValueError("max_tokens and max_completion_tokens cannot both be set")
         if self.scorer in {"exact", "contains", "judge"} and (
             not isinstance(self.expected, str) or not self.expected.strip()
         ):
@@ -1601,6 +1629,15 @@ class RequestPackCase(Model):
     @property
     def uses_tools(self) -> bool:
         return self.tools is not None or any(message.uses_tools for message in self.messages)
+
+    @property
+    def token_field(self) -> str:
+        """Request field that carries this case's output limit."""
+        return "max_completion_tokens" if self.max_completion_tokens is not None else "max_tokens"
+
+    @property
+    def token_limit(self) -> int | None:
+        return self.max_tokens if self.max_tokens is not None else self.max_completion_tokens
 
 
 class RequestPack(Model):
