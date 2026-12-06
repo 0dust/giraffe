@@ -171,8 +171,9 @@ def parser() -> argparse.ArgumentParser:
     show.add_argument("--output-format", choices=["text", "json"], default="text")
     destination = ("Saved questions: a local request-pack JSON (created if missing); "
                    "default: the JSON --config file's request_pack")
-    output = ("Write the configuration with its saved questions to this JSON file instead of rewriting "
-              "--config (needed for a YAML or stdin --config)")
+    output = ("Write the configuration with its saved questions to this new JSON file instead of rewriting "
+              "--config (needed for a YAML or stdin --config); an existing file is refused, so pass it as "
+              "--config in later commands")
     paste = question_commands.add_parser(
         "paste", help="Paste request: preview raw chat request bodies as saved questions; --save adds them")
     paste.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")

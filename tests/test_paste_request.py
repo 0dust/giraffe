@@ -474,6 +474,48 @@ def test_credential_names_and_response_schema_exemption():
     assert credential_option_paths({"metadata": {"author": "x", "valid": 1, "tokenizer": "y"}}) == []
 
 
+SECRET_FIELDS = {"type": "object", "properties": {"auth_token": {}, "next_token": {}, "password": {}}}
+
+
+@pytest.mark.parametrize("options", [
+    {"guided_json": SECRET_FIELDS},
+    {"extra_body": {"guided_json": SECRET_FIELDS}},
+    {"structured_outputs": {"json": SECRET_FIELDS}},
+    {"json_schema": SECRET_FIELDS},
+    {"extra_body": {"guided_decoding": {"schema": SECRET_FIELDS}}},
+    {"text": {"format": {"type": "json_schema", "name": "x", "schema": SECRET_FIELDS}}},
+    {"grammar": {"type": "json", "value": SECRET_FIELDS}},
+    {"chat_template_kwargs": {"eos_token": "</s>", "bos_token": "<s>", "pad_token": "<pad>"}},
+    {"extra_body": {"chat_template_kwargs": {"eos_token": "</s>"}}},
+])
+def test_schema_and_template_token_options_are_not_credentials(options):
+    from giraffe.models import RunConfig, credential_option_paths, validate_pack_options
+
+    assert credential_option_paths(options) == []
+    validate_pack_options(options)
+    case = {"fixture_id": "a", "scorer": "none", "messages": [{"role": "user", "content": "hi"}], "options": options}
+    config = {"targets": [TARGET], "checks": ["correctness"], "request_source": "request_pack",
+              "request_pack": {"version": 1, "cases": [case]}, "request_options": options}
+    RunConfig.model_validate(config)
+    ConfigDraft.model_validate(config)
+
+
+@pytest.mark.parametrize("options, found", [
+    ({"chat_template_kwargs": {"api_token": "x"}}, ["chat_template_kwargs.api_token"]),
+    ({"grammar": {"type": "json", "api_key": "x"}}, ["grammar.api_key"]),
+    ({"structured_outputs": {"regex": "x", "auth_token": "x"}}, ["structured_outputs.auth_token"]),
+    ({"extra_body": {"guided_decoding": {"password": "x"}}}, ["extra_body.guided_decoding.password"]),
+    ({"extra_body": {"schema": {"api_key": "x"}}, "headers": {"a": "b"}}, ["extra_body.schema.api_key", "headers"]),
+])
+def test_credentials_beside_schemas_are_refused_with_their_paths(options, found):
+    from giraffe.models import credential_option_paths, validate_pack_options
+
+    assert credential_option_paths(options) == found
+    with pytest.raises(ValueError) as error:
+        validate_pack_options(options)
+    assert str(error.value) == "credential-bearing request options are not allowed: " + ", ".join(found)
+
+
 @pytest.mark.parametrize("options, found", [
     ({"extra_headers": {"X-Api-Token": "sk-secret"}}, ["extra_headers"]),
     ({"extra_headers": {}}, ["extra_headers"]),
@@ -541,11 +583,37 @@ def test_cli_writes_a_yaml_inline_pack_config_to_output(tmp_path, capsys):
     check = ["questions", "answer-check", "--case", "q1", "--scorer", "contains", "--expected", "hi"]
     assert main([*check, "--config", str(configuration)]) != 0
     assert "pass --output PATH" in capsys.readouterr().err
-    assert main([*check, "--config", str(configuration), "--output", str(output)]) == 0
+    # An existing --output file is never replaced; the error names the working next step.
+    before = output.read_text()
+    assert main([*check, "--config", str(configuration), "--output", str(output)]) != 0
+    assert f"pass --config {output}" in capsys.readouterr().err and output.read_text() == before
+    assert main([*check, "--config", str(output)]) == 0
     assert json.loads(output.read_text())["request_pack"]["cases"][0]["scorer"] == "contains"
     assert main(["validate", "--config", str(output)]) == 0
     assert main([*paste[:-1], "--output", str(output)]) != 0
     assert "--output is used with --save" in capsys.readouterr().err
+
+
+def test_cli_output_refuses_an_existing_file_before_the_preview(tmp_path, capsys):
+    configuration = tmp_path / "giraffe.yaml"
+    configuration.write_text("targets:\n- {name: local, url: 'http://127.0.0.1:11434/v1', model: m}\n"
+                             "checks: [correctness]\n")
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    first.write_text(json.dumps(body()))
+    second.write_text(json.dumps(body(messages=[{"role": "user", "content": "second"}])))
+    output = tmp_path / "q.json"
+    paste = ["questions", "paste", "--config", str(configuration), "--output", str(output), "--save"]
+    assert main([*paste, "--file", str(first), "--name", "a"]) == 0
+    capsys.readouterr()
+    saved = output.read_text()
+    assert main([*paste, "--file", str(second), "--name", "b"]) != 0
+    captured = capsys.readouterr()
+    assert "Ready to save" not in captured.out and "Saved" not in captured.err + captured.out
+    assert f"Configuration already exists: {output}" in captured.err and f"pass --config {output}" in captured.err
+    assert output.read_text() == saved
+    # The suggested next step adds to the file in place.
+    assert main(["questions", "paste", "--config", str(output), "--file", str(second), "--name", "b", "--save"]) == 0
+    assert [case["fixture_id"] for case in json.loads(output.read_text())["request_pack"]["cases"]] == ["a", "b"]
 
 
 def test_cli_stdin_config_and_file_are_refused_together(tmp_path, capsys, monkeypatch):
