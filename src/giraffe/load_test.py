@@ -2248,7 +2248,33 @@ def _point_code(point):
     return point.get("reason_code")
 
 
-def _cause_remedy(run, target, code, members):
+_LOAD_REMEDY = ("Compare a failing request at {} with the same prompt at 1 concurrent, then check the server's "
+                "batching and parallel-request settings and rerun.")
+
+
+def _correctness_kind(point, points):
+    """How one workload's wrong answers relate to load, from that workload's own conditions.
+
+    Only 1 concurrent counts as unloaded: "unloaded" (wrong there), "unloaded_and_load" (wrong there
+    and under load), "load" (right there, wrong under load), "unchecked" (never scored there).
+    """
+    same = [p for p in points if (p.get("type"), p.get("workload")) == (point.get("type"), point.get("workload"))]
+    unloaded = [p for p in same if p.get("pattern") == "concurrent" and p.get("level") == 1]
+
+    def wrong(p):
+        return p.get("status") == "fail" and _point_code(p) == "correctness"
+
+    def right(p):
+        scored = [g for g in p.get("groups", []) if "scored" in g]
+        return (not wrong(p) and sum(g["scored"] for g in scored) > 0
+                and all(g["scored"] == g.get("correct") for g in scored))
+
+    if any(wrong(p) for p in unloaded):
+        return "unloaded_and_load" if any(wrong(p) for p in same if p not in unloaded) else "unloaded"
+    return "load" if any(right(p) for p in unloaded) else "unchecked"
+
+
+def _cause_remedy(run, target, code, members, detail=None):
     if code == "internal_error":
         return next(p["execution_error"] for p in members if p.get("execution_error")), None
     if (run.reason == states.STOP_CANCELLED_BY_USER and code in _USER_STOP_CODES
@@ -2267,11 +2293,16 @@ def _cause_remedy(run, target, code, members):
         if refused:
             wrong = sum(group["scored"] - group["correct"] for group in groups)
             named += ("; " if named else "") + f"model refusals accounted for {refused} of {wrong} wrong answers"
-        if named:
-            cause += f" ({named})"
-        unloaded = any(p.get("level") == 1 or p.get("rate") == 1 for p in members)
-        cause += (", also at 1 concurrent, so load is not the cause" if unloaded
-                  else "; not checked without load")
+        named = f" ({named})" if named else ""
+        if detail == "load":
+            loaded = " and ".join(dict.fromkeys(_traffic_short(p) for p in members))
+            cause = f"answers were right at 1 concurrent but wrong at {loaded}{named}, so concurrent load may be the cause"
+            remedy = _LOAD_REMEDY.format(loaded)
+        elif detail == "unchecked":
+            cause += f" under load{named}; it was not checked at 1 concurrent"
+        else:
+            where = "at 1 concurrent and under load" if detail == "unloaded_and_load" else "at 1 concurrent"
+            cause += f" {where}{named}, so load is not the cause"
         if refused:
             remedy = (
                 "Rerun with response retention enabled to inspect the model's refusal messages."
@@ -2309,7 +2340,8 @@ def _cause_groups(points):
             continue
         code = _point_code(point)
         key = ((code, point.get("delivery_cause")) if code == "load_not_delivered"
-               else (code, point.get("execution_error")) if code == "internal_error" else (code, None))
+               else (code, point.get("execution_error")) if code == "internal_error"
+               else (code, _correctness_kind(point, points)) if code == "correctness" else (code, None))
         groups.setdefault(key, []).append(point)
         if code != "load_not_delivered" and point.get("delivery_cause") in SERVER_LIMITED:
             groups.setdefault(("load_not_delivered", point["delivery_cause"]), []).append(point)
@@ -2349,7 +2381,7 @@ def _result_text(run, target, points, status, settings):
         if code == "load_not_delivered":
             cause, remedy = _delivery_cause_remedy(run, target, detail, members)
         else:
-            cause, remedy = _cause_remedy(run, target, code, members)
+            cause, remedy = _cause_remedy(run, target, code, members, detail)
         groups.append({"code": code, "detail": detail, "members": members, "cause": cause, "remedy": remedy})
     if len(groups) == 1 and groups[0]["code"] == "internal_error":
         text = f"{head}: {groups[0]['cause']}"
@@ -2361,7 +2393,7 @@ def _result_text(run, target, points, status, settings):
         return [p for p in group["members"] if (group["code"] != "load_not_delivered"
                 or _point_code(p) == "load_not_delivered") and (status != "fail" or p["status"] == "fail")]
     leading = next((g for g in groups if g["detail"] in SERVER_LIMITED and _explained(g)),
-                   max(groups, key=lambda g: len(_explained(g))))
+                   max(groups, key=lambda g: (len(_explained(g)), g["detail"] == "load")))
     finding = (f"{head}: {leading['cause']}." if len(groups) == 1
                else f"{head}; leading cause ({len(_explained(leading))} of {len(failing)}): {leading['cause']}.")
     remedy = leading["remedy"] or next((g["remedy"] for g in groups if g["remedy"] and _explained(g)), None)

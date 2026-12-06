@@ -273,7 +273,7 @@ def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
     parallel = next(cause for cause in causes if "did not run requests in parallel" in cause)
     assert list(causes)[0] == "Response timing limit exceeded"  # the leading cause leads the detail too
     assert causes[parallel] == ["Short input / short output · 4 concurrent", "Short input / long output · 4 concurrent"]
-    assert causes["The model answered wrong; not checked without load"] == ["Short input / long output · 4 concurrent"]
+    assert causes["The model answered wrong under load; it was not checked at 1 concurrent"] == ["Short input / long output · 4 concurrent"]
     assert causes["Response timing limit exceeded"] == ["Long input / short output · 2 req/s · Constant"]
     assert detail.count("did not run requests in parallel") == 1
     assert {row for rows in causes.values() for row in rows} == {
@@ -288,8 +288,8 @@ def test_failed_criterion_leads_over_queueing_it_did_not_cause():
         if not point["id"].endswith("short_long_concurrent_c4"):
             point.update(status="pass", reason_code="criteria_met")
     summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
-    assert summary == ("1 of 12 load conditions fail; leading cause (1 of 1): the model answered wrong; not checked "
-                       "without load. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
+    assert summary == ("1 of 12 load conditions fail; leading cause (1 of 1): the model answered wrong under load; it "
+                       "was not checked at 1 concurrent. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail.split("\n", 2)[2]
 
 
@@ -352,7 +352,7 @@ def test_failed_criteria_lead_over_queueing_of_unfinished_conditions():
     by_id["long_short_constant_r2"].update(status="fail", reason_code="correctness")
     summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert summary == ("3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): the model "
-                       "answered wrong; not checked without load. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
+                       "answered wrong under load; it was not checked at 1 concurrent. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail and "Raise the parallel request limit" in detail
 
 
@@ -373,19 +373,72 @@ def _wrong(point, fixture):
                           "wrong_fixtures": [fixture]}])
 
 
-@pytest.mark.parametrize("unloaded", [True, False])
-def test_correctness_cause_names_wrong_fixtures_and_whether_load_was_ruled_out(unloaded):
+REMEDY = ("Compare the expected and received answers in the failing requests; if the expected answer is wrong, "
+          "fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
+LOAD_REMEDY = ("Compare a failing request at 4 concurrent with the same prompt at 1 concurrent, then check the "
+               "server's batching and parallel-request settings and rerun.")
+
+
+def _right(point):
+    point.update(groups=[{"reason_code": "criteria_met", "refused": 0, "scored": 5, "correct": 5, "wrong_fixtures": []}])
+
+
+def _clean_points():
     run, config, points = _mixed_points()
     for point in points:
         point.update(status="pass", reason_code="criteria_met", delivery_cause=None)
-    by_id = {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
-    _wrong(by_id["long_short_concurrent_c1" if unloaded else "long_short_concurrent_c4"], "load.long_short.short_answer")
+    return run, config, points, {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
+
+
+def test_correctness_run_a_attributes_each_workload_separately():
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["long_short_concurrent_c1"], "load.long_short.short_answer")
     _wrong(by_id["short_long_concurrent_c4"], "load.short_long.long_output")
+    _right(by_id["short_long_concurrent_c1"])
     summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
-    cause = ("the model answered wrong (load.long_short.short_answer, load.short_long.long_output)"
-             + (", also at 1 concurrent, so load is not the cause" if unloaded else "; not checked without load"))
-    assert summary == f"2 of 12 load conditions fail: {cause}. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun."
-    assert detail.startswith(cause[:1].upper() + cause[1:] + ":")
+    assert summary == ("2 of 12 load conditions fail; leading cause (1 of 2): answers were right at 1 concurrent but "
+                       "wrong at 4 concurrent (load.short_long.long_output), so concurrent load may be the cause. "
+                       + LOAD_REMEDY)
+    assert ("The model answered wrong at 1 concurrent (load.long_short.short_answer), so load is not the cause:\n"
+            "- Long input / short output · 1 concurrent") in detail
+    assert "also" not in summary + detail and REMEDY.lower()[:20] in detail.lower()
+
+
+def test_correctness_run_b_has_no_also_when_load_was_inconclusive():
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c1"], "load.short_long.long_output")
+    by_id["short_long_concurrent_c4"].update(status="inconclusive", reason_code="insufficient_responses")
+    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert ("leading cause (1 of 2): the model answered wrong at 1 concurrent (load.short_long.long_output), "
+            "so load is not the cause. " + REMEDY) in summary
+    assert "also" not in summary
+
+
+def test_correctness_wrong_at_1_concurrent_and_under_load():
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c1"], "load.short_long.long_output")
+    _wrong(by_id["short_long_concurrent_c4"], "load.short_long.long_output")
+    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert summary == ("2 of 12 load conditions fail: the model answered wrong at 1 concurrent and under load "
+                       "(load.short_long.long_output), so load is not the cause. " + REMEDY)
+
+
+def test_correctness_only_under_load_after_right_unloaded():
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c4"], "load.short_long.long_output")
+    _right(by_id["short_long_concurrent_c1"])
+    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert summary == ("1 of 12 load conditions fail: answers were right at 1 concurrent but wrong at 4 concurrent "
+                       "(load.short_long.long_output), so concurrent load may be the cause. " + LOAD_REMEDY)
+
+
+def test_correctness_at_1_req_per_second_is_not_unloaded():
+    run, config, points, by_id = _clean_points()
+    by_id["long_short_constant_r2"]["rate"] = 1
+    _wrong(by_id["long_short_constant_r2"], "load.x")
+    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert "the model answered wrong under load (load.x); it was not checked at 1 concurrent. " + REMEDY in summary
+    assert "so load is not the cause" not in summary
 
 
 def test_correctness_cause_names_at_most_three_fixtures():
