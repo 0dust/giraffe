@@ -122,7 +122,11 @@ def _case_dict(case: Any) -> dict:
 
 
 def validate_families(pack: Any) -> None:
-    """Parent links must resolve without loops, and a variant must differ from its parent."""
+    """Parent links must resolve without loops.
+
+    "No changes from <parent>" is not checked here: it applies only when a variant is made
+    or its own content is saved (``require_changes``), so editing a parent or removing a
+    middle variant still succeeds."""
     cases = {case.fixture_id: case for case in pack.cases}
     for case in pack.cases:
         if case.parent is None:
@@ -139,9 +143,12 @@ def validate_families(pack: Any) -> None:
             current = cases.get(current.parent)
             if current is None:
                 break
-    for case in pack.cases:
-        if case.parent is not None and variant_changes(_case_dict(cases[case.parent]), _case_dict(case))["identical"]:
-            raise ValueError(f"No changes from {case.parent}")
+
+
+def require_changes(parent: dict, variant: dict) -> None:
+    """Refuse saving a variant whose request content is the same as its parent's."""
+    if variant_changes(parent, variant)["identical"]:
+        raise ValueError(f"No changes from {variant.get('parent') or parent.get('fixture_id')}")
 
 
 def in_runs(case: Any) -> bool:
@@ -225,8 +232,13 @@ def capacity_error(cases: list, action: str) -> str | None:
                 f"{MAX_REQUEST_PACK_CASES:,} allowed questions.")
     size = pack_bytes(cases)
     if size > MAX_REQUEST_PACK_BYTES:
-        return f"Cannot {action}: Saved questions would use {size:,} of {MAX_REQUEST_PACK_BYTES:,} allowed bytes."
+        return f"Cannot {action}: {size_error(size, MAX_REQUEST_PACK_BYTES)}"
     return None
+
+
+def size_error(size: int, limit: int) -> str:
+    """Shared wording for every saved-question size refusal."""
+    return f"Saved questions would use {size:,} of {limit:,} allowed bytes."
 
 
 def validation_message(error: ValidationError) -> str:
@@ -266,15 +278,15 @@ def _find(cases: list[dict], fixture_id: str) -> dict:
 
 
 def variant_draft(pack: dict, source_id: str) -> dict:
-    """Unsaved copy of a question named as its next variant; refuses when it would not fit."""
+    """Unsaved copy of a question named as its next variant; refuses only when the question
+    count is full. Size is checked after the edits, since a variant often trims a big question."""
     cases = _cases(pack)
     source = _find(cases, source_id)
     item = {key: copy.deepcopy(value) for key, value in source.items() if key not in FAMILY_FIELDS}
     item["fixture_id"] = next_variant_name(cases, source_id)
     item["parent"] = source_id
-    problem = capacity_error([*cases, item], "make variant")
-    if problem:
-        raise ValueError(problem)
+    if len(cases) >= MAX_REQUEST_PACK_CASES:
+        raise ValueError(capacity_error([*cases, item], "make variant"))
     return {"fixture_id": item.pop("fixture_id"), **item}
 
 
@@ -295,15 +307,22 @@ def make_variant(pack: dict, source_id: str, *, edits: dict, name: str | None = 
         if any(case.get("fixture_id") == name for case in cases):
             raise ValueError(f"A question named '{name}' already exists")
         item["fixture_id"] = name
-    item.update(copy.deepcopy(edits))
+    edits = copy.deepcopy(edits)
+    # An output limit applies to the question's existing limit field (max_tokens or max_completion_tokens).
+    for given, existing in (("max_tokens", "max_completion_tokens"), ("max_completion_tokens", "max_tokens")):
+        if given in edits and existing not in edits and item.get(existing) is not None:
+            item[existing] = edits.pop(given)
+    item.update(edits)
     if note is not None and note.strip():
         item["note"] = note
     if include_in_runs:
         item["include_in_runs"] = True
-    problem = capacity_error([*cases, item], "make variant") if edits else None
+    problem = capacity_error([*cases, item], "make variant")
     if problem:
         raise ValueError(problem)
-    return _validated({**pack, "cases": [*cases, item]})
+    result = _validated({**pack, "cases": [*cases, item]})
+    require_changes(_find(result["cases"], source_id), result["cases"][-1])
+    return result
 
 
 def rename_question(pack: dict, old: str, new: str) -> dict:
@@ -413,21 +432,27 @@ def read_request_pack_json(path: Path) -> dict:
 
 
 def saved_questions(pack: Any, source: str) -> tuple[dict, list[str]]:
-    """The validated saved questions of ``source`` and a warning for each variant whose parent is missing."""
+    """The validated saved questions of ``source`` and a warning for each variant whose parent is missing.
+    A request-pack JSON whose questions were all removed has an empty cases list."""
     if not isinstance(pack, dict):
         raise ValueError(f"{source} has no saved questions (request_pack)")
+    if pack.get("cases") == []:
+        return {**pack, "cases": []}, []
     pack, warnings = detach_missing_parents(pack)
     return _validated(pack), warnings
 
 
-def write_questions_file(path: Path, document: dict, key: str | None, pack: dict) -> None:
+def write_questions_file(path: Path, document: dict, key: str | None, pack: dict | None) -> None:
     """Replace the saved questions atomically, keeping the file's other keys.
 
     ``key`` is the key holding the questions (``request_pack`` in a configuration), or None for a request-pack JSON."""
     from .models import RequestPack
 
-    pack = RequestPack.model_validate(pack).model_dump(mode="json", by_alias=True, exclude_defaults=True)
-    value = {**document, **pack} if key is None else {**document, key: pack}
+    if pack is None:  # Every question removed: the questions list becomes empty, as in the web UI.
+        value = {**document, "cases": []} if key is None else {**document, key: None}
+    else:
+        pack = RequestPack.model_validate(pack).model_dump(mode="json", by_alias=True, exclude_defaults=True)
+        value = {**document, **pack} if key is None else {**document, key: pack}
     text = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:

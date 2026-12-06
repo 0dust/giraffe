@@ -166,7 +166,9 @@ def parser() -> argparse.ArgumentParser:
         "make-variant", help="Make variant: save an edited copy of a question as its question variant",
         description="Make variant: save an edited copy of the --case question, named <original>.v2, .v3... unless "
                     "--name is given. EDITED.json holds the fields to change (messages, scorer, expected, rubric, "
-                    "schema, max_tokens, options, weight); other fields are copied from the question.")
+                    "schema, max_tokens, max_completion_tokens, options, tools, weight); other fields are copied "
+                    "from the question. An output limit given as max_tokens or max_completion_tokens replaces the "
+                    "question's existing limit field.")
     question_source(variant)
     variant.add_argument("--case", required=True, dest="fixture_id", help="Question to copy")
     variant.add_argument("--from", dest="edited", required=True, metavar="EDITED.json",

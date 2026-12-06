@@ -287,3 +287,29 @@ assert(!summary().includes('left out'));assert(!card().includes('left out'));
 state.config.request_source='builtin';state.config.request_pack.cases[3].include_in_runs=false;
 assert(!summary().includes('left out'));
 """)
+
+
+def test_search_shows_matching_variants_inside_collapsed_families():
+    run(r"""
+await press(row('refund').querySelector('[data-action="toggle-family"]'));
+same(names(),['refund','other']);
+type(document.querySelector('[name="question_search"]'),'briefly');
+same(names(),['refund.v3']);
+type(document.querySelector('[name="question_search"]'),'');
+same(names(),['refund','other']);
+""")
+
+
+def test_evaluator_gating_ignores_variants_left_out_of_runs():
+    run(r"""
+state.config.checks=['correctness'];state.config.judging={...state.config.judging,judges:[]};
+const judged=state.config.request_pack.cases.find(item=>item.fixture_id==='other');judged.scorer='exact';
+const v4=state.config.request_pack.cases.find(item=>item.fixture_id==='refund.v4');v4.scorer='judge';
+assert.equal(inRuns(v4),false);assert.equal(inRuns(judged),true);
+assert.equal(inRuns(state.config.request_pack.cases.find(item=>item.fixture_id==='refund.v2')),true);
+same(evaluatorReadiness(state.config),{needed:false,ready:false,label:'Not needed'});
+assert.equal(renderJudging(state.config),'');
+v4.include_in_runs=true;
+assert.equal(evaluatorReadiness(state.config).needed,true);
+assert.notEqual(renderJudging(state.config),'');
+""")

@@ -19,7 +19,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, f
 
 
 from . import __version__
-from .question_variants import run_cases, validate_families
+from .question_variants import detach_missing_parents, run_cases, size_error, validate_families
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -1660,14 +1660,26 @@ class RequestPack(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     version: Literal[1]
     cases: list[RequestPackCase] = Field(min_length=1, max_length=MAX_REQUEST_PACK_CASES)
+    # Warnings for variants whose parent was missing and that became ordinary questions.
+    _detached: list[str] = PrivateAttr(default_factory=list)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def detach_orphans(cls, value, handler):
+        value, warnings = detach_missing_parents(value)
+        result = handler(value)
+        if warnings:
+            result._detached = warnings
+        return result
 
     @model_validator(mode="after")
     def validate_pack(self):
         ids = [case.fixture_id for case in self.cases]
         if len(ids) != len(set(ids)):
             raise ValueError("request pack case fixture_id values must be unique")
-        if request_pack_bytes(self) > MAX_REQUEST_PACK_BYTES:
-            raise ValueError("request pack exceeds 1 MiB")
+        size = request_pack_bytes(self)
+        if size > MAX_REQUEST_PACK_BYTES:
+            raise ValueError(size_error(size, MAX_REQUEST_PACK_BYTES))
         validate_families(self)
         return self
 
@@ -1986,7 +1998,8 @@ class RunConfig(Model):
         if isinstance(value, dict):
             value, notes = migrate_removed_restart_script(value)
             result = handler(value)
-            result._migration_notes = list(dict.fromkeys([*notes, *result._migration_notes]))
+            detached = result.request_pack._detached if result.request_pack is not None else []
+            result._migration_notes = list(dict.fromkeys([*notes, *detached, *result._migration_notes]))
             return result
         return handler(value)
 

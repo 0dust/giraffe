@@ -194,17 +194,27 @@ def test_change_summary_accepts_draft_shapes_and_ignores_family_fields():
 # Validation
 
 def test_identical_variant_is_refused_with_the_parent_name():
-    with pytest.raises(ValidationError) as error:
-        RequestPack.model_validate(pack(case(), variant(content="Can I get a refund?")))
-    assert error_text(error) == "No changes from refund"
     with pytest.raises(ValueError) as refused:
         qv.make_variant(pack(case()), "refund", edits={})
     assert str(refused.value) == "No changes from refund"
 
 
+def test_no_changes_rule_only_applies_when_a_variant_is_made_or_saved(tmp_path, capsys):
+    # Editing the parent until a variant matches it is not a pack-wide error.
+    assert RequestPack.model_validate(pack(case(), variant(content="Can I get a refund?")))
+    edited = qv.make_variant(pack(case(scorer="contains")), "refund", edits={"scorer": "exact"})
+    assert edited["cases"][-1]["scorer"] == "exact"
+    # PR2's answer check on the parent makes the parent equal to its variant, and still saves.
+    path, settings = tmp_path / "pack.json", tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    path.write_text(json.dumps(edited))
+    assert main(["questions", "answer-check", "--config", str(settings), "--request-pack", str(path),
+                 "--case", "refund", "--scorer", "exact", "--expected", "Yes"]) == 0, capsys.readouterr().err
+    assert [item["scorer"] for item in json.loads(path.read_text())["cases"]] == ["exact", "exact"]
+
+
 @pytest.mark.parametrize("cases,message", [
     ([case(), variant(parent="refund.v2")], "Question 'refund.v2' cannot be a variant of itself"),
-    ([case(), variant(parent="gone")], "Question 'refund.v2': parent 'gone' not found"),
     ([case(), variant("a", parent="b", content="1"), variant("b", parent="a", content="2")],
      "Question 'a' is part of a variant loop"),
     ([case(note="x")], "What changed and Include in runs are only allowed on question variants"),
@@ -223,21 +233,92 @@ def identical_config():
     return values
 
 
+def big_case(fixture_id="big", size=600_000):
+    return case(fixture_id, "x" * size)
+
+
 @WEB_REALTIME
 @pytest.mark.usefixtures("local_tokenizer")
-async def test_config_draft_shows_clean_identical_message(tmp_path):
+async def test_config_draft_accepts_identical_variant_and_refuses_oversize_with_numbers(tmp_path):
     async with browser(tmp_path) as client:
         response = await client.post("/api/config/draft", json=identical_config())
-    assert response.status_code == 422
-    assert response.json()["detail"][0]["msg"] == "No changes from refund"
+        assert response.status_code == 200
+        values = config([case()]).model_dump(mode="json")
+        values["request_pack"] = pack(big_case(), variant("big.v2", parent="big", content="x" * 599_000))
+        oversized = await client.post("/api/config/draft", json=values)
+    assert oversized.status_code == 422
+    size = qv.pack_bytes(values["request_pack"]["cases"])
+    assert oversized.json()["detail"][0]["msg"] == f"Saved questions would use {size:,} of 1,048,576 allowed bytes."
 
 
-def test_validate_shows_clean_identical_message(tmp_path, capsys):
-    values = identical_config()
+def test_validate_accepts_a_parent_edited_to_match_its_variant(tmp_path, capsys):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(identical_config()))
+    assert main(["validate", "--config", str(path)]) == 0
+
+
+def test_inline_config_converts_missing_parents_like_files(tmp_path, capsys):
+    values = config([case()]).model_dump(mode="json")
+    values["request_pack"] = pack(case(), variant("orphan", parent="gone", note="n"))
     path = tmp_path / "config.json"
     path.write_text(json.dumps(values))
-    assert main(["validate", "--config", str(path)]) != 0
-    assert "No changes from refund" in capsys.readouterr().err
+    assert main(["validate", "--config", str(path)]) == 0
+    assert "Question 'orphan': parent 'gone' not found; imported as an ordinary question." in capsys.readouterr().err
+    loaded = RunConfig.model_validate(values)
+    assert loaded.request_pack.cases[1].parent is None and loaded.request_pack.cases[1].note is None
+    # PR2's question commands read the same conversion and warning.
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    packed = tmp_path / "pack.json"
+    packed.write_text(json.dumps(values["request_pack"]))
+    from giraffe.paste_request import QuestionFile
+    for arguments in ((path, None), (settings, str(packed))):
+        source = QuestionFile(*arguments)
+        assert "parent" not in source.cases[1]
+        assert "parent 'gone' not found; imported as an ordinary question." in capsys.readouterr().err
+        assert source.config().request_pack.cases[1].parent is None
+
+
+def test_make_variant_trims_a_big_question_and_checks_size_after_edits():
+    saved = pack(big_case())
+    draft = qv.variant_draft(saved, "big")  # The unedited copy would not fit; the draft still opens.
+    assert draft["fixture_id"] == "big.v2"
+    trimmed = qv.make_variant(saved, "big", edits={"messages": [{"role": "user", "content": "short"}]})
+    assert trimmed["cases"][-1]["messages"] == [{"role": "user", "content": "short"}]
+    with pytest.raises(ValueError) as error:
+        qv.make_variant(saved, "big", edits={"expected": "No"})
+    size = qv.pack_bytes([*saved["cases"], {**draft, "expected": "No"}])
+    assert str(error.value) == f"Cannot make variant: Saved questions would use {size:,} of 1,048,576 allowed bytes."
+
+
+def test_make_variant_output_limit_uses_the_existing_field():
+    made = qv.make_variant(pack(tool_case(max_completion_tokens=32)), "order", edits={"max_tokens": 8})
+    item = made["cases"][-1]
+    assert item["max_completion_tokens"] == 8 and item.get("max_tokens") is None
+    made = qv.make_variant(pack(case(max_tokens=32)), "refund", edits={"max_completion_tokens": 8})
+    assert made["cases"][-1]["max_tokens"] == 8 and made["cases"][-1].get("max_completion_tokens") is None
+    made = qv.make_variant(pack(case()), "refund", edits={"max_completion_tokens": 8})
+    assert made["cases"][-1]["max_completion_tokens"] == 8
+
+
+def test_make_variant_help_lists_every_editable_field(capsys):
+    with pytest.raises(SystemExit):
+        main(["questions", "make-variant", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    for name in qv.CASE_FIELDS:
+        assert name in text
+
+
+def test_note_only_edits_keep_arrival_history_keys():
+    from giraffe.arrival_history import workload_keys
+
+    plain = config([case(), case("other")])
+    included = config([case(), case("other"), variant(include_in_runs=True)])
+    noted = config([case(), case("other"), variant(include_in_runs=True, note="Shorter")])
+    assert workload_keys(included) == workload_keys(noted)
+    assert workload_keys(config([case(), case("other"), variant()])) == workload_keys(plain)
+    # An included variant hashes as the same question saved without family fields.
+    assert workload_keys(config([case(), case("other"), case("refund.v2", "Refund now?")])) == workload_keys(included)
 
 
 # Rename / remove
@@ -270,11 +351,12 @@ def test_removing_an_original_makes_its_variants_originals():
         qv.remove_questions(pack(case()), ["x"])
 
 
-def test_relink_that_makes_a_child_identical_fails_without_data_loss():
-    # refund.v3 differs from refund.v2 but equals refund; removing refund.v2 would hide that.
+def test_removing_a_middle_variant_succeeds_when_the_child_matches_the_grandparent():
+    # refund.v3 differs from refund.v2 but equals refund; removing refund.v2 still succeeds.
     source = pack(case(), variant(), variant("refund.v3", parent="refund.v2", content="Can I get a refund?"))
-    with pytest.raises(ValueError, match="^No changes from refund$"):
-        qv.remove_questions(source, ["refund.v2"])
+    result = qv.remove_questions(source, ["refund.v2"])
+    assert [(item["fixture_id"], item.get("parent")) for item in result["cases"]] == [
+        ("refund", None), ("refund.v3", "refund")]
 
 
 def test_note_and_switch_only_on_variants():
@@ -385,17 +467,18 @@ def test_capacity_messages_name_the_numbers(monkeypatch):
     assert str(error.value) == "Cannot make variant: Saved questions would hold 1,001 of 1,000 allowed questions."
     small = pack(case())
     draft = qv.variant_draft(small, "refund")
-    size = qv.pack_bytes([*small["cases"], draft])
+    size = qv.pack_bytes([*small["cases"], {**draft, "max_tokens": 5}])
     assert qv.pack_bytes(small["cases"]) == request_pack_bytes(RequestPack.model_validate(small))
     monkeypatch.setattr(qv, "MAX_REQUEST_PACK_BYTES", size - 1)
+    assert qv.variant_draft(small, "refund") == draft  # Size is checked after the edits.
     with pytest.raises(ValueError) as error:
-        qv.variant_draft(small, "refund")
+        qv.make_variant(small, "refund", edits={"max_tokens": 5})
     assert str(error.value) == f"Cannot make variant: Saved questions would use {size:,} of {size - 1:,} allowed bytes."
     assert qv.capacity_error(small["cases"], "make variant") is None
     # Paste request shares the same check and numbers, with its own prefix.
     assert qv.capacity_error([*many["cases"], case("new")], "paste request") == (
         "Cannot paste request: Saved questions would hold 1,001 of 1,000 allowed questions.")
-    assert qv.capacity_error([*small["cases"], draft], "paste request") == (
+    assert qv.capacity_error([*small["cases"], {**draft, "max_tokens": 5}], "paste request") == (
         f"Cannot paste request: Saved questions would use {size:,} of {size - 1:,} allowed bytes.")
 
 
@@ -507,13 +590,31 @@ def test_cli_edits_config_json_and_keeps_other_keys(tmp_path, capsys, monkeypatc
     monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
     code, _, err = run_cli(capsys, "make-variant", *source, "--case", "refund", "--from", "-")
     assert code != 0 and "No changes from refund" in err
-    code, _, err = run_cli(capsys, "remove", *source, "--case", "refund", "--case", "orphan", "--case", "refund.v2")
-    assert code != 0 and "keep at least one" in err
     code, out, _ = run_cli(capsys, "remove", *source, "--case", "orphan", "--case", "refund.v2", "--case", "orphan")
     assert code == 0 and out.strip() == "Removed orphan, refund.v2"
     saved = json.loads(path.read_text())
     assert saved["targets"] == [{"name": "local"}]
     assert [item["fixture_id"] for item in saved["request_pack"]["cases"]] == ["refund"]
+    # Removing every question empties the list, as in the web UI.
+    code, out, err = run_cli(capsys, "remove", *source, "--case", "refund")
+    assert code == 0 and out.strip() == "Removed refund", err
+    saved = json.loads(path.read_text())
+    assert saved["targets"] == [{"name": "local"}] and saved["request_pack"] is None
+
+
+def test_cli_remove_every_question_empties_a_request_pack_file(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(case(), variant())))
+    source = ("--config", settings, "--request-pack", path)
+    code, out, err = run_cli(capsys, "remove", *source, "--case", "refund", "--case", "refund.v2")
+    assert code == 0 and out.strip() == "Removed refund, refund.v2", err
+    assert json.loads(path.read_text()) == {"version": 1, "cases": []}
+    code, out, _ = run_cli(capsys, "list", *source)
+    assert code == 0 and out == ""
+    from giraffe.paste_request import QuestionFile
+    assert QuestionFile(settings, str(path)).cases == []
 
 
 def test_cli_lists_but_does_not_rewrite_a_yaml_config(tmp_path, capsys):
@@ -583,6 +684,10 @@ async def test_web_question_endpoints(tmp_path, monkeypatch):
         unknown = await client.post("/api/questions/make-variant",
                                     json={"request_pack": pack(case()), "fixture_id": "nope"})
         assert unknown.status_code == 422 and unknown.json()["detail"] == "No saved question named 'nope'"
+        # A big question's draft opens; size is checked when the edited variant is saved.
+        big = await client.post("/api/questions/make-variant", json={"request_pack": pack(big_case()),
+                                                                     "fixture_id": "big"})
+        assert big.status_code == 200 and big.json()["item"]["fixture_id"] == "big.v2"
         monkeypatch.setattr(qv, "MAX_REQUEST_PACK_CASES", 1)
         full = await client.post("/api/questions/make-variant", json={"request_pack": pack(case()), "fixture_id": "refund"})
         assert full.status_code == 422
@@ -594,7 +699,9 @@ async def test_web_question_endpoints(tmp_path, monkeypatch):
         assert "parent" not in removed.json()["request_pack"]["cases"][0]
         empty = await client.post("/api/questions/remove", json={"request_pack": pack(case()), "fixture_ids": ["refund"]})
         assert empty.json() == {"request_pack": None}
-        clash = await client.post("/api/questions/remove", json={
+        relinked = await client.post("/api/questions/remove", json={
             "request_pack": pack(case(), variant(), variant("refund.v3", parent="refund.v2", content="Can I get a refund?")),
             "fixture_ids": ["refund.v2"]})
-        assert clash.status_code == 422 and clash.json()["detail"] == "No changes from refund"
+        assert relinked.status_code == 200
+        assert relinked.json()["request_pack"]["cases"][1]["parent"] == "refund"
+

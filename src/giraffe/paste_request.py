@@ -439,15 +439,33 @@ class QuestionFile:
         self.cases = self._raw_cases()
 
     def _raw_cases(self) -> list[dict[str, Any]]:
+        from .question_variants import detach_missing_parents
+
         if self.pack_path is None:
             pack = self.values.get("request_pack")
-            return list(pack["cases"]) if isinstance(pack, dict) and isinstance(pack.get("cases"), list) else []
-        if not self.pack_path.exists():
-            return []
-        from .request_pack import load_request_pack
+            if not (isinstance(pack, dict) and isinstance(pack.get("cases"), list)):
+                return []
+        else:
+            if not self.pack_path.exists():
+                return []
+            from .request_pack import load_request_pack
 
-        load_request_pack(self.pack_path)
-        return list(json.loads(self.pack_path.read_bytes())["cases"])
+            if self._emptied():
+                return []  # Every question was removed.
+            load_request_pack(self.pack_path)
+            pack = json.loads(self.pack_path.read_bytes())
+        # A variant whose parent is missing becomes an ordinary question, with a warning.
+        pack, warnings = detach_missing_parents(pack)
+        for warning in warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+        return list(pack["cases"])
+
+    def _emptied(self) -> bool:
+        try:
+            pack = json.loads(self.pack_path.read_bytes())
+        except (OSError, ValueError):
+            return False
+        return isinstance(pack, dict) and pack.get("cases") == []
 
     def config(self) -> ConfigDraft:
         """The draft config holding the current saved questions."""

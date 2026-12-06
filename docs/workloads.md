@@ -409,15 +409,17 @@ variants are saved exactly as before, so their identity hashes do not change.
   Other changes read `answer check changed` (scorer, expected answer, rubric or
   schema), `output limit changed` (`max_tokens` or `max_completion_tokens`),
   `request settings changed`, `tools changed` and `Load test frequency changed`.
-- **No identical copies.** A variant with the same request content as its
-  parent cannot be saved: `No changes from refund`. Parents must exist and
-  links cannot loop.
+- **No identical copies.** A new variant, or an edited variant, with the same
+  request content as its parent cannot be saved: `No changes from refund`.
+  Editing the parent or removing a question never fails for this reason.
+  Links cannot loop.
 - **Rename and remove.** Renaming keeps variants linked. Removing a variant
   links its own variants to its parent; removing an original makes its variants
-  ordinary questions (their note and Include in runs are dropped). A removal
-  that would leave a variant identical to its new parent is refused.
-- **Import.** A variant whose parent is missing from an imported file becomes
-  an ordinary question, with a warning such as
+  ordinary questions (their note and Include in runs are dropped). Removing
+  every question leaves the question list empty.
+- **Missing parents.** A variant whose parent is missing (in an imported file,
+  a request-pack JSON or a configuration's `request_pack`) becomes an ordinary
+  question, with a warning such as
   `Question 'refund.v2': parent 'refund' not found; imported as an ordinary question.`
 - **Runs.** Answer correctness and Load test leave variants out unless
   Include in runs is on; the preview and `giraffe validate` say how many were left out. Originals
@@ -425,6 +427,8 @@ variants are saved exactly as before, so their identity hashes do not change.
 - **Limits.** Variants count toward the 1,000-question and 1 MiB limits.
   Make variant refuses with the numbers, for example
   `Cannot make variant: Saved questions would hold 1,001 of 1,000 allowed questions.`
+  Size is checked after your edits, so a trimmed variant of a big question
+  fits; saving refuses with `Saved questions would use X of Y allowed bytes.`
   Paste request uses the same check with `Cannot paste request: `.
 
 In the web UI, **Manage questions** offers **Make variant** as a row action
@@ -455,8 +459,10 @@ giraffe questions remove --config giraffe.yaml --request-pack questions.json --c
 ```
 
 The `--from` object may set `messages`, `scorer`, `expected`, `rubric`,
-`schema`, `max_tokens`, `options` and `weight`; other fields are copied from
-the question. `--name`, `--note` and `--include-in-runs` set the rest.
+`schema`, `max_tokens`, `max_completion_tokens`, `options`, `tools` and
+`weight`; other fields are copied from the question. An output limit given as
+`max_tokens` or `max_completion_tokens` replaces the question's existing limit
+field, so a question saved with `max_completion_tokens` keeps that field. `--name`, `--note` and `--include-in-runs` set the rest.
 `--text ""` clears a note; repeat `--case` to remove several questions.
 
 ### Replay saved prompts against vLLM
