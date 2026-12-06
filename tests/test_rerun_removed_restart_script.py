@@ -48,7 +48,7 @@ def test_validate_rejects_removed_restart_settings(tmp_path, capsys):
     assert main(["validate", "--config", str(path), "--output-format", "json"]) == 4
     errors = json.loads(capsys.readouterr().out)["errors"]
     messages = [error["message"] for error in errors]
-    assert messages == [f"{TIMEOUT_MESSAGE} {SCRIPT_MESSAGE}"]
+    assert messages == [f"{TIMEOUT_MESSAGE} targets.0: {SCRIPT_MESSAGE}"]
     assert {error["type"] for error in errors} == {"removed_setting"}
 
 
@@ -95,6 +95,26 @@ def test_draft_reports_root_and_nested_removed_settings_together(tmp_path):
 
 
 @pytest.mark.realtime(reason="TestClient app lifespan timers")
+@pytest.mark.parametrize("scripted", [(0, 1), (1,)])
+def test_folded_removed_settings_name_each_target(tmp_path, capsys, scripted):
+    target = {"url": "http://127.0.0.1:8149/v1", "model": "demo"}
+    source = {"config_version": 2, "checks": ["access"], "restart_script_timeout_seconds": 60,
+              "targets": [{**target, "name": f"t{i}", **({"restart_script": "/opt/r.sh"} if i in scripted else {})}
+                          for i in range(2)]}
+    expected = " ".join([TIMEOUT_MESSAGE, *(f"targets.{i}: {SCRIPT_MESSAGE}" for i in scripted)])
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        response = client.post("/api/config/draft", json=source)
+    assert response.status_code == 422, response.text
+    (error,) = response.json()["detail"]
+    assert error["msg"] == expected
+    assert error["fields"] == ["restart_script_timeout_seconds", *(f"targets.{i}.restart_script" for i in scripted)]
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(source))
+    assert main(["validate", "--config", str(path)]) == 4
+    assert capsys.readouterr().err == f"giraffe: {expected}\n"
+
+
+@pytest.mark.realtime(reason="TestClient app lifespan timers")
 def test_rerun_explains_removed_restart_settings(tmp_path):
     source = saved_config("/opt/restart.sh", timeout=False)
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
@@ -105,6 +125,23 @@ let message;toast=text=>{message=text;};
 fetch=async()=>({ok:false,status:422,json:async()=>responseBody});
 await rerun();
 assert.equal(message,'This run was saved by an earlier Giraffe version with settings this version no longer supports: targets.0.restart_script. Start a new run from Setup instead.');
+assert.equal(location.hash,'#runs/saved');
+''')
+
+
+@pytest.mark.realtime(reason="TestClient app lifespan timers")
+def test_rerun_lists_every_path_of_one_removed_setting_diagnostic(tmp_path):
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        body = client.post("/api/config/draft", json=NESTED_REMOVED).json()
+    (error,) = body["detail"]
+    assert error["fields"] == ["restart_script_timeout_seconds", "targets.0.restart_script",
+                               "load_test.schedule.finish_seconds"]
+    browser_logic("const responseBody=" + json.dumps(body) + ";const savedSource=" + json.dumps(NESTED_REMOVED) + r'''
+location.hash='#runs/saved';state.detail={report:{manifest:{config:savedSource}},baseline_id:null};
+let message;toast=text=>{message=text;};
+fetch=async()=>({ok:false,status:422,json:async()=>responseBody});
+await rerun();
+assert.equal(message,'This run was saved by an earlier Giraffe version with settings this version no longer supports: restart_script_timeout_seconds, targets.0.restart_script, load_test.schedule.finish_seconds. Start a new run from Setup instead.');
 assert.equal(location.hash,'#runs/saved');
 ''')
 

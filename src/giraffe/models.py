@@ -1838,11 +1838,13 @@ class RunConfig(Model):
             targets = value.get("targets")
             for index, target in enumerate(targets if isinstance(targets, list) else []):
                 if isinstance(target, dict) and "restart_script" in target:
-                    problems.append((f"targets.{index}.restart_script", REMOVED_TARGET_SETTINGS["restart_script"]))
+                    problems.append((f"targets.{index}.restart_script",
+                                     f"targets.{index}: {REMOVED_TARGET_SETTINGS['restart_script']}"))
             load_test = value.get("load_test")
             schedule = load_test.get("schedule") if isinstance(load_test, dict) else None
             if isinstance(schedule, dict) and "finish_seconds" in schedule:
-                problems.append(("load_test.schedule.finish_seconds", REMOVED_SCHEDULE_SETTINGS["finish_seconds"]))
+                problems.append(("load_test.schedule.finish_seconds",
+                                 f"load_test.schedule: {REMOVED_SCHEDULE_SETTINGS['finish_seconds']}"))
         raise_removed_settings(problems)
         return value
 

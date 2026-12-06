@@ -49,7 +49,7 @@ if _required_modules_available():
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
-                                    load_configuration, load_report, parser, reject_removed_arguments, report_file)
+                                    load_configuration, load_report, parser, reject_removed_command, report_file)
 else:
     raise SystemExit(states.EXIT_CODE_USAGE)
 
@@ -615,7 +615,7 @@ def _main(argv: list[str] | None = None) -> int:
         return states.EXIT_CODE_USAGE
 
     try:
-        reject_removed_arguments(arguments)
+        reject_removed_command(arguments)
         args = parser().parse_args(arguments)
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"

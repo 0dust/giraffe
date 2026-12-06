@@ -44,7 +44,21 @@ class FullHelp(argparse.Action):
         parser.exit()
 
 
+class RemovedFlag(argparse.Action):
+    """Record a removed run flag so parsing can name its replacement after resolving every option."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace._removed_flag = (self.option_strings[0], values)
+
+
 class ArgumentParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, extras = super().parse_known_args(args, namespace)
+        if hasattr(parsed, "_removed_flag"):
+            flag, value = parsed._removed_flag
+            raise UsageError(f"{flag} was removed; {removed_flag_replacement(parsed, flag, value)}.")
+        return parsed, extras
+
     def format_help(self) -> str:
         hidden = [(action, action.help) for action in self._actions
                   if getattr(action, "advanced", False) and not getattr(self, "show_advanced", False)]
@@ -242,6 +256,9 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
         run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
+        for flag in REMOVED_FLAGS:
+            run.add_argument(flag, action=RemovedFlag, nargs="?" if flag == "--concurrency" else 0,
+                             dest="_removed_flag", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         run.add_argument("--no-stream", action="store_false", default=None, dest="stream", help="Disable streaming responses")
         run.add_argument("--overlap-models", action="store_true", default=None, help="Run targets concurrently within the shared request limit")
         run.add_argument("--fixtures", dest="custom_fixtures", help="Optional custom fixture JSON")
@@ -398,34 +415,25 @@ REMOVED_FLAGS = {"--nonstream": "use --no-stream", "--structured-output": "add j
 REMOVED_COMMANDS = {"storage": "runs list", "cleanup": "runs cleanup", "keep": "runs keep"}
 
 
-def concurrency_replacement(arguments: list[str], value: str) -> str:
-    """Replace --concurrency with only the halves the other flags leave unset, as it used to."""
-    options = arguments[:arguments.index("--")] if "--" in arguments else arguments
-    given = {argument.partition("=")[0] for argument in options}
+def removed_flag_replacement(parsed: argparse.Namespace, flag: str, value: str | None) -> str:
+    """What replaces a removed flag; --concurrency keeps only the halves the parsed flags leave unset."""
+    if flag != "--concurrency":
+        return REMOVED_FLAGS[flag]
+    value = value if value and value.isdigit() else "N"
     parts = []
-    if given.isdisjoint({"--simultaneous-limit", "--max-concurrency", "--no-simultaneous-limit"}):
+    if parsed.simultaneous_limit is None and not parsed.no_simultaneous_limit:
         parts.append(f"--simultaneous-limit {value}")
-    if "--default-concurrency" not in given:
+    if parsed.default_concurrency is None:
         parts.append(f"--default-concurrency {value}")
     if not parts:
         return "remove it, since your other concurrency flags already set both values"
     return "use " + " ".join(parts)
 
 
-def reject_removed_arguments(arguments: list[str]) -> None:
-    """Name the replacement of a removed command or flag before argparse sees it."""
+def reject_removed_command(arguments: list[str]) -> None:
+    """Name the replacement of a removed command; subcommand names are never abbreviated."""
     if arguments and arguments[0] in REMOVED_COMMANDS:
         raise UsageError(f"giraffe {arguments[0]} was removed; use giraffe {REMOVED_COMMANDS[arguments[0]]}.")
-    for index, argument in enumerate(arguments):
-        if argument == "--":
-            return
-        flag, _, value = argument.partition("=")
-        if flag in REMOVED_FLAGS:
-            replacement = REMOVED_FLAGS[flag]
-            if flag == "--concurrency":
-                value = value or (arguments[index + 1] if index + 1 < len(arguments) else "")
-                replacement = concurrency_replacement(arguments, value if value.isdigit() else "N")
-            raise UsageError(f"{flag} was removed; {replacement}.")
 
 
 # Flags that only describe a new target; a saved or file configuration already has its targets.

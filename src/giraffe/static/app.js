@@ -3279,7 +3279,7 @@ async function rerun({step=1,baseline,focusPath=null}={}){
   catch(error){
     if(!intent.current())return;
     const unsupported=(error.errors || []).filter(item=>['extra_forbidden','removed_setting'].includes(item.type));
-    if(unsupported.length){const fields=[...new Set(unsupported.map(item=>item.field))].join(', ');toast(`This run was saved by an earlier Giraffe version with settings this version no longer supports: ${fields}. Start a new run from Setup instead.`);}
+    if(unsupported.length){const fields=[...new Set(unsupported.flatMap(item=>item.fields||[item.field]))].join(', ');toast(`This run was saved by an earlier Giraffe version with settings this version no longer supports: ${fields}. Start a new run from Setup instead.`);}
     else toast(error.message);
     return;
   }

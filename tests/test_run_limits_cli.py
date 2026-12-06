@@ -33,21 +33,53 @@ def test_a24_removed_concurrency_flag_names_its_replacement(capsys, flag):
     assert config.effective_check("correctness")["concurrency"] == 40
 
 
-@pytest.mark.parametrize(("given", "hint"), [
-    (["--default-concurrency", "2"], "use --simultaneous-limit 40."),
-    (["--max-concurrency", "8"], "use --default-concurrency 40."),
-    (["--simultaneous-limit=8"], "use --default-concurrency 40."),
-    (["--no-simultaneous-limit"], "use --default-concurrency 40."),
-    (["--simultaneous-limit", "8", "--default-concurrency", "2"],
-     "remove it, since your other concurrency flags already set both values."),
+REMOVE_IT = "remove it, since your other concurrency flags already set both values."
+
+
+# (flags with --concurrency, expected hint, origin/main's (limit, default) for those flags)
+@pytest.mark.parametrize(("given", "hint", "expected"), [
+    (["--concurrency", "40"], "use --simultaneous-limit 40 --default-concurrency 40.", (40, 40)),
+    (["--concurrency=40"], "use --simultaneous-limit 40 --default-concurrency 40.", (40, 40)),
+    (["--conc", "40"], "use --simultaneous-limit 40 --default-concurrency 40.", (40, 40)),
+    (["--concurrency"], "use --simultaneous-limit N --default-concurrency N.", None),
+    (["--default-concurrency", "2", "--concurrency", "40"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--default-conc", "2", "--concurrency", "40"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--default-concurrency=2", "--concurrency", "40"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--concurrency", "40", "--default-conc", "2"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--simultaneous-limit", "64", "--concurrency", "40"], "use --default-concurrency 40.", (64, 40)),
+    (["--simultaneous-lim=64", "--concurrency", "40"], "use --default-concurrency 40.", (64, 40)),
+    (["--max-concurrency", "64", "--concurrency", "40"], "use --default-concurrency 40.", (64, 40)),
+    (["--max-conc", "64", "--concurrency", "40"], "use --default-concurrency 40.", (64, 40)),
+    (["--concurrency", "40", "--max-conc", "64"], "use --default-concurrency 40.", (64, 40)),
+    (["--no-simultaneous-limit", "--concurrency", "40"], "use --default-concurrency 40.", (None, 40)),
+    (["--concurrency", "40", "--no-simultaneous-limit"], "use --default-concurrency 40.", (None, 40)),
+    (["--simultaneous-limit", "8", "--default-concurrency", "2", "--concurrency", "40"], REMOVE_IT, (8, 2)),
+    (["--max-conc", "8", "--default-conc", "2", "--conc", "40"], REMOVE_IT, (8, 2)),
+    (["--concurrency", "40", "--simultaneous-lim=8", "--default-conc=2"], REMOVE_IT, (8, 2)),
 ])
-def test_a24_removed_concurrency_hint_keeps_explicit_flags(capsys, given, hint):
-    assert main(BASE + given + ["--concurrency", "40"]) == 4
+def test_a24_removed_concurrency_hint_keeps_explicit_flags(capsys, given, hint, expected):
+    assert main(BASE + given) == 4
     assert capsys.readouterr().err == f"giraffe: --concurrency was removed; {hint}\n"
-    if given == ["--default-concurrency", "2"]:
-        config = configuration(parser().parse_args(BASE + ["--default-concurrency", "2", "--simultaneous-limit", "40"]))
-        assert config.concurrency == 40 and config.default_concurrency == 2
-        assert config.effective_check("correctness")["concurrency"] == 2
+    if expected is None:
+        return
+    index = next(i for i, flag in enumerate(given) if flag.partition("=")[0] in ("--concurrency", "--conc"))
+    takes_value = "=" not in given[index]
+    suggested = hint.removeprefix("use ").removesuffix(".").split() if hint != REMOVE_IT else []
+    applied = given[:index] + suggested + given[index + 1 + takes_value:]
+    config = configuration(parser().parse_args(BASE + applied))
+    limit, default = expected
+    assert (config.concurrency, config.default_concurrency) == (limit, default)
+    assert config.effective_check("correctness")["concurrency"] == default
+
+
+@pytest.mark.parametrize(("flag", "removed", "replacement"), [
+    ("--nonstr", "--nonstream", "use --no-stream"),
+    ("--struct", "--structured-output", "add json to --checks"),
+    ("--tool-call", "--tool-calling", "add tools to --checks"),
+])
+def test_abbreviated_removed_flags_name_their_replacement(capsys, flag, removed, replacement):
+    assert main(BASE + [flag]) == 4
+    assert capsys.readouterr().err == f"giraffe: {removed} was removed; {replacement}.\n"
 
 
 def test_a24_simultaneous_limit_does_not_set_default_parallelism(capsys):
