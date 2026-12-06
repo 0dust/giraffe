@@ -653,9 +653,54 @@ def test_cli_lists_but_does_not_rewrite_a_yaml_config(tmp_path, capsys):
                       ("make-variant", "--case", "refund", "--from", path)):
         code, _, err = run_cli(capsys, arguments[0], "--config", path, *arguments[1:])
         assert code != 0
-        assert (f"{path} is a YAML configuration, which question commands do not rewrite; keep the questions "
-                "in a request-pack JSON and pass --request-pack PATH") in err
+        # Each error names a route that works: --request-pack cannot be combined with the inline questions.
+        assert ("Saving rewrites the configuration file, which must be JSON; pass --output PATH to write the "
+                "configuration with its saved questions to a JSON file instead") in err
+        code, _, err = run_cli(capsys, arguments[0], "--config", path, "--request-pack", tmp_path / "pack.json",
+                               *arguments[1:])
+        assert code != 0 and "pass --output PATH to write the configuration with its saved questions" in err
     assert path.read_bytes() == before
+
+
+def test_cli_variant_actions_write_a_yaml_config_to_output(tmp_path, capsys):
+    path = tmp_path / "giraffe.yaml"
+    path.write_text("targets: [{name: local, url: 'http://localhost', model: test}]\nrequest_pack:\n  version: 1\n"
+                    "  cases:\n    - fixture_id: refund\n      messages: [{role: user, content: 'Refund?'}]\n"
+                    "      scorer: none\n")
+    before = path.read_bytes()
+    edited = tmp_path / "edited.json"
+    edited.write_text(json.dumps({"messages": [{"role": "user", "content": "Refund now?"}]}))
+    output = tmp_path / "giraffe.json"
+    code, out, err = run_cli(capsys, "make-variant", "--config", path, "--output", output,
+                             "--case", "refund", "--from", edited)
+    assert code == 0 and out.strip() == "Saved refund.v2 (variant of refund): message [0] edited", err
+    assert path.read_bytes() == before
+    saved = json.loads(output.read_text())
+    assert saved["targets"] == [{"name": "local", "url": "http://localhost", "model": "test"}]
+    assert [item.get("parent") for item in saved["request_pack"]["cases"]] == [None, "refund"]
+    # Later commands edit the written JSON configuration.
+    for arguments in (("note", "--case", "refund.v2", "--text", "x"),
+                      ("include-in-runs", "--case", "refund.v2", "--state", "on")):
+        code, _, err = run_cli(capsys, arguments[0], "--config", output, *arguments[1:])
+        assert code == 0, err
+    assert json.loads(output.read_text())["request_pack"]["cases"][1] | {"note": "x", "include_in_runs": True} == \
+        json.loads(output.read_text())["request_pack"]["cases"][1]
+    for arguments in (("rename", "--case", "refund", "--new-name", "money"), ("remove", "--case", "refund")):
+        target = tmp_path / f"{arguments[0]}.json"
+        code, _, err = run_cli(capsys, arguments[0], "--config", path, "--output", target, *arguments[1:])
+        assert code == 0, err
+    assert [item["fixture_id"] for item in json.loads((tmp_path / "rename.json").read_text())["request_pack"]["cases"]] \
+        == ["money"]
+    assert json.loads((tmp_path / "remove.json").read_text())["request_pack"] is None
+    assert path.read_bytes() == before
+    # --output only creates a file: an existing one is refused untouched, pointing at --config.
+    written = output.read_bytes()
+    code, _, err = run_cli(capsys, "note", "--config", path, "--output", output, "--case", "refund", "--text", "y")
+    assert code != 0 and f"Configuration already exists: {output}" in err and f"pass --config {output}" in err
+    assert output.read_bytes() == written
+    code, _, err = run_cli(capsys, "note", "--config", path, "--output", output, "--request-pack", edited,
+                           "--case", "refund.v2", "--text", "x")
+    assert code != 0 and "Pass --request-pack or --output, not both" in err
 
 
 def test_validate_counts_only_questions_that_run(tmp_path, capsys):
@@ -724,3 +769,84 @@ async def test_web_question_endpoints(tmp_path, monkeypatch):
         assert relinked.status_code == 200
         assert relinked.json()["request_pack"]["cases"][1]["parent"] == "refund"
 
+
+
+def test_cli_answer_check_refuses_a_variant_identical_to_its_parent(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(case(), variant(content="Can I get a refund?", scorer="contains"))))
+    before = path.read_bytes()
+    code, _, err = run_cli(capsys, "answer-check", "--config", settings, "--request-pack", path,
+                           "--case", "refund.v2", "--scorer", "exact", "--expected", "Yes")
+    assert code != 0 and "No changes from refund" in err
+    assert path.read_bytes() == before
+
+
+def test_cli_saves_whole_numbers_as_the_web_ui_does(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(case())))
+    edited = tmp_path / "edited.json"
+    edited.write_text('{"options": {"temperature": 0.0, "top_p": 0.5}}')
+    code, _, err = run_cli(capsys, "make-variant", "--config", settings, "--request-pack", path,
+                           "--case", "refund", "--from", edited)
+    assert code == 0, err
+    saved = json.loads(path.read_text())
+    assert saved["cases"][1]["options"] == {"temperature": 0, "top_p": 0.5}
+    assert '"temperature": 0,' in path.read_text()
+    # The web UI saves JSON.parse('0.0') as 0: both give the same pack identity.
+    ui = qv.make_variant(pack(case()), "refund", edits={"options": {"temperature": 0, "top_p": 0.5}})
+    assert pack_identity(config(saved["cases"])) == pack_identity(config(ui["cases"]))
+
+
+def test_ui_config_prints_missing_parent_warnings(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"targets": TARGETS, "request_pack": pack(case(), variant("orphan", parent="gone"))}))
+
+    def create_app(**kwargs):
+        raise ValueError("stopped before serving")
+
+    monkeypatch.setattr("giraffe.web.create_app", create_app)
+    monkeypatch.setattr("giraffe.cli.socket.socket", lambda *args: __import__("contextlib").nullcontext(
+        type("Listener", (), {"setsockopt": lambda *a: None, "bind": lambda *a: None, "listen": lambda *a: None})()))
+    assert main(["ui", "--config", str(path), "--no-browser", "--port", "8765", "--runs-dir", str(tmp_path)]) != 0
+    assert ("Warning: Question 'orphan': parent 'gone' not found; imported as an ordinary question."
+            in capsys.readouterr().err)
+
+
+def test_cli_make_variant_keeps_untouched_questions_values(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    untouched = case("other", options={"temperature": 1.0})
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(untouched, case())))
+    before = pack_identity(config([untouched, case()]))
+    edited = tmp_path / "edited.json"
+    edited.write_text('{"options": {"temperature": 0.0}}')
+    code, _, err = run_cli(capsys, "make-variant", "--config", settings, "--request-pack", path,
+                           "--case", "refund", "--from", edited)
+    assert code == 0, err
+    saved = json.loads(path.read_text())
+    assert '"temperature": 1.0' in path.read_text() and saved["cases"][2]["options"] == {"temperature": 0}
+    # A baseline made before the variant stays comparable: the untouched questions keep their identity.
+    assert pack_identity(config(saved["cases"][:2])) == before
+    code, _, err = run_cli(capsys, "note", "--config", settings, "--request-pack", path,
+                           "--case", "refund.v2", "--text", "colder")
+    assert code == 0 and '"temperature": 1.0' in path.read_text(), err
+
+
+def test_cli_answer_check_saves_whole_numbers_only_in_the_edited_question(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(case("other", options={"temperature": 1.0}), case())))
+    schema = tmp_path / "schema.json"
+    schema.write_text('{"type": "object"}')
+    code, _, err = run_cli(capsys, "answer-check", "--config", settings, "--request-pack", path,
+                           "--case", "refund", "--scorer", "json", "--expected", '{"days": 30.0}', "--schema", schema)
+    assert code == 0, err
+    saved = json.loads(path.read_text())
+    assert saved["cases"][1]["expected"] == {"days": 30} and '"days": 30\n' in path.read_text()
+    assert '"temperature": 1.0' in path.read_text()

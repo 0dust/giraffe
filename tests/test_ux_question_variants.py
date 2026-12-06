@@ -351,3 +351,22 @@ v4.include_in_runs=true;
 assert.equal(evaluatorReadiness(state.config).needed,true);
 assert.notEqual(renderJudging(state.config),'');
 """)
+
+
+def test_import_shows_missing_parent_warning_from_first_validation():
+    # The returned configuration no longer names the missing parent, so later plans cannot repeat the warning.
+    run(r"""
+const detached="Question 'a.v2': parent 'gone' not found; imported as an ordinary question.";
+const imported=structuredClone(state.config);imported.request_pack.cases[0].parent='gone';
+api=async(path,options={})=>{const body=JSON.parse(options.body);
+ if(path!=='/api/config/draft')throw Error('Unexpected request: '+path);
+ return {config:{...body,request_pack:{...body.request_pack,cases:body.request_pack.cases.map(item=>item.parent==='gone'?{...item,parent:null}:item)}},
+         request_plan:{warnings:[detached]}};};
+await applyConfig(JSON.stringify(imported),{importing:true});
+const plan={warnings:[],known_per_target:1,count_kind:'exact',planned_per_target:1};
+const shown=()=>{state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:state.config,plan};
+ renderRequestPlan(state.config);return $('#request-plan').innerHTML;};
+assert(shown().includes('parent &#39;gone&#39; not found')||shown().includes("parent 'gone' not found"),shown());
+configChanged();
+assert(!shown().includes('not found'));
+""")

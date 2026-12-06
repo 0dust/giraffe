@@ -1123,8 +1123,14 @@ _CREDENTIAL_OPTION = re.compile(
     # Any name ending in token (api_token, hf_token, X-Api-Token); max_tokens and token_ids count tokens.
     r"|token$)"
 )
-# Response schemas name answer fields, not credentials; they sit under these settings only.
-_RESPONSE_SCHEMA_PARENTS = {"response_format", "json_schema"}
+# Response schemas name answer fields, not credentials; they sit under these settings only:
+# OpenAI response_format / text.format, vLLM guided_json / guided_decoding / structured_outputs,
+# llama.cpp json_schema, and TGI grammar.value.
+_RESPONSE_SCHEMA_KEYS = {"guided_json", "json_schema"}
+_RESPONSE_SCHEMA_PARENTS = {"response_format": "schema", "json_schema": "schema", "guided_decoding": "schema",
+                            "format": "schema", "structured_outputs": "json", "grammar": "value"}
+# Chat templates take special tokens such as eos_token; those are text, not credentials.
+_TEMPLATE_TOKEN = re.compile(r"(?i)(bos|eos|pad|unk|sep|cls|mask)_token")
 
 
 def credential_option_paths(options: dict[str, Any]) -> list[str]:
@@ -1135,12 +1141,14 @@ def credential_option_paths(options: dict[str, Any]) -> list[str]:
         if isinstance(value, dict):
             for key, child in value.items():
                 where = f"{path}.{key}" if path else key
+                if parent == "chat_template_kwargs" and _TEMPLATE_TOKEN.fullmatch(key):
+                    continue
                 if _CREDENTIAL_OPTION.search(key) or key.lower() in {
                     "token", "tokens", "headers", "extra_headers", "env", "environment", "auth"
                 }:
                     found.append(where)
                 # Field names inside output schemas describe answers, not credentials.
-                elif not (key == "schema" and parent in _RESPONSE_SCHEMA_PARENTS):
+                elif not (key in _RESPONSE_SCHEMA_KEYS or _RESPONSE_SCHEMA_PARENTS.get(parent or "") == key):
                     visit(child, where, key)
         elif isinstance(value, list):
             for index, child in enumerate(value):
@@ -1154,8 +1162,8 @@ def validate_pack_options(options: dict[str, Any]) -> None:
     """Reject credential fields; leave request text and response schemas untouched."""
     if _RESERVED_PACK_OPTIONS.intersection(options):
         raise ValueError("options cannot override model/messages/tools/stream/token budget/n")
-    if credential_option_paths(options):
-        raise ValueError("credential-bearing request options are not allowed")
+    if paths := credential_option_paths(options):
+        raise ValueError(f"credential-bearing request options are not allowed: {', '.join(paths)}")
 
 
 def validated_json_schema(schema: dict[str, Any], expected: Any = None, *,

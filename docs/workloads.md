@@ -391,6 +391,13 @@ prints the preview as JSON. Without `--request-pack`, `--save` rewrites the JSON
 `--config` file; for a YAML config pass `--request-pack PATH` (created if missing),
 or `--output PATH` to write the whole configuration with its saved questions as JSON,
 as the UI's Save setup does (needed when the YAML holds an inline `request_pack`).
+`--output` only creates a new file and refuses an existing one; after the first save,
+pass that JSON file as `--config` so later commands add to it in place:
+
+```sh
+giraffe questions paste --config giraffe.yaml --file a.json --output giraffe-config.json --save
+giraffe questions paste --config giraffe-config.json --file b.json --save
+```
 
 ### Question variants
 
@@ -452,8 +459,17 @@ summary and **Edited**/**Added** markers on changed messages.
 `giraffe run --request-pack` would use it, and leaves the configuration
 unchanged. Without it, it edits the configuration's `request_pack`: a JSON
 configuration is saved in place with its other keys kept; a YAML configuration
-can be listed but is not rewritten, so keep its questions in a request-pack JSON
-and pass `--request-pack`.
+can be listed but is not rewritten. With `--output PATH`, as for `questions
+paste` and `questions answer-check`, the configuration with its saved questions
+is written to that new JSON file instead (an existing file is refused); this is
+the route for a YAML configuration with inline `request_pack`, which
+`--request-pack` cannot be combined with. Pass that JSON file as `--config` for
+later commands.
+
+```sh
+giraffe questions make-variant --config giraffe.yaml --output giraffe.json --case refund --from edited.json
+giraffe questions note --config giraffe.json --case refund.v2 --text "Firmer wording"
+```
 
 ```sh
 giraffe questions list --config giraffe.yaml --request-pack questions.json

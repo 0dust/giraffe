@@ -9,6 +9,7 @@ integer-like keys first), so both sides count the same characters.
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 from typing import Any
 
@@ -98,8 +99,11 @@ def stack_details(case: RequestPackCase) -> dict[str, Any]:
 
 
 def _quoted(content: str) -> str:
-    opening = json.dumps(content[:OPENING_CHARS], ensure_ascii=False)
-    return opening[:-1] + "…\"" if len(content) > OPENING_CHARS else opening
+    """Opening words as the editor shows them: verbatim, line breaks collapsed, empty shows nothing."""
+    if not content:
+        return ""
+    shown = re.sub(r"\s*[\r\n]+\s*", " ", content[:OPENING_CHARS])
+    return f'"{shown}{"…" if len(content) > OPENING_CHARS else ""}"'
 
 
 def _plural(count: int, word: str) -> str:
@@ -119,8 +123,8 @@ def stack_text(case: RequestPackCase) -> str:
         if row["answers_call"] is not None:
             tool = f" ({row['answers_tool']})" if row["answers_tool"] else ""
             parts.append(f"answers {row['answers_call']}{tool}")
-        if message.content or not message.tool_calls:
-            parts.append(_quoted(message.content or ""))
+        if opening := _quoted(message.content or ""):
+            parts.append(opening)
         lines.append(" · ".join(parts))
     tools = details["tools"]
     if tools["count"]:

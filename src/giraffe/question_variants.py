@@ -322,6 +322,11 @@ def make_variant(pack: dict, source_id: str, *, edits: dict, name: str | None = 
         raise ValueError(problem)
     result = _validated({**pack, "cases": [*cases, item]})
     require_changes(_find(result["cases"], source_id), result["cases"][-1])
+    from .paste_request import _json_numbers
+
+    # The new variant's whole numbers are saved as the web UI saves them, so CLI and UI give the same pack
+    # identity; every other question keeps its values.
+    result["cases"][-1] = _json_numbers(result["cases"][-1])
     return result
 
 
