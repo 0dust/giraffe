@@ -232,6 +232,18 @@ def test_passing_checks_state_what_was_measured():
         "First answer p95 61.2 ms (12 requests); no acceptance limit configured.")
 
 
+def test_output_cap_lower_bounds_read_as_lower_bounds():
+    base = {"intentional_cancellations": 1, "client_disconnect_observed": 1}
+    lower = [{"usage": None, "lower_bound": 2, "requested_max_tokens": 8, "finish_reason": "length"}]
+    assert cancellation_pass({**base, "output_cap_token_evidence": lower}, "pass") == (
+        "1 of 1 client disconnects observed; 1 output-cap request used at least 2 of 8 tokens (usage not reported); "
+        "server released capacity.")
+    both = [{"usage": 8, "lower_bound": 3, "requested_max_tokens": 8}, *lower, *lower]
+    assert cancellation_pass({**base, "output_cap_token_evidence": both}, "pass") == (
+        "1 of 1 client disconnects observed; 1 output-cap request used at most 8 of 8 tokens; "
+        "2 more used at least 2 of 8 tokens (usage not reported); server released capacity.")
+
+
 def _report(caveat):
     return report([check("json", "pass", "6 of 6 answers correct (100%; required 100%).", caveat=caveat)])
 

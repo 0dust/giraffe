@@ -508,13 +508,19 @@ def recovery_pass(metrics: dict, limits, config) -> str:
 
 def cancellation_pass(metrics: dict, backend_status: str) -> str:
     caps = metrics.get("output_cap_token_evidence") or []
-    used = [value for row in caps if (value := row["usage"] if row.get("usage") is not None
-                                      else row.get("lower_bound")) is not None]
+    # Reported usage is a count; without it only a lower bound (tokens seen in the stream) is known.
+    used = [row["usage"] for row in caps if row.get("usage") is not None]
+    least = [row["lower_bound"] for row in caps if row.get("usage") is None and row.get("lower_bound") is not None]
     cap = max((row.get("requested_max_tokens") or 0 for row in caps), default=0)
     parts = [f"{metrics.get('client_disconnect_observed', 0)} of {metrics.get('intentional_cancellations', 0)} "
              "client disconnects observed"]
-    if caps and used:
-        parts.append(f"{len(caps)} output-cap requests used at most {max(used)} of {cap} tokens")
+    if used:
+        parts.append(f"{len(used)} output-cap {'request' if len(used) == 1 else 'requests'} used at most "
+                     f"{max(used)} of {cap} tokens")
+    if least:
+        who = (f"{len(least)} more" if used else
+               f"{len(least)} output-cap {'request' if len(least) == 1 else 'requests'}")
+        parts.append(f"{who} used at least {min(least)} of {cap} tokens (usage not reported)")
     if (metrics.get("stop_enforcement") or {}).get("status") == "pass":
         parts.append("the stop sequence ended the answer")
     delay = metrics.get("followup_delay") or {}
