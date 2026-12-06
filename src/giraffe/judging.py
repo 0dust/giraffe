@@ -12,7 +12,7 @@ from typing import Callable
 from giraffe import clock
 from .caps import MAX_JUDGE_REASON_CHARS
 from giraffe.client import LLMClient
-from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER, final_answer
+from giraffe.fixtures import REASONING_WITHOUT_ANSWER, REPEATED_AT_CAP, TRUNCATED_ANSWER, final_answer, repetition_loop
 from giraffe.models import (
     JUDGE_PROMPT_VERSION, JudgeEndpoint, JudgeVote, RequestJudgement,
     RequestRecord, RequestSpec, RunConfig, Target,
@@ -104,7 +104,7 @@ async def judge_records(
     settings = config.judging
     by_id = {spec.fixture_id: spec for spec in specs if spec.scorer == "judge"}
     eligible = []
-    skipped = 0
+    skipped = looped = 0
     for record in records:
         if record.fixture_id not in by_id or not record.valid or record.status != "completed":
             continue
@@ -112,15 +112,20 @@ async def judge_records(
         record.reasoning_stripped = record.reasoning_stripped or stripped
         reason = (REASONING_WITHOUT_ANSWER if stripped and not answer.strip() else
                   TRUNCATED_ANSWER if record.finish_reason == "length" else None)
-        if reason:
+        if record.finish_reason == "length" and repetition_loop(record.output):
+            # A looping rubric reply is never acceptable, whatever a larger cap would add.
+            record.score, record.score_message = False, REPEATED_AT_CAP
+            record.judgement = RequestJudgement(status="fail", votes=[])
+            looped += 1
+        elif reason:
             record.score, record.score_message = None, reason
             record.judgement = RequestJudgement(status="inconclusive", votes=[])
             skipped += 1
         else:
             eligible.append(record)
     judges = settings.judges
-    summary = dict(eligible_requests=len(eligible), scored_requests=0, passed_requests=0,
-                   failed_requests=0, inconclusive_requests=skipped, skipped_requests=skipped, ties=0,
+    summary = dict(eligible_requests=len(eligible), scored_requests=looped, passed_requests=0,
+                   failed_requests=looped, inconclusive_requests=skipped, skipped_requests=skipped, ties=0,
                    judge_calls_total=len(eligible) * len(judges), judge_calls_completed=0,
                    judge_calls_errors=0, duration_seconds=0.0, stop_reason=None)
     if not eligible:

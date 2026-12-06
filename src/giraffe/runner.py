@@ -32,7 +32,7 @@ from .client import LLMClient, no_response_failure
 from .conditions import condition_aggregate, condition_for, request_status, scheduled_multi_user_window
 from .deployment import fixture_hash
 from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
-                       score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
+                       score_response, traffic_fixtures, deterministic_options, reasoning_budget, REPEATED_AT_CAP, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
 from .overlap import NEEDS_STREAM, max_evidenced_overlap, scheduling_delay_windows
 from .pack_results import (CACHE_NOTE, LOAD_PASS, describe_pack_passes, observed_pack_traffic,
@@ -211,6 +211,28 @@ def _stats(records: list[RequestRecord], *, separate_rate_limits: bool = False) 
     result["completed_requests_per_second"] = result["completed"]/window if window>0 else None
     result["aggregate_output_tokens_per_second"] = result["output_tokens"]/window if window>0 and not result["unknown_output_length"] else None
     return result
+
+
+def _capped_summary(metrics: dict, records) -> str:
+    """Record what capped replies showed and return a short sentence, or nothing."""
+    capped = [r for r in records if request_outcome(r) == "ok" and r.finish_reason == "length"]
+    if not capped:
+        return ""
+    unscored = sum(r.score is None and r.score_message == TRUNCATED_ANSWER for r in capped)
+    looped = sum(r.score is False and r.score_message == REPEATED_AT_CAP for r in capped)
+    metrics["capped_replies"] = len(capped)
+    if unscored:
+        metrics["capped_unscored"] = unscored
+    if looped:
+        metrics["capped_repetition"] = looped
+    parts = []
+    if looped:
+        parts.append(f"{looped} repeated text without an answer and {'was' if looped == 1 else 'were'} scored wrong")
+    if unscored:
+        parts.append(f"{unscored} stopped partway through an answer and {'was' if unscored == 1 else 'were'} not scored")
+    text = f" {len(capped)} of {metrics['completed']} replies hit the output cap"
+    text += (": " + "; ".join(parts) + "." if parts else ".")
+    return text + f" {metrics['scored']} of {metrics['completed']} replies were scored."
 
 
 def _cannot_meet_correctness(stats: dict, minimum: float) -> bool:
@@ -2778,6 +2800,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 metrics["concurrency_evidence"] = "not observed — server concurrency is unverified"
                 summary = (f"{metrics['correct']}/{metrics['scored']} correct; overlapping streamed answers were not observed, "
                            "so server concurrency is unverified and concurrent correctness was not tested.")
+            summary += _capped_summary(metrics, records)
         elif check_id == "cancellation":
             import re as _re
             cancelled = [r for r in all_records if r.scenario == "client_cancel"]
@@ -3300,6 +3323,10 @@ def _verdict_summary(check, config, records, budget):
         remedy = _output_budget_guidance(config, records, check.id)
     elif check.status == "inconclusive" and any(r.score is None and r.score_message == TRUNCATED_ANSWER for r in records):
         remedy = _output_budget_guidance(config, records, check.id)
+    elif metrics.get("capped_repetition") and not metrics.get("capped_unscored") and check.status != "pass":
+        # A larger cap only extends a loop; look at what makes the model repeat itself.
+        remedy = ("check the model's chat template and sampling settings (for example repetition_penalty or "
+                  "frequency_penalty in YAML request_options) so replies stop repeating text, then rerun")
     elif reason == "insufficient_timing_samples":
         setting = "samples (or --samples)" + (" and any test_options.generation.samples override" if check.id == "generation" else "")
         remedy = (f"set {setting} to at least {limits.min_samples}, "

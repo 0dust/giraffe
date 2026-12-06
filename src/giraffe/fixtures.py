@@ -31,6 +31,14 @@ _RESERVED_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completio
 _CONTEXT_POSITION_SEPARATION = 32
 REASONING_WITHOUT_ANSWER = "reasoning without final answer"
 TRUNCATED_ANSWER = "truncated before a complete answer"
+REPEATED_AT_CAP = "Answer degenerated into repeated text at the output cap; no answer was given."
+# Degenerate-loop detection for capped replies: inspect at most the last _LOOP_WINDOW
+# characters; a period of up to _LOOP_MAX_PERIOD characters must repeat _LOOP_MIN_REPEATS
+# times and cover _LOOP_MIN_COVERAGE of the inspected text.
+_LOOP_WINDOW = 4096
+_LOOP_MAX_PERIOD = 256
+_LOOP_MIN_REPEATS = 4
+_LOOP_MIN_COVERAGE = 0.6
 # Built-in exact fixtures tolerate one trailing period and one layer of emphasis/code/quote
 # wrapping. User request packs and custom fixtures (marked by request_source) stay strict.
 STRICT_EXACT_SOURCES = {"request_pack", "custom_fixtures"}
@@ -329,6 +337,32 @@ def final_answer(output: str) -> tuple[str, bool, bool]:
         return "", True, True
     before = "".join(parts)
     return (before + output[cursor:]).lstrip() if not before.strip() else before + output[cursor:], True, False
+
+
+def repetition_loop(text: str) -> bool:
+    """Return whether whitespace-collapsed text ends in a degenerate repeating loop.
+
+    A loop is a trailing region where each character equals the one ``p`` characters
+    earlier, for some period ``p``; it must span at least ``_LOOP_MIN_REPEATS`` periods
+    and ``_LOOP_MIN_COVERAGE`` of the inspected text. A partial trailing unit is allowed.
+    """
+    s = " ".join(text[-_LOOP_WINDOW:].split())
+    n = len(s)
+    for period in range(1, min(n // _LOOP_MIN_REPEATS, _LOOP_MAX_PERIOD) + 1):
+        i = n - 1
+        while i >= period and s[i] == s[i - period]:
+            i -= 1
+        span = n - 1 - i + period
+        if span >= _LOOP_MIN_REPEATS * period and span >= _LOOP_MIN_COVERAGE * n:
+            return True
+    return False
+
+
+def _capped_loop(record: RequestRecord, expected) -> bool:
+    """A capped reply that loops without the expected answer is wrong, not truncated."""
+    if record.finish_reason != "length" or not repetition_loop(record.output):
+        return False
+    return expected is None or not _contains(_normalized(record.output), _normalized(str(expected)))
 
 
 def lenient_exact(text: str, expected: str = "") -> str:
@@ -742,6 +776,9 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })
+    if spec.scorer in {"exact", "contains", "json"} and _capped_loop(
+            record, spec.expected):
+        return record.model_copy(update={"score": False, "score_message": REPEATED_AT_CAP})
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
     # Judge rubrics decide whether a refusal is acceptable.

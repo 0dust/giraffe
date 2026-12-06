@@ -386,3 +386,36 @@ def test_complete_wrong_json_at_token_cap_still_fails(output):
     assert result.status == "fail"
     assert result.metrics["correct"] == 0 and result.metrics["scored"] == 2
     assert result.metrics["accuracy"] == 0
+
+
+LOOP = "The weather is nice today. " * 12
+
+
+@pytest.mark.parametrize("text,looping", [
+    ("", False), ("ab ab ab", False), ("4", False),
+    ("The capital of France is Paris, a city on the Seine known for its museums and cafes.", False),
+    ("no " * 40, True), (LOOP, True), (LOOP + "The weath", True),
+    ("A plausible answer begins with careful reasoning about the numbers " + "no " * 3, False),
+])
+def test_repetition_loop_detects_only_degenerate_repetition(text, looping):
+    from giraffe.fixtures import repetition_loop
+    assert repetition_loop(text) is looping
+
+
+@pytest.mark.parametrize("scorer", ["exact", "contains"])
+def test_capped_reply_repeating_unrelated_text_is_scored_wrong(scorer):
+    from giraffe.fixtures import REPEATED_AT_CAP
+    spec = fixture(scorer, "42")
+    scored = score_response(spec, record(spec, LOOP, finish_reason="length"))
+    assert scored.score is False and scored.score_message == REPEATED_AT_CAP
+    # Inside unclosed prompt-opened reasoning the loop still never reaches an answer.
+    assert score_response(spec, record(spec, "<think>" + LOOP, finish_reason="length")).score is False
+
+
+def test_capped_partial_answer_and_loop_containing_answer_stay_unscored():
+    spec = fixture("exact", "The answer is 42 because six times seven is 42.")
+    partial = score_response(spec, record(spec, "The answer is 42 because six", finish_reason="length"))
+    assert partial.score is None and partial.score_message == "truncated before a complete answer"
+    spec = fixture("exact", "42")
+    looped = score_response(spec, record(spec, "Maybe 42. " * 12, finish_reason="length"))
+    assert looped.score is None and looped.score_message == "truncated before a complete answer"

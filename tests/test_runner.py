@@ -3129,3 +3129,38 @@ def test_measure_only_load_keeps_detail_out_of_concise_stop_summary(monkeypatch)
         assert result.metrics["points"][0]["reason_code"] == "budget_limited"
 
     run_virtual(monkeypatch, scenario())
+
+
+def _capped_correctness(outputs):
+    from giraffe.fixtures import score_response
+    from giraffe.models import RequestSpec
+    from tests.test_timing import request
+
+    settings = config(checks=["correctness"], concurrency=1, limits=Limits(min_samples=5))
+    state = runner._Run(settings, None, None)
+    spec = RequestSpec(fixture_id="answer", scenario="correctness", check_ids=["correctness"],
+                       messages=[{"role": "user", "content": "Compute."}], scorer="exact", expected="42")
+    state.records = [score_response(spec, request(str(i), start=i * 1000).model_copy(update={
+        "target": "service", "scenario": "correctness", "check_ids": ["correctness"],
+        "output": output, "finish_reason": finish, "requested_max_tokens": settings.max_output_tokens}))
+        for i, (output, finish) in enumerate(outputs)]
+    return next(c for c in runner._checks(state, settings.targets[0]) if c.id == "correctness")
+
+
+def test_capped_loops_are_counted_and_cross_the_sample_minimum():
+    loop = ("Unrelated filler text. " * 10, "length")
+    check = _capped_correctness([("41", "stop")] * 4 + [loop] * 2)
+    assert check.status == "fail"
+    assert check.metrics["scored"] == 6 and check.metrics["capped_replies"] == 2
+    assert check.metrics["capped_repetition"] == 2 and "capped_unscored" not in check.metrics
+    assert "2 of 6 replies hit the output cap: 2 repeated text without an answer and were scored wrong." in check.summary
+    assert "6 of 6 replies were scored." in check.summary
+    assert "max_output_tokens" not in check.summary and "repetition_penalty" in check.summary
+
+
+def test_capped_partial_answer_keeps_raise_cap_remedy():
+    check = _capped_correctness([("42", "stop")] * 5 + [("4", "length")])
+    assert check.status == "inconclusive"
+    assert check.metrics["capped_unscored"] == 1 and "capped_repetition" not in check.metrics
+    assert "1 stopped partway through an answer and was not scored." in check.summary
+    assert "raise max_output_tokens" in check.summary
