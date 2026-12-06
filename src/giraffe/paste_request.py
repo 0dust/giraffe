@@ -576,12 +576,10 @@ class QuestionFile:
 
     def config(self) -> ConfigDraft:
         """The draft config holding the current saved questions."""
-        from .cli_parser import migrated_configuration
-
         values = dict(self.values)
         if self.cases:
             values.update(request_pack={"version": 1, "cases": self.cases}, request_source="request_pack")
-        return migrated_configuration(values, ConfigDraft)
+        return ConfigDraft.model_validate(values)
 
     def check_writable(self) -> None:
         """Refuse before previewing when saving could only fail: a YAML or stdin --config cannot be rewritten."""

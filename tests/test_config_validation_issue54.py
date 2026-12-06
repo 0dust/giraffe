@@ -10,7 +10,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from giraffe.cli import main, migrated_configuration
+from giraffe.cli import main
 from giraffe.configuration_errors import configuration_errors
 from giraffe.models import DEFAULT_CHECKS, ConfigDraft, RunConfig
 from giraffe.web import create_app
@@ -36,7 +36,7 @@ def version_message(version):
     ({"config_version": 2, "checks": [{}]}, ("checks", 0)),
     ({"config_version": 3, "checks": ["access"]}, ()),
 ], ids=["unversioned", "versioned", "invalid-checks", "unsupported-version"])
-@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate, migrated_configuration])
+@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate])
 def test_configuration_parsing_does_not_read_process_environment(monkeypatch, parse, updates, error_location):
     def forbidden(*args, **kwargs):
         pytest.fail("Configuration parsing read the process environment")
@@ -56,7 +56,7 @@ def test_configuration_parsing_does_not_read_process_environment(monkeypatch, pa
 
 def test_null_checks_is_a_field_validation_error_before_migration():
     with pytest.raises(ValidationError) as caught:
-        migrated_configuration({"targets": [TARGET], "checks": None})
+        RunConfig.model_validate({"targets": [TARGET], "checks": None})
 
     error, = caught.value.errors()
     assert error["loc"] == ("checks",)
@@ -65,7 +65,7 @@ def test_null_checks_is_a_field_validation_error_before_migration():
 
 def test_unsupported_integer_version_names_the_version():
     with pytest.raises(ValidationError) as caught:
-        migrated_configuration({"config_version": 3, "targets": [TARGET], "checks": ["access"]})
+        RunConfig.model_validate({"config_version": 3, "targets": [TARGET], "checks": ["access"]})
 
     error, = caught.value.errors()
     assert error["type"] == "removed_setting"
@@ -76,14 +76,14 @@ def test_unsupported_integer_version_names_the_version():
 def test_version_diagnostic_explains_supported_import_contract():
     values = {"config_version": "3", "targets": [TARGET]}
     with pytest.raises(ValidationError) as caught:
-        migrated_configuration(values)
+        RunConfig.model_validate(values)
 
     error, = configuration_errors(caught.value.errors(), values)
     assert error["field"] == "config_version"
     assert error["msg"] == VERSION_MESSAGE
 
 
-@pytest.mark.parametrize("parse", [RunConfig.model_validate, migrated_configuration])
+@pytest.mark.parametrize("parse", [RunConfig.model_validate])
 def test_migration_errors_preserve_hidden_input_diagnostics(parse):
     values = {"targets": [TARGET], "checks": [{"api_key": "private-import-value"}]}
     with pytest.raises(ValidationError) as caught:
@@ -94,7 +94,7 @@ def test_migration_errors_preserve_hidden_input_diagnostics(parse):
 
 
 @pytest.mark.parametrize("checks", INVALID_CHECKS)
-@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate, migrated_configuration])
+@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate])
 def test_malformed_checks_keep_field_locations_at_every_migration_boundary(checks, parse):
     values = {"targets": [TARGET], "checks": checks}
     original = deepcopy(values)
@@ -108,7 +108,7 @@ def test_malformed_checks_keep_field_locations_at_every_migration_boundary(check
 
 
 @pytest.mark.parametrize("version", INVALID_VERSIONS)
-@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate, migrated_configuration])
+@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate])
 def test_only_explicit_integer_version_two_is_supported(version, parse):
     values = {"config_version": version, "targets": [TARGET], "checks": ["access"]}
     original = deepcopy(values)
@@ -129,7 +129,7 @@ def test_only_explicit_integer_version_two_is_supported(version, parse):
 
 
 @pytest.mark.parametrize("container", [list, tuple, set, frozenset, deque, iter])
-@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate, migrated_configuration])
+@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate])
 def test_python_check_collection_inputs_keep_the_canonical_list_contract(container, parse):
     config = parse({"targets": [TARGET], "checks": container(["access"])})
     assert config.checks == ["access"]
@@ -137,7 +137,7 @@ def test_python_check_collection_inputs_keep_the_canonical_list_contract(contain
     assert config.model_dump(mode="json")["checks"] == ["access"]
 
 
-@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate, migrated_configuration])
+@pytest.mark.parametrize("parse", [RunConfig.model_validate, ConfigDraft.model_validate])
 @pytest.mark.parametrize("updates,field,message", [
     *[({"checks": [check]}, "checks", f"{check!r} was replaced by 'load'; configure it under load_test.")
       for check in ["concurrency", "capacity", "arrivals", "fairness", "buckets", "mixed", "token_stress"]],
@@ -162,15 +162,15 @@ def test_removed_load_settings_and_versions_name_their_replacement(parse, update
 
 
 def test_missing_and_empty_checks_keep_distinct_draft_semantics():
-    unversioned = migrated_configuration({"targets": [TARGET]}, ConfigDraft)
-    current = migrated_configuration({"config_version": 2, "targets": [TARGET]}, ConfigDraft)
+    unversioned = ConfigDraft.model_validate({"targets": [TARGET]})
+    current = ConfigDraft.model_validate({"config_version": 2, "targets": [TARGET]})
     direct = ConfigDraft(targets=[TARGET])
-    empty = migrated_configuration({"targets": [TARGET], "checks": []}, ConfigDraft)
+    empty = ConfigDraft.model_validate({"targets": [TARGET], "checks": []})
     assert unversioned.checks == current.checks == direct.checks == list(DEFAULT_CHECKS)
     assert empty.checks == []
     for config in (unversioned, current, direct, empty):
         assert config.config_version == 2
-        assert migrated_configuration(config.model_dump(mode="json"), ConfigDraft).checks == config.checks
+        assert ConfigDraft.model_validate(config.model_dump(mode="json")).checks == config.checks
 
 
 @pytest.fixture

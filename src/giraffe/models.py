@@ -296,17 +296,19 @@ class LoadPatterns(Model):
         return values
 
 
+REMOVED_TARGET_SETTINGS = {"restart_script": "'restart_script' was removed; "
+                                             "to use cold start, set restart_command for this endpoint."}
+REMOVED_SCHEDULE_SETTINGS = {"finish_seconds": "'finish_seconds' was removed; there is no replacement: "
+                                               "each request finishes or reaches its own timeout."}
+
+
 class LoadWindow(Model):
     duration_seconds: StrictInt = Field(default=15, ge=1, le=MAX_STAGE_SECONDS)
 
     @model_validator(mode="before")
     @classmethod
-    def discard_legacy_finish_limit(cls, value):
-        # Older saved runs remain readable; admission windows no longer cancel
-        # outstanding requests before their own timeout.
-        if isinstance(value, dict):
-            return {key: item for key, item in value.items() if key != "finish_seconds"}
-        return value
+    def reject_removed_settings(cls, value):
+        return reject_removed_keys(value, REMOVED_SCHEDULE_SETTINGS)
 
 
 class ResponseCriteria(Model):
@@ -361,35 +363,6 @@ class LoadTestSettings(Model):
         if standard and p.bursts.enabled and p.bursts.first_seconds >= self.schedule.duration_seconds:
             load_validation_error(["patterns.bursts.first_seconds", "schedule.duration_seconds"], "The first burst must start before the sending window ends.")
         return self
-
-
-def migrate_removed_restart_script(value):
-    """Drop removed script settings without turning saved data into commands."""
-    if not isinstance(value, dict):
-        return value, []
-    targets = value.get("targets")
-    if "restart_script_timeout_seconds" not in value and not (
-        isinstance(targets, list) and any(
-            isinstance(target, dict) and "restart_script" in target for target in targets
-        )
-    ):
-        return value, []
-    value = deepcopy(value)
-    value.pop("restart_script_timeout_seconds", None)
-    notes = []
-    targets = value.get("targets")
-    for index, target in enumerate(targets if isinstance(targets, list) else []):
-        if not isinstance(target, dict) or "restart_script" not in target:
-            continue
-        script = target.pop("restart_script")
-        if isinstance(script, str) and script:
-            name = target.get("name")
-            if not isinstance(name, str):
-                name = f"#{index + 1}"
-            notes.append(f"Endpoint {name}: restart_script ({script}) is no longer supported and was removed. To use cold start, set restart_command for this endpoint.")
-    if not notes:
-        notes.append("Removed restart_script settings saved by an earlier Giraffe build; this version does not use them.")
-    return value, notes
 
 
 def scheduled_multi_user_slots(config) -> int:
@@ -901,6 +874,11 @@ class Target(Model):
     deployment: Deployment = Field(default_factory=Deployment)
     restart_command: list[str] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_settings(cls, value):
+        return reject_removed_keys(value, REMOVED_TARGET_SETTINGS)
+
     @model_serializer(mode="wrap")
     def serialize_optional_identity_settings(self, handler):
         result = handler(self)
@@ -1114,6 +1092,20 @@ CHECK_OPTION_FIELDS["load"] = set()
 CHECK_LIMIT_FIELDS["load"] = set()
 
 
+def raise_removed_settings(problems: list[tuple[str, str]]) -> None:
+    """Reject removed settings by name, with their replacement; runs before extra="forbid"."""
+    if problems:
+        raise PydanticCustomError("removed_setting", "{message}", {
+            "message": " ".join(dict.fromkeys(message for _, message in problems)),
+            "fields": list(dict.fromkeys(field for field, _ in problems))})
+
+
+def reject_removed_keys(value, removed: dict[str, str]):
+    if isinstance(value, dict):
+        raise_removed_settings([(key, message) for key, message in removed.items() if key in value])
+    return value
+
+
 # Removed Load check ids and blocks; RunConfig rejects them with their replacement.
 REMOVED_LOAD_CHECKS = frozenset({"fairness", "buckets", "mixed", "token_stress", "concurrency", "capacity", "arrivals"})
 REMOVED_LOAD_SETTINGS = {"concurrent_load": "concurrent load", "concurrent_workloads": "workloads", "buckets": "request sizes",
@@ -1272,9 +1264,10 @@ def validate_tool_definitions(tools: list[dict[str, Any]], *, require_parameters
 
 def validate_stack(messages: list[RequestPackMessage]) -> None:
     """Refuse tool history the server could not accept, naming the message index."""
+    # Call IDs need only be unique among calls still waiting for a result; a later
+    # assistant turn may reuse an answered ID (servers often number calls per turn).
     pending: dict[str, int] = {}
     answered: set[str] = set()
-    seen: set[str] = set()
 
     def unanswered():
         call_id, index = next(iter(pending.items()))
@@ -1294,7 +1287,7 @@ def validate_stack(messages: list[RequestPackMessage]) -> None:
                 raise ValueError(f"{where}: tool_call_id must be printable text without control characters")
             if not isinstance(message.content, str):
                 raise ValueError(f"{where}: tool result content must be text (it may be empty)")
-            if call_id in answered:
+            if call_id not in pending and call_id in answered:
                 raise ValueError(f"{where}: tool call {call_id!r} already has a tool result")
             if call_id not in pending:
                 raise ValueError(f"{where}: tool result answers call {call_id!r}, but no earlier tool call has that ID")
@@ -1329,9 +1322,8 @@ def validate_stack(messages: list[RequestPackMessage]) -> None:
                 json.loads(arguments, parse_constant=_refuse_constant)
             except (TypeError, ValueError, RecursionError):
                 raise ValueError(f"{where}: tool call {call_id!r} arguments must be a JSON text string") from None
-            if call_id in seen:
+            if call_id in pending:
                 raise ValueError(f"{where}: tool call ID {call_id!r} is used more than once")
-            seen.add(call_id)
             pending[call_id] = index
     if pending:
         unanswered()
@@ -1942,7 +1934,6 @@ class RunConfig(Model):
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
     _request_timeout_check: str | None = PrivateAttr(default=None)
     _preflight_context_windows: dict = PrivateAttr(default_factory=dict)
-    _migration_notes: list[str] = PrivateAttr(default_factory=list)
     _concurrency_warnings: list[dict[str, Any]] = PrivateAttr(default_factory=list)
     sessions: Sessions | None = None
     multi_user: MultiUser | None = None
@@ -1968,16 +1959,6 @@ class RunConfig(Model):
     limits: Limits = Field(default_factory=Limits)
     test_options: dict[str, CheckOptions] = Field(default_factory=dict)
 
-    @model_validator(mode="wrap")
-    @classmethod
-    def migrate_restart_script(cls, value, handler):
-        if isinstance(value, dict):
-            value, notes = migrate_removed_restart_script(value)
-            result = handler(value)
-            result._migration_notes = list(dict.fromkeys([*notes, *result._migration_notes]))
-            return result
-        return handler(value)
-
     @model_validator(mode="before")
     @classmethod
     def reject_removed_settings(cls, value):
@@ -2001,10 +1982,21 @@ class RunConfig(Model):
             for check in options if isinstance(options, dict) else []:
                 if check in REMOVED_LOAD_CHECKS:
                     problems.append((f"{field}.{check}", f"'{field}.{check}' was removed; configure it under load_test."))
-        if problems:
-            raise PydanticCustomError("removed_setting", "{message}", {
-                "message": " ".join(dict.fromkeys(message for _, message in problems)),
-                "fields": list(dict.fromkeys(field for field, _ in problems))})
+        if "restart_script_timeout_seconds" in value:
+            problems.append(("restart_script_timeout_seconds", "'restart_script_timeout_seconds' was removed; "
+                             "cold start uses each target's restart_command."))
+        if problems:  # Raising here skips the nested validators, so report their removed keys too.
+            targets = value.get("targets")
+            for index, target in enumerate(targets if isinstance(targets, list) else []):
+                if isinstance(target, dict) and "restart_script" in target:
+                    problems.append((f"targets.{index}.restart_script",
+                                     f"targets.{index}: {REMOVED_TARGET_SETTINGS['restart_script']}"))
+            load_test = value.get("load_test")
+            schedule = load_test.get("schedule") if isinstance(load_test, dict) else None
+            if isinstance(schedule, dict) and "finish_seconds" in schedule:
+                problems.append(("load_test.schedule.finish_seconds",
+                                 f"load_test.schedule: {REMOVED_SCHEDULE_SETTINGS['finish_seconds']}"))
+        raise_removed_settings(problems)
         return value
 
     @model_validator(mode="before")

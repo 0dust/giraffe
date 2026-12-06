@@ -187,7 +187,7 @@ def test_cli_automatic_cleanup_with_and_without_html(tmp_path, monkeypatch, caps
     assert result["auto_cleanup"]["deleted"] == ["old"]
     metadata = json.loads((directory / ".web.json").read_text())
     assert metadata["auto_cleanup"]["deleted"] == ["old"]
-    assert main(["storage", "--runs-dir", str(tmp_path), "--auto-cleanup-keep-latest", "5",
+    assert main(["runs", "list", "--runs-dir", str(tmp_path), "--auto-cleanup-keep-latest", "5",
                  "--output-format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["auto_cleanup"] == {"keep_latest": 5}
 

@@ -15,7 +15,7 @@ def configuration(**values):
 
 def test_shared_default_and_saved_load_override_have_distinct_effective_limits():
     config = configuration(load_test={"request_timeout_seconds": 120,
-                                      "schedule": {"duration_seconds": 15, "finish_seconds": 15}})
+                                      "schedule": {"duration_seconds": 15}})
     assert config.request_timeout_seconds == 300
     assert config.effective_check("correctness")["request_timeout_seconds"] == 300
     assert config.effective_check("context")["request_timeout_seconds"] == 300
