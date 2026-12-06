@@ -391,3 +391,16 @@ def test_mechanism_lead_names_baseline_only_misses(check_id, baseline, condition
                              mechanism, [])
     assert head == (mechanism["summary"].rstrip(".") + "; answers were also wrong: sustained.copy.v3 wrong 2 of 2 "
                     f"(only before any {condition}).")
+
+
+@pytest.mark.parametrize("check_id, condition, mechanism", [
+    ("recovery", "sustained traffic", {"status": "fail", "summary": "Sustained traffic had 1 request error."}),
+    ("cancellation", "cancellation", {"status": "fail", "summary": "Follow-up requests failed."}),
+])
+def test_mechanism_lead_unscored_baseline_misses_are_uncertain(check_id, condition, mechanism):
+    # Reviewer repro: f has baseline misses and no scored condition answers; g missed both before and with it.
+    records = [record("g0", "g", "Mip", scenario="recovery")]
+    head, _ = answer_verdict(check_id, "mechanism", [row("f", 2, 2, 0, 0), row("g", 1, 1, 1, 1)], records, {},
+                             Limits(), mechanism, [])
+    assert "only before any" not in head
+    assert f"f wrong 2 of 2 (before any {condition}; none scored with it)" in head

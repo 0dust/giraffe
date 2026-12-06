@@ -255,8 +255,11 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
         # Misses with no condition answer wrong happened only in the baseline phase; name them as such.
         during = [row for row in failures if row["fixture_id"] in by_fixture]
         before = [row for row in failures if row["fixture_id"] not in by_fixture and row["control_failed"]]
+        right = [row for row in before if row["condition_scored"]]
+        unscored = [row for row in before if not row["condition_scored"]]
         parts = ([wrong(during)] if during else []) + (
-            [f"{'; '.join(_control(row) for row in before)} (only before any {condition})"] if before else [])
+            [f"{'; '.join(_control(row) for row in right)} (only before any {condition})"] if right else []) + (
+            [_group_text("uncertain", unscored, "", condition)] if unscored else [])
         head = f"{lead}; answers were also wrong: {'; '.join(parts)}." if parts else f"{lead}."
     if kind != "mechanism":
         detail.append(mechanism_sentence(check_id, mechanism, metrics))
