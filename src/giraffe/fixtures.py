@@ -712,8 +712,19 @@ _DIFFERENCE_WIDTH = 80
 _PREVIEW_WIDTH = 120
 
 
-def _continues_cluster(text: str, index: int) -> bool:
-    """Whether ``text[index]`` extends the grapheme cluster before it (approximate UAX #29)."""
+def _ri_offsets(text: str) -> list[int]:
+    """Per character, its position within a run of regional indicators (0 outside one); one pass per string."""
+    offsets, run = [], 0
+    for char in text:
+        run = run + 1 if 0x1F1E6 <= ord(char) <= 0x1F1FF else 0
+        offsets.append(run - 1 if run else 0)
+    return offsets
+
+
+def _continues_cluster(text: str, index: int, ri: list[int] | None = None) -> bool:
+    """Whether ``text[index]`` extends the grapheme cluster before it (approximate UAX #29).
+
+    ``ri`` (from ``_ri_offsets(text)``) avoids walking back over a regional-indicator run on every call."""
     if index <= 0 or index >= len(text):
         return False
     char, code = text[index], ord(text[index])
@@ -723,6 +734,8 @@ def _continues_cluster(text: str, index: int) -> bool:
             or 0xE0020 <= code <= 0xE007F or 0x1160 <= code <= 0x11FF or 0xD7B0 <= code <= 0xD7FF):
         return True
     if 0x1F1E6 <= code <= 0x1F1FF:  # regional indicators pair into flags
+        if ri is not None:
+            return ri[index] % 2 == 1
         before = index
         while before and 0x1F1E6 <= ord(text[before - 1]) <= 0x1F1FF:
             before -= 1
@@ -730,8 +743,8 @@ def _continues_cluster(text: str, index: int) -> bool:
     return False
 
 
-def _cluster_start(text: str, index: int) -> int:
-    while _continues_cluster(text, index):
+def _cluster_start(text: str, index: int, ri: list[int] | None = None) -> int:
+    while _continues_cluster(text, index, ri):
         index -= 1
     return index
 
@@ -838,9 +851,11 @@ def exact_answer_difference(expected: str, output: str, *, finish_reason: str | 
     if same:
         while tail < min(len(want), len(got)) - same and want[-1 - tail] == got[-1 - tail]:
             tail += 1
-    while same and (_continues_cluster(want, same) or _continues_cluster(got, same)):
+    want_ri, got_ri = _ri_offsets(want), _ri_offsets(got)
+    while same and (_continues_cluster(want, same, want_ri) or _continues_cluster(got, same, got_ri)):
         same -= 1
-    while tail and (_continues_cluster(want, len(want) - tail) or _continues_cluster(got, len(got) - tail)):
+    while tail and (_continues_cluster(want, len(want) - tail, want_ri)
+                    or _continues_cluster(got, len(got) - tail, got_ri)):
         tail -= 1
     details = _difference_details(finish_reason, output_tokens)
     if not got:
@@ -860,7 +875,7 @@ def exact_answer_difference(expected: str, output: str, *, finish_reason: str | 
     if same > _DIFFERENCE_CONTEXT and max(len(want), len(got)) > _DIFFERENCE_WIDTH:
         context = same - _DIFFERENCE_CONTEXT
         space = want.rfind(" ", max(0, context - 12), context)
-        context = _cluster_start(want, space + 1 if space >= 0 else context)
+        context = _cluster_start(want, space + 1 if space >= 0 else context, want_ri)
     if kind == "changed" and (context or same >= _DIFFERENCE_WIDTH):
         # Only worth saying when the excerpts no longer start at the beginning of the answers.
         summary = f"The answers first differ at character {same + 1:,}."

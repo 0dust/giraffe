@@ -175,6 +175,31 @@ def test_many_reasoning_blocks_map_to_utf16_offsets_in_linear_work():
     assert work(2_000) <= 5 * work(500)
 
 
+def test_shared_regional_indicator_suffix_with_shifted_pairing_trims_in_linear_work(monkeypatch):
+    import giraffe.fixtures as fixtures
+
+    calls = 0
+
+    def counted(char):
+        nonlocal calls
+        calls += 1
+        return ord(char)
+
+    monkeypatch.setattr(fixtures, "ord", counted, raising=False)
+
+    def work(length):
+        nonlocal calls
+        flags = "\U0001F1FA" * length
+        calls = 0
+        # The shared suffix pairs differently on each side, so no position in it is a boundary on both.
+        _, diff = exact_answer_difference("qx" + flags, "qy\U0001F1FA" + flags)
+        assert diff.position == 2
+        return calls
+
+    # Four times the suffix: linear work grows about fourfold, quadratic work sixteenfold.
+    assert work(4_000) <= 5 * work(1_000)
+
+
 PARITY_CASES = [
     (EXPECTED, EXPECTED + " blue red green"),
     (EXPECTED, EXPECTED[:120]),
