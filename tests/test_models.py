@@ -245,7 +245,10 @@ def test_serial_answer_verdict_preserves_concurrency_intent_on_round_trip(explic
         assert configured.parallelism_requested('correctness') == explicit
         assert result.metrics['evidenced_overlap'] < 2
         if not explicit:
-            assert 'overlapping streamed answers were not observed' in result.summary
+            # Untested concurrency is a separate caveat, never part of the pass sentence.
+            assert 'overlap' not in result.summary
+            assert result.caveat['label'] == 'Concurrency not tested'
+            assert 'no two streamed answers overlapped' in result.caveat['text']
 
 
 @pytest.mark.parametrize("changes", [

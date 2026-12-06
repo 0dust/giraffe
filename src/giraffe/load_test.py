@@ -15,6 +15,15 @@ from giraffe import clock
 from giraffe import states
 from giraffe.stats import median, percentile
 
+from giraffe.check_verdicts import (
+    STREAMING_OFF_REMEDY,
+    UNATTRIBUTED,
+    delivery_phrase,
+    engine_subject,
+    overlap_evidence,
+    parallel_remedy,
+    remedy_engine,
+)
 from giraffe.concurrent_load import (
     OutputProgress,
     _distribution,
@@ -40,6 +49,7 @@ from giraffe.models import (
 )
 from giraffe.overlap import (
     _delays,
+    MIN_OVERLAP_MS,
     _overlap,
     answer_window,
     peak_evidenced_concurrency,
@@ -1621,11 +1631,7 @@ def score_group(settings, point, group, records):
                 "An answer ended before the required long-output coverage; length alone is not endpoint failure.",
             )
     if point["pattern"] == "concurrent" and not point.get("load_qualified"):
-        return result(
-            "inconclusive",
-            "load_not_delivered",
-            "Requested maintained concurrency was not exercised with sufficient occupancy and streamed overlap.",
-        )
+        return result("inconclusive", "load_not_delivered", delivery_reason(point))
     if (
         point["type"] != "interference"
         and c.max_first_answer_ms is None
@@ -1661,6 +1667,10 @@ def assess_point(run, target, settings, point, records):
             and average >= 0.9 * point["level"]
         ),
     )
+    if point["pattern"] == "concurrent":
+        point["delivery_evidence"] = delivery_evidence(run, target, settings, point, records)
+        point["delivery_cause"] = (None if point["load_qualified"] else delivery_cause(
+            point, run.config.stream, run.config.concurrency))
     weights = settings.workloads.mixed.weights() if point["type"] == "mixed" else {}
     point["observed_mix"] = {
         s: {
@@ -2002,6 +2012,180 @@ def _result_reason(points, status):
     return Counter(causes).most_common(1)[0][0] if causes else None
 
 
+SERVER_LIMITED = ("serialised", "server_limited")
+
+
+def _stalled_ms(run, start, end):
+    if start is None or end is None or end <= start:
+        return 0.0
+    return sum(max(0.0, min(b, end) - max(a, start)) for a, b in scheduling_delay_windows(run).windows)
+
+
+def _same_shape_single(run, target, point):
+    observation = run.observations.get(target.name, {}).get("load_test") or {}
+    return next((other for other in observation.get("points", [])
+                 if other is not point and other.get("pattern") == "concurrent" and other.get("level") == 1
+                 and other.get("type") == point.get("type") and other.get("shape") == point.get("shape")
+                 and bool(other.get("bursts")) == bool(point.get("bursts"))
+                 and (other.get("delivery_evidence") or {}).get("first_answer_p50_ms") is not None), None)
+
+
+def delivery_evidence(run, target, settings, point, records):
+    """Evidence for why maintained concurrency was or was not reached.
+
+    Answers that never overlap are not enough on their own: short or single-chunk
+    answers, client stalls and timeouts also hide overlap. A queueing server must
+    also make each request wait behind the ones ahead, so first-answer time at N
+    concurrent grows by about (N/k - 1) one-request latencies over the
+    same-shape 1-concurrent condition.
+    """
+    level = point.get("level") or 1
+    valid = [r for r in records if r.valid and r.stream and r.first_output_ms is not None
+             and r.elapsed_ms]
+    streams = [r for r in valid if (r.answer_chunks or 0) >= 2 and r.last_output_ms is not None
+               and r.last_output_ms - r.first_output_ms >= 2 * MIN_OVERLAP_MS]
+    start, end = point.get("sending_start_ms"), point.get("sending_end_ms")
+    window = (end - start) if start is not None and end is not None and end > start else None
+    evidence = {
+        "valid_streamed": len(valid),
+        "multi_chunk_streams": len(streams),
+        "required_streams": max(2 * level, settings.pass_criteria.min_valid_responses),
+        "first_answer_p50_ms": median([r.first_output_ms for r in valid]),
+        "completion_p50_ms": median([r.elapsed_ms for r in valid]),
+        "window_ms": window,
+        "stalled_fraction": _stalled_ms(run, start, end) / window if window else 0.0,
+        "backend_ids": len({r.backend_id for r in records if r.backend_id}),
+    }
+    baseline = _same_shape_single(run, target, point) if level > 1 else None
+    if baseline is not None:
+        base = baseline["delivery_evidence"]
+        evidence.update(baseline_first_answer_p50_ms=base["first_answer_p50_ms"],
+                        baseline_completion_p50_ms=base["completion_p50_ms"])
+    return evidence
+
+
+def delivery_cause(point, stream, limit=None):
+    """Why a maintained-concurrency condition did not reach its level.
+
+    ``serialised``/``server_limited`` are claimed only with full client occupancy,
+    enough multi-chunk streams, no client stall, overlap capped below the level
+    and queue-wait growth against the 1-concurrent baseline. Anything else is a
+    client-side cause or an unknown cause naming the missing evidence.
+    """
+    level, average = point.get("level"), point.get("client_mean_inflight")
+    peak = point.get("server_evidenced_concurrency") or 0
+    e = point.get("delivery_evidence") or {}
+    if not stream:
+        return "no_stream"
+    if limit is not None and limit < level:
+        return "client_limit"
+    if e.get("stalled_fraction", 0) > 0.1:
+        return "client_stalled"
+    if average is None or average < 0.9 * level:
+        window, latency = e.get("window_ms"), e.get("completion_p50_ms")
+        if window and latency and window < 3 * latency:
+            return "window_short"
+        return "client_unknown"
+    if e.get("multi_chunk_streams", 0) < e.get("required_streams", 2 * level) or peak < 1:
+        return "few_streams"
+    if peak >= level:
+        return "client_unknown"
+    if e.get("baseline_first_answer_p50_ms") is None or not e.get("baseline_completion_p50_ms"):
+        return "no_baseline"
+    expected = 0.5 * (level / peak - 1) * e["baseline_completion_p50_ms"]
+    if (e.get("first_answer_p50_ms") or 0) - e["baseline_first_answer_p50_ms"] < expected:
+        return "no_queue_growth"
+    return "serialised" if peak == 1 else "server_limited"
+
+
+def _ms(value):
+    return f"{value:,.0f} ms" if isinstance(value, (int, float)) else "unknown"
+
+
+def delivery_reason(point):
+    """Per-condition sentence; the check summary uses the same causes."""
+    level, peak = point.get("level"), point.get("server_evidenced_concurrency")
+    e = point.get("delivery_evidence") or {}
+    cause = point.get("delivery_cause")
+    if cause in SERVER_LIMITED:
+        return (f"{delivery_phrase(cause, peak, 'The endpoint')}: {overlap_evidence(level, peak)}, "
+                f"and first answers took {_ms(e.get('first_answer_p50_ms'))} "
+                f"(median) against {_ms(e.get('baseline_first_answer_p50_ms'))} at 1 concurrent.")
+    return {
+        "no_stream": "Streaming is off, so overlapping answers could not be observed.",
+        "client_limit": f"The client simultaneous limit is below {level}, so {level} requests could not be kept open.",
+        "client_stalled": (f"The client was stalled for {e.get('stalled_fraction', 0):.0%} of the window, "
+                           "so the server's concurrency is unknown."),
+        "window_short": (f"The sending window ({_ms(e.get('window_ms'))}) was shorter than three answers "
+                         f"({_ms(e.get('completion_p50_ms'))} each), so {level} requests were not kept open."),
+        "few_streams": (f"Cause unknown: {e.get('multi_chunk_streams', 0)} of {e.get('required_streams', '?')} "
+                        "needed multi-chunk streamed answers were received, too few to show whether answers overlapped."),
+        "no_baseline": ("Cause unknown: answers did not overlap, but no 1-concurrent condition of the same shape "
+                        "was available to show requests waiting in a queue."),
+        "no_queue_growth": ("Cause unknown: answers did not overlap, but first-answer time did not grow with the "
+                            "number of requests ahead, so a server queue is not shown."),
+    }.get(cause, f"Cause unknown: the client kept {point.get('client_mean_inflight') or 0:.1f} of {level} requests "
+                 "open on average without a recorded client stall, limit or short window.")
+
+
+def point_short_label(point):
+    """Shape and traffic as in live progress, e.g. ``Short input / short output · 4 concurrent``."""
+    from giraffe.conditions import condition_display_name
+    shape = condition_display_name(point["id"]) if point.get("shape") else LOAD_TITLES[point["type"]]
+    return f"{shape} · {_traffic_short(point)}"
+
+
+def _traffic_short(point):
+    if point["pattern"] == "concurrent" and point.get("level"):
+        return f"{point['level']} concurrent"
+    if isinstance(point.get("rate"), (int, float)) and point["rate"]:
+        return f"{point['rate']:g} req/s · {point['pattern'].capitalize()}"
+    return point_traffic_label(point)
+
+
+def _named_conditions(points):
+    """``4 concurrent: Short input / short output, Long input / short output``."""
+    groups = {}
+    for point in points:
+        shape, _, traffic = point_short_label(point).partition(" · ")
+        groups.setdefault(traffic, []).append(shape)
+    return "; ".join(f"{traffic}: {', '.join(shapes)}" if traffic else ", ".join(shapes)
+                     for traffic, shapes in groups.items())
+
+
+def _delivery_cause_remedy(run, target, cause, members):
+    level = max(point["level"] for point in members)
+    peak = max((point.get("server_evidenced_concurrency") or 0) for point in members)
+    if cause in SERVER_LIMITED:
+        # Name the engine only for a direct server Giraffe identified; a gateway, several
+        # backends or an unknown server get the neutral subject and no engine setting.
+        engine = remedy_engine(run, target, members)
+        lower = f", or lower load_test.patterns.concurrent.levels to {peak}," if peak > 1 else ""
+        remedy = parallel_remedy(engine, level, lower)
+        cause_text = f"{delivery_phrase(cause, peak, engine_subject(engine))}, so {level} concurrent was never reached"
+        return (cause_text if engine else f"{cause_text} ({UNATTRIBUTED})"), remedy
+    window = max(((p.get("delivery_evidence") or {}).get("completion_p50_ms") or 0) for p in members)
+    return {
+        "no_stream": ("streaming is off, so concurrent answers could not be observed",
+                      STREAMING_OFF_REMEDY),
+        "client_limit": (f"the client simultaneous limit is below {level}",
+                         f"Raise --simultaneous-limit (concurrency) to at least {level} and rerun."),
+        "client_stalled": ("the client was stalled during the window, so server concurrency is unknown",
+                           "Rerun on a less busy machine."),
+        "window_short": (f"the sending window was too short to keep {level} requests open",
+                         f"Lengthen load_test.schedule.duration_seconds to at least {max(1, math.ceil(window * 10 / 1000))} s "
+                         "or lower the selected concurrency levels."),
+        "few_streams": ("cause unknown, too few multi-chunk streamed answers to show whether answers overlapped",
+                        "Use longer streamed answers (load_test.profile output tokens) or an endpoint that streams "
+                        "tokens as they are generated, then rerun."),
+        "no_baseline": ("answers did not overlap but the cause is unknown without a 1-concurrent condition of the same shape",
+                        "Add 1 to load_test.patterns.concurrent.levels and rerun."),
+        "no_queue_growth": ("answers did not overlap but first-answer time did not grow with queue position, so the cause is unknown",
+                            "Inspect the per-request timings of these conditions before changing server settings."),
+    }.get(cause, (f"the client kept fewer than {level} requests open for an unidentified reason",
+                  "Inspect the per-request timings of these conditions and rerun."))
+
+
 def _result_remediation(run, points, status):
     if status == "pass" or run.reason == states.STOP_CANCELLED_BY_USER:
         return None
@@ -2021,48 +2205,51 @@ def _result_remediation(run, points, status):
     return {"action": "review_check", "check": "load", "code": code or "incomplete"}
 
 
-def _result_summary(run, target, points, status, settings, *, include_remedy=True):
-    if status == "pass":
-        return f"{len(points)} of {len(points)} load conditions passed."
-    deciding = [point for point in points if point["status"] == status]
-    code = _result_reason(points, status)
+_DESCRIPTIONS = {
+    "budget_limited": ("request budget reached", None),
+    "time_limited": ("run deadline reached", "Increase --max-duration (max_duration_seconds) to cover all selected sending windows and request timeouts, or select fewer rates."),
+    "client_delay": ("client scheduling delay", "Reduce the offered load or run the client on a less busy machine."),
+    "incomplete_delivery": ("scheduled requests were not delivered", "Reduce the offered rates or raise --simultaneous-limit to deliver the selected traffic."),
+    "cancelled": ("requests were cancelled", "Complete the selected sending windows and allow requests to finish."),
+    "input_not_calibrated": ("input preparation unavailable", "Configure an available tokenizer in targets[].tokenizer."),
+    "insufficient_responses": ("too few valid responses", "Lengthen load_test.schedule.duration_seconds to collect load_test.pass_criteria.min_valid_responses per result group."),
+    "missing_judgments": ("answer judgments missing", "Configure answer scorers and collect the required scored responses."),
+    "missing_case_coverage": ("saved questions lack scored responses", "Lengthen load_test.schedule.duration_seconds to exercise every selected saved question."),
+    "missing_timing": ("required timing measurements missing", "Enable streaming and use an endpoint that reports the required timing and token usage."),
+    "cached_input": ("long input was mostly cached", "Use uncached long inputs to exercise the selected workload."),
+    "insufficient_coverage": ("required token coverage not exercised", "Use saved questions and output budgets that reach the selected load_test.profile token targets."),
+    "input_not_verified": ("input token coverage not verified", "Use questions in the selected input size classes and an endpoint that reports input token usage."),
+    "measure_only": ("no latency acceptance limit configured", "Set load_test.pass_criteria.max_first_answer_ms or load_test.pass_criteria.max_completion_ms in --config to establish accepted capacity."),
+    "comparison": ("comparison workload not sufficiently exercised", "Complete both comparison windows with verified input sizes and overlapping short streams."),
+    "context_exceeded": ("request exceeds the endpoint context window", "Reduce load_test.profile input or output token targets to fit the endpoint context window."),
+    "calibration_failed": ("input preparation failed", "Correct the input preparation failure recorded in the affected conditions."),
+    "error_rate": ("endpoint error allowance exceeded", "Correct the endpoint errors recorded in the affected conditions."),
+    "output_cap": ("endpoint exceeded the requested output cap", "Configure the endpoint to respect the requested output cap."),
+    "correctness": ("answer correctness below the requirement", "Correct the answers or scoring configuration recorded in the affected conditions."),
+    "timing": ("response timing limit exceeded", "Reduce the offered load or adjust load_test.pass_criteria to the required service target."),
+}
+_USER_STOP_CODES = {"run_stopped", "cancelled", "unfinished", "budget_limited", "time_limited"}
+
+
+def _point_code(point):
+    if (point.get("reason_code") == "input_not_calibrated"
+            and window_cause(point.get("preparation_reason")) == "time_limited"):
+        return "time_limited"
+    return point.get("reason_code")
+
+
+def _cause_remedy(run, target, code, members):
     if code == "internal_error":
-        error = next(point["execution_error"] for point in deciding if point.get("execution_error"))
-        return f"{len(deciding)} of {len(points)} load conditions blocked: {error}"
-    descriptions = {
-        "budget_limited": ("request budget reached", None),
-        "time_limited": ("run deadline reached", "Increase --max-duration (max_duration_seconds) to cover all selected sending windows and request timeouts, or select fewer rates."),
-        "client_delay": ("client scheduling delay", "Reduce the offered load or run the client on a less busy machine."),
-        "incomplete_delivery": ("scheduled requests were not delivered", "Reduce the offered rates or raise --simultaneous-limit to deliver the selected traffic."),
-        "cancelled": ("requests were cancelled", "Complete the selected sending windows and allow requests to finish."),
-        "input_not_calibrated": ("input preparation unavailable", "Configure an available tokenizer in targets[].tokenizer."),
-        "insufficient_responses": ("too few valid responses", "Lengthen load_test.schedule.duration_seconds to collect load_test.pass_criteria.min_valid_responses per result group."),
-        "missing_judgments": ("answer judgments missing", "Configure answer scorers and collect the required scored responses."),
-        "missing_case_coverage": ("saved questions lack scored responses", "Lengthen load_test.schedule.duration_seconds to exercise every selected saved question."),
-        "missing_timing": ("required timing measurements missing", "Enable streaming and use an endpoint that reports the required timing and token usage."),
-        "cached_input": ("long input was mostly cached", "Use uncached long inputs to exercise the selected workload."),
-        "insufficient_coverage": ("required token coverage not exercised", "Use saved questions and output budgets that reach the selected load_test.profile token targets."),
-        "input_not_verified": ("input token coverage not verified", "Use questions in the selected input size classes and an endpoint that reports input token usage."),
-        "load_not_delivered": ("requested concurrency not exercised", "Lengthen load_test.schedule.duration_seconds or lower the selected concurrency levels."),
-        "measure_only": ("no latency acceptance limit configured", "Set load_test.pass_criteria.max_first_answer_ms or load_test.pass_criteria.max_completion_ms in --config to establish accepted capacity."),
-        "comparison": ("comparison workload not sufficiently exercised", "Complete both comparison windows with verified input sizes and overlapping short streams."),
-        "context_exceeded": ("request exceeds the endpoint context window", "Reduce load_test.profile input or output token targets to fit the endpoint context window."),
-        "calibration_failed": ("input preparation failed", "Correct the input preparation failure recorded in the affected conditions."),
-        "error_rate": ("endpoint error allowance exceeded", "Correct the endpoint errors recorded in the affected conditions."),
-        "output_cap": ("endpoint exceeded the requested output cap", "Configure the endpoint to respect the requested output cap."),
-        "correctness": ("answer correctness below the requirement", "Correct the answers or scoring configuration recorded in the affected conditions."),
-        "timing": ("response timing limit exceeded", "Reduce the offered load or adjust load_test.pass_criteria to the required service target."),
-    }
-    if (run.reason == states.STOP_CANCELLED_BY_USER and status == "inconclusive"
-            and code in {"run_stopped", "cancelled", "unfinished", "budget_limited", "time_limited"}):
-        cause, remedy = "stopped by you", None
-    else:
-        cause, remedy = descriptions.get(code, (
-            "run stopped before sufficient evidence was collected",
-            "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
-        ))
+        return next(p["execution_error"] for p in members if p.get("execution_error")), None
+    if (run.reason == states.STOP_CANCELLED_BY_USER and code in _USER_STOP_CODES
+            and all(p["status"] == "inconclusive" for p in members)):
+        return "stopped by you", None
+    cause, remedy = _DESCRIPTIONS.get(code, (
+        "run stopped before sufficient evidence was collected",
+        "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
+    ))
     if code == "correctness":
-        groups = [group for point in deciding for group in point.get("groups", [])
+        groups = [group for point in members for group in point.get("groups", [])
                   if group.get("reason_code") == "correctness"]
         refused = sum(group.get("refused", 0) for group in groups)
         if refused:
@@ -2088,18 +2275,104 @@ def _result_summary(run, target, points, status, settings, *, include_remedy=Tru
     elif code == "time_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
         from .runner import _deadline_guidance
         remedy = _deadline_guidance(run.config)
+    return cause, remedy
+
+
+def _cause_groups(points):
+    """Non-passing conditions grouped by their own cause, in condition order.
+
+    A condition that also never reached its concurrency because the server
+    queued requests is listed under that cause too, even when another check
+    (timing, correctness) decided its status.
+    """
+    groups = {}
+    for point in points:
+        if point["status"] == "pass":
+            continue
+        code = _point_code(point)
+        key = ((code, point.get("delivery_cause")) if code == "load_not_delivered"
+               else (code, point.get("execution_error")) if code == "internal_error" else (code, None))
+        groups.setdefault(key, []).append(point)
+        if code != "load_not_delivered" and point.get("delivery_cause") in SERVER_LIMITED:
+            groups.setdefault(("load_not_delivered", point["delivery_cause"]), []).append(point)
+    return groups
+
+
+def _join_remedies(remedies):
+    parts = []
+    for index, remedy in enumerate(dict.fromkeys(r for r in remedies if r)):
+        remedy = remedy.rstrip(".")
+        if index and remedy[:2].istitle():
+            remedy = remedy[0].lower() + remedy[1:]
+        parts.append(remedy)
+    return "; ".join(parts) + "." if parts else None
+
+
+def _result_text(run, target, points, status, settings):
+    """(summary, finding, detail) for the load check.
+
+    The visible verdict is two sentences: the failing count with the leading cause,
+    then that cause's next step. Each cause once, with the failing conditions it explains
+    listed under it, and the other next steps go to ``detail`` (UI Details, terminal --verbose).
+    """
+    if status == "pass":
+        text = f"{len(points)} of {len(points)} load conditions passed."
+        return text, text, None
+    failing = [point for point in points if point["status"] != "pass"]
+    counts = Counter(point["status"] for point in failing)
+    labels = {"fail": "fail", "blocked": "blocked", "inconclusive": "unfinished"}
+    if len(counts) == 1:
+        head = f"{len(failing)} of {len(points)} load conditions {labels.get(status, status)}"
+    else:
+        head = (f"{len(failing)} of {len(points)} load conditions did not pass ("
+                + ", ".join(f"{counts[k]} {labels[k]}" for k in labels if counts.get(k)) + ")")
+    groups = []
+    for (code, detail), members in _cause_groups(points).items():
+        if code == "load_not_delivered":
+            cause, remedy = _delivery_cause_remedy(run, target, detail, members)
+        else:
+            cause, remedy = _cause_remedy(run, target, code, members)
+        groups.append({"code": code, "detail": detail, "members": members, "cause": cause, "remedy": remedy})
+    if len(groups) == 1 and groups[0]["code"] == "internal_error":
+        text = f"{head}: {groups[0]['cause']}"
+        return text, text, None
+    # A queueing server explains timing and delivery shortfalls, so it leads when present.
+    leading = next((g for g in groups if g["detail"] in SERVER_LIMITED),
+                   max(groups, key=lambda g: len(g["members"])))
+    finding = (f"{head}: {leading['cause']}." if len(groups) == 1
+               else f"{head}; leading cause ({len(leading['members'])} of {len(failing)}): {leading['cause']}.")
+    remedy = leading["remedy"] or next((g["remedy"] for g in groups if g["remedy"]), None)
     measure_only = settings.pass_criteria.max_first_answer_ms is None and settings.pass_criteria.max_completion_ms is None
     unscored = any(group.get("unscored", 0) for p in points for group in p.get("groups", []))
-    if status == "inconclusive" and run.reason != states.STOP_CANCELLED_BY_USER and (measure_only or unscored):
+    if counts.get("inconclusive") and run.reason != states.STOP_CANCELLED_BY_USER and (measure_only or unscored):
         additions = []
-        if measure_only:
+        if measure_only and not any(g["code"] == "measure_only" for g in groups):
             additions.append("set load_test.pass_criteria.max_first_answer_ms or load_test.pass_criteria.max_completion_ms in --config")
         if unscored:
             additions.append("configure scorers for unscored answers")
-        remedy = (remedy.rstrip(".") + "; " if remedy else "") + " and ".join(additions) + "."
-    label = "unfinished" if status == "inconclusive" else status
-    summary = f"{len(deciding)} of {len(points)} load conditions {label}: {cause}."
-    return summary + (" " + remedy if include_remedy and remedy else "")
+        if additions:
+            remedy = (remedy.rstrip(".") + "; " if remedy else "") + " and ".join(additions) + "."
+    summary = finding + (" " + remedy if remedy else "")
+    detail = None
+    if len(groups) > 1 or len(failing) < len(points):
+        # One line per cause (stated once), each failing condition it explains listed under it.
+        # A condition with several causes appears under each of them.
+        lines = []
+        for group in [leading, *(g for g in groups if g is not leading)]:
+            cause = group["cause"]
+            lines.append(cause[:1].upper() + cause[1:] + ":")
+            lines.extend("- " + point_short_label(point) for point in failing
+                         if any(member is point for member in group["members"]))
+        detail = "\n".join(lines)
+        others = _join_remedies(g["remedy"] for g in groups if g["remedy"] and g["remedy"] != leading["remedy"])
+        if others:
+            detail += "\nOther next steps: " + others
+    return summary, finding, detail
+
+
+def _result_summary(run, target, points, status, settings, *, include_remedy=True):
+    summary, finding, _ = _result_text(run, target, points, status, settings)
+    return summary if include_remedy else finding
 
 
 def result(run, target):
@@ -2157,7 +2430,7 @@ def result(run, target):
             row["value"] = max(row["value"], value)
     observation["highest_accepted"] = list(accepted.values())
     status = aggregate([p["status"] for p in observation["points"]])
-    summary = _result_summary(run, target, observation["points"], status, settings)
+    summary, finding, detail = _result_text(run, target, observation["points"], status, settings)
     for point in observation["points"]:
         if point.get("window_extension_note"):
             summary += " " + point["window_extension_note"]
@@ -2170,7 +2443,8 @@ def result(run, target):
         status=status,
         required=True,
         summary=summary,
-        finding_summary=_result_summary(run, target, observation["points"], status, settings, include_remedy=False),
+        finding_summary=finding,
+        detail=detail,
         remediation=_result_remediation(run, observation["points"], status),
         metrics=observation,
         evidence_ids=[r.id for r in run.records if r.target == target.name and r.load_point],

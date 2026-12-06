@@ -75,11 +75,21 @@ def test_duration_concurrency_budget_advises_time_bound_without_a_request_number
     assert len(check.summary.split(". ")) == 2
 
 
-def test_summary_selects_dominant_cause_and_only_one_remedy(monkeypatch):
+def test_summary_leads_with_one_cause_and_lists_every_condition_in_detail(monkeypatch):
+    # No majority vote is hidden: the leading cause is visible, every condition is in the detail.
     check, _ = summary(monkeypatch, causes=["missing_timing", "missing_judgments", "missing_judgments"])
     assert check.summary == (
-        "3 of 3 load conditions unfinished: answer judgments missing. "
+        "3 of 3 load conditions unfinished; leading cause (2 of 3): answer judgments missing. "
         "Configure answer scorers and collect the required scored responses."
+    )
+    # Leading cause first, stated once, its conditions listed under it.
+    assert check.detail == (
+        "Answer judgments missing:\n"
+        "- Condition 1 · 10 req/s · Constant\n"
+        "- Condition 2 · 10 req/s · Constant\n"
+        "Required timing measurements missing:\n"
+        "- Condition 0 · 10 req/s · Constant\n"
+        "Other next steps: Enable streaming and use an endpoint that reports the required timing and token usage."
     )
 
 
@@ -129,13 +139,11 @@ def test_advised_budget_covers_the_entire_selected_plan_on_rerun(monkeypatch):
 
 
 
-def test_one_deadline_condition_does_not_replace_dominant_missing_judgments(monkeypatch):
+def test_one_deadline_condition_is_named_beside_missing_judgments(monkeypatch):
     check, _ = summary(monkeypatch, causes=['missing_judgments'] * 8 + ['time_limited'],
                        reason='maximum run duration reached')
-    assert check.summary == (
-        '9 of 9 load conditions unfinished: answer judgments missing. '
-        'Configure answer scorers and collect the required scored responses.'
-    )
+    assert check.summary.startswith('9 of 9 load conditions unfinished; leading cause (8 of 9): answer judgments missing.')
+    assert 'Run deadline reached' in check.detail and 'max-duration' in check.detail
 
 
 def test_default_twelve_duration_conditions_never_advertise_a_request_minimum(monkeypatch):

@@ -1029,49 +1029,68 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
             else:
                 warnings.append(notice)
         if budget_high > budget or risk_over_budget:
-            reasons = []
-            if has_complete_time_estimate and high > budget:
-                reasons.append("The estimated traffic duration may exceed the time limit, leaving checks unfinished.")
-            elif schedule_exceeds_limit:
-                reasons.append("The configured test schedule already exceeds the time limit, leaving checks unfinished.")
+            # One short sentence on what may happen and what to change; each check's allowance is in details.
+            # Allowances longer than the limit are possibilities (a request reaching its timeout), never forecasts.
+            details, timeouts = [], set()
+            limit = f"{budget:,g} s limit"
             risk_components = [item for item in timeline if item["kind"] in {"setup", "unknown"}
                                and (item["high_seconds"] is None or item["high_seconds"] > 0)]
             for item in (item for item in risk_components if item["kind"] == "setup"):
-                if item["id"] == "initial":
-                    title = CHECK_NAMES["access"] if "access" in selected else "Initial connection"
-                    reasons.append(f"{title} for {item['target']} may wait up to {item['high_seconds']:,g} s "
-                                   "if the server is slow to respond; this allowance shares the time limit and is excluded from the estimated duration.")
-                else:
-                    reasons.append(f"{item['title']} for {item['target']} may take up to {item['high_seconds']:,g} s; "
-                                   "this allowance shares the time limit and is excluded from the estimated duration.")
+                title = ((CHECK_NAMES["access"] if "access" in selected else "Initial connection") if item["id"] == "initial"
+                         else item["title"])
+                what = "the first request" if item["id"] == "initial" else "this step"
+                timeouts.add(item["high_seconds"])
+                details.append(f"{title} for {item['target']}: {what} may wait up to {item['high_seconds']:,g} s if the server is slow to respond."
+                               if item["high_seconds"] <= budget else
+                               f"{title} for {item['target']}: {what} alone could use the whole {limit} if the server is slow to respond "
+                               f"(its timeout is {item['high_seconds']:,g} s).")
             unknown_checks = {(timing_check(item["id"]), item["target"]) for item in unknowns}
+            unmeasured = False
             for group in check_time_summaries:
                 if (group["check_id"], group["target"]) not in unknown_checks:
                     continue
+                unmeasured = True
                 label = f"{group['target']} · {group['title']}"
+                group_timeouts = {item["request_timeout_seconds"] for item in group["phases"] if item["kind"] == "requests"}
+                timeouts.update(group_timeouts)
                 if group["unbounded"]:
-                    reasons.append(f"{label} has an unknown workload size and request speed; "
+                    details.append(f"{label} has an unknown workload size and request speed; "
                                    "its completion time cannot be bounded.")
                 elif group["configured_seconds"] or any(phase["kind"] == "wait" for phase in group["phases"]):
-                    reasons.append(f"{label} has a {group['configured_seconds']:,g} s configured schedule plus up to "
+                    details.append(f"{label}: {group['configured_seconds']:,g} s configured schedule plus up to "
                                    f"{group['allowance_seconds']:,g} s of request and wait allowances "
-                                   f"({group['total_seconds']:,g} s in total).")
+                                   f"({group['total_seconds']:,g} s in total)." if group["total_seconds"] <= budget else
+                                   f"{label}: {group['configured_seconds']:,g} s configured schedule; its request and wait "
+                                   f"allowances could take it past the {limit} only if the server is slow.")
                 else:
-                    timeouts = {item["request_timeout_seconds"] for item in group["phases"] if item["kind"] == "requests"}
-                    ending = (f"if each reaches its {next(iter(timeouts)):,g} s timeout."
-                              if len(timeouts) == 1 else "across its request and wait allowances.")
-                    reasons.append(f"{label} has no comparable timing measurements; "
-                                   f"its requests may take up to {group['total_seconds']:,g} s in total {ending}")
-            if not reasons:
-                reasons.append("The configured schedule fits within the time limit, but request timeout and drain "
-                               "allowances may leave checks unfinished.")
+                    deadline = (f"{next(iter(group_timeouts)):,g} s timeout" if len(group_timeouts) == 1
+                                else "request and wait allowances")
+                    details.append(f"{label}: no timing measurements yet; up to {group['total_seconds']:,g} s "
+                                   f"if every request reaches its {deadline}." if group["total_seconds"] <= budget else
+                                   f"{label}: no timing measurements yet; it could run past the {limit} "
+                                   f"only if its requests reach their {deadline}.")
+            if has_complete_time_estimate and high > budget:
+                message = (f"The estimated traffic duration may exceed Maximum duration ({budget:,g} s), leaving checks unfinished. "
+                           "Raise Maximum duration or select fewer checks.")
+            elif schedule_exceeds_limit:
+                message = (f"The configured test schedule already exceeds Maximum duration ({budget:,g} s), leaving checks unfinished. "
+                           "Raise Maximum duration or shorten the test schedules.")
+            else:
+                timeouts.discard(None)
+                # Never quote an allowance longer than the run's own limit as a wait that will happen.
+                wait = ("the request timeout is longer than the whole run limit" if timeouts and max(timeouts) > budget
+                        else f"a request may wait up to its {max(timeouts):,g} s timeout" if timeouts
+                        else "request timeout and drain allowances add time")
+                message = (f"If the server is slow, some checks may not finish within Maximum duration ({budget:,g} s): {wait}"
+                           + ("; Giraffe has no timing measurements for some checks yet" if unmeasured else "")
+                           + ". Raise Maximum duration or lower the request timeout if that matters.")
             warnings.append({"kind": "estimate_risk",
                              "fields": list(dict.fromkeys(["max_duration_seconds", *(item["field"] for item in risk_components)])),
                              "components": risk_components, "check_time_summaries": check_time_summaries,
                              "setup_time_summaries": setup_time_summaries,
                              "schedule_exceeds_limit": schedule_exceeds_limit,
                              "could_exceed_limit": not schedule_exceeds_limit,
-                             "msg": " ".join(reasons)})
+                             "msg": message, "details": details})
     reasons = [f"{item['target']} · {item['title']}: " + (item["reason"] if "reason" in item else
                (("up to " if item.get("upper_bound") else "") + f"{item['requests']:,} requests at unknown speed (up to {item['timeout_bound_seconds']:g} s if every request hits its {item['request_timeout_seconds']:g} s timeout)"
                 if item["requests"] is not None else "workload size and request speed are unknown")) for item in unknowns]

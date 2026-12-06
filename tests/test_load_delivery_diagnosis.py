@@ -1,0 +1,325 @@
+"""Load-test diagnosis when requested concurrency is not reached (verdict UX stream C)."""
+import asyncio
+import uuid
+from types import SimpleNamespace
+
+import pytest
+
+import tests.test_concurrent_load as base
+from giraffe import load_test
+from giraffe.models import RequestRecord, RunConfig
+from giraffe.runner import _Run
+from tests.test_concurrent_load import configuration, perform, run_load_virtual
+
+
+class QueueServer:
+    """Fake endpoint whose timing starts at dispatch, so queue wait shows in first-answer time.
+
+    ``slots``: requests served at once (None = unlimited). ``chunks``: streamed answer reads.
+    """
+
+    def __init__(self, *, slots=None, chunks=6, fingerprint=None):
+        self.slots = asyncio.Semaphore(slots) if slots else None
+        self.chunks, self.fingerprint = chunks, fingerprint
+
+    async def execute(self, spec, first_output_event=None):
+        record = RequestRecord(
+            id=uuid.uuid4().hex, target="local", fixture_id=spec.fixture_id, scenario=spec.scenario,
+            check_ids=spec.check_ids, started_at="now", status="completed", valid=True,
+            input_chars=spec.input_chars, requested_max_tokens=spec.max_tokens, stream=spec.stream,
+            input_tokens=round(spec.input_chars / 4), output="K7P4", completion_tokens=spec.max_tokens,
+            output_tokens=spec.max_tokens, finish_reason="stop", response_body_bytes=10)
+        record._system_fingerprint = self.fingerprint
+        if spec.scenario.startswith("load_calibration_"):
+            return record
+        start = base.time.monotonic()
+        record._timing_started_monotonic = start
+
+        def now_ms():
+            return (base.time.monotonic() - start) * 1000
+
+        async def serve():
+            await asyncio.sleep(.002)
+            record.first_output_ms = now_ms()
+            if first_output_event is not None:
+                first_output_event.set()
+                getattr(first_output_event, "on_answer_chunk", lambda: None)()
+            for _ in range(self.chunks - 1):
+                await asyncio.sleep(.005)
+                getattr(first_output_event, "on_answer_chunk", lambda: None)()
+            record.last_output_ms = now_ms()
+            await asyncio.sleep(.0005)
+            record.elapsed_ms = record.stream_end_ms = now_ms()
+            record.answer_chunks = record.answer_reads = self.chunks
+            record.max_stream_gap_ms = 5
+
+        if self.slots is None:
+            await serve()
+        else:
+            async with self.slots:
+                await serve()
+        return record
+
+
+def _levels(*levels):
+    return configuration(load={"schedule": {"levels": list(levels or (1, 4))}})
+
+
+def _concurrent(check, level):
+    return next(p for p in check.metrics["points"] if p["pattern"] == "concurrent" and p["level"] == level)
+
+
+def _run(monkeypatch, config, server):
+    out = {}
+
+    async def body():
+        _, out["check"], _, _ = await perform(config, server)
+
+    run_load_virtual(monkeypatch, body())
+    return out["check"]
+
+
+def test_serialising_server_is_diagnosed_with_queue_evidence(monkeypatch):
+    check = _run(monkeypatch, _levels(), QueueServer(slots=1))
+    four = _concurrent(check, 4)
+    evidence = four["delivery_evidence"]
+    assert four["reason_code"] == "load_not_delivered" and four["delivery_cause"] == "serialised"
+    assert four["server_evidenced_concurrency"] == 1
+    # Queue position: first answers at 4 concurrent wait behind ~3 requests.
+    assert evidence["first_answer_p50_ms"] > evidence["baseline_first_answer_p50_ms"] + evidence["baseline_completion_p50_ms"]
+    assert four["reason"].startswith("The endpoint did not run requests in parallel: Giraffe kept up to 4 requests open at once, "
+                                  "but no two streamed answers overlapped")
+    # Engine unknown: neutral subject, no claim about which layer limits it.
+    assert check.summary == (
+        "1 of 2 load conditions unfinished: the endpoint did not run requests in parallel, so 4 concurrent was "
+        "never reached (Giraffe cannot tell whether a gateway or the server limits it). Raise the parallel request "
+        "limit of the server (or of each replica behind a gateway) to at least 4, then rerun.")
+    assert check.detail == ("The endpoint did not run requests in parallel, so 4 concurrent was never reached "
+                            "(Giraffe cannot tell whether a gateway or the server limits it):\n"
+                            "- Short input / short output · 4 concurrent")
+    assert "Ollama" not in check.summary and "Lengthen" not in check.summary
+
+
+def test_detected_ollama_gets_ollama_setting(monkeypatch):
+    check = _run(monkeypatch, _levels(), QueueServer(slots=1, fingerprint="fp_ollama"))
+    assert "Ollama did not run requests in parallel, so 4 concurrent was never reached." in check.summary
+    assert "Giraffe cannot tell" not in check.summary
+    assert "Set OLLAMA_NUM_PARALLEL=4 or higher where Ollama runs" in check.summary
+
+
+def test_two_slot_server_is_server_limited(monkeypatch):
+    check = _run(monkeypatch, _levels(), QueueServer(slots=2))
+    four = _concurrent(check, 4)
+    assert four["delivery_cause"] == "server_limited" and four["server_evidenced_concurrency"] == 2
+    assert "the endpoint ran at most 2 requests at once" in check.summary
+    assert "or lower load_test.patterns.concurrent.levels to 2" in check.summary
+
+
+def test_overlapping_server_is_not_diagnosed(monkeypatch):
+    check = _run(monkeypatch, _levels(), QueueServer(fingerprint="fp_ollama"))
+    four = _concurrent(check, 4)
+    assert four["load_qualified"] and four["server_evidenced_concurrency"] == 4
+    assert four["delivery_cause"] is None
+    assert "one at a time" not in check.summary and "OLLAMA_NUM_PARALLEL" not in check.summary
+
+
+def test_single_chunk_answers_are_not_called_serialised(monkeypatch):
+    # Old rule: overlap <= 1 with full occupancy meant "one at a time" even for one-read answers.
+    check = _run(monkeypatch, _levels(), QueueServer(slots=1, chunks=1))
+    four = _concurrent(check, 4)
+    assert four["delivery_cause"] == "few_streams"
+    assert "one at a time" not in check.summary
+    assert "cause unknown, too few multi-chunk streamed answers" in check.summary
+    assert "did not run requests in parallel" not in check.summary + (check.detail or "")
+
+
+def test_no_one_concurrent_baseline_means_unknown_cause(monkeypatch):
+    check = _run(monkeypatch, _levels(4), QueueServer(slots=1))
+    assert _concurrent(check, 4)["delivery_cause"] == "no_baseline"
+    assert "one at a time" not in check.summary
+    assert "Add 1 to load_test.patterns.concurrent.levels" in check.summary
+
+
+def test_rate_patterns_never_get_a_concurrency_diagnosis(monkeypatch):
+    config = configuration(load={"patterns": {"concurrent": {"enabled": False},
+                                              "constant": {"enabled": True}, "rates": [50]}})
+    check = _run(monkeypatch, config, QueueServer(slots=1))
+    assert all(p["pattern"] == "constant" for p in check.metrics["points"])
+    assert all(p.get("delivery_cause") is None for p in check.metrics["points"])
+    assert "one at a time" not in check.summary and "at most" not in check.summary
+
+
+QUEUED = {"multi_chunk_streams": 8, "required_streams": 8, "first_answer_p50_ms": 300,
+          "completion_p50_ms": 400, "baseline_first_answer_p50_ms": 10, "baseline_completion_p50_ms": 100,
+          "stalled_fraction": 0, "window_ms": 10_000}
+
+
+def _point(level=4, mean=3.9, peak=1, **evidence):
+    return {"id": f"load_primary_combinations_short_short_concurrent_c{level}", "type": "combinations",
+            "shape": "short_short", "pattern": "concurrent", "level": level, "rate": None,
+            "client_mean_inflight": mean, "server_evidenced_concurrency": peak,
+            "delivery_evidence": {**QUEUED, **evidence}}
+
+
+@pytest.mark.parametrize(("point", "limit", "cause"), [
+    (_point(), None, "serialised"),
+    (_point(peak=2, first_answer_p50_ms=200), None, "server_limited"),
+    # Client-side stall hides overlap: unknown, not "one at a time".
+    (_point(stalled_fraction=0.3), None, "client_stalled"),
+    # Queued requests timed out, leaving too few streams to judge overlap.
+    (_point(multi_chunk_streams=1), None, "few_streams"),
+    # Fast answers on a parallel server: no queue wait against the 1-concurrent baseline.
+    (_point(first_answer_p50_ms=40), None, "no_queue_growth"),
+    (_point(baseline_first_answer_p50_ms=None), None, "no_baseline"),
+    # Client simultaneous limit below the level.
+    (_point(), 2, "client_limit"),
+    # Occupancy short: window too short only when the window is under three answers long.
+    (_point(mean=2.0, window_ms=900, completion_p50_ms=400), None, "window_short"),
+    (_point(mean=2.0), None, "client_unknown"),
+])
+def test_delivery_cause_requires_evidence(point, limit, cause):
+    assert load_test.delivery_cause(point, True, limit) == cause
+
+
+def test_streaming_off_is_its_own_cause():
+    assert load_test.delivery_cause(_point(), False) == "no_stream"
+
+
+def _target(**values):
+    defaults = dict(name="local", route="direct", gateway=None, parent=None, metrics_profile="unknown",
+                    deployment=SimpleNamespace(discovery="none", runtime={}))
+    return SimpleNamespace(**{**defaults, **values})
+
+
+def _fake_run(targets=(), fingerprint=None):
+    record = SimpleNamespace(target="local", _system_fingerprint=fingerprint)
+    return SimpleNamespace(observations={}, records=[record],
+                           config=SimpleNamespace(targets=list(targets)))
+
+
+@pytest.mark.parametrize(("target", "fingerprint", "expected", "absent"), [
+    (_target(), None, ["the endpoint did not run requests in parallel",
+                       "Giraffe cannot tell whether a gateway or the server limits it",
+                       "Raise the parallel request limit of the server"], ["Ollama", "llama", "one at a time"]),
+    (_target(metrics_profile="llamacpp"), None, ["llama.cpp did not run requests in parallel", "--parallel 4",
+                                                 "--ctx-size", "context is split across the parallel slots"],
+     ["Ollama", "Giraffe cannot tell"]),
+    (_target(metrics_profile="vllm-v1"), None, ["vLLM did not run requests in parallel", "--max-num-seqs"], ["Ollama"]),
+    # Behind a gateway, one replica's engine marker does not name the endpoint or its settings.
+    (_target(route="gateway"), "fp_ollama", ["the endpoint did not run requests in parallel",
+                                             "Giraffe cannot tell whether a gateway or the server limits it",
+                                             "each replica behind a gateway"], ["Ollama", "OLLAMA", "one at a time"]),
+    (_target(gateway=object()), "fp_ollama", ["the endpoint did not run", "Giraffe cannot tell"], ["Ollama"]),
+])
+def test_remedy_wording_per_engine(target, fingerprint, expected, absent):
+    cause, remedy = load_test._delivery_cause_remedy(_fake_run([target], fingerprint), target, "serialised",
+                                                     [_point()])
+    text = cause + " " + remedy
+    assert all(item in text for item in expected), text
+    assert not any(item in text for item in absent), text
+
+
+def test_multiple_backends_count_as_gateway():
+    target = _target()
+    point = _point(backend_ids=2)
+    cause, remedy = load_test._delivery_cause_remedy(_fake_run([target], "fp_ollama"), target, "serialised", [point])
+    assert cause.startswith("the endpoint did not run requests in parallel") and "Ollama" not in remedy
+    assert "Giraffe cannot tell whether a gateway or the server limits it" in cause
+
+
+@pytest.mark.parametrize("cause", ["client_unknown", "few_streams", "no_queue_growth", "client_stalled"])
+def test_lengthen_advice_only_for_short_window(cause):
+    text = " ".join(load_test._delivery_cause_remedy(_fake_run(), _target(), cause, [_point()]))
+    assert "Lengthen" not in text
+    short = " ".join(load_test._delivery_cause_remedy(_fake_run(), _target(), "window_short", [_point()]))
+    assert "Lengthen load_test.schedule.duration_seconds" in short
+
+
+def _mixed_points():
+    # Live report shape: two 4-concurrent conditions queued, one of them also failed correctness;
+    # a 2 req/s condition failed timing.
+    config = RunConfig(targets=[{"name": "local", "url": "http://server", "model": "test"}], checks=["load"])
+    run = _Run(config, None, None)
+    points = load_test.test_points(config.load_test)
+    for point in points:
+        point.update(status="pass", reason_code="criteria_met", groups=[])
+    by_id = {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
+    queued = by_id["short_short_concurrent_c4"]
+    queued.update({**_point(), "id": queued["id"]}, status="inconclusive", reason_code="load_not_delivered",
+                  delivery_cause="serialised")
+    by_id["long_short_constant_r2"].update(status="fail", reason_code="timing")
+    by_id["short_long_concurrent_c4"].update(status="fail", reason_code="correctness", delivery_cause="serialised",
+                                             server_evidenced_concurrency=1, client_mean_inflight=3.9)
+    return run, config, points
+
+
+def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
+    # Before (live): "2 of 12 load conditions fail: response timing limit exceeded."
+    run, config, points = _mixed_points()
+    summary, finding, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert summary == (
+        "3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): the endpoint did not "
+        "run requests in parallel, so 4 concurrent was never reached (Giraffe cannot tell whether a gateway or the "
+        "server limits it). Raise the parallel request limit of the server (or of each replica behind a gateway) "
+        "to at least 4, then rerun.")
+    assert finding == summary.split(". Raise")[0] + "."
+    # One line per cause, stated once; each failing condition listed under every cause that applies to it.
+    lines = detail.split("\n")
+    causes, cause = {}, None
+    for line in lines[:-1]:
+        if line.startswith("- "):
+            causes[cause].append(line[2:])
+        else:
+            cause = line.rstrip(":")
+            causes[cause] = []
+    parallel = next(cause for cause in causes if "did not run requests in parallel" in cause)
+    assert list(causes)[0] == parallel  # the leading cause leads the detail too
+    assert causes[parallel] == ["Short input / short output · 4 concurrent", "Short input / long output · 4 concurrent"]
+    assert causes["Answer correctness below the requirement"] == ["Short input / long output · 4 concurrent"]
+    assert causes["Response timing limit exceeded"] == ["Long input / short output · 2 req/s · Constant"]
+    assert detail.count("did not run requests in parallel") == 1
+    assert {row for rows in causes.values() for row in rows} == {
+        "Short input / short output · 4 concurrent", "Short input / long output · 4 concurrent",
+        "Long input / short output · 2 req/s · Constant"}
+    assert lines[-1].startswith("Other next steps: Reduce the offered load") and "correct the answers" in lines[-1]
+
+
+def test_visible_card_text_is_the_two_sentence_verdict():
+    import json
+    import subprocess
+    from pathlib import Path
+    run, config, points = _mixed_points()
+    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    module = (Path(__file__).parents[1] / "src/giraffe/static/run-view.mjs").as_uri()
+    script = f"import {{shortReason}} from {json.dumps(module)}; console.log(JSON.stringify(shortReason({json.dumps(summary)})))"
+    shown = json.loads(subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True,
+                                      text=True, check=True).stdout)
+    assert shown == {"summary": summary, "rest": ""}
+    assert "leading cause" in shown["summary"] and "then rerun." in shown["summary"]
+
+
+def test_terminal_shows_detail_only_with_verbose():
+    from giraffe.summary_model import CheckLine
+    from giraffe import terminal_summary
+    run, config, points = _mixed_points()
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    line = CheckLine("local", "load", "Load test", "fail", summary, 0, detail=detail)
+    import io
+    term = terminal_summary.Terminal(io.StringIO(), {"NO_COLOR": "1"})
+    term.width = 100
+    summary_obj = SimpleNamespace(checks=[line], targets=["local"], multi=False)
+    terse = "\n".join(terminal_summary._checks_block(term, summary_obj, "local"))
+    verbose = "\n".join(terminal_summary._checks_block(term, summary_obj, "local", verbose=True))
+    assert "Response timing limit exceeded:" not in terse and "--verbose" in terse
+    # Each condition on its own bulleted line under its cause, never run into one paragraph.
+    rows = verbose.splitlines()
+    cause = next(i for i, row in enumerate(rows) if row.strip() == "Response timing limit exceeded:")
+    assert rows[cause + 1].strip() == "• Long input / short output · 2 req/s · Constant"
+    assert rows[cause + 1].index("•") == rows[cause].index("R") + 2
+
+
+def test_conditions_grouped_by_traffic():
+    points = [_point(4), {**_point(4), "id": "load_primary_combinations_long_short_concurrent_c4", "shape": "long_short"},
+              {**_point(8), "id": "load_primary_combinations_short_long_concurrent_c8", "shape": "short_long"}]
+    assert load_test._named_conditions(points) == (
+        "4 concurrent: Short input / short output, Long input / short output; 8 concurrent: Short input / long output")

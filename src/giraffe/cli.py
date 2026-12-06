@@ -865,7 +865,7 @@ def _main(argv: list[str] | None = None) -> int:
             if html_path is None and args.run_dir.is_dir():
                 html_path = companion_html(json_path)
             _ci_outputs(report, args, json_path, html_path, directory)
-            _print_result(report, json_path, html_path, {}, directory=directory)
+            _print_result(report, json_path, html_path, {}, directory=directory, verbose=args.verbose)
             if deferred:
                 raise deferred[0]  # exit 4 after every output above was written
             return 0
@@ -1058,8 +1058,7 @@ def _main(argv: list[str] | None = None) -> int:
             config._preflight_context_windows = windows
             plan = request_plan(config, observations=load_observations(runs_root, config), context_windows=windows)
         planning_warnings = plan["warnings"]
-        for warning in planning_warnings:
-            _warn(warning)
+        _announce_plan_warnings(plan, verbose=args.verbose)
         warnings = planning_warnings + warnings
         directory.mkdir(parents=True, exist_ok=True)
         started_at = datetime.now(timezone.utc).isoformat()
@@ -1418,6 +1417,17 @@ def _console():
 
 def _warn(message: str) -> None:
     _console().warn(message)
+
+
+def _announce_plan_warnings(plan: dict, *, verbose: bool) -> None:
+    """Pre-run warnings; each check's timing allowance stays out of the way unless asked for, with one hint per run."""
+    details = {notice["msg"]: notice["details"] for notice in plan.get("time_warnings", []) if notice.get("details")}
+    for warning in plan["warnings"]:
+        _warn(warning)
+        if verbose and warning in details:
+            _console().note(details[warning])
+    if not verbose and any(warning in details for warning in plan["warnings"]):
+        _console().write(["Add --verbose to list each check's timing allowance."])
 
 
 def _say(message: str) -> None:

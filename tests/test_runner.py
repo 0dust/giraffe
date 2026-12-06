@@ -155,7 +155,9 @@ def test_overlap_verdict_explains_plain_reason_and_rerun_settings(monkeypatch, c
         assert check.status == "inconclusive"
         assert "streaming was disabled" in check.summary
         assert "could not be checked under concurrent load" in check.summary
-        assert "OLLAMA_NUM_PARALLEL" in check.summary and "--concurrency 1" in check.summary
+        # Engine not identified: the shared neutral remedy, never a guessed engine setting.
+        assert "parallel request limit of the server" in check.summary and "--concurrency 1" in check.summary
+        assert "OLLAMA_NUM_PARALLEL" not in check.summary and "with streaming on" in check.summary
         assert "sequentially" in check.summary
         assert "--concurrency 2" not in check.summary and "--samples" not in check.summary
 
@@ -184,7 +186,8 @@ def test_serialized_server_overlap_remedy_preserves_sequential_scope(client, mon
         if concurrency > 1:
             assert "could not be checked under concurrent load" in check.summary
             assert "server concurrency is unverified" in check.summary
-            assert "OLLAMA_NUM_PARALLEL" in check.summary
+            assert "parallel request limit of the server" in check.summary and "OLLAMA_NUM_PARALLEL" not in check.summary
+            assert f"to at least {concurrency}" in check.summary
             assert "--concurrency 1" in check.summary and "sequentially" in check.summary
             assert "--concurrency 2" not in check.summary and "--samples" not in check.summary
 
@@ -552,9 +555,18 @@ def test_wrong_answer_summary_has_expected_and_received(monkeypatch, client):
         report = await runner.run_suite(config(checks=["correctness"]))
         check = next(c for c in report.checks if c.id == "correctness")
         assert check.status == "fail"
-        assert "Expected:" in check.summary and 'received: "wrong"' in check.summary
-        assert "correctness 0.0% < allowed 100.0%" in check.summary
-        assert "fix the mismatch" in check.summary
+        # The short verdict keeps the answers in the detail layer.
+        assert '\nExpected: "T8R2"\nReceived: "wrong"' in check.detail  # one fact per detail line
+        assert "Expected:" not in check.summary
+        # Counts read against the limit once, every wrong fixture is listed, not only the first.
+        assert "0 of 3 answers correct (0%; required 100%)" in check.summary
+        assert "Observed: correctness" not in check.summary + check.detail
+        assert check.summary.count(" wrong in 1 of 1") == 3
+        # Requests overlapped, but the same fixtures were also wrong when sent alone: no concurrency remedy.
+        assert check.metrics["evidenced_overlap"] >= 2
+        assert check.metrics["concurrency_role"] == "excluded"
+        assert "also wrong when sent alone, so concurrency is not the cause" in check.detail
+        assert "--concurrency 1" not in check.summary
 
     run_virtual(monkeypatch, scenario())
 
@@ -1209,16 +1221,15 @@ def test_answer_failure_summary_identifies_fixture_and_warmup_failure(client, mo
         )))
         result = check(report, check_id)
         assert result.status == "fail"
-        assert "Answer checks failed" in result.summary
         assert failed_fixture in result.summary
-        assert "warm-up" not in result.summary
         failure = next(f for f in result.metrics["answer_failures"]
                        if f["fixture_id"] == failed_fixture)
-        assert failure["warmup_failed"] == 0
         assert failure["failed"] > 0
-        if check_id == "fairness":
-            assert "rerun after changing the model or its settings" in result.summary
-            assert "address the slowdown" not in result.summary
+        # short.copy.v2 runs only after cancellation, so nothing shows the model alone is at fault;
+        # sustained.copy.v3 is equally wrong in the baseline before any sustained traffic.
+        expected = {"cancellation": "uncontrolled", "recovery": "model"}[check_id]
+        assert result.metrics["answer_verdict"]["kind"] == expected
+        assert ("The model answered wrong" in result.summary) == (expected == "model")
 
     run_virtual(monkeypatch, scenario())
 
@@ -1242,15 +1253,17 @@ def test_answer_failure_details_do_not_hide_timing_failure(client, monkeypatch):
         assert any(record.scenario == "sustained" for record in report.requests)
         result = check(report, "recovery")
         assert result.status == "fail"
-        assert "timing limits exceeded" in result.summary
+        # Timing faults lead; the wrong answers are secondary and the model is not blamed.
+        assert result.summary.startswith("Configured timing limits were exceeded; answers were also wrong:")
         assert "sustained.copy.v3" in result.summary
+        assert result.metrics["answer_verdict"]["kind"] == "mechanism"
 
     run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("fault,message", [
-    ("request", "Request or protocol failures"),
-    ("cap", "Output token caps were also exceeded"),
+    ("request", "Cancellation failed: output-limit requests failed; answers were also wrong:"),
+    ("cap", "Cancellation failed: the server exceeded the requested output cap; answers were also wrong:"),
 ])
 def test_answer_failure_details_preserve_other_cancellation_failures(client, monkeypatch, fault, message):
     async def scenario():
@@ -1271,8 +1284,238 @@ def test_answer_failure_details_preserve_other_cancellation_failures(client, mon
         report = await runner.run_suite(config(checks=["cancellation"]))
         result = check(report, "cancellation")
         assert result.status == "fail"
-        assert message in result.summary
-        assert "short.copy.v2" in result.summary
+        assert result.summary.startswith(message)
+        assert "short.copy.v2" in result.summary and "model" not in result.summary.lower()
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_wrong_answers_only_under_sustained_traffic_read_as_condition_dependent(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def wrong_under_load(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario == "sustained":
+                result.output = "wrong"
+            return result
+
+        monkeypatch.setattr(client, "execute", wrong_under_load)
+        report = await runner.run_suite(config(checks=["recovery"]))
+        result = check(report, "recovery")
+        assert result.status == "fail"
+        # The sustained-traffic fixtures never run without load: the cause is stated as unknown.
+        assert result.metrics["answer_verdict"]["kind"] == "uncontrolled"
+        assert "so the cause (model or sustained traffic) is unknown" in result.summary
+        assert result.summary.startswith("Answers went wrong")
+        assert "sustained traffic" in result.summary.split(".")[0]
+        for blame in ("The model answered wrong", "needs no change", "regardless of"):
+            assert blame not in result.summary
+        assert "Recovery itself worked" in result.detail and "Expected:" in result.detail
+        # The detail layer is one fact per line: Expected and Received each on their own line.
+        lines = result.detail.split("\n")
+        assert any(line.startswith("Expected: ") for line in lines)
+        assert any(line.startswith("Received: ") for line in lines)
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_recovery_verdict_and_detail_describe_answer_length_in_the_same_unit(client, monkeypatch):
+    import re
+
+    async def scenario():
+        original = client.execute
+
+        async def kept_going_under_load(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario == "sustained" and isinstance(spec.expected, str):
+                result.output = spec.expected + " green yellow orange"
+            return result
+
+        monkeypatch.setattr(client, "execute", kept_going_under_load)
+        report = await runner.run_suite(config(checks=["recovery"]))
+        result = check(report, "recovery")
+        verdict = re.search(r"kept going past the expected answer \((\d+) words, expected (\d+)\)", result.summary)
+        detail = re.search(r"Kept going past the expected answer: (\d+) words, expected (\d+) \(\d+ tokens?, "
+                           r"finish reason \w+\)\.", result.detail)
+        assert verdict and detail, (result.summary, result.detail)
+        assert verdict.groups() == detail.groups()
+        assert "characters" not in result.detail
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize(("engine", "expected", "absent"), [
+    ("ollama", "set OLLAMA_NUM_PARALLEL=3 or higher where Ollama runs", "OLLAMA_NUM_PARALLEL=2"),
+    (None, "raise the parallel request limit of the server (or of each replica behind a gateway) to at least 3",
+     "Ollama"),
+])
+def test_missing_concurrent_answers_uses_the_engine_aware_parallel_remedy(engine, expected, absent):
+    from giraffe.models import CheckResult
+
+    settings = config(checks=["correctness"], concurrency=3)
+    result = CheckResult(id="correctness", title="Correctness", target="service", status="inconclusive",
+                         summary="Answers could not be checked under concurrent load.",
+                         metrics={"reason_code": "missing_concurrent_answers", "configured_concurrency": 3})
+    summary = runner._verdict_summary(result, settings, [], "", engine)
+    assert expected in summary and absent not in summary
+    assert "engine's equivalent" not in summary
+    assert "--concurrency 1" in summary
+
+
+def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def wrong_after_cancel(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario == "cancellation_probe" and spec.fixture_id == "short.code.v2":
+                result.output = "Wrong answer"
+            return result
+
+        monkeypatch.setattr(client, "execute", wrong_after_cancel)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
+        assert row["control_scored"] and not row["control_failed"]
+        assert result.metrics["answer_verdict"]["kind"] == "condition"
+        assert result.summary.startswith("Answers went wrong only with cancellation: short.code.v2 wrong in")
+        assert "but were right before it" in result.summary
+        assert "reuses state from cancelled requests" in result.summary
+        assert "model" not in result.summary.lower()
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_recovery_baseline_failure_gets_its_own_next_step(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def failed_baseline(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario == "recovery_baseline":
+                result.status, result.valid = "failed", False
+            return result
+
+        monkeypatch.setattr(client, "execute", failed_baseline)
+        report = await runner.run_suite(config(checks=["recovery"]))
+        result = check(report, "recovery")
+        assert result.status == "fail" and result.metrics["mechanism_cause"] == "baseline_errors"
+        assert result.summary.startswith("Recovery after load failed: light-load baseline requests failed")
+        assert "inspect the light-load baseline requests that failed before any sustained traffic" in result.summary
+        assert "cancel" not in result.summary.lower()
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_recovery_request_errors_lead_over_wrong_answers(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+        calls = 0
+
+        async def failing_and_wrong(self, spec, **kwargs):
+            nonlocal calls
+            result = await original(self, spec, **kwargs)
+            if spec.scenario == "sustained":
+                calls += 1
+                if calls == 1:
+                    result.status, result.valid = "failed", False
+            if spec.fixture_id == "sustained.copy.v3":
+                result.output = "Wrong answer"
+            return result
+
+        monkeypatch.setattr(client, "execute", failing_and_wrong)
+        report = await runner.run_suite(config(checks=["recovery"]))
+        result = check(report, "recovery")
+        assert result.status == "fail"
+        verdict = result.metrics["answer_verdict"]
+        assert verdict["kind"] == "mechanism" and verdict["mechanism"]["cause"] == "sustained_errors"
+        assert result.summary.startswith("Recovery after load failed: sustained traffic had more request errors "
+                                         "than allowed; answers were also wrong: sustained.copy.v3")
+        assert "inspect the requests that failed during sustained traffic" in result.summary
+        assert "The model answered" not in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_fixture_wrong_with_and_without_load_blames_the_model(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def always_wrong_copy(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.fixture_id == "sustained.copy.v3":
+                result.output = "I can't fulfill this request."
+            return result
+
+        monkeypatch.setattr(client, "execute", always_wrong_copy)
+        report = await runner.run_suite(config(checks=["recovery"]))
+        result = check(report, "recovery")
+        row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "sustained.copy.v3")
+        # Wrong at every baseline request before load and every recovery request after it.
+        assert row["control_failed"] == row["control_scored"] > 0
+        assert row["condition_failed"] == row["condition_scored"] > 0
+        assert result.metrics["answer_verdict"]["kind"] == "model"
+        assert result.summary.startswith("The model answered wrong regardless of sustained traffic: "
+                                         "sustained.copy.v3 refused in")
+        assert "check its chat template and system prompt" in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def unproven_stop_and_wrong_copy(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.fixture_id == "limits.stop_control.v1":
+                result.output = "unrelated"
+            if spec.fixture_id == "short.copy.v2":
+                result.output = "Wrong answer"
+            return result
+
+        monkeypatch.setattr(client, "execute", unproven_stop_and_wrong_copy)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        assert result.status == "fail"
+        verdict = result.metrics["answer_verdict"]
+        assert verdict["kind"] == "mechanism" and verdict["mechanism"]["status"] == "inconclusive"
+        assert result.summary.startswith("Cancellation inconclusive: server stop enforcement")
+        assert "answers were also wrong: short.copy.v2" in result.summary
+        assert "honours the stop parameter" in result.summary
+        assert "worked" not in result.summary + result.detail
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def wrong_copy(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.fixture_id == "short.copy.v2":
+                result.output = "Wrong answer"
+            return result
+
+        async def failed_backend(run, target, client, fixtures):
+            run.observations[target.name]["backend_cancellation"] = {
+                "status": "fail", "summary": "A cancelled request kept generating.", "attempted": 1,
+                "planned": 1, "probes": [{"server_stop": {"status": "fail"}}]}
+
+        import giraffe.backend_cancellation
+        monkeypatch.setattr(giraffe.backend_cancellation, "exercise", failed_backend)
+        monkeypatch.setattr(client, "execute", wrong_copy)
+        report = await runner.run_suite(config(
+            checks=["cancellation"], test_options={"cancellation": {"backend_verification": "required"}}))
+        result = check(report, "cancellation")
+        assert result.status == "fail"
+        assert result.metrics["cancellation_results"]["server_stopped"]["status"] == "fail"
+        assert result.metrics["answer_verdict"]["kind"] == "mechanism"
+        assert result.summary.startswith("Backend cancellation or follow-up inference failed; answers were also wrong:")
+        assert "aborts cancelled requests" in result.summary
+        assert "model" not in result.summary.lower()
 
     run_virtual(monkeypatch, scenario())
 

@@ -817,7 +817,7 @@ function issueFields(issue) {
 }
 function renderTimingRisk(warning) {
   const groups=[...(warning.check_time_summaries || []),...(warning.setup_time_summaries || [])];
-  return `<p>${warning.schedule_exceeds_limit?'The configured schedule exceeds the time limit.':'Some checks may not finish within the time limit.'}</p><details class="setup-disclosure timing-warning-details"><summary>Show timing details</summary><p>${escape(warning.msg)}</p>${renderCheckTimeSummaries(groups)}<div class="actions">${settingActions(warning.fields || [])}</div></details>`;
+  return `<p>${warning.schedule_exceeds_limit?'The configured schedule exceeds the time limit.':'Some checks may not finish within the time limit.'}</p><details class="setup-disclosure timing-warning-details"><summary>Show timing details</summary><p>${escape(warning.msg)}</p>${warning.details?.length?`<ul class="timing-warning-reasons">${warning.details.map(line=>`<li>${escape(line)}</li>`).join('')}</ul>`:''}${renderCheckTimeSummaries(groups)}<div class="actions">${settingActions(warning.fields || [])}</div></details>`;
 }
 function settingIssueActions(error,inlineName=null) {
   if(inheritedConcurrencyNotice(error))return concurrencyNoticeActions(error);
@@ -3092,6 +3092,11 @@ function renderDetail() {
     patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">Run ${escape(d.id)}</div><h1>${userStopped(partial)?'Stopped by you':'Run could not finish'}</h1>${userStopped(partial)?renderGuidance(partial,d):`<p>${summary?'Only a summary was saved; request evidence may be unavailable.':'No report was saved. Review the error and settings before trying again.'}</p>`}</div></div>${notice(d.error || 'The runner did not produce a report.','error')}${renderReportToolbar()}${renderPerformance()}<section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${runViewState.reportView.tab==='results'?'':'hidden'}>${summary?`<section class="panel saved-summary"><h2>Saved summary</h2><p>Recorded overall: ${escape(statusLabels[summary.overall] || summary.overall)}${counts?` · ${counted(counts.sent,'request')} sent`:""}</p>${renderRequestCounts(partial,d)}<section id="result-content">${renderChecks(partial)}</section></section>`:'<section class="panel check-verdict-summary"><h2>Checks & evidence</h2><p>No final check verdicts were saved.</p></section>'}${renderTests(records,{conditions:d.live_conditions||[],live:false})}${renderLiveLoadResults(d)}${renderAllRequests(records)}${renderDiagnostics(null,d)}</section><div class="actions">${keepButton()}${summary?resultActions(partial):''}<button class="button" data-action="rerun">Run again</button><a class="button" href="#runs">Back to runs</a></div>`);syncAllRequestsFilter();syncPerformanceSelection();if(hadTestDialog)$(`#tab-${runViewState.reportView.tab}`)?.focus({preventScroll:true});return;
   }
   renderReport();
+  // The tab title carries the run's headline, as the exported report's does.
+  // Same words as the exported page's title: headline · models · Giraffe.
+  const heading=$('#main h1')?.textContent?.trim(),models=[...new Set((d.config?.targets||report.manifest?.config?.targets||[]).map(target=>target.model).filter(Boolean))].join(', ');
+  const label=heading?`${heading}${models?` · ${models}`:''}`:'';
+  if(label&&state.pageLabel!==label){state.pageLabel=label;updateTitle();}
 }
 function newActiveNotice() {
   if(state.active)return `<strong>A run is already active.</strong> <a href="${linkRun(state.active)}">Inspect or stop it</a> before starting another.`;

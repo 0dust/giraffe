@@ -1283,7 +1283,10 @@ async def test_bootstrap_round_trip_keeps_serial_correctness_intent(tmp_path, mo
             assert result['status'] == ('inconclusive' if explicit else 'pass')
             assert detail['report']['overall'] == ('inconclusive' if explicit else 'pass')
             assert result['metrics']['evidenced_overlap'] < 2
-            assert 'server concurrency is unverified' in result['summary'].lower()
+            if explicit:
+                assert 'server concurrency is unverified' in result['summary'].lower()
+            else:
+                assert result['caveat']['label'] == 'Concurrency not tested'
             values = detail['report']['manifest']['config']
 
 

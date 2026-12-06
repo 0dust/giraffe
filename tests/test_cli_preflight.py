@@ -410,9 +410,12 @@ def test_run_surfaces_optional_overall_summary(summary, output_format, tmp_path,
     else:
         lines = [line.strip() for line in output.splitlines()]
         assert lines[0].startswith("BLOCKED  ")  # the blank line after the header is on stderr
-        assert lines[1:4] == ["tiny · http://server", "Requests: not recorded for this report", "Stopped: stopped"]
+        # Under the headline, the run page's line: the stop when nothing else explains the run;
+        # never a repeat of the headline.
+        expected = ["tiny · http://server", "Requests: not recorded for this report"]
+        assert lines[1:4] == ([] if summary else ["Stopped"]) + expected + ([""] if summary else [])
         if summary:
-            assert summary in lines[0] or lines[4] == summary
+            assert summary in lines[0] and output.count(summary) == 1
         assert "RAM" not in output
 
 
