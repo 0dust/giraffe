@@ -2404,14 +2404,26 @@ async function saveExample(event) {
     if(editor.revision!==state.configRevision||editor.route!==state.routeVersion)throw new Error('Configuration changed. Reopen this example before saving.');
     const item=datasetCaseFromValues(editor.item,exampleEditorValues()),cases=clone(datasetCases());
     if(editor.index===null)cases.push(item);else cases[editor.index]=item;
+    if(item.fixture_id!==editor.originalId&&datasetCases().some((other,index)=>index!==editor.index&&other.fixture_id===item.fixture_id))throw new Error(`A question named '${item.fixture_id}' already exists`);
     if(editor.originalId!=null&&editor.originalId!==item.fixture_id)for(const other of cases)if(other.parent===editor.originalId)other.parent=item.fixture_id;
     unlock=lockQuestionForm($('#dataset-example-form'));
     const parent=item.parent!=null?datasetCases().find(other=>other.fixture_id===item.parent):null;
     if(parent){
-      let changes=null;try{changes=await api('/api/questions/changes',{method:'POST',body:JSON.stringify({parent,variant:item})});}catch{}
-      if(state.datasetEditor!==editor)return;
-      if(editor.revision!==state.configRevision||editor.route!==state.routeVersion)throw new Error('Configuration changed. Reopen this example before saving.');
-      if(changes?.identical){datasetError(`No changes from ${item.parent}`);return;}
+      // "No changes" applies when a variant is made or its request content is edited, as in the CLI:
+      // changing only the note or Include in runs of an existing variant always saves.
+      const saved=editor.index===null?null:datasetCases()[editor.index];
+      const changes=async(from)=>{
+        let result=null;try{result=await api('/api/questions/changes',{method:'POST',body:JSON.stringify({parent:from,variant:item})});}catch{}
+        if(state.datasetEditor!==editor)return undefined;
+        if(editor.revision!==state.configRevision||editor.route!==state.routeVersion)throw new Error('Configuration changed. Reopen this example before saving.');
+        if(typeof result?.identical!=='boolean')throw new Error(`Could not check changes from ${item.parent}. Try saving again.`);
+        return result.identical;
+      };
+      const identical=await changes(parent);if(identical===undefined)return;
+      if(identical){
+        const unedited=saved?.parent===item.parent?await changes(saved):false;if(unedited===undefined)return;
+        if(!unedited){datasetError(`No changes from ${item.parent}`);return;}
+      }
     }
     if(await applyDataset({version:1,cases},{guard:()=>state.datasetEditor===editor})){openQuestionManager();toast('Question saved.');}
   }catch(error){if(state.datasetEditor===editor)datasetError(error.message);}finally{unlock();}

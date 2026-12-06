@@ -11,7 +11,7 @@ import copy
 import difflib
 import json
 import os
-import tempfile
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -447,6 +447,7 @@ def write_questions_file(path: Path, document: dict, key: str | None, pack: dict
 
     ``key`` is the key holding the questions (``request_pack`` in a configuration), or None for a request-pack JSON."""
     from .models import RequestPack
+    from .reporting import _atomic_write_chunks
 
     if pack is None:  # Every question removed: the questions list becomes empty, as in the web UI.
         value = {**document, "cases": []} if key is None else {**document, key: None}
@@ -454,14 +455,7 @@ def write_questions_file(path: Path, document: dict, key: str | None, pack: dict
         pack = RequestPack.model_validate(pack).model_dump(mode="json", by_alias=True, exclude_defaults=True)
         value = {**document, **pack} if key is None else {**document, key: pack}
     text = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        mode = path.stat().st_mode & 0o777 if path.exists() else None
-        if mode is not None:
-            os.chmod(temporary, mode)
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
+    # Write through a symlink to its target, and keep the file's permissions, as Paste request does.
+    target = Path(os.path.realpath(path))
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    _atomic_write_chunks(target, (text,), mode=mode)

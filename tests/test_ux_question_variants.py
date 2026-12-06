@@ -123,6 +123,13 @@ while(timers.length)timers.shift()();await until(()=>changesCalls>before);
 assert.equal(document.querySelectorAll('#variant-changes li').length,2);
 assert.equal(document.querySelectorAll('#example-messages .message-change-marker').length,2);
 type(note,'  Ask for brevity  ');toggle.checked=true;
+// Saving cannot skip the change check: while it fails, the save is refused with a clear message.
+const drafts=requests.filter(r=>r.path==='/api/config/draft').length;
+await submit(document.querySelector('#dataset-example-form'));
+const error=document.querySelector('#dataset-error');await until(()=>!error.hidden);
+assert.equal(error.textContent,'Could not check changes from refund. Try saving again.');
+assert.equal(requests.filter(r=>r.path==='/api/config/draft').length,drafts);assert.equal(state.setupWorkspace.view,'question-editor');
+responses['/api/questions/changes']=()=>({identical:false,summary:['message [0] edited'],messages:['edited','added'],removed:[]});
 await submit(document.querySelector('#dataset-example-form'));
 await until(()=>state.setupWorkspace.view==='questions');
 const saved=requests.filter(r=>r.path==='/api/config/draft').at(-1).body.request_pack.cases;
@@ -238,8 +245,10 @@ assert(rows[2].classList.contains('message-changed'));assert(!rows[1].classList.
 
 def test_unchanged_variant_is_refused_with_exact_text_before_saving():
     run(r"""
-responses['/api/questions/changes']=()=>({identical:true,summary:[],messages:['same'],removed:[]});
+// The edit makes refund.v4 match refund: identical to its parent, but changed from its saved content.
+responses['/api/questions/changes']=body=>({identical:body.parent.fixture_id==='refund',summary:[],messages:['same'],removed:[]});
 await press(button('edit-example','refund.v4'));
+type(document.querySelector('[name="message_0_content"]'),'What is the refund policy?');
 let applied=0;const realApply=applyDataset;applyDataset=async(...args)=>{applied++;return realApply(...args);};
 const before=requests.length;
 await submit(document.querySelector('#dataset-example-form'));
@@ -250,6 +259,35 @@ assert(sent.some(r=>r.path==='/api/questions/changes'&&r.body.parent.fixture_id=
 assert(!sent.some(r=>r.path==='/api/config/draft'));assert.equal(applied,0);
 assert.equal(state.setupWorkspace.view,'question-editor');
 assert.equal(document.querySelector('#dataset-example-form button[type="submit"]').disabled,false);
+""")
+
+
+def test_note_and_include_in_runs_save_on_a_variant_that_matches_its_parent():
+    run(r"""
+// Like the CLI's note and include-in-runs: only an edit of the request content is refused as "No changes".
+responses['/api/questions/changes']=body=>({identical:true,summary:[],messages:['same'],removed:[]});
+await press(button('edit-example','refund.v4'));
+type(document.querySelector('[name="example_note"]'),'Same as refund now');
+document.querySelector('[name="example_include_in_runs"]').checked=true;
+const before=requests.length;
+await submit(document.querySelector('#dataset-example-form'));
+await until(()=>state.setupWorkspace.view==='questions');
+const checks=requests.slice(before).filter(r=>r.path==='/api/questions/changes');
+same(checks.map(r=>r.body.parent.fixture_id),['refund','refund.v4']);
+const saved=requests.filter(r=>r.path==='/api/config/draft').at(-1).body.request_pack.cases.find(item=>item.fixture_id==='refund.v4');
+assert.equal(saved.note,'Same as refund now');assert.equal(saved.include_in_runs,true);
+""")
+
+
+def test_saving_under_a_used_name_shows_the_cli_message():
+    run(r"""
+responses['/api/questions/changes']=()=>({identical:false,summary:['message [0] edited'],messages:['edited'],removed:[]});
+await press(button('edit-example','refund.v4'));
+type(document.querySelector('[name="example_id"]'),'refund.v2');
+await submit(document.querySelector('#dataset-example-form'));
+const error=document.querySelector('#dataset-error');await until(()=>!error.hidden);
+assert.equal(error.textContent,"A question named 'refund.v2' already exists");
+assert(!requests.some(r=>r.path==='/api/config/draft'));assert.equal(state.setupWorkspace.view,'question-editor');
 """)
 
 

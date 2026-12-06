@@ -413,9 +413,10 @@ variants are saved exactly as before, so their identity hashes do not change.
   Other changes read `answer check changed` (scorer, expected answer, rubric or
   schema), `output limit changed` (`max_tokens` or `max_completion_tokens`),
   `request settings changed`, `tools changed` and `Load test frequency changed`.
-- **No identical copies.** A new variant, or an edited variant, with the same
-  request content as its parent cannot be saved: `No changes from refund`.
-  Editing the parent or removing a question never fails for this reason.
+- **No identical copies.** Making a variant, or editing a variant's request
+  content, so that it matches its parent is refused: `No changes from refund`.
+  Changing only a variant's note or Include in runs, editing the parent or
+  removing a question never fails for this reason.
   Links cannot loop.
 - **Rename and remove.** Renaming keeps variants linked. Removing a variant
   links its own variants to its parent; removing an original makes its variants
