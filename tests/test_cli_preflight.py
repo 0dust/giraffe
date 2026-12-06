@@ -287,10 +287,8 @@ def test_run_help_has_all_flags_examples_and_exit_codes(capsys):
     app = parser()
     run = app._subparsers._group_actions[0].choices["run"]
     assert all(action.help for action in run._actions)
-    for flag in ["--json", "--structured-output"]:
-        config = configuration(app.parse_args(["run", "--url", "http://server", "--model", "tiny", flag]))
-        assert config.structured_json == (flag == "--structured-output")
-        assert ("json" in config.checks) == (flag == "--structured-output")
+    config = configuration(app.parse_args(["run", "--url", "http://server", "--model", "tiny", "--json"]))
+    assert not config.structured_json and "json" not in config.checks
 
 
 def test_parser_errors_exit_four():

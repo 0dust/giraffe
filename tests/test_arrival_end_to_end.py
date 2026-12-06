@@ -38,7 +38,7 @@ def traffic_config(endpoint, **overrides):
         workload={'combinations':{'selected':['short_short']}}
     values=dict(targets=[{'name':'service','url':endpoint.url,'model':'fake-model'}],checks=checks,concurrency=32,max_requests=100,max_duration_seconds=10,stop_after_errors=100,
         load={'workloads':workload,'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':traffic.arrival=='steady'},'poisson':{'enabled':traffic.arrival=='poisson','seed':traffic.seed},'rates':traffic.rates},
-              'schedule':{'finish_seconds':traffic.drain_timeout_seconds},'request_timeout_seconds':3,
+              'request_timeout_seconds':3,
               'pass_criteria':{'max_first_answer_ms':limits.first_output_ms,'max_completion_ms':limits.latency_ms,'min_valid_responses':limits.min_samples}})
     cfg=configuration(**(values | overrides))
     return short_windows(cfg,traffic.duration_seconds)

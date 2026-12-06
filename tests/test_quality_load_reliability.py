@@ -168,7 +168,7 @@ async def test_serial_wrong_scores_do_not_claim_concurrent_failure(client, monke
     assert result.status == "fail" and "answers correct (0%; required 100%)" in result.summary
     # Never a concurrency claim; overlapping answers only earn a conditional rerun suggestion.
     assert "concurrent correctness" not in result.summary.lower()
-    assert ("--concurrency 1" in result.summary) == (result.metrics["concurrency_role"] == "untested")
+    assert ("--simultaneous-limit 1 --default-concurrency 1" in result.summary) == (result.metrics["concurrency_role"] == "untested")
 
 
 @pytest.mark.parametrize(("level", "expected"), [(1, "One request at a time (repeat)"), (4, "Concurrent requests")])

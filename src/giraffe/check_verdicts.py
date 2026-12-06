@@ -329,7 +329,7 @@ _CAUSE_STEPS = {
         "usage_missing": "enable completion token usage reporting (stream_options.include_usage)",
         "followup_delayed": "check whether the server keeps generating cancelled requests (cancellation support, slot release)",
         "no_baseline_compare": "let both the pre-cancellation baseline and the follow-up request complete",
-        "no_stream": "enable streaming (stream: true, omit --nonstream) so the client can interrupt a request",
+        "no_stream": "enable streaming (stream: true, omit --no-stream) so the client can interrupt a request",
         "backend_failed": "check that the server aborts cancelled requests and releases their capacity",
         "backend_unverified": "enable backend verification for a supported engine, or accept server-side stop as unverified",
         "unscored_answers": "check the unscored answers (truncated or reasoning-only)",
@@ -373,7 +373,7 @@ PARALLEL_REMEDIES = {
     "sglang": "Raise SGLang --max-running-requests to at least {level} and check that KV-cache memory allows {level} running requests, then rerun.",
     "lmdeploy": "Raise LMDeploy --max-batch-size to at least {level}, then rerun.",
 }
-STREAMING_OFF_REMEDY = "Enable streaming (stream: true, omit --nonstream) and rerun."
+STREAMING_OFF_REMEDY = "Enable streaming (stream: true, omit --no-stream) and rerun."
 UNATTRIBUTED = "Giraffe cannot tell whether a gateway or the server limits it"
 
 

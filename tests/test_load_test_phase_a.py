@@ -48,7 +48,7 @@ def values():
                 "concurrent": {"enabled": True, "levels": [1]},
                 "constant": {"enabled": False},
             },
-            "schedule": {"duration_seconds": 1, "finish_seconds": 0.02},
+            "schedule": {"duration_seconds": 1},
             "pass_criteria": {"min_valid_responses": 1, "max_completion_ms": 1000},
         },
     }

@@ -101,37 +101,6 @@ assert.doesNotMatch(renderLoadPlan(config),/12<\/dd>|3m 0s/); // No independent 
 ''')
 
 
-def test_migration_notes_survive_normalization_dismiss_and_start():
-    browser_logic(r'''
-state.jsonDraft=state.jsonBase='synced';state.config=structuredClone(config);config.checks=['access','concurrency'];
-state.setupStep=3;state.routeVersion=2;
-const form={elements:{baseline_id:{value:''},mode:{value:'normal'},restart_target:{value:''}}};nodes['#new-run-form']=form;
-for(const id of ['form-error','start-run','request-plan'])nodes['#'+id]={innerHTML:'',hidden:false};
-readForm=()=>({config:structuredClone(config),mode:'normal'});validateRunForm=()=>true;
-let resultNotes=['Old samples_per_bucket=7 was dropped.'],sent,paths=[];
-api=async(path,options)=>{paths.push(path);if(path==='/api/runs'){sent=JSON.parse(options.body);return {id:'new-run'};}const normalized=JSON.parse(options.body);delete normalized.concurrent_workloads;return {config:normalized,migration_notes:resultNotes,request_plan:{rows:[],errors:[]}};};
-setActive=()=>{};
-await refreshRequestPreview(undefined,{draft:true});
-assert.match(renderLoadEditor(config),/Old samples_per_bucket=7/);
-assert.match(nodes['#request-plan'].innerHTML,/Old samples_per_bucket=7/);
-resultNotes=[];await refreshRequestPreview();await validatedSnapshot();
-assert.equal(state.migrationNotes.length,1);assert(paths.includes('/api/config/draft'));assert(paths.includes('/api/config/preview'));assert(paths.includes('/api/config/validate'));
-await startRun({preventDefault(){},target:form});assert.deepEqual(sent.migration_notes,['Old samples_per_bucket=7 was dropped.']);
-assert.equal(sent.config.migration_notes,undefined);
-// Dismissal hides notes but preserves the accepted metadata across saved drafts.
-saveDraft();state.migrationNotes=[];restoreDraft();assert.equal(state.migrationNotes.length,1);
-await listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action:'dismiss-migration-notes'}}:null}});
-assert.equal(state.migrationNotes.length,1);assert.equal(renderMigrationNotes(),'');
-restoreDraft();assert.equal(state.migrationNotes.length,1);assert.equal(renderMigrationNotes(),'');
-acceptMigrationNotes(['Old samples_per_bucket=7 was dropped.']);assert.equal(state.migrationNotes.length,1);assert.equal(renderMigrationNotes(),'');
-state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,plan:{rows:[],errors:[]}};
-await startRun({preventDefault(){},target:form});assert.deepEqual(sent.migration_notes,['Old samples_per_bucket=7 was dropped.']);
-// Rerunning legacy config recomputes notes rather than carrying saved report metadata forever.
-state.detail={report:{manifest:{config:{...config,concurrent_workloads:{levels:[1,4]}}}},baseline_id:null};
-resultNotes=['Legacy rerun migrated'];await rerun();assert.deepEqual(state.migrationNotes,['Legacy rerun migrated']);assert.equal(state.config.concurrent_workloads,undefined);
-''')
-
-
 async def test_live_finished_conditions_carry_authoritative_point_measurements():
     from tests.test_load_test_phase_a import config, Client
     from giraffe.runner import _Run

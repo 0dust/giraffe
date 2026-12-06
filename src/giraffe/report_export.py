@@ -208,7 +208,7 @@ def _parse(arguments: list[str], mode: str, restart_target: str | None) -> argpa
 def _configured(arguments: list[str], mode: str, restart_target: str | None, *, saved: dict | None = None) -> RunConfig:
     from giraffe.cli_parser import configuration
 
-    # Migration notes are for an interactive run, not for building a command.
+    # Messages are for an interactive run, not for building a command.
     with contextlib.redirect_stderr(io.StringIO()):
         return configuration(_parse(arguments, mode, restart_target), saved=saved)
 

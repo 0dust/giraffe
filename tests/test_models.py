@@ -151,10 +151,9 @@ def test_workload_defaults_and_explicit_selection_preserve_disabled_configuratio
     target = Target(name="local", url="http://localhost", model="example")
     default = RunConfig(targets=[target])
     assert not (set(default.checks) - ((set(CORE_CHECKS) - {"fairness"}) | {"load"}))
-    from giraffe.cli import migrated_configuration
-    implicit = migrated_configuration(dict(targets=[target], sessions={}, tool_calling=True))
+    implicit = RunConfig.model_validate(dict(targets=[target], sessions={}, tool_calling=True))
     assert {"sessions", "tools"} <= set(implicit.checks)
-    explicit = migrated_configuration(dict(targets=[target], checks=["serving"], sessions={}, load_test={},
+    explicit = RunConfig.model_validate(dict(targets=[target], checks=["serving"], sessions={}, load_test={},
                          tool_calling=True))
     assert explicit.checks == ["serving"]
     assert explicit.sessions is not None and explicit.load_test is not None

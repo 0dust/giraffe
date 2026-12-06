@@ -126,13 +126,13 @@ def config(**kwargs):
     return RunConfig(**(values | kwargs))
 
 
-def load_config(*, rate=40, duration=.1, finish=.2, criteria=None, **updates):
+def load_config(*, rate=40, duration=.1, criteria=None, **updates):
     settings = {
         "profile": {size: {"input_tokens": n, "output_tokens": cap} for size, n, cap in
                     [("short", 64, 8), ("medium", 96, 16), ("long", 128, 32)]},
         "workloads": {"combinations": {"selected": ["short_short"]}},
         "patterns": {"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [rate]},
-        "schedule": {"duration_seconds": 1, "finish_seconds": finish},
+        "schedule": {"duration_seconds": 1},
         "pass_criteria": {"max_completion_ms": 1000, "min_valid_responses": 2, **(criteria or {})},
     }
     configured = config(**({"checks": ["load"], "load_test": settings} | updates))
@@ -156,7 +156,7 @@ def test_overlap_verdict_explains_plain_reason_and_rerun_settings(monkeypatch, c
         assert "streaming was disabled" in check.summary
         assert "could not be checked under concurrent load" in check.summary
         # Engine not identified: the shared neutral remedy, never a guessed engine setting.
-        assert "parallel request limit of the server" in check.summary and "--concurrency 1" in check.summary
+        assert "parallel request limit of the server" in check.summary and "--simultaneous-limit 1 --default-concurrency 1" in check.summary
         assert "OLLAMA_NUM_PARALLEL" not in check.summary and "with streaming on" in check.summary
         assert "sequentially" in check.summary
         assert "--concurrency 2" not in check.summary and "--samples" not in check.summary
@@ -188,7 +188,7 @@ def test_serialized_server_overlap_remedy_preserves_sequential_scope(client, mon
             assert "server concurrency is unverified" in check.summary
             assert "parallel request limit of the server" in check.summary and "OLLAMA_NUM_PARALLEL" not in check.summary
             assert f"to at least {concurrency}" in check.summary
-            assert "--concurrency 1" in check.summary and "sequentially" in check.summary
+            assert "--simultaneous-limit 1 --default-concurrency 1" in check.summary and "sequentially" in check.summary
             assert "--concurrency 2" not in check.summary and "--samples" not in check.summary
 
     run_virtual(monkeypatch, scenario())
@@ -569,7 +569,7 @@ def test_wrong_answer_summary_has_expected_and_received(monkeypatch, client):
         assert ("Wrong while requests overlapped and never sent alone: correctness.arithmetic.v1, "
                 "correctness.extraction.v2;") in check.detail
         assert "not the cause" not in check.detail
-        assert "--concurrency 1" in check.summary
+        assert "--simultaneous-limit 1 --default-concurrency 1" in check.summary
 
     run_virtual(monkeypatch, scenario())
 
@@ -1385,7 +1385,7 @@ def test_missing_concurrent_answers_uses_the_engine_aware_parallel_remedy(engine
     summary = runner._verdict_summary(result, settings, [], "", engine)
     assert expected in summary and absent not in summary
     assert "engine's equivalent" not in summary
-    assert "--concurrency 1" in summary
+    assert "--simultaneous-limit 1 --default-concurrency 1" in summary
 
 
 def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(client, monkeypatch):
@@ -2860,7 +2860,7 @@ def test_silence_policy_cancels_capacity_drain_even_after_offer_budget_is_full(m
                 active -= 1
 
         mock_inference_transport(monkeypatch, handler)
-        report = await runner.run_suite(load_config(max_requests=8, rate=500, finish=1,
+        report = await runner.run_suite(load_config(max_requests=8, rate=500,
             request_source="request_pack", request_pack={"version": 1, "cases": [{"fixture_id": "one",
                 "messages": [{"role": "user", "content": "42"}], "scorer": "exact", "expected": "42"}]},
             unresponsive_after_failures=2, unresponsive_for_seconds=.025))
@@ -2936,7 +2936,7 @@ def test_endpoint_health_is_per_target_and_starts_at_first_attempt(monkeypatch):
     ("load_primary_", {"checks": ["load"], "load_test": {
         "workloads": {"combinations": {"selected": ["short_short"]}},
         "patterns": {"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [100]},
-        "schedule": {"duration_seconds": 1, "finish_seconds": 1}}}),
+        "schedule": {"duration_seconds": 1}}}),
 ])
 def test_run_deadline_bounds_each_target_traffic_phase(
     client, monkeypatch, phase, settings, scoring_delay, preparation_delay,
@@ -3241,7 +3241,7 @@ def test_target_outage_cancels_only_its_capacity_requests(monkeypatch, overlap):
 
     async def scenario():
         report = await runner.run_suite(load_config(targets=targets, overlap_models=overlap, stream=False,
-            concurrency=4, max_requests=100, stop_after_errors=100, rate=100, duration=.15, finish=1,
+            concurrency=4, max_requests=100, stop_after_errors=100, rate=100, duration=.15,
             request_source="request_pack", request_pack={"version": 1, "cases": [{"fixture_id": "one",
                 "messages": [{"role": "user", "content": "42"}], "scorer": "exact", "expected": "42"}]},
             unresponsive_after_failures=2, unresponsive_for_seconds=.04))

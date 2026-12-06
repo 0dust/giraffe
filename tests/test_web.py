@@ -1292,13 +1292,13 @@ async def test_bootstrap_round_trip_keeps_serial_correctness_intent(tmp_path, mo
 
 @pytest.mark.parametrize('entry', ['draft', 'launcher'])
 async def test_ui_config_without_parallelism_keeps_correctness_serial(tmp_path, monkeypatch, entry):
-    from giraffe.cli import migrated_configuration
+    from giraffe.models import RunConfig
     from tests.test_check_intent_overlap import StreamEndpoint
 
     StreamEndpoint(monkeypatch, serial=True)
     values = {'targets': [{'name': 'local', 'url': 'http://stream.test/v1', 'model': 'fake-model'}],
               'checks': ['correctness']}
-    defaults = migrated_configuration(values).model_dump(mode='json') if entry == 'launcher' else None
+    defaults = RunConfig.model_validate(values).model_dump(mode='json') if entry == 'launcher' else None
     async with browser(tmp_path, defaults=defaults) as client:
         response = (await client.get('/api/bootstrap') if entry == 'launcher' else
                     await client.post('/api/config/draft', json=values))
