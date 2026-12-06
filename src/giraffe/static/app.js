@@ -168,7 +168,7 @@ async function api(path, options={}) {
   let body;
   try { body = await response.json(); } catch(error) { if(error.name==='AbortError')throw error;throw new Error(`The local server returned an unreadable response (${response.status}).`); }
   if (!response.ok) {
-    if(response.status===404 && (path.startsWith('/api/config/')||path==='/api/datasets/preview'||path==='/api/runs/try-example')){
+    if(response.status===404 && (path.startsWith('/api/config/')||path==='/api/datasets/preview'||path==='/api/questions/paste/preview'||path==='/api/runs/try-example')){
       const error=new Error('The running Giraffe server does not support this configuration operation. Restart giraffe ui from the updated installation, then refresh this page and try again.');
       error.status=response.status;throw error;
     }
@@ -2038,11 +2038,12 @@ function rememberQuestionManagerContext({action=null,fixtureId=null}={}) {
 }
 function questionManagerReturnTarget() {
   const saved=questionManagerContext.returnFocus;
-  return saved&&$$('#question-manager [data-action]').find(button=>button.dataset.action===saved.action&&!button.disabled&&!button.closest('[hidden]')&&
-    (saved.fixtureId?datasetCases()[Number(button.dataset.caseIndex)]?.fixture_id===saved.fixtureId:button.dataset.caseIndex==null)) || $('[name="question_search"]');
+  const found=saved&&$$('#question-manager [data-action]').find(button=>button.dataset.action===saved.action&&!button.disabled&&!button.closest('[hidden]')&&
+    (saved.fixtureId?datasetCases()[Number(button.dataset.caseIndex)]?.fixture_id===saved.fixtureId:button.dataset.caseIndex==null));
+  return (found?.closest('.action-menu')?$('#add-question-button'):found) || $('[name="question_search"]');
 }
 function cleanupQuestionWorkspace({resetContext=false}={}) {
-  state.datasetImportSequence++;state.datasetImport=null;state.datasetEditor=null;state.datasetTry=null;
+  state.datasetImportSequence++;state.datasetImport=null;state.questionPaste=null;state.datasetEditor=null;state.datasetTry=null;
   if(questionDatasetOperation){questionDatasetOperation=null;state.configBusy=false;}
   closeDatasetDialog();
   if(resetContext){questionManagerContext.search='';questionManagerContext.scorer='all';questionManagerContext.scrollY=0;questionManagerContext.returnFocus=null;state.datasetSelection=[];}
@@ -2062,9 +2063,24 @@ function updateQuestionManagerList() {
   if(all)all.indeterminate=rows.some(({item})=>state.datasetSelection.includes(item.fixture_id))&&!all.checked;
   const bulk=$('#question-manager-checks');if(bulk)bulk.innerHTML=renderAnswerChecks(state.config);
 }
+// Add question opens a small popover menu; the browser closes it on outside click and Escape.
+function renderAddQuestionMenu() {
+  return `<div class="action-menu-wrap"><button type="button" class="button primary" id="add-question-button" popovertarget="add-question-options" aria-haspopup="true" aria-expanded="false">Add question <span aria-hidden="true">▾</span></button><div id="add-question-options" class="action-menu" popover="auto" data-menu-for="add-question-button"><button type="button" class="action-menu-item" data-action="add-example">Write question</button><button type="button" class="action-menu-item" data-action="paste-request">Paste request</button></div></div>`;
+}
+function positionActionMenu(menu) {
+  const trigger=document.getElementById(menu.dataset.menuFor);if(!trigger)return;
+  const bounds=trigger.getBoundingClientRect(),gutter=12,width=menu.getBoundingClientRect().width,height=menu.getBoundingClientRect().height;
+  menu.style.left=`${Math.max(gutter,Math.min(bounds.left,document.documentElement.clientWidth-width-gutter))}px`;
+  menu.style.top=`${bounds.bottom+6+height<=window.innerHeight-gutter?bounds.bottom+6:Math.max(gutter,bounds.top-height-6)}px`;
+}
+function handleActionMenuToggle(event) {
+  if(!event.target.matches?.('.action-menu'))return;
+  document.getElementById(event.target.dataset.menuFor)?.setAttribute('aria-expanded',String(event.newState==='open'));
+  if(event.newState==='open')positionActionMenu(event.target);
+}
 function renderQuestionManager() {
   const filters=`<div class="fields question-filters">${field('question_search','Search questions',questionManagerContext.search,{type:'search',help:''})}${selectField('question_scorer_filter','Answer check','<option value="all">All answer checks</option>'+Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${questionManagerContext.scorer===key?'selected':''}>${label}</option>`).join(''),{help:''})}</div>`;
-  renderSetupWorkspace('Manage questions',`<section id="question-manager"><div class="pack-actions actions"><button type="button" class="button primary" data-action="add-example">Add question</button><button type="button" class="button" data-action="import-pack">Import CSV / JSON</button><button type="button" class="text-button" data-action="sample-dataset">Use sample questions</button></div>${filters}<div id="question-manager-checks">${renderAnswerChecks(state.config)}</div><div id="question-manager-list">${questionManagerList()}</div><div id="question-manager-error" class="error-message" role="alert" hidden></div></section>`,{backAction:'setup',backLabel:'Back to test setup'});
+  renderSetupWorkspace('Manage questions',`<section id="question-manager"><div class="pack-actions actions">${renderAddQuestionMenu()}<button type="button" class="button" data-action="import-pack">Import CSV / JSON</button><button type="button" class="text-button" data-action="sample-dataset">Use sample questions</button></div>${filters}<div id="question-manager-checks">${renderAnswerChecks(state.config)}</div><div id="question-manager-list">${questionManagerList()}</div><div id="question-manager-error" class="error-message" role="alert" hidden></div></section>`,{backAction:'setup',backLabel:'Back to test setup'});
 }
 function openBuiltinExamples() {
   try{
@@ -2091,11 +2107,14 @@ function openQuestionImport(action='import-pack') {
 }
 function handleQuestionWorkspaceInput(event) {
   if(event.target.closest?.('#dataset-example-form')){refreshExampleStack(event.target);return false;}
+  if(event.target.closest?.('#paste-request-form')){handlePasteInput(event.target);return true;}
   if(event.target.name!=='question_search')return false;
   questionManagerContext.search=event.target.value;updateQuestionManagerList();return true;
 }
 function handleQuestionWorkspaceChange(event) {
   if(event.target.id==='request-pack-file'){const file=event.target.files[0];event.target.value='';importRequestPack(file);return true;}
+  if(event.target.id==='paste-request-file'){const file=event.target.files[0];event.target.value='';readPasteFile(file);return true;}
+  if(event.target.closest?.('#paste-request-form'))return true;
   if(event.target.name==='question_scorer_filter'){questionManagerContext.scorer=event.target.value;updateQuestionManagerList();return true;}
   if(event.target.matches('[data-dataset-select], #dataset-select-all')){
     const selected=new Set(state.datasetSelection);
@@ -2264,7 +2283,7 @@ function openExampleEditor(index=null) {
     const item=clone(previous || {fixture_id:`example-${suffix}`,messages:[{role:'user',content:''}],scorer:'judge',expected:'',weight:1,options:{},max_tokens:null});
     state.datasetEditor={index,item,expectedFormat:item.scorer==='json'?'json':'text',scorer:item.scorer,revision:state.configRevision,route:state.routeVersion};
     const draft=withEditorOrigins(item),stackOpen=!usesTools(item);rememberToolCallIds(draft.messages);
-    renderSetupWorkspace(previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body"><p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(draft.messages,{open:draft.messages.map(()=>stackOpen)})}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div id="example-tools">${renderOfferedTools(draft.tools)}</div><div class="example-check">${selectField('example_scorer','Answer check',Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${item.scorer===key?'selected':''}>${label}</option>`).join(''),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
+    renderSetupWorkspace(previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body"><p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(draft.messages,{open:draft.messages.map(()=>stackOpen)})}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div id="example-tools">${renderOfferedTools(draft.tools)}</div><div class="example-check">${selectField('example_scorer','Answer check',Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${item.scorer===key?'selected':''}>${label}</option>`).join(''),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_completion_tokens ?? item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
     syncExampleScorer();focusSetupWorkspace('[name="message_0_content"]');
   }catch(error){configError(error);}
 }
@@ -2284,7 +2303,7 @@ function syncExampleScorer(){
   $('#example-expected-hint').textContent=scorer==='json'?'Enter a JSON value. Leave blank to check only the schema. Use null for a null answer. One complete Markdown code fence is accepted; surrounding prose is rejected.':'';
 }
 function lockQuestionForm(form) {
-  const controls=[...(form?.querySelectorAll?.('input,select,textarea,button') || [])].filter(control=>!['cancel-question-edit','cancel-question-import'].includes(control.dataset.action));
+  const controls=[...(form?.querySelectorAll?.('input,select,textarea,button') || [])].filter(control=>!['cancel-question-edit','cancel-question-import','cancel-question-paste'].includes(control.dataset.action));
   const disabled=controls.map(control=>control.disabled);
   for(const control of controls)control.disabled=true;
   return ()=>controls.forEach((control,index)=>{control.disabled=disabled[index];});
@@ -2374,6 +2393,93 @@ function sampleDataset(){
   if(state.setupWorkspace?.view!=='question-import')openQuestionImport('sample-dataset');
   const text=JSON.stringify({version:1,cases:[{fixture_id:'refund-window',messages:[{role:'user',content:'A store allows refunds within 30 days with a receipt. What is its refund policy?'}],scorer:'judge',expected:'Refunds are allowed within 30 days with a receipt.'},{fixture_id:'simple-count',messages:[{role:'user',content:'How many days are in one week? Reply with only the digit, with no words or punctuation.'}],scorer:'exact',expected:'7'}]});
   return importRequestPack({name:'sample-dataset.json',size:text.length,text:async()=>text});
+}
+// Paste request: one chat request body (JSON) or JSONL, previewed by the server, saved all-or-nothing.
+function openQuestionPaste() {
+  try{
+    datasetEditingAllowed();rememberQuestionManagerContext({action:'paste-request'});cleanupQuestionWorkspace();
+    openSetupWorkspace('question-paste',{returnTo:'questions'});
+    state.questionPaste={text:'',names:[],route:state.routeVersion,revision:state.configRevision,sequence:0,preview:null,stale:false,loading:false,error:null};
+    renderQuestionPaste();focusSetupWorkspace('[name="paste_text"]');
+  }catch(error){configError(error);}
+}
+const pasteJSON=value=>escape(typeof value==='string'?value:JSON.stringify(value));
+function pasteList(title,items,detail) {
+  return `<section class="paste-list"><h4>${title}</h4>${items?.length?`<ul>${items.map(item=>`<li><code>${escape(item.field)}</code>${detail(item).filter(part=>part!=null&&part!=='').map(part=>` · ${part}`).join('')}</li>`).join('')}</ul>`:'<p class="hint">None</p>'}</section>`;
+}
+function pasteMessageText(message) {
+  const calls=(message?.tool_calls || []).map(call=>`${call?.function?.name || 'unnamed tool'} (${call?.id || 'no call ID'}) · ${call?.function?.arguments ?? ''}`);
+  return [typeof message?.content==='string'?message.content:'',...calls].filter(Boolean).join('\n\n');
+}
+function renderPastedStack(item) {
+  if(!item)return '';
+  const stack=stackDetails(item);
+  return `<div class="paste-stack">${stack.messages.map((row,index)=>`<details class="stack-message" data-stack-message="${index}"><summary class="stack-row" data-stack-row="${index}">${escape(stackRowText(row,item.messages[index]))}</summary><pre class="stack-message-body">${escape(pasteMessageText(item.messages[index]))}</pre></details>`).join('')}${stack.tools.count?`<p class="hint" data-stack-tools>${escape(stackToolsText(stack.tools))}</p>`:''}</div>`;
+}
+function renderPastedRequest(request,index,draft) {
+  const match=request.match;
+  const matchText=match?`<div class="paste-match" data-paste-match>${escape(match.text)}${match.differences?.length?`<ul>${match.differences.map(item=>`<li><code>${escape(item.field)}</code> · pasted ${pasteJSON(item.pasted)} · sent ${item.sent==null?'nothing':pasteJSON(item.sent)}</li>`).join('')}</ul>`:''}</div>`:'';
+  return `<article class="pack-case paste-request" data-paste-request="${index}">${request.line!=null?`<h3>Line ${number(request.line)}</h3>`:''}${field(`paste_name_${index}`,'Question name',draft.names[index] ?? request.name,{includeLimitHelp:false,help:''})}${renderPastedStack(request.case)}<div class="paste-lists">${pasteList('Kept',request.kept,item=>[escape(item.detail ?? '')])}${pasteList('Ignored',request.ignored,item=>[escape(item.reason ?? '')])}${pasteList('Added by run settings',request.added,item=>[Object.hasOwn(item,'value')?pasteJSON(item.value):'',escape(item.reason ?? '')])}${pasteList('Rejected',request.rejected,item=>[escape(item.reason ?? '')])}</div>${matchText}${(request.warnings || []).map(warning=>notice(warning,'warning')).join('')}<div class="field-label paste-answer-check"><span>Answer check: No answer check</span>${infoHelp(`paste_answer_check_${index}`,'Answer check','Pasted questions start with no answer check. Add one later with Edit. The original reply is not used as the expected answer.')}</div></article>`;
+}
+function pasteCanSave(draft) {
+  const preview=draft?.preview;
+  return Boolean(preview?.can_save&&preview.cases?.length&&!draft.stale&&!draft.loading);
+}
+function renderQuestionPaste() {
+  const draft=state.questionPaste;if(!draft||state.setupWorkspace?.view!=='question-paste')return;
+  const preview=draft.preview,count=preview?.requests?.length || 0;
+  const errors=(preview?.errors || []).map(error=>`<li>${escape(error)}</li>`).join('');
+  const content=`<div class="dialog-body"><input type="file" id="paste-request-file" accept=".json,.jsonl,application/json" hidden>${textField('paste_text','Chat request body · JSON or JSONL',draft.text,{rows:8,help:'Paste the JSON body your program sent to the chat completions endpoint. For several questions, use JSONL: one request per line.'})}<div class="actions"><button type="button" class="button" data-action="choose-paste-file">Choose JSON / JSONL file</button><button type="button" class="button" data-action="preview-paste-request" ${draft.loading?'disabled':''}>Preview</button></div>${draft.loading?'<p role="status">Reading request…</p>':''}${errors?`<div class="notice error"><ul>${errors}</ul></div>`:''}${draft.stale?'<p class="hint">Changed since the preview. Preview again before saving.</p>':''}${preview?.requests?.length?`<div class="paste-requests">${preview.requests.map((request,index)=>renderPastedRequest(request,index,draft)).join('')}</div>`:''}<div id="dataset-error" class="error-message" role="alert" ${draft.error?'':'hidden'}>${escape(draft.error || '')}</div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-paste">Cancel</button><button type="submit" class="button primary" ${pasteCanSave(draft)?'':'disabled'}>${count>1?`Save ${number(count)} questions`:'Save question'}</button></div>`;
+  const form=$('#paste-request-form');
+  if(form?.isConnected){const top=window.scrollY||0,left=window.scrollX||0;patchHTML(form,content);window.scrollTo?.({top,left,behavior:'instant'});}
+  else renderSetupWorkspace('Paste request',`<form id="paste-request-form">${content}</form>`,{backAction:'questions',backLabel:'Back to questions'});
+}
+function markPasteStale(draft) {
+  const wasLoading=draft.loading,becameStale=Boolean(draft.preview)&&!draft.stale;
+  draft.sequence++;draft.loading=false;if(becameStale)draft.stale=true;
+  if(wasLoading||becameStale)renderQuestionPaste();
+}
+async function previewQuestionPaste() {
+  const draft=state.questionPaste;if(!draft||draft.loading)return;
+  const sequence=++draft.sequence;draft.loading=true;draft.error=null;renderQuestionPaste();
+  try{
+    const config=readForm(true).config,names=draft.preview?.requests?.map((_,index)=>draft.names[index]?.trim() || null) || [];
+    const result=await api('/api/questions/paste/preview',{method:'POST',body:JSON.stringify({config,text:draft.text,names})});
+    if(state.questionPaste!==draft||sequence!==draft.sequence||draft.route!==state.routeVersion||draft.revision!==state.configRevision)return;
+    draft.preview=result;draft.stale=false;
+    draft.names=(result.requests || []).map((request,index)=>draft.names[index] ?? request.name);
+  }catch(error){if(state.questionPaste===draft&&sequence===draft.sequence)draft.error=error.message;}
+  finally{if(state.questionPaste===draft&&sequence===draft.sequence){draft.loading=false;renderQuestionPaste();}}
+}
+async function readPasteFile(file) {
+  const draft=state.questionPaste;if(!file||!draft)return;
+  try{
+    if(file.size>state.bootstrap.limits['request_pack.bytes'].maximum)throw new Error(`Request file exceeds ${diskSize(state.bootstrap.limits['request_pack.bytes'].maximum)}.`);
+    const sequence=++draft.sequence,text=await file.text();
+    if(state.questionPaste!==draft||sequence!==draft.sequence)return;
+    draft.text=text;draft.names=[];draft.preview=null;draft.stale=false;draft.error=null;
+    const input=$('#paste-request-form')?.elements.paste_text;if(input)input.value=text;
+    renderQuestionPaste();await previewQuestionPaste();
+  }catch(error){if(state.questionPaste===draft){draft.error=error.message;renderQuestionPaste();}}
+}
+function handlePasteInput(target) {
+  const draft=state.questionPaste;if(!draft)return;
+  if(target.name==='paste_text'){draft.text=target.value;draft.names=[];markPasteStale(draft);return;}
+  const name=/^paste_name_(\d+)$/.exec(target.name || '');
+  if(name){draft.names[Number(name[1])]=target.value;markPasteStale(draft);}
+}
+async function savePastedQuestions(event) {
+  event.preventDefault();const draft=state.questionPaste;
+  if(!pasteCanSave(draft)||state.configBusy)return;
+  let unlock=()=>{};
+  try{
+    if(draft.route!==state.routeVersion||draft.revision!==state.configRevision)throw new Error('Configuration changed. Preview the request again before saving.');
+    const added=clone(draft.preview.cases);
+    unlock=lockQuestionForm($('#paste-request-form'));
+    if(await applyDataset({version:1,cases:[...clone(datasetCases()),...added]},{guard:()=>state.questionPaste===draft})){
+      openQuestionManager();toast(added.length===1?'Question saved.':`${number(added.length)} questions saved.`);
+    }
+  }catch(error){if(state.questionPaste===draft){draft.error=error.message;datasetError(error.message);}}finally{unlock();}
 }
 function openTryExample(index,targetName=null) {
   try{
@@ -2518,9 +2624,9 @@ function renderRequestPreview() {
   const packRevision=saved?.packRevision ?? saved?.revision;
   const packStatus=status==='current'&&packRevision!==state.configRevision?'stale':status;
   const preview=saved?.data;
-  const cases=preview?.cases?.length?preview.cases:(saved?.config?.request_pack?.cases || []).map(item=>({...item,input_chars:questionChars(item),requested:{max_tokens:item.max_tokens,options:item.options},effective:null}));
+  const cases=preview?.cases?.length?preview.cases:(saved?.config?.request_pack?.cases || []).map(item=>({...item,input_chars:questionChars(item),requested:{max_tokens:item.max_completion_tokens ?? item.max_tokens,options:item.options},effective:null}));
   const labels={pending:'Updating preview…',current:'Preview current',stale:'Preview stale · refresh to see the current plan',error:'Preview failed · current plan is unconfirmed'};
-  element.innerHTML=`<details class="request-planning" ${expanded?'open':''}><summary>Dataset request details <span class="dim">· ${labels[packStatus]}</span></summary><div class="pack-preview-heading"><p class="hint" role="status">${labels[packStatus]}</p><button class="text-button" type="button" data-action="preview-pack" ${status==='pending'?'disabled':''}>Refresh preview</button></div>${preview?`<p class="hint">${preview.active?`Consumers: ${preview.consumers.map(escape).join(', ')} · ${number(preview.quiet_requests)} requests sent one at a time`:'Pack inactive. Select correctness or capacity to exercise it.'}</p>${!preview.active?'<button class="text-button" type="button" data-action="select-pack-tests">Choose tests</button>':''}<p class="hint">Pack requests per target: ${number(preview.planned_requests_per_target)} · run request cap: ${number(preview.request_cap)} · target quotas: ${Object.entries(preview.per_target_request_quota || {}).map(([key,value])=>`${escape(key)} ${number(value)}`).join(', ')}</p><p class="hint">${number(preview.unique_effective_requests)} unique effective requests · ${number(preview.repeated_requests_per_target)} repeats per target.</p>${renderJudgingPreview(preview.judging)}${(preview.warnings || []).filter(w=>w!=='AI judging runs after target traffic. Messages, golden answers and generated answers are sent to every configured judge.').map(w=>notice(w,'warning')).join('')}<details class="pack-preview-details"><summary>Effective request settings and stage allocations${packStatus!=='current'?' · previous preview':''}</summary><div class="pack-preview-scroll">${cases.map(item=>{const source=(saved.packConfig || saved.config)?.request_pack?.cases.find(c=>c.fixture_id===item.fixture_id);return `<article class="pack-case"><h3>${escape(item.fixture_id)}</h3><p class="hint">${number(item.input_chars)} input characters · weight ${number(item.weight,4)} · ${escape(item.scorer)}</p><p class="hint">Output cap: requested ${item.requested?.max_tokens==null?'inherited':number(item.requested.max_tokens)} → effective ${item.effective?`${number(item.effective.max_tokens)} tokens · ${item.effective.stream?'streaming':'non-streaming'} · deadline ${elapsed(item.effective.request_timeout_seconds)}`:'inactive; select a consumer to calculate settings'}</p><details><summary>Assertion and request options</summary><pre>${escape(JSON.stringify({expected:source?.expected,rubric:source?.rubric,schema:source?.schema,requested_options:item.requested?.options,effective_options:item.effective?.options},null,2))}</pre></details></article>`;}).join('')}${(preview.stages || []).map(stage=>`<article class="pack-case"><h3>${number(stage.rate_rps,2)} requests/s · ${number(stage.planned)} planned</h3><p class="hint">${Object.entries(stage.counts || {}).map(([key,value])=>`${escape(key)}: ${number(value)}`).join(' · ')}</p></article>`).join('')}</div></details>`:''}</details>${status==='error'?notice(saved.error,'error'):''}`;
+  element.innerHTML=`<details class="request-planning" ${expanded?'open':''}><summary>Dataset request details <span class="dim">· ${labels[packStatus]}</span></summary><div class="pack-preview-heading"><p class="hint" role="status">${labels[packStatus]}</p><button class="text-button" type="button" data-action="preview-pack" ${status==='pending'?'disabled':''}>Refresh preview</button></div>${preview?`<p class="hint">${preview.active?`Consumers: ${preview.consumers.map(escape).join(', ')} · ${number(preview.quiet_requests)} requests sent one at a time`:'Pack inactive. Select correctness or capacity to exercise it.'}</p>${!preview.active?'<button class="text-button" type="button" data-action="select-pack-tests">Choose tests</button>':''}<p class="hint">Pack requests per target: ${number(preview.planned_requests_per_target)} · run request cap: ${number(preview.request_cap)} · target quotas: ${Object.entries(preview.per_target_request_quota || {}).map(([key,value])=>`${escape(key)} ${number(value)}`).join(', ')}</p><p class="hint">${number(preview.unique_effective_requests)} unique effective requests · ${number(preview.repeated_requests_per_target)} repeats per target.</p>${renderJudgingPreview(preview.judging)}${(preview.warnings || []).filter(w=>w!=='AI judging runs after target traffic. Messages, golden answers and generated answers are sent to every configured judge.').map(w=>notice(w,'warning')).join('')}<details class="pack-preview-details"><summary>Effective request settings and stage allocations${packStatus!=='current'?' · previous preview':''}</summary><div class="pack-preview-scroll">${cases.map(item=>{const source=(saved.packConfig || saved.config)?.request_pack?.cases.find(c=>c.fixture_id===item.fixture_id);return `<article class="pack-case"><h3>${escape(item.fixture_id)}</h3><p class="hint">${number(item.input_chars)} input characters · weight ${number(item.weight,4)} · ${escape(item.scorer)}</p><p class="hint">Output cap: requested ${(item.requested?.max_tokens??item.requested?.max_completion_tokens)==null?'inherited':number(item.requested?.max_tokens??item.requested?.max_completion_tokens)} → effective ${item.effective?`${number(item.effective.max_tokens)} tokens · ${item.effective.stream?'streaming':'non-streaming'} · deadline ${elapsed(item.effective.request_timeout_seconds)}`:'inactive; select a consumer to calculate settings'}</p><details><summary>Assertion and request options</summary><pre>${escape(JSON.stringify({expected:source?.expected,rubric:source?.rubric,schema:source?.schema,requested_options:item.requested?.options,effective_options:item.effective?.options},null,2))}</pre></details></article>`;}).join('')}${(preview.stages || []).map(stage=>`<article class="pack-case"><h3>${number(stage.rate_rps,2)} requests/s · ${number(stage.planned)} planned</h3><p class="hint">${Object.entries(stage.counts || {}).map(([key,value])=>`${escape(key)}: ${number(value)}`).join(' · ')}</p></article>`).join('')}</div></details>`:''}</details>${status==='error'?notice(saved.error,'error'):''}`;
 }
 async function refreshRequestPreview(snapshot,{draft=false}={}) {
   assertAppliedConfig();
@@ -3700,7 +3806,11 @@ document.addEventListener('click',async(event)=>{
   if(action==='import-config'){try{assertAppliedConfig();$('#config-file').click();}catch(error){configError(error);}}
   if(action==='import-pack')openQuestionImport();
   if(action==='choose-question-file')$('#request-pack-file')?.click();
-  if(action==='cancel-question-edit'||action==='cancel-question-import')openQuestionManager();
+  if(action==='cancel-question-edit'||action==='cancel-question-import'||action==='cancel-question-paste')openQuestionManager();
+  if(action&&event.target.closest?.('.action-menu'))event.target.closest('.action-menu').hidePopover?.();
+  if(action==='paste-request')openQuestionPaste();
+  if(action==='choose-paste-file')$('#paste-request-file')?.click();
+  if(action==='preview-paste-request')await previewQuestionPaste();
   if(action==='clear-question-selection'){state.datasetSelection=[];updateQuestionManagerList();}
   if(action==='download-dataset-sample')downloadDatasetSample(event.target.closest('[data-format]')?.dataset.format);
   if(action==='remove-pack')changeRequestSource('builtin',{remove:true});
@@ -3722,7 +3832,7 @@ document.addEventListener('click',async(event)=>{
   if(action==='export-config')await exportConfig();
   if(action==='copy-cli')await copyCli();
 });
-document.addEventListener('submit',event=>{if(event.target.id==='cleanup-form')previewCleanup(event);if(event.target.id==='new-run-form')startRun(event);if(event.target.id==='baseline-form')saveBaseline(event);if(event.target.id==='comparison-form')compareSavedRun(event);if(event.target.id==='evaluator-form')saveEvaluator(event);if(event.target.id==='dataset-example-form')saveExample(event);if(event.target.id==='dataset-import-form')useImportedDataset(event);if(event.target.id==='dataset-try-form')tryDatasetExample(event);});
+document.addEventListener('submit',event=>{if(event.target.id==='cleanup-form')previewCleanup(event);if(event.target.id==='new-run-form')startRun(event);if(event.target.id==='baseline-form')saveBaseline(event);if(event.target.id==='comparison-form')compareSavedRun(event);if(event.target.id==='evaluator-form')saveEvaluator(event);if(event.target.id==='dataset-example-form')saveExample(event);if(event.target.id==='dataset-import-form')useImportedDataset(event);if(event.target.id==='paste-request-form')savePastedQuestions(event);if(event.target.id==='dataset-try-form')tryDatasetExample(event);});
 document.addEventListener('input',event=>{
   if(handleQuestionWorkspaceInput(event))return;
   if(event.target.closest?.('#setup-workspace'))return;
@@ -3817,11 +3927,11 @@ document.addEventListener('keydown',event=>{
   const configTab=event.target.closest('[data-config-tab]');if(configTab&&['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();switchConfigView(event.key==='Home'?'form':event.key==='End'?'json':state.configView==='form'?'json':'form');return;}});
 document.addEventListener('toggle',event=>{
   if(event.target.matches('.all-requests'))cancelLandings(event.target);
-  handleToggle(event);
+  handleToggle(event);handleActionMenuToggle(event);
   if(event.target.matches('.judge-configuration'))state.judgeEditorOpen=event.target.open;
 },true);
 window.addEventListener('resize',handleResize);
-document.addEventListener('scroll',handleScroll,true);
+document.addEventListener('scroll',event=>{handleScroll(event);for(const menu of $$('.action-menu:popover-open'))menu.hidePopover();},true);
 document.addEventListener('close',handleDialogClose,true);
 document.addEventListener('cancel',event=>{if(handleDialogCancel(event))return;if(event.target.id==='storage-dialog')state.cleanup=null;if(event.target.id==='dataset-dialog')closeDatasetDialog();},true);
 document.addEventListener('focusout',handleFocusOut);
