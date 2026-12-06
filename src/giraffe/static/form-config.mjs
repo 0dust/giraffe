@@ -488,13 +488,146 @@ export function configureSessions(source, values, defaults, {allowInvalid=false}
   return config;
 }
 
+// Saved-question messages: types, sizes and stack details. The size formula matches
+// giraffe.question_stack (Python): code points of content plus compact JSON of tool calls.
+export const MESSAGE_TYPE_LABELS = {system:'System', user:'User', assistant:'Assistant', assistant_tool_call:'Assistant tool call', tool:'Tool result'};
+export const EDITOR_ORIGIN = Symbol('editor origin');
+const STACK_OPENING = 60;
+const codePoints = value => Array.from(value).length;
+export function messageType(message) {
+  return message?.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length ? 'assistant_tool_call' : message?.role;
+}
+export function messageChars(message) {
+  const content = typeof message?.content === 'string' ? codePoints(message.content) : 0;
+  return content + (message?.tool_calls?.length ? codePoints(JSON.stringify(message.tool_calls)) : 0);
+}
+export function toolsChars(tools) {
+  return tools?.length ? codePoints(JSON.stringify(tools)) : 0;
+}
+export function questionChars(item) {
+  return (item?.messages || []).reduce((total, message) => total + messageChars(message), 0) + toolsChars(item?.tools);
+}
+export function usesTools(item) {
+  return Boolean(item?.tools?.length) || (item?.messages || []).some(message => message?.role === 'tool' || message?.tool_calls?.length);
+}
+export function stackDetails(item) {
+  const calls = new Map();
+  const messages = (item?.messages || []).map((message, index) => {
+    const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+    for (const call of toolCalls) if (call?.id != null) calls.set(call.id, call?.function?.name ?? null);
+    const answers = message?.role === 'tool' ? (message.tool_call_id ?? null) : null;
+    return {
+      index, role: message?.role, label: MESSAGE_TYPE_LABELS[messageType(message)] || String(message?.role ?? ''),
+      chars: messageChars(message),
+      opening: typeof message?.content === 'string' ? Array.from(message.content).slice(0, STACK_OPENING).join('') : '',
+      tool_names: toolCalls.map(call => call?.function?.name ?? ''),
+      answers_call: answers, answers_tool: answers == null ? null : calls.get(answers) ?? null,
+    };
+  });
+  const tools = Array.isArray(item?.tools) ? item.tools : [];
+  return {
+    fixture_id: item?.fixture_id ?? null, messages,
+    tools: {count: tools.length, chars: toolsChars(tools), names: tools.map(tool => tool?.function?.name ?? '')},
+    uses_tools: usesTools(item),
+  };
+}
+const quoted = (text, chars) => {
+  const shown = text.replace(/\s*[\r\n]+\s*/g, ' ');
+  return text ? `"${shown}${chars > codePoints(text) ? '…' : ''}"` : '';
+};
+// One stack row as text, e.g. `[3] Tool result · 412 chars · answers call_1 (get_order) · "{…"`.
+export function stackRowText(row, message) {
+  const contentChars = typeof message?.content === 'string' ? codePoints(message.content) : 0;
+  const parts = [`[${row.index}] ${row.label}`, `${row.chars.toLocaleString('en-US')} chars`];
+  const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+  if (calls.length) parts.push(calls.map(call => `${call?.function?.name || 'unnamed tool'} (${call?.id || 'no call ID'})`).join(', '));
+  if (row.role === 'tool') parts.push(`answers ${row.answers_call || 'no call'}${row.answers_tool ? ` (${row.answers_tool})` : ''}`);
+  const opening = quoted(row.opening, contentChars);
+  if (opening) parts.push(opening);
+  return parts.join(' · ');
+}
+export function stackToolsText(tools) {
+  return `Tools · ${tools.count.toLocaleString('en-US')} ${tools.count === 1 ? 'tool' : 'tools'} · ${tools.chars.toLocaleString('en-US')} chars${tools.names.length ? ' · ' + tools.names.join(', ') : ''}`;
+}
+// One-line excerpt of a saved message for lists: its text, or the tool calls it made.
+export function messageExcerpt(message) {
+  if (typeof message?.content === 'string' && message.content) return message.content;
+  return message?.tool_calls?.length ? message.tool_calls.map(call => call?.function?.name || 'tool call').join(', ') : '';
+}
+
+const fieldValue = (values, name) => { const value = values.get(name); return value == null ? '' : String(value); };
+const originIndex = (values, name) => { const value = values.get(name); return value == null || value === '' ? null : Number(value); };
+// Browsers normalize textarea line breaks and drop one leading newline; both still count as unchanged.
+const sameText = (raw, original) => typeof original === 'string' && [original, original.replace(/\r\n?/g, '\n')].some(text => raw === text || raw === text.replace(/^\n/, ''));
+
+// Rebuild saved messages from the question editor. `previous` is the question as loaded;
+// unchanged tool-call inputs keep their original arguments string byte for byte.
+export function messagesFromValues(previous, values, {strict = true, keepOrigins = false} = {}) {
+  const sources = previous?.messages || [];
+  return Array.from({length: Number(values.get('message_count'))}, (_, index) => {
+    const key = `message_${index}`, type = values.get(`${key}_role`), text = fieldValue(values, `${key}_content`);
+    const at = originIndex(values, `${key}_origin`), origin = at == null ? undefined : sources[at];
+    let message;
+    if (type === 'assistant_tool_call') {
+      message = {role: 'assistant'};
+      if (text) message.content = text;
+      else if (messageType(origin) !== 'assistant_tool_call') message.content = null;
+      else if (Object.hasOwn(origin, 'content')) message.content = origin.content === null || origin.content === '' ? origin.content : null;
+      message.tool_calls = Array.from({length: Number(values.get(`${key}_call_count`) || 0)}, (_, call) => {
+        const name = `${key}_call_${call}`, callAt = originIndex(values, `${name}_origin`);
+        const source = callAt == null ? undefined : origin?.tool_calls?.[callAt];
+        const raw = fieldValue(values, `${name}_arguments`);
+        const args = source && sameText(raw, source.function?.arguments) ? source.function.arguments : raw;
+        if (strict && args === raw) {
+          try { JSON.parse(raw); }
+          catch { throw new Error(`Message [${index}]: inputs for tool call ${fieldValue(values, `${name}_id`) || call + 1} must be valid JSON. Use {} for no inputs.`); }
+        }
+        const result = {...structuredClone(source || {}), id: fieldValue(values, `${name}_id`).trim(), type: source?.type ?? 'function',
+          function: {...structuredClone(source?.function || {}), name: fieldValue(values, `${name}_name`).trim(), arguments: args}};
+        if (keepOrigins) result[EDITOR_ORIGIN] = callAt;
+        return result;
+      });
+    } else if (type === 'tool') {
+      message = {role: 'tool', content: text, tool_call_id: fieldValue(values, `${key}_tool_call_id`)};
+    } else {
+      message = {role: type, content: text};
+    }
+    if (keepOrigins) message[EDITOR_ORIGIN] = at;
+    return message;
+  });
+}
+
+// Rebuild offered tools (OpenAI shape) from the question editor; unchanged schemas keep their stored value.
+export function toolsFromValues(previous, values, {strict = true, keepOrigins = false} = {}) {
+  const sources = previous?.tools || [];
+  return Array.from({length: Number(values.get('offered_tool_count') || 0)}, (_, index) => {
+    const key = `offered_tool_${index}`, at = originIndex(values, `${key}_origin`), source = at == null ? undefined : sources[at];
+    const name = fieldValue(values, `${key}_name`).trim(), description = fieldValue(values, `${key}_description`);
+    const raw = fieldValue(values, `${key}_parameters`), stored = source?.function?.parameters;
+    const fn = {...structuredClone(source?.function || {}), name};
+    if (description === '' && fn.description !== '') delete fn.description;
+    else fn.description = description;
+    if (!raw.trim()) delete fn.parameters;
+    else if (!(stored !== undefined && sameText(raw, JSON.stringify(stored, null, 2)))) {
+      try { fn.parameters = JSON.parse(raw); }
+      catch {
+        if (strict) throw new Error(`Tool ${name || index + 1}: inputs must be a JSON schema object, such as {"type": "object", "properties": {}}.`);
+      }
+    }
+    const tool = {...structuredClone(source || {}), type: source?.type ?? 'function', function: fn};
+    if (keepOrigins) tool[EDITOR_ORIGIN] = at;
+    return tool;
+  });
+}
+
 export function datasetCaseFromValues(previous, values) {
   const item = structuredClone(previous || {});
   item.fixture_id = String(values.get('example_id') || '').trim();
-  item.messages = Array.from({length:Number(values.get('message_count'))}, (_, index) => ({
-    role: values.get(`message_${index}_role`),
-    content: String(values.get(`message_${index}_content`) || ''),
-  }));
+  item.messages = messagesFromValues(previous, values);
+  if (values.get('offered_tool_count') != null) {
+    const tools = toolsFromValues(previous, values);
+    if (tools.length) item.tools = tools; else delete item.tools;
+  }
   item.scorer = values.get('example_scorer');
   const expected = String(values.get('example_expected') || '');
   delete item.expected;delete item.rubric;delete item.schema;

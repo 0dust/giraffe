@@ -1,0 +1,212 @@
+"""Saved questions with tool messages: editor, stack details, question list and results."""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from giraffe.models import RunConfig
+from tests.test_ui_question_navigation import navigation_browser
+from tests.test_ux_catalogue import browser_logic
+from tests.test_ux_results import run_render_checks
+
+pytestmark = pytest.mark.realtime(reason="runs the UI harness in a Node subprocess")
+STATIC = Path(__file__).parents[1] / "src/giraffe/static"
+ARGUMENTS = '{"order_id": "A1",  "note": "café 📦"}'
+TOOL_QUESTION = {
+    "fixture_id": "refund",
+    "messages": [
+        {"role": "system", "content": "You are a support agent for 🛍️ Shop. Réponds brièvement."},
+        {"role": "user", "content": "Where is my refund for order A1? 👩‍👩‍👧"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_order", "arguments": ARGUMENTS}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"order_id":"A1","status":"refunded"}'},
+        {"role": "user", "content": "Summarise it for me."},
+    ],
+    "tools": [{"type": "function", "function": {
+        "name": "get_order", "description": "Look up an order",
+        "parameters": {"type": "object", "properties": {"order_id": {"type": "string"},
+                                                        "access_token": {"type": "string"}}},
+    }}],
+    "scorer": "contains", "expected": "refunded", "weight": 1,
+}
+PLAIN_QUESTION = {"fixture_id": "plain", "messages": [{"role": "user", "content": "Capital of France?"}],
+                  "scorer": "exact", "expected": "Paris", "weight": 1}
+
+
+def compact_len(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def tool_config():
+    return RunConfig(
+        targets=[{"name": "local", "url": "http://localhost/v1", "model": "test"}],
+        checks=["correctness"], request_source="request_pack",
+        request_pack={"version": 1, "cases": [json.loads(json.dumps(TOOL_QUESTION)), PLAIN_QUESTION]},
+    )
+
+
+def stack_from_js(case):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is needed to compute stack details")
+    script = ("const m=await import(" + json.dumps((STATIC / "form-config.mjs").as_uri()) + ");"
+              "console.log(JSON.stringify(m.stackDetails(" + json.dumps(case) + ")));")
+    result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_stack_details_match_the_cli_formula_and_python_helper():
+    js = stack_from_js(TOOL_QUESTION)
+    expected = [len(message.get("content") or "") + (compact_len(message["tool_calls"]) if message.get("tool_calls") else 0)
+                for message in TOOL_QUESTION["messages"]]
+    assert [row["chars"] for row in js["messages"]] == expected
+    # Code points, not UTF-16 units or bytes: the family emoji is 5 code points.
+    assert js["messages"][1]["chars"] == len("Where is my refund for order A1? 👩‍👩‍👧") == 38
+    assert js["tools"] == {"count": 1, "chars": compact_len(TOOL_QUESTION["tools"]), "names": ["get_order"]}
+    assert [row["label"] for row in js["messages"]] == ["System", "User", "Assistant tool call", "Tool result", "User"]
+    assert js["messages"][2]["tool_names"] == ["get_order"]
+    assert (js["messages"][3]["answers_call"], js["messages"][3]["answers_tool"]) == ("call_1", "get_order")
+    assert js["uses_tools"] is True and js["fixture_id"] == "refund"
+    assert stack_from_js(PLAIN_QUESTION)["uses_tools"] is False
+
+    question_stack = pytest.importorskip("giraffe.question_stack")
+    from giraffe.models import RequestPackCase
+    python = question_stack.stack_details(RequestPackCase.model_validate(TOOL_QUESTION))
+    assert js == json.loads(json.dumps(python))
+    assert question_stack.message_chars(TOOL_QUESTION["messages"][2]) == js["messages"][2]["chars"]
+    assert question_stack.tools_chars(TOOL_QUESTION["tools"]) == js["tools"]["chars"]
+
+
+def test_editor_shows_stack_rows_and_saves_a_tool_question_unchanged():
+    result = navigation_browser(r"""
+renderNew();await click('manage-questions');
+const row=document.querySelector('.question-table tbody tr');
+assert.match(row.textContent,/5 messages · uses tools/);
+assert.doesNotMatch(row.textContent,/null|undefined/);
+await click('edit-example');
+const form=document.querySelector('#dataset-example-form');
+const rows=form.querySelectorAll('.stack-row').map(node=>node.textContent);
+const tools=form.querySelector('[data-stack-tools]').textContent;
+const closed=form.querySelectorAll('.stack-message').every(node=>!node.open);
+assert.equal(form.elements.message_2_call_0_arguments.value,ARGS);
+assert.equal(form.elements.message_3_tool_call_id.value,'call_1');
+const before=JSON.stringify(state.config.request_pack.cases[0]);
+await submit(form);await until(()=>state.setupWorkspace?.view==='questions');
+const sent=requests.at(-1).body.request_pack.cases[0];
+console.log(JSON.stringify({rows,tools,closed,before,after:JSON.stringify(state.config.request_pack.cases[0]),sent}));
+""".replace("ARGS", json.dumps(ARGUMENTS)), tool_config())
+    messages = TOOL_QUESTION["messages"]
+    quoted = lambda text: f'"{text[:60]}{"…" if len(text) > 60 else ""}"'  # noqa: E731
+    assert result["rows"] == [
+        f'[0] System · {len(messages[0]["content"])} chars · {quoted(messages[0]["content"])}',
+        '[1] User · 38 chars · "Where is my refund for order A1? 👩‍👩‍👧"',
+        f'[2] Assistant tool call · {compact_len(messages[2]["tool_calls"])} chars · get_order (call_1)',
+        '[3] Tool result · 37 chars · answers call_1 (get_order) · "{"order_id":"A1","status":"refunded"}"',
+        '[4] User · 20 chars · "Summarise it for me."',
+    ]
+    assert result["tools"] == f"Tools · 1 tool · {compact_len(TOOL_QUESTION['tools'])} chars · get_order"
+    assert result["closed"], "Tool stacks open as a compact list; clicking a row shows the full message"
+    before, after, sent = (json.loads(result[key]) if isinstance(result[key], str) else result[key]
+                           for key in ("before", "after", "sent"))
+    for saved in (after, sent):
+        assert json.dumps(saved["messages"]) == json.dumps(before["messages"])
+        assert json.dumps(saved["tools"]) == json.dumps(before["tools"])
+    assert sent["messages"][2]["content"] is None
+    assert sent["messages"][2]["tool_calls"][0]["function"]["arguments"] == ARGUMENTS
+
+
+def test_editor_builds_tool_call_result_and_tools_and_sizes_follow_typing():
+    result = navigation_browser(r"""
+renderNew();await click('manage-questions');
+const edit=document.querySelectorAll('[data-action="edit-example"]').find(node=>datasetCases()[Number(node.dataset.caseIndex)].fixture_id==='plain');
+await listeners.click({target:edit,preventDefault(){}});
+let form=document.querySelector('#dataset-example-form');
+assert(form.querySelector('.stack-message').open,'Questions without tools keep their fields open');
+assert.equal(form.querySelector('.stack-row').textContent,'[0] User · 18 chars · "Capital of France?"');
+type(form.elements.message_0_content,'Où est 📦?');
+assert.equal(form.querySelector('.stack-row').textContent,'[0] User · 9 chars · "Où est 📦?"');
+await click('add-message');form=document.querySelector('#dataset-example-form');
+change(form.elements.message_1_role,'assistant_tool_call');form=document.querySelector('#dataset-example-form');
+assert.equal(form.elements.message_1_call_0_id.value,'call_1');
+type(form.elements.message_1_call_0_name,'track');type(form.elements.message_1_call_0_arguments,'{"id": 7}');
+await click('add-message');form=document.querySelector('#dataset-example-form');
+change(form.elements.message_2_role,'tool');form=document.querySelector('#dataset-example-form');
+const picker=form.elements.message_2_tool_call_id;
+assert.equal(picker.value,'call_1');assert.match(picker.textContent,/call_1 · track/);
+type(form.elements.message_2_content,'shipped');
+type(form.elements.message_1_call_0_id,'call_x');
+assert.equal(form.elements.message_2_tool_call_id.value,'call_x','Renaming a call keeps its result linked');
+await click('add-message');form=document.querySelector('#dataset-example-form');type(form.elements.message_3_content,'Thanks');
+await click('add-offered-tool');form=document.querySelector('#dataset-example-form');
+type(form.elements.offered_tool_0_name,'track');type(form.elements.offered_tool_0_parameters,'{"type":"object"}');
+const rows=form.querySelectorAll('.stack-row').map(node=>node.textContent),tools=form.querySelector('[data-stack-tools]').textContent;
+type(form.elements.message_1_call_0_arguments,'{not json');
+await submit(form);
+const error=document.querySelector('#dataset-error').textContent,sentBefore=requests.length;
+type(form.elements.message_1_call_0_arguments,'{"id": 7}');
+await submit(form);await until(()=>state.setupWorkspace?.view==='questions');
+const saved=state.config.request_pack.cases.find(item=>item.fixture_id==='plain');
+console.log(JSON.stringify({rows,tools,error,sentBefore,saved}));
+""", tool_config())
+    call = [{"id": "call_x", "type": "function", "function": {"name": "track", "arguments": '{"id": 7}'}}]
+    assert result["rows"][1] == f'[1] Assistant tool call · {compact_len(call)} chars · track (call_x)'
+    assert result["rows"][2] == '[2] Tool result · 7 chars · answers call_x (track) · "shipped"'
+    tools = [{"type": "function", "function": {"name": "track", "parameters": {"type": "object"}}}]
+    assert result["tools"] == f"Tools · 1 tool · {compact_len(tools)} chars · track"
+    assert result["error"] == "Message [1]: inputs for tool call call_x must be valid JSON. Use {} for no inputs."
+    saved = result["saved"]
+    assert saved["messages"] == [
+        {"role": "user", "content": "Où est 📦?"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_x", "type": "function", "function": {"name": "track", "arguments": '{"id": 7}'}}]},
+        {"role": "tool", "content": "shipped", "tool_call_id": "call_x"},
+        {"role": "user", "content": "Thanks"},
+    ]
+    assert saved["tools"] == [{"type": "function", "function": {"name": "track", "parameters": {"type": "object"}}}]
+
+
+def test_plain_question_save_keeps_its_exact_shape_without_tools_key():
+    browser_logic(r"""
+const previous={fixture_id:'plain',messages:[{role:'user',content:'Hi'}],scorer:'exact',expected:'Hello',weight:1,options:{},max_tokens:null};
+const values=new FormData();
+for(const [key,value] of Object.entries({example_id:'plain',message_count:'1',message_0_origin:'0',message_0_role:'user',message_0_content:'Hi',offered_tool_count:'0',example_scorer:'exact',example_expected:'Hello',example_weight:'1',example_max_tokens:'',example_options:'{}'}))values.set(key,value);
+const item=datasetCaseFromValues(previous,values);
+assert.deepEqual(item.messages,[{role:'user',content:'Hi'}]);assert(!Object.hasOwn(item,'tools'));
+const withTools={...previous,tools:[{type:'function',function:{name:'a'}}]};
+assert(!Object.hasOwn(datasetCaseFromValues(withTools,values),'tools'),'Removing every tool drops the tools list');
+assert.equal(questionChars({messages:[{role:'assistant',content:null,tool_calls:[{id:'c',type:'function',function:{name:'n',arguments:'{}'}}]}]}),
+  Array.from(JSON.stringify([{id:'c',type:'function',function:{name:'n',arguments:'{}'}}])).length);
+assert.equal(questionChars({messages:[{role:'user',content:'👩‍👩‍👧'}]}),5);
+""")
+
+
+def test_tool_call_reply_rejection_and_pack_errors_render_in_results():
+    run_render_checks(r"""
+const call={id:'call_9',type:'function',function:{name:'get_order',arguments:'{"order_id":"A1"}'}};
+const scored={id:'scored',target:'local',check_ids:['correctness'],status:'completed',valid:true,score:false,elapsed_ms:30,output:'',tool_calls:[call],evaluation:{scorer:'contains',expected:'refunded',expected_provided:true}};
+const unscored={...scored,id:'unscored',score:null,evaluation:{scorer:'none'}};
+const rejected={id:'rejected',target:'local',check_ids:['correctness'],status:'failed',valid:false,score:null,elapsed_ms:4,output_chars:0,error:'Server rejected the request: HTTP 500: tools param requires --jinja flag'};
+const value=report([check('correctness','fail',{evidence_ids:['scored','unscored','rejected'],metrics:{correct:0,scored:1,request_pack:{cases:[{case_id:'refund',quiet:{status:'fail',correct:0,scored:1,valid:1,errors:2},loaded:{status:'fail',attempted:3,completed:1,correct:0,scored:1,errors:1}},{case_id:'plain',quiet:{status:'pass',correct:1,scored:1,valid:1,errors:0}}]}}})],{overall:'fail',requests:[scored,unscored,rejected]});
+detail(value);
+const difference=requestAnswerDifference(scored);
+assert.match(difference,/Answered with a tool call/);assert.match(difference,/get_order\(\{&quot;order_id&quot;:&quot;A1&quot;\}\)/);
+assert.equal(responseSavingNote(rejected,value),'Server rejected the request: HTTP 500: tools param requires --jinja flag');
+assert.doesNotMatch(responseSavingNote(rejected,value),/No response received/);
+const html=renderCheck(value.checks[0],value);
+assert.match(html,/<small>Server rejected the request: HTTP 500: tools param requires --jinja flag<\/small>/);
+assert.match(html,/Unscored<\/span><small>Answered with a tool call<\/small>/);
+assert.doesNotMatch(html,/tools caused|because of tools/i);
+const pack=renderPackResults(value.checks[0].metrics.request_pack);
+assert.match(pack,/0 \/ 1 scored · 2 errors · 1 valid/);assert.match(pack,/0 \/ 1 scored · 1 error · 1 valid/);
+assert.match(pack,/1 \/ 1 scored · 1 valid/);
+const evidence=renderEvaluationEvidence({evaluation:{scorer:'contains',expected:'x',expected_provided:true,messages:[{role:'user',content:'Hi'},{role:'assistant',content:null,tool_calls:[call]},{role:'tool',tool_call_id:'call_9',content:'done'}]}},value);
+assert.match(evidence,/<h4>user<\/h4><div class="body-output"><pre>Hi<\/pre><\/div>/);
+assert.match(evidence,/<h4>assistant · tool call<\/h4><div class="body-output"><pre>get_order/);
+assert.match(evidence,/<h4>tool · answers call_9<\/h4><div class="body-output"><pre>done<\/pre>/);
+assert.doesNotMatch(evidence,/null/);
+""")

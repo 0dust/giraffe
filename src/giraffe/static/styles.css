@@ -329,10 +329,10 @@ details > summary::-webkit-details-marker { display: none; }
 .timeout-warning-more > summary, .setup-disclosure > summary, .check-advanced > summary, .configuration-tools > summary, .check-observations > summary, .comparison-support > summary, .request-timing > summary, .request-reasoning > summary, .request-planning > summary, .workload-breakdown > summary, .checks-not-run > summary, .baseline-identifier > summary, .judge-configuration > summary, .judge-limits > summary, .dataset-advanced > summary, .example-advanced > summary, .pack-preview-details > summary, details.judge-disclosure > summary, .checks-disclosure > summary, #dataset-dialog details > summary, .request-comparison details > summary, .shared-run-settings details > summary {
   display: flex; align-items: center; gap: 8px; min-height: 34px; font-size: 13px; font-weight: 500; color: var(--text-2);
 }
-:is(.timeout-warning-more, .setup-disclosure, .check-advanced, .configuration-tools, .check-observations, .comparison-support, .request-timing, .request-reasoning, .request-planning, .workload-breakdown, .checks-not-run, .baseline-identifier, .judge-configuration, .judge-limits, .dataset-advanced, .example-advanced, .pack-preview-details, .judge-disclosure, .checks-disclosure) > summary::before {
+:is(.timeout-warning-more, .setup-disclosure, .check-advanced, .configuration-tools, .check-observations, .comparison-support, .request-timing, .request-reasoning, .request-planning, .workload-breakdown, .checks-not-run, .baseline-identifier, .judge-configuration, .judge-limits, .dataset-advanced, .example-advanced, .pack-preview-details, .judge-disclosure, .checks-disclosure, .example-tools) > summary::before {
   content: ''; width: 7px; height: 7px; border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor; transform: rotate(-45deg); transition: transform .2s var(--ease); margin: 0 3px 0 1px; flex-shrink: 0; opacity: .7;
 }
-:is(.timeout-warning-more, .setup-disclosure, .check-advanced, .configuration-tools, .check-observations, .comparison-support, .request-timing, .request-reasoning, .request-planning, .workload-breakdown, .checks-not-run, .baseline-identifier, .judge-configuration, .judge-limits, .dataset-advanced, .example-advanced, .pack-preview-details, .judge-disclosure, .checks-disclosure)[open] > summary::before { transform: rotate(45deg) translate(-2px,-1px); }
+:is(.timeout-warning-more, .setup-disclosure, .check-advanced, .configuration-tools, .check-observations, .comparison-support, .request-timing, .request-reasoning, .request-planning, .workload-breakdown, .checks-not-run, .baseline-identifier, .judge-configuration, .judge-limits, .dataset-advanced, .example-advanced, .pack-preview-details, .judge-disclosure, .checks-disclosure, .example-tools)[open] > summary::before { transform: rotate(45deg) translate(-2px,-1px); }
 details > summary:hover { color: var(--text); }
 .details-content { padding: 6px 0 4px 20px; display: grid; gap: 12px; }
 
@@ -698,6 +698,12 @@ main:has(.new-run-layout.connecting) .setup-lede { font-size: 16px; margin-top: 
 .evaluator-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: var(--r); background: var(--surface-2); }
 .message-controls, .message-options { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .example-message { display: grid; gap: 8px; padding: 12px; border-radius: var(--r); background: var(--surface-2); border: 1px solid var(--line); }
+.stack-message, .stack-message-body, .tool-calls, .tool-call, .example-tools-body { display: grid; gap: 8px; }
+.stack-message > summary.stack-row { cursor: pointer; font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
+.stack-message > summary.stack-row:hover, .example-tools > summary:hover { color: var(--text); }
+.tool-call { padding-left: 12px; border-left: 2px solid var(--line); }
+.example-tools { margin-top: 8px; }
+.example-tools > summary { display: flex; align-items: center; gap: 8px; min-height: 34px; font-size: 13px; font-weight: 500; color: var(--text-2); cursor: pointer; }
 .builtin-example { font-size: 12.5px; color: var(--text-2); }
 .trial-retention { display: flex; gap: 10px; align-items: center; margin-top: 14px; }
 .request-probe { color: var(--unknown) !important; }

@@ -1,4 +1,4 @@
-import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
+import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, messagesFromValues, toolsFromValues, stackDetails, stackRowText, stackToolsText, messageType, messageExcerpt, questionChars, usesTools, MESSAGE_TYPE_LABELS, EDITOR_ORIGIN, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
 import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
 
 
@@ -693,7 +693,14 @@ const fieldDescriptions={
   example_rubric:{help:'Optional guidance for the evaluator, such as acceptable wording or how to handle missing details. The question, expected answer and generated answer are still included.'},
   example_options:{help:'Extra request settings as a JSON object, such as {"temperature": 0}. Giraffe keeps control of the model, messages and safety limits.'},
   message_content:{help:'Text sent to the model.'},
-  message_role:{help:'Choose who supplied this message in the saved conversation.'},
+  message_role:{help:'Choose who supplied this message in the saved conversation. Assistant tool call holds tool calls the model made earlier in the conversation; Tool result holds what your application returned for one of those calls. Giraffe sends them as stored and does not run tools.'},
+  message_tool_call_id:{help:'The earlier tool call this result answers. Each tool call needs exactly one result before the next non-tool message.'},
+  message_call_name:{help:'Name of the tool the model called.'},
+  message_call_id:{help:'Links this call to its tool result. Each call ID must be unique within the question.'},
+  message_call_arguments:{help:'The inputs the model sent, as JSON. Saved as the arguments string exactly as written.'},
+  offered_tool_name:{help:'Name the model uses to call this tool.'},
+  offered_tool_description:{help:'Optional. Tells the model what the tool does.'},
+  offered_tool_parameters:{help:'Optional JSON schema describing the tool inputs, such as {"type": "object", "properties": {}}.'},
   input_field:{help:'Choose the column that contains each question or saved conversation. Review the import preview before using the dataset.'},
   expected_field:{help:'Choose the column that contains the expected answer for each question.'},
   import_scorer:{help:'Choose the answer check for these questions. You can edit individual questions after import.'},
@@ -702,7 +709,7 @@ const fieldDescriptions={
   config_editor:{help:'The same run settings as the form, with extra options for multiple endpoints, server metadata and request settings. Apply changes before running. Unapplied edits lock the form so the two views cannot silently disagree.'},
 };
 function fieldDescription(name) {
-  const key=name.replace(/^judge_\d+_/,'judge_').replace(/^message_\d+_/,'message_').replace(/^buckets_(input|output)_(short|medium|long)$/,'buckets_$1');
+  const key=name.replace(/^judge_\d+_/,'judge_').replace(/^message_\d+_call_\d+_/,'message_call_').replace(/^message_\d+_/,'message_').replace(/^offered_tool_\d+_/,'offered_tool_').replace(/^buckets_(input|output)_(short|medium|long)$/,'buckets_$1');
   return fieldDescriptions[key] || {};
 }
 function settingDestination(path) {
@@ -2019,7 +2026,7 @@ function visibleQuestionCases() {
   const query=questionManagerContext.search.trim().toLocaleLowerCase();
   return datasetCases().map((item,index)=>({item,index})).filter(({item})=>
     (questionManagerContext.scorer==='all'||item.scorer===questionManagerContext.scorer)&&
-    (!query||[item.fixture_id,...item.messages.map(message=>message.content),Object.hasOwn(item,'expected')?JSON.stringify(item.expected):''].join(' ').toLocaleLowerCase().includes(query)));
+    (!query||[item.fixture_id,...item.messages.map(messageExcerpt),...(item.tools || []).map(tool=>tool?.function?.name || ''),Object.hasOwn(item,'expected')?JSON.stringify(item.expected):''].join(' ').toLocaleLowerCase().includes(query)));
 }
 function rememberQuestionManagerContext({action=null,fixtureId=null}={}) {
   const manager=$('#question-manager');
@@ -2042,7 +2049,11 @@ function cleanupQuestionWorkspace({resetContext=false}={}) {
 }
 function questionManagerList() {
   const rows=visibleQuestionCases(),selected=new Set(state.datasetSelection);
-  return `<p class="hint dataset-count" role="status">${number(rows.length)} of ${number(datasetCases().length)} questions</p>${rows.length?`<div class="dataset-table question-table"><table><thead><tr><th><input type="checkbox" id="dataset-select-all" aria-label="Select all visible questions" ${rows.every(({item})=>selected.has(item.fixture_id))?'checked':''}></th><th>Question / expected answer</th><th>Answer check</th><th>Actions</th></tr></thead><tbody>${rows.map(({item,index})=>`<tr><td><input type="checkbox" data-dataset-select="${escape(item.fixture_id)}" aria-label="Select ${escape(item.fixture_id)}" ${selected.has(item.fixture_id)?'checked':''}></td><td><strong>${escape(item.fixture_id)}</strong><span class="dataset-excerpt">${escape(item.messages.map(message=>message.content).join(' / '))}</span><small class="dataset-excerpt">Expected: ${Object.hasOwn(item,'expected')?escape(typeof item.expected==='string'?item.expected:JSON.stringify(item.expected)):'Not set'}${item.messages.length>1?` · ${number(item.messages.length)} messages`:''}</small></td><td>${answerChecks[item.scorer]}${item.scorer==='judge'?`<small data-evaluator-needed ${judgesReady(state.config)?'hidden':''}>Needs evaluator</small>`:''}</td><td><div class="dataset-row-actions"><button type="button" class="text-button" data-action="try-example" data-case-index="${index}" aria-label="Try ${escape(item.fixture_id)}">Try one</button><button type="button" class="text-button" data-action="edit-example" data-case-index="${index}" aria-label="Edit ${escape(item.fixture_id)}">Edit</button><button type="button" class="text-button" data-action="remove-example" data-case-index="${index}" aria-label="Remove ${escape(item.fixture_id)}">Remove</button></div></td></tr>`).join('')}</tbody></table></div>`:datasetCases().length?'<p>No questions match these filters.</p>':''}`;
+  return `<p class="hint dataset-count" role="status">${number(rows.length)} of ${number(datasetCases().length)} questions</p>${rows.length?`<div class="dataset-table question-table"><table><thead><tr><th><input type="checkbox" id="dataset-select-all" aria-label="Select all visible questions" ${rows.every(({item})=>selected.has(item.fixture_id))?'checked':''}></th><th>Question / expected answer</th><th>Answer check</th><th>Actions</th></tr></thead><tbody>${rows.map(({item,index})=>`<tr><td><input type="checkbox" data-dataset-select="${escape(item.fixture_id)}" aria-label="Select ${escape(item.fixture_id)}" ${selected.has(item.fixture_id)?'checked':''}></td><td><strong>${escape(item.fixture_id)}</strong><span class="dataset-excerpt">${escape(item.messages.map(messageExcerpt).filter(Boolean).join(' / '))}</span><small class="dataset-excerpt">Expected: ${Object.hasOwn(item,'expected')?escape(typeof item.expected==='string'?item.expected:JSON.stringify(item.expected)):'Not set'}${questionMessageCount(item)}</small></td><td>${answerChecks[item.scorer]}${item.scorer==='judge'?`<small data-evaluator-needed ${judgesReady(state.config)?'hidden':''}>Needs evaluator</small>`:''}</td><td><div class="dataset-row-actions"><button type="button" class="text-button" data-action="try-example" data-case-index="${index}" aria-label="Try ${escape(item.fixture_id)}">Try one</button><button type="button" class="text-button" data-action="edit-example" data-case-index="${index}" aria-label="Edit ${escape(item.fixture_id)}">Edit</button><button type="button" class="text-button" data-action="remove-example" data-case-index="${index}" aria-label="Remove ${escape(item.fixture_id)}">Remove</button></div></td></tr>`).join('')}</tbody></table></div>`:datasetCases().length?'<p>No questions match these filters.</p>':''}`;
+}
+function questionMessageCount(item) {
+  const tools=usesTools(item),count=item.messages.length;
+  return count>1||tools?` · ${number(count)} ${count===1?'message':'messages'}${tools?' · uses tools':''}`:'';
 }
 function updateQuestionManagerList() {
   const list=$('#question-manager-list');if(!list)return;
@@ -2079,6 +2090,7 @@ function openQuestionImport(action='import-pack') {
   }catch(error){configError(error);}
 }
 function handleQuestionWorkspaceInput(event) {
+  if(event.target.closest?.('#dataset-example-form')){refreshExampleStack(event.target);return false;}
   if(event.target.name!=='question_search')return false;
   questionManagerContext.search=event.target.value;updateQuestionManagerList();return true;
 }
@@ -2096,6 +2108,8 @@ function handleQuestionWorkspaceChange(event) {
     const checks=$('#question-manager-checks');if(checks)checks.innerHTML=renderAnswerChecks(state.config);return true;
   }
   if(event.target.name==='example_scorer'){syncExampleScorer();return true;}
+  if(/^message_\d+_role$/.test(event.target.name || '')&&event.target.closest('#dataset-example-form')){editExampleStack('change-message-type',event.target);return true;}
+  if(event.target.closest?.('#dataset-example-form')){refreshExampleStack(event.target);return true;}
   if(event.target.closest('#dataset-import-form')){const draft=state.datasetImport;if(draft){draft.mapping=importMappingValues();draft.sequence++;draft.loading=false;draft.mappingDirty=true;renderDatasetImport();}return true;}
   return false;
 }
@@ -2129,7 +2143,12 @@ async function applyDataset(pack,{guard=()=>true,clearSelection=false,validated=
   finally{if(questionDatasetOperation===operation){questionDatasetOperation=null;state.configBusy=false;}}
 }
 function exampleEditorValues(){return new FormData($('#dataset-example-form'));}
-function readExampleMessages(){const values=exampleEditorValues();return Array.from({length:Number(values.get('message_count'))},(_,index)=>({role:values.get(`message_${index}_role`),content:String(values.get(`message_${index}_content`) || '')}));}
+function readExampleDraft(){
+  const values=exampleEditorValues(),previous=state.datasetEditor?.item;
+  const messages=messagesFromValues(previous,values,{strict:false,keepOrigins:true});
+  const tools=values.get('offered_tool_count')==null?clone(previous?.tools || []):toolsFromValues(previous,values,{strict:false,keepOrigins:true});
+  return {messages,tools};
+}
 function exampleScorerHint(scorer) {
   return ({
     exact:'Exact match: Capitalization and punctuation must match. Extra whitespace is ignored.',
@@ -2139,9 +2158,103 @@ function exampleScorerHint(scorer) {
     none:'No answer check: The answer remains unscored and can leave correctness inconclusive.',
   })[scorer] || '';
 }
-function renderExampleMessages(messages) {
-  const speakers={system:'Application instructions',user:'User message',assistant:'Saved model reply'};
-  return `<input type="hidden" name="message_count" value="${messages.length}">${messages.map((message,index)=>`<div class="example-message">${textField(`message_${index}_content`,messages.length===1&&message.role==='user'?'Question':'Message '+(index+1),message.content,{rows:3})}<details class="message-options" ${messages.length>1?'open':''}><summary>Message options</summary><div class="message-controls">${selectField(`message_${index}_role`,'Message speaker',Object.entries(speakers).map(([role,label])=>`<option value="${role}" ${message.role===role?'selected':''}>${label}</option>`).join(''))}<button type="button" class="text-button" data-action="remove-message" data-message-index="${index}" ${messages.length===1?'disabled':''}>Remove message</button></div></details></div>`).join('')}`;
+const editorOrigin=value=>value==null?'':String(value);
+function withEditorOrigins(item) {
+  const messages=(item.messages || []).map((message,index)=>{
+    const copy=clone(message);copy[EDITOR_ORIGIN]=index;
+    (copy.tool_calls || []).forEach((call,callIndex)=>{call[EDITOR_ORIGIN]=callIndex;});
+    return copy;
+  });
+  const tools=(item.tools || []).map((tool,index)=>{const copy=clone(tool);copy[EDITOR_ORIGIN]=index;return copy;});
+  return {messages,tools};
+}
+function nextToolCallId(messages) {
+  const taken=new Set(messages.flatMap(message=>(message.tool_calls || []).map(call=>call.id)));
+  let suffix=1;while(taken.has(`call_${suffix}`))suffix++;
+  return `call_${suffix}`;
+}
+const newToolCall=messages=>({id:nextToolCallId(messages),type:'function',function:{name:'',arguments:'{}'}});
+function earlierToolCalls(messages,index){return messages.slice(0,index).flatMap(message=>messageType(message)==='assistant_tool_call'?message.tool_calls:[]);}
+function toolResultOptions(messages,index,selected) {
+  const calls=earlierToolCalls(messages,index);
+  const options=calls.map(call=>`<option value="${escape(call.id)}" ${call.id===selected?'selected':''}>${escape(call.id || 'No call ID')} · ${escape(call.function?.name || 'unnamed tool')}</option>`);
+  if(selected&&!calls.some(call=>call.id===selected))options.unshift(`<option value="${escape(selected)}" selected>${escape(selected)} · no earlier call has this ID</option>`);
+  if(!options.length)options.push('<option value="">No earlier tool call</option>');
+  return options.join('');
+}
+// Fill what a message needs after its type changes: one call for a tool call, the next unanswered call for a result.
+function completeEditorMessage(messages,index) {
+  const message=messages[index],type=messageType(message);
+  if(message.role==='assistant'&&Array.isArray(message.tool_calls)&&!message.tool_calls.length)message.tool_calls.push(newToolCall(messages));
+  if(type==='tool'&&!message.tool_call_id){
+    const answered=new Set(messages.filter(item=>item.role==='tool').map(item=>item.tool_call_id));
+    const calls=earlierToolCalls(messages,index);
+    message.tool_call_id=(calls.find(call=>!answered.has(call.id)) || calls.at(-1))?.id || '';
+  }
+}
+function renderToolCalls(message,index) {
+  const key=`message_${index}`,calls=message.tool_calls || [];
+  return `<div class="tool-calls"><input type="hidden" name="${key}_call_count" value="${calls.length}">${calls.map((call,callIndex)=>{
+    const name=`${key}_call_${callIndex}`;
+    return `<div class="tool-call"><input type="hidden" name="${name}_origin" value="${editorOrigin(call[EDITOR_ORIGIN])}"><div class="fields">${field(`${name}_name`,'Tool name',call.function?.name,{includeLimitHelp:false})}${field(`${name}_id`,'Call ID',call.id,{includeLimitHelp:false})}</div>${textField(`${name}_arguments`,'Inputs · JSON',call.function?.arguments,{rows:3})}<button type="button" class="text-button" data-action="remove-tool-call" data-message-index="${index}" data-call-index="${callIndex}" ${calls.length===1?'disabled':''}>Remove tool call</button></div>`;
+  }).join('')}<button type="button" class="text-button" data-action="add-tool-call" data-message-index="${index}">Add tool call</button></div>`;
+}
+function renderExampleMessages(messages,{open=[]}={}) {
+  const stack=stackDetails({messages});
+  return `<input type="hidden" name="message_count" value="${messages.length}">${messages.map((message,index)=>{
+    const key=`message_${index}`,type=messageType(message);
+    const label=type==='assistant_tool_call'?'Text (optional)':type==='tool'?'Result text or JSON':messages.length===1&&message.role==='user'?'Question':'Message '+(index+1);
+    const content=textField(`${key}_content`,label,message.content,{rows:3});
+    const body=type==='tool'?selectField(`${key}_tool_call_id`,'Answers call',toolResultOptions(messages,index,message.tool_call_id || ''))+content:type==='assistant_tool_call'?content+renderToolCalls(message,index):content;
+    return `<div class="example-message"><details class="stack-message" data-stack-message="${index}" ${open[index]??true?'open':''}><summary class="stack-row" data-stack-row="${index}">${escape(stackRowText(stack.messages[index],message))}</summary><div class="stack-message-body"><input type="hidden" name="${key}_origin" value="${editorOrigin(message[EDITOR_ORIGIN])}">${body}<details class="message-options" ${messages.length>1?'open':''}><summary>Message options</summary><div class="message-controls">${selectField(`${key}_role`,'Message type',Object.entries(MESSAGE_TYPE_LABELS).map(([value,text])=>`<option value="${value}" ${type===value?'selected':''}>${text}</option>`).join(''))}<button type="button" class="text-button" data-action="remove-message" data-message-index="${index}" ${messages.length===1?'disabled':''}>Remove message</button></div></details></div></details></div>`;
+  }).join('')}`;
+}
+const offeredToolsSummary=tools=>tools.length?stackToolsText(stackDetails({messages:[],tools}).tools):'Tools';
+function renderOfferedTools(tools) {
+  return `<details class="example-tools" ${tools.length?'open':''}><summary data-stack-tools>${escape(offeredToolsSummary(tools))}</summary><div class="example-tools-body"><div class="field-label"><span>Tools offered to the model</span>${infoHelp('offered_tools','Tools offered to the model','Sent with this question as the request’s tools list. Giraffe does not run tools: earlier tool calls and their results are stored as messages.')}</div><input type="hidden" name="offered_tool_count" value="${tools.length}">${tools.map((tool,index)=>{
+    const key=`offered_tool_${index}`,parameters=tool.function?.parameters;
+    return `<div class="example-message offered-tool"><input type="hidden" name="${key}_origin" value="${editorOrigin(tool[EDITOR_ORIGIN])}"><div class="fields">${field(`${key}_name`,'Tool name',tool.function?.name,{includeLimitHelp:false})}${field(`${key}_description`,'Description',tool.function?.description,{includeLimitHelp:false})}</div>${textField(`${key}_parameters`,'Inputs · JSON schema',parameters===undefined?'':JSON.stringify(parameters,null,2),{rows:4})}<div class="message-controls"><button type="button" class="text-button" data-action="remove-offered-tool" data-tool-index="${index}">Remove tool</button></div></div>`;
+  }).join('')}<button type="button" class="text-button" data-action="add-offered-tool">Add tool</button></div></details>`;
+}
+function rememberToolCallIds(messages) {
+  if(state.datasetEditor)state.datasetEditor.callIds=new Map(messages.flatMap((message,index)=>(messageType(message)==='assistant_tool_call'?message.tool_calls:[]).map((call,callIndex)=>[`message_${index}_call_${callIndex}_id`,call.id])));
+}
+function renderEditorMessages(messages,open) {
+  $('#example-messages').innerHTML=renderExampleMessages(messages,{open});rememberToolCallIds(messages);
+}
+function renderEditorTools(tools) {
+  $('#example-tools').innerHTML=renderOfferedTools(tools);
+}
+const editorMessagesOpen=()=>$$('#example-messages .stack-message').map(row=>row.open);
+// Stack details follow the form as the user types: sizes, tool names and which call each result answers.
+function refreshExampleStack(target) {
+  if(!state.datasetEditor||!$('#example-messages'))return;
+  const draft=readExampleDraft(),name=target?.name || '';
+  const previous=/^message_\d+_call_\d+_id$/.test(name)?state.datasetEditor.callIds?.get(name):undefined,current=String(target?.value ?? '').trim();
+  if(previous!==undefined&&previous!==current)for(const message of draft.messages)if(message.role==='tool'&&message.tool_call_id===previous)message.tool_call_id=current;
+  const stack=stackDetails(draft);
+  stack.messages.forEach((row,index)=>{const node=$(`[data-stack-row="${index}"]`);if(node)node.textContent=stackRowText(row,draft.messages[index]);});
+  const summary=$('[data-stack-tools]');if(summary)summary.textContent=offeredToolsSummary(draft.tools);
+  draft.messages.forEach((message,index)=>{
+    const select=message.role==='tool'?$(`[name="message_${index}_tool_call_id"]`):null;
+    if(!select||select===target)return;
+    select.innerHTML=toolResultOptions(draft.messages,index,message.tool_call_id);select.value=message.tool_call_id;
+  });
+  rememberToolCallIds(draft.messages);
+}
+function editExampleStack(action,target) {
+  const {messages,tools}=readExampleDraft(),open=editorMessagesOpen();
+  const messageIndex=Number(target.closest('[data-message-index]')?.dataset.messageIndex ?? /^message_(\d+)_/.exec(target.name || '')?.[1]),focus={};
+  if(action==='add-message'){messages.push({role:'user',content:''});open.push(true);focus.name=`message_${messages.length-1}_content`;}
+  if(action==='remove-message'&&messages.length>1){messages.splice(messageIndex,1);open.splice(messageIndex,1);}
+  if(action==='change-message-type')completeEditorMessage(messages,messageIndex);
+  if(action==='add-tool-call'){const calls=messages[messageIndex].tool_calls;calls.push(newToolCall(messages));focus.name=`message_${messageIndex}_call_${calls.length-1}_name`;}
+  if(action==='remove-tool-call'&&messages[messageIndex].tool_calls.length>1)messages[messageIndex].tool_calls.splice(Number(target.closest('[data-call-index]').dataset.callIndex),1);
+  if(action==='add-offered-tool'){tools.push({type:'function',function:{name:''}});focus.name=`offered_tool_${tools.length-1}_name`;}
+  if(action==='remove-offered-tool')tools.splice(Number(target.closest('[data-tool-index]').dataset.toolIndex),1);
+  if(action.endsWith('offered-tool'))renderEditorTools(tools);else renderEditorMessages(messages,open);
+  const field=focus.name?$(`[name="${focus.name}"]`):null;
+  if(field){field.focus({preventScroll:true});field.scrollIntoView?.({block:'nearest'});}
 }
 function openExampleEditor(index=null) {
   try{
@@ -2150,7 +2263,8 @@ function openExampleEditor(index=null) {
     let suffix=1;while(datasetCases().some(item=>item.fixture_id===`example-${suffix}`))suffix++;
     const item=clone(previous || {fixture_id:`example-${suffix}`,messages:[{role:'user',content:''}],scorer:'judge',expected:'',weight:1,options:{},max_tokens:null});
     state.datasetEditor={index,item,expectedFormat:item.scorer==='json'?'json':'text',scorer:item.scorer,revision:state.configRevision,route:state.routeVersion};
-    renderSetupWorkspace(previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body"><p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(item.messages)}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div class="example-check">${selectField('example_scorer','Answer check',Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${item.scorer===key?'selected':''}>${label}</option>`).join(''),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
+    const draft=withEditorOrigins(item),stackOpen=!usesTools(item);rememberToolCallIds(draft.messages);
+    renderSetupWorkspace(previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body"><p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(draft.messages,{open:draft.messages.map(()=>stackOpen)})}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div id="example-tools">${renderOfferedTools(draft.tools)}</div><div class="example-check">${selectField('example_scorer','Answer check',Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${item.scorer===key?'selected':''}>${label}</option>`).join(''),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
     syncExampleScorer();focusSetupWorkspace('[name="message_0_content"]');
   }catch(error){configError(error);}
 }
@@ -2205,7 +2319,7 @@ function downloadDatasetSample(format) {
 function importMappingValues(){const form=$('#dataset-import-form');return {input_field:form?.elements.input_field?.value || null,expected_field:form?.elements.expected_field?.value || null,scorer:form?.elements.import_scorer?.value || 'judge'};}
 function renderDatasetImportTable(preview) {
   const cases=preview?.request_pack?.cases.slice(0,5);
-  if(cases)return `<div class="dataset-table import-table"><table><thead><tr><th>Input</th><th>Expected answer</th><th>Answer check</th></tr></thead><tbody>${cases.map(item=>`<tr><td>${item.messages.map(message=>`<p>${item.messages.length>1?`<small>${escape(message.role)}</small>`:''}${escape(message.content)}</p>`).join('')}</td><td>${Object.hasOwn(item,'expected')?escape(typeof item.expected==='string'?item.expected:JSON.stringify(item.expected)):'Not set'}</td><td>${answerChecks[item.scorer]}</td></tr>`).join('')}</tbody></table></div>`;
+  if(cases)return `<div class="dataset-table import-table"><table><thead><tr><th>Input</th><th>Expected answer</th><th>Answer check</th></tr></thead><tbody>${cases.map(item=>`<tr><td>${item.messages.map(message=>`<p>${item.messages.length>1?`<small>${escape(message.role)}</small>`:''}${escape(messageExcerpt(message))}</p>`).join('')}</td><td>${Object.hasOwn(item,'expected')?escape(typeof item.expected==='string'?item.expected:JSON.stringify(item.expected)):'Not set'}</td><td>${answerChecks[item.scorer]}</td></tr>`).join('')}</tbody></table></div>`;
   const columns=preview?.columns || [];
   return `<div class="dataset-table import-table"><table><thead><tr>${columns.map(column=>`<th>${escape(column)}</th>`).join('')}</tr></thead><tbody>${(preview?.preview_rows || []).map(row=>`<tr>${row===null||typeof row!=='object'||Array.isArray(row)?`<td colspan="${Math.max(1,columns.length)}">Invalid row: ${escape(JSON.stringify(row))}</td>`:columns.map(column=>`<td>${escape(typeof row[column]==='string'?row[column]:JSON.stringify(row[column]))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
@@ -2404,7 +2518,7 @@ function renderRequestPreview() {
   const packRevision=saved?.packRevision ?? saved?.revision;
   const packStatus=status==='current'&&packRevision!==state.configRevision?'stale':status;
   const preview=saved?.data;
-  const cases=preview?.cases?.length?preview.cases:(saved?.config?.request_pack?.cases || []).map(item=>({...item,input_chars:item.messages.reduce((total,message)=>total+message.content.length,0),requested:{max_tokens:item.max_tokens,options:item.options},effective:null}));
+  const cases=preview?.cases?.length?preview.cases:(saved?.config?.request_pack?.cases || []).map(item=>({...item,input_chars:questionChars(item),requested:{max_tokens:item.max_tokens,options:item.options},effective:null}));
   const labels={pending:'Updating preview…',current:'Preview current',stale:'Preview stale · refresh to see the current plan',error:'Preview failed · current plan is unconfirmed'};
   element.innerHTML=`<details class="request-planning" ${expanded?'open':''}><summary>Dataset request details <span class="dim">· ${labels[packStatus]}</span></summary><div class="pack-preview-heading"><p class="hint" role="status">${labels[packStatus]}</p><button class="text-button" type="button" data-action="preview-pack" ${status==='pending'?'disabled':''}>Refresh preview</button></div>${preview?`<p class="hint">${preview.active?`Consumers: ${preview.consumers.map(escape).join(', ')} · ${number(preview.quiet_requests)} requests sent one at a time`:'Pack inactive. Select correctness or capacity to exercise it.'}</p>${!preview.active?'<button class="text-button" type="button" data-action="select-pack-tests">Choose tests</button>':''}<p class="hint">Pack requests per target: ${number(preview.planned_requests_per_target)} · run request cap: ${number(preview.request_cap)} · target quotas: ${Object.entries(preview.per_target_request_quota || {}).map(([key,value])=>`${escape(key)} ${number(value)}`).join(', ')}</p><p class="hint">${number(preview.unique_effective_requests)} unique effective requests · ${number(preview.repeated_requests_per_target)} repeats per target.</p>${renderJudgingPreview(preview.judging)}${(preview.warnings || []).filter(w=>w!=='AI judging runs after target traffic. Messages, golden answers and generated answers are sent to every configured judge.').map(w=>notice(w,'warning')).join('')}<details class="pack-preview-details"><summary>Effective request settings and stage allocations${packStatus!=='current'?' · previous preview':''}</summary><div class="pack-preview-scroll">${cases.map(item=>{const source=(saved.packConfig || saved.config)?.request_pack?.cases.find(c=>c.fixture_id===item.fixture_id);return `<article class="pack-case"><h3>${escape(item.fixture_id)}</h3><p class="hint">${number(item.input_chars)} input characters · weight ${number(item.weight,4)} · ${escape(item.scorer)}</p><p class="hint">Output cap: requested ${item.requested?.max_tokens==null?'inherited':number(item.requested.max_tokens)} → effective ${item.effective?`${number(item.effective.max_tokens)} tokens · ${item.effective.stream?'streaming':'non-streaming'} · deadline ${elapsed(item.effective.request_timeout_seconds)}`:'inactive; select a consumer to calculate settings'}</p><details><summary>Assertion and request options</summary><pre>${escape(JSON.stringify({expected:source?.expected,rubric:source?.rubric,schema:source?.schema,requested_options:item.requested?.options,effective_options:item.effective?.options},null,2))}</pre></details></article>`;}).join('')}${(preview.stages || []).map(stage=>`<article class="pack-case"><h3>${number(stage.rate_rps,2)} requests/s · ${number(stage.planned)} planned</h3><p class="hint">${Object.entries(stage.counts || {}).map(([key,value])=>`${escape(key)}: ${number(value)}`).join(' · ')}</p></article>`).join('')}</div></details>`:''}</details>${status==='error'?notice(saved.error,'error'):''}`;
 }
@@ -3599,13 +3713,7 @@ document.addEventListener('click',async(event)=>{
   if(action==='preview-dataset-mapping')await previewDatasetMapping();
   if(action==='try-example')openTryExample(caseIndex,event.target.closest('[data-try-target]')?.dataset.tryTarget);
   if(action==='close-dataset')closeDatasetDialog();
-  if(action==='add-message'||action==='remove-message'){
-    const messages=readExampleMessages();
-    if(action==='add-message')messages.push({role:'user',content:''});
-    else if(messages.length>1)messages.splice(Number(event.target.closest('[data-message-index]').dataset.messageIndex),1);
-    $('#example-messages').innerHTML=renderExampleMessages(messages);
-    if(action==='add-message')$(`[name="message_${messages.length-1}_content"]`).focus();
-  }
+  if(['add-message','remove-message','add-tool-call','remove-tool-call','add-offered-tool','remove-offered-tool'].includes(action))editExampleStack(action,event.target);
   if(action==='configure-evaluator')configureEvaluator();
   if(action==='add-judge')changeJudge('add');
   if(action==='remove-judge')changeJudge('remove',Number(event.target.closest('[data-judge-index]').dataset.judgeIndex));
