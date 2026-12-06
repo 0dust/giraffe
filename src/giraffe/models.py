@@ -1125,30 +1125,33 @@ JUDGE_VOTING_RULE = "complete-panel-strict-majority-v1"
 
 _RESERVED_PACK_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n", "tools"}
 _CREDENTIAL_OPTION = re.compile(
-    r"(?i)(api[ _-]?key|authorization|password|passwd|credential|secret|access[ _-]?token|bearer|cookie)"
+    r"(?i)(api[ _-]?key|authorization|password|passwd|credential|secret|bearer|cookie|jwt|private[ _-]?key"
+    r"|(access|refresh|session|auth|id)[ _-]?token)"
 )
+# Response schemas name answer fields, not credentials; they sit under these settings only.
+_RESPONSE_SCHEMA_PARENTS = {"response_format", "json_schema"}
 
 
 def credential_option_paths(options: dict[str, Any]) -> list[str]:
     """Paths of credential-like request settings, such as `api_key` or `extra_body.headers`."""
     found: list[str] = []
 
-    def visit(value: Any, path: str) -> None:
+    def visit(value: Any, path: str, parent: str | None) -> None:
         if isinstance(value, dict):
             for key, child in value.items():
                 where = f"{path}.{key}" if path else key
                 if _CREDENTIAL_OPTION.search(key) or key.lower() in {
-                    "token", "tokens", "headers", "env", "environment"
+                    "token", "tokens", "headers", "env", "environment", "auth"
                 }:
                     found.append(where)
                 # Field names inside output schemas describe answers, not credentials.
-                elif key != "schema":
-                    visit(child, where)
+                elif not (key == "schema" and parent in _RESPONSE_SCHEMA_PARENTS):
+                    visit(child, where, key)
         elif isinstance(value, list):
             for index, child in enumerate(value):
-                visit(child, f"{path}[{index}]")
+                visit(child, f"{path}[{index}]", None)
 
-    visit(options, "")
+    visit(options, "", None)
     return found
 
 

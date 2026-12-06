@@ -1,7 +1,7 @@
 """Paste request: turn raw chat request bodies into saved questions.
 
 Every pasted field lands in one of four lists: Kept (stored exactly), Ignored
-(`model`, `stream`, `n`), Added by run settings (what Giraffe adds when sending) or
+(`model`, `stream`, `n`, top-level nulls, empty response-only message fields), Added by run settings (what Giraffe adds when sending) or
 Rejected (cannot be sent exactly as given). The match check compares the body
 Giraffe would send for the saved question with the pasted one.
 """
@@ -9,7 +9,9 @@ Giraffe would send for the saved question with the pasted one.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from pydantic import ValidationError
 
 from .client import build_request_payload
 from .dataset_import import _unique_object
+from .fixtures import deterministic_options
 from .models import (MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES, ConfigDraft, RequestPack,
                      RequestPackCase, RunConfig, credential_option_paths, validate_tool_definitions)
 from .question_stack import stack_details
@@ -28,7 +31,11 @@ IGNORED = {
     "stream": "The run's Streaming setting decides streaming.",
     "n": "Giraffe asks for one answer per request.",
 }
+NULL_REASON = "Null means server default; not sent."
 MESSAGE_FIELDS = {"role", "content", "tool_calls", "tool_call_id"}
+# Fields the OpenAI SDK adds to assistant messages it returns (message.model_dump()).
+RESPONSE_ONLY_FIELDS = {"refusal", "audio", "function_call", "annotations"}
+RESPONSE_ONLY_REASON = "Response-only field, not sent."
 ROLES = {"system", "user", "assistant", "tool"}
 TOKEN_FIELDS = ("max_tokens", "max_completion_tokens")
 IMAGE_PARTS = {"image_url", "input_image", "image"}
@@ -39,6 +46,8 @@ CREDENTIAL_REASON = ("Looks like a credential. Saved questions never store crede
 DETAIL_CHARS = 60
 MAX_SAFE_INTEGER = 2 ** 53 - 1
 UNSAFE_INTEGER_REASON = "Whole numbers beyond ±9,007,199,254,740,991 cannot be stored exactly."
+MAX_NESTING = 64
+NESTING_REASON = f"Nested more than {MAX_NESTING} levels deep; saved questions cannot hold it."
 
 
 def _refuse_constant(value: str):
@@ -68,7 +77,9 @@ def parse_requests(text: str) -> tuple[list[tuple[int | None, dict[str, Any]]], 
     try:
         value = _loads(text)
     except json.JSONDecodeError as whole_error:
-        lines = [(number, line) for number, line in enumerate(text.splitlines(), 1) if line.strip()]
+        # Only \n ends a JSONL line: str.splitlines() would also split on U+2028 inside JSON strings.
+        lines = [(number, line.removesuffix("\r")) for number, line in enumerate(text.split("\n"), 1)
+                 if line.strip()]
         try:
             _loads(lines[0][1])
         except (json.JSONDecodeError, ValueError, RecursionError):
@@ -127,6 +138,33 @@ def _same(left: Any, right: Any) -> bool:
     return type(left) is type(right) and left == right
 
 
+def _too_deep(value: Any) -> bool:
+    pending = [(value, 1)]
+    while pending:
+        current, depth = pending.pop()
+        if isinstance(current, (dict, list)):
+            if depth > MAX_NESTING:
+                return True
+            children = current.values() if isinstance(current, dict) else current
+            pending.extend((child, depth + 1) for child in children)
+    return False
+
+
+def _response_only(field: str, value: Any) -> bool:
+    return field in RESPONSE_ONLY_FIELDS and (value is None or value == [])
+
+
+def _sendable(body: dict[str, Any]) -> dict[str, Any]:
+    """The pasted body without the fields classify() lists as Ignored for not being sent."""
+    sendable = {field: value for field, value in body.items() if value is not None}
+    messages = sendable.get("messages")
+    if isinstance(messages, list):
+        sendable["messages"] = [
+            {field: value for field, value in message.items() if not _response_only(field, value)}
+            if isinstance(message, dict) else message for message in messages]
+    return sendable
+
+
 def _unsafe_integers(value: Any, path: str) -> list[str]:
     """Paths of whole numbers a browser (JavaScript number) would round when saving."""
     if isinstance(value, int) and not isinstance(value, bool):
@@ -138,23 +176,26 @@ def _unsafe_integers(value: Any, path: str) -> list[str]:
     return []
 
 
-def _message_rejections(index: int, message: Any) -> list[dict[str, str]]:
+def _message_rejections(index: int, message: Any, ignored: list[dict[str, str]]) -> list[dict[str, str]]:
     where = f"messages[{index}]"
     if not isinstance(message, dict):
         return [{"field": where, "reason": "Each message must be a JSON object."}]
     rejected = []
     role = message.get("role")
-    if role not in ROLES:
+    if not isinstance(role, str) or role not in ROLES:
         rejected.append({"field": f"{where}.role", "reason": (
-            f"Role {json.dumps(role, ensure_ascii=False)} is not supported; saved questions hold "
+            f"Role {_detail(role)} is not supported; saved questions hold "
             "system, user, assistant and tool messages.")})
-    for field in message:
-        if field not in MESSAGE_FIELDS:
+    for field, value in message.items():
+        if _response_only(field, value):
+            ignored.append({"field": f"{where}.{field}", "reason": RESPONSE_ONLY_REASON})
+        elif field not in MESSAGE_FIELDS:
             rejected.append({"field": f"{where}.{field}", "reason": (
                 f"Message field \"{field}\" is not supported; saving would drop it.")})
     content = message.get("content")
     if isinstance(content, list):
-        images = any(isinstance(part, dict) and part.get("type") in IMAGE_PARTS for part in content)
+        images = any(isinstance(part, dict) and isinstance(part.get("type"), str) and part["type"] in IMAGE_PARTS
+                     for part in content)
         rejected.append({"field": f"{where}.content", "reason": (
             "Images are not supported; saved questions hold text only." if images else
             "Multi-part content is not supported; paste the content as one text string.")})
@@ -193,19 +234,27 @@ def classify(body: dict[str, Any], name: str) -> tuple[dict[str, list], RequestP
     if "messages" not in body:
         rejected.append({"field": "messages", "reason": "Missing: a chat request needs a messages list."})
     for field, value in body.items():
-        unsafe = [] if field in IGNORED else _unsafe_integers(value, field)
         if field in IGNORED:
             ignored.append({"field": field, "reason": IGNORED[field]})
-        elif unsafe:
+            continue
+        if value is None and field != "messages":
+            ignored.append({"field": field, "reason": NULL_REASON})
+            continue
+        if _too_deep(value):
+            rejected.append({"field": field, "reason": NESTING_REASON})
+            continue
+        unsafe = _unsafe_integers(value, field)
+        if unsafe:
             rejected.extend({"field": path, "reason": UNSAFE_INTEGER_REASON} for path in unsafe)
         elif field == "messages":
             if not isinstance(value, list) or not value:
                 rejected.append({"field": field, "reason": "Messages must be a non-empty list."})
                 continue
-            problems = [item for index, message in enumerate(value) for item in _message_rejections(index, message)]
+            problems = [item for index, message in enumerate(value)
+                        for item in _message_rejections(index, message, ignored)]
             rejected.extend(problems)
             if not problems:
-                case["messages"] = value
+                case["messages"] = _sendable({"messages": value})["messages"]
                 kept.append({"field": field, "detail": _plural(len(value), "message")})
         elif field == "tools":
             try:
@@ -252,6 +301,9 @@ def _consumer_payload(config: RunConfig, case: RequestPackCase, checks: list[str
         "checks": checks, "request_source": "request_pack",
         "request_pack": RequestPack(version=1, cases=[case])})
     spec = pack_specs(trial)[0]
+    if "load" in checks:
+        # Load test sends every request with temperature 0 unless the request or request_options set it.
+        spec.options = deterministic_options(trial, spec.options)
     model = config.targets[0].model if config.targets else ""
     return build_request_payload(trial, model, spec)
 
@@ -291,10 +343,20 @@ def _compare(config: RunConfig, pasted: dict[str, Any], sent: dict[str, Any], pa
             differences.append({"field": where, "pasted": pasted[key], "sent": sent[key]})
 
 
+def _load_reason(field: str) -> str:
+    if field in TOKEN_FIELDS:
+        return "When Load test is selected, saved questions are sent with the run's output limit (max_output_tokens)."
+    if field == "temperature":
+        return ("When Load test is selected, saved questions are sent with temperature 0 unless the request "
+                "or request_options sets it.")
+    return "When Load test is selected: added by run settings."
+
+
 def match_check(config: RunConfig, body: dict[str, Any], case: RequestPackCase) -> tuple[list, dict[str, Any]]:
     """Added-by-run-settings entries and the match check for one saved question."""
     added: list[dict[str, Any]] = []
     differences: list[dict[str, Any]] = []
+    body = _sendable(body)
     sent = _consumer_payload(config, case, ["correctness"])
     _compare(config, body, sent, "", added, differences)
     if "load" in config.checks:
@@ -302,9 +364,7 @@ def match_check(config: RunConfig, body: dict[str, Any], case: RequestPackCase) 
         load = _consumer_payload(config, case, [check for check in ("load", "correctness") if check in config.checks])
         for key, value in load.items():
             if key not in IGNORED and key not in body and not _same(value, sent.get(key)):
-                added.append({"field": key, "value": value, "reason": (
-                    "When Load test is selected, saved questions are sent with the run's output limit "
-                    "(max_output_tokens)." if key in TOKEN_FIELDS else "When Load test is selected: added by run settings.")})
+                added.append({"field": key, "value": value, "reason": _load_reason(key)})
     if sent.get("stream"):
         # Runtime additions: they depend on what the server showed during this run.
         options = sent.get("stream_options")
@@ -487,7 +547,11 @@ class QuestionFile:
             document = {**self.values, "request_pack": pack, "request_source": "request_pack"}
             ConfigDraft.model_validate(document)
             path = self.config_path
-        _atomic_write_chunks(path, (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n",))
+        # Write through a symlink to its target, and keep the file's permissions.
+        target = Path(os.path.realpath(path))
+        mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+        _atomic_write_chunks(target, (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n",),
+                             mode=mode)
         self.cases = cases
         return path
 
