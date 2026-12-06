@@ -1473,12 +1473,13 @@ class LLMClient:
                         check_tool_calls()
                     from .fixtures import final_answer
                     final, stripped, _ = final_answer(record.output)
-                    if (spec.scorer != "tool" and not final.strip() and record.tool_calls
+                    if (spec.scorer != "tool" and record.tool_calls
                             and record.finish_reason != "length"
                             and spec.workload.get("request_source") == "request_pack"):
-                        # A saved question answered with a complete tool call: a valid reply
-                        # that is scored as such, with no first-answer timing. A call cut off
-                        # by the output budget follows the truncation rules below.
+                        # A saved question answered with a complete tool call, with or without
+                        # text beside it: a valid reply that is scored as such, with no
+                        # first-answer timing. A call cut off by the output budget follows
+                        # the truncation rules below.
                         check_tool_calls()
                         tool_call_reply = True
                         record.status, record.valid = "completed", True

@@ -66,7 +66,7 @@ def configuration(**values):
                          [("short", 64, 8), ("medium", 96, 16), ("long", 128, 32)]},
         "workloads": {"combinations": {"selected": ["short_short"]}},
         "patterns": {"concurrent": {"levels": [1]}, "constant": {"enabled": False}},
-        "schedule": {"duration_seconds": 1, "finish_seconds": .1},
+        "schedule": {"duration_seconds": 1},
         "pass_criteria": {"min_valid_responses": 2}}
     extra = values.pop("load", {})
     def merge(dst, src):
@@ -183,6 +183,15 @@ async def perform(config=None, client=None):
 
 def point(check):
     return check.metrics["points"][0]
+
+
+def test_finish_seconds_is_rejected_with_a_clear_error():
+    with pytest.raises(ValidationError) as caught:
+        LoadTestSettings.model_validate({"schedule": {"duration_seconds": 1, "finish_seconds": .1}})
+    (error,) = caught.value.errors()
+    assert error["type"] == "removed_setting" and error["loc"] == ("schedule",)
+    assert error["msg"] == ("'finish_seconds' was removed; there is no replacement: "
+                            "each request finishes or reaches its own timeout.")
 
 
 def test_defaults_and_planning_numbers():
@@ -507,13 +516,11 @@ def test_suite_wires_new_check_and_manifest_notes(monkeypatch):
                 pass
         monkeypatch.setattr(runner, 'LLMClient', ContextClient)
         c = short_windows(configuration())
-        c._migration_notes = ['saved migration note']
         report = await run_suite(c)
         check = next(x for x in report.checks if x.id == 'load')
         assert check.status == 'pass'
         assert 'scenarios' not in check.metrics
-        assert report.manifest['config_migration_notes'] == ['saved migration note']
-        assert 'config_migration_warnings' not in report.manifest
+        assert 'config_migration_notes' not in report.manifest
 
     run_load_virtual(monkeypatch, virtual_body())
 

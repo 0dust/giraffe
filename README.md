@@ -353,7 +353,7 @@ limit is supplied; this catches stalls without imposing a token speed. Set
 on correctness and error rate without a timing limit; timing remains an observation.
 
 Use `--json` (an alias of `--output-format json`) for machine-readable CLI output.
-Use `--structured-output` to add the structured-JSON check, and `--verbose` to show
+Use `--checks` with `json` to add the structured-JSON check, and `--verbose` to show
 diagnostic stages and RAM measurements. JSON reports retain those measurements.
 
 Results are **pass**, **fail**, **inconclusive**, **skipped** or **blocked**. Missing delivery or measurement evidence stays inconclusive. Inspect the request evidence before attributing a failure to your inference server.

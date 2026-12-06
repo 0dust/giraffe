@@ -20,12 +20,12 @@ def saved(root, name="old"):
 
 def test_storage_prints_json_and_disk_totals(tmp_path, capsys):
     directory = saved(tmp_path)
-    assert main(["storage", "--runs-dir", str(tmp_path), "--output-format", "json"]) == 0
+    assert main(["runs", "list", "--runs-dir", str(tmp_path), "--output-format", "json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["runs_bytes"] == (directory / "report.json").stat().st_size
     assert result["runs"][0]["id"] == "old"
     assert result["limits"] == DEFAULT_LIMITS
-    assert main(["storage", "--runs-dir", str(tmp_path)]) == 0
+    assert main(["runs", "list", "--runs-dir", str(tmp_path)]) == 0
     text = capsys.readouterr().out
     assert "Saved runs on disk:" in text and "Baselines on disk:" in text and "Free disk:" in text
     assert "old:" in text and "max_run_storage:" in text
@@ -33,9 +33,9 @@ def test_storage_prints_json_and_disk_totals(tmp_path, capsys):
 
 def test_cleanup_previews_and_only_yes_deletes_with_keep_protection(tmp_path, capsys):
     old, kept = saved(tmp_path), saved(tmp_path, "kept")
-    assert main(["keep", str(kept)]) == 0
+    assert main(["runs", "keep", str(kept)]) == 0
     assert (kept / ".keep").exists()
-    arguments = ["cleanup", "--runs-dir", str(tmp_path), "--keep-latest", "0"]
+    arguments = ["runs", "cleanup", "--runs-dir", str(tmp_path), "--keep-latest", "0"]
     assert main(arguments) == 0
     assert old.exists() and kept.exists()
     text = capsys.readouterr().out
@@ -43,7 +43,7 @@ def test_cleanup_previews_and_only_yes_deletes_with_keep_protection(tmp_path, ca
     assert main(arguments + ["--yes"]) == 0
     assert not old.exists() and kept.exists()
     assert "Deleted 1 run" in capsys.readouterr().out
-    assert main(["keep", str(kept), "--off"]) == 0
+    assert main(["runs", "keep", str(kept), "--off"]) == 0
     assert not (kept / ".keep").exists()
 
 
@@ -51,7 +51,7 @@ def test_cleanup_previews_and_only_yes_deletes_with_keep_protection(tmp_path, ca
 def test_cleanup_pluralizes_counts_and_newest_reason(tmp_path, capsys, count):
     for index in range(count):
         saved(tmp_path, str(index))
-    assert main(["cleanup", "--runs-dir", str(tmp_path), "--keep-latest", "1", "--older-than", "0", "--yes"]) == 0
+    assert main(["runs", "cleanup", "--runs-dir", str(tmp_path), "--keep-latest", "1", "--older-than", "0", "--yes"]) == 0
     text = capsys.readouterr().out
     noun = "run" if count == 1 else "runs"
     assert f"Cleanup preview: {count} {noun}," in text
@@ -74,7 +74,7 @@ def test_cleanup_reports_newly_kept_skipped_run_and_actual_freed_bytes(tmp_path,
         return original(root, ids, **criteria)
 
     monkeypatch.setattr(giraffe.storage, "apply_cleanup", protect_before_apply)
-    assert main(["cleanup", "--runs-dir", str(tmp_path), "--older-than", "0", "--yes"]) == 0
+    assert main(["runs", "cleanup", "--runs-dir", str(tmp_path), "--older-than", "0", "--yes"]) == 0
     text = capsys.readouterr().out
     assert f"Deleted 1 run, freed {size} B on disk" in text
     assert "Skipped 1:" in text
@@ -89,7 +89,7 @@ def test_storage_text_uses_binary_sizes_and_exact_default_limits(tmp_path, monke
         "runs_bytes": 1024, "baselines_bytes": 2 * 1024**2, "free_bytes": 3 * 1024**4,
         "baselines_shared_bytes": 0, "auto_cleanup": {}, "limits": DEFAULT_LIMITS, "runs": [{"id": "one", "bytes": 1536, "protected": False,
                                                                           "recovery": {"state": "none"}}]})
-    assert main(["storage", "--runs-dir", str(tmp_path)]) == 0
+    assert main(["runs", "list", "--runs-dir", str(tmp_path)]) == 0
     text = capsys.readouterr().out
     for expected in ("Saved runs on disk: 1 KiB", "Baselines on disk: 2 MiB", "Free disk: 3 TiB",
                      "max_total_storage: 5 GiB", "max_run_storage: 256 MiB", "one: 1.5 KiB on disk"):
@@ -97,8 +97,8 @@ def test_storage_text_uses_binary_sizes_and_exact_default_limits(tmp_path, monke
 
 
 @pytest.mark.parametrize("arguments", [
-    ["cleanup", "--older-than", "-1"], ["cleanup", "--keep-latest", "-1"],
-    ["cleanup", "--max-total", "-1"], ["run", "--max-run-storage", "-1"],
+    ["runs", "cleanup", "--older-than", "-1"], ["runs", "cleanup", "--keep-latest", "-1"],
+    ["runs", "cleanup", "--max-total", "-1"], ["run", "--max-run-storage", "-1"],
 ])
 def test_storage_arguments_reject_negative_values(arguments, capsys):
     assert main(arguments) == 4

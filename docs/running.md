@@ -508,16 +508,12 @@ config-only. These options moved from ordinary help into the advanced group:
   `--auto-cleanup-max-total`, `--runs-dir`.
 
 `--max-concurrency` and `--simultaneous-limit` are aliases for the suite request
-ceiling. `--default-concurrency` sets per-check parallelism. The hidden legacy
-`--concurrency` still sets both and prints a migration note. Hidden
-`--structured-output`, `--tool-calling` and `--metrics` still opt into JSON, tool
-and GPU checks; use `--checks json,tools,gpu` for explicit selection.
-`--nonstream` remains an alias with a deprecation notice; use `--no-stream`.
+ceiling. `--default-concurrency` sets per-check parallelism. Use
+`--checks json,tools,gpu` to select the JSON, tool and GPU checks.
 `--json` remains an alias for `--output-format json`.
 
 Manage reports with `giraffe runs list`, `giraffe runs cleanup` and
-`giraffe runs keep RUN_DIR`. The old `storage`, `cleanup` and `keep` commands
-remain hidden aliases and print a deprecation notice. Cleanup is still a preview
+`giraffe runs keep RUN_DIR`. Cleanup is still a preview
 until `--yes` is supplied.
 
 ## Local UI access and containers

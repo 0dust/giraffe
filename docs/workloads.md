@@ -317,11 +317,12 @@ case field.
 Invalid stacks are refused before any request is sent, naming the message index:
 a tool result must answer a call from the assistant message directly before it
 (only tool results in between), every call needs exactly one result, call IDs are
-unique, and arguments must be JSON text. The credential check covers request
+unique within an assistant message (a later turn may reuse an answered ID), and
+arguments must be JSON text. The credential check covers request
 settings and headers only, not tool definitions, tool-call arguments or messages.
 
-Scoring applies to the final answer. A reply that makes tool calls instead of
-answering shows "Answered with a tool call" with the calls; a question with an
+Scoring applies to the final answer. A reply that makes tool calls, with or without
+text beside them, shows "Answered with a tool call" with the calls; a question with an
 answer check counts it as not correct, it is never sent to AI judges, and its
 first-output timing is unknown. When the server answers with an HTTP error, the
 request shows "Server rejected the request" with the server's reason (for example
@@ -387,7 +388,9 @@ giraffe questions answer-check --config giraffe.yaml --request-pack questions.js
 
 `--name NAME` (repeat in request order) names the questions; `--output-format json`
 prints the preview as JSON. Without `--request-pack`, `--save` rewrites the JSON
-`--config` file; for a YAML config pass `--request-pack PATH` (created if missing).
+`--config` file; for a YAML config pass `--request-pack PATH` (created if missing),
+or `--output PATH` to write the whole configuration with its saved questions as JSON,
+as the UI's Save setup does (needed when the YAML holds an inline `request_pack`).
 
 ### Question variants
 
@@ -414,9 +417,10 @@ variants are saved exactly as before, so their identity hashes do not change.
   Other changes read `answer check changed` (scorer, expected answer, rubric or
   schema), `output limit changed` (`max_tokens` or `max_completion_tokens`),
   `request settings changed`, `tools changed` and `Load test frequency changed`.
-- **No identical copies.** A new variant, or an edited variant, with the same
-  request content as its parent cannot be saved: `No changes from refund`.
-  Editing the parent or removing a question never fails for this reason.
+- **No identical copies.** Making a variant, or editing a variant's request
+  content, so that it matches its parent is refused: `No changes from refund`.
+  Changing only a variant's note or Include in runs, editing the parent or
+  removing a question never fails for this reason.
   Links cannot loop.
 - **Rename and remove.** Renaming keeps variants linked. Removing a variant
   links its own variants to its parent; removing an original makes its variants

@@ -213,3 +213,35 @@ assert.match(evidence,/<h4>assistant · tool call<\/h4><div class="body-output">
 assert.match(evidence,/<h4>tool · answers call_9<\/h4><div class="body-output"><pre>done<\/pre>/);
 assert.doesNotMatch(evidence,/null/);
 """)
+
+
+def test_tool_call_reply_label_survives_retention_and_keeps_text_beside_calls():
+    run_render_checks(r"""
+const call={id:'call_9',type:'function',function:{name:'get_order',arguments:'{}'}};
+// Default retention dropped the calls of an unscored reply; the backend marker stays.
+const stripped={id:'stripped',target:'local',check_ids:['correctness'],status:'completed',valid:true,score:null,score_message:'No semantic scorer.',first_token_reason:'Answered with a tool call',elapsed_ms:30,output:'',output_chars:0,tool_calls:[],evaluation:{scorer:'none'}};
+const texted={...stripped,id:'texted',score:false,score_message:'Answered with a tool call',output:'Let me look that up.',output_chars:20,tool_calls:[call],evaluation:{scorer:'contains',expected:'refunded',expected_provided:true}};
+assert(toolCallReply(stripped));
+const value=report([check('correctness','fail',{evidence_ids:['stripped','texted'],metrics:{correct:0,scored:1}})],{overall:'fail',requests:[stripped,texted]});
+detail(value);
+const html=renderCheck(value.checks[0],value);
+assert.match(html,/Unscored<\/span><small>Answered with a tool call<\/small>/);
+const missing=requestAnswerDifference(stripped);
+assert.match(missing,/Answered with a tool call<small class="tool-call-reply">Response not saved \(retention: failures\)<\/small>/);
+assert.doesNotMatch(missing,/Empty response|No response recorded/);
+const both=requestAnswerDifference(texted);
+assert.match(both,/Answered with a tool call<small class="tool-call-reply">get_order\(\{\}\)<\/small><small>Let me look that up.<\/small>/);
+""")
+    browser_logic(r"""
+nodes['#request-dialog']={showModal(){this.shown=true;}};
+const call={id:'call_9',type:'function',function:{name:'get_order',arguments:'{}'}};
+const record={id:'request-one',target:'local',fixture_id:'refund',scenario:'pack_control',check_ids:['correctness'],status:'completed',valid:true,score:null,score_message:'No semantic scorer.',first_token_reason:'Answered with a tool call',elapsed_ms:30,output:'',output_chars:0,tool_calls:[],evaluation:{scorer:'none'}};
+state.detail={report:{manifest:{config:{retention:'failures'}},requests:[record]}};
+openRequest('request-one');
+let markup=nodes['#request-dialog'].innerHTML;
+assert.match(markup,/<strong>Answered with a tool call<\/strong><\/p><p class="body-not-retained">Tool calls not retained \(retention: failures\)\.<\/p>/);
+assert.doesNotMatch(markup,/No answer text was recorded/);
+Object.assign(record,{tool_calls:[call],output:'Let me look that up.',output_chars:20});openRequest('request-one');
+markup=nodes['#request-dialog'].innerHTML;
+assert.match(markup,/<strong>Answered with a tool call<\/strong><\/p><pre>get_order\(\{\}\)<\/pre><pre>Let me look that up.<\/pre>/);
+""")

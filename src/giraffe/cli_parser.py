@@ -38,12 +38,6 @@ class ModelSelectionError(ValueError):
     """A URL-only run needs an explicit model choice before it can start."""
 
 
-class LegacyNonstream(argparse.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        namespace.stream = False
-        namespace._legacy_nonstream = True
-
-
 class FullHelp(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         parser.show_advanced = True
@@ -51,7 +45,21 @@ class FullHelp(argparse.Action):
         parser.exit()
 
 
+class RemovedFlag(argparse.Action):
+    """Record a removed run flag so parsing can name its replacement after resolving every option."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace._removed_flag = (self.option_strings[0], values)
+
+
 class ArgumentParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, extras = super().parse_known_args(args, namespace)
+        if hasattr(parsed, "_removed_flag"):
+            flag, value = parsed._removed_flag
+            raise UsageError(f"{flag} was removed; {removed_flag_replacement(parsed, flag, value)}.")
+        return parsed, extras
+
     def format_help(self) -> str:
         hidden = [(action, action.help) for action in self._actions
                   if getattr(action, "advanced", False) and not getattr(self, "show_advanced", False)]
@@ -205,6 +213,8 @@ def parser() -> argparse.ArgumentParser:
     show.add_argument("--output-format", choices=["text", "json"], default="text")
     destination = ("Saved questions: a local request-pack JSON (created if missing); "
                    "default: the JSON --config file's request_pack")
+    output = ("Write the configuration with its saved questions to this JSON file instead of rewriting "
+              "--config (needed for a YAML or stdin --config)")
     paste = question_actions.add_parser(
         "paste", help="Paste request: preview raw chat request bodies as saved questions; --save adds them")
     paste.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
@@ -213,12 +223,14 @@ def parser() -> argparse.ArgumentParser:
                        help="One request body (.json) or one per line (.jsonl); - reads stdin")
     paste.add_argument("--name", action="append", dest="names", default=[], metavar="NAME",
                        help="Name the saved question; repeat in request order (default: request-1, request-2, ...)")
+    paste.add_argument("--output", type=Path, metavar="PATH", help=output)
     paste.add_argument("--save", action="store_true",
                        help="Save every request, or none if any has a Rejected field or error")
     paste.add_argument("--output-format", choices=["text", "json"], default="text")
     check = question_actions.add_parser("answer-check", help="Add or change a saved question's answer check")
     check.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
     check.add_argument("--request-pack", dest="request_pack_file", metavar="PATH", help=destination)
+    check.add_argument("--output", type=Path, metavar="PATH", help=output)
     check.add_argument("--case", required=True, dest="fixture_id", help="Saved question ID")
     check.add_argument("--scorer", required=True, choices=["none", "exact", "contains", "json", "judge"],
                        help="none = No answer check")
@@ -270,12 +282,13 @@ def parser() -> argparse.ArgumentParser:
     init.add_argument("--url", help="Endpoint to discover the served model from")
     init.add_argument("--output", type=Path, default=Path("giraffe.yaml"))
     init.add_argument("--force", action="store_true", help="Replace an existing configuration")
-    storage = commands.add_parser("storage", help=argparse.SUPPRESS)
+    # Parents of the `runs` subcommands; they are not commands themselves.
+    storage = argparse.ArgumentParser(add_help=False)
     storage.add_argument("--runs-dir", type=Path, default=Path("runs"))
     storage.add_argument("--output-format", choices=["text", "json"], default="text")
     storage_flags(storage)
     auto_cleanup_flags(storage)
-    cleanup = commands.add_parser("cleanup", help=argparse.SUPPRESS)
+    cleanup = argparse.ArgumentParser(add_help=False)
     cleanup.add_argument("--runs-dir", type=Path, default=Path("runs"))
     cleanup.add_argument("--older-than", type=nonnegative, dest="older_than_days", metavar="DAYS")
     cleanup.add_argument("--keep-latest", type=nonnegative, metavar="N",
@@ -283,7 +296,7 @@ def parser() -> argparse.ArgumentParser:
     cleanup.add_argument("--max-total", type=cleanup_size, dest="max_total_bytes", metavar="SIZE",
                          help="Positive target size on disk; use --older-than 0 to remove all unprotected runs")
     cleanup.add_argument("--yes", action="store_true", help="Delete the previewed candidates")
-    keep = commands.add_parser("keep", help=argparse.SUPPRESS)
+    keep = argparse.ArgumentParser(add_help=False)
     keep.add_argument("run_dir", type=Path, metavar="RUN_DIR")
     keep.add_argument("--off", action="store_true", help="Remove the cleanup protection marker")
     runs = commands.add_parser("runs", help="List, clean up or protect saved runs")
@@ -291,11 +304,8 @@ def parser() -> argparse.ArgumentParser:
     for name, parent, description in (("list", storage, "Show saved-run sizes and limits"),
                                        ("cleanup", cleanup, "Preview or delete old runs"),
                                        ("keep", keep, "Protect a run from cleanup")):
-        nested = run_actions.add_parser(name, parents=[parent], add_help=False, help=description)
+        nested = run_actions.add_parser(name, parents=[parent], help=description)
         nested.set_defaults(command={"list": "storage"}.get(name, name))
-    hidden_commands = {"storage", "cleanup", "keep"}
-    commands._choices_actions[:] = [action for action in commands._choices_actions
-                                   if action.dest not in hidden_commands]
     for name in ("run", "cold-start"):
         run = commands.add_parser(name, help="Run the suite" if name == "run" else
                                   "Explicitly restart one configured target and test readiness",
@@ -327,7 +337,6 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--url", help="OpenAI-compatible origin, API base, or chat-completions URL")
         run.add_argument("--model", help="Model name served by the endpoint")
         run.add_argument("--api-key-env", help="Name of an environment variable containing the key")
-        run.add_argument("--concurrency", type=int, help="Set both the simultaneous-request limit and default check concurrency (legacy)")
         run.add_argument("--simultaneous-limit", "--max-concurrency", type=int, help="Simultaneous limit across the suite (default: Not set)")
         run.add_argument("--default-concurrency", type=int, help="Default parallelism for checks (default: 4)")
         run.add_argument("--no-simultaneous-limit", action="store_true", help="Leave simultaneous target requests without a suite ceiling")
@@ -348,17 +357,15 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--unresponsive-for", type=float, dest="unresponsive_for_seconds",
                          help="Minimum seconds without response body data before stopping a target (default: 45; headers and readiness polls do not reset it)")
         run.add_argument("--checks", metavar="CHECKS", help="Comma-separated names: " + ", ".join(CHECK_NAMES))
-        run.add_argument("--structured-output", action="store_true", default=None, dest="structured_json",
-                         help="Include structured JSON output checks")
         run.add_argument("--skip-preflight", action="store_true", help="Skip the bounded connection/model probe")
         run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
         run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
-        run.add_argument("--tool-calling", action="store_true", default=None, help="Include tool-calling capability checks")
-        run.add_argument("--metrics", action="store_true", default=None, help="Include GPU metrics observations")
-        run.add_argument("--nonstream", action=LegacyNonstream, nargs=0, default=None, dest="stream", help=argparse.SUPPRESS)
+        for flag in REMOVED_FLAGS:
+            run.add_argument(flag, action=RemovedFlag, nargs="?" if flag == "--concurrency" else 0,
+                             dest="_removed_flag", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         run.add_argument("--no-stream", action="store_false", default=None, dest="stream", help="Disable streaming responses")
         run.add_argument("--overlap-models", action="store_true", default=None, help="Run targets concurrently within the shared request limit")
         run.add_argument("--fixtures", dest="custom_fixtures", help="Optional custom fixture JSON")
@@ -391,16 +398,13 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
                          help="Do not save report.html next to report.json (saved by default)")
         if name == "cold-start":
             run.add_argument("--restart", required=True, help="Name of target with restart_command")
-        legacy = {"--concurrency", "--metrics", "--structured-output", "--tool-calling", "--nonstream"}
         common = {"help", "help_all", "config", "url", "model", "api_key_env", "simultaneous_limit",
                   "default_concurrency", "max_requests", "max_duration_seconds", "request_timeout_seconds",
                   "max_output_tokens", "checks", "stream", "baseline", "baseline_name", "output", "output_format", "verbose",
                   "quiet", "fail_on", "junit", "summary_md", "no_html", "from_run", "skip_preflight", "restart"}
         advanced = run.add_argument_group("advanced (shown with --help-all)")
         for action in list(run._actions):
-            if legacy.intersection(action.option_strings):
-                action.help = argparse.SUPPRESS
-            elif action.dest not in common:
+            if action.dest not in common:
                 action.advanced = True
                 for group in run._action_groups:
                     if action in group._group_actions:
@@ -438,7 +442,6 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     save.add_argument("--runs-dir", type=Path, default=Path("runs"), help="Runs directory for named baselines")
     save.add_argument("--replace", action="store_true", help="Explicitly replace an existing baseline")
     save.add_argument("--output-format", choices=["text", "json"], default="text")
-    commands.metavar = "{" + ",".join(name for name in commands.choices if name not in hidden_commands) + "}"
     return app
 
 
@@ -510,8 +513,15 @@ def load_configuration(path: Path) -> dict:
         except json.JSONDecodeError as error:
             raise ValueError(f"Invalid JSON configuration: {error.msg} (line {error.lineno}, "
                              f"column {error.colno})") from None
+    elif path == Path("-"):
+        # Stdin holding JSON reads as a .json file does; anything else is YAML.
+        text = sys.stdin.read()
+        try:
+            values = json.loads(text)
+        except json.JSONDecodeError:
+            values = yaml.safe_load(text)
     else:
-        values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_bytes())
+        values = yaml.safe_load(path.read_bytes())
     if not isinstance(values, dict):
         raise ValueError("Configuration must be a YAML/JSON object")
     return values
@@ -523,15 +533,35 @@ def _say(message: str) -> None:
     say(message)
 
 
-def configuration_notes(config, notes):
-    config._migration_notes = list(dict.fromkeys([*notes, *config._migration_notes]))
-    for note in config._migration_notes:
-        _say(f"Migration: {note}")
-    return config
+# Removed run flags and commands, with what replaces them.
+REMOVED_FLAGS = {"--nonstream": "use --no-stream", "--structured-output": "add json to --checks",
+                 "--tool-calling": "add tools to --checks", "--metrics": "add gpu to --checks",
+                 "--concurrency": "use --simultaneous-limit N --default-concurrency N"}
+REMOVED_COMMANDS = {"storage": "runs list", "cleanup": "runs cleanup", "keep": "runs keep"}
 
 
-def migrated_configuration(values, model=RunConfig):
-    return configuration_notes(model.model_validate(values), [])
+def removed_flag_replacement(parsed: argparse.Namespace, flag: str, value: str | None) -> str:
+    """What replaces a removed flag; --concurrency keeps only the halves the parsed flags leave unset."""
+    if flag != "--concurrency":
+        return REMOVED_FLAGS[flag]
+    try:
+        value = str(int(value))
+    except (TypeError, ValueError):
+        value = "N"
+    parts = []
+    if parsed.simultaneous_limit is None and not parsed.no_simultaneous_limit:
+        parts.append(f"--simultaneous-limit {value}")
+    if parsed.default_concurrency is None:
+        parts.append(f"--default-concurrency {value}")
+    if not parts:
+        return "remove it, since your other concurrency flags already set both values"
+    return "use " + " ".join(parts)
+
+
+def reject_removed_command(arguments: list[str]) -> None:
+    """Name the replacement of a removed command; subcommand names are never abbreviated."""
+    if arguments and arguments[0] in REMOVED_COMMANDS:
+        raise UsageError(f"giraffe {arguments[0]} was removed; use giraffe {REMOVED_COMMANDS[arguments[0]]}.")
 
 
 # Flags that only describe a new target; a saved or file configuration already has its targets.
@@ -546,8 +576,8 @@ UNSET_FLAGS = {"no_max_requests": "max_requests", "no_max_duration": "max_durati
 OVERRIDE_DESTINATIONS = frozenset({
     *(name for name in RunConfig.model_fields if name not in {"checks", "limits"}),
     *RunConfig.model_fields["limits"].annotation.model_fields,
-    "checks", "concurrency", "default_concurrency", "simultaneous_limit", "no_max_requests", "no_max_duration",
-    "no_simultaneous_limit", "request_pack_file", "structured_json", "metrics", "tool_calling", *FIRST_TARGET_FLAGS})
+    "checks", "default_concurrency", "simultaneous_limit", "no_max_requests", "no_max_duration",
+    "no_simultaneous_limit", "request_pack_file", *FIRST_TARGET_FLAGS})
 
 
 def from_overrides(command: argparse.ArgumentParser) -> list[str]:
@@ -587,14 +617,7 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
     `saved` is the configuration of the `--from` run when the caller already read it. `opened` receives every
     file this read (by what it is), exactly as opened, for the run's output check.
     """
-    for dest, flag, replacement in (("structured_json", "--structured-output", "--checks json"),
-                                     ("tool_calling", "--tool-calling", "--checks tools"),
-                                     ("metrics", "--metrics", "--checks gpu")):
-        if getattr(args, dest, None):
-            print(f"Deprecated: {flag}; use {replacement}.", file=sys.stderr)
-    if getattr(args, "_legacy_nonstream", False):
-        print("Deprecated: --nonstream; use --no-stream.", file=sys.stderr)
-    values, notes = {}, []
+    values = {}
     opened = {} if opened is None else opened
     if args.config:
         if args.config != Path("-"):
@@ -630,9 +653,6 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
         value = getattr(args, name, None)
         if value is not None and name not in {"checks", "limits"}:
             values[name] = value
-    if args.concurrency is not None:
-        values["default_concurrency"] = args.concurrency
-        notes.append(f"--concurrency {args.concurrency} sets both the simultaneous-request limit and default_concurrency; use --simultaneous-limit to set only the ceiling.")
     if args.default_concurrency is not None:
         values["default_concurrency"] = args.default_concurrency
     for field, dest in FIELD_DESTINATIONS.items():
@@ -643,14 +663,6 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
             values[field] = None
     if args.checks is not None:
         values["checks"] = [part.strip() for part in args.checks.split(",") if part.strip()]
-    elif isinstance(values.get("checks"), list):
-        # Explicit CLI opt-ins can extend a saved selection. An explicit --checks
-        # list remains authoritative, including when it deselects optional tests.
-        # Malformed selections are left for model validation to report.
-        values["checks"] = list(values["checks"])
-        for flag, check in (("structured_json", "json"), ("metrics", "gpu"), ("tool_calling", "tools")):
-            if getattr(args, flag, None) and check not in values["checks"]:
-                values["checks"].append(check)
     limits = dict(values.get("limits") or {})
     for name in RunConfig.model_fields["limits"].annotation.model_fields:
         value = getattr(args, name, None)
@@ -668,7 +680,7 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
         if getattr(args, key, None) is not None:
             values["targets"][0][key] = getattr(args, key)
     args._configuration_input = values
-    return configuration_notes(RunConfig.model_validate(values), notes)
+    return RunConfig.model_validate(values)
 
 
 def discover_model(args: argparse.Namespace, values: dict | None = None, target: dict | None = None) -> str:

@@ -5,7 +5,7 @@ from .deployment import REDACTED, redact_url, sanitize
 # Only known CLI settings may retain values. New/abbreviated flags fail closed,
 # so future inline prompts, headers or credentials cannot silently enter reports.
 _VALUE_FLAGS = frozenset("""
---config --manifest --url --model --api-key-env --concurrency --simultaneous-limit
+--config --manifest --url --model --api-key-env --simultaneous-limit
 --default-concurrency --max-requests --max-duration --max-memory --request-timeout
 --max-output-tokens --context-limit --samples --sustained-seconds --stop-after-errors
 --unresponsive-after-failures --unresponsive-for --checks --deployment-file

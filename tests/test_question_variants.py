@@ -1,6 +1,8 @@
 """Question variants: naming, change summaries, family rules, run exclusion, CLI and web."""
 
 import json
+import os
+import stat
 
 import pytest
 from pydantic import ValidationError
@@ -263,7 +265,7 @@ def test_inline_config_converts_missing_parents_like_files(tmp_path, capsys):
     path = tmp_path / "config.json"
     path.write_text(json.dumps(values))
     assert main(["validate", "--config", str(path)]) == 0
-    assert "Question 'orphan': parent 'gone' not found; imported as an ordinary question." in capsys.readouterr().err
+    assert "Warning: Question 'orphan': parent 'gone' not found; imported as an ordinary question." in capsys.readouterr().out
     loaded = RunConfig.model_validate(values)
     assert loaded.request_pack.cases[1].parent is None and loaded.request_pack.cases[1].note is None
     # PR2's question commands read the same conversion and warning.
@@ -615,6 +617,23 @@ def test_cli_remove_every_question_empties_a_request_pack_file(tmp_path, capsys)
     assert code == 0 and out == ""
     from giraffe.paste_request import QuestionFile
     assert QuestionFile(settings, str(path)).cases == []
+
+
+def test_cli_writes_through_a_symlinked_request_pack_and_keeps_its_mode(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    (tmp_path / "real").mkdir()
+    real = tmp_path / "real" / "pack.json"
+    real.write_text(json.dumps(pack(case(), variant())))
+    real.chmod(0o640)
+    link = tmp_path / "pack.json"
+    link.symlink_to("real/pack.json")
+    code, _, err = run_cli(capsys, "note", "--config", settings, "--request-pack", link,
+                           "--case", "refund.v2", "--text", "linked")
+    assert code == 0, err
+    assert link.is_symlink() and os.readlink(link) == "real/pack.json"
+    assert json.loads(real.read_text())["cases"][1]["note"] == "linked"
+    assert stat.S_IMODE(real.stat().st_mode) == 0o640
 
 
 def test_cli_lists_but_does_not_rewrite_a_yaml_config(tmp_path, capsys):

@@ -713,10 +713,9 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
 
 
 def tool_call_reply(record: RequestRecord) -> bool:
-    """A completed saved-question reply that made tool calls instead of answering."""
+    """A completed saved-question reply that made tool calls, with or without text beside them."""
     return (record.status == "completed" and record.valid and bool(record.tool_calls)
-            and record.workload.get("request_source") == "request_pack"
-            and not final_answer(record.output)[0].strip())
+            and record.workload.get("request_source") == "request_pack")
 
 
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
@@ -750,7 +749,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })
     if tool_call_reply(record):
-        # An answer check counts a tool call instead of an answer as not correct.
+        # An answer check counts a tool-call reply as not correct, even with text beside it.
         from giraffe.client import TOOL_CALL_REPLY
         return record.model_copy(update={"score": False, "score_message": TOOL_CALL_REPLY})
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):

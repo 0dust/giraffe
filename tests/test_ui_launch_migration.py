@@ -1,20 +1,15 @@
 """Launch notes and traffic headlines preserve warning and count semantics."""
 
 
+import pytest
+
 from tests.test_ux_catalogue import browser_logic
 
 
-def test_migration_notes_use_neutral_status_and_keep_warning_styles():
+@pytest.mark.realtime(reason="browser_logic runs node")
+def test_setting_warnings_keep_warning_styles():
     browser_logic(r'''
-state.migrationNotes=['Earlier Giraffe versions <example>'];
-const markup=renderMigrationNotes();
-assert.match(markup,/<div class="notice migration-notes" role="status">/);
-assert.match(markup,/<strong>Imported from an earlier Giraffe version<\/strong>/);
-assert.match(markup,/&lt;example&gt;/);
-assert.doesNotMatch(markup,/notice warning/);
 assert.match(renderSettingIssues([{msg:'Real warning',fields:['concurrency']}],'warning'),/notice warning setting-issue/);
-state.dismissedMigrationNotes=[...state.migrationNotes];
-assert.equal(renderMigrationNotes(),'');
 ''')
 
 

@@ -183,7 +183,7 @@ def test_arrivals_cancelled_at_run_deadline_are_not_a_pass(monkeypatch):
 
     async def scenario():
         with SimEndpoint(first_token_delay=.4) as server:
-            c=load_configuration(targets=[{'name':'local','url':server.url,'model':'test'}],concurrency=16,max_duration_seconds=1,load={'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':True},'rates':[8]},'schedule':{'duration_seconds':1,'finish_seconds':1},'pass_criteria':{'max_completion_ms':5000}})
+            c=load_configuration(targets=[{'name':'local','url':server.url,'model':'test'}],concurrency=16,max_duration_seconds=1,load={'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':True},'rates':[8]},'schedule':{'duration_seconds':1},'pass_criteria':{'max_completion_ms':5000}})
             return await run_suite(c)
 
     report=run_virtual(monkeypatch, scenario())
