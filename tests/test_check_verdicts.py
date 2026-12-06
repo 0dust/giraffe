@@ -365,3 +365,13 @@ def test_headline_details_share_the_check_detail_layer(monkeypatch):
     quiet = "\n".join(summary_lines(summary, term))
     assert DETAIL_HINT in quiet and "maximum run duration" not in quiet
     assert "maximum run duration" in "\n".join(summary_lines(summary, term, verbose=True))
+
+
+def test_condition_counts_exclude_baseline_answers():
+    records = [record(f"b{i}", "f", "Mip" if i == 0 else LIST.strip(), score=i != 0, scenario="recovery_baseline")
+               for i in range(10)]
+    records += [record(f"s{i}", "f", "Mip") for i in range(20)]
+    records += [record(f"r{i}", "f", LIST.strip(), score=True, scenario="recovery") for i in range(10)]
+    head, _ = answer_verdict("recovery", "condition", [row("f", 1, 10, 20, 30)], records, {}, Limits(), PASSED, [])
+    assert head == ("Answers went wrong far more often with sustained traffic: f wrong in 20 of 30, "
+                    "versus f wrong 1 of 10 before it.")

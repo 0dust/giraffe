@@ -34,7 +34,7 @@ from .deployment import fixture_hash
 from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
-from .check_verdicts import (answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
+from .check_verdicts import (CONTROL_SCENARIOS, answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
                              correctness_sentence, remedy_engine, load_pass, mechanism_remedy, misses, misses_text, parallel_remedy,
                              recovery_pass, serving_pass, timing_pass)
 from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows, solo_flags
@@ -3048,7 +3048,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             # Interrupted cancellation requests are never graded; every other answer counts.
             answered = [r for r in records if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}]
             # Warm-up and the check's own baseline ran before any cancellation or sustained traffic.
-            control = [r for r in warm + answered if r.scenario in {"warm", "cancellation_baseline", "recovery_baseline"}]
+            control = [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS]
             answer_failures = _answer_failures(answered, control)
             if check_id == "recovery" and metrics["accuracy"] is not None and metrics["accuracy"] >= limits.min_correctness:
                 answer_failures = []

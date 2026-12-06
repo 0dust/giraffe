@@ -115,9 +115,12 @@ def _low(text: str) -> str:
     return text[:1].lower() + text[1:]
 
 
+CONTROL_SCENARIOS = {"warm", "cancellation_baseline", "recovery_baseline"}
+
+
 def _scope(check_id: str, records: list) -> str:
     return (" sustained-traffic requests" if check_id == "recovery"
-            and all(r.scenario == "sustained" for r in records if r.score is False) else "")
+            and all(r.scenario == "sustained" for r in records if r.score is not None) else "")
 
 
 PROBLEMS = {"request_errors": "request or protocol failures were observed",
@@ -201,6 +204,8 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
                    mechanism: dict, problems: list[str]) -> tuple[str, list[str]]:
     """One head sentence naming the failure and its layer, plus detail sentences for the detail layer."""
     condition, name = CONDITION[check_id], MECHANISM[check_id]
+    # Counts "with the condition" exclude warm-up and baseline answers, as condition_failed/scored do.
+    records = [r for r in records if r.scenario not in CONTROL_SCENARIOS]
     scope = _scope(check_id, records)
     by_fixture = {row["fixture_id"]: row for row in misses(records)}
 
