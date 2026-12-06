@@ -649,6 +649,9 @@ def _track_live_progress(job: dict, event: dict, max_requests: int | None) -> di
     # progress/events (including events from third-party runner integrations).
     event = run_wire.public_progress(event)
     run_wire.remember_request_counts(job, event.get("request_counts"))
+    if isinstance(event.get("comparison"), dict):
+        # Compare variant: the latest results; stored events and progress keep only the round numbers.
+        job["live_comparison"] = event["comparison"]
     if event.get("event") == "timeout_warning" and isinstance(event.get("timeout_warning"), dict):
         warning = deepcopy(event["timeout_warning"])
         warnings = job.setdefault("live_timeout_warnings", OrderedDict())
@@ -670,8 +673,8 @@ def _track_live_progress(job: dict, event: dict, max_requests: int | None) -> di
         if not event["event"].startswith("check_") and event["event"] != "run_finished":
             if "partial_report_deadline" in job:
                 event.update(phase="saving_partial_report", message="Saving partial report…")
-            job["progress"] = {key: value for key, value in event.items() if key != "request_counts"}
-        job["events"].append({key: value for key, value in event.items() if key != "request_counts"})
+            job["progress"] = {key: value for key, value in event.items() if key not in {"request_counts", "comparison"}}
+        job["events"].append({key: value for key, value in event.items() if key not in {"request_counts", "comparison"}})
         del job["events"][:-MAX_LIVE_EVENTS]
     index = job.get("condition_requests")
     if index is None:
@@ -820,6 +823,18 @@ class TryExample(SessionCredentials):
     config: ConfigDraft
     fixture_id: str
     target_name: str
+
+
+class CompareVariant(SessionCredentials):
+    """Compare variant choices: the other questions (``fixture_ids``), an optional reference
+    (default: the family's original), one target, rounds and Save answers."""
+
+    config: ConfigDraft
+    target_name: str
+    fixture_ids: list[str] = Field(min_length=1, max_length=10)
+    reference: str | None = None
+    rounds: int = Field(default=10, ge=3, le=30)
+    save_answers: bool = True
 
 
 class SaveBaseline(Model):
@@ -2256,7 +2271,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         elif key == "checks":
                             result[key] = [{"status": check["status"]} for check in value]
                         elif key == "manifest":
-                            result[key] = {"config": {"targets": _targets(value.get("config", {}))}}
+                            config = value.get("config", {})
+                            result[key] = {"config": {"targets": _targets(config), **(
+                                {"compare_variant": config["compare_variant"]} if config.get("compare_variant") else {})}}
                         elif key == "baseline":
                             result[key] = {"saved_baseline_id": value["saved_baseline_id"]} if (
                                 value and "saved_baseline_id" in value) else None
@@ -2393,7 +2410,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             counts[check["status"]] += 1
         request_counts = detail["progress"].get("request_counts")
         return {key: detail[key] for key in ("id", "state", "activity", "terminal", "recoverable", "recovery", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
-                                             "started_at", "finished_at", "bytes", "kept")} | {
+                                             "started_at", "finished_at", "bytes", "kept", "kind")} | {
             "run_id": report.get("run_id"), "overall": report.get("overall"),
             "targets": _targets(detail["config"]), "check_counts": counts,
             "request_counts": request_counts}
@@ -2902,6 +2919,33 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         return await start_run(StartRun(config=config, api_keys=[credential for credential
                                in body.api_keys if credential.target == body.target_name]))
 
+    def compare_variant_run(body: CompareVariant) -> tuple[RunConfig, dict]:
+        from giraffe.compare_variant import compare_config, preview
+
+        try:
+            config = compare_config(body.config, target_name=body.target_name, questions=body.fixture_ids,
+                                    reference=body.reference, rounds=body.rounds, save_answers=body.save_answers)
+        except (ValidationError, ValueError) as exc:
+            message = str(exc) if not isinstance(exc, ValidationError) else "; ".join(
+                ".".join(map(str, item["loc"])) + ": " + item["msg"] for item in exc.errors())
+            raise HTTPException(422, message) from exc
+        return config, preview(config, observations=load_observations(root, config, cache=observation_cache))
+
+    @app.post("/api/runs/compare-variant/preview")
+    async def compare_variant_preview(body: CompareVariant):
+        """Request counts, judge requests, minimum rounds and any refusal; sends nothing."""
+        return (await run_in_threadpool(compare_variant_run, body))[1]
+
+    @app.post("/api/runs/compare-variant", status_code=202)
+    async def compare_variant(body: CompareVariant):
+        require_restart_allowed(body.config)
+        body.attach_api_keys(body.config)
+        config, result = await run_in_threadpool(compare_variant_run, body)
+        if result["refusal"]:
+            raise HTTPException(422, result["refusal"])
+        return await start_run(StartRun(config=config, api_keys=[credential for credential
+                               in body.api_keys if credential.target == body.target_name]))
+
     @app.get("/api/storage")
     async def get_storage():
         def read_storage():
@@ -2975,7 +3019,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except (OSError, ValueError, TypeError, KeyError, ValidationError, RecursionError):
                 # One unreadable run must not hide the rest of History.
                 rows.append(dict.fromkeys(("run_id", "overall", "abort_reason", "stop_kind", "progress",
-                                           "baseline_id", "started_at", "finished_at", "bytes"))
+                                           "baseline_id", "started_at", "finished_at", "bytes", "kind"))
                             | {"id": directory.name, "state": states.RUN_ERROR, "activity": None, "terminal": True,
                                "recoverable": False, "recovery": dict(NO_RECOVERY),
                                "error": "Saved run files are unreadable.",
@@ -3433,6 +3477,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         detail = run_detail(body.run_id, snapshot=snapshot)
         if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
             raise HTTPException(409, "Wait for the run report before saving a baseline")
+        if detail["kind"] == "compare_variant":
+            from giraffe.compare_variant import NOT_A_BASELINE
+            raise HTTPException(422, NOT_A_BASELINE)
         try:
             return baselines.save_named_baseline(root, _directory(root, body.run_id) / "report.json",
                                                  name, replace=body.replace)

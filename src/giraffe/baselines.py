@@ -106,6 +106,8 @@ def save_named_baseline(runs_dir: Path, source: Path, name: str, *, replace: boo
         report = RunReport.model_validate_json(stream.read())
     if report.observations.get("interrupted"):
         raise ValueError("Choose a completed run before saving a named baseline")
+    from .compare_variant import refuse_baseline
+    refuse_baseline(report)
     config = report.manifest.get("config", {})
     targets = config.get("targets", []) if isinstance(config, dict) else None
     if not isinstance(targets, list) or any(not isinstance(target, dict) for target in targets):

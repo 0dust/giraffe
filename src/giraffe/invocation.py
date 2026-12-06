@@ -12,7 +12,7 @@ _VALUE_FLAGS = frozenset("""
 --metrics-url --host-metrics-url --metrics-api-key-env --metrics-profile --fixtures
 --request-pack --retention --ca-bundle --proxy --first-output-ms --latency-ms
 --stream-gap-ms --min-output-tokens-per-second --max-error-rate --min-correctness
---case --target --regression-percent --regression-rate-points --baseline --baseline-name --output --save-config --output-format --runs-dir --restart
+--case --reference --rounds --target --regression-percent --regression-rate-points --baseline --baseline-name --output --save-config --output-format --runs-dir --restart
 """.split())
 _URL_FLAGS = frozenset({"--url", "--metrics-url", "--host-metrics-url", "--proxy"})
 
@@ -28,7 +28,7 @@ def cli_invocation(argv: list[str]) -> dict:
     result = []
     value_flag = None
     for index, arg in enumerate(argv):
-        if index == 0 and arg in {"run", "cold-start", "try-example"}:
+        if index == 0 and arg in {"run", "cold-start", "try-example", "compare-variant"}:
             result.append(arg)
         elif arg.startswith("--"):
             flag, equals, value = arg.partition("=")

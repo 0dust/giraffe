@@ -205,6 +205,8 @@ def _pack_summary(config: RunConfig) -> dict[str, Any]:
         quotas = {target.name: base + (index < extra) for index, target in enumerate(config.targets)}
     judge_ids = {case.fixture_id for case in cases if case.scorer == "judge"}
     planned_judged = len(judge_ids) if quiet else 0
+    if config.compare_variant is not None:  # every question is sent and judged once per round
+        planned, planned_judged = quiet * config.compare_variant.rounds, planned_judged * config.compare_variant.rounds
     load_plan = None
     if "load" in config.checks and active_pack(config):
         from giraffe.load_test import load_time_plan

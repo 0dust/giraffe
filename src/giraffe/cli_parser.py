@@ -230,6 +230,28 @@ def parser() -> argparse.ArgumentParser:
     trial.add_argument("--output", type=Path)
     trial.add_argument("--output-format", choices=["text", "json"], default="text")
     storage_flags(trial)
+    compare = commands.add_parser(
+        "compare-variant", help="Compare variant: send questions of one family in shuffled rounds against one target",
+        description="Compare variant: each round sends the reference and every chosen question once, one request at "
+                    "a time, in a new shuffled order. Results compare each question with the reference: answers, "
+                    "time to first output, time per output token and cache use. Never a baseline.")
+    compare.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
+    compare.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                         help="Use the saved questions in this request-pack JSON, as run --request-pack would")
+    compare.add_argument("--target", required=True, dest="target_name", help="Target name")
+    compare.add_argument("--reference", help="Question the others are compared with (default: the family's original)")
+    compare.add_argument("--case", required=True, action="append", dest="fixture_ids", metavar="ID",
+                         help="Another question of the same family; repeat for up to 10")
+    compare.add_argument("--rounds", type=int, default=10, help="Rounds, 3-30 (default: 10)")
+    compare.add_argument("--no-save-answers", dest="save_answers", action="store_false",
+                         help="Do not keep reply text; results show 'Reply not saved'")
+    compare.add_argument("--dry-run", action="store_true",
+                         help="Print request counts, minimum rounds for a timing verdict and any refusal; send nothing")
+    compare.add_argument("--replies", action="store_true", help="Also print each round's replies")
+    compare.add_argument("--output", type=Path)
+    compare.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    compare.add_argument("--output-format", choices=["text", "json"], default="text")
+    storage_flags(compare)
     web = commands.add_parser("ui", aliases=["web"], help="Open the local web interface")
     web.add_argument("--port", type=int, default=8765)
     web.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
@@ -391,6 +413,9 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
     report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <file name>.report.html beside any other report file; never the input or a non-Giraffe file)")
+    report.add_argument("--replies", action="store_true", help="Compare variant runs: also print each round's replies")
+    report.add_argument("--output-format", choices=["text", "json"], default="text",
+                        help="json prints the run summary with Compare variant results, including per-round replies")
     export = commands.add_parser("export", help="Print a sanitized reproduction snapshot as JSON")
     export.add_argument("report", type=Path)
     inspect = commands.add_parser("inspect", help="Print recorded deployment, per-user outcomes, telemetry and comparison JSON")

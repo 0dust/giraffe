@@ -142,6 +142,9 @@ def run_headline(report: RunReport) -> str:
     summary = _summary_text(report)
     if re.search(r"could not connect|no checks could run", summary, re.I):
         return short_reason(summary)[0]
+    comparison = report.observations.get("compare_variant")
+    if isinstance(comparison, dict) and comparison.get("rounds_text"):
+        return f"Compare variant: {comparison['rounds_text']}"  # no pass/fail result
     checks = [check for check in report.checks if check.id != states.CHECK_ID_BASELINE]
     if not checks:
         return "No checks ran"

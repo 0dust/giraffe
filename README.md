@@ -212,6 +212,10 @@ lists a question's stack. **Paste request** (Add question → Paste request, or
 into saved questions and shows what was kept, ignored, added or rejected.
 **Make variant** (or `giraffe questions make-variant --config CFG --case ID`) saves an edited copy of a question, so you can try a prompt change without losing the original
 ([question variants](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#question-variants)).
+**Compare variant** (Try one, or `giraffe compare-variant --config CFG --target NAME --case ID`)
+sends a question and its variants in shuffled rounds and says whether each variant answers better
+or worse and is faster or slower to first output and per token, using a sign test across rounds
+([Compare variant](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#compare-variant)).
 See the [Load test guide](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#load-test)
 for traffic patterns, answer checks and configuration examples.
 

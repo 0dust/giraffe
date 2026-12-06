@@ -1591,7 +1591,7 @@ class _Run:
                     except Exception:
                         logger.exception("Could not persist terminal request %s", record.id)
 
-    async def group(self, target, client, specs, scenario, count=None, concurrency=1, checks=()):
+    async def group(self, target, client, specs, scenario, count=None, concurrency=1, checks=(), after_request=None):
         count = count if count is not None else self.config.samples
         workload = specs[0].workload if specs else {}
         request_parameters = {"concurrency": concurrency,
@@ -1622,6 +1622,8 @@ class _Run:
                     try:
                         results[index] = await self.request(
                             target, client, spec, request_parameters=request_parameters)
+                        if after_request is not None:
+                            after_request(index, results[index])
                     except BaseException:
                         failed = True
                         current = asyncio.current_task()
@@ -1997,7 +1999,9 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 else:
                     await run.group(target, client, initial_specs, "initial", count=1)
             run.finish_checks(target.name, {"access"})
-            if config.stream and not gateway_only and hasattr(client, "token_evidence_probe"):
+            # Compare variant sends only the chosen questions (no setup probe), as its request count says.
+            if (config.stream and not gateway_only and hasattr(client, "token_evidence_probe")
+                    and config.compare_variant is None):
                 # A one-token inference can still have a slow first response.
                 # Share one configured timeout across compatibility retries.
                 probe_end = min(run.deadline, clock.monotonic() + config.request_timeout_seconds)
@@ -2078,6 +2082,11 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             run.finish_checks(target.name, {"context"})
             for check_id in ("correctness", "json"):
                 if check_id in enabled:
+                    if check_id == "correctness" and run.pack_specs and config.compare_variant is not None:
+                        from .compare_variant import execute_rounds
+                        await execute_rounds(run, target, client)
+                        run.finish_checks(target.name, {check_id})
+                        continue
                     if check_id == "correctness" and run.pack_specs:
                         await run.group(target, client, run.pack_specs, "pack_control",
                                         count=len(run.pack_specs), checks=["correctness"])
@@ -3723,7 +3732,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                         "cancel_after_chunks controls cancellation after useful answer chunks.")
     if run.pack_specs:
         warnings.append(CACHE_NOTE)
-        if "correctness" in config.checks:
+        if "correctness" in config.checks and config.compare_variant is None:
             repeat = LOAD_PASS if "load" in config.checks else repeat_pass_label(config.effective_check("correctness")["concurrency"])
             warnings.append(pack_schedule_note(repeat))
     observations = {"resources": {
@@ -3827,10 +3836,15 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         verdict_reason = None
     if outer_cancellation is not None and verdict_reason is None:
         verdict_reason = run.reason
+    overall = overall_status(checks, verdict_reason or next(iter(target_abort_reasons.values()), None),
+                             memory_limit_interrupted=memory_required_interrupted)
+    if config.compare_variant is not None:
+        from .compare_variant import build_comparison, without_verdict
+        checks, overall = without_verdict(checks)
+        observations["compare_variant"] = build_comparison(config, run.records, judging=judging_summary)
     report = RunReport(run_id=run_id, suite_version=__version__,
                      started_at=started_at, finished_at=_now(),
-                     overall=overall_status(checks, verdict_reason or next(iter(target_abort_reasons.values()), None),
-                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest, checks=checks,
+                     overall=overall, manifest=manifest, checks=checks,
                      requests=run.records, warnings=warnings, observations=observations,
                      abort_reason=verdict_reason, limits_reached=sorted(run.limits_reached))
     if outer_cancellation is not None:

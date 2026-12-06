@@ -531,7 +531,7 @@ def _main(argv: list[str] | None = None) -> int:
                     pass
 
     def emit(outcome: str, exit_code: int, **details) -> None:
-        if directory is not None and kind in {"run", "cold-start", "try-example"} and "stop_kind" not in details:
+        if directory is not None and kind in {"run", "cold-start", "try-example", "compare-variant"} and "stop_kind" not in details:
             cause = cause_of(report) or cause_of({"stop_cause": latest_cause})
             reason = report.abort_reason if report is not None else cause.text if cause else None
             details = {**finished_fields(cause, reason), **details}
@@ -917,7 +917,16 @@ def _main(argv: list[str] | None = None) -> int:
             if html_path is None and args.run_dir.is_dir():
                 html_path = companion_html(json_path)
             _ci_outputs(report, args, json_path, html_path, directory)
-            _print_result(report, json_path, html_path, {}, directory=directory)
+            if json_output:
+                from giraffe.compare_variant import run_kind
+
+                emit(report.overall, 0, run_id=report.run_id, run_kind=run_kind(report.manifest.get("config", {})),
+                     abort_reason=report.abort_reason, request_counts=report.observations.get("request_counts"),
+                     compare_variant=report.observations.get("compare_variant"),
+                     report_paths={"json": str(json_path.resolve()),
+                                   "html": str(html_path.resolve()) if html_path else None})
+            else:
+                _print_result(report, json_path, html_path, {}, directory=directory, replies=args.replies)
             if deferred:
                 raise deferred[0]  # exit 4 after every output above was written
             return 0
@@ -1003,6 +1012,30 @@ def _main(argv: list[str] | None = None) -> int:
             config = try_example_config(migrated_configuration(validation_input, ConfigDraft),
                                         args.fixture_id, args.target_name)
             baseline = None
+        elif args.command == "compare-variant":
+            from giraffe.compare_variant import compare_config, preview, preview_lines
+            from giraffe.latency import load_observations
+
+            validation_input = load_configuration(args.config)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
+            opened = {"the --config file": args.config}
+            config = compare_config(migrated_configuration(validation_input, ConfigDraft),
+                                    target_name=args.target_name, questions=args.fixture_ids,
+                                    reference=args.reference, rounds=args.rounds, save_answers=args.save_answers)
+            baseline = None
+            planned = preview(config, observations=load_observations(args.runs_dir, config))
+            if args.dry_run:
+                exit_code = states.EXIT_CODE_USAGE if planned["refusal"] else 0
+                if json_output:
+                    emit("refused" if planned["refusal"] else "preview", exit_code, preview=planned)
+                else:
+                    print("\n".join(preview_lines(config, planned)))
+                return exit_code
+            if planned["refusal"]:
+                raise ValueError(planned["refusal"])
+            for item in planned["warnings"]:
+                _warn(item)
         else:
             # Every file the run reads, exactly as its loader opened it: the output check below never
             # resolves an input again, so a file that appears after the read (recovery) cannot redirect it.
@@ -1015,6 +1048,8 @@ def _main(argv: list[str] | None = None) -> int:
                 baseline_file, reference = resolve_reference(args.baseline, args.baseline_name, args.runs_dir or Path("runs"))
                 opened["the --baseline report"] = baseline_file
                 baseline = load_report(baseline_file, follow_symlinks=reference is None)
+                from giraffe.compare_variant import refuse_baseline
+                refuse_baseline(baseline)
         runs_root = getattr(args, "runs_dir", None) or Path("runs")
         directory = args.output or runs_root / datetime.now(timezone.utc).strftime(
             "%Y%m%dT%H%M%S.%fZ"
@@ -1049,7 +1084,7 @@ def _main(argv: list[str] | None = None) -> int:
 
         warnings = []
         guard = None
-        if args.command in {"run", "cold-start", "try-example"}:
+        if args.command in {"run", "cold-start", "try-example", "compare-variant"}:
             from giraffe.open_files import open_file_guard
 
             guard = open_file_guard(config, raise_limit=True)
@@ -1316,6 +1351,8 @@ def _main(argv: list[str] | None = None) -> int:
             warnings = list(dict.fromkeys([*warnings, *model_warnings]))
             report = _retained(report)
             exit_code = states.EXIT_CODE_CANCELLED if cancelled is not None else states.EXIT_CODES.get(report.overall, states.EXIT_CODE_DEFAULT)
+            if cancelled is None and config.compare_variant is not None and report.overall == "skipped":
+                exit_code = 0  # Compare variant has no pass/fail result
             # The aggregate verdict prioritizes failed checks over blocked targets.
             # A client error can also occur after all of its checks already failed.
             operational_error = (any(check.required and check.status == "blocked" for check in report.checks)
@@ -1339,10 +1376,13 @@ def _main(argv: list[str] | None = None) -> int:
                      performance=report.performance,
                      **finished_fields(cause_of(report), report.abort_reason), resources=resources, auto_cleanup=cleanup_result,
                      **({"summary": summary} if summary else {}),
+                     **({"compare_variant": report.observations["compare_variant"]}
+                        if "compare_variant" in report.observations else {}),
                      report_paths={"json": str(json_path.resolve()), "html": str(html_path.resolve()) if html_path else None})
             else:
                 _print_result(report, json_path, html_path, resources, directory=directory, verbose=getattr(args, "verbose", False),
-                              quiet=getattr(args, "quiet", False), after_progress=_console().printed)
+                              quiet=getattr(args, "quiet", False), after_progress=_console().printed,
+                              replies=getattr(args, "replies", False))
                 if live is not None and (hint := live.rerun_hint(directory, skip_preflight=args.skip_preflight)):
                     _say(hint)
             sys.stdout.flush()
@@ -1496,7 +1536,7 @@ def _ci_outputs(report: RunReport, args: argparse.Namespace, json_path: Path | N
 
 def _print_result(report: RunReport, json_path: Path, html_path: Path | None, resources: dict, *,
                   directory: Path | None = None, verbose: bool = False, quiet: bool = False,
-                  after_progress: bool = False) -> None:
+                  after_progress: bool = False, replies: bool = False) -> None:
     """``after_progress``: the run printed its header and progress on stderr. The blank line that separates them
     from the summary goes there too, so stdout still starts with the verdict line."""
     from .terminal_summary import print_run_summary
@@ -1504,6 +1544,11 @@ def _print_result(report: RunReport, json_path: Path, html_path: Path | None, re
     if after_progress and not quiet:
         _console().write([""])
     print_run_summary(report, json_path, html_path, directory=directory, verbose=verbose, quiet=quiet)
+    section = report.observations.get("compare_variant")
+    if section and not quiet:
+        from .compare_variant import comparison_lines
+
+        print("\n" + "\n".join(comparison_lines(section, replies=replies)))
     if verbose and not quiet:
         _print_memory(resources)
 

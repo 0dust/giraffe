@@ -2208,7 +2208,11 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
 
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
+    from .compare_variant import refuse_baseline
     from .gateway_policy import VERSION as POLICY_VERSION
+
+    refuse_baseline(baseline)
+    refuse_baseline(report)
 
     result = report.model_copy(deep=True)
     result.checks = [check for check in result.checks if check.id != "baseline"]
@@ -2912,6 +2916,8 @@ def save_baseline_report(source: Path, destination: Path, *, replace: bool = Fal
     if report is None:
         with os.fdopen(open_run_file(source, follow_symlinks=True), encoding="utf-8") as stream:
             report = RunReport.model_validate_json(stream.read())
+    from .compare_variant import refuse_baseline
+    refuse_baseline(report)
     retained = _retained(report)
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
