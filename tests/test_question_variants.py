@@ -693,6 +693,11 @@ def test_cli_variant_actions_write_a_yaml_config_to_output(tmp_path, capsys):
         == ["money"]
     assert json.loads((tmp_path / "remove.json").read_text())["request_pack"] is None
     assert path.read_bytes() == before
+    # --output only creates a file: an existing one is refused untouched, pointing at --config.
+    written = output.read_bytes()
+    code, _, err = run_cli(capsys, "note", "--config", path, "--output", output, "--case", "refund", "--text", "y")
+    assert code != 0 and f"Configuration already exists: {output}" in err and f"pass --config {output}" in err
+    assert output.read_bytes() == written
     code, _, err = run_cli(capsys, "note", "--config", path, "--output", output, "--request-pack", edited,
                            "--case", "refund.v2", "--text", "x")
     assert code != 0 and "Pass --request-pack or --output, not both" in err

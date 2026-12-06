@@ -460,9 +460,10 @@ unchanged. Without it, it edits the configuration's `request_pack`: a JSON
 configuration is saved in place with its other keys kept; a YAML configuration
 can be listed but is not rewritten. With `--output PATH`, as for `questions
 paste` and `questions answer-check`, the configuration with its saved questions
-is written to that JSON file instead; this is the route for a YAML
-configuration with inline `request_pack`, which `--request-pack` cannot be
-combined with. Pass that JSON file as `--config` for later commands.
+is written to that new JSON file instead (an existing file is refused); this is
+the route for a YAML configuration with inline `request_pack`, which
+`--request-pack` cannot be combined with. Pass that JSON file as `--config` for
+later commands.
 
 ```sh
 giraffe questions make-variant --config giraffe.yaml --output giraffe.json --case refund --from edited.json
