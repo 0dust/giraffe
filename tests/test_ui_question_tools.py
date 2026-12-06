@@ -60,6 +60,20 @@ def stack_from_js(case):
     return json.loads(result.stdout)
 
 
+def test_stack_rows_match_the_cli_word_for_word():
+    from tests.test_question_tools import STACK_ROWS, STACK_ROWS_QUESTION
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is needed to compute stack rows")
+    script = ("const m=await import(" + json.dumps((STATIC / "form-config.mjs").as_uri()) + ");"
+              "const item=" + json.dumps(STACK_ROWS_QUESTION) + ";const d=m.stackDetails(item);"
+              "console.log(JSON.stringify(d.messages.map((row,i)=>m.stackRowText(row,item.messages[i]))));")
+    result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == STACK_ROWS
+
+
 def test_stack_details_match_the_cli_formula_and_python_helper():
     js = stack_from_js(TOOL_QUESTION)
     expected = [len(message.get("content") or "") + (compact_len(message["tool_calls"]) if message.get("tool_calls") else 0)

@@ -34,6 +34,21 @@ VALID = stack({"role": "assistant", "content": None, "tool_calls": [call()]},
               {"role": "tool", "tool_call_id": "call_1", "content": '{"status":"refunded"}'})
 
 
+# Stack rows the CLI and the editor must both print, word for word (the UI test reuses these).
+STACK_ROWS_QUESTION = {"fixture_id": "rows", "scorer": "none", "tools": TOOLS, "messages": [
+    {"role": "system", "content": 'Line one\nC:\\path "quoted"'},
+    {"role": "user", "content": "A long opening line that keeps going well past the sixty character limit\n\n  and more"},
+    {"role": "assistant", "content": "", "tool_calls": [call()]},
+    {"role": "tool", "tool_call_id": "call_1", "content": '{"status":"refunded"}'},
+]}
+STACK_ROWS = [
+    '[0] System · 25 chars · "Line one C:\\path "quoted""',
+    '[1] User · 84 chars · "A long opening line that keeps going well past the sixty cha…"',
+    f'[2] Assistant tool call · {len(json.dumps([call()], separators=(",", ":")))} chars · get_order (call_1)',
+    '[3] Tool result · 21 chars · answers call_1 (get_order) · "{"status":"refunded"}"',
+]
+
+
 def case(messages=VALID, **updates):
     return {"fixture_id": "refund", "messages": messages, "scorer": "contains",
             "expected": "refunded", "tools": TOOLS, **updates}
@@ -233,7 +248,8 @@ def test_stack_details_and_text():
     assert lines[0] == "refund · 5 messages · uses tools"
     assert lines[1] == '[0] System · 24 chars · "You are a support agent."'
     assert lines[3].startswith("[2] Assistant tool call · ") and lines[3].endswith(" · get_order (call_1)")
-    assert lines[4] == '[3] Tool result · 21 chars · answers call_1 (get_order) · "{\\"status\\":\\"refunded\\"}"'
+    assert lines[4] == '[3] Tool result · 21 chars · answers call_1 (get_order) · "{"status":"refunded"}"'
+    assert stack_text(RequestPackCase.model_validate(STACK_ROWS_QUESTION)).splitlines()[1:-1] == STACK_ROWS
     assert lines[6] == f"Tools · 1 tool · {tools_chars(TOOLS)} chars · get_order"
 
 
@@ -311,6 +327,37 @@ def test_truncated_tool_call_follows_the_length_rules(monkeypatch, reasoning, er
     assert not record.valid and record.error == error
     assert record.first_token_reason != "Answered with a tool call"
     assert score_response(spec, record).score is None
+
+
+def test_text_then_tool_call_cut_at_length_follows_the_truncation_rules(monkeypatch):
+    from giraffe.fixtures import TRUNCATED_ANSWER, tool_call_reply as is_tool_call_reply
+
+    cut = {"index": 0, "id": "call_2", "type": "function", "function": {"name": "get_order", "arguments": '{"order_'}}
+    record, _, spec = execute(monkeypatch, lambda payload: streamed(
+        {"choices": [{"delta": {"content": "It was refunded. Checking"}, "finish_reason": None}]},
+        {"choices": [{"delta": {"tool_calls": [cut]}, "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": "length"}]}), stream=True)
+    assert record.first_token_reason != "Answered with a tool call" and not is_tool_call_reply(record)
+    scored = score_response(spec, record)
+    assert scored.score is None and scored.score_message == TRUNCATED_ANSWER
+
+
+async def test_tool_call_cut_at_length_is_judged_by_the_truncation_rules():
+    from giraffe.fixtures import TRUNCATED_ANSWER
+    from giraffe.judging import judge_records
+
+    judged = case(scorer="judge", expected="It was refunded.")
+    config = pack_config([judged], judging={"judges": [{"name": "j", "url": "http://judge", "model": "m"}]})
+    spec = pack_specs(config)[0]
+    cut = {"id": "call_2", "type": "function", "function": {"name": "get_order", "arguments": '{"order_'}}
+    record = RequestRecord(id="r", target="local", fixture_id=spec.fixture_id, scenario="pack_control",
+                           check_ids=["correctness"], started_at="2026-12-06T00:00:00Z", status="completed",
+                           valid=True, output="It was refunded. Checking", finish_reason="length",
+                           tool_calls=[cut], workload=dict(spec.workload))
+    record = score_response(spec, record)
+    summary = await judge_records(config, [record], [spec])
+    assert summary["judge_calls_total"] == 0
+    assert record.score is None and record.score_message == TRUNCATED_ANSWER
 
 
 @pytest.mark.parametrize("missing", ["id", "type", "name"])
