@@ -1210,7 +1210,10 @@ class RequestPackMessage(Model):
         # A plain {role, content} message dumps exactly as before; content: null
         # is kept when given and an absent content stays absent.
         value = handler(self)
-        return {key: item for key, item in value.items() if key == "role" or key in self.model_fields_set}
+        if "content" in self.model_fields_set and self.content is None:
+            value["content"] = None  # Kept under exclude_defaults too: it is sent as given.
+        return {key: value[key] for key in ("role", "content", "tool_calls", "tool_call_id")
+                if key in value and (key == "role" or key in self.model_fields_set)}
 
     @model_validator(mode="after")
     def nonempty_text(self):

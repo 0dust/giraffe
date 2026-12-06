@@ -197,6 +197,45 @@ assert.equal(state.setupWorkspace.view,'question-editor');
 """)
 
 
+TOOL_CASE = {"fixture_id": "order", "scorer": "none", "tools": [{"type": "function", "function": {
+    "name": "lookup_order", "parameters": {"type": "object", "properties": {}}}}], "messages": [
+    {"role": "user", "content": "Where is my refund?"},
+    {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {
+        "name": "lookup_order", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "{\"status\": \"refunded\"}"},
+    {"role": "user", "content": "When will it arrive?"}]}
+
+
+def test_make_variant_of_a_tool_question_marks_tool_rows_and_numbers_rows_from_zero():
+    run(r"""
+const TOOL_CASE=""" + json.dumps(TOOL_CASE) + r""";
+state.config.request_pack.cases.push(structuredClone(TOOL_CASE));renderQuestionManager();
+responses['/api/questions/make-variant']=body=>({item:{...structuredClone(body.request_pack.cases.at(-1)),fixture_id:'order.v2',parent:'order'}});
+responses['/api/questions/changes']=()=>({identical:false,summary:['tool result [2] edited','message added at [4]','tools changed'],
+ messages:['same','same','edited','same','added'],removed:[]});
+await press(button('make-variant','order'));
+await until(()=>document.querySelectorAll('#variant-changes li').length===3,'Change summary missing');
+const changesRequest=requests.find(r=>r.path==='/api/questions/changes');
+same(changesRequest.body.variant.tools,TOOL_CASE.tools);
+same(changesRequest.body.variant.messages.map(m=>m.role),['user','assistant','tool','user']);
+same(changesRequest.body.variant.messages[1].tool_calls.map(c=>c.id),['call_1']);
+assert.equal(changesRequest.body.variant.messages[2].tool_call_id,'call_1');
+// Editor rows are numbered from 0, like stack rows and change summaries.
+const stackRows=document.querySelectorAll('#example-messages .stack-row').map(row=>row.textContent);
+same(stackRows.map(text=>text.split(' ')[0]),['[0]','[1]','[2]','[3]']);
+assert(stackRows[1].startsWith('[1] Assistant tool call'));assert(stackRows[2].startsWith('[2] Tool result'));
+let rows=document.querySelectorAll('#example-messages .example-message');
+assert(rows[0].textContent.includes('Message [0]'));assert(rows[3].textContent.includes('Message [3]'));
+assert(!document.querySelector('#example-messages').textContent.includes('Message 1'));
+// Markers follow the server's per-message statuses, tool rows included; a later added row is marked too.
+await press(document.querySelector('[data-action="add-message"]'));
+rows=document.querySelectorAll('#example-messages .example-message');assert.equal(rows.length,5);
+assert(rows[4].textContent.includes('Message [4]'));
+same(rows.map(row=>row.querySelector('.message-change-marker')?.textContent ?? null),[null,null,'Edited',null,'Added']);
+assert(rows[2].classList.contains('message-changed'));assert(!rows[1].classList.contains('message-changed'));
+""")
+
+
 def test_unchanged_variant_is_refused_with_exact_text_before_saving():
     run(r"""
 responses['/api/questions/changes']=()=>({identical:true,summary:[],messages:['same'],removed:[]});

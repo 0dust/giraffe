@@ -10,6 +10,7 @@ from giraffe.cli import main
 from giraffe.models import MAX_REQUEST_PACK_CASES, ConfigDraft, RequestPack, RequestPackCase
 from giraffe.paste_request import preview_paste
 from giraffe.question_stack import stack_details, stack_text
+from giraffe.question_variants import pack_bytes
 from giraffe.request_pack import pack_identity, pack_specs
 from tests.test_question_tools import execute, pack_config
 
@@ -206,8 +207,9 @@ def test_capacity_is_refused_with_numbers():
     assert preview["errors"] == ["Cannot paste request: Saved questions would hold 1,001 of 1,000 allowed questions."]
     large = {**saved("large"), "messages": [{"role": "user", "content": "x" * 600_000}]}
     big = preview_paste(draft([large]), json.dumps(body(messages=[{"role": "user", "content": "y" * 500_000}])))
-    assert not big["can_save"] and big["errors"][0].startswith("Cannot paste request: Saved questions would use ")
-    assert big["errors"][0].endswith(" of 1,048,576 allowed bytes.")
+    size = pack_bytes([large, big["requests"][0]["case"]])
+    assert not big["can_save"] and big["errors"] == [
+        f"Cannot paste request: Saved questions would use {size:,} of 1,048,576 allowed bytes."]
 
 
 def test_cli_paste_preview_save_and_answer_check(tmp_path, capsys):

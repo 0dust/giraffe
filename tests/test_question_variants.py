@@ -95,6 +95,92 @@ def test_change_summary_texts_and_message_statuses():
     assert qv.variant_changes(case(), {**case(), "extra": 1})["summary"] == ["extra changed"]
 
 
+TOOLS = [{"type": "function", "function": {"name": "lookup_order", "parameters": {"type": "object", "properties": {}}}}]
+CALL = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {
+    "name": "lookup_order", "arguments": "{\"order_id\": \"1234\"}"}}]}
+RESULT = {"role": "tool", "tool_call_id": "call_1", "content": "{\"status\": \"refunded\"}"}
+
+
+def tool_case(fixture_id="order", **updates):
+    return {"fixture_id": fixture_id, "scorer": "none", "tools": TOOLS, "messages": [
+        {"role": "user", "content": "Where is my refund?"}, CALL, RESULT,
+        {"role": "user", "content": "When will it arrive?"}], **updates}
+
+
+def test_change_summary_labels_tool_calls_tool_results_and_fields():
+    assert qv.message_label(CALL) == "tool call"
+    assert qv.message_label(RESULT) == "tool result"
+    assert qv.message_label({"role": "assistant", "content": "Hi"}) == "message"
+    assert qv.message_label({"role": "assistant", "content": "Hi", "tool_calls": []}) == "message"
+    parent = tool_case()
+    edited_call = {**CALL, "tool_calls": [{**CALL["tool_calls"][0], "function": {
+        "name": "lookup_order", "arguments": "{\"order_id\": \"9\"}"}}]}
+    result_2 = {**RESULT, "tool_call_id": "call_2"}
+    call_2 = {**CALL, "tool_calls": [{**CALL["tool_calls"][0], "id": "call_2"}]}
+    child = {**parent, "messages": [parent["messages"][0], edited_call, RESULT, call_2, result_2,
+                                    parent["messages"][3]]}
+    changes = qv.variant_changes(parent, child)
+    assert changes["summary"] == ["tool call [1] edited", "tool call added at [3]", "tool result added at [4]"]
+    assert changes["messages"] == ["same", "edited", "same", "added", "added", "same"]
+    dropped = qv.variant_changes(parent, {**parent, "messages": [parent["messages"][0], parent["messages"][3]]})
+    assert dropped["summary"] == ["tool call [1] removed", "tool result [2] removed"]
+    assert dropped["removed"] == [1, 2]
+    result = qv.variant_changes(parent, {**parent, "messages": [*parent["messages"][:2], {**RESULT, "content": "{}"},
+                                                                parent["messages"][3]]})
+    assert result["summary"] == ["tool result [2] edited"]
+    fields = qv.variant_changes(parent, {**parent, "tools": [*TOOLS, {**TOOLS[0], "function": {
+        "name": "cancel", "parameters": {"type": "object"}}}], "max_completion_tokens": 64})
+    assert fields["summary"] == ["output limit changed", "tools changed"]
+    assert qv.variant_changes(parent, {**parent, "tools": None})["summary"] == ["tools changed"]
+
+
+def test_make_variant_copies_and_edits_tool_messages_and_tools():
+    saved = pack(tool_case(max_completion_tokens=32))
+    draft = qv.variant_draft(saved, "order")
+    assert draft["tools"] == TOOLS and draft["messages"] == saved["cases"][0]["messages"]
+    assert draft["max_completion_tokens"] == 32
+    with pytest.raises(ValueError, match="^No changes from order$"):
+        qv.make_variant(saved, "order", edits={"messages": draft["messages"], "tools": TOOLS})
+    edits = {"messages": [*draft["messages"][:2], {**RESULT, "content": "{\"status\": \"pending\"}"},
+                          draft["messages"][3]], "tools": [{**TOOLS[0], "function": {**TOOLS[0]["function"],
+                                                                                    "description": "Find"}}]}
+    made = qv.make_variant(saved, "order", edits=edits)
+    item = made["cases"][-1]
+    assert item["fixture_id"] == "order.v2" and item["parent"] == "order"
+    assert item["messages"][2]["content"] == "{\"status\": \"pending\"}" and item["tools"] == edits["tools"]
+    assert item["max_completion_tokens"] == 32
+    assert qv.variant_changes(saved["cases"][0], item)["summary"] == ["tool result [2] edited", "tools changed"]
+    without = qv.make_variant(saved, "order", edits={"tools": None, "messages": [draft["messages"][0]]})
+    assert "tools" not in without["cases"][-1]
+    assert qv.variant_changes(saved["cases"][0], without["cases"][-1])["summary"] == [
+        "tool call [1] removed", "tool result [2] removed", "message [3] removed", "tools changed"]
+
+
+def test_pasted_question_joins_families_and_gets_variants():
+    from giraffe.paste_request import preview_paste
+
+    body = {"model": "m", "messages": tool_case()["messages"], "tools": TOOLS, "max_completion_tokens": 64}
+    saved = pack(case(), variant())
+    preview = preview_paste(config(saved["cases"]), json.dumps(body), ["refund.v3"])
+    assert preview["can_save"], preview["errors"]
+    pasted = preview["cases"][0]
+    assert not set(qv.FAMILY_FIELDS) & set(pasted)
+    # A default paste name never takes a variant name.
+    assert preview_paste(config(saved["cases"]), json.dumps(body))["cases"][0]["fixture_id"] == "request-1"
+    cases = [*saved["cases"], pasted]
+    stored = RequestPack.model_validate({"version": 1, "cases": cases}).model_dump(mode="json")
+    assert qv.next_variant_name(stored["cases"], "refund.v3") == "refund.v3.v2"
+    assert qv.next_variant_name(stored["cases"], "refund") == "refund.v4"
+    made = qv.make_variant(stored, "refund.v3", edits={"max_completion_tokens": 8})
+    item = made["cases"][-1]
+    assert item["fixture_id"] == "refund.v3.v2" and item["parent"] == "refund.v3" and item["tools"] == TOOLS
+    assert [(entry["fixture_id"], depth) for entry, depth in qv.family_order(made["cases"])] == [
+        ("refund", 0), ("refund.v2", 1), ("refund.v3", 0), ("refund.v3.v2", 1)]
+    assert [entry["fixture_id"] for entry in qv.run_cases(made)] == ["refund", "refund.v3"]
+    included = qv.set_include_in_runs(made, "refund.v3.v2", True)
+    assert [entry["fixture_id"] for entry in qv.run_cases(included)] == ["refund", "refund.v3", "refund.v3.v2"]
+
+
 def test_change_summary_accepts_draft_shapes_and_ignores_family_fields():
     same = qv.variant_changes(case(), {**case("x"), "parent": "refund", "note": "n", "include_in_runs": True,
                                        "weight": 1, "options": {}})
@@ -305,7 +391,12 @@ def test_capacity_messages_name_the_numbers(monkeypatch):
     with pytest.raises(ValueError) as error:
         qv.variant_draft(small, "refund")
     assert str(error.value) == f"Cannot make variant: Saved questions would use {size:,} of {size - 1:,} allowed bytes."
-    assert qv.capacity_error(small["cases"]) is None
+    assert qv.capacity_error(small["cases"], "make variant") is None
+    # Paste request shares the same check and numbers, with its own prefix.
+    assert qv.capacity_error([*many["cases"], case("new")], "paste request") == (
+        "Cannot paste request: Saved questions would hold 1,001 of 1,000 allowed questions.")
+    assert qv.capacity_error([*small["cases"], draft], "paste request") == (
+        f"Cannot paste request: Saved questions would use {size:,} of {size - 1:,} allowed bytes.")
 
 
 # CLI
@@ -355,6 +446,30 @@ def test_cli_make_variant_list_and_edit_a_request_pack_file(tmp_path, capsys):
          "scorer": "exact", "expected": "Yes"}]}
     # The YAML configuration is only read: every edit went to the --request-pack file.
     assert settings.read_bytes() == before
+
+
+def test_cli_make_variant_edits_tool_messages_and_tools(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(tool_case())))
+    source = ("--config", settings, "--request-pack", path)
+    edited = tmp_path / "edited.json"
+    messages = tool_case()["messages"]
+    edited.write_text(json.dumps({"messages": [*messages[:3], {**CALL, "content": "Checking", "tool_calls": [
+        {**CALL["tool_calls"][0], "id": "call_2"}]}, {**RESULT, "tool_call_id": "call_2"}, messages[3]],
+                                  "tools": [*TOOLS, {"type": "function", "function": {"name": "cancel"}}]}))
+    code, out, err = run_cli(capsys, "make-variant", *source, "--case", "order", "--from", edited)
+    assert code == 0, err
+    assert out.strip() == ("Saved order.v2 (variant of order): tool call added at [3], tool result added at [4], "
+                           "tools changed")
+    original, item = json.loads(path.read_text())["cases"]
+    # Saving keeps a tool call's explicit "content": null, so the original still sends exactly what it did.
+    assert original["messages"][1] == CALL
+    assert item["parent"] == "order" and len(item["tools"]) == 2 and item["messages"][3]["content"] == "Checking"
+    edited.write_text(json.dumps({"messages": messages, "tools": TOOLS}))
+    code, _, err = run_cli(capsys, "make-variant", *source, "--case", "order", "--from", edited)
+    assert code != 0 and "No changes from order" in err
 
 
 def test_cli_request_pack_conflicts_match_run(tmp_path, capsys):
@@ -456,6 +571,15 @@ async def test_web_question_endpoints(tmp_path, monkeypatch):
         item = made.json()["item"]
         assert item["fixture_id"] == "refund.v3" and item["parent"] == "refund.v2"
         assert "note" not in item and not item.get("include_in_runs")
+        tool_draft = await client.post("/api/questions/make-variant",
+                                       json={"request_pack": pack(tool_case()), "fixture_id": "order"})
+        assert tool_draft.status_code == 200
+        assert tool_draft.json()["item"]["tools"] == TOOLS
+        assert tool_draft.json()["item"]["messages"] == tool_case()["messages"]
+        tool_changes = await client.post("/api/questions/changes", json={
+            "parent": tool_case(), "variant": {**tool_draft.json()["item"], "tools": None,
+                                               "messages": [*tool_case()["messages"][:2], {**RESULT, "content": "x"}]}})
+        assert tool_changes.json()["summary"] == ["tool result [2] edited", "message [3] removed", "tools changed"]
         unknown = await client.post("/api/questions/make-variant",
                                     json={"request_pack": pack(case()), "fixture_id": "nope"})
         assert unknown.status_code == 422 and unknown.json()["detail"] == "No saved question named 'nope'"

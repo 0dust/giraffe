@@ -403,10 +403,12 @@ variants are saved exactly as before, so their identity hashes do not change.
   `refund.v2`, `refund.v3`… (the first free number from 2), also when it is made
   from another variant. Variants can be renamed; a name already in use is refused.
 - **What changed.** Giraffe lists the differences from the parent, with 0-based
-  message positions: `message [3] edited`, `message added at [4]`,
-  `message [2] removed`, plus `answer check changed` (scorer, expected answer,
-  rubric or schema), `output limit changed`, `request settings changed` and
-  `Load test frequency changed`.
+  message positions, as in the editor's message rows: `message [3] edited`,
+  `message added at [4]`, `message [2] removed`; assistant messages with tool
+  calls read `tool call [2] edited` and tool results `tool result added at [4]`.
+  Other changes read `answer check changed` (scorer, expected answer, rubric or
+  schema), `output limit changed` (`max_tokens` or `max_completion_tokens`),
+  `request settings changed`, `tools changed` and `Load test frequency changed`.
 - **No identical copies.** A variant with the same request content as its
   parent cannot be saved: `No changes from refund`. Parents must exist and
   links cannot loop.
@@ -423,6 +425,7 @@ variants are saved exactly as before, so their identity hashes do not change.
 - **Limits.** Variants count toward the 1,000-question and 1 MiB limits.
   Make variant refuses with the numbers, for example
   `Cannot make variant: Saved questions would hold 1,001 of 1,000 allowed questions.`
+  Paste request uses the same check with `Cannot paste request: `.
 
 In the web UI, **Manage questions** offers **Make variant** as a row action
 (Try one · Make variant · Edit · Remove). Variants are listed indented under

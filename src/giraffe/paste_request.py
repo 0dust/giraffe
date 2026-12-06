@@ -18,9 +18,10 @@ from pydantic import ValidationError
 
 from .client import build_request_payload
 from .dataset_import import _unique_object
-from .models import (MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES, ConfigDraft, RequestPack,
+from .models import (MAX_REQUEST_PACK_BYTES, ConfigDraft, RequestPack,
                      RequestPackCase, RunConfig, credential_option_paths, validate_tool_definitions)
 from .question_stack import stack_details
+from .question_variants import capacity_error
 from .request_pack import pack_specs
 
 IGNORED = {
@@ -321,16 +322,6 @@ def match_check(config: RunConfig, body: dict[str, Any], case: RequestPackCase) 
     return added, {"clean": clean, "text": MATCH_TEXT if clean else DIFFER_TEXT, "differences": differences}
 
 
-def _case_bytes(cases: list[RequestPackCase]) -> int:
-    # Measured as RequestPack measures its own size limit.
-    value = {"version": 1, "cases": [case.model_dump(by_alias=True, exclude_defaults=True) for case in cases]}
-    return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-
-
-def _number(value: int) -> str:
-    return f"{value:,}"
-
-
 def preview_paste(config: RunConfig, text: str, names: list[str | None] | None = None) -> dict[str, Any]:
     """Preview pasted request bodies as saved questions added to config.request_pack."""
     existing = list(config.request_pack.cases) if config.request_pack is not None else []
@@ -368,14 +359,9 @@ def preview_paste(config: RunConfig, text: str, names: list[str | None] | None =
                          "case": case.model_dump(mode="json") if case is not None else None})
     complete = bool(requests) and all(request["case"] is not None for request in requests)
     if complete and not errors:
-        total = len(existing) + len(cases)
-        size = _case_bytes(existing + cases)
-        if total > MAX_REQUEST_PACK_CASES:
-            errors.append(f"Cannot paste request: Saved questions would hold {_number(total)} of "
-                          f"{_number(MAX_REQUEST_PACK_CASES)} allowed questions.")
-        elif size > MAX_REQUEST_PACK_BYTES:
-            errors.append(f"Cannot paste request: Saved questions would use {_number(size)} of "
-                          f"{_number(MAX_REQUEST_PACK_BYTES)} allowed bytes.")
+        problem = capacity_error(existing + cases, "paste request")
+        if problem:
+            errors.append(problem)
     can_save = complete and not errors
     return {"requests": requests, "errors": errors, "can_save": can_save,
             "cases": [case.model_dump(mode="json") for case in cases] if can_save else None}

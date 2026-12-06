@@ -21,21 +21,28 @@ from .caps import MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES
 
 FAMILY_FIELDS = ("parent", "note", "include_in_runs")
 IDENTITY_FIELDS = ("fixture_id", *FAMILY_FIELDS)
-CASE_FIELDS = ("messages", "scorer", "expected", "rubric", "schema", "max_tokens", "options", "weight")
+CASE_FIELDS = ("messages", "scorer", "expected", "rubric", "schema", "max_tokens", "max_completion_tokens",
+               "options", "tools", "weight")
 # Missing draft fields compare equal to their saved defaults.
-_DEFAULTS = {"weight": 1, "options": {}, "rubric": None, "schema": None, "max_tokens": None}
+_DEFAULTS = {"weight": 1, "options": {}, "rubric": None, "schema": None, "max_tokens": None,
+             "max_completion_tokens": None, "tools": None}
 _FIELD_LINES = {"scorer": "answer check changed", "expected": "answer check changed",
                 "rubric": "answer check changed", "schema": "answer check changed",
-                "max_tokens": "output limit changed", "options": "request settings changed",
+                "max_tokens": "output limit changed", "max_completion_tokens": "output limit changed",
+                "options": "request settings changed", "tools": "tools changed",
                 "weight": "Load test frequency changed"}
-# One place names a message kind. Today's roles are all plain messages.
-_MESSAGE_LABELS = {"system": "message", "user": "message", "assistant": "message"}
 
 
 def message_label(message: Any) -> str:
-    """Name one message in change summaries ("message" for system/user/assistant)."""
-    role = message.get("role") if isinstance(message, dict) else None
-    return _MESSAGE_LABELS.get(role, "message") if isinstance(role, str) else "message"
+    """Name one message in change summaries: "tool call" (assistant with tool calls),
+    "tool result" (role tool) or "message"."""
+    if not isinstance(message, dict):
+        return "message"
+    if message.get("role") == "tool":
+        return "tool result"
+    if message.get("role") == "assistant" and message.get("tool_calls"):
+        return "tool call"
+    return "message"
 
 
 def _value(case: Any, field: str, default: Any = None) -> Any:
@@ -65,6 +72,8 @@ def _content(case: dict) -> dict:
     if "expected" not in values and values.get("scorer") != "json":
         # Only the json scorer distinguishes a null assertion from no expected answer.
         values["expected"] = None
+    if type(values["weight"]) is int:
+        values["weight"] = float(values["weight"])  # Saved weights are floats: 1 and 1.0 are the same.
     values["messages"] = [_normal_message(message) for message in values.get("messages") or []] \
         if isinstance(values.get("messages"), list) else values.get("messages")
     return values
@@ -208,13 +217,15 @@ def pack_bytes(cases: list) -> int:
     return request_pack_bytes(RequestPack.model_construct(version=1, cases=models))
 
 
-def capacity_error(cases: list) -> str | None:
-    """Why these saved questions exceed the request-pack limits, with the numbers; None if they fit."""
+def capacity_error(cases: list, action: str) -> str | None:
+    """Refusal for ``action`` ("make variant", "paste request") when these saved questions
+    exceed the request-pack limits, with the numbers; None if they fit."""
     if len(cases) > MAX_REQUEST_PACK_CASES:
-        return f"Saved questions would hold {len(cases):,} of {MAX_REQUEST_PACK_CASES:,} allowed questions."
+        return (f"Cannot {action}: Saved questions would hold {len(cases):,} of "
+                f"{MAX_REQUEST_PACK_CASES:,} allowed questions.")
     size = pack_bytes(cases)
     if size > MAX_REQUEST_PACK_BYTES:
-        return f"Saved questions would use {size:,} of {MAX_REQUEST_PACK_BYTES:,} allowed bytes."
+        return f"Cannot {action}: Saved questions would use {size:,} of {MAX_REQUEST_PACK_BYTES:,} allowed bytes."
     return None
 
 
@@ -261,9 +272,9 @@ def variant_draft(pack: dict, source_id: str) -> dict:
     item = {key: copy.deepcopy(value) for key, value in source.items() if key not in FAMILY_FIELDS}
     item["fixture_id"] = next_variant_name(cases, source_id)
     item["parent"] = source_id
-    problem = capacity_error([*cases, item])
+    problem = capacity_error([*cases, item], "make variant")
     if problem:
-        raise ValueError(f"Cannot make variant: {problem}")
+        raise ValueError(problem)
     return {"fixture_id": item.pop("fixture_id"), **item}
 
 
@@ -289,9 +300,9 @@ def make_variant(pack: dict, source_id: str, *, edits: dict, name: str | None = 
         item["note"] = note
     if include_in_runs:
         item["include_in_runs"] = True
-    problem = capacity_error([*cases, item]) if edits else None
+    problem = capacity_error([*cases, item], "make variant") if edits else None
     if problem:
-        raise ValueError(f"Cannot make variant: {problem}")
+        raise ValueError(problem)
     return _validated({**pack, "cases": [*cases, item]})
 
 
