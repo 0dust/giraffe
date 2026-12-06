@@ -1250,9 +1250,10 @@ def validate_tool_definitions(tools: list[dict[str, Any]], *, require_parameters
 
 def validate_stack(messages: list[RequestPackMessage]) -> None:
     """Refuse tool history the server could not accept, naming the message index."""
+    # Call IDs need only be unique among calls still waiting for a result; a later
+    # assistant turn may reuse an answered ID (servers often number calls per turn).
     pending: dict[str, int] = {}
     answered: set[str] = set()
-    seen: set[str] = set()
 
     def unanswered():
         call_id, index = next(iter(pending.items()))
@@ -1272,7 +1273,7 @@ def validate_stack(messages: list[RequestPackMessage]) -> None:
                 raise ValueError(f"{where}: tool_call_id must be printable text without control characters")
             if not isinstance(message.content, str):
                 raise ValueError(f"{where}: tool result content must be text (it may be empty)")
-            if call_id in answered:
+            if call_id not in pending and call_id in answered:
                 raise ValueError(f"{where}: tool call {call_id!r} already has a tool result")
             if call_id not in pending:
                 raise ValueError(f"{where}: tool result answers call {call_id!r}, but no earlier tool call has that ID")
@@ -1307,9 +1308,8 @@ def validate_stack(messages: list[RequestPackMessage]) -> None:
                 json.loads(arguments, parse_constant=_refuse_constant)
             except (TypeError, ValueError, RecursionError):
                 raise ValueError(f"{where}: tool call {call_id!r} arguments must be a JSON text string") from None
-            if call_id in seen:
+            if call_id in pending:
                 raise ValueError(f"{where}: tool call ID {call_id!r} is used more than once")
-            seen.add(call_id)
             pending[call_id] = index
     if pending:
         unanswered()

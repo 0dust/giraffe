@@ -379,3 +379,65 @@ def test_null_tool_fields_on_plain_messages_are_dropped():
     from giraffe.request_pack import pack_identity
     assert pack_identity(with_nulls)["sha256"] == pack_identity(plain)["sha256"]
     assert "message content must contain text" in refused([{"role": "assistant", "content": None, "tool_calls": None}])
+
+
+def test_tool_call_id_may_be_reused_once_its_result_arrived():
+    reused = stack({"role": "assistant", "tool_calls": [call("call_0")]},
+                   {"role": "tool", "tool_call_id": "call_0", "content": "r1"},
+                   {"role": "assistant", "tool_calls": [call("call_0")]},
+                   {"role": "tool", "tool_call_id": "call_0", "content": "r2"})
+    assert RequestPackCase.model_validate(case(reused)).model_dump()["messages"][4]["tool_calls"] == [call("call_0")]
+    # A reused ID still needs exactly one result per turn.
+    assert "message [6]: tool call 'call_0' already has a tool result" in refused(
+        stack(*reused[2:6], {"role": "tool", "tool_call_id": "call_0", "content": "r3"}))
+    assert "message [4]: tool call 'call_0' has no tool result" in refused(stack(*reused[2:5]))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_call_reply_with_text_beside_it_is_a_tool_call_reply(monkeypatch, stream):
+    def reply(payload):
+        called = call("call_2")
+        if payload["stream"]:
+            return streamed({"choices": [{"delta": {"content": "Let me look that up."}, "finish_reason": None}]},
+                            {"choices": [{"delta": {"tool_calls": [{"index": 0, **called}]}, "finish_reason": None}]},
+                            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Let me look that up.",
+                                                                  "tool_calls": [called]}, "finish_reason": "tool_calls"}]})
+
+    record, _, spec = execute(monkeypatch, reply, stream=stream)
+    assert record.status == "completed" and record.valid and record.output == "Let me look that up."
+    assert record.first_token_reason == "Answered with a tool call"
+    assert record.first_output_ms is None and record.first_token_ms is None
+    scored = score_response(spec, record)
+    assert scored.score is False and scored.score_message == "Answered with a tool call"
+    from giraffe.fixtures import tool_call_reply as is_tool_call_reply
+    assert is_tool_call_reply(scored)  # judges skip it
+
+
+def test_unscored_tool_call_reply_keeps_its_marker_when_calls_are_not_retained(monkeypatch):
+    from giraffe.reporting import _without_response
+
+    unscored = case(scorer="none")
+    del unscored["expected"]
+    spec = pack_specs(pack_config([unscored]))[0]
+    record, _, _ = execute(monkeypatch, tool_call_reply, spec=spec)
+    stripped = _without_response(score_response(spec, record))
+    assert stripped.score is None and stripped.tool_calls == []
+    assert stripped.first_token_reason == "Answered with a tool call"
+
+
+def test_tools_size_counts_large_integers_as_the_browser_writes_them():
+    def sized(maximum):
+        return tools_chars([{"type": "function", "function": {"name": "f", "parameters": {"maximum": maximum}}}])
+
+    prefix = '[{"type":"function","function":{"name":"f","parameters":{"maximum":'
+    assert sized(10**21) == len(prefix + "1e+21}}}]")
+    assert sized(-(10**21)) == len(prefix + "-1e+21}}}]")
+    assert sized(99999999999999999999) == len(prefix + "100000000000000000000}}}]")
+    assert sized(2**53 + 1) == len(prefix + "9007199254740992}}}]")
+    assert sized(10**400) == len(prefix + "null}}}]")
+    assert sized(10**20) == len(prefix + str(10**20) + "}}}]")
+    # Sizing only: the stored question keeps the integer as written.
+    kept = RequestPackCase.model_validate(case(tools=[{"type": "function", "function": {
+        "name": "get_order", "parameters": {"maximum": 10**21}}}]))
+    assert kept.model_dump(mode="json")["tools"][0]["function"]["parameters"]["maximum"] == 10**21

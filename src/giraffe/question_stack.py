@@ -49,6 +49,13 @@ def _compact(value: Any) -> str:
         return "[" + ",".join(map(_compact, value)) + "]"
     if isinstance(value, float):
         return _js_number(value)
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > 2**53:
+        # The browser holds such integers as doubles (1e21 is written 1e+21). Sizing
+        # only: the stored and sent bytes keep the integer as written.
+        try:
+            return _js_number(float(value))
+        except OverflowError:
+            return "null"
     return json.dumps(value, ensure_ascii=False)
 
 
