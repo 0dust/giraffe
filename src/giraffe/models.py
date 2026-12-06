@@ -2848,7 +2848,7 @@ class TargetRequestCounts(TypedDict):
     budget_counted_unsent: Annotated[int, Field(ge=0, description="Charged offers not sent to the endpoint, including pending reservations and dropped offers without a refund.")]
     budget_exempt: Annotated[int, Field(ge=0, description="Sent inference requests exempt from max_requests.")]
     saved_observations: Annotated[int, Field(ge=0, description="Measurement records present in report.json requests after retention, excluding setup probes; evidence_dropped_count separately counts journal drops.")]
-    budget_exempt_by_reason: Annotated[dict[Literal["preflight", "restart_readiness"], Annotated[int, Field(ge=0)]], Field(description="Sent exempt inference requests grouped by connection preflight or restart readiness reason.")]
+    budget_exempt_by_reason: Annotated[dict[Literal["preflight", "restart_readiness", "stream_resend"], Annotated[int, Field(ge=0)]], Field(description="Sent exempt inference requests grouped by connection preflight, restart readiness or Compare variant non-streaming resend reason.")]
 
 
 class RequestCounts(TargetRequestCounts):

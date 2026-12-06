@@ -9,14 +9,16 @@ JSON all read the same numbers.
 Definitions (also in each section's ``definitions``):
 
 - Time to first output: client-observed time to the first streamed output of either kind
-  (reasoning or answer). Not measured for non-streamed replies, errors and tool-call replies.
+  (reasoning or answer). Not measured for non-streamed replies, errors and tool-call replies; kept when
+  reasoning used up the output limit before any answer (that reply still counts as not successful).
 - Time per output token: (last answer output - first output) / (completion tokens - 1), with
   completion tokens as reported by the server (reasoning included). Needs a measured first and
   last output and at least 2 reported completion tokens.
 - Total time: client dispatch through the end of the response; shown without a verdict.
 - Uncached input tokens: input tokens minus cached tokens, when the server reports cached tokens.
 - A round's cache reuse is "cached tokens > 0". Reuse differs in a round when exactly one of the
-  reference and the other question reused cache (both must report cached tokens).
+  reference and the other question reused cache. When the server reported cached tokens in any round,
+  a reply without the value counts as 0 cached (some servers omit the field instead of reporting 0).
 - Only complete rounds count: a round interrupted by Stop or a run limit is listed in the
   per-round detail but left out of medians and verdicts.
 """
@@ -31,7 +33,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from statistics import median
 from typing import Any
 
-from .client import JSON_INSTEAD_OF_SSE
+from .client import JSON_INSTEAD_OF_SSE, REASONING_BUDGET_ERROR
 from .question_variants import _root, strip_family, variant_changes
 from .request_outcome import request_outcome
 from .variant_stats import minimum_rounds, timing_verdict, alpha_for
@@ -44,6 +46,7 @@ NOT_A_BASELINE = "A Compare variant run cannot be a baseline."
 NOT_A_RUN = ("This configuration is from a Compare variant run; run it with giraffe compare-variant "
              "or Compare variant in Try one.")
 REPLY_NOT_SAVED = "Reply not saved"
+REASONING_BUDGET = "Reasoning budget exhausted"  # reasoning used up max_output_tokens before any answer
 NOT_MEASURED = "not measured"
 NOT_RECEIVED = "Not received"
 NOT_RECEIVED_OUTCOMES = {"cancelled", "not_dispatched", "intentional_stop"}  # cut by Stop or a run limit
@@ -220,14 +223,17 @@ async def execute_rounds(run: Any, target: Any, client: Any) -> None:
 
     async def round_finished(index: int, record: Any) -> None:
         if record is not None and record.error == JSON_INSTEAD_OF_SSE and record.stream:
-            # The server cannot stream: resend this question once without streaming (an extra request that
-            # counts toward the run's limits) and send the rest of the run without streaming.
+            # The server cannot stream: resend this question once without streaming (an extra request outside
+            # the run's request limit, so a run sized to rounds × questions still fits) and send the rest of
+            # the run without streaming.
             ordered[index + 1:] = [spec.model_copy(update={"stream": False}) for spec in ordered[index + 1:]]
             again = ordered[index].model_copy(update={"stream": False, "workload": {
                 **ordered[index].workload, "compare_resent": True}})
+            from . import states
             from .runner import _spec
             await run.request(target, client, _spec(again, "pack_control", ["correctness"]),
-                              request_parameters={"concurrency": 1, "same_prompt": False})
+                              request_parameters={"concurrency": 1, "same_prompt": False},
+                              budget_exemption=states.REQUEST_BUDGET_EXEMPTION_STREAM_RESEND)
         if (index + 1) % len(specs):
             return
         section = build_comparison(run.config, run.records, include_rounds=False)
@@ -257,11 +263,13 @@ def _median(values: list) -> float | None:
     return median(values) if values else None
 
 
-def _measures(record: Any) -> dict:
-    ok = request_outcome(record) == "ok"
+def _measures(record: Any, cache_reported: bool) -> dict:
+    outcome = request_outcome(record)
+    ok = outcome == "ok"
     tool_call = ok and bool(record.tool_calls)
     first = None
-    if ok and record.stream and not tool_call:
+    # Reasoning that used up the output limit still had a measured first output (O6: either kind).
+    if (ok or outcome == "budget_exhausted") and record.stream and not tool_call:
         first = min((value for value in (record.first_output_ms, record.first_reasoning_ms) if value is not None),
                     default=None)
     per_token = None
@@ -269,6 +277,8 @@ def _measures(record: Any) -> dict:
             and record.completion_tokens >= 2 and record.last_output_ms > first):
         per_token = (record.last_output_ms - first) / (record.completion_tokens - 1)
     cached = record.cached_prompt_tokens if ok else None
+    if ok and cached is None and cache_reported:
+        cached = 0  # the server reported cached tokens elsewhere in the run but omitted the field here
     tokens = record.input_tokens if ok else None
     return {"ok": ok, "tool_call": tool_call, "first_output_ms": first, "time_per_output_token_ms": per_token,
             "total_ms": record.elapsed_ms if ok else None, "input_tokens": tokens, "cached_tokens": cached,
@@ -329,8 +339,9 @@ def build_comparison(config: Any, records: list, *, judging: dict | None = None,
             by_round[number][name] = record  # a request resent without streaming replaces the failed one
     complete = [number for number in sorted(by_round) if len(by_round[number]) == len(order)
                 and all(record.status != "cancelled" for record in by_round[number].values())]
-    measured = {number: {name: _measures(record) for name, record in rows.items()} for number, rows in by_round.items()}
     reported = any(record.cached_prompt_tokens is not None for rows in by_round.values() for record in rows.values())
+    measured = {number: {name: _measures(record, reported) for name, record in rows.items()}
+                for number, rows in by_round.items()}
     variants = len(settings.questions)
     reference = cases[settings.reference]
     dumped = {name: case.model_dump(mode="json", by_alias=True) for name, case in cases.items()}
@@ -365,9 +376,12 @@ def build_comparison(config: Any, records: list, *, judging: dict | None = None,
         for name, record in entries:
             values = measured[number][name]
             message = record.score_message
+            outcome = request_outcome(record)
+            error = (None if values["ok"] else REASONING_BUDGET_ERROR if outcome == "budget_exhausted"
+                     else record.error or record.status)
             results.append({
                 "question": name, "position": record.workload.get("compare_position"), "request_id": record.id,
-                "outcome": request_outcome(record), "error": None if values["ok"] else record.error or record.status,
+                "outcome": outcome, "error": error,
                 "resent_without_streaming": bool(record.workload.get("compare_resent")),
                 "reply_saved": settings.save_answers,
                 "reply": record.output if settings.save_answers else None,
@@ -454,6 +468,8 @@ def _verdict_line(title: str, verdict: dict) -> str:
 def _reply_text(result: dict) -> str:
     if result["outcome"] in NOT_RECEIVED_OUTCOMES:
         return f"Cancelled ({result['error']}) · {NOT_RECEIVED}" if result["error"] else f"Cancelled · {NOT_RECEIVED}"
+    if result["outcome"] == "budget_exhausted":
+        return f"Error: {result['error']} · {REASONING_BUDGET}"
     if result["error"]:
         received = result["reply"] or result["tool_calls"]
         return f"Error: {result['error']}" + ("" if received else f" · {NOT_RECEIVED}")

@@ -499,16 +499,24 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
     for target, warnings in timeout_warnings.items():
         targets.setdefault(target, {})["timeout_warnings"] = list(warnings.values())
         warning_messages.extend(format_timeout_warning(warning) for warning in warnings.values())
-    from .models import overall_status
+    from .models import RunConfig, overall_status
     request_counts = _recovered_request_counts(records.values(), preflight, snapshot)
+    observations = {}
+    recovered_checks = list(checks.values())
+    overall = overall_status(recovered_checks, reason)
+    if config.get("compare_variant"):
+        # Same results section and no-verdict rule as a normal finish; completed rounds are kept.
+        from .compare_variant import build_comparison, without_verdict
+        observations["compare_variant"] = build_comparison(RunConfig.model_validate(config), list(records.values()))
+        recovered_checks, overall = without_verdict(recovered_checks, observations["compare_variant"])
     return RunReport(run_id=header.get("run_id", meta.get("run_id", directory.name)),
         started_at=header.get("started_at", meta.get("started_at", datetime.now(timezone.utc).isoformat())),
-        finished_at=datetime.now(timezone.utc).isoformat(), overall=overall_status(list(checks.values()), reason), manifest=manifest,
-        requests=list(records.values()), checks=list(checks.values()),
+        finished_at=datetime.now(timezone.utc).isoformat(), overall=overall, manifest=manifest,
+        requests=list(records.values()), checks=recovered_checks,
         abort_reason=reason, warnings=["Judge scores are missing for recovered request evidence."] +
             ([f"{dropped} evidence records not written to evidence.jsonl"] if dropped else []) +
             list(dict.fromkeys(warning_messages)),
-        observations={"request_counts": request_counts, "interrupted": True, "judge_scores_missing": True, "evidence_dropped_count": dropped,
+        observations={**observations, "request_counts": request_counts, "interrupted": True, "judge_scores_missing": True, "evidence_dropped_count": dropped,
                       "stop_cause": stop_cause, "targets": targets})
 
 

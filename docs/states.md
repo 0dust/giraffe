@@ -625,7 +625,7 @@ Only `measured` and `estimated` carry a value; every other state has a null valu
 
 ## Request accounting
 
-`REQUEST_BUDGET_EXEMPTIONS` declares `preflight` and `restart_readiness`: sent
+`REQUEST_BUDGET_EXEMPTIONS` declares `preflight`, `restart_readiness` and `stream_resend`: sent
 inference traffic that does not charge the request limit.
 `SETUP_PROBE_SCENARIOS` declares `readiness` and `performance_evidence_probe`:
 setup records excluded from saved measurement observations. Exemption follows the

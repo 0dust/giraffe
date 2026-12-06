@@ -89,8 +89,9 @@ independently.
   pending reservations and dropped offers without a refund; the report adds
   “counted but not sent” when this count is nonzero.
 - `budget_exempt`: sent inference requests outside the limit, grouped in
-  `budget_exempt_by_reason` as `preflight` (the connection preflight) or
-  `restart_readiness` (the readiness probe after a cold-start restart).
+  `budget_exempt_by_reason` as `preflight` (the connection preflight),
+  `restart_readiness` (the readiness probe after a cold-start restart) or
+  `stream_resend` (Compare variant's single resend without streaming).
 - `saved_observations`: measurement records present in the written report.json
   `requests` list, excluding the `readiness` and `performance_evidence_probe` setup
   probes. `evidence_dropped_count` covers journal drops; a record dropped from

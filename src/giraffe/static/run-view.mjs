@@ -526,7 +526,7 @@ export function reportSummary(report){const summary=report.observations?.summary
 export function knownCounts(value) {
   const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
   const count=value=>Number.isSafeInteger(value)&&value>=0;
-  const validTarget=value=>object(value)&&['sent','budget_counted','budget_counted_unsent','budget_exempt','saved_observations'].every(key=>count(value[key]))&&object(value.budget_exempt_by_reason)&&Object.entries(value.budget_exempt_by_reason).every(([reason,value])=>['preflight','restart_readiness'].includes(reason)&&count(value));
+  const validTarget=value=>object(value)&&['sent','budget_counted','budget_counted_unsent','budget_exempt','saved_observations'].every(key=>count(value[key]))&&object(value.budget_exempt_by_reason)&&Object.entries(value.budget_exempt_by_reason).every(([reason,value])=>['preflight','restart_readiness','stream_resend'].includes(reason)&&count(value));
   return object(value)&&value.available===true&&typeof value.complete==='boolean'&&validTarget(value)&&object(value.targets)&&Object.values(value.targets).every(validTarget)?value:null;
 }
 export function shortReason(reason) {
@@ -1885,8 +1885,8 @@ function compareStack(row,item,{changes=null,removed=[],other=''}={}) {
   const marker=index=>{const change=changes?.[index];if(change==='edited')return 'Edited';if(change==='added')return 'Added';if(removed.includes(index))return `Not in ${other}`;return '';};
   return `<div class="compare-stack paste-stack">${stack.messages.map(message=>{const mark=marker(message.index);return `<details class="stack-message${mark?' message-changed':''}" data-live-key="stack-${escape(row.question)}-${message.index}"><summary class="stack-row">${mark?`<span class="message-change-marker">${escape(mark)}</span> `:''}${escape(compareStackRowText(message,item?.messages?.[message.index]))}</summary><pre class="stack-message-body">${item?.messages?.[message.index]?escape(compareMessageText(item.messages[message.index])):'Full message not saved in this report.'}</pre></details>`;}).join('')}${stack.tools?.count?`<p class="hint">${escape(`Tools · ${number(stack.tools.count)} ${stack.tools.count===1?'tool':'tools'} · ${number(stack.tools.chars)} chars${stack.tools.names?.length?' · '+stack.tools.names.join(', '):''}`)}</p>`:''}</div>`;
 }
-// The same outcomes and wording as compare_variant.NOT_RECEIVED_OUTCOMES / NOT_RECEIVED in the CLI.
-const COMPARE_NOT_RECEIVED=new Set(['cancelled','not_dispatched','intentional_stop']),COMPARE_NOT_RECEIVED_TEXT='Not received';
+// The same outcomes and wording as compare_variant.NOT_RECEIVED_OUTCOMES / NOT_RECEIVED / REASONING_BUDGET in the CLI.
+const COMPARE_NOT_RECEIVED=new Set(['cancelled','not_dispatched','intentional_stop']),COMPARE_NOT_RECEIVED_TEXT='Not received',COMPARE_REASONING_BUDGET_TEXT='Reasoning budget exhausted';
 function compareResult(result) {
   if(!result)return '<p class="hint">Not sent in this round.</p>';
   // A request cut by Stop or a run limit (or any error without a reply) was never received: no "Empty reply".
@@ -1895,7 +1895,7 @@ function compareResult(result) {
   const timings=[`first output ${compareMs(result.first_output_ms)}`,`per output token ${compareMs(result.time_per_output_token_ms)}`,`total ${compareMs(result.total_ms)}`];
   const counted=(label,value)=>`${label} ${compareTokens(value)}${value==null?'':' tokens'}`;
   const tokens=[counted('input',result.input_tokens),...(result.uncached_input_tokens!=null?[counted('uncached',result.uncached_input_tokens)]:[]),counted('output',result.output_tokens),...(result.reasoning_tokens!=null?[counted('reasoning',result.reasoning_tokens)]:[])];
-  const reply=!received?`<span class="hint">${COMPARE_NOT_RECEIVED_TEXT}</span>`:result.reply_saved?(result.reply?escape(result.reply):result.tool_calls?.length?escape(toolCallsText(result.tool_calls)):'<span class="hint">Empty reply</span>'):'<span class="hint">Reply not saved</span>';
+  const reply=result.outcome==='budget_exhausted'?`<span class="hint">${COMPARE_REASONING_BUDGET_TEXT}</span>`:!received?`<span class="hint">${COMPARE_NOT_RECEIVED_TEXT}</span>`:result.reply_saved?(result.reply?escape(result.reply):result.tool_calls?.length?escape(toolCallsText(result.tool_calls)):'<span class="hint">Empty reply</span>'):'<span class="hint">Reply not saved</span>';
   return `<div class="compare-result"><div class="statline">${score}${result.resent_without_streaming?'<small>Resent without streaming</small>':''}</div>${result.error?`<p class="${cancelled?'hint':'compare-error'}">${escape(result.error)}</p>`:''}${result.score_message&&!cancelled?`<p class="hint">${escape(result.score_message)}</p>`:''}${cancelled?'':`<p class="hint">${escape(timings.join(' · '))}</p><p class="hint">${escape(tokens.join(' · '))}</p>`}<div class="compare-reply">${reply}</div></div>`;
 }
 function compareRounds(section,row,reference) {

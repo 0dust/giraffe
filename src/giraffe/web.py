@@ -3336,6 +3336,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             detail = run_detail(identifier)
             if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
                 raise HTTPException(409, "Wait for a completed report before comparing")
+            if detail["kind"] == "compare_variant":
+                from giraffe.compare_variant import NOT_A_BASELINE
+                raise HTTPException(422, NOT_A_BASELINE)
             reference = next((item for item in baselines.saved_baselines(root) if item["id"] == body.baseline_id), None)
             if reference is None:
                 raise HTTPException(404, "Unknown saved baseline")

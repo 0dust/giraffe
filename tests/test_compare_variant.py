@@ -469,6 +469,9 @@ async def test_web_preview_start_listing_and_baseline_refusal(tmp_path, monkeypa
         assert section["rounds_text"] == "3 of 3 rounds completed"
         runs = (await ui.get("/api/runs")).json()["runs"]
         assert [run["kind"] for run in runs if run["id"] == identifier] == ["compare_variant"]
+        # Comparing a Compare variant run with a baseline is refused like saving one (not an HTTP 500).
+        compared = await ui.post(f"/api/runs/{identifier}/compare", json={"baseline_id": "any"})
+        assert compared.status_code == 422 and compared.json()["detail"] == cv.NOT_A_BASELINE
         saved = await ui.post("/api/baselines", json={"run_id": identifier, "name": "fast"})
         assert saved.status_code == 422 and saved.json()["detail"] == "A Compare variant run cannot be a baseline."
         assert (await ui.get("/api/baselines")).json()["baselines"] == []
@@ -671,3 +674,96 @@ const html=renderCompareChoice({fixture_id:'a'},{root:'a',members:['a','a.v2','a
 assert.match(html,/Questions to send <span class="hint">up to 10</);
 assert.match(html,/min="3" max="30" step="1" value="10"/);
 """)
+
+
+# Second review round
+
+def test_recovered_run_keeps_completed_rounds(tmp_path):
+    from giraffe.evidence import EvidenceWriter, recover_evidence
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=30)
+    writer = EvidenceWriter(tmp_path, {"config": config.model_dump(mode="json")}, run_id="killed")
+    for number in range(1, 20):
+        for position, name in enumerate(("refund", "refund.v2")):
+            writer.record_finished(record(name, number, position, score=True, elapsed_ms=10.0, input_tokens=5))
+    writer.record_finished(record("refund", 20, 0, score=True, elapsed_ms=10.0))  # killed during round 20
+    writer.close()  # the process disappears before the report is written
+    report = recover_evidence(tmp_path, {})
+    section = report.observations["compare_variant"]
+    assert section["rounds_completed"] == 19 and section["rounds_text"] == "19 of 30 rounds completed"
+    assert section["rows"][1]["answers"]["text"] == "19/19 correct"
+    assert [item["complete"] for item in section["rounds"]][-2:] == [True, False]
+    assert report.overall == "skipped" and report.checks == []  # no pass/fail result, as on a normal finish
+    assert report.observations["interrupted"]
+    assert "19 of 30 rounds completed" in cv.comparison_lines(section)[1]
+
+
+def test_resend_without_streaming_is_outside_the_request_limit(monkeypatch):
+    endpoint = JSONOnlyEndpoint(monkeypatch)
+    config = cv.compare_config(draft(max_requests=6), target_name="local", questions=["refund.v2"], rounds=3)
+    assert cv.preview(config)["refusal"] is None
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    assert len(endpoint.streamed) == 7  # 6 planned requests and the one resend
+    section = report.observations["compare_variant"]
+    assert section["rounds_text"] == "3 of 3 rounds completed" and section["successful_replies"] == 6
+    counts = report.observations["request_counts"]
+    assert counts["budget_counted"] == 6 and counts["budget_exempt_by_reason"] == {"stream_resend": 1}
+
+
+def test_reasoning_that_used_up_the_output_limit_keeps_first_output():
+    from giraffe.client import REASONING_BUDGET_ERROR
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    records = [record("refund", number, 0, score=True, first_output_ms=100.0, elapsed_ms=200.0, stream=True)
+               for number in (1, 2, 3)]
+    records += [record("refund.v2", number, 1, score=True, first_output_ms=90.0, elapsed_ms=150.0, stream=True)
+                for number in (1, 2)]
+    records.append(record("refund.v2", 3, 1, valid=False, stream=True, finish_reason="length", output="",
+                          reasoning="thinking...", first_reasoning_ms=40.0, reasoning_tokens=64,
+                          error=REASONING_BUDGET_ERROR))
+    section = cv.build_comparison(config, records)
+    variant = section["rows"][1]
+    assert variant["answers"]["errors"] == 1 and section["successful_replies"] == 5  # still not successful
+    assert variant["verdicts"]["first_output"]["rounds"] == 3  # the round's first output still counts
+    result = next(item for item in section["rounds"][2]["results"] if item["question"] == "refund.v2")
+    assert result["outcome"] == "budget_exhausted" and result["first_output_ms"] == 40.0
+    assert result["total_ms"] is None and result["error"] == REASONING_BUDGET_ERROR
+    text = cv.comparison_lines(section, replies=True)
+    assert f"      Error: {REASONING_BUDGET_ERROR} · Reasoning budget exhausted" in text
+    assert not any("Not received" in line for line in text)
+
+
+def test_cache_omitted_in_some_rounds_counts_as_zero():
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    records = [record("refund", number, 0, score=True, elapsed_ms=10.0, input_tokens=50,
+                      cached_prompt_tokens=40 if number == 1 else None) for number in (1, 2, 3)]
+    records += [record("refund.v2", number, 1, score=True, elapsed_ms=10.0, input_tokens=60) for number in (1, 2, 3)]
+    reference, variant = cv.build_comparison(config, records)["rows"]
+    assert variant["verdicts"]["cache"]["text"] == "Cache reuse differed in 1 of 3 rounds"
+    assert reference["uncached_input_tokens"] == 50 and variant["uncached_input_tokens"] == 60
+    # Never reported in any round: still "Cache use not reported".
+    plain = [record.model_copy(update={"cached_prompt_tokens": None}) for record in records]
+    assert cv.build_comparison(config, plain)["rows"][1]["verdicts"]["cache"]["text"] == cv.CACHE_NOT_REPORTED
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_reasoning_budget_reply_is_not_not_received():
+    from giraffe.client import REASONING_BUDGET_ERROR
+    from tests.test_ux_results import run_render_checks
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    records = [record(name, number, position, score=True, elapsed_ms=10.0, input_tokens=5)
+               for number in (1, 2, 3) for position, name in enumerate(("refund", "refund.v2"))]
+    records[-1] = record("refund.v2", 3, 1, valid=False, stream=True, finish_reason="length", output="",
+                         reasoning="thinking...", first_reasoning_ms=40.0, error=REASONING_BUDGET_ERROR)
+    saved = json.loads(RunReport(
+        run_id="r1", started_at="2026-12-06T00:00:00+00:00", finished_at="2026-12-06T00:01:00+00:00",
+        overall="skipped", manifest={"config": config.model_dump(mode="json")}, requests=records,
+        observations={"compare_variant": cv.build_comparison(config, records)}).model_dump_json())
+    run_render_checks("const saved=" + json.dumps(saved) + r""";
+state.detail={id:'r1',state:'completed',kind:'compare_variant',report:saved};renderDetail();
+const rounds=document.querySelector('#main').querySelectorAll('.compare-round');
+const last=rounds[rounds.length-1].textContent;
+assert.match(last,/Reasoning budget exhausted/);assert.match(last,/first output 40/);
+assert.doesNotMatch(last,/Not received/);
+""", dom=True)
