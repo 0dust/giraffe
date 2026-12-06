@@ -384,6 +384,71 @@ giraffe questions answer-check --config giraffe.yaml --request-pack questions.js
 prints the preview as JSON. Without `--request-pack`, `--save` rewrites the JSON
 `--config` file; for a YAML config pass `--request-pack PATH` (created if missing).
 
+### Question variants
+
+**Make variant** saves an edited copy of a saved question, so you can try a
+different prompt or answer check without losing the original. A variant is an
+ordinary `request_pack` case with three extra fields:
+
+| Field | Meaning |
+| --- | --- |
+| `parent` | Name (`fixture_id`) of the question the variant was made from. |
+| `note` | Optional **What changed** note, at most 200 characters. |
+| `include_in_runs` | **Include in runs**; `false` when omitted. |
+
+`note` and `include_in_runs` are only allowed on variants. Packs without
+variants are saved exactly as before, so their identity hashes do not change.
+
+- **Naming.** A new variant is named after its family's original:
+  `refund.v2`, `refund.v3`… (the first free number from 2), also when it is made
+  from another variant. Variants can be renamed; a name already in use is refused.
+- **What changed.** Giraffe lists the differences from the parent, with 0-based
+  message positions: `message [3] edited`, `message added at [4]`,
+  `message [2] removed`, plus `answer check changed` (scorer, expected answer,
+  rubric or schema), `output limit changed`, `request settings changed` and
+  `Load test frequency changed`.
+- **No identical copies.** A variant with the same request content as its
+  parent cannot be saved: `No changes from refund`. Parents must exist and
+  links cannot loop.
+- **Rename and remove.** Renaming keeps variants linked. Removing a variant
+  links its own variants to its parent; removing an original makes its variants
+  ordinary questions (their note and Include in runs are dropped). A removal
+  that would leave a variant identical to its new parent is refused.
+- **Import.** A variant whose parent is missing from an imported file becomes
+  an ordinary question, with a warning such as
+  `Question 'refund.v2': parent 'refund' not found; imported as an ordinary question.`
+- **Runs.** Answer correctness and Load test leave variants out unless
+  Include in runs is on; the preview says how many were left out. Originals
+  always run. **Try one** works on any variant.
+- **Limits.** Variants count toward the 1,000-question and 1 MiB limits.
+  Make variant refuses with the numbers, for example
+  `Cannot make variant: Saved questions would hold 1,001 of 1,000 allowed questions.`
+
+In the web UI, **Manage questions** offers **Make variant** as a row action
+(Try one · Make variant · Edit · Remove). Variants are listed indented under
+their parent with "variant of <parent>" and their **Include in runs** state,
+and each family can be collapsed. The editor shows a "Variant of <parent>"
+header, the **What changed** note, the **Include in runs** switch, the change
+summary and **Edited**/**Added** markers on changed messages.
+
+`giraffe questions` edits the saved questions in a request-pack JSON or in a
+JSON configuration with a `request_pack` key (YAML is not edited in place):
+
+```bash
+giraffe questions list questions.json [--output-format json]
+echo '{"messages": [{"role": "user", "content": "Refund order 42 now."}]}' \
+  | giraffe questions make-variant questions.json refund --from - --note "Firmer wording"
+# Saved refund.v2 (variant of refund): message [0] edited
+giraffe questions rename questions.json refund.v2 refund-firm
+giraffe questions note questions.json refund-firm "Firmer wording, order number"
+giraffe questions include-in-runs questions.json refund-firm on
+giraffe questions remove questions.json refund-firm
+```
+
+The `--from` object may set `messages`, `scorer`, `expected`, `rubric`,
+`schema`, `max_tokens`, `options` and `weight`; other fields are copied from
+the question. `--name`, `--note` and `--include-in-runs` set the rest.
+
 ### Replay saved prompts against vLLM
 
 Edit the endpoint and model in `examples/vllm.yaml` first, then save your prompts

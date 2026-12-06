@@ -15,7 +15,7 @@ from giraffe.models import (
     RunConfig, RunReport, Prefix, Sessions, MultiUser, Consistency, LoadTestSettings, JudgingConfig, JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
     DEFAULT_CONSISTENCY_OUTPUT_TOKENS, SHAPES, RequestPack, session_workload_presets,
 )
-from giraffe.caps import (MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
+from giraffe.caps import (MAX_PLANNED_ARRIVALS, MAX_QUESTION_NOTE_CHARS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
                           MAX_TOOL_CONFIG_BYTES, MAX_LIVE_REQUESTS, MAX_SESSION_TURN_CHARS)
 from giraffe.request_pack import INPUT_RETENTION_NOTICE, pack_settings
 
@@ -132,6 +132,7 @@ def configuration_limits(schema: dict) -> dict:
     limits["load_test.planned_arrivals"] = {"maximum": MAX_PLANNED_ARRIVALS}
     limits["request_pack.bytes"] = {"maximum": MAX_REQUEST_PACK_BYTES}
     limits["request_pack.case_count"] = {"maximum": MAX_REQUEST_PACK_CASES}
+    limits["request_pack.note_chars"] = {"maximum": MAX_QUESTION_NOTE_CHARS}
     limits["tool_checks.bytes"] = {"maximum": MAX_TOOL_CONFIG_BYTES}
     limits["live.requests"] = {"maximum": MAX_LIVE_REQUESTS}
     # Correctness sessions retain the same turn bounds as performance workloads.

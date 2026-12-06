@@ -13,6 +13,7 @@ from giraffe.caps import MAX_DATASET_PREVIEW_ROWS
 
 from giraffe.models import (MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
                             ConfigDraft, RequestPack, RunConfig)
+from giraffe.question_variants import detach_missing_parents, strip_family
 from giraffe.request_pack import pack_warnings
 
 
@@ -59,6 +60,7 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
             except (ValueError, UnicodeError) as exc:
                 raise ValueError("JSON must contain finite numbers and valid Unicode text") from exc
             if isinstance(parsed, dict):
+                parsed, detached = detach_missing_parents(parsed)
                 try:
                     pack = RequestPack.model_validate(parsed)
                 except ValidationError as exc:
@@ -69,7 +71,7 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
                         error(field, item["msg"], row)
                     return result
                 result["request_pack"] = pack.model_dump(mode="json")
-                result["warnings"] = pack_warnings(pack)
+                result["warnings"] = detached + pack_warnings(pack)
                 result["preview_rows"] = result["request_pack"]["cases"][:MAX_DATASET_PREVIEW_ROWS]
                 return result
             if not isinstance(parsed, list):
@@ -151,7 +153,7 @@ def try_example_config(draft: ConfigDraft, fixture_id: str, target_name: str) ->
     selected_target["deployment"].update(discovery="none", collector_url=None, metadata_file=None)
     values.update(targets=[selected_target], checks=["correctness"], max_requests=1,
                   restart_target=None, custom_fixtures=None, overlap_models=False,
-                  request_pack={"version": 1, "cases": [case.model_dump(mode="json")]},
+                  request_pack={"version": 1, "cases": [strip_family(case.model_dump(mode="json"))]},
                   max_output_tokens=effective.get("max_output_tokens", draft.max_output_tokens),
                   request_timeout_seconds=effective.get("request_timeout_seconds", draft.request_timeout_seconds),
                   limits=draft.effective_check("correctness")["limits"], test_options={})

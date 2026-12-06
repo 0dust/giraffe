@@ -25,6 +25,7 @@ from giraffe.logprob_workload import corpus_width, sample_count
 from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, saved_shape_warnings
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
+from giraffe.question_variants import run_cases
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
 from giraffe.workloads import fixed_session_turns, label_prompt, prefix_admitted
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
@@ -739,7 +740,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 cap = config.effective_check("correctness")["max_output_tokens"]
                 specs = [SimpleNamespace(stream=config.stream, max_tokens=case.token_limit or cap,
                                          input_chars=sum(map(message_chars, case.messages)) + tools_chars(case.tools))
-                         for case in config.request_pack.cases] if has_observations and active_pack(config) else []
+                         for case in run_cases(config.request_pack)] if has_observations and active_pack(config) else []
                 concurrency = config.effective_check("correctness")["concurrency"] if name == "pack_loaded" else 1
             if name == "consistency":
                 from giraffe.workloads import COPY_PASSAGES, consistency_output_cap, label_context, spec
@@ -1270,7 +1271,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         warn_output_space(CHECK_NAMES[check], options.get("max_output_tokens", config.max_output_tokens),
                           options.get("context_limit", config.context_limit), output_field, context_field)
     if pack_selected and "correctness" in selected:
-        count = len(config.request_pack.cases) if pack else None
+        count = len(run_cases(config.request_pack)) if pack else None
         add("pack_control", count, "Sends each of your questions once. The answer and arrival checks reuse these results."
             if pack else "Add your questions to calculate their request count.",
             source="your dataset", kind="exact" if pack else "bounded", title=SERIAL_PASS)
@@ -1279,7 +1280,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
 
     if pack_selected and "correctness" in selected and "load" not in selected and pack:
         concurrency = config.effective_check("correctness")["concurrency"]
-        count = max(len(config.request_pack.cases), concurrency)
+        count = max(len(run_cases(config.request_pack)), concurrency)
         add("pack_loaded", count, "Repeats your questions at the configured concurrency.",
             source="your dataset", title=repeat_pass_label(concurrency))
 

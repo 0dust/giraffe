@@ -19,11 +19,12 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, f
 
 
 from . import __version__
+from .question_variants import run_cases, validate_families
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
-                   MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
+                   MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES, MAX_QUESTION_NOTE_CHARS,
                    MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS)
 
 
@@ -1563,6 +1564,21 @@ class RequestPackCase(Model):
     options: dict[str, Any] = Field(default_factory=dict)
     # Tools offered to the model, sent as the request's `tools`; Giraffe never runs them.
     tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
+    # Question variant family fields; omitted from dumps when unset so packs
+    # without variants serialize exactly as before.
+    parent: str | None = Field(default=None, min_length=1)
+    note: str | None = None
+    include_in_runs: StrictBool = False
+
+    @field_validator("note")
+    @classmethod
+    def clean_note(cls, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if len(value) > MAX_QUESTION_NOTE_CHARS:
+            raise ValueError(f"What changed note must be at most {MAX_QUESTION_NOTE_CHARS} characters")
+        return value or None
 
     @model_serializer(mode="wrap")
     def serialize_case(self, handler):
@@ -1576,6 +1592,12 @@ class RequestPackCase(Model):
         elif self.expected is None:
             # Null is an assertion; ordinary default exclusion must not erase it.
             value["expected"] = None
+        if self.parent is None:
+            value.pop("parent", None)
+        if self.note is None:
+            value.pop("note", None)
+        if not self.include_in_runs:
+            value.pop("include_in_runs", None)
         return value
 
     @model_validator(mode="after")
@@ -1604,6 +1626,8 @@ class RequestPackCase(Model):
         validate_stack(self.messages)
         if self.tools is not None:
             validate_tool_definitions(self.tools, require_parameters=False)
+        if self.parent is None and (self.note is not None or self.include_in_runs):
+            raise ValueError("What changed and Include in runs are only allowed on question variants")
         return self
 
     @property
@@ -1620,6 +1644,15 @@ class RequestPackCase(Model):
         return self.max_tokens if self.max_tokens is not None else self.max_completion_tokens
 
 
+def request_pack_bytes(pack: RequestPack) -> int:
+    """Encoded size of a request pack, as its 1 MiB limit measures it."""
+    try:
+        return len(json.dumps(pack.model_dump(by_alias=True, exclude_defaults=True),
+                              ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except (ValueError, TypeError, UnicodeError) as error:
+        raise ValueError("request pack must contain finite JSON values") from error
+
+
 class RequestPack(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     version: Literal[1]
@@ -1630,13 +1663,9 @@ class RequestPack(Model):
         ids = [case.fixture_id for case in self.cases]
         if len(ids) != len(set(ids)):
             raise ValueError("request pack case fixture_id values must be unique")
-        try:
-            encoded = json.dumps(self.model_dump(by_alias=True, exclude_defaults=True),
-                                 ensure_ascii=False, allow_nan=False).encode("utf-8")
-        except (ValueError, TypeError, UnicodeError) as error:
-            raise ValueError("request pack must contain finite JSON values") from error
-        if len(encoded) > MAX_REQUEST_PACK_BYTES:
+        if request_pack_bytes(self) > MAX_REQUEST_PACK_BYTES:
             raise ValueError("request pack exceeds 1 MiB")
+        validate_families(self)
         return self
 
 
@@ -2135,7 +2164,7 @@ class RunConfig(Model):
     def validate_active_judges(self) -> None:
         if (self.request_source == "request_pack" and self.request_pack
                 and {"load", "correctness"}.intersection(self.checks)
-                and any(case.scorer == "judge" for case in self.request_pack.cases)):
+                and any(case.scorer == "judge" for case in run_cases(self.request_pack))):
             if not self.judging.judges or any(
                 not all(value.strip() for value in (judge.name, judge.url, judge.model))
                 for judge in self.judging.judges

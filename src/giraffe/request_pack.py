@@ -13,6 +13,7 @@ from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE, MAX_REQUEST_PACK_B
                      RequestPack, RequestSpec, RunConfig)
 from .pack_results import CACHE_NOTE
 from .question_stack import message_chars, tools_chars
+from .question_variants import detach_missing_parents, excluded_variant_count, in_runs, run_cases
 
 CASE_SELECTOR_VERSION = "largest-remainder-v1"
 CONTROL_POLICY = "one-serial-request-per-case-v1"
@@ -22,8 +23,11 @@ INPUT_RETENTION_NOTICE = (
 )
 
 
-def load_request_pack(path: str | Path) -> RequestPack:
-    """Read once and embed the validated contents; execution never needs this path."""
+def load_request_pack(path: str | Path, warnings: list[str] | None = None) -> RequestPack:
+    """Read once and embed the validated contents; execution never needs this path.
+
+    Variants whose parent is missing become ordinary questions; each such change is
+    appended to ``warnings`` when given."""
     try:
         with Path(path).open("rb") as handle:
             raw = handle.read(MAX_REQUEST_PACK_BYTES + 1)
@@ -32,13 +36,16 @@ def load_request_pack(path: str | Path) -> RequestPack:
         value = json.loads(raw)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Cannot read request pack: expected a local UTF-8 JSON file") from error
+    value, detached = detach_missing_parents(value)
+    if warnings is not None:
+        warnings.extend(detached)
     return RequestPack.model_validate(value)
 
 
-def pack_warnings(pack: RequestPack) -> list[str]:
+def pack_warnings(pack: RequestPack, cases: list | None = None) -> list[str]:
     """Flag weak answer evidence without rejecting intentional copy/extraction cases."""
     return [f"Case {case.fixture_id!r}: expected text appears verbatim in its messages; an echo would pass."
-            for case in pack.cases if case.scorer in {"exact", "contains"}
+            for case in (pack.cases if cases is None else cases) if case.scorer in {"exact", "contains"}
             and any(case.expected in (message.content or "") for message in case.messages)]
 
 
@@ -49,7 +56,10 @@ def active_pack(config: RunConfig) -> bool:
 
 def pack_settings(config: RunConfig) -> dict[str, Any]:
     """Read-only request settings for the dataset correctness panel."""
-    cases = config.request_pack.cases if config.request_pack else []
+    # Source paths keep each question's real position in the saved list.
+    indexed = [(index, case) for index, case in enumerate(config.request_pack.cases)
+               if in_runs(case)] if config.request_pack else []
+    cases = [case for _, case in indexed]
     active = "correctness" in config.checks and bool(cases)
     consumer = "load" if "load" in config.checks else "correctness"
     effective = config.effective_check(consumer)
@@ -80,7 +90,7 @@ def pack_settings(config: RunConfig) -> dict[str, Any]:
         "case_output_limits": [{"fixture_id": case.fixture_id,
                                 "value": case.token_limit if case.token_limit is not None else output_limit,
                                 "source": f"request_pack.cases.{index}.{case.token_field}" if case.token_limit is not None else output_source}
-                               for index, case in enumerate(cases)],
+                               for index, case in indexed],
     }
     return {
         "read_only": True,
@@ -101,7 +111,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
     timeout_check = (consumer if consumer != "load" and check_options
                      and check_options.request_timeout_seconds is not None else None)
     specs = []
-    for case in sorted(config.request_pack.cases, key=lambda case: case.fixture_id):
+    for case in sorted(run_cases(config.request_pack), key=lambda case: case.fixture_id):
         options = config.request_options | case.options
         if case.tools is not None:
             options["tools"] = case.tools
@@ -127,7 +137,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
 
 
 def _weights(config: RunConfig) -> dict[str, float]:
-    cases = sorted(config.request_pack.cases, key=lambda case: case.fixture_id)
+    cases = sorted(run_cases(config.request_pack), key=lambda case: case.fixture_id)
     scale = max(case.weight for case in cases)
     weights = [case.weight / scale for case in cases]
     total = math.fsum(weights)
@@ -152,7 +162,7 @@ def judging_identity(config: RunConfig) -> dict[str, Any] | None:
     """Effective evaluator semantics, absent when no selected case uses a judge."""
     if not active_pack(config):
         return None
-    judged = [case for case in config.request_pack.cases if case.scorer == "judge"]
+    judged = [case for case in run_cases(config.request_pack) if case.scorer == "judge"]
     if not judged:
         return None
     settings = config.judging.model_dump(mode="json")
@@ -185,7 +195,7 @@ def pack_identity(config: RunConfig) -> dict[str, Any] | None:
 
 
 def _pack_summary(config: RunConfig) -> dict[str, Any]:
-    cases = config.request_pack.cases if active_pack(config) else []
+    cases = run_cases(config.request_pack) if active_pack(config) else []
     quiet = len(cases) if "load" not in config.checks or "correctness" in config.checks else 0
     planned = quiet
     if config.max_requests is None:
@@ -238,14 +248,17 @@ def pack_summary(config: RunConfig) -> dict[str, Any]:
 def pack_preview(config: RunConfig) -> dict[str, Any]:
     specs = pack_specs(config)
     active = active_pack(config)
-    cases = {case.fixture_id: case for case in config.request_pack.cases} if config.request_pack else {}
+    cases = {case.fixture_id: case for case in run_cases(config.request_pack)}
     summary = _pack_summary(config)
     planned = summary["planned_requests_per_target"]
     quotas = summary["per_target_request_quota"]
     judging = summary["judging"] | {"identity": judging_identity(config)}
-    warnings = pack_warnings(config.request_pack) if config.request_pack else []
+    warnings = pack_warnings(config.request_pack, run_cases(config.request_pack)) if config.request_pack else []
     if config.request_source == "request_pack" and not active:
         warnings.append("Request pack is inactive: select Answer correctness or Load test to exercise it.")
+    left_out = excluded_variant_count(config.request_pack) if config.request_source == "request_pack" else 0
+    if left_out:
+        warnings.append(f"{left_out} question variant{'s are' if left_out != 1 else ' is'} left out of runs (Include in runs is off).")
     if active:
         warnings.append(CACHE_NOTE)
         if any(case.scorer == "none" for case in cases.values()):

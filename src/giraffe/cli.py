@@ -711,7 +711,7 @@ def _main(argv: list[str] | None = None) -> int:
                 for warning in plan["warnings"]:
                     print(f"Warning: {warning}")
             return 0
-        if args.command == "questions" and args.questions_command == "paste":
+        if args.command == "questions" and args.questions_action == "paste":
             from giraffe.paste_request import QuestionFile, preview_paste, preview_text, read_request_text
 
             destination = QuestionFile(args.config, args.request_pack_file)
@@ -724,7 +724,7 @@ def _main(argv: list[str] | None = None) -> int:
                 count = len(preview["cases"])
                 _say(f"Saved {count} question{'' if count == 1 else 's'} to {path}.")
             return 0
-        if args.command == "questions" and args.questions_command == "answer-check":
+        if args.command == "questions" and args.questions_action == "answer-check":
             from giraffe.paste_request import SCORER_LABELS, QuestionFile, change_answer_check
 
             destination = QuestionFile(args.config, args.request_pack_file)
@@ -741,7 +741,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(case, ensure_ascii=False, allow_nan=False) if json_output else
                   f"{args.fixture_id}: answer check is now {SCORER_LABELS[args.scorer]}. Saved to {path}.")
             return 0
-        if args.command == "questions":
+        if args.command == "questions" and args.questions_action == "show":
             from giraffe.question_stack import stack_details, stack_text
 
             validation_input = load_configuration(args.config)
@@ -764,6 +764,8 @@ def _main(argv: list[str] | None = None) -> int:
                                      scorer=args.scorer)
             print(json.dumps(result, allow_nan=False))
             return states.EXIT_CODE_USAGE if result["errors"] else 0
+        if args.command == "questions":
+            return _questions(args)
         if args.command == "storage":
             from giraffe.storage import storage_summary
 
@@ -1371,6 +1373,69 @@ def _main(argv: list[str] | None = None) -> int:
         if isinstance(error, OSError) and interruption_finalized:
             return states.EXIT_CODE_CANCELLED
         return failure([{"loc": [], "message": str(error), "type": type(error).__name__}])
+
+
+def _questions(args: argparse.Namespace) -> int:
+    """Edit saved questions and question variants in a JSON file."""
+    from giraffe import question_variants as variants
+
+    document, key, pack, warnings = variants.read_questions_file(args.file)
+    for warning in warnings:
+        _say(f"Warning: {warning}")
+    action = args.questions_action
+    if action == "list":
+        cases = {case["fixture_id"]: case for case in pack["cases"]}
+        rows = []
+        for case, depth in variants.family_order(pack["cases"]):
+            parent = case.get("parent")
+            rows.append({"fixture_id": case["fixture_id"], "parent": parent, "depth": depth,
+                         "note": case.get("note"), "include_in_runs": bool(case.get("include_in_runs")) if parent else None,
+                         "changes": variants.variant_changes(cases[parent], case)["summary"] if parent else []})
+        if args.output_format == "json":
+            print(json.dumps(rows, ensure_ascii=False, allow_nan=False))
+            return 0
+        for row in rows:
+            indent = "  " * row["depth"]
+            if row["parent"] is None:
+                print(f"{indent}{row['fixture_id']}")
+                continue
+            print(f"{indent}{row['fixture_id']} · variant of {row['parent']} · "
+                  f"Include in runs: {'on' if row['include_in_runs'] else 'off'}")
+            if row["note"]:
+                print(f"{indent}  What changed: {row['note']}")
+            if row["changes"]:
+                print(f"{indent}  Changes: {', '.join(row['changes'])}")
+        return 0
+    if action == "make-variant":
+        try:
+            edited = json.loads(sys.stdin.read() if args.edited == "-" else Path(args.edited).read_bytes())
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise ValueError(f"Cannot read {args.edited}: expected a JSON object with the changed question fields") from None
+        pack = variants.make_variant(pack, args.question, edits=edited, name=args.name, note=args.note,
+                                     include_in_runs=args.include_in_runs)
+        item = pack["cases"][-1]
+        changes = variants.variant_changes(next(case for case in pack["cases"] if case["fixture_id"] == args.question),
+                                           item)["summary"]
+        message = f"Saved {item['fixture_id']} (variant of {args.question}): {', '.join(changes)}"
+    elif action == "rename":
+        pack = variants.rename_question(pack, args.old, args.new)
+        message = f"Renamed {args.old} to {args.new}"
+    elif action == "remove":
+        remaining = variants.remove_questions(pack, args.questions)
+        if remaining is None:
+            raise ValueError("Cannot remove every saved question; keep at least one")
+        pack = remaining
+        message = f"Removed {', '.join(dict.fromkeys(args.questions))}"
+    elif action == "note":
+        pack = variants.set_note(pack, args.question, args.text)
+        message = (f"What changed for {args.question}: {args.text.strip()}" if args.text.strip()
+                   else f"Cleared What changed for {args.question}")
+    else:
+        pack = variants.set_include_in_runs(pack, args.question, args.state == "on")
+        message = f"Include in runs: {args.state} for {args.question}"
+    variants.write_questions_file(args.file, document, key, pack)
+    print(message)
+    return 0
 
 
 def _blocked_outputs(config: RunConfig, args: argparse.Namespace, directory: Path, reason: str) -> None:
