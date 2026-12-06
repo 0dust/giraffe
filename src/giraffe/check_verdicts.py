@@ -477,7 +477,7 @@ def recovery_pass(metrics: dict, limits, config) -> str:
         text += (f"; {(metrics.get('recovery') or {}).get('completed', 0)} light-load requests afterwards took "
                  f"{ratio:.1f}× the baseline median latency" + (
                      f" (limit {limits.recovery_max_ratio:g}×)" if limits.recovery_max_ratio is not None else
-                     " (no ratio limit set)"))
+                     " (no ratio limit configured)"))
     return text + "."
 
 

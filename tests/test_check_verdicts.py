@@ -193,7 +193,7 @@ def test_passing_checks_state_what_was_measured():
     assert recovery_pass({"sustained": {"completed": 40}, "recovery": {"completed": 2}, "sustained_error_rate": 0,
                           "latency_ratio": 1.04}, Limits(), config) == (
         "40 requests over 10 s of sustained traffic at 4 concurrent, 0% errors (allowed 0%); 2 light-load requests "
-        "afterwards took 1.0× the baseline median latency (no ratio limit set).")
+        "afterwards took 1.0× the baseline median latency (no ratio limit configured).")
     assert cancellation_pass({"intentional_cancellations": 1, "client_disconnect_observed": 1,
                               "output_cap_token_evidence": [{"usage": 8, "requested_max_tokens": 8}] * 3,
                               "stop_enforcement": {"status": "pass"},
