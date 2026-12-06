@@ -1848,10 +1848,10 @@ def check_start(root: Path | str, limits: dict) -> None:
     summary = storage_summary(root, limits=configured)
     if maximum and summary["runs_bytes"] > maximum:
         raise ValueError(f"Saved runs use {summary['runs_bytes']} bytes on disk, exceeding the "
-                         f"{maximum}-byte limit. Use giraffe cleanup or Clean up in Runs before starting.")
+                         f"{maximum}-byte limit. Use giraffe runs cleanup or Clean up in Runs before starting.")
     if minimum and summary["free_bytes"] < minimum:
         raise ValueError(f"Free disk is {summary['free_bytes']} bytes, below the {minimum}-byte minimum. "
-                         "Use giraffe cleanup or Clean up in Runs before starting.")
+                         "Use giraffe runs cleanup or Clean up in Runs before starting.")
 
 
 def cleanup_plan(root: Path | str, *, older_than_days: int | None = None, keep_latest: int | None = None,

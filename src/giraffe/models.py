@@ -301,12 +301,9 @@ class LoadWindow(Model):
 
     @model_validator(mode="before")
     @classmethod
-    def discard_legacy_finish_limit(cls, value):
-        # Older saved runs remain readable; admission windows no longer cancel
-        # outstanding requests before their own timeout.
-        if isinstance(value, dict):
-            return {key: item for key, item in value.items() if key != "finish_seconds"}
-        return value
+    def reject_removed_settings(cls, value):
+        return reject_removed_keys(value, {"finish_seconds": "'finish_seconds' was removed; there is no replacement: "
+                                           "each request finishes or reaches its own timeout."})
 
 
 class ResponseCriteria(Model):
@@ -361,35 +358,6 @@ class LoadTestSettings(Model):
         if standard and p.bursts.enabled and p.bursts.first_seconds >= self.schedule.duration_seconds:
             load_validation_error(["patterns.bursts.first_seconds", "schedule.duration_seconds"], "The first burst must start before the sending window ends.")
         return self
-
-
-def migrate_removed_restart_script(value):
-    """Drop removed script settings without turning saved data into commands."""
-    if not isinstance(value, dict):
-        return value, []
-    targets = value.get("targets")
-    if "restart_script_timeout_seconds" not in value and not (
-        isinstance(targets, list) and any(
-            isinstance(target, dict) and "restart_script" in target for target in targets
-        )
-    ):
-        return value, []
-    value = deepcopy(value)
-    value.pop("restart_script_timeout_seconds", None)
-    notes = []
-    targets = value.get("targets")
-    for index, target in enumerate(targets if isinstance(targets, list) else []):
-        if not isinstance(target, dict) or "restart_script" not in target:
-            continue
-        script = target.pop("restart_script")
-        if isinstance(script, str) and script:
-            name = target.get("name")
-            if not isinstance(name, str):
-                name = f"#{index + 1}"
-            notes.append(f"Endpoint {name}: restart_script ({script}) is no longer supported and was removed. To use cold start, set restart_command for this endpoint.")
-    if not notes:
-        notes.append("Removed restart_script settings saved by an earlier Giraffe build; this version does not use them.")
-    return value, notes
 
 
 def scheduled_multi_user_slots(config) -> int:
@@ -901,6 +869,12 @@ class Target(Model):
     deployment: Deployment = Field(default_factory=Deployment)
     restart_command: list[str] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_settings(cls, value):
+        return reject_removed_keys(value, {"restart_script": "'restart_script' was removed; "
+                                           "to use cold start, set restart_command for this endpoint."})
+
     @model_serializer(mode="wrap")
     def serialize_optional_identity_settings(self, handler):
         result = handler(self)
@@ -1112,6 +1086,20 @@ for _check in ("prefix", "sessions", "consistency", "tools"):
 CHECK_LIMIT_FIELDS["tools"] = _TRAFFIC_LIMITS - {"min_correctness", "min_samples"}
 CHECK_OPTION_FIELDS["load"] = set()
 CHECK_LIMIT_FIELDS["load"] = set()
+
+
+def raise_removed_settings(problems: list[tuple[str, str]]) -> None:
+    """Reject removed settings by name, with their replacement; runs before extra="forbid"."""
+    if problems:
+        raise PydanticCustomError("removed_setting", "{message}", {
+            "message": " ".join(dict.fromkeys(message for _, message in problems)),
+            "fields": list(dict.fromkeys(field for field, _ in problems))})
+
+
+def reject_removed_keys(value, removed: dict[str, str]):
+    if isinstance(value, dict):
+        raise_removed_settings([(key, message) for key, message in removed.items() if key in value])
+    return value
 
 
 # Removed Load check ids and blocks; RunConfig rejects them with their replacement.
@@ -1791,7 +1779,6 @@ class RunConfig(Model):
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
     _request_timeout_check: str | None = PrivateAttr(default=None)
     _preflight_context_windows: dict = PrivateAttr(default_factory=dict)
-    _migration_notes: list[str] = PrivateAttr(default_factory=list)
     _concurrency_warnings: list[dict[str, Any]] = PrivateAttr(default_factory=list)
     sessions: Sessions | None = None
     multi_user: MultiUser | None = None
@@ -1817,16 +1804,6 @@ class RunConfig(Model):
     limits: Limits = Field(default_factory=Limits)
     test_options: dict[str, CheckOptions] = Field(default_factory=dict)
 
-    @model_validator(mode="wrap")
-    @classmethod
-    def migrate_restart_script(cls, value, handler):
-        if isinstance(value, dict):
-            value, notes = migrate_removed_restart_script(value)
-            result = handler(value)
-            result._migration_notes = list(dict.fromkeys([*notes, *result._migration_notes]))
-            return result
-        return handler(value)
-
     @model_validator(mode="before")
     @classmethod
     def reject_removed_settings(cls, value):
@@ -1850,10 +1827,10 @@ class RunConfig(Model):
             for check in options if isinstance(options, dict) else []:
                 if check in REMOVED_LOAD_CHECKS:
                     problems.append((f"{field}.{check}", f"'{field}.{check}' was removed; configure it under load_test."))
-        if problems:
-            raise PydanticCustomError("removed_setting", "{message}", {
-                "message": " ".join(dict.fromkeys(message for _, message in problems)),
-                "fields": list(dict.fromkeys(field for field, _ in problems))})
+        if "restart_script_timeout_seconds" in value:
+            problems.append(("restart_script_timeout_seconds", "'restart_script_timeout_seconds' was removed; "
+                             "cold start uses each target's restart_command."))
+        raise_removed_settings(problems)
         return value
 
     @model_validator(mode="before")

@@ -1,134 +1,94 @@
-"""Saved pre-release restart scripts are removed without arming commands."""
+"""Saved restart_script settings were removed; they fail with an error naming restart_command."""
 
 import json
-from copy import deepcopy
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from giraffe.models import RunConfig, migrate_removed_restart_script
+from giraffe.cli import main
+from giraffe.models import RunConfig
 from giraffe.web import create_app
 from tests.test_ux_catalogue import browser_logic
 
 
-GENERIC_NOTE = "Removed restart_script settings saved by an earlier Giraffe build; this version does not use them."
-SCRIPT_NOTE = "Endpoint local: restart_script (/opt/restart.sh) is no longer supported and was removed. To use cold start, set restart_command for this endpoint."
+SCRIPT_MESSAGE = "'restart_script' was removed; to use cold start, set restart_command for this endpoint."
+TIMEOUT_MESSAGE = "'restart_script_timeout_seconds' was removed; cold start uses each target's restart_command."
 
 
-def saved_config(script=None):
-    return {
+def saved_config(script=None, timeout=True):
+    config = {
         "config_version": 2,
-        "targets": [{"name": "local", "url": "http://localhost/v1", "model": "test", "restart_script": script}],
+        "targets": [{"name": "local", "url": "http://localhost/v1", "model": "test"}],
         "checks": ["access"],
-        "restart_script_timeout_seconds": 600,
     }
+    if script is not False:
+        config["targets"][0]["restart_script"] = script
+    if timeout:
+        config["restart_script_timeout_seconds"] = 600
+    return config
 
 
-def assert_removed(config):
-    assert "restart_script_timeout_seconds" not in config
-    assert "restart_script" not in config["targets"][0]
-    assert config["targets"][0]["restart_command"] is None
-
-
-@pytest.mark.parametrize("script,note", [(None, GENERIC_NOTE), ("/opt/restart.sh", SCRIPT_NOTE)])
-def test_model_removes_saved_restart_fields(script, note):
-    source = saved_config(script)
-    original = deepcopy(source)
-    config = RunConfig.model_validate(source)
-    assert_removed(config.model_dump(mode="json"))
-    assert config._migration_notes == [note]
-    assert type(config._migration_notes[0]) is str
-    assert source == original
-
-
-@pytest.mark.parametrize("path", ["/api/config/draft", "/api/config/validate", "/api/config/preview"])
-@pytest.mark.parametrize("script,note", [(None, GENERIC_NOTE), ("/opt/restart.sh", SCRIPT_NOTE)])
-def test_api_removes_saved_restart_fields(path, script, note, tmp_path, local_tokenizer):
-    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
-        response = client.post(path, json=saved_config(script))
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert_removed(body["config"])
-    assert body["migration_notes"] == [note]
-
-
-def test_config_without_removed_fields_has_no_restart_note():
-    source = saved_config()
-    del source["restart_script_timeout_seconds"]
-    del source["targets"][0]["restart_script"]
-    assert RunConfig.model_validate(source)._migration_notes == []
-
-
-@pytest.mark.parametrize("source", [None, [], "config", {}, {"targets": [None, {}]}])
-def test_migration_without_removed_fields_preserves_identity(source):
-    migrated, notes = migrate_removed_restart_script(source)
-    assert migrated is source
-    assert notes == []
-
-
-@pytest.mark.parametrize("source", [
-    {"restart_script_timeout_seconds": 600},
-    {"targets": [{"restart_script": ""}, {"restart_script": None}]},
+@pytest.mark.parametrize("source,message", [
+    (saved_config("/opt/restart.sh", timeout=False), SCRIPT_MESSAGE),
+    (saved_config(None, timeout=False), SCRIPT_MESSAGE),
+    (saved_config(False), TIMEOUT_MESSAGE),
 ])
-def test_migration_with_only_empty_settings_has_generic_note(source):
-    original = deepcopy(source)
-    migrated, notes = migrate_removed_restart_script(source)
-    assert migrated is not source
-    assert source == original
-    assert "restart_script_timeout_seconds" not in migrated
-    assert all("restart_script" not in target for target in migrated.get("targets", []))
-    assert notes == [GENERIC_NOTE]
+def test_model_rejects_removed_restart_settings(source, message):
+    with pytest.raises(ValidationError) as caught:
+        RunConfig.model_validate(source)
+    (error,) = caught.value.errors()
+    assert error["type"] == "removed_setting"
+    assert error["msg"] == message
 
 
-def test_migration_covers_all_targets_and_fallback_names():
-    source = {"targets": [
-        {"restart_script": "/one.sh"},
-        {"name": 2, "restart_script": "/two.sh"},
-        {"name": "local", "restart_script": "/opt/restart.sh"},
-        {"restart_script": None}, None,
-    ], "restart_script_timeout_seconds": 600}
-    migrated, notes = migrate_removed_restart_script(source)
-    assert notes == [
-        "Endpoint #1: restart_script (/one.sh) is no longer supported and was removed. To use cold start, set restart_command for this endpoint.",
-        "Endpoint #2: restart_script (/two.sh) is no longer supported and was removed. To use cold start, set restart_command for this endpoint.",
-        SCRIPT_NOTE,
-    ]
-    assert "restart_script_timeout_seconds" not in migrated
-    assert all("restart_script" not in target for target in migrated["targets"] if isinstance(target, dict))
+def test_validate_rejects_removed_restart_settings(tmp_path, capsys):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(saved_config("/opt/restart.sh")))
+    assert main(["validate", "--config", str(path), "--output-format", "json"]) == 4
+    errors = json.loads(capsys.readouterr().out)["errors"]
+    messages = [error["message"] for error in errors]
+    assert messages == [TIMEOUT_MESSAGE]
+    assert {error["type"] for error in errors} == {"removed_setting"}
 
 
-def test_cli_prevalidation_keeps_restart_fields_for_model_migration():
-    from giraffe.cli import migrated_configuration
+def test_run_from_saved_run_rejects_removed_restart_settings(tmp_path, capsys):
+    run = tmp_path / "saved"
+    run.mkdir()
+    (run / ".web.json").write_text(json.dumps({"id": "saved", "config": saved_config("/opt/restart.sh", timeout=False)}))
+    assert main(["run", "--from", str(run), "--output", str(tmp_path / "next")]) == 4
+    assert SCRIPT_MESSAGE in capsys.readouterr().err
+    assert not (tmp_path / "next").exists()
 
-    config = migrated_configuration(saved_config("/opt/restart.sh"))
-    assert_removed(config.model_dump(mode="json"))
-    assert config._migration_notes == [SCRIPT_NOTE]
+
+@pytest.mark.realtime(reason="TestClient app lifespan timers")
+def test_draft_rejects_removed_restart_settings(tmp_path):
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        response = client.post("/api/config/draft", json=saved_config("/opt/restart.sh", timeout=False))
+    assert response.status_code == 422, response.text
+    (error,) = response.json()["detail"]
+    assert error["type"] == "removed_setting"
+    assert error["field"] == "targets.0.restart_script"
+    assert error["msg"] == SCRIPT_MESSAGE
 
 
-def test_rerun_normalizes_v2_saved_restart_fields():
-    browser_logic(r'''
-renderRequestPreview=()=>{};
-const saved=structuredClone(config);saved.config_version=2;
-saved.targets[0].restart_script=null;saved.restart_script_timeout_seconds=600;
-const note='Removed restart_script settings saved by an earlier Giraffe build; this version does not use them.';
-state.detail={report:{manifest:{config:saved}},baseline_id:null};
-let paths=[];
-api=async(path,options)=>{
- paths.push(path);const normalized=JSON.parse(options.body);
- delete normalized.restart_script_timeout_seconds;delete normalized.targets[0].restart_script;
- return {config:normalized,migration_notes:[note]};
-};
-await rerun();assert.deepEqual(paths,['/api/config/draft']);
-assert.equal(state.config.targets[0].restart_script,undefined);
-assert.equal(state.config.restart_script_timeout_seconds,undefined);
-assert.equal(state.config.targets[0].restart_command,null);
-assert.deepEqual(state.migrationNotes,[note]);
-assert.equal(location.hash,'#new');
+@pytest.mark.realtime(reason="TestClient app lifespan timers")
+def test_rerun_explains_removed_restart_settings(tmp_path):
+    source = saved_config("/opt/restart.sh", timeout=False)
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        body = client.post("/api/config/draft", json=source).json()
+    browser_logic("const responseBody=" + json.dumps(body) + ";const savedSource=" + json.dumps(source) + r'''
+location.hash='#runs/saved';state.detail={report:{manifest:{config:savedSource}},baseline_id:null};
+let message;toast=text=>{message=text;};
+fetch=async()=>({ok:false,status:422,json:async()=>responseBody});
+await rerun();
+assert.equal(message,'This run was saved by an earlier Giraffe version with settings this version no longer supports: targets.0.restart_script. Start a new run from Setup instead.');
+assert.equal(location.hash,'#runs/saved');
 ''')
 
 
 def test_draft_preserves_unsupported_field_type_and_rerun_explains_it(tmp_path):
-    source = saved_config()
+    source = saved_config(False, timeout=False)
     source["targets"][0]["bogus_setting"] = True
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
         response = client.post("/api/config/draft", json=source)
@@ -164,11 +124,10 @@ def test_rerun_preserves_route_guard():
     browser_logic(r'''
 location.hash='#runs/saved';state.detail={id:'saved',config};const original=state.config;
 state.baselines=[{id:'saved-baseline',run_id:'saved'}];state.prefillBaseline='existing-baseline';
-api=async()=>{state.routeVersion++;location.hash='#runs/other';return {config,migration_notes:['Old run']};};
+api=async()=>{state.routeVersion++;location.hash='#runs/other';return {config};};
 await listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action:'compare-run'}}:null}});
 assert.equal(location.hash,'#runs/other');assert.equal(state.config,original);
 assert.equal(state.prefillBaseline,'existing-baseline');
-assert.deepEqual(state.migrationNotes,[]);
 ''')
 
 

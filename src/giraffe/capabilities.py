@@ -188,7 +188,7 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
              **({"request_settings": pack_settings(configured)}
                 if key == "correctness" and configured.request_source == "request_pack" else {})} for key, title in CHECK_NAMES.items()
         ],
-        "telemetry": {"runtime": {"collection": "Automatic alongside inference, independent of GPU checks and the legacy metrics flag.",
+        "telemetry": {"runtime": {"collection": "Automatic alongside inference, independent of GPU checks.",
             "discovery": "Configured metrics_url, otherwise one same-origin /metrics route; no port scanning or inference credential forwarding.",
             "profiles": "Explicit metric-name contracts; unknown profiles are detected only from published exact names."},
             "token_evidence": {"collection": "Bounded, request-budgeted setup probes negotiate streamed logprobs and usage before timed workloads.",
