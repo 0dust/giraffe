@@ -12,6 +12,7 @@ from typing import Any
 from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE, MAX_REQUEST_PACK_BYTES,
                      RequestPack, RequestSpec, RunConfig)
 from .pack_results import CACHE_NOTE
+from .question_stack import message_chars, tools_chars
 
 CASE_SELECTOR_VERSION = "largest-remainder-v1"
 CONTROL_POLICY = "one-serial-request-per-case-v1"
@@ -38,7 +39,7 @@ def pack_warnings(pack: RequestPack) -> list[str]:
     """Flag weak answer evidence without rejecting intentional copy/extraction cases."""
     return [f"Case {case.fixture_id!r}: expected text appears verbatim in its messages; an echo would pass."
             for case in pack.cases if case.scorer in {"exact", "contains"}
-            and any(case.expected in message.content for message in case.messages)]
+            and any(case.expected in (message.content or "") for message in case.messages)]
 
 
 def active_pack(config: RunConfig) -> bool:
@@ -102,6 +103,8 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
     specs = []
     for case in sorted(config.request_pack.cases, key=lambda case: case.fixture_id):
         options = config.request_options | case.options
+        if case.tools is not None:
+            options["tools"] = case.tools
         if config.stream:
             options.setdefault("stream_options", {"include_usage": True})
         messages = [message.model_dump() for message in case.messages]
@@ -114,7 +117,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
             request_timeout_seconds=effective.get("request_timeout_seconds", config.request_timeout_seconds),
             deadline_source="load" if consumer == "load" else "check" if timeout_check else "run",
             timeout_check=timeout_check,
-            input_chars=sum(len(message.content) for message in case.messages),
+            input_chars=sum(map(message_chars, case.messages)) + tools_chars(case.tools),
             workload={"case_id": case.fixture_id, "request_source": "request_pack"},
         ))
     return specs

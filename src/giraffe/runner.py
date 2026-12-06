@@ -28,7 +28,7 @@ from . import states
 from .stop_cause import (StopCause as StopCause, cause_of as cause_of, finished_fields as finished_fields,
                          latch_cause as latch_cause, stop_kind_of as stop_kind_of, stopping_fields as stopping_fields)
 from . import __version__
-from .client import LLMClient, no_response_failure
+from .client import SERVER_REJECTED, LLMClient, no_response_failure
 from .conditions import condition_aggregate, condition_for, request_status, scheduled_multi_user_window
 from .deployment import fixture_hash
 from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
@@ -2458,7 +2458,9 @@ def _pack_results(run: _Run, target: Target) -> dict:
         cases.append({"case_id": case_id, "quiet": {
             "planned": 1, "offered": len(records), "started": len(records),
             "valid": len(valid), "scored": len(scored),
-            "correct": sum(record.score is True for record in scored), "status": status,
+            "correct": sum(record.score is True for record in scored),
+            "errors": sum(request_outcome(record) in states.REQUEST_OUTCOME_ERRORS for record in records),
+            "status": status,
             **({"reason": preparation_reason} if preparation_reason and not failed else {}),
         }})
     limits = _check_config(run.config, "correctness").limits
@@ -2474,7 +2476,7 @@ def _pack_results(run: _Run, target: Target) -> dict:
         observed = bool(loaded) and all(request_outcome(r) == "ok" and r.score is not None for r in loaded)
         evidenced = max_evidenced_overlap((r for r in loaded if r.score is not None), target_records, delays)
         concurrent = concurrency == 1 or evidenced >= 2
-        case["loaded"] = {**stats, "accuracy": accuracy, "evidenced_overlap": evidenced, "evidenced_overlap_capped_at": 2,
+        case["loaded"] = {**stats, "errors": stats["outcome_counts"]["errors"], "accuracy": accuracy, "evidenced_overlap": evidenced, "evidenced_overlap_capped_at": 2,
                           "configured_concurrency": concurrency,
                           "concurrency_reason": None if concurrent else NEEDS_STREAM
                               if not any(r.stream for r in loaded) else "No streamed responses overlapped outside client scheduling delays.",
@@ -2967,6 +2969,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 status, summary = "inconclusive", pack_verdict_text(pack, "repeat_incomplete")
             elif status == "pass":
                 summary = pack_verdict_text(pack, "pass")
+            errors = sum(case["quiet"]["errors"] + case["loaded"]["errors"] for case in pack["cases"])
+            if errors:
+                summary += f" {errors} {'error' if errors == 1 else 'errors'}, not counted as wrong answers."
             summary += observed_pack_traffic(pack)
         if status == "fail" and check_id in {"cancellation", "recovery"}:
             answer_failures = _answer_failures(records, warm)
@@ -3260,10 +3265,10 @@ def _verdict_summary(check, config, records, budget):
                 break
         if metrics.get("stop_enforcement", {}).get("status") == "fail":
             details.append("stop output contained text at or after the configured [END] stop string")
-        if not details:
-            failed = next((r for r in records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS), None)
-            if failed:
-                details.append(f"{failed.fixture_id}: {failed.error or ('HTTP ' + str(failed.http_status) if failed.http_status else 'invalid or unfinished response')}")
+        failed = next((r for r in records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS), None)
+        # The server's own rejection reason is shown even beside other observations.
+        if failed and (not details or (failed.error or "").startswith(SERVER_REJECTED)):
+            details.append(f"{failed.fixture_id}: {failed.error or ('HTTP ' + str(failed.http_status) if failed.http_status else 'invalid or unfinished response')}")
         if details:
             summary += " Observed: " + "; ".join(details[:4]) + "."
     if answer_failed and not metrics.get("answer_failures"):
@@ -3275,8 +3280,12 @@ def _verdict_summary(check, config, records, budget):
         mismatch = next((r for r in records if r.score is False and r.evaluation
                          and r.evaluation.expected_provided), None)
         if mismatch:
-            from .fixtures import answer_difference, final_answer
-            summary += answer_difference(mismatch.evaluation.expected, final_answer(mismatch.output)[0])
+            from .fixtures import answer_difference, final_answer, tool_call_reply
+            if tool_call_reply(mismatch):
+                from .client import TOOL_CALL_REPLY
+                summary += f" {mismatch.fixture_id}: {TOOL_CALL_REPLY}."
+            else:
+                summary += answer_difference(mismatch.evaluation.expected, final_answer(mismatch.output)[0])
 
     samples = max(2, config.samples, limits.min_samples)
     if check.id == "gpu":

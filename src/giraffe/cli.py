@@ -711,6 +711,21 @@ def _main(argv: list[str] | None = None) -> int:
                 for warning in plan["warnings"]:
                     print(f"Warning: {warning}")
             return 0
+        if args.command == "questions":
+            from giraffe.question_stack import stack_details, stack_text
+
+            validation_input = load_configuration(args.config)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
+            config = migrated_configuration(validation_input, ConfigDraft)
+            cases = config.request_pack.cases if config.request_pack is not None else []
+            case = next((case for case in cases if case.fixture_id == args.fixture_id), None)
+            if case is None:
+                raise ValueError(f"No saved question with ID {args.fixture_id!r}"
+                                 + ("" if cases else "; the configuration has no saved questions"))
+            print(json.dumps(stack_details(case), ensure_ascii=False, allow_nan=False)
+                  if json_output else stack_text(case))
+            return 0
         if args.command == "import-dataset":
             from giraffe.dataset_import import preview_dataset, read_dataset
 

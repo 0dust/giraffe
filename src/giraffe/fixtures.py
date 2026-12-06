@@ -712,6 +712,13 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
     return record.refused or bool(_REFUSAL_OPENING.match(answer))
 
 
+def tool_call_reply(record: RequestRecord) -> bool:
+    """A completed saved-question reply that made tool calls instead of answering."""
+    return (record.status == "completed" and record.valid and bool(record.tool_calls)
+            and record.workload.get("request_source") == "request_pack"
+            and not final_answer(record.output)[0].strip())
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -742,6 +749,10 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })
+    if tool_call_reply(record):
+        # An answer check counts a tool call instead of an answer as not correct.
+        from giraffe.client import TOOL_CALL_REPLY
+        return record.model_copy(update={"score": False, "score_message": TOOL_CALL_REPLY})
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
     # Judge rubrics decide whether a refusal is acceptable.

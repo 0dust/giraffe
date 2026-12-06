@@ -237,5 +237,11 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
                 "none": "Traffic only; never counts as correct or qualifies full-pack correct capacity.",
             },
             "input_retention_notice": INPUT_RETENTION_NOTICE,
+            "tool_messages": ("Saved questions may hold offered tools (case tools), assistant tool calls and tool results, "
+                              "sent as stored; Giraffe does not run tools. Invalid stacks are refused before sending. "
+                              "A reply with tool calls instead of an answer is labelled 'Answered with a tool call' and is "
+                              "not correct for an answer check; an HTTP error reply is 'Server rejected the request' and "
+                              "counts as an error, not a wrong answer."),
+            "stack_cli": "giraffe questions show --config FILE [--request-pack PATH] --case ID [--output-format text|json]",
         },
     }

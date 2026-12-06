@@ -182,13 +182,14 @@ def stress_budget_reason(settings, budget):
 
 def saved_shape_warnings(config):
     from giraffe.fixtures import load_custom_fixtures
+    from giraffe.question_stack import message_chars, tools_chars
 
     if "load" not in config.checks:
         return []
     estimates = []
     budgets = []
     if config.request_source == "request_pack" and config.request_pack is not None:
-        estimates = [sum(len(message.content) for message in case.messages) / 4
+        estimates = [(sum(map(message_chars, case.messages)) + tools_chars(case.tools)) / 4
                      for case in config.request_pack.cases]
         cap = config.effective_check("load").get("max_output_tokens", config.max_output_tokens)
         budgets = [case.max_tokens or cap for case in config.request_pack.cases]

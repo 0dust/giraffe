@@ -735,9 +735,10 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 continue
             if name == "pack_control" or name == "pack_loaded":
                 from types import SimpleNamespace
+                from giraffe.question_stack import message_chars, tools_chars
                 cap = config.effective_check("correctness")["max_output_tokens"]
                 specs = [SimpleNamespace(stream=config.stream, max_tokens=case.max_tokens or cap,
-                                         input_chars=sum(len(message.content) for message in case.messages))
+                                         input_chars=sum(map(message_chars, case.messages)) + tools_chars(case.tools))
                          for case in config.request_pack.cases] if has_observations and active_pack(config) else []
                 concurrency = config.effective_check("correctness")["concurrency"] if name == "pack_loaded" else 1
             if name == "consistency":
