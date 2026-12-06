@@ -61,10 +61,11 @@ def open_file_guard(config, *, raise_limit=False, web=False):
     else:
         keepalive = min(peak["per_target_peak"], pool)
     target_sockets = max(pool, keepalive)
+    from giraffe.question_variants import run_cases
     from giraffe.request_pack import active_pack
 
     judging_active = (active_pack(config) and bool(config.judging.judges)
-                      and any(case.scorer == "judge" for case in config.request_pack.cases))
+                      and any(case.scorer == "judge" for case in run_cases(config.request_pack)))
     judging = config.judging.concurrency if judging_active else 0
     metrics = sum(bool(target.metrics_url) for target in config.targets) if config.metrics or "gpu" in config.checks else 0
     metrics += sum(bool(target.host_metrics_url) for target in config.targets)

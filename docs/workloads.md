@@ -398,6 +398,97 @@ giraffe questions paste --config giraffe.yaml --file a.json --output giraffe-con
 giraffe questions paste --config giraffe-config.json --file b.json --save
 ```
 
+### Question variants
+
+**Make variant** saves an edited copy of a saved question, so you can try a
+different prompt or answer check without losing the original. A variant is an
+ordinary `request_pack` case with three extra fields:
+
+| Field | Meaning |
+| --- | --- |
+| `parent` | Name (`fixture_id`) of the question the variant was made from. |
+| `note` | Optional **What changed** note, at most 200 characters. |
+| `include_in_runs` | **Include in runs**; `false` when omitted. |
+
+`note` and `include_in_runs` are only allowed on variants. Packs without
+variants are saved exactly as before, so their identity hashes do not change.
+
+- **Naming.** A new variant is named after its family's original:
+  `refund.v2`, `refund.v3`… (the first free number from 2), also when it is made
+  from another variant. Variants can be renamed; a name already in use is refused.
+- **What changed.** Giraffe lists the differences from the parent, with 0-based
+  message positions, as in the editor's message rows: `message [3] edited`,
+  `message added at [4]`, `message [2] removed`; assistant messages with tool
+  calls read `tool call [2] edited` and tool results `tool result added at [4]`.
+  Other changes read `answer check changed` (scorer, expected answer, rubric or
+  schema), `output limit changed` (`max_tokens` or `max_completion_tokens`),
+  `request settings changed`, `tools changed` and `Load test frequency changed`.
+- **No identical copies.** Making a variant, or editing a variant's request
+  content, so that it matches its parent is refused: `No changes from refund`.
+  Changing only a variant's note or Include in runs, editing the parent or
+  removing a question never fails for this reason.
+  Links cannot loop.
+- **Rename and remove.** Renaming keeps variants linked. Removing a variant
+  links its own variants to its parent; removing an original makes its variants
+  ordinary questions (their note and Include in runs are dropped). Removing
+  every question leaves the question list empty.
+- **Missing parents.** A variant whose parent is missing (in an imported file,
+  a request-pack JSON or a configuration's `request_pack`) becomes an ordinary
+  question, with a warning such as
+  `Question 'refund.v2': parent 'refund' not found; imported as an ordinary question.`
+- **Runs.** Answer correctness and Load test leave variants out unless
+  Include in runs is on; the preview and `giraffe validate` say how many were left out. Originals
+  always run. **Try one** works on any variant.
+- **Limits.** Variants count toward the 1,000-question and 1 MiB limits.
+  Make variant refuses with the numbers, for example
+  `Cannot make variant: Saved questions would hold 1,001 of 1,000 allowed questions.`
+  Size is checked after your edits, so a trimmed variant of a big question
+  fits; saving refuses with `Saved questions would use X of Y allowed bytes.`
+  Paste request uses the same check with `Cannot paste request: `.
+
+In the web UI, **Manage questions** offers **Make variant** as a row action
+(Try one · Make variant · Edit · Remove). Variants are listed indented under
+their parent with "variant of <parent>" and their **Include in runs** state,
+and each family can be collapsed. The editor shows a "Variant of <parent>"
+header, the **What changed** note, the **Include in runs** switch, the change
+summary and **Edited**/**Added** markers on changed messages.
+
+`giraffe questions` edits the saved questions of a configuration. With
+`--request-pack PATH` it reads and saves that request-pack JSON, as
+`giraffe run --request-pack` would use it, and leaves the configuration
+unchanged. Without it, it edits the configuration's `request_pack`: a JSON
+configuration is saved in place with its other keys kept; a YAML configuration
+can be listed but is not rewritten. With `--output PATH`, as for `questions
+paste` and `questions answer-check`, the configuration with its saved questions
+is written to that new JSON file instead (an existing file is refused); this is
+the route for a YAML configuration with inline `request_pack`, which
+`--request-pack` cannot be combined with. Pass that JSON file as `--config` for
+later commands.
+
+```sh
+giraffe questions make-variant --config giraffe.yaml --output giraffe.json --case refund --from edited.json
+giraffe questions note --config giraffe.json --case refund.v2 --text "Firmer wording"
+```
+
+```sh
+giraffe questions list --config giraffe.yaml --request-pack questions.json
+giraffe questions list --config giraffe.yaml --request-pack questions.json --output-format json
+echo '{"messages": [{"role": "user", "content": "Refund order 42 now."}]}' \
+  | giraffe questions make-variant --config giraffe.yaml --request-pack questions.json --case refund --from - --note "Firmer wording"
+# Saved refund.v2 (variant of refund): message [0] edited
+giraffe questions rename --config giraffe.yaml --request-pack questions.json --case refund.v2 --new-name refund-firm
+giraffe questions note --config giraffe.yaml --request-pack questions.json --case refund-firm --text "Firmer wording, order number"
+giraffe questions include-in-runs --config giraffe.yaml --request-pack questions.json --case refund-firm --state on
+giraffe questions remove --config giraffe.yaml --request-pack questions.json --case refund-firm
+```
+
+The `--from` object may set `messages`, `scorer`, `expected`, `rubric`,
+`schema`, `max_tokens`, `max_completion_tokens`, `options`, `tools` and
+`weight`; other fields are copied from the question. An output limit given as
+`max_tokens` or `max_completion_tokens` replaces the question's existing limit
+field, so a question saved with `max_completion_tokens` keeps that field. `--name`, `--note` and `--include-in-runs` set the rest.
+`--text ""` clears a note; repeat `--case` to remove several questions.
+
 ### Replay saved prompts against vLLM
 
 Edit the endpoint and model in `examples/vllm.yaml` first, then save your prompts

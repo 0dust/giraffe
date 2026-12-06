@@ -32,7 +32,7 @@ from email.utils import formatdate
 from functools import lru_cache, partial, wraps
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -800,6 +800,21 @@ class PastePreview(Model):
     names: list[str | None] = Field(default_factory=list)
 
 
+class QuestionChanges(Model):
+    parent: dict[str, Any]
+    variant: dict[str, Any]
+
+
+class MakeVariant(Model):
+    request_pack: dict[str, Any]
+    fixture_id: str
+
+
+class RemoveQuestions(Model):
+    request_pack: dict[str, Any]
+    fixture_ids: list[str] = Field(min_length=1)
+
+
 class TryExample(SessionCredentials):
     config: ConfigDraft
     fixture_id: str
@@ -824,6 +839,12 @@ async def check_connection(body: ConnectionTest) -> dict:
         return await _check_connection(body)
     except PreflightError as error:
         raise HTTPException(422, str(error)) from None
+
+
+def _question_error(error: Exception) -> str:
+    from giraffe.question_variants import validation_message
+
+    return validation_message(error) if isinstance(error, ValidationError) else str(error)
 
 
 def _now() -> str:
@@ -2837,6 +2858,31 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         from giraffe.paste_request import preview_paste
 
         return preview_paste(body.config, body.text, body.names)
+
+
+    @app.post("/api/questions/changes")
+    def question_changes(body: QuestionChanges):
+        from giraffe.question_variants import variant_changes
+
+        return variant_changes(body.parent, body.variant)
+
+    @app.post("/api/questions/make-variant")
+    def make_question_variant(body: MakeVariant):
+        from giraffe.question_variants import variant_draft
+
+        try:
+            return {"item": variant_draft(body.request_pack, body.fixture_id)}
+        except (ValidationError, ValueError) as error:
+            raise HTTPException(422, _question_error(error)) from None
+
+    @app.post("/api/questions/remove")
+    def remove_saved_questions(body: RemoveQuestions):
+        from giraffe.question_variants import remove_questions
+
+        try:
+            return {"request_pack": remove_questions(body.request_pack, body.fixture_ids)}
+        except (ValidationError, ValueError) as error:
+            raise HTTPException(422, _question_error(error)) from None
 
     @app.post("/api/runs/try-example", status_code=202)
     async def try_example(body: TryExample):

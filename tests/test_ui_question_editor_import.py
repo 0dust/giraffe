@@ -185,7 +185,7 @@ console.log(JSON.stringify(candidate));
         oversized['request_pack']['cases'][0]['messages'][0]['content'] = 'x' * MAX_REQUEST_PACK_BYTES
         rejected = await client.post('/api/config/draft', json=oversized)
         assert rejected.status_code == 422
-        assert '1 MiB' in rejected.text
+        assert 'allowed bytes.' in rejected.text and f'of {MAX_REQUEST_PACK_BYTES:,} allowed bytes' in rejected.text
         null_pack = {'version': 1, 'cases': [
             {'fixture_id': 'null', 'messages': [{'role': 'user', 'content': 'Null?'}],
              'scorer': 'json', 'schema': {'type': 'null'}, 'expected': None},

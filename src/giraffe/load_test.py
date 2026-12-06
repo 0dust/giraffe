@@ -13,6 +13,7 @@ import math
 import random
 from giraffe import clock
 from giraffe import states
+from giraffe.question_variants import run_cases
 from giraffe.stats import median, percentile
 
 from giraffe.concurrent_load import (
@@ -190,9 +191,9 @@ def saved_shape_warnings(config):
     budgets = []
     if config.request_source == "request_pack" and config.request_pack is not None:
         estimates = [(sum(map(message_chars, case.messages)) + tools_chars(case.tools)) / 4
-                     for case in config.request_pack.cases]
+                     for case in run_cases(config.request_pack)]
         cap = config.effective_check("load").get("max_output_tokens", config.max_output_tokens)
-        budgets = [case.token_limit or cap for case in config.request_pack.cases]
+        budgets = [case.token_limit or cap for case in run_cases(config.request_pack)]
     if not estimates and config.custom_fixtures:
         try:
             sources = load_custom_fixtures(config.custom_fixtures)
@@ -699,7 +700,7 @@ def build_spec(
             index = point.get("_source_index", 0)
             point["_source_index"] = index + 1
         if getattr(run, "pack_specs", []):
-            cases = {case.fixture_id: case for case in run.config.request_pack.cases}
+            cases = {case.fixture_id: case for case in run_cases(run.config.request_pack)}
             rng = random.Random(settings.patterns.poisson.seed + index)
             source = rng.choices(
                 sources, weights=[cases[v.workload["case_id"]].weight for v in sources]

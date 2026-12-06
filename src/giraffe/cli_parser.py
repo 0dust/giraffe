@@ -154,16 +154,64 @@ def parser() -> argparse.ArgumentParser:
     importer.add_argument("--input-field")
     importer.add_argument("--expected-field")
     importer.add_argument("--scorer", choices=["judge", "exact"], default="judge")
-    trial = commands.add_parser("try-example", help="Run one dataset example against one target")
-    trial.add_argument("--config", required=True, type=Path)
-    trial.add_argument("--case", required=True, dest="fixture_id")
-    trial.add_argument("--target", required=True, dest="target_name")
-    trial.add_argument("--output", type=Path)
-    trial.add_argument("--output-format", choices=["text", "json"], default="text")
-    storage_flags(trial)
-    questions = commands.add_parser("questions", help="Inspect, paste and edit saved questions without traffic")
-    question_commands = questions.add_subparsers(dest="questions_command", required=True)
-    show = question_commands.add_parser("show", help="Show a saved question's stack: one numbered row per message")
+    questions = commands.add_parser(
+        "questions", help="Inspect, paste and edit saved questions and manage question variants without traffic",
+        description="Manage the saved questions of a configuration: its request_pack, or the request-pack JSON "
+                    "given with --request-pack. A question variant is a copy of a saved question made with "
+                    "Make variant; it is left out of Answer correctness and Load test runs unless Include in runs "
+                    "is on.")
+    question_actions = questions.add_subparsers(dest="questions_action", required=True)
+
+    output = ("Write the configuration with its saved questions to this new JSON file instead of rewriting "
+              "--config (needed for a YAML or stdin --config); an existing file is refused, so pass it as "
+              "--config in later commands")
+
+    def question_source(command: argparse.ArgumentParser, *, saves: bool = True) -> None:
+        command.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration")
+        command.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                             help="Use the saved questions in this request-pack JSON, as run --request-pack would, "
+                                  "instead of the configuration's request_pack")
+        if saves:
+            command.add_argument("--output", type=Path, metavar="PATH", help=output)
+
+    listing = question_actions.add_parser("list", help="List saved questions with their question variants")
+    question_source(listing, saves=False)
+    listing.add_argument("--output-format", choices=["text", "json"], default="text")
+    variant = question_actions.add_parser(
+        "make-variant", help="Make variant: save an edited copy of a question as its question variant",
+        description="Make variant: save an edited copy of the --case question, named <original>.v2, .v3... unless "
+                    "--name is given. EDITED.json holds the fields to change (messages, scorer, expected, rubric, "
+                    "schema, max_tokens, max_completion_tokens, options, tools, weight); other fields are copied "
+                    "from the question. An output limit given as max_tokens or max_completion_tokens replaces the "
+                    "question's existing limit field.")
+    question_source(variant)
+    variant.add_argument("--case", required=True, dest="fixture_id", help="Question to copy")
+    variant.add_argument("--from", dest="edited", required=True, metavar="EDITED.json",
+                         help="JSON object with the changed fields, or - to read it from stdin")
+    variant.add_argument("--name", help="Name for the question variant (default: next free <original>.vN)")
+    variant.add_argument("--note", help="What changed: a short note, at most 200 characters")
+    variant.add_argument("--include-in-runs", action="store_true",
+                         help="Include in runs: send this question variant in Answer correctness and Load test runs")
+    rename = question_actions.add_parser("rename", help="Rename a saved question; its question variants stay linked")
+    question_source(rename)
+    rename.add_argument("--case", required=True, dest="fixture_id", help="Question to rename")
+    rename.add_argument("--new-name", required=True, help="New name for the question")
+    remove = question_actions.add_parser(
+        "remove", help="Remove saved questions",
+        description="Remove saved questions. Variants of a removed question variant move to its parent; "
+                    "variants of a removed original become ordinary questions.")
+    question_source(remove)
+    remove.add_argument("--case", required=True, dest="fixture_id", action="append",
+                        help="Question to remove; repeat to remove several")
+    note = question_actions.add_parser("note", help="Set the What changed note of a question variant")
+    question_source(note)
+    note.add_argument("--case", required=True, dest="fixture_id", help="Question variant")
+    note.add_argument("--text", required=True, help="What changed; \"\" clears the note")
+    include = question_actions.add_parser("include-in-runs", help="Turn Include in runs on or off for a question variant")
+    question_source(include)
+    include.add_argument("--case", required=True, dest="fixture_id", help="Question variant")
+    include.add_argument("--state", required=True, choices=["on", "off"])
+    show = question_actions.add_parser("show", help="Show a saved question's stack: one numbered row per message")
     show.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
     show.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
                       help="Read saved questions from a local request-pack JSON, as run --request-pack would")
@@ -171,10 +219,7 @@ def parser() -> argparse.ArgumentParser:
     show.add_argument("--output-format", choices=["text", "json"], default="text")
     destination = ("Saved questions: a local request-pack JSON (created if missing); "
                    "default: the JSON --config file's request_pack")
-    output = ("Write the configuration with its saved questions to this new JSON file instead of rewriting "
-              "--config (needed for a YAML or stdin --config); an existing file is refused, so pass it as "
-              "--config in later commands")
-    paste = question_commands.add_parser(
+    paste = question_actions.add_parser(
         "paste", help="Paste request: preview raw chat request bodies as saved questions; --save adds them")
     paste.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
     paste.add_argument("--request-pack", dest="request_pack_file", metavar="PATH", help=destination)
@@ -186,7 +231,7 @@ def parser() -> argparse.ArgumentParser:
     paste.add_argument("--save", action="store_true",
                        help="Save every request, or none if any has a Rejected field or error")
     paste.add_argument("--output-format", choices=["text", "json"], default="text")
-    check = question_commands.add_parser("answer-check", help="Add or change a saved question's answer check")
+    check = question_actions.add_parser("answer-check", help="Add or change a saved question's answer check")
     check.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
     check.add_argument("--request-pack", dest="request_pack_file", metavar="PATH", help=destination)
     check.add_argument("--output", type=Path, metavar="PATH", help=output)
@@ -197,6 +242,13 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument("--schema", type=Path, help="JSON schema file for the json answer check")
     check.add_argument("--rubric", help="Extra instructions for the AI judge")
     check.add_argument("--output-format", choices=["text", "json"], default="text")
+    trial = commands.add_parser("try-example", help="Run one dataset example against one target")
+    trial.add_argument("--config", required=True, type=Path)
+    trial.add_argument("--case", required=True, dest="fixture_id")
+    trial.add_argument("--target", required=True, dest="target_name")
+    trial.add_argument("--output", type=Path)
+    trial.add_argument("--output-format", choices=["text", "json"], default="text")
+    storage_flags(trial)
     web = commands.add_parser("ui", aliases=["web"], help="Open the local web interface")
     web.add_argument("--port", type=int, default=8765)
     web.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
@@ -514,17 +566,27 @@ def from_overrides(command: argparse.ArgumentParser) -> list[str]:
 
 
 
-def embed_request_pack_file(values: dict, path: str) -> None:
-    """Embed a local request-pack file into config values, as `run --request-pack` does."""
+def check_request_pack_file(values: dict, path: str) -> None:
+    """Refuse a --request-pack that conflicts with the configuration, as `run --request-pack` does."""
     if values.get("request_pack") is not None:
         raise ValueError("Do not combine an inline request_pack with --request-pack")
     if values.get("custom_fixtures"):
         raise ValueError("request_pack cannot be combined with custom_fixtures")
     if "://" in path:
         raise ValueError("--request-pack requires a local JSON file path")
+
+
+def embed_request_pack_file(values: dict, path: str) -> None:
+    """Embed a local request-pack file into config values, as `run --request-pack` does."""
+    check_request_pack_file(values, path)
+    import sys
+
     from giraffe.request_pack import load_request_pack
 
-    values["request_pack"] = load_request_pack(path).model_dump(mode="json")
+    warnings: list[str] = []
+    values["request_pack"] = load_request_pack(path, warnings).model_dump(mode="json")
+    for warning in warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
     values["request_source"] = "request_pack"
 
 def configuration(args: argparse.Namespace, *, saved: dict | None = None,

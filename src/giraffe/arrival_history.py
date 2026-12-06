@@ -6,6 +6,7 @@ from .deployment import fixture_hash
 from .fixtures import FIXTURE_VERSION
 from .load_test import admission_limit, point_shapes, test_points
 from .models import RunConfig
+from .question_variants import run_cases, strip_family
 
 
 def workload_keys(config):
@@ -13,7 +14,9 @@ def workload_keys(config):
         return {}
     shared = fixture_hash({"version": 3, "fixtures": FIXTURE_VERSION, "proxy": config.proxy,
         "request_source": config.request_source,
-        "request_pack": config.request_pack.model_dump(mode="json") if config.request_source == "request_pack" and config.request_pack else None,
+        "request_pack": {"version": config.request_pack.version,
+                         "cases": [strip_family(case.model_dump(mode="json")) for case in run_cases(config.request_pack)]}
+        if config.request_source == "request_pack" and config.request_pack else None,
         "request_options": config.request_options, "stream": config.stream,
         "max_output_tokens": config.max_output_tokens, "request_timeout_seconds": float(config.request_timeout_seconds),
         "context_limit": config.context_limit, "concurrency": config.concurrency,

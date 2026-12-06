@@ -210,6 +210,8 @@ results, sent as stored (Giraffe does not run tools); `giraffe questions show`
 lists a question's stack. **Paste request** (Add question → Paste request, or
 `giraffe questions paste`) turns a raw chat request body, or a JSONL file of them,
 into saved questions and shows what was kept, ignored, added or rejected.
+**Make variant** (or `giraffe questions make-variant --config CFG --case ID`) saves an edited copy of a question, so you can try a prompt change without losing the original
+([question variants](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#question-variants)).
 See the [Load test guide](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#load-test)
 for traffic patterns, answer checks and configuration examples.
 

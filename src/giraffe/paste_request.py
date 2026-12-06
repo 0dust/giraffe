@@ -24,6 +24,7 @@ from .fixtures import deterministic_options
 from .models import (MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES, ConfigDraft, RequestPack,
                      RequestPackCase, RunConfig, credential_option_paths, validate_tool_definitions)
 from .question_stack import stack_details
+from .question_variants import capacity_error, require_changes
 from .request_pack import pack_specs
 
 IGNORED = {
@@ -399,19 +400,10 @@ def match_check(config: RunConfig, body: dict[str, Any], case: RequestPackCase) 
     return added, {"clean": clean, "text": MATCH_TEXT if clean else DIFFER_TEXT, "differences": differences}, ignored
 
 
-def _case_bytes(cases: list[RequestPackCase]) -> int:
-    # Measured as RequestPack measures its own size limit.
-    value = {"version": 1, "cases": [case.model_dump(by_alias=True, exclude_defaults=True) for case in cases]}
-    return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-
-
-def _number(value: int) -> str:
-    return f"{value:,}"
-
-
 def _count_error(total: int) -> str:
-    return (f"Cannot paste request: Saved questions would hold {_number(total)} of "
-            f"{_number(MAX_REQUEST_PACK_CASES)} allowed questions.")
+    # Same wording as capacity_error, which needs the built questions this early check has not made yet.
+    return (f"Cannot paste request: Saved questions would hold {total:,} of "
+            f"{MAX_REQUEST_PACK_CASES:,} allowed questions.")
 
 
 def _json_numbers(value: Any) -> Any:
@@ -476,13 +468,9 @@ def preview_paste(config: RunConfig, text: str, names: list[str | None] | None =
                          "case": _saved(case) if case is not None else None})
     complete = bool(requests) and all(request["case"] is not None for request in requests)
     if complete and not errors:
-        total = len(existing) + len(cases)
-        size = _case_bytes(existing + cases)
-        if total > MAX_REQUEST_PACK_CASES:
-            errors.append(_count_error(total))
-        elif size > MAX_REQUEST_PACK_BYTES:
-            errors.append(f"Cannot paste request: Saved questions would use {_number(size)} of "
-                          f"{_number(MAX_REQUEST_PACK_BYTES)} allowed bytes.")
+        problem = capacity_error(existing + cases, "paste request")
+        if problem:
+            errors.append(problem)
     errors += [error for error in name_errors.values() if error is not None]
     can_save = complete and not errors
     return {"requests": requests, "errors": errors, "can_save": can_save,
@@ -565,15 +553,33 @@ class QuestionFile:
         self.cases = self._raw_cases()
 
     def _raw_cases(self) -> list[dict[str, Any]]:
+        from .question_variants import detach_missing_parents
+
         if self.pack_path is None:
             pack = self.values.get("request_pack")
-            return list(pack["cases"]) if isinstance(pack, dict) and isinstance(pack.get("cases"), list) else []
-        if not self.pack_path.exists():
-            return []
-        from .request_pack import load_request_pack
+            if not (isinstance(pack, dict) and isinstance(pack.get("cases"), list)):
+                return []
+        else:
+            if not self.pack_path.exists():
+                return []
+            from .request_pack import load_request_pack
 
-        load_request_pack(self.pack_path)
-        return list(json.loads(self.pack_path.read_bytes())["cases"])
+            if self._emptied():
+                return []  # Every question was removed.
+            load_request_pack(self.pack_path)
+            pack = json.loads(self.pack_path.read_bytes())
+        # A variant whose parent is missing becomes an ordinary question, with a warning.
+        pack, warnings = detach_missing_parents(pack)
+        for warning in warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+        return list(pack["cases"])
+
+    def _emptied(self) -> bool:
+        try:
+            pack = json.loads(self.pack_path.read_bytes())
+        except (OSError, ValueError):
+            return False
+        return isinstance(pack, dict) and pack.get("cases") == []
 
     def config(self) -> ConfigDraft:
         """The draft config holding the current saved questions."""
@@ -586,7 +592,7 @@ class QuestionFile:
         """Refuse before previewing when saving could only fail or lose data: a YAML or stdin --config
         cannot be rewritten, and --output never replaces an existing file."""
         if self.output is not None and (self.output.exists() or self.output.is_symlink()):
-            raise ValueError(f"Configuration already exists: {self.output}; --output writes a new file. To add to "
+            raise ValueError(f"Configuration already exists: {self.output}; --output writes a new file. To change "
                              f"its saved questions, pass --config {self.output} (a JSON configuration is rewritten "
                              "in place) instead of --output")
         if self.pack_path is not None or self.output is not None:
@@ -645,5 +651,9 @@ def change_answer_check(cases: list[dict[str, Any]], fixture_id: str, scorer: st
         case["schema"] = schema
     if rubric is not None:
         case["rubric"] = rubric
-    validated = RequestPackCase.model_validate(case)
-    return [*cases[:index], validated.model_dump(mode="json"), *cases[index + 1:]]
+    validated = _json_numbers(RequestPackCase.model_validate(case).model_dump(mode="json"))
+    parent = next((item for item in cases if isinstance(item, dict) and validated.get("parent") is not None
+                   and item.get("fixture_id") == validated["parent"]), None)
+    if parent is not None:  # A question variant must still differ from its parent, as in the web UI.
+        require_changes(parent, validated)
+    return [*cases[:index], validated, *cases[index + 1:]]
