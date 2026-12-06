@@ -243,6 +243,9 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
         groups.setdefault(fixture_attribution(row), []).append(row)
     # Only answers failed and the mechanism itself passed: say so first, then name each fixture once.
     worked = f"{name.split()[0]} worked; "
+    stopped = ((metrics.get("cancellation_results") or {}).get("server_stopped") or {}).get("status")
+    if check_id == "cancellation" and stopped != "pass":
+        worked = "Cancellation checks passed; "
 
     def text(group, rows=failures):
         return _group_text(group, rows, by_fixture, scope, condition)

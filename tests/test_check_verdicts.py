@@ -88,7 +88,7 @@ def test_misses_with_no_scored_answers_under_the_condition_keep_the_cause_open()
     records = [record("b", "f", "Mip", expected="B", scenario="cancellation_baseline")]
     failures = [row("f", 1, 1, 0, 0)]
     head, _ = answer_verdict("cancellation", "uncertain", failures, records, {}, Limits(), PASSED, [])
-    assert head == ("Cancellation worked; f wrong 1 of 1 before any cancellation; no answers with cancellation "
+    assert head == ("Cancellation checks passed; f wrong 1 of 1 before any cancellation; no answers with cancellation "
                     "were scored, so the cause is unknown.")
     assert answer_remedy("cancellation", "uncertain", misses(records), failures).startswith(
         "get scored f answers with cancellation to compare with those before it")
@@ -108,7 +108,7 @@ def test_mixed_fixtures_report_each_fixture_with_its_own_evidence():
                *(record(f"b{i}", "b", "Mip", expected="B", scenario="cancellation_probe") for i in range(2))]
     failures = [row("a", 3, 3, 3, 3), row("b", 0, 0, 2, 2)]
     head, _ = answer_verdict("cancellation", "mixed", failures, records, {}, Limits(), PASSED, [])
-    assert head == ("Cancellation worked; answers went wrong with cancellation: the model answered a wrong in 3 of 3 "
+    assert head == ("Cancellation checks passed; answers went wrong with cancellation: the model answered a wrong in 3 of 3 "
                     "(refused ×3), and also before any cancellation (3 of 3); b wrong in 2 of 2, never ran without "
                     "cancellation.")
     remedy = answer_remedy("cancellation", "mixed", misses(records), failures)
@@ -138,7 +138,7 @@ def test_controlled_model_miss_names_the_model_and_keeps_mechanism_in_detail():
     metrics = {"cancellation_results": {"server_stopped": {"status": "unverified",
                                                            "summary": "Backend verification was not enabled."}}}
     head, detail = answer_verdict("cancellation", "model", failures, records, metrics, Limits(), PASSED, [])
-    assert head == "Cancellation worked; the model refused short.copy.v2 in 3 of 3, and also before any cancellation (3 of 3)."
+    assert head == "Cancellation checks passed; the model refused short.copy.v2 in 3 of 3, and also before any cancellation (3 of 3)."
     # Unverified server stop is never called "worked" in the detail; the head's "worked" covers the passed mechanism.
     # Verified and not verified are separate detail lines.
     assert ("Cancellation verified: client disconnect, output cap, stop sequence and follow-up requests passed.\n"
@@ -435,3 +435,14 @@ def test_every_next_step_starts_with_an_imperative_verb():
             steps.append(answer_remedy(check_id, kind, misses(records), [failure]))
     for step in steps:
         assert step.split()[0].lower() in verbs, step
+
+
+def test_cancellation_worked_only_when_server_stop_verified():
+    records = [record(str(i), "short.copy.v2", "I can't fulfill this request.", scenario="cancellation_probe",
+                      expected="The blue box holds seven red cards.") for i in range(3)]
+    failures = [{**row("short.copy.v2", 3, 3, 3, 3), "control_refused": 3}]
+    verified = {"cancellation_results": {"server_stopped": {"status": "pass", "summary": "Stopped."}}}
+    head, _ = answer_verdict("cancellation", "model", failures, records, verified, Limits(), PASSED, [])
+    assert head.startswith("Cancellation worked; the model refused short.copy.v2")
+    head, _ = answer_verdict("cancellation", "model", failures, records, {}, Limits(), PASSED, [])
+    assert head.startswith("Cancellation checks passed; the model refused short.copy.v2")

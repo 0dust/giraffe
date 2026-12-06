@@ -1404,7 +1404,7 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
         row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
         assert row["control_scored"] and not row["control_failed"]
         assert result.metrics["answer_verdict"]["kind"] == "condition"
-        assert result.summary.startswith("Cancellation worked; answers went wrong only with cancellation: "
+        assert result.summary.startswith("Cancellation checks passed; answers went wrong only with cancellation: "
                                          "short.code.v2 wrong in")
         assert "but right before it" in result.summary
         assert "reuses state from cancelled requests" in result.summary
