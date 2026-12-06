@@ -309,6 +309,20 @@ each run (or the configured minimum, if higher); small runs retain their median
 comparisons. P95 uses the same workload, client-timing, and uncertainty checks,
 and also checks for changes in the tails of observed input and output lengths.
 
+**Per-question changes** pair scored requests across the two runs, so a run
+that stays at 5/6 correct can still show one question that became incorrect and
+another that became correct. Requests match when they ask the same question with
+the same expected answer in the same scenario; scenario names include concurrency
+and load point, so changed settings leave requests unmatched, as they do for the
+aggregate rows. Generated cache-busting first lines are ignored. A repeated
+question is paired only when one run gave the same outcome every time; otherwise
+its requests count as unmatched. Tool conversations and live multi-user turns
+depend on earlier answers and also stay unmatched. Failed or invalid requests
+count as unscored, not as changes. These counts are observed changes: they do
+not change pass/fail or the regression verdict. The CLI summary and
+`giraffe compare` list up to 10 changed questions per direction; `report.json`
+keeps all of them in `baseline.targets[].answer_changes`.
+
 The local API provides the same operation: `POST /api/runs/{run_id}/compare`
 with `{"baseline_id": "<saved-baseline-id>"}`. List references with
 `GET /api/baselines`. Only completed reports can be compared.
