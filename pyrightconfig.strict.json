@@ -1,0 +1,11 @@
+{
+  "include": ["src"],
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "strict",
+  "reportMatchNotExhaustive": "error",
+  "reportUnnecessaryIsInstance": "error",
+  "reportUnnecessaryComparison": "error",
+  "reportUnreachable": "error",
+  "reportImplicitOverride": "error",
+  "reportPrivateUsage": "error"
+}

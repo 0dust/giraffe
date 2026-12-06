@@ -27,6 +27,7 @@ jobs:
           python-version: '3.12'
       - run: uv sync --frozen --extra dev --extra hf-tokenizer
       - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync python scripts/lint_ratchet.py
 
   test:
     name: pytest (Python 3.12, Node 22)
