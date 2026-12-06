@@ -114,8 +114,8 @@ async def judge_records(
                   TRUNCATED_ANSWER if record.finish_reason == "length" else None)
         if record.finish_reason == "length" and repetition_loop(record.output):
             # A looping rubric reply is never acceptable, whatever a larger cap would add.
-            record.score, record.score_message = False, REPEATED_AT_CAP
-            record.judgement = RequestJudgement(status="fail", votes=[])
+            # No judge voted, so no judgement is recorded; the score alone says it is wrong.
+            record.score, record.score_message, record.judgement = False, REPEATED_AT_CAP, None
             looped += 1
         elif reason:
             record.score, record.score_message = None, reason

@@ -390,7 +390,7 @@ async def test_capped_looping_reply_is_failed_before_judging():
     looping = record(0, output="Please hold. " * 20, finish_reason="length")
     partial = record(1, output="Bring your receipt within", finish_reason="length")
     summary = await judge_records(configuration(), [looping, partial], [fixture()])
-    assert (looping.score, looping.score_message, looping.judgement.status) == (False, REPEATED_AT_CAP, "fail")
+    assert (looping.score, looping.score_message, looping.judgement) == (False, REPEATED_AT_CAP, None)
     assert (partial.score, partial.score_message) == (None, TRUNCATED_ANSWER)
     assert summary["scored_requests"] == summary["failed_requests"] == 1
     assert summary["inconclusive_requests"] == 1 and summary["judge_calls_total"] == 0

@@ -3164,3 +3164,58 @@ def test_capped_partial_answer_keeps_raise_cap_remedy():
     assert check.metrics["capped_unscored"] == 1 and "capped_repetition" not in check.metrics
     assert "1 stopped partway through an answer and was not scored." in check.summary
     assert "raise max_output_tokens" in check.summary
+
+
+def test_capped_loops_with_plain_wrong_answers_keep_wrong_answer_remedy():
+    check = _capped_correctness([("41", "stop")] * 4 + [("Unrelated filler text. " * 10, "length")] * 2)
+    assert "compare the expected and received answer" in check.summary
+    assert "for replies that repeated text, check repetition_penalty" in check.summary
+
+
+def test_single_capped_reply_counts_agree_in_number():
+    check = _capped_correctness([("4", "length")])
+    assert "1 of 1 reply hit the output cap" in check.summary and "0 of 1 reply were scored." in check.summary
+
+
+LOOPING = " The box is gray." * 12
+
+
+def _patch_outputs(monkeypatch, change):
+    original = FakeClient.execute
+
+    async def execute(self, spec, *, first_output_event=None):
+        record = await original(self, spec, first_output_event=first_output_event)
+        update = change(spec)
+        return record.model_copy(update=update) if update else record
+
+    monkeypatch.setattr(FakeClient, "execute", execute)
+
+
+def test_request_pack_summary_keeps_capped_counts(monkeypatch, client):
+    _patch_outputs(monkeypatch, lambda spec: {"output": LOOPING, "finish_reason": "length"}
+                   if spec.fixture_id.startswith("pack:") else None)
+
+    async def scenario():
+        report = await runner.run_suite(_pack_config(checks=["correctness"], concurrency=1, max_requests=4))
+        result = check(report, "correctness")
+        assert "4 of 4 replies hit the output cap: 4 repeated text without an answer" in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_baseline_names_replies_excluded_at_the_output_cap(monkeypatch, client):
+    from giraffe.reporting import compare_baseline
+    state = {"on": False}
+    _patch_outputs(monkeypatch, lambda spec: None if not state["on"] or not spec.fixture_id.startswith("correctness.")
+                   else {"output": "wrong"} if "arithmetic" in spec.fixture_id
+                   else {"output": "The label you asked about is the one that", "finish_reason": "length"})
+
+    async def scenario():
+        settings = config(checks=["correctness"], samples=3, concurrency=1, limits=Limits(min_samples=3))
+        base = await runner.run_suite(settings)
+        state["on"] = True
+        result = next(c for c in compare_baseline(await runner.run_suite(settings), base).checks if c.id == "baseline")
+        assert result.status == "inconclusive"
+        assert "2 replies were excluded because they hit the output cap." in result.summary
+
+    run_virtual(monkeypatch, scenario())

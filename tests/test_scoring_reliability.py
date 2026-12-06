@@ -408,8 +408,9 @@ def test_capped_reply_repeating_unrelated_text_is_scored_wrong(scorer):
     spec = fixture(scorer, "42")
     scored = score_response(spec, record(spec, LOOP, finish_reason="length"))
     assert scored.score is False and scored.score_message == REPEATED_AT_CAP
-    # Inside unclosed prompt-opened reasoning the loop still never reaches an answer.
-    assert score_response(spec, record(spec, "<think>" + LOOP, finish_reason="length")).score is False
+    # Reasoning closed before the loop cannot supply the answer either.
+    closed = record(spec, "<think>The answer is 42.</think>" + LOOP, finish_reason="length")
+    assert score_response(spec, closed).score_message == REPEATED_AT_CAP
 
 
 def test_capped_partial_answer_and_loop_containing_answer_stay_unscored():
@@ -419,3 +420,15 @@ def test_capped_partial_answer_and_loop_containing_answer_stay_unscored():
     spec = fixture("exact", "42")
     looped = score_response(spec, record(spec, "Maybe 42. " * 12, finish_reason="length"))
     assert looped.score is None and looped.score_message == "truncated before a complete answer"
+
+
+@pytest.mark.parametrize("scorer,expected,output", [
+    ("exact", " ".join(["0"] * 200), " ".join(["0"] * 60)),
+    ("contains", "ha " * 50, "ha " * 30),
+    ("json", [{"id": 1}] * 40, '[' + '{"id": 1}, ' * 20),
+    ("exact", "东京", "东京" * 40),
+])
+def test_capped_loop_that_could_still_be_the_answer_stays_unscored(scorer, expected, output):
+    spec = fixture(scorer, expected, **({"schema": {}} if scorer == "json" else {}))
+    scored = score_response(spec, record(spec, output, finish_reason="length"))
+    assert scored.score is None and scored.score_message == "truncated before a complete answer"

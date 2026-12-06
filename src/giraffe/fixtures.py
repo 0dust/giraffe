@@ -358,11 +358,22 @@ def repetition_loop(text: str) -> bool:
     return False
 
 
-def _capped_loop(record: RequestRecord, expected) -> bool:
-    """A capped reply that loops without the expected answer is wrong, not truncated."""
+def _capped_loop(record: RequestRecord, scorer: str, expected) -> bool:
+    """A capped reply that loops without the expected answer is wrong, not truncated.
+
+    Stay unscored when the loop could still be the answer: the expected answer appears
+    in the final answer, the final answer is a prefix of it, the expected answer itself
+    repeats, or capped JSON could still complete.
+    """
     if record.finish_reason != "length" or not repetition_loop(record.output):
         return False
-    return expected is None or not _contains(_normalized(record.output), _normalized(str(expected)))
+    answer = _normalized(final_answer(record.output)[0])
+    if scorer == "json" and _incomplete_json(answer):
+        return False
+    if expected is None:
+        return True
+    wanted = _normalized(expected if isinstance(expected, str) else json.dumps(expected, sort_keys=True, ensure_ascii=False))
+    return not (wanted in answer or wanted.startswith(answer) or repetition_loop(wanted))
 
 
 def lenient_exact(text: str, expected: str = "") -> str:
@@ -777,7 +788,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })
     if spec.scorer in {"exact", "contains", "json"} and _capped_loop(
-            record, spec.expected):
+            record, spec.scorer, spec.expected):
         return record.model_copy(update={"score": False, "score_message": REPEATED_AT_CAP})
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})

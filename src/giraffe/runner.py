@@ -230,9 +230,11 @@ def _capped_summary(metrics: dict, records) -> str:
         parts.append(f"{looped} repeated text without an answer and {'was' if looped == 1 else 'were'} scored wrong")
     if unscored:
         parts.append(f"{unscored} stopped partway through an answer and {'was' if unscored == 1 else 'were'} not scored")
-    text = f" {len(capped)} of {metrics['completed']} replies hit the output cap"
+    def replies(count, total):
+        return f"{count} of {total} {'reply' if total == 1 else 'replies'} {'was' if count == 1 else 'were'}"
+    text = f" {replies(len(capped), metrics['completed']).rsplit(' ', 1)[0]} hit the output cap"
     text += (": " + "; ".join(parts) + "." if parts else ".")
-    return text + f" {metrics['scored']} of {metrics['completed']} replies were scored."
+    return text + f" {replies(metrics['scored'], metrics['completed'])} scored."
 
 
 def _cannot_meet_correctness(stats: dict, minimum: float) -> bool:
@@ -2991,6 +2993,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             elif status == "pass":
                 summary = pack_verdict_text(pack, "pass")
             summary += observed_pack_traffic(pack)
+            if (capped := _capped_summary(metrics, records)) not in summary:
+                summary += capped
         if status == "fail" and check_id in {"cancellation", "recovery"}:
             answer_failures = _answer_failures(records, warm)
             if check_id == "recovery" and metrics["accuracy"] is not None and metrics["accuracy"] >= limits.min_correctness:
@@ -3323,7 +3327,8 @@ def _verdict_summary(check, config, records, budget):
         remedy = _output_budget_guidance(config, records, check.id)
     elif check.status == "inconclusive" and any(r.score is None and r.score_message == TRUNCATED_ANSWER for r in records):
         remedy = _output_budget_guidance(config, records, check.id)
-    elif metrics.get("capped_repetition") and not metrics.get("capped_unscored") and check.status != "pass":
+    elif metrics.get("capped_repetition") and not metrics.get("capped_unscored") and check.status != "pass" and all(
+            r.score_message == REPEATED_AT_CAP for r in records if r.score is False):
         # A larger cap only extends a loop; look at what makes the model repeat itself.
         remedy = ("check the model's chat template and sampling settings (for example repetition_penalty or "
                   "frequency_penalty in YAML request_options) so replies stop repeating text, then rerun")
@@ -3410,6 +3415,8 @@ def _verdict_summary(check, config, records, budget):
             "consistency": "inspect differing answers and token probabilities, verify deterministic serving settings and rerun the same shapes and concurrency levels",
             "tools": "inspect the tool protocol and argument outcomes, enable the server's tool parser and correct the configured tool contract, then rerun",
         }.get(check.id, "inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload")
+    if metrics.get("capped_repetition") and remedy.strip() and "repetition_penalty" not in remedy:
+        remedy = remedy.rstrip(".") + "; for replies that repeated text, check repetition_penalty in request_options"
     return (summary.rstrip(".") + ". To conclude, " + remedy[:1].lower() + remedy[1:].rstrip(".") + "."
             if remedy.strip() else summary)
 
