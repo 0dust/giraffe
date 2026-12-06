@@ -163,6 +163,8 @@ def parser() -> argparse.ArgumentParser:
     show.add_argument("--output-format", choices=["text", "json"], default="text")
     destination = ("Saved questions: a local request-pack JSON (created if missing); "
                    "default: the JSON --config file's request_pack")
+    output = ("Write the configuration with its saved questions to this JSON file instead of rewriting "
+              "--config (needed for a YAML or stdin --config)")
     paste = question_commands.add_parser(
         "paste", help="Paste request: preview raw chat request bodies as saved questions; --save adds them")
     paste.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
@@ -171,12 +173,14 @@ def parser() -> argparse.ArgumentParser:
                        help="One request body (.json) or one per line (.jsonl); - reads stdin")
     paste.add_argument("--name", action="append", dest="names", default=[], metavar="NAME",
                        help="Name the saved question; repeat in request order (default: request-1, request-2, ...)")
+    paste.add_argument("--output", type=Path, metavar="PATH", help=output)
     paste.add_argument("--save", action="store_true",
                        help="Save every request, or none if any has a Rejected field or error")
     paste.add_argument("--output-format", choices=["text", "json"], default="text")
     check = question_commands.add_parser("answer-check", help="Add or change a saved question's answer check")
     check.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
     check.add_argument("--request-pack", dest="request_pack_file", metavar="PATH", help=destination)
+    check.add_argument("--output", type=Path, metavar="PATH", help=output)
     check.add_argument("--case", required=True, dest="fixture_id", help="Saved question ID")
     check.add_argument("--scorer", required=True, choices=["none", "exact", "contains", "json", "judge"],
                        help="none = No answer check")
@@ -436,8 +440,15 @@ def load_configuration(path: Path) -> dict:
         except json.JSONDecodeError as error:
             raise ValueError(f"Invalid JSON configuration: {error.msg} (line {error.lineno}, "
                              f"column {error.colno})") from None
+    elif path == Path("-"):
+        # Stdin holding JSON reads as a .json file does; anything else is YAML.
+        text = sys.stdin.read()
+        try:
+            values = json.loads(text)
+        except json.JSONDecodeError:
+            values = yaml.safe_load(text)
     else:
-        values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_bytes())
+        values = yaml.safe_load(path.read_bytes())
     if not isinstance(values, dict):
         raise ValueError("Configuration must be a YAML/JSON object")
     return values

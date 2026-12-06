@@ -714,7 +714,13 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == "questions" and args.questions_command == "paste":
             from giraffe.paste_request import QuestionFile, preview_paste, preview_text, read_request_text
 
-            destination = QuestionFile(args.config, args.request_pack_file)
+            if args.config == Path("-") and args.file == Path("-"):
+                raise ValueError("--config and --file cannot both read stdin; pass one of them as a file path")
+            if args.output is not None and not args.save:
+                raise ValueError("--output is used with --save")
+            destination = QuestionFile(args.config, args.request_pack_file, args.output)
+            if args.save:
+                destination.check_writable()
             preview = preview_paste(destination.config(), read_request_text(args.file), args.names)
             print(json.dumps(preview, ensure_ascii=False, allow_nan=False) if json_output else preview_text(preview))
             if not preview["can_save"]:
@@ -727,7 +733,8 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == "questions" and args.questions_command == "answer-check":
             from giraffe.paste_request import SCORER_LABELS, QuestionFile, change_answer_check
 
-            destination = QuestionFile(args.config, args.request_pack_file)
+            destination = QuestionFile(args.config, args.request_pack_file, args.output)
+            destination.check_writable()
             schema = None
             if args.schema is not None:
                 try:

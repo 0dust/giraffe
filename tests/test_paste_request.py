@@ -1,6 +1,7 @@
 """Paste request: raw chat request bodies become saved questions with four lists and a match check."""
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -112,10 +113,15 @@ def test_no_token_limit_and_run_options_are_added():
     assert request["match"]["clean"]
 
 
-def test_dropped_values_are_differences():
-    request = one(preview_paste(draft(stream=False), json.dumps(body(stream_options={"include_usage": True}))))
-    assert not request["match"]["clean"] and request["match"]["text"] == "Differs from the pasted request"
-    assert {item["field"] for item in request["match"]["differences"]} == {"stream_options"}
+def test_stream_options_follow_the_streaming_setting_not_a_difference():
+    pasted = body(stream=True, stream_options={"include_usage": True})
+    request = one(preview_paste(draft(stream=False), json.dumps(pasted)))
+    assert request["match"]["clean"] and request["match"]["differences"] == []
+    assert request["ignored"] == [
+        {"field": "stream", "reason": "The run's Streaming setting decides streaming."},
+        {"field": "stream_options", "reason": "Saved, but sent only while streaming; the run's Streaming setting is off."}]
+    streaming = one(preview_paste(draft(), json.dumps(pasted)))
+    assert [item["field"] for item in streaming["ignored"]] == ["stream"] and streaming["match"]["clean"]
 
 
 def test_top_level_nulls_are_ignored_not_saved():
@@ -148,6 +154,21 @@ def test_load_test_lists_its_temperature_zero_as_added():
     configured = one(preview_paste(draft(checks=["load", "correctness"], request_options={"temperature": 0.9}),
                                    json.dumps(body())))
     assert [item["value"] for item in configured["added"] if item["field"] == "temperature"] == [0.9]
+
+
+def test_load_only_lists_what_load_test_sends_once():
+    config = draft(checks=["load"], test_options={"correctness": {"max_output_tokens": 77}})
+    request = one(preview_paste(config, json.dumps(body())))
+    fields = [item["field"] for item in request["added"]]
+    assert len(fields) == len(set(fields))
+    tokens = [item for item in request["added"] if item["field"] == "max_tokens"]
+    assert tokens == [{"field": "max_tokens", "value": 128, "reason": (
+        "When Load test is selected, saved questions are sent with the run's output limit (max_output_tokens).")}]
+    both = one(preview_paste(draft(checks=["load", "correctness"], test_options={
+        "correctness": {"max_output_tokens": 77}}), json.dumps(body())))
+    fields = [item["field"] for item in both["added"]]
+    assert len(fields) == len(set(fields)) and {"field": "max_tokens", "value": 128} in [
+        {"field": item["field"], "value": item["value"]} for item in both["added"]]
 
 
 def test_load_test_added_temperature_is_what_load_test_sends():
@@ -311,6 +332,49 @@ def test_name_clashes_are_refused():
     assert [request["name"] for request in named["requests"]] == ["request-1", "request-2"] and named["can_save"]
 
 
+def test_null_token_field_does_not_conflict():
+    for pasted in (body(max_tokens=None, max_completion_tokens=5), body(max_tokens=5, max_completion_tokens=None)):
+        preview = preview_paste(draft(), json.dumps(pasted))
+        request = one(preview)
+        assert request["rejected"] == [] and preview["can_save"] and request["match"]["clean"]
+        null = next(field for field in ("max_tokens", "max_completion_tokens") if pasted[field] is None)
+        assert {"field": null, "reason": "Null means server default; not sent."} in request["ignored"]
+    assert one(preview_paste(draft(), json.dumps(body(max_tokens=5, max_completion_tokens=5))))["rejected"] == [
+        {"field": "max_completion_tokens", "reason": "max_tokens and max_completion_tokens cannot both be set."}]
+
+
+def test_names_cannot_outnumber_requests():
+    preview = preview_paste(draft(), json.dumps(body()), ["a", "b", "c"])
+    assert preview["errors"] == ["3 names given for 1 request; give at most one name per request, in request order."]
+    assert not preview["can_save"]
+    # The UI sends one (possibly empty) name slot per previewed request.
+    assert preview_paste(draft(), json.dumps(body()), ["a", None, " "])["can_save"]
+
+
+def test_whole_number_floats_save_as_a_browser_saves_them():
+    from giraffe.models import RunConfig
+
+    preview = preview_paste(draft(), json.dumps(body(temperature=1.0, top_p=0.5, seed=7)))
+    case = preview["cases"][0]
+    assert type(case["options"]["temperature"]) is int and case["options"]["top_p"] == 0.5
+    assert type(case["weight"]) is int and preview["requests"][0]["case"] == case
+
+    def identity(values):
+        return pack_identity(RunConfig.model_validate({"targets": [TARGET], "checks": ["correctness"],
+                                                       "request_source": "request_pack",
+                                                       "request_pack": {"version": 1, "cases": [values]}}))
+
+    # The browser saves through JSON.parse/JSON.stringify, which writes 1.0 as 1.
+    assert identity(case) == identity({**case, "options": {**case["options"], "temperature": 1}})
+
+
+def test_large_jsonl_is_refused_before_sorting_requests():
+    line = json.dumps(body())
+    preview = preview_paste(draft(), "\n".join([line] * (MAX_REQUEST_PACK_CASES + 1)))
+    assert preview == {"requests": [], "can_save": False, "cases": None, "errors": [
+        "Cannot paste request: Saved questions would hold 1,001 of 1,000 allowed questions."]}
+
+
 def test_capacity_is_refused_with_numbers():
     full = draft([saved(f"q{n}") for n in range(MAX_REQUEST_PACK_CASES)])
     preview = preview_paste(full, json.dumps(body()))
@@ -410,6 +474,24 @@ def test_credential_names_and_response_schema_exemption():
     assert credential_option_paths({"metadata": {"author": "x", "valid": 1, "tokenizer": "y"}}) == []
 
 
+@pytest.mark.parametrize("options, found", [
+    ({"extra_headers": {"X-Api-Token": "sk-secret"}}, ["extra_headers"]),
+    ({"extra_headers": {}}, ["extra_headers"]),
+    ({"api_token": "x"}, ["api_token"]), ({"hf_token": "x"}, ["hf_token"]), ({"x-token": "x"}, ["x-token"]),
+    ({"client_token": "x"}, ["client_token"]), ({"apiToken": "x"}, ["apiToken"]),
+    ({"metadata": {"user_api_token": "abc"}}, ["metadata.user_api_token"]),
+    ({"max_tokens": 5, "max_completion_tokens": 5, "logit_bias": {"50256": -100}, "stop_token_ids": [2],
+      "skip_special_tokens": True, "token_ids": [1], "prompt_token_ids": [1], "min_tokens": 1}, []),
+])
+def test_any_name_ending_in_token_is_a_credential(options, found):
+    from giraffe.models import credential_option_paths
+
+    assert credential_option_paths(options) == found
+    if found:
+        request = one(preview_paste(draft(), json.dumps(body(**options))))
+        assert [item["field"] for item in request["rejected"]] == found and request["case"] is None
+
+
 @pytest.mark.parametrize("value", [0.00005, 1e-05, 1e300, -2.5e-7, "😀   ünïcode"])
 def test_cli_save_round_trips_values_through_the_config_loader(tmp_path, capsys, value):
     from giraffe.cli_parser import load_configuration
@@ -433,6 +515,57 @@ def test_cli_save_round_trips_values_through_the_config_loader(tmp_path, capsys,
     reloaded = load_configuration(configuration)
     assert reloaded["request_pack"]["cases"][0]["options"]["min_p"] == value
     assert reloaded["request_options"]["top_p"] == value
+
+
+def test_cli_writes_a_yaml_inline_pack_config_to_output(tmp_path, capsys):
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(body()))
+    configuration = tmp_path / "giraffe.yaml"
+    yaml_text = ("targets:\n- {name: local, url: 'http://127.0.0.1:11434/v1', model: m}\nchecks: [correctness]\n"
+                 "request_source: request_pack\nrequest_pack:\n  version: 1\n  cases:\n"
+                 "  - {fixture_id: q1, messages: [{role: user, content: hi}], scorer: none}\n")
+    configuration.write_text(yaml_text)
+    paste = ["questions", "paste", "--config", str(configuration), "--file", str(request), "--save"]
+    assert main(paste) != 0
+    captured = capsys.readouterr()
+    # Refused before the preview: nothing claims it is ready to save.
+    assert "Ready to save" not in captured.out and "pass --output PATH" in captured.err
+    assert "--request-pack PATH" not in captured.err
+    assert main([*paste, "--request-pack", str(tmp_path / "p.json")]) != 0
+    assert "pass --output PATH" in capsys.readouterr().err
+    output = tmp_path / "giraffe-config.json"
+    assert main([*paste, "--output", str(output)]) == 0
+    assert configuration.read_text() == yaml_text
+    written = json.loads(output.read_text())
+    assert [case["fixture_id"] for case in written["request_pack"]["cases"]] == ["q1", "request-1"]
+    check = ["questions", "answer-check", "--case", "q1", "--scorer", "contains", "--expected", "hi"]
+    assert main([*check, "--config", str(configuration)]) != 0
+    assert "pass --output PATH" in capsys.readouterr().err
+    assert main([*check, "--config", str(configuration), "--output", str(output)]) == 0
+    assert json.loads(output.read_text())["request_pack"]["cases"][0]["scorer"] == "contains"
+    assert main(["validate", "--config", str(output)]) == 0
+    assert main([*paste[:-1], "--output", str(output)]) != 0
+    assert "--output is used with --save" in capsys.readouterr().err
+
+
+def test_cli_stdin_config_and_file_are_refused_together(tmp_path, capsys, monkeypatch):
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(body())))
+    assert main(["questions", "paste", "--config", "-", "--file", "-"]) != 0
+    assert "--config and --file cannot both read stdin" in capsys.readouterr().err
+
+
+def test_stdin_json_config_reads_as_a_json_file(tmp_path, monkeypatch):
+    import io
+
+    from giraffe.cli_parser import load_configuration
+
+    text = '{"targets": [], "request_options": {"min_p": 1e-05}}'
+    monkeypatch.setattr("sys.stdin", io.StringIO(text))
+    assert load_configuration(Path("-"))["request_options"]["min_p"] == 1e-05
+    monkeypatch.setattr("sys.stdin", io.StringIO("targets: []\nchecks: [correctness]\n"))
+    assert load_configuration(Path("-")) == {"targets": [], "checks": ["correctness"]}
 
 
 def test_invalid_json_config_is_a_clear_error(tmp_path):

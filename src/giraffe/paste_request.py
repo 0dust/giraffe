@@ -280,7 +280,8 @@ def classify(body: dict[str, Any], name: str) -> tuple[dict[str, list], RequestP
         elif field in TOKEN_FIELDS:
             other = TOKEN_FIELDS[1 - TOKEN_FIELDS.index(field)]
             problem = _token_limit_rejection(field, value)
-            if other in body and field == "max_completion_tokens":
+            # A null token field means not set (it is Ignored above), so it does not conflict.
+            if body.get(other) is not None and field == "max_completion_tokens":
                 problem = {"field": field, "reason": "max_tokens and max_completion_tokens cannot both be set."}
             if problem:
                 rejected.append(problem)
@@ -324,31 +325,34 @@ def _output_source(config: RunConfig) -> str:
             else "max_output_tokens")
 
 
-def _added_reason(config: RunConfig, field: str) -> str:
+def _added_reason(config: RunConfig, field: str, load: bool) -> str:
     if field in TOKEN_FIELDS:
-        return f"No token limit was pasted, so Giraffe sends the run's output limit ({_output_source(config)})."
+        return (_load_reason(field) if load else
+                f"No token limit was pasted, so Giraffe sends the run's output limit ({_output_source(config)}).")
     if field == "stream_options.include_usage":
         return "Streaming runs ask the server to report token usage."
     top = field.split(".", 1)[0]
     if top in config.request_options:
         return f"Run setting request_options.{top}; the pasted request did not set it."
+    if load and field == "temperature":
+        return _load_reason(field)
     return "Added by run settings."
 
 
 def _compare(config: RunConfig, pasted: dict[str, Any], sent: dict[str, Any], path: str,
-             added: list, differences: list) -> None:
+             added: list, differences: list, load: bool) -> None:
     for key in [*pasted, *(key for key in sent if key not in pasted)]:
         where = f"{path}.{key}" if path else key
         if not path and key in IGNORED:
             continue
         if key not in pasted and isinstance(sent[key], dict) and sent[key]:
-            _compare(config, {}, sent[key], where, added, differences)
+            _compare(config, {}, sent[key], where, added, differences, load)
         elif key not in pasted:
-            added.append({"field": where, "value": sent[key], "reason": _added_reason(config, where)})
+            added.append({"field": where, "value": sent[key], "reason": _added_reason(config, where, load)})
         elif key not in sent:
             differences.append({"field": where, "pasted": pasted[key], "sent": None})
         elif isinstance(pasted[key], dict) and isinstance(sent[key], dict):
-            _compare(config, pasted[key], sent[key], where, added, differences)
+            _compare(config, pasted[key], sent[key], where, added, differences, load)
         elif not _same(pasted[key], sent[key]):
             differences.append({"field": where, "pasted": pasted[key], "sent": sent[key]})
 
@@ -362,19 +366,23 @@ def _load_reason(field: str) -> str:
     return "When Load test is selected: added by run settings."
 
 
-def match_check(config: RunConfig, body: dict[str, Any], case: RequestPackCase) -> tuple[list, dict[str, Any]]:
-    """Added-by-run-settings entries and the match check for one saved question."""
+STREAM_OPTIONS_REASON = "Saved, but sent only while streaming; the run's Streaming setting is off."
+
+
+def match_check(config: RunConfig, body: dict[str, Any], case: RequestPackCase) -> tuple[list, dict[str, Any], list]:
+    """Added-by-run-settings entries, the match check and extra Ignored entries for one saved question."""
     added: list[dict[str, Any]] = []
     differences: list[dict[str, Any]] = []
+    ignored: list[dict[str, str]] = []
     body = _sendable(body)
-    sent = _consumer_payload(config, case, ["correctness"])
-    _compare(config, body, sent, "", added, differences)
-    if "load" in config.checks:
-        # With Load test selected, saved questions are sent with Load test's settings.
-        load = _consumer_payload(config, case, [check for check in ("load", "correctness") if check in config.checks])
-        for key, value in load.items():
-            if key not in IGNORED and key not in body and not _same(value, sent.get(key)):
-                added.append({"field": key, "value": value, "reason": _load_reason(key)})
+    # Saved questions are sent once per run: with Load test's settings when it is selected (pack_specs).
+    checks = [check for check in ("load", "correctness") if check in config.checks] or ["correctness"]
+    sent = _consumer_payload(config, case, checks)
+    if "stream_options" in body and not sent.get("stream") and "stream_options" not in sent:
+        # Like stream itself, stream_options follows the run's Streaming setting; it is kept for streaming runs.
+        body = {key: value for key, value in body.items() if key != "stream_options"}
+        ignored.append({"field": "stream_options", "reason": STREAM_OPTIONS_REASON})
+    _compare(config, body, sent, "", added, differences, "load" in checks)
     if sent.get("stream"):
         # Runtime additions: they depend on what the server showed during this run.
         options = sent.get("stream_options")
@@ -388,7 +396,7 @@ def match_check(config: RunConfig, body: dict[str, Any], case: RequestPackCase) 
             if "top_logprobs" not in sent:
                 added.append({"field": "top_logprobs", "value": 0, "reason": reason})
     clean = not differences
-    return added, {"clean": clean, "text": MATCH_TEXT if clean else DIFFER_TEXT, "differences": differences}
+    return added, {"clean": clean, "text": MATCH_TEXT if clean else DIFFER_TEXT, "differences": differences}, ignored
 
 
 def _case_bytes(cases: list[RequestPackCase]) -> int:
@@ -401,12 +409,41 @@ def _number(value: int) -> str:
     return f"{value:,}"
 
 
+def _count_error(total: int) -> str:
+    return (f"Cannot paste request: Saved questions would hold {_number(total)} of "
+            f"{_number(MAX_REQUEST_PACK_CASES)} allowed questions.")
+
+
+def _json_numbers(value: Any) -> Any:
+    """Whole-number floats as integers, as a browser saves them (JSON.stringify(1.0) is "1")."""
+    if isinstance(value, float) and value.is_integer() and abs(value) <= MAX_SAFE_INTEGER:
+        return int(value)
+    if isinstance(value, dict):
+        return {key: _json_numbers(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_json_numbers(child) for child in value]
+    return value
+
+
+def _saved(case: RequestPackCase) -> dict[str, Any]:
+    # CLI and UI save these exact values, so both give the same pack identity.
+    return _json_numbers(case.model_dump(mode="json"))
+
+
 def preview_paste(config: RunConfig, text: str, names: list[str | None] | None = None) -> dict[str, Any]:
     """Preview pasted request bodies as saved questions added to config.request_pack."""
     existing = list(config.request_pack.cases) if config.request_pack is not None else []
     used = {case.fixture_id for case in existing}
     bodies, errors = parse_requests(text)
+    if len(existing) + len(bodies) > MAX_REQUEST_PACK_CASES:
+        # Refuse before sorting each request: a large JSONL would otherwise build a preview per line.
+        return {"requests": [], "errors": [*errors, _count_error(len(existing) + len(bodies))],
+                "can_save": False, "cases": None}
     names = list(names or [])
+    extra = [name for name in names[len(bodies):] if isinstance(name, str) and name.strip()]
+    if bodies and extra:
+        errors.append(f"{_plural(len(names), 'name')} given for {_plural(len(bodies), 'request')}; "
+                      "give at most one name per request, in request order.")
     chosen = [(names[index].strip() if index < len(names) and isinstance(names[index], str) else "") or None
               for index in range(len(bodies))]
     for name in dict.fromkeys(name for name in chosen if name is not None):
@@ -431,24 +468,24 @@ def preview_paste(config: RunConfig, text: str, names: list[str | None] | None =
                         for target in config.targets if target.model and target.model != model]
         match = None
         if case is not None:
-            lists["added"], match = match_check(config, body, case)
+            lists["added"], match, ignored = match_check(config, body, case)
+            lists["ignored"] += ignored
             cases.append(case)
         requests.append({"line": line, "name": name, **lists, "warnings": warnings, "match": match,
                          "stack": stack_details(case) if case is not None else None,
-                         "case": case.model_dump(mode="json") if case is not None else None})
+                         "case": _saved(case) if case is not None else None})
     complete = bool(requests) and all(request["case"] is not None for request in requests)
     if complete and not errors:
         total = len(existing) + len(cases)
         size = _case_bytes(existing + cases)
         if total > MAX_REQUEST_PACK_CASES:
-            errors.append(f"Cannot paste request: Saved questions would hold {_number(total)} of "
-                          f"{_number(MAX_REQUEST_PACK_CASES)} allowed questions.")
+            errors.append(_count_error(total))
         elif size > MAX_REQUEST_PACK_BYTES:
             errors.append(f"Cannot paste request: Saved questions would use {_number(size)} of "
                           f"{_number(MAX_REQUEST_PACK_BYTES)} allowed bytes.")
     can_save = complete and not errors
     return {"requests": requests, "errors": errors, "can_save": can_save,
-            "cases": [case.model_dump(mode="json") for case in cases] if can_save else None}
+            "cases": [_saved(case) for case in cases] if can_save else None}
 
 
 def _list_lines(title: str, items: list[str]) -> list[str]:
@@ -492,7 +529,7 @@ def preview_text(preview: dict[str, Any]) -> str:
 
 
 
-# Saved-question files for the CLI: --request-pack PATH, else the JSON --config file.
+# Saved-question files for the CLI: --request-pack PATH, --output PATH, else the JSON --config file.
 
 def read_request_text(path: Path) -> str:
     """Pasted request text from a file, or stdin for -."""
@@ -509,15 +546,19 @@ def read_request_text(path: Path) -> str:
 class QuestionFile:
     """Where saved questions are read from and written to, preserving other content."""
 
-    def __init__(self, config_path: Path, pack_path: str | None):
+    def __init__(self, config_path: Path, pack_path: str | None, output: Path | None = None):
         from .cli_parser import load_configuration
 
+        if pack_path is not None and output is not None:
+            raise ValueError("Pass --request-pack or --output, not both")
         self.config_path = config_path
         self.pack_path = Path(pack_path) if pack_path is not None else None
+        self.output = output
         self.values = load_configuration(config_path)
         if self.pack_path is not None:
             if self.values.get("request_pack") is not None:
-                raise ValueError("Do not combine an inline request_pack with --request-pack")
+                raise ValueError("Do not combine an inline request_pack with --request-pack; pass --output PATH "
+                                 "to write the configuration with its saved questions to a JSON file instead")
             if "://" in pack_path:
                 raise ValueError("--request-pack requires a local JSON file path")
         self.cases = self._raw_cases()
@@ -542,21 +583,30 @@ class QuestionFile:
             values.update(request_pack={"version": 1, "cases": self.cases}, request_source="request_pack")
         return migrated_configuration(values, ConfigDraft)
 
+    def check_writable(self) -> None:
+        """Refuse before previewing when saving could only fail: a YAML or stdin --config cannot be rewritten."""
+        if self.pack_path is not None or self.output is not None:
+            return
+        if self.config_path == Path("-") or self.config_path.suffix.lower() != ".json":
+            output = "--output PATH to write the configuration with its saved questions to a JSON file"
+            # An inline request_pack cannot be combined with --request-pack, so only --output works then.
+            routes = (output if self.values.get("request_pack") is not None else
+                      f"--request-pack PATH to save the questions to a request-pack JSON file, or {output}")
+            raise ValueError(f"Saving rewrites the configuration file, which must be JSON; pass {routes} instead")
+
     def write(self, cases: list[dict[str, Any]]) -> Path:
         """Replace the saved questions atomically: all of them are written, or nothing changes."""
         from .reporting import _atomic_write_chunks
 
+        self.check_writable()
         pack = {"version": 1, "cases": cases}
         RequestPack.model_validate(pack)
         if self.pack_path is not None:
             path, document = self.pack_path, pack
         else:
-            if self.config_path == Path("-") or self.config_path.suffix.lower() != ".json":
-                raise ValueError("Saving rewrites the configuration file, which must be JSON; "
-                                 "pass --request-pack PATH to save the questions to a request-pack JSON file instead")
             document = {**self.values, "request_pack": pack, "request_source": "request_pack"}
             ConfigDraft.model_validate(document)
-            path = self.config_path
+            path = self.output or self.config_path
         # Write through a symlink to its target, and keep the file's permissions.
         target = Path(os.path.realpath(path))
         mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None

@@ -1126,7 +1126,9 @@ JUDGE_VOTING_RULE = "complete-panel-strict-majority-v1"
 _RESERVED_PACK_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n", "tools"}
 _CREDENTIAL_OPTION = re.compile(
     r"(?i)(api[ _-]?key|authorization|password|passwd|credential|secret|bearer|cookie|jwt|private[ _-]?key"
-    r"|(access|refresh|session|auth|id)[ _-]?token)"
+    r"|(access|refresh|session|auth|id)[ _-]?token"
+    # Any name ending in token (api_token, hf_token, X-Api-Token); max_tokens and token_ids count tokens.
+    r"|token$)"
 )
 # Response schemas name answer fields, not credentials; they sit under these settings only.
 _RESPONSE_SCHEMA_PARENTS = {"response_format", "json_schema"}
@@ -1141,7 +1143,7 @@ def credential_option_paths(options: dict[str, Any]) -> list[str]:
             for key, child in value.items():
                 where = f"{path}.{key}" if path else key
                 if _CREDENTIAL_OPTION.search(key) or key.lower() in {
-                    "token", "tokens", "headers", "env", "environment", "auth"
+                    "token", "tokens", "headers", "extra_headers", "env", "environment", "auth"
                 }:
                     found.append(where)
                 # Field names inside output schemas describe answers, not credentials.

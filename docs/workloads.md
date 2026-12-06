@@ -386,7 +386,9 @@ giraffe questions answer-check --config giraffe.yaml --request-pack questions.js
 
 `--name NAME` (repeat in request order) names the questions; `--output-format json`
 prints the preview as JSON. Without `--request-pack`, `--save` rewrites the JSON
-`--config` file; for a YAML config pass `--request-pack PATH` (created if missing).
+`--config` file; for a YAML config pass `--request-pack PATH` (created if missing),
+or `--output PATH` to write the whole configuration with its saved questions as JSON,
+as the UI's Save setup does (needed when the YAML holds an inline `request_pack`).
 
 ### Replay saved prompts against vLLM
 
