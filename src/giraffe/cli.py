@@ -842,6 +842,13 @@ def _main(argv: list[str] | None = None) -> int:
             # A run recovered just now gets its page once, like every finished run; a page that is not
             # written (its report.html not safe to replace, say) leaves the run a warning, as after a run.
             recovered_page = not args.html and getattr(report, "_recovered_now", False)
+            if args.html:
+                from giraffe.cli_parser import run_folder_of
+                from giraffe.storage import REPORT_UNKNOWN, report_ownership
+
+                folder = run_folder_of(source)
+                if folder is not None and report_ownership(folder) == REPORT_UNKNOWN:
+                    raise ValueError("Cannot confirm this report belongs to the run's evidence journal right now; try again.")
             if args.html or recovered_page:
                 result = _write_report_html(
                     directory, max_run_storage=_saved_run_storage_limit(report),
@@ -1236,7 +1243,8 @@ def _main(argv: list[str] | None = None) -> int:
                 notice = f"Run completed, but run metadata could not be saved ({error.strerror or type(error).__name__})."
                 warnings.append(notice)
                 _warn(notice)
-            if not getattr(args, "no_html", False) and json_path.is_file() and not (directory / "summary.json").exists():
+            from giraffe.storage import finished_page_due
+            if not getattr(args, "no_html", False) and finished_page_due(directory):
                 page = _write_report_html(
                     directory, max_run_storage=args.max_run_storage,
                     progress_at=None if json_output or getattr(args, "quiet", False) else

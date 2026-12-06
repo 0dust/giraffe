@@ -2725,7 +2725,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     async def after_run(job: dict) -> None:
         """report.html, then automatic cleanup, so the page counts toward storage."""
         directory = job["directory"]
-        if (directory / "report.json").is_file() and not (directory / "summary.json").exists():
+        if await run_in_threadpool(_storage.finished_page_due, directory):
             if await finish_run_html(directory):
                 reconcile_feed(job["id"], {"error": metadata(directory).get("error"), "state": job["state"]})
         if not policy:
@@ -3256,6 +3256,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             def save():
                 # Under the operation's lock: a report.json another writer saved meanwhile is never replaced.
                 with run_folder_lock(directory):
+                    if _storage.report_ownership(directory) == _storage.REPORT_UNKNOWN:
+                        return None
                     if revision_of() != revision:
                         return False
                     write_comparison_report(report, directory, max_run_storage=max_run_storage)
@@ -3264,6 +3266,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 saved = await folder_operations.write(directory, save)
             except OSError:
                 raise HTTPException(507, "Comparison could not be saved. Check storage limits and write permissions.") from None
+            if saved is None:
+                raise HTTPException(409, "Wait for the run report before comparing")
             if not saved:
                 raise HTTPException(409, "The report changed while it was compared; compare again")
         result = await write_page(directory, max_run_storage=max_run_storage, render=page_renders.render)

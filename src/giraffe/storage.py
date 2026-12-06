@@ -1587,6 +1587,13 @@ def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:
     return identity
 
 
+def finished_page_due(directory: Path) -> bool:
+    """Whether a finished run gets its report.html: a report and no summary.json, and that report
+    is not refused (CONFLICT) or unconfirmed (UNKNOWN) against the run's evidence journal."""
+    return ((directory / "report.json").is_file() and not (directory / "summary.json").exists()
+            and report_ownership(directory) in (REPORT_OWNS, REPORT_NOT_OWNS))
+
+
 def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict | None = None) -> str:
     """Whether report.json owns the run's evidence: the one report-validity decision.
 

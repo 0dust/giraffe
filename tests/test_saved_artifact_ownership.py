@@ -414,3 +414,85 @@ def test_cli_baseline_reports_a_symlink_loop_as_a_cli_error(tmp_path, monkeypatc
     assert code == 4
     assert "Not a regular report file" in output.out + output.err
     assert not Path("baseline.json").exists()
+
+
+def refused_owner_run(tmp_path, monkeypatch, ownership):
+    """A completed run whose report is refused (CONFLICT) or unconfirmed (UNKNOWN) against its journal."""
+    if ownership == storage.REPORT_UNKNOWN:
+        return unknown_owner_run(tmp_path, monkeypatch)
+    directory = tmp_path / "run"
+    directory.mkdir()
+    build(directory, "other", "different", "full_disk")
+    storage.write_metadata(directory, {"id": directory.name, "state": states.RUN_COMPLETED})
+    storage.report_facts.cache_clear()
+    storage._journal_probes.clear()
+    assert storage.report_ownership(directory) == storage.REPORT_CONFLICT
+    return directory
+
+
+def durable_state(directory):
+    def snapshot(name):
+        path = directory / name
+        return (path.read_bytes(), path.stat().st_mtime_ns) if path.exists() else None
+    return snapshot("report.json"), snapshot("report.html")
+
+
+PERSIST_SITES = ["web_baseline", "cli_baseline_name", "cli_baseline_destination", "web_compare", "cli_report_html",
+                 "finished_page"]
+
+
+@pytest.mark.parametrize("ownership", [storage.REPORT_CONFLICT, storage.REPORT_UNKNOWN])
+@pytest.mark.parametrize("site", PERSIST_SITES)
+async def test_every_persist_site_refuses_an_unowned_report(tmp_path, monkeypatch, capsys, site, ownership):
+    reference = None
+    if site == "web_compare":  # a saved baseline from another run, saved before the fault starts
+        base = tmp_path / "base"
+        base.mkdir()
+        build(base, "own", "same", "full_disk")
+        data = json.loads((base / "report.json").read_text())
+        data["run_id"] = "base-run"  # a baseline from a different run
+        (base / "report.json").write_text(json.dumps(data))
+        storage.write_metadata(base, {"id": "base", "state": states.RUN_COMPLETED})
+        assert main(["baseline", "save", str(base), "--name", "ref", "--runs-dir", str(tmp_path)]) in (0, None)
+        reference = next(iter(web.baselines.saved_baselines(tmp_path)))["id"]
+        capsys.readouterr()
+    directory = refused_owner_run(tmp_path, monkeypatch, ownership)
+    before = durable_state(directory)
+    destination = tmp_path / "out.json"
+    html = tmp_path / "out.html"
+    if site in ("web_baseline", "web_compare"):
+        async with client_for(tmp_path) as client:
+            if site == "web_baseline":
+                response = await client.post("/api/baselines", json={"run_id": "run", "name": "x"})
+            else:
+                response = await client.post("/api/runs/run/compare", json={"baseline_id": reference})
+        assert response.status_code == 409, response.text
+        if ownership == storage.REPORT_UNKNOWN:
+            assert "Wait for the run report" in response.text
+    elif site == "finished_page":  # the gate of the web after_run and CLI end-of-run report.html writers
+        assert storage.finished_page_due(directory) is False
+    else:
+        target = {"cli_baseline_name": ["baseline", "save", str(directory), "--name", "x", "--runs-dir", str(tmp_path)],
+                  "cli_baseline_destination": ["baseline", "save", str(directory), str(destination),
+                                               "--runs-dir", str(tmp_path)],
+                  "cli_report_html": ["report", str(directory), "--html", "--output", str(html)]}[site]
+        code = main(target)
+        output = capsys.readouterr()
+        assert code not in (0, None)
+        if ownership == storage.REPORT_UNKNOWN:
+            assert "try again" in output.out + output.err
+    assert durable_state(directory) == before
+    assert not destination.exists() and not html.exists()
+    if site != "web_compare":
+        assert no_baselines(tmp_path)
+
+
+@pytest.mark.parametrize("r, j, m", [("own", "same", "full_disk"), ("corrupt", "same", "full_disk")])
+def test_finished_page_still_due_for_owned_and_unowned_reports(tmp_path, r, j, m):
+    directory = tmp_path / "run"
+    directory.mkdir()
+    build(directory, r, j, m)
+    storage.report_facts.cache_clear()
+    storage._journal_probes.clear()
+    assert storage.report_ownership(directory) in (storage.REPORT_OWNS, storage.REPORT_NOT_OWNS)
+    assert storage.finished_page_due(directory) is True
