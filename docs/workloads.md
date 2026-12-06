@@ -350,11 +350,15 @@ The preview sorts every pasted field into one of four lists:
 - **Kept**: stored exactly as pasted: messages (system, user, assistant, tool), tool
   calls and results, `tools`, `tool_choice`, the token limit under the name you
   pasted (`max_tokens` or `max_completion_tokens`) and every other request setting.
-- **Ignored**: `model`, `stream` and `n`. Each target's own model is used; a warning
-  shows when the pasted model differs from a target's.
+- **Ignored**: `model`, `stream` and `n`; any top-level setting set to `null` (null
+  means the server default, so it is not sent); and empty response-only message
+  fields copied from an SDK response (`refusal`, `audio`, `function_call`,
+  `annotations`). Each target's own model is used; a warning shows when the pasted
+  model differs from a target's.
 - **Added by run settings**: what Giraffe adds when sending, such as a token limit
-  when none was pasted, usage reporting while streaming, and run-level
-  `request_options` the request did not set. Shown for transparency; not a mismatch.
+  when none was pasted, usage reporting while streaming, run-level
+  `request_options` the request did not set, and `temperature: 0` when Load test is
+  selected. Shown for transparency; not a mismatch.
 - **Rejected**: anything Giraffe cannot send exactly as given, each with a reason:
   unknown roles or message fields, images, multi-part content, credential-like
   settings such as `api_key`, or both token limits. Nothing is silently dropped.

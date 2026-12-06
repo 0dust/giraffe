@@ -114,9 +114,117 @@ def test_no_token_limit_and_run_options_are_added():
 
 
 def test_dropped_values_are_differences():
-    request = one(preview_paste(draft(stream=False), json.dumps(body(stop=None, stream_options={"include_usage": True}))))
+    request = one(preview_paste(draft(stream=False), json.dumps(body(stream_options={"include_usage": True}))))
     assert not request["match"]["clean"] and request["match"]["text"] == "Differs from the pasted request"
-    assert {item["field"] for item in request["match"]["differences"]} == {"stop", "stream_options"}
+    assert {item["field"] for item in request["match"]["differences"]} == {"stream_options"}
+
+
+def test_top_level_nulls_are_ignored_not_saved():
+    config = draft(request_options={"temperature": 0.7})
+    pasted = body(stop=None, temperature=None, stream_options=None, max_tokens=None, tools=None)
+    preview = preview_paste(config, json.dumps(pasted))
+    request = one(preview)
+    nulls = ["stop", "temperature", "stream_options", "max_tokens", "tools"]
+    assert request["ignored"] == [{"field": field, "reason": "Null means server default; not sent."} for field in nulls]
+    assert [item["field"] for item in request["kept"]] == ["messages"] and request["rejected"] == []
+    saved_case = preview["cases"][0]
+    assert saved_case["options"] == {} and "tools" not in saved_case and saved_case.get("max_tokens") is None
+    assert request["match"]["clean"], request["match"]
+    added = {item["field"]: item["value"] for item in request["added"]}
+    # The run-level request_options value is no longer blocked by the pasted null.
+    assert added["temperature"] == 0.7 and added["stream_options.include_usage"] is True
+    assert one(preview_paste(draft(), json.dumps({"messages": None})))["rejected"][0]["field"] == "messages"
+
+
+def test_load_test_lists_its_temperature_zero_as_added():
+    request = one(preview_paste(draft(checks=["load", "correctness"]), json.dumps(body())))
+    load = [item for item in request["added"] if item["field"] == "temperature"]
+    assert load == [{"field": "temperature", "value": 0, "reason": (
+        "When Load test is selected, saved questions are sent with temperature 0 unless the request "
+        "or request_options sets it.")}]
+    assert request["match"]["clean"]
+    assert not any(item["field"] == "temperature" for item in one(preview_paste(draft(), json.dumps(body())))["added"])
+    pasted = one(preview_paste(draft(checks=["load", "correctness"]), json.dumps(body(temperature=0.4))))
+    assert not any(item["field"] == "temperature" for item in pasted["added"]) and pasted["match"]["clean"]
+    configured = one(preview_paste(draft(checks=["load", "correctness"], request_options={"temperature": 0.9}),
+                                   json.dumps(body())))
+    assert [item["value"] for item in configured["added"] if item["field"] == "temperature"] == [0.9]
+
+
+def test_load_test_added_temperature_is_what_load_test_sends():
+    from giraffe.client import build_request_payload
+    from giraffe.fixtures import deterministic_options
+    from giraffe.models import RunConfig
+
+    preview = preview_paste(draft(checks=["load", "correctness"]), json.dumps(body()))
+    config = RunConfig.model_validate({"targets": [TARGET], "checks": ["load", "correctness"],
+                                       "request_source": "request_pack",
+                                       "request_pack": {"version": 1, "cases": preview["cases"]}})
+    spec = pack_specs(config)[0]
+    # load_test.py sends saved questions with deterministic_options, as the preview lists.
+    spec.options = deterministic_options(config, spec.options)
+    assert build_request_payload(config, TARGET["model"], spec)["temperature"] == 0
+
+
+RESPONSE_ONLY = {"refusal", "audio", "function_call", "annotations"}
+
+
+def test_openai_sdk_response_only_fields_are_ignored_when_empty():
+    sdk = {"role": "assistant", "content": "Hi", "refusal": None, "audio": None, "function_call": None,
+           "annotations": [], "tool_calls": None}
+    pasted = body(messages=[{"role": "user", "content": "Hello"}, sdk, {"role": "user", "content": "More"}])
+    preview = preview_paste(draft(), json.dumps(pasted))
+    request = one(preview)
+    assert request["ignored"] == [*({"field": f"messages[1].{field}", "reason": "Response-only field, not sent."}
+                                    for field in ("refusal", "audio", "function_call", "annotations")),
+                                  {"field": "messages[1].tool_calls", "reason": "Null means not set; not sent."}]
+    assert not RESPONSE_ONLY.intersection(preview["cases"][0]["messages"][1])
+    assert request["match"]["clean"], request["match"]
+    for field, value in (("refusal", "I can't"), ("annotations", [{"type": "url_citation"}]),
+                         ("function_call", {"name": "f", "arguments": "{}"})):
+        bad = one(preview_paste(draft(), json.dumps(body(messages=[
+            {"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi", field: value}]))))
+        assert bad["rejected"] == [{"field": f"messages[1].{field}",
+                                    "reason": f'Message field "{field}" is not supported; saving would drop it.'}]
+
+
+@pytest.mark.parametrize("message,field", [
+    ({"role": ["user"], "content": "x"}, "messages[0].role"),
+    ({"role": {"a": 1}, "content": "x"}, "messages[0].role"),
+    ({"role": "user", "content": [{"type": ["image_url"]}]}, "messages[0].content"),
+    ({"role": "user", "content": [{"type": {"a": 1}}]}, "messages[0].content"),
+])
+def test_non_string_role_or_part_type_is_rejected_not_a_crash(message, field):
+    request = one(preview_paste(draft(), json.dumps(body(messages=[message]))))
+    assert any(item["field"] == field and item["reason"] for item in request["rejected"]), request["rejected"]
+    assert request["case"] is None
+
+
+def test_jsonl_splits_on_newline_only():
+    separators = "a\u2028b\u2029c\u0085d\x0ce\x1cf"
+    first = json.dumps(body(messages=[{"role": "user", "content": separators}]), ensure_ascii=False)
+    second = json.dumps(body(), ensure_ascii=False)
+    preview = preview_paste(draft(), first + "\r\n" + second + "\r\n")
+    assert preview["errors"] == [] and preview["can_save"]
+    assert [request["line"] for request in preview["requests"]] == [1, 2]
+    assert preview["cases"][0]["messages"][0]["content"] == separators
+
+
+def test_deep_nesting_is_rejected_not_a_crash():
+    from giraffe.paste_request import MAX_NESTING
+
+    def nested(depth):
+        value = 1
+        for _ in range(depth):
+            value = {"a": value}
+        return value
+
+    allowed = preview_paste(draft(), json.dumps(body(extra_body=nested(MAX_NESTING))))
+    assert allowed["can_save"]
+    for depth in (MAX_NESTING + 1, 300):
+        request = one(preview_paste(draft(), json.dumps(body(extra_body=nested(depth)))))
+        assert request["rejected"] == [{"field": "extra_body", "reason": "Nested more than 64 levels deep; "
+                                        "saved questions cannot hold it."}]
 
 
 def test_numbers_compare_as_json_numbers():
@@ -155,6 +263,9 @@ def test_model_mismatch_warns_per_target():
      'Message field "name" is not supported'),
     (body(api_key="sk-1"), "api_key", "Looks like a credential"),
     (body(extra_body={"headers": {"x": "y"}}), "extra_body.headers", "Looks like a credential"),
+    *((body(metadata={name: "x"}), f"metadata.{name}", "Looks like a credential") for name in (
+        "refresh_token", "id_token", "session_token", "sessionToken", "auth_token", "auth", "private_key", "jwt")),
+    (body(extra_body={"schema": {"api_key": "x"}}), "extra_body.schema.api_key", "Looks like a credential"),
     (body(max_tokens=5, max_completion_tokens=5), "max_completion_tokens", "cannot both be set"),
     (body(max_tokens=0), "max_tokens", "whole number of at least 1"),
     ({"model": "m"}, "messages", "Missing"),
@@ -287,3 +398,76 @@ def test_web_preview_endpoint(tmp_path):
     assert named.json()["errors"] == ['Name "request-1" is already used by a saved question.']
     invalid = client.post("/api/questions/paste/preview", json={"config": {"targets": []}, "text": "{}"})
     assert invalid.status_code == 422
+
+
+def test_credential_names_and_response_schema_exemption():
+    from giraffe.models import credential_option_paths
+
+    schema = {"type": "object", "properties": {"access_token": {"type": "string"}, "jwt": {"type": "string"}}}
+    response = {"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}}
+    assert credential_option_paths(response) == []
+    assert credential_option_paths({"response_format": {"type": "json_object", "schema": schema}}) == []
+    assert credential_option_paths({"extra_body": {"schema": schema}}) == [
+        "extra_body.schema.properties.access_token", "extra_body.schema.properties.jwt"]
+    assert credential_option_paths({"metadata": {"author": "x", "valid": 1, "tokenizer": "y"}}) == []
+
+
+@pytest.mark.parametrize("value", [0.00005, 1e-05, 1e300, -2.5e-7, "😀   ünïcode"])
+def test_cli_save_round_trips_values_through_the_config_loader(tmp_path, capsys, value):
+    from giraffe.cli_parser import load_configuration
+    from giraffe.paste_request import QuestionFile
+
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(body(min_p=value)))
+    configuration = tmp_path / "giraffe.json"
+    # An existing setting written with JSON escapes, as many editors and tools do.
+    configuration.write_text(json.dumps({"targets": [TARGET], "checks": ["correctness"],
+                                         "request_options": {"top_p": value}}, ensure_ascii=True))
+    assert main(["questions", "paste", "--config", str(configuration), "--file", str(request), "--save"]) == 0
+    capsys.readouterr()
+    loaded = load_configuration(configuration)
+    assert loaded["request_pack"]["cases"][0]["options"]["min_p"] == value
+    assert loaded["request_options"]["top_p"] == value
+    config = QuestionFile(configuration, None).config()
+    assert config.request_pack.cases[0].options["min_p"] == value and config.request_options["top_p"] == value
+    assert main(["questions", "answer-check", "--config", str(configuration), "--case", "request-1",
+                 "--scorer", "contains", "--expected", "x"]) == 0
+    reloaded = load_configuration(configuration)
+    assert reloaded["request_pack"]["cases"][0]["options"]["min_p"] == value
+    assert reloaded["request_options"]["top_p"] == value
+
+
+def test_invalid_json_config_is_a_clear_error(tmp_path):
+    from giraffe.cli_parser import load_configuration
+
+    configuration = tmp_path / "giraffe.json"
+    configuration.write_text('{"targets": [}')
+    with pytest.raises(ValueError, match=r"Invalid JSON configuration: .* \(line 1, column 14\)"):
+        load_configuration(configuration)
+
+
+def test_cli_save_keeps_file_mode_and_writes_through_symlinks(tmp_path, capsys):
+    import os
+    import stat
+
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(body()))
+    real = tmp_path / "real" / "giraffe.json"
+    real.parent.mkdir()
+    real.write_text(json.dumps({"targets": [TARGET], "checks": ["correctness"]}))
+    os.chmod(real, 0o640)
+    link = tmp_path / "giraffe.json"
+    link.symlink_to(real)
+    assert main(["questions", "paste", "--config", str(link), "--file", str(request), "--save"]) == 0
+    assert link.is_symlink() and os.readlink(link) == str(real)
+    assert stat.S_IMODE(real.stat().st_mode) == 0o640
+    assert json.loads(real.read_text())["request_pack"]["cases"][0]["fixture_id"] == "request-1"
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps({"targets": [TARGET], "checks": ["correctness"]}))
+    pack = tmp_path / "pack.json"
+    pack.write_text(json.dumps({"version": 1, "cases": [saved("q0")]}))
+    os.chmod(pack, 0o664)
+    assert main(["questions", "paste", "--config", str(plain), "--file", str(request), "--save",
+                 "--request-pack", str(pack)]) == 0
+    assert stat.S_IMODE(pack.stat().st_mode) == 0o664
+    capsys.readouterr()
