@@ -146,22 +146,29 @@ def parser() -> argparse.ArgumentParser:
     importer.add_argument("--expected-field")
     importer.add_argument("--scorer", choices=["judge", "exact"], default="judge")
     questions = commands.add_parser(
-        "questions", help="List saved questions and manage question variants in a JSON file",
-        description="Manage saved questions in FILE: a request-pack JSON ({\"version\": 1, \"cases\": [...]}) "
-                    "or a config JSON with a request_pack key. A question variant is a copy of a saved question "
-                    "made with Make variant; it is left out of Answer correctness and Load test runs unless "
-                    "Include in runs is on.")
+        "questions", help="Inspect, paste and edit saved questions and manage question variants without traffic",
+        description="Manage the saved questions of a configuration: its request_pack, or the request-pack JSON "
+                    "given with --request-pack. A question variant is a copy of a saved question made with "
+                    "Make variant; it is left out of Answer correctness and Load test runs unless Include in runs "
+                    "is on.")
     question_actions = questions.add_subparsers(dest="questions_action", required=True)
+
+    def question_source(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration")
+        command.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                             help="Use the saved questions in this request-pack JSON, as run --request-pack would, "
+                                  "instead of the configuration's request_pack")
+
     listing = question_actions.add_parser("list", help="List saved questions with their question variants")
-    listing.add_argument("file", type=Path, metavar="FILE")
+    question_source(listing)
     listing.add_argument("--output-format", choices=["text", "json"], default="text")
     variant = question_actions.add_parser(
         "make-variant", help="Make variant: save an edited copy of a question as its question variant",
-        description="Make variant: save an edited copy of QUESTION, named <original>.v2, .v3... unless --name is "
-                    "given. EDITED.json holds the fields to change (messages, scorer, expected, rubric, schema, "
-                    "max_tokens, options, weight); other fields are copied from QUESTION.")
-    variant.add_argument("file", type=Path, metavar="FILE")
-    variant.add_argument("question", metavar="QUESTION")
+        description="Make variant: save an edited copy of the --case question, named <original>.v2, .v3... unless "
+                    "--name is given. EDITED.json holds the fields to change (messages, scorer, expected, rubric, "
+                    "schema, max_tokens, options, weight); other fields are copied from the question.")
+    question_source(variant)
+    variant.add_argument("--case", required=True, dest="fixture_id", help="Question to copy")
     variant.add_argument("--from", dest="edited", required=True, metavar="EDITED.json",
                          help="JSON object with the changed fields, or - to read it from stdin")
     variant.add_argument("--name", help="Name for the question variant (default: next free <original>.vN)")
@@ -169,23 +176,24 @@ def parser() -> argparse.ArgumentParser:
     variant.add_argument("--include-in-runs", action="store_true",
                          help="Include in runs: send this question variant in Answer correctness and Load test runs")
     rename = question_actions.add_parser("rename", help="Rename a saved question; its question variants stay linked")
-    rename.add_argument("file", type=Path, metavar="FILE")
-    rename.add_argument("old", metavar="OLD")
-    rename.add_argument("new", metavar="NEW")
+    question_source(rename)
+    rename.add_argument("--case", required=True, dest="fixture_id", help="Question to rename")
+    rename.add_argument("--new-name", required=True, help="New name for the question")
     remove = question_actions.add_parser(
         "remove", help="Remove saved questions",
         description="Remove saved questions. Variants of a removed question variant move to its parent; "
                     "variants of a removed original become ordinary questions.")
-    remove.add_argument("file", type=Path, metavar="FILE")
-    remove.add_argument("questions", nargs="+", metavar="QUESTION")
-    note = question_actions.add_parser("note", help="Set the What changed note of a question variant (\"\" clears it)")
-    note.add_argument("file", type=Path, metavar="FILE")
-    note.add_argument("question", metavar="QUESTION")
-    note.add_argument("text", metavar="TEXT")
+    question_source(remove)
+    remove.add_argument("--case", required=True, dest="fixture_id", action="append",
+                        help="Question to remove; repeat to remove several")
+    note = question_actions.add_parser("note", help="Set the What changed note of a question variant")
+    question_source(note)
+    note.add_argument("--case", required=True, dest="fixture_id", help="Question variant")
+    note.add_argument("--text", required=True, help="What changed; \"\" clears the note")
     include = question_actions.add_parser("include-in-runs", help="Turn Include in runs on or off for a question variant")
-    include.add_argument("file", type=Path, metavar="FILE")
-    include.add_argument("question", metavar="QUESTION")
-    include.add_argument("state", choices=["on", "off"])
+    question_source(include)
+    include.add_argument("--case", required=True, dest="fixture_id", help="Question variant")
+    include.add_argument("--state", required=True, choices=["on", "off"])
     show = question_actions.add_parser("show", help="Show a saved question's stack: one numbered row per message")
     show.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
     show.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
@@ -513,14 +521,19 @@ def from_overrides(command: argparse.ArgumentParser) -> list[str]:
 
 
 
-def embed_request_pack_file(values: dict, path: str) -> None:
-    """Embed a local request-pack file into config values, as `run --request-pack` does."""
+def check_request_pack_file(values: dict, path: str) -> None:
+    """Refuse a --request-pack that conflicts with the configuration, as `run --request-pack` does."""
     if values.get("request_pack") is not None:
         raise ValueError("Do not combine an inline request_pack with --request-pack")
     if values.get("custom_fixtures"):
         raise ValueError("request_pack cannot be combined with custom_fixtures")
     if "://" in path:
         raise ValueError("--request-pack requires a local JSON file path")
+
+
+def embed_request_pack_file(values: dict, path: str) -> None:
+    """Embed a local request-pack file into config values, as `run --request-pack` does."""
+    check_request_pack_file(values, path)
     import sys
 
     from giraffe.request_pack import load_request_pack

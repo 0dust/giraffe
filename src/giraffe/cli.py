@@ -671,7 +671,12 @@ def _main(argv: list[str] | None = None) -> int:
                 print("Checks: " + ", ".join(config.checks))
                 print(f"Maximum requests: {format(config.max_requests, ',') if config.max_requests is not None else 'Not set'}")
                 if config.request_source == "request_pack" and config.request_pack is not None:
-                    print(f"Request pack: {len(config.request_pack.cases)} cases")
+                    from giraffe.question_variants import excluded_variant_count, run_cases
+
+                    left_out = excluded_variant_count(config.request_pack)
+                    print(f"Request pack: {len(run_cases(config.request_pack))} cases"
+                          + (f" ({left_out} question variant{'s' if left_out != 1 else ''} left out of runs)"
+                             if left_out else ""))
                 for warning in warnings:
                     print(f"Warning: {warning}")
                 if args.show_config:
@@ -1375,14 +1380,41 @@ def _main(argv: list[str] | None = None) -> int:
         return failure([{"loc": [], "message": str(error), "type": type(error).__name__}])
 
 
-def _questions(args: argparse.Namespace) -> int:
-    """Edit saved questions and question variants in a JSON file."""
-    from giraffe import question_variants as variants
+def _json_config(path: Path) -> dict:
+    """The configuration as a JSON object to write saved questions back to; YAML is never rewritten."""
+    keep_apart = "keep the questions in a request-pack JSON and pass --request-pack PATH"
+    if path == Path("-"):
+        raise ValueError(f"Cannot save questions to a configuration read from stdin; {keep_apart}")
+    try:
+        document = json.loads(path.read_bytes())
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError(f"{path} is a YAML configuration, which question commands do not rewrite; {keep_apart}") from None
+    if not isinstance(document, dict):
+        raise ValueError("Configuration must be a YAML/JSON object")
+    return document
 
-    document, key, pack, warnings = variants.read_questions_file(args.file)
+
+def _questions(args: argparse.Namespace) -> int:
+    """Edit saved questions and question variants: the configuration's request_pack or a --request-pack JSON."""
+    from giraffe import question_variants as variants
+    from giraffe.cli_parser import check_request_pack_file, load_configuration
+
+    action = args.questions_action
+    values = load_configuration(args.config)
+    if args.request_pack_file is not None:
+        check_request_pack_file(values, args.request_pack_file)
+        path, key = Path(args.request_pack_file), None
+        document = variants.read_request_pack_json(path)
+        pack, warnings = variants.saved_questions(document, str(path))
+    else:
+        path, key = args.config, "request_pack"
+        if values.get(key) is None:
+            raise ValueError(f"{args.config} has no saved questions (request_pack); keep them in a request-pack "
+                             "JSON and pass --request-pack PATH")
+        document = values if action == "list" else _json_config(args.config)
+        pack, warnings = variants.saved_questions(document.get(key), str(args.config))
     for warning in warnings:
         _say(f"Warning: {warning}")
-    action = args.questions_action
     if action == "list":
         cases = {case["fixture_id"]: case for case in pack["cases"]}
         rows = []
@@ -1411,29 +1443,29 @@ def _questions(args: argparse.Namespace) -> int:
             edited = json.loads(sys.stdin.read() if args.edited == "-" else Path(args.edited).read_bytes())
         except (OSError, UnicodeError, json.JSONDecodeError):
             raise ValueError(f"Cannot read {args.edited}: expected a JSON object with the changed question fields") from None
-        pack = variants.make_variant(pack, args.question, edits=edited, name=args.name, note=args.note,
+        pack = variants.make_variant(pack, args.fixture_id, edits=edited, name=args.name, note=args.note,
                                      include_in_runs=args.include_in_runs)
         item = pack["cases"][-1]
-        changes = variants.variant_changes(next(case for case in pack["cases"] if case["fixture_id"] == args.question),
+        changes = variants.variant_changes(next(case for case in pack["cases"] if case["fixture_id"] == args.fixture_id),
                                            item)["summary"]
-        message = f"Saved {item['fixture_id']} (variant of {args.question}): {', '.join(changes)}"
+        message = f"Saved {item['fixture_id']} (variant of {args.fixture_id}): {', '.join(changes)}"
     elif action == "rename":
-        pack = variants.rename_question(pack, args.old, args.new)
-        message = f"Renamed {args.old} to {args.new}"
+        pack = variants.rename_question(pack, args.fixture_id, args.new_name)
+        message = f"Renamed {args.fixture_id} to {args.new_name}"
     elif action == "remove":
-        remaining = variants.remove_questions(pack, args.questions)
+        remaining = variants.remove_questions(pack, args.fixture_id)
         if remaining is None:
             raise ValueError("Cannot remove every saved question; keep at least one")
         pack = remaining
-        message = f"Removed {', '.join(dict.fromkeys(args.questions))}"
+        message = f"Removed {', '.join(dict.fromkeys(args.fixture_id))}"
     elif action == "note":
-        pack = variants.set_note(pack, args.question, args.text)
-        message = (f"What changed for {args.question}: {args.text.strip()}" if args.text.strip()
-                   else f"Cleared What changed for {args.question}")
+        pack = variants.set_note(pack, args.fixture_id, args.text)
+        message = (f"What changed for {args.fixture_id}: {args.text.strip()}" if args.text.strip()
+                   else f"Cleared What changed for {args.fixture_id}")
     else:
-        pack = variants.set_include_in_runs(pack, args.question, args.state == "on")
-        message = f"Include in runs: {args.state} for {args.question}"
-    variants.write_questions_file(args.file, document, key, pack)
+        pack = variants.set_include_in_runs(pack, args.fixture_id, args.state == "on")
+        message = f"Include in runs: {args.state} for {args.fixture_id}"
+    variants.write_questions_file(path, document, key, pack)
     print(message)
     return 0
 

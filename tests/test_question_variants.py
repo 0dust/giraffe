@@ -316,60 +316,128 @@ def run_cli(capsys, *arguments):
     return code, out.out, out.err
 
 
+TARGETS = [{"name": "local", "url": "http://localhost", "model": "test"}]
+
+
 def test_cli_make_variant_list_and_edit_a_request_pack_file(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    before = settings.read_bytes()
     path = tmp_path / "pack.json"
     path.write_text(json.dumps(pack(case())))
+    source = ("--config", settings, "--request-pack", path)
     edited = tmp_path / "edited.json"
     edited.write_text(json.dumps({"messages": [{"role": "system", "content": "Be kind"},
                                                {"role": "user", "content": "Can I get a refund?"}]}))
-    code, out, _ = run_cli(capsys, "make-variant", path, "refund", "--from", edited, "--note", "kinder")
+    code, out, _ = run_cli(capsys, "make-variant", *source, "--case", "refund", "--from", edited, "--note", "kinder")
     assert code == 0 and out.strip() == "Saved refund.v2 (variant of refund): message [0] edited"
-    code, out, _ = run_cli(capsys, "list", path)
+    code, out, _ = run_cli(capsys, "list", *source)
     assert code == 0
     assert out.splitlines() == ["refund", "  refund.v2 · variant of refund · Include in runs: off",
                                 "    What changed: kinder", "    Changes: message [0] edited"]
-    code, out, _ = run_cli(capsys, "list", path, "--output-format", "json")
+    code, out, _ = run_cli(capsys, "list", *source, "--output-format", "json")
     assert json.loads(out) == [
         {"fixture_id": "refund", "parent": None, "depth": 0, "note": None, "include_in_runs": None, "changes": []},
         {"fixture_id": "refund.v2", "parent": "refund", "depth": 1, "note": "kinder", "include_in_runs": False,
          "changes": ["message [0] edited"]}]
-    assert run_cli(capsys, "include-in-runs", path, "refund.v2", "on")[1].strip() == "Include in runs: on for refund.v2"
-    assert run_cli(capsys, "note", path, "refund.v2", "")[0] == 0
+    assert run_cli(capsys, "include-in-runs", *source, "--case", "refund.v2", "--state", "on")[1].strip() == (
+        "Include in runs: on for refund.v2")
+    assert run_cli(capsys, "note", *source, "--case", "refund.v2", "--text", "")[0] == 0
     saved = json.loads(path.read_text())["cases"][1]
     assert saved["include_in_runs"] is True and "note" not in saved
-    assert run_cli(capsys, "rename", path, "refund", "money")[0] == 0
+    assert run_cli(capsys, "rename", *source, "--case", "refund", "--new-name", "money")[0] == 0
     assert json.loads(path.read_text())["cases"][1]["parent"] == "money"
-    code, _, err = run_cli(capsys, "make-variant", path, "money", "--from", tmp_path / "missing.json")
+    code, _, err = run_cli(capsys, "make-variant", *source, "--case", "money", "--from", tmp_path / "missing.json")
     assert code != 0 and "Cannot read" in err
-    assert run_cli(capsys, "remove", path, "money")[0] == 0
+    assert run_cli(capsys, "remove", *source, "--case", "money")[0] == 0
     assert json.loads(path.read_text()) == {"version": 1, "cases": [
         {"fixture_id": "refund.v2", "messages": json.loads(edited.read_text())["messages"],
          "scorer": "exact", "expected": "Yes"}]}
+    # The YAML configuration is only read: every edit went to the --request-pack file.
+    assert settings.read_bytes() == before
+
+
+def test_cli_request_pack_conflicts_match_run(tmp_path, capsys):
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(case())))
+    inline = tmp_path / "inline.json"
+    inline.write_text(json.dumps({"targets": TARGETS, "request_pack": pack(case())}))
+    code, _, err = run_cli(capsys, "list", "--config", inline, "--request-pack", path)
+    assert code != 0 and "Do not combine an inline request_pack with --request-pack" in err
+    bare = tmp_path / "bare.json"
+    bare.write_text(json.dumps({"targets": TARGETS}))
+    code, _, err = run_cli(capsys, "list", "--config", bare)
+    assert code != 0 and "has no saved questions (request_pack)" in err and "--request-pack PATH" in err
+    code, _, err = run_cli(capsys, "list", "--config", bare, "--request-pack", bare)
+    assert code != 0 and "expected a request-pack JSON object" in err
+    code, _, err = run_cli(capsys, "list", "--config", tmp_path / "missing.json", "--request-pack", path)
+    assert code != 0 and "config file not found" in err
 
 
 def test_cli_edits_config_json_and_keeps_other_keys(tmp_path, capsys, monkeypatch):
     path = tmp_path / "config.json"
     values = {"targets": [{"name": "local"}], "request_pack": pack(case(), variant("orphan", parent="gone"))}
     path.write_text(json.dumps(values))
+    source = ("--config", path)
     import io
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"max_tokens": 5})))
-    code, out, err = run_cli(capsys, "make-variant", path, "refund", "--from", "-", "--include-in-runs")
+    code, out, err = run_cli(capsys, "make-variant", *source, "--case", "refund", "--from", "-", "--include-in-runs")
     assert code == 0 and out.strip() == "Saved refund.v2 (variant of refund): output limit changed"
     assert "parent 'gone' not found; imported as an ordinary question." in err
     saved = json.loads(path.read_text())
     assert saved["targets"] == [{"name": "local"}]
     assert [item.get("parent") for item in saved["request_pack"]["cases"]] == [None, None, "refund"]
-    code, _, err = run_cli(capsys, "make-variant", path, "refund", "--from", "-")
+    code, _, err = run_cli(capsys, "make-variant", *source, "--case", "refund", "--from", "-")
     assert code != 0
     monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
-    code, _, err = run_cli(capsys, "make-variant", path, "refund", "--from", "-")
+    code, _, err = run_cli(capsys, "make-variant", *source, "--case", "refund", "--from", "-")
     assert code != 0 and "No changes from refund" in err
-    code, _, err = run_cli(capsys, "remove", path, "refund", "orphan", "refund.v2")
+    code, _, err = run_cli(capsys, "remove", *source, "--case", "refund", "--case", "orphan", "--case", "refund.v2")
     assert code != 0 and "keep at least one" in err
-    yaml_path = tmp_path / "config.yaml"
-    yaml_path.write_text("request_pack: {}\n")
-    code, _, err = run_cli(capsys, "list", yaml_path)
-    assert code != 0 and "edit JSON files" in err
+    code, out, _ = run_cli(capsys, "remove", *source, "--case", "orphan", "--case", "refund.v2", "--case", "orphan")
+    assert code == 0 and out.strip() == "Removed orphan, refund.v2"
+    saved = json.loads(path.read_text())
+    assert saved["targets"] == [{"name": "local"}]
+    assert [item["fixture_id"] for item in saved["request_pack"]["cases"]] == ["refund"]
+
+
+def test_cli_lists_but_does_not_rewrite_a_yaml_config(tmp_path, capsys):
+    path = tmp_path / "giraffe.yaml"
+    path.write_text("# my settings\ntargets: [{name: local}]\nrequest_pack:\n  version: 1\n  cases:\n"
+                    "    - fixture_id: refund\n      messages: [{role: user, content: 'Refund?'}]\n"
+                    "      scorer: exact\n      expected: 'Yes'\n"
+                    "    - fixture_id: refund.v2\n      parent: refund\n"
+                    "      messages: [{role: user, content: 'Refund now?'}]\n      scorer: exact\n      expected: 'Yes'\n")
+    before = path.read_bytes()
+    code, out, _ = run_cli(capsys, "list", "--config", path)
+    assert code == 0 and out.splitlines() == ["refund", "  refund.v2 · variant of refund · Include in runs: off",
+                                              "    Changes: message [0] edited"]
+    for arguments in (("rename", "--case", "refund", "--new-name", "money"), ("remove", "--case", "refund.v2"),
+                      ("note", "--case", "refund.v2", "--text", "x"),
+                      ("include-in-runs", "--case", "refund.v2", "--state", "on"),
+                      ("make-variant", "--case", "refund", "--from", path)):
+        code, _, err = run_cli(capsys, arguments[0], "--config", path, *arguments[1:])
+        assert code != 0
+        assert (f"{path} is a YAML configuration, which question commands do not rewrite; keep the questions "
+                "in a request-pack JSON and pass --request-pack PATH") in err
+    assert path.read_bytes() == before
+
+
+def test_validate_counts_only_questions_that_run(tmp_path, capsys):
+    path = tmp_path / "config.json"
+    values = config([case(), variant(), variant("refund.v3", content="3"),
+                     variant("refund.v4", content="4", include_in_runs=True)]).model_dump(mode="json")
+    path.write_text(json.dumps(values))
+    assert main(["validate", "--config", str(path)]) == 0
+    assert "Request pack: 2 cases (2 question variants left out of runs)" in capsys.readouterr().out.splitlines()
+    values["request_pack"]["cases"] = values["request_pack"]["cases"][:2]
+    path.write_text(json.dumps(values))
+    assert main(["validate", "--config", str(path)]) == 0
+    assert "Request pack: 1 cases (1 question variant left out of runs)" in capsys.readouterr().out.splitlines()
+    values["request_pack"]["cases"][1]["include_in_runs"] = True
+    path.write_text(json.dumps(values))
+    assert main(["validate", "--config", str(path)]) == 0
+    assert "Request pack: 2 cases" in capsys.readouterr().out.splitlines()
 
 
 # Web endpoints

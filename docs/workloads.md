@@ -418,7 +418,7 @@ variants are saved exactly as before, so their identity hashes do not change.
   an ordinary question, with a warning such as
   `Question 'refund.v2': parent 'refund' not found; imported as an ordinary question.`
 - **Runs.** Answer correctness and Load test leave variants out unless
-  Include in runs is on; the preview says how many were left out. Originals
+  Include in runs is on; the preview and `giraffe validate` say how many were left out. Originals
   always run. **Try one** works on any variant.
 - **Limits.** Variants count toward the 1,000-question and 1 MiB limits.
   Make variant refuses with the numbers, for example
@@ -431,23 +431,30 @@ and each family can be collapsed. The editor shows a "Variant of <parent>"
 header, the **What changed** note, the **Include in runs** switch, the change
 summary and **Edited**/**Added** markers on changed messages.
 
-`giraffe questions` edits the saved questions in a request-pack JSON or in a
-JSON configuration with a `request_pack` key (YAML is not edited in place):
+`giraffe questions` edits the saved questions of a configuration. With
+`--request-pack PATH` it reads and saves that request-pack JSON, as
+`giraffe run --request-pack` would use it, and leaves the configuration
+unchanged. Without it, it edits the configuration's `request_pack`: a JSON
+configuration is saved in place with its other keys kept; a YAML configuration
+can be listed but is not rewritten, so keep its questions in a request-pack JSON
+and pass `--request-pack`.
 
-```bash
-giraffe questions list questions.json [--output-format json]
+```sh
+giraffe questions list --config giraffe.yaml --request-pack questions.json
+giraffe questions list --config giraffe.yaml --request-pack questions.json --output-format json
 echo '{"messages": [{"role": "user", "content": "Refund order 42 now."}]}' \
-  | giraffe questions make-variant questions.json refund --from - --note "Firmer wording"
+  | giraffe questions make-variant --config giraffe.yaml --request-pack questions.json --case refund --from - --note "Firmer wording"
 # Saved refund.v2 (variant of refund): message [0] edited
-giraffe questions rename questions.json refund.v2 refund-firm
-giraffe questions note questions.json refund-firm "Firmer wording, order number"
-giraffe questions include-in-runs questions.json refund-firm on
-giraffe questions remove questions.json refund-firm
+giraffe questions rename --config giraffe.yaml --request-pack questions.json --case refund.v2 --new-name refund-firm
+giraffe questions note --config giraffe.yaml --request-pack questions.json --case refund-firm --text "Firmer wording, order number"
+giraffe questions include-in-runs --config giraffe.yaml --request-pack questions.json --case refund-firm --state on
+giraffe questions remove --config giraffe.yaml --request-pack questions.json --case refund-firm
 ```
 
 The `--from` object may set `messages`, `scorer`, `expected`, `rubric`,
 `schema`, `max_tokens`, `options` and `weight`; other fields are copied from
 the question. `--name`, `--note` and `--include-in-runs` set the rest.
+`--text ""` clears a note; repeat `--case` to remove several questions.
 
 ### Replay saved prompts against vLLM
 

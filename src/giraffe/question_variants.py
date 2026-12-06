@@ -388,31 +388,31 @@ def strip_family(case: dict) -> dict:
     return {key: value for key, value in case.items() if key not in FAMILY_FIELDS}
 
 
-def read_questions_file(path: Path) -> tuple[dict, str | None, dict, list[str]]:
-    """Read a request-pack JSON or a config JSON with ``request_pack``.
-
-    Returns (document, key holding the pack or None, pack, warnings)."""
-    if path.suffix.lower() in {".yaml", ".yml"}:
-        raise ValueError(f"{path}: question commands edit JSON files; save the configuration as JSON first")
+def read_request_pack_json(path: Path) -> dict:
+    """Read a request-pack JSON file ({"version": 1, "cases": [...]}) as a plain object."""
     try:
         document = json.loads(path.read_bytes())
     except FileNotFoundError:
         raise ValueError(f"File not found: {path}") from None
     except (OSError, UnicodeError, json.JSONDecodeError):
-        raise ValueError(f"Cannot read {path}: expected a request-pack JSON or a config JSON "
-                         "with request_pack") from None
-    if not isinstance(document, dict):
-        raise ValueError(f"{path}: expected a request-pack JSON object or a config JSON with request_pack")
-    key = None if "cases" in document else "request_pack"
-    pack = document if key is None else document.get(key)
+        raise ValueError(f"Cannot read {path}: expected a request-pack JSON") from None
+    if not isinstance(document, dict) or "cases" not in document:
+        raise ValueError(f"{path}: expected a request-pack JSON object ({{\"version\": 1, \"cases\": [...]}})")
+    return document
+
+
+def saved_questions(pack: Any, source: str) -> tuple[dict, list[str]]:
+    """The validated saved questions of ``source`` and a warning for each variant whose parent is missing."""
     if not isinstance(pack, dict):
-        raise ValueError(f"{path} has no saved questions (request_pack)")
+        raise ValueError(f"{source} has no saved questions (request_pack)")
     pack, warnings = detach_missing_parents(pack)
-    return document, key, _validated(pack), warnings
+    return _validated(pack), warnings
 
 
 def write_questions_file(path: Path, document: dict, key: str | None, pack: dict) -> None:
-    """Replace the saved questions atomically, keeping the file's other keys."""
+    """Replace the saved questions atomically, keeping the file's other keys.
+
+    ``key`` is the key holding the questions (``request_pack`` in a configuration), or None for a request-pack JSON."""
     from .models import RequestPack
 
     pack = RequestPack.model_validate(pack).model_dump(mode="json", by_alias=True, exclude_defaults=True)
