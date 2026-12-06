@@ -715,7 +715,7 @@ def _main(argv: list[str] | None = None) -> int:
             validation_input = load_configuration(args.config)
             if args.request_pack_file is not None:
                 embed_request_pack_file(validation_input, args.request_pack_file)
-            config = migrated_configuration(validation_input, ConfigDraft)
+            config = ConfigDraft.model_validate(validation_input)
             cases = config.request_pack.cases if config.request_pack is not None else []
             case = next((case for case in cases if case.fixture_id == args.fixture_id), None)
             if case is None:
