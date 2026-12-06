@@ -1484,7 +1484,7 @@ def test_fixture_wrong_with_and_without_load_blames_the_model(client, monkeypatc
         assert result.metrics["answer_verdict"]["kind"] == "model"
         assert result.summary.startswith("Recovery worked; the model refused sustained.copy.v3 in")
         assert "and also before any sustained traffic" in result.summary
-        assert "check its chat template and system prompt" in result.summary
+        assert "To conclude, check the model's chat template and system prompt for sustained.copy.v3" in result.summary
 
     run_virtual(monkeypatch, scenario())
 

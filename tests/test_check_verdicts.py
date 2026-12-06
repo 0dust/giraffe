@@ -146,7 +146,8 @@ def test_controlled_model_miss_names_the_model_and_keeps_mechanism_in_detail():
     assert "Before any cancellation (warm-up or baseline requests): short.copy.v2 wrong 3 of 3." in detail
     assert not any("worked" in part for part in detail)
     remedy = answer_remedy("cancellation", "model", misses(records), failures)
-    assert "refused short.copy.v2" in remedy and "server" not in remedy
+    assert remedy == ("check the model's chat template and system prompt for short.copy.v2, or use a model that "
+                      "follows its instruction, then rerun")
 
 
 def test_mechanism_next_step_follows_each_checks_cause_code():
@@ -415,3 +416,22 @@ def test_failed_or_unverified_mechanism_is_never_called_worked(mechanism):
     head, _ = answer_verdict("cancellation", kind, failures, records, {}, Limits(), mechanism, [])
     assert kind == "mechanism" and "worked" not in head
 
+
+def test_every_next_step_starts_with_an_imperative_verb():
+    from giraffe.check_verdicts import _CAUSE_STEPS, PARALLEL_REMEDIES, STREAMING_OFF_REMEDY
+    from giraffe.load_test import _DESCRIPTIONS
+    verbs = {"check", "inspect", "make", "raise", "enable", "let", "allow", "rerun", "send", "get", "use",
+             "start", "set", "reduce", "increase", "configure", "complete", "lengthen", "correct", "compare",
+             "resolve", "review", "lower"}
+    records = [record(str(i), "f", "Mip", expected="B") for i in range(2)]
+    steps = [step for table in _CAUSE_STEPS.values() for step in table.values()]
+    steps += list(PARALLEL_REMEDIES.values()) + [STREAMING_OFF_REMEDY]
+    steps += [remedy for _, remedy in _DESCRIPTIONS.values() if remedy]
+    steps += [mechanism_remedy("recovery", None, ["request_errors"]), mechanism_remedy("recovery", None, ["x"])]
+    for check_id in ("cancellation", "recovery"):
+        for kind, failure in [("model", row("f", 2, 2, 2, 2)), ("condition", row("f", 0, 2, 2, 2)),
+                              ("baseline", row("f", 2, 2, 0, 2)), ("uncertain", row("f", 1, 1, 0, 0)),
+                              ("uncontrolled", row("f", 0, 0, 2, 2))]:
+            steps.append(answer_remedy(check_id, kind, misses(records), [failure]))
+    for step in steps:
+        assert step.split()[0].lower() in verbs, step

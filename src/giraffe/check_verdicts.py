@@ -292,8 +292,8 @@ def _model_step(check_id: str, rows: list[dict]) -> str:
     fixtures = ", ".join(row["fixture_id"] for row in rows)
     kinds = {kind.split(" (")[0] for row in rows for kind in row["kinds"]}
     if kinds == {"refused"}:
-        step = (f"the model refused {fixtures}; check its chat template and system prompt, or use a model "
-                "that follows this fixture's instruction")
+        step = (f"check the model's chat template and system prompt for {fixtures}, or use a model "
+                "that follows its instruction")
     elif kinds == {"kept going past the expected answer"}:
         step = f"use a model that follows the length instruction in {fixtures}"
     elif kinds == {"stopped early"}:
@@ -326,14 +326,14 @@ def answer_remedy(check_id: str, kind: str, rows: list[dict], failures: list[dic
                 if check_id == "cancellation" else
                 f"check how the server handles concurrent requests (batching, cache reuse, sampling settings) for {fixtures}")
     elif group == "uncontrolled":
-        step = (f"send one failing {fixtures} prompt on its own; if it is right alone, check how the server "
-                f"handles {CONDITION[check_id]}, otherwise the model cannot answer it")
+        step = (f"send one failing {fixtures} prompt on its own: if it is right alone, check how the server "
+                f"handles {CONDITION[check_id]}; if not, the model cannot answer it. Then rerun")
     elif group == "uncertain":
         step = (f"get scored {fixtures} answers with {CONDITION[check_id]} to compare with those before it "
                 "(check for truncated or reasoning-only answers)")
     else:  # model, or misses only before the condition: without it the model answered wrong
         step = _model_step(check_id, [row for row in chosen if "kinds" in row])
-    return step + ", then rerun"
+    return step if group == "uncontrolled" else step + ", then rerun"
 
 
 _CAUSE_STEPS = {
