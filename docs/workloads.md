@@ -517,7 +517,7 @@ giraffe report runs/<run> --output-format json
   reply, the run is shown as blocked ("No successful replies"), the per-round
   errors stay listed, and `giraffe compare-variant` exits with the blocked exit code.
 - **Results.** One row per question, reference first: change summary, answers
-  (correct/scored, errors, tool-call replies), median time to first output, time
+  (correct/scored, replies not scored, errors, tool-call replies), median time to first output, time
   per output token and total time, input tokens, median uncached input tokens
   (input minus cached, when the server reports cached tokens) and reasoning tokens
   when reported. Each round's reply, score, timings and errors are kept; with Save
@@ -538,8 +538,9 @@ giraffe report runs/<run> --output-format json
   answers differently, "Not checked" without an answer check, "Unknown" without
   scored replies.
 - **Prompt cache.** When the server reports cached tokens, "Cache reuse differed in
-  K of N rounds" counts rounds where only one of the two questions reused cache
-  (cached tokens > 0). Otherwise "Cache use not reported".
+  K of N rounds" counts rounds where only one of the two questions reused cache; a
+  question reused the cache in a round when more than half of its input tokens were
+  cached. Otherwise "Cache use not reported".
 - **Not a check run.** Compare variant runs are listed in recent runs as
   **Compare variant**, can be reopened and exported (report.html, `giraffe report`),
   have no pass/fail result, are never baselines, and never feed request planning or

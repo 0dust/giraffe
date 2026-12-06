@@ -272,7 +272,7 @@ def test_errors_tool_calls_and_answer_verdicts():
     reference, variant = section["rows"]
     assert section["rounds_completed"] == 3 and [item["complete"] for item in section["rounds"]] == [True] * 3 + [False]
     assert reference["time_per_output_token_ms"] == 10.0 and reference["uncached_input_tokens"] == 10
-    assert variant["answers"] == {"replies": 3, "errors": 1, "tool_call_replies": 1, "scored": 2, "correct": 1,
+    assert variant["answers"] == {"replies": 3, "errors": 1, "tool_call_replies": 1, "scored": 2, "correct": 1, "not_scored": 0,
                                   "text": "1/2 correct"}
     # First output of either kind (reasoning came first); a tool-call reply has none.
     assert variant["first_output_ms"] == 20.0 and variant["time_per_output_token_ms"] == 10.0
@@ -873,3 +873,91 @@ def test_cli_dry_run_warns_when_max_duration_has_no_estimate(tmp_path, capsys):
                  "--rounds", "3", "--dry-run", "--runs-dir", str(tmp_path / "runs")]) == 0
     assert ("Warning: No latency estimate from earlier runs: the run's maximum duration (60 s, Max duration) may "
             "stop the comparison early; completed rounds are kept.") in capsys.readouterr().out
+
+
+# Review round 3 (R3-308-1..4)
+
+LOOKUP = [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": '{"q":"capitals"}'}}]
+
+
+def review_records():
+    """Round 1: the variant answered with text and a tool call. Round 2: the variant hit the output limit
+    (ok, unscored). Round 3: the variant errored after streaming part of a reply."""
+    records = [record("refund", n, 0, score=True, elapsed_ms=10.0, input_tokens=5) for n in (1, 2, 3)]
+    records += [record("refund.v2", 1, 1, score=None, output="Let me look that up.", tool_calls=LOOKUP,
+                       elapsed_ms=10.0, input_tokens=5),
+                record("refund.v2", 2, 1, score=None, output="K7", finish_reason="length", elapsed_ms=10.0,
+                       input_tokens=5),
+                record("refund.v2", 3, 1, status="failed", valid=False, error="stream broke", output="K7")]
+    return records
+
+
+def review_section(save_answers=True):
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3,
+                               save_answers=save_answers)
+    return config, cv.build_comparison(config, review_records())
+
+
+def test_tool_call_reply_text_not_scored_and_reply_not_saved_in_cli():
+    _, section = review_section()
+    lines = cv.comparison_lines(section, replies=True)
+    # R3-308-1: both the calls and the text, calls first (as in the request views).
+    assert '      Answered with a tool call: lookup({"q":"capitals"}) · Reply: "Let me look that up."' in lines
+    # R3-308-2: a reply cut off by the output limit is counted, not dropped.
+    variant = section["rows"][1]["answers"]
+    assert variant["not_scored"] == 2 and variant["text"] == "0/0 correct · 2 not scored"
+    assert section["rows"][0]["answers"]["text"] == "3/3 correct"
+    assert "  Answers: 0/0 correct · 2 not scored · 1 error · 1 answered with a tool call · Unknown" in lines
+    # R3-308-4: an errored request that streamed output was received; with Save answers off it was not kept.
+    assert "      Error: stream broke" in lines
+    _, unsaved = review_section(save_answers=False)
+    assert "      Error: stream broke · Reply not saved" in cv.comparison_lines(unsaved, replies=True)
+
+
+def test_storage_trim_keeps_errored_reply_received(tmp_path):
+    from giraffe.reporting import _without_compare_reply
+
+    config, section = review_section()
+    report = RunReport(run_id="r", started_at="2026-12-06T00:00:00+00:00", finished_at="2026-12-06T00:01:00+00:00",
+                       overall="skipped", manifest={"config": config.model_dump(mode="json")},
+                       requests=review_records(), checks=[], observations={"compare_variant": section})
+    assert _without_compare_reply(report, "refund.v2-3")
+    lines = cv.comparison_lines(report.observations["compare_variant"], replies=True)
+    assert "      Error: stream broke · Reply not saved" in lines and not any("Not received" in line for line in lines)
+
+
+def test_cache_reuse_means_more_than_half_of_the_input_cached():
+    # Live llama.cpp numbers: it always reuses the shared chat-template prefix, so cached > 0 every time.
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    records = [record("refund", n, 0, score=True, elapsed_ms=10.0, input_tokens=31, cached_prompt_tokens=7)
+               for n in (1, 2, 3)]
+    records += [record("refund.v2", n, 1, score=True, elapsed_ms=10.0, input_tokens=47,
+                       cached_prompt_tokens=46 if n < 3 else 23) for n in (1, 2, 3)]
+    variant = cv.build_comparison(config, records)["rows"][1]
+    assert variant["verdicts"]["cache"]["text"] == "Cache reuse differed in 2 of 3 rounds"  # 23 of 47 is not reuse
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_tool_call_reply_not_scored_and_reply_not_saved_match_the_cli():
+    from giraffe.reporting import _without_compare_reply
+    from tests.test_ux_results import run_render_checks
+
+    config, section = review_section()
+    report = RunReport(run_id="r1", started_at="2026-12-06T00:00:00+00:00", finished_at="2026-12-06T00:01:00+00:00",
+                       overall="skipped", manifest={"config": config.model_dump(mode="json")},
+                       requests=review_records(), checks=[], observations={"compare_variant": section})
+    saved = json.loads(report.model_dump_json())
+    _without_compare_reply(report, "refund.v2-3")
+    trimmed = json.loads(report.model_dump_json())
+    run_render_checks("const saved=" + json.dumps(saved) + ";const trimmed=" + json.dumps(trimmed) + r""";
+const variantReply=(report,round)=>{state.detail={id:'r1',state:'completed',kind:'compare_variant',report};
+  renderDetail();
+  const main=document.querySelector('#main');
+  return {main,text:main.querySelectorAll('.compare-round')[round].querySelectorAll('.compare-reply')[1].textContent};};
+let {main,text}=variantReply(saved,0);
+assert.equal(text,'lookup({"q":"capitals"})\n\nLet me look that up.');
+const answers=[...main.querySelectorAll('.compare-answers')].map(cell=>cell.textContent);
+assert.deepEqual(answers,['3/3 correct','0/0 correct · 2 not scored · 1 error · 1 answered with a tool call']);
+assert.equal(variantReply(saved,2).text,'K7');
+assert.equal(variantReply(trimmed,2).text,'Reply not saved');
+""", dom=True)

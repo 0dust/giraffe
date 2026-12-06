@@ -59,7 +59,7 @@ DEFINITIONS = {
                                 "using the server's completion token count (reasoning included).",
     "total_ms": "Client dispatch through the end of the response; no verdict because it depends on answer length.",
     "uncached_input_tokens": "Input tokens minus cached tokens, shown when the server reports cached tokens.",
-    "cache": "Reuse means cached tokens > 0; it differs in a round when only one of the two questions reused cache.",
+    "cache": "A question reused the cache when more than half of its input tokens were cached; it differs in a round when only one of the two questions reused cache.",
     "verdicts": "Round-by-round two-sided sign test at 5%, divided by the number of questions compared "
                 "with the reference (Bonferroni). A round counts only when both values are measured; "
                 "equal values are neither a win nor a loss.",
@@ -301,7 +301,7 @@ def _answers(records: list) -> dict:
     correct = sum(record.score is True for record in scored)
     return {"replies": len(records), "errors": len(records) - len(ok),
             "tool_call_replies": sum(bool(record.tool_calls) for record in ok),
-            "scored": len(scored), "correct": correct}
+            "scored": len(scored), "correct": correct, "not_scored": len(ok) - len(scored)}
 
 
 def _answer_verdict(reference: Any, case: Any, ref: dict, other: dict) -> dict:
@@ -320,9 +320,13 @@ def _answer_verdict(reference: Any, case: Any, ref: dict, other: dict) -> dict:
 def _cache(pairs: list[tuple[dict, dict]], reported: bool) -> dict:
     if not reported:
         return {"reported": False, "differed": None, "rounds": None, "text": CACHE_NOT_REPORTED}
-    usable = [(ref["cached_tokens"], other["cached_tokens"]) for ref, other in pairs
-              if ref["cached_tokens"] is not None and other["cached_tokens"] is not None]
-    differed = sum((ref > 0) != (other > 0) for ref, other in usable)
+    def reused(values: dict) -> bool | None:  # more than half of the input tokens came from the cache
+        cached, tokens = values["cached_tokens"], values["input_tokens"]
+        return None if cached is None or not tokens else cached * 2 > tokens
+
+    usable = [(reused(ref), reused(other)) for ref, other in pairs]
+    usable = [(ref, other) for ref, other in usable if ref is not None and other is not None]
+    differed = sum(ref != other for ref, other in usable)
     return {"reported": True, "differed": differed, "rounds": len(usable),
             "text": f"Cache reuse differed in {differed} of {len(usable)} rounds"}
 
@@ -358,7 +362,8 @@ def build_comparison(config: Any, records: list, *, judging: dict | None = None,
         row = {"question": name, "reference": name == settings.reference,
                "changes": None if name == settings.reference else variant_changes(dumped[settings.reference], dumped[name]),
                "stack": stack_details(cases[name]), "answer_check": check,
-               "answers": {**counts, "text": "Not checked" if check == "none" else f"{counts['correct']}/{counts['scored']} correct"},
+               "answers": {**counts, "text": "Not checked" if check == "none" else f"{counts['correct']}/{counts['scored']} correct"
+                           + (f" · {counts['not_scored']} not scored" if counts["not_scored"] else "")},
                **{key: _median([value[key] for value in values]) for key in
                   ("first_output_ms", "time_per_output_token_ms", "total_ms", "input_tokens")},
                "uncached_input_tokens": _median([value["uncached_input_tokens"] for value in values]) if reported else None,
@@ -387,7 +392,7 @@ def build_comparison(config: Any, records: list, *, judging: dict | None = None,
                 "question": name, "position": record.workload.get("compare_position"), "request_id": record.id,
                 "outcome": outcome, "error": error,
                 "resent_without_streaming": bool(record.workload.get("compare_resent")),
-                "reply_saved": settings.save_answers,
+                "reply_saved": settings.save_answers, "reply_received": bool(record.output or record.tool_calls),
                 "reply": record.output if settings.save_answers else None,
                 "tool_calls": record.tool_calls if settings.save_answers else [],
                 "answered_with_tool_call": values["tool_call"], "score": record.score,
@@ -475,14 +480,16 @@ def _reply_text(result: dict) -> str:
     if result["outcome"] == "budget_exhausted":
         return f"Error: {result['error']} · {REASONING_BUDGET}"
     if result["error"]:
-        received = result["reply"] or result["tool_calls"]
-        return f"Error: {result['error']}" + ("" if received else f" · {NOT_RECEIVED}")
+        if not result["reply_received"]:
+            return f"Error: {result['error']} · {NOT_RECEIVED}"
+        return f"Error: {result['error']}" + ("" if result["reply_saved"] else f" · {REPLY_NOT_SAVED}")
     if not result["reply_saved"]:
         return REPLY_NOT_SAVED
     if result["answered_with_tool_call"]:
         calls = ", ".join(f"{call.get('function', {}).get('name', '')}({call.get('function', {}).get('arguments', '')})"
                           for call in result["tool_calls"])
-        return f"Answered with a tool call: {calls}"
+        text = f"Answered with a tool call: {calls}"
+        return text + (" · Reply: " + json.dumps(result["reply"], ensure_ascii=False) if result["reply"] else "")
     return "Reply: " + json.dumps(result["reply"] or "", ensure_ascii=False)
 
 

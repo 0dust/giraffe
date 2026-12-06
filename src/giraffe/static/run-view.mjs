@@ -1891,12 +1891,12 @@ const COMPARE_NOT_RECEIVED=new Set(['cancelled','not_dispatched','intentional_st
 function compareResult(result) {
   if(!result)return '<p class="hint">Not sent in this round.</p>';
   // A request cut by Stop or a run limit (or any error without a reply) was never received: no "Empty reply".
-  const cancelled=COMPARE_NOT_RECEIVED.has(result.outcome),received=!result.error||Boolean(result.reply)||Boolean(result.tool_calls?.length);
+  const cancelled=COMPARE_NOT_RECEIVED.has(result.outcome),received=!result.error||Boolean(result.reply_received);
   const score=cancelled?comparePill('Cancelled','cancelled'):result.error?comparePill('Error','fail'):result.answered_with_tool_call?comparePill('Answered with a tool call','inconclusive'):result.score===true?comparePill('Correct','pass'):result.score===false?comparePill('Incorrect','fail'):comparePill('Unscored','skipped');
   const timings=[`first output ${compareMs(result.first_output_ms)}`,`per output token ${compareMs(result.time_per_output_token_ms)}`,`total ${compareMs(result.total_ms)}`];
   const counted=(label,value)=>`${label} ${compareTokens(value)}${value==null?'':' tokens'}`;
   const tokens=[counted('input',result.input_tokens),...(result.uncached_input_tokens!=null?[counted('uncached',result.uncached_input_tokens)]:[]),counted('output',result.output_tokens),...(result.reasoning_tokens!=null?[counted('reasoning',result.reasoning_tokens)]:[])];
-  const reply=result.outcome==='budget_exhausted'?`<span class="hint">${COMPARE_REASONING_BUDGET_TEXT}</span>`:!received?`<span class="hint">${COMPARE_NOT_RECEIVED_TEXT}</span>`:result.reply_saved?(result.reply?escape(result.reply):result.tool_calls?.length?escape(toolCallsText(result.tool_calls)):'<span class="hint">Empty reply</span>'):'<span class="hint">Reply not saved</span>';
+  const reply=result.outcome==='budget_exhausted'?`<span class="hint">${COMPARE_REASONING_BUDGET_TEXT}</span>`:!received?`<span class="hint">${COMPARE_NOT_RECEIVED_TEXT}</span>`:result.reply_saved?(result.tool_calls?.length||result.reply?escape([toolCallsText(result.tool_calls),result.reply].filter(Boolean).join('\n\n')):'<span class="hint">Empty reply</span>'):'<span class="hint">Reply not saved</span>';
   return `<div class="compare-result"><div class="statline">${score}${result.resent_without_streaming?'<small>Resent without streaming</small>':''}</div>${result.error?`<p class="${cancelled?'hint':'compare-error'}">${escape(result.error)}</p>`:''}${result.score_message&&!cancelled?`<p class="hint">${escape(result.score_message)}</p>`:''}${cancelled?'':`<p class="hint">${escape(timings.join(' · '))}</p><p class="hint">${escape(tokens.join(' · '))}</p>`}<div class="compare-reply">${reply}</div></div>`;
 }
 function compareRounds(section,row,reference) {
