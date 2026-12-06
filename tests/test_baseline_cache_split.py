@@ -1,0 +1,304 @@
+"""First-answer time is compared separately for cached and uncached prompts (#291)."""
+import pytest
+
+import giraffe.reporting as reporting
+from giraffe.models import CheckResult, RequestRecord
+from giraffe.multi_user_metrics import summarize
+from giraffe.reporting import _metric_values, compare_baseline, comparison_summary
+from tests.test_reporting import baseline_check, make_report
+from tests.test_ux_results import run_render_checks
+
+SPLIT = {"first_output_uncached_ms", "first_output_cached_ms"}
+
+
+def cache_report(run_id="current", *, uncached_ms=100, cached_ms=20, count=19, cached=14, unknown=0):
+    """`cached` requests reuse 80 of 100 prompt tokens; the next `unknown` report no usable evidence.
+
+    Below 20 samples there is no p95 row, so the pooled median is the only pooled first-answer verdict.
+    """
+    report = make_report(run_id, latency=400, count=count)
+    for index, record in enumerate(report.requests):
+        record.input_tokens = 100
+        if index < cached:
+            record.cached_prompt_tokens, record.first_output_ms = 80, cached_ms
+        else:
+            record.cached_prompt_tokens, record.first_output_ms = 0, uncached_ms
+            if index < cached + unknown:
+                # Alternate the two unusable forms: absent and larger than the prompt.
+                record.cached_prompt_tokens = None if index % 2 else 101
+    return report
+
+
+def rows(report, check="serving"):
+    return {row["metric"]: row for row in report.baseline["targets"][0]["comparisons"]
+            if row.get("check") == check}
+
+
+def test_uncached_regression_hidden_by_pooled_median_fails_the_baseline():
+    compared = compare_baseline(cache_report(uncached_ms=200), cache_report("baseline"))
+    serving = rows(compared)
+    assert serving["first_output_ms"]["status"] == "pass"
+    uncached, cached = serving["first_output_uncached_ms"], serving["first_output_cached_ms"]
+    assert (uncached["baseline"], uncached["current"], uncached["status"]) == (100, 200, "fail")
+    assert (cached["baseline"], cached["current"], cached["status"]) == (20, 20, "pass")
+    assert uncached["current_samples"] == 5 and cached["current_samples"] == 14
+    assert uncached["cache_unknown_samples"] == {"current": 0, "baseline": 0}
+    assert baseline_check(compared).status == compared.baseline["status"] == "fail"
+    assert compared.overall == "fail"
+
+
+def test_split_row_evidence_ids_are_exactly_its_cohort():
+    current = cache_report(uncached_ms=200)
+    serving = rows(compare_baseline(current, cache_report("baseline")))
+    assert serving["first_output_uncached_ms"]["evidence_ids"] == [r.id for r in current.requests[14:]]
+    assert serving["first_output_cached_ms"]["evidence_ids"] == [r.id for r in current.requests[:14]]
+    assert baseline_check(compare_baseline(current, cache_report("baseline"))).evidence_ids == [
+        r.id for r in current.requests[14:]]
+
+
+@pytest.mark.parametrize("evidence", [0, None], ids=["zero", "absent"])
+def test_no_reported_cache_hit_adds_no_rows_and_keeps_the_verdict(evidence):
+    def plain(run_id):
+        report = make_report(run_id, latency=400, count=19)
+        for record in report.requests:
+            record.input_tokens = 100
+        return report
+
+    def without_hits(run_id):
+        report = plain(run_id)
+        for record in report.requests:
+            record.cached_prompt_tokens = evidence
+        return report
+
+    compared = compare_baseline(without_hits("current"), without_hits("baseline"))
+    reference = compare_baseline(plain("current"), plain("baseline"))
+    target = compared.baseline["targets"][0]
+    assert not SPLIT & {row["metric"] for row in target["comparisons"]}
+    assert not any(w["code"] == "cache_evidence_missing" for row in target["comparisons"]
+                   for w in row.get("warnings", []))
+    assert target["comparisons"] == reference.baseline["targets"][0]["comparisons"]
+    assert baseline_check(compared).metrics == baseline_check(reference).metrics
+    assert baseline_check(compared).summary == baseline_check(reference).summary
+    assert comparison_summary(compared)["rows"] == comparison_summary(reference)["rows"]
+
+
+def test_too_few_cached_samples_is_inconclusive_without_a_not_comparable_count():
+    # Equal timings keep the pooled rows comparable while current reports only two cache hits.
+    compared = compare_baseline(cache_report(cached=2, cached_ms=100), cache_report("baseline", cached_ms=100))
+    serving = rows(compared)
+    cached = serving["first_output_cached_ms"]
+    assert cached["status"] == "inconclusive"
+    assert cached["reason"].startswith("Needs at least 5 measured samples")
+    assert serving["first_output_uncached_ms"]["status"] == "pass"
+    check = baseline_check(compared)
+    assert check.status == "pass"
+    assert check.metrics["excluded_metrics"] == 0
+    assert "not comparable" not in check.summary
+    reference = compare_baseline(make_report(latency=400, count=19), make_report("baseline", latency=400, count=19))
+    assert check.metrics["compared_metrics"] == baseline_check(reference).metrics["compared_metrics"]
+
+
+@pytest.mark.parametrize("unknown,uncached_ms,expected", [
+    (2, 100, "pass"),            # 5% unknown: no warning.
+    (8, 100, "inconclusive"),    # 20% unknown: a pass cannot be certified.
+    (8, 200, "fail"),            # 20% unknown: a measured regression stays.
+])
+def test_unknown_cache_evidence_is_counted_and_qualifies_split_rows(unknown, uncached_ms, expected):
+    compared = compare_baseline(cache_report(unknown=unknown, uncached_ms=uncached_ms, count=40, cached=24),
+                                cache_report("baseline", count=40, cached=24))
+    row = rows(compared)["first_output_uncached_ms"]
+    assert row["cache_unknown_samples"] == {"current": unknown, "baseline": 0}
+    assert row["current_samples"] == 16 - unknown
+    codes = [warning["code"] for warning in row["warnings"]]
+    assert ("cache_evidence_missing" in codes) is (unknown == 8)
+    assert row["status"] == expected
+
+
+def test_cached_cohort_with_different_requests_is_not_like_for_like():
+    current, old = (cache_report(run_id, count=20, cached_ms=100) for run_id in ("current", "baseline"))
+    # Both runs send ten of each fixture; the cache hits land on different fixtures.
+    for report, fixtures in ((current, "aaaaaaabbbbbbbaaabbb"), (old, "aaaaaaaaaabbbbbbbbbb")):
+        for record, fixture in zip(report.requests, fixtures):
+            record.fixture_id = fixture
+    serving = rows(compare_baseline(current, old))
+    assert serving["first_output_ms"]["status"] == "pass"
+    cached = serving["first_output_cached_ms"]
+    assert cached["status"] == "inconclusive"
+    assert "requested_work_changed" in [w["code"] for w in cached["warnings"]]
+
+
+def test_cached_cohort_with_different_uncached_input_is_not_like_for_like():
+    current = cache_report()
+    for record in current.requests[:14]:
+        record.cached_prompt_tokens = 20
+    serving = rows(compare_baseline(current, cache_report("baseline")))
+    cached = serving["first_output_cached_ms"]
+    assert cached["status"] == "inconclusive"
+    assert "input_work_changed" in [w["code"] for w in cached["warnings"]]
+    assert serving["first_output_uncached_ms"]["status"] == "pass"
+
+
+def test_split_rows_alone_never_cover_a_check(monkeypatch):
+    original = reporting._compare_metric
+
+    def only_split_assessed(name, *args, **kwargs):
+        row = original(name, *args, **kwargs)
+        if name not in SPLIT:
+            row.pop("worsening", None)
+            row["status"] = "inconclusive"
+        return row
+
+    def prefix_report(run_id):
+        report = cache_report(run_id)
+        report.manifest["config"]["checks"] = ["prefix"]
+        report.checks = [CheckResult(id="prefix", target="local", title="Prompt cache evidence",
+                                     status="pass", summary="Recorded", required=True)]
+        for record in report.requests:
+            record.check_ids = ["prefix"]
+        return report
+
+    monkeypatch.setattr(reporting, "_compare_metric", only_split_assessed)
+    compared = compare_baseline(prefix_report("current"), prefix_report("baseline"))
+    split = rows(compared, "prefix")
+    assert split["first_output_uncached_ms"]["status"] == split["first_output_cached_ms"]["status"] == "pass"
+    check = baseline_check(compared)
+    assert check.status == "inconclusive"
+    assert "prefix" in check.summary
+    assert check.metrics["compared_metrics"] == 0
+
+
+def arrival_points(*, current_first=2, missing=False):
+    from tests.test_load_test_baseline import arrival_report
+
+    report = arrival_report(count=12)
+    report.manifest["config"]["limits"]["min_samples"] = 5
+    for index, record in enumerate(report.requests):
+        record.cached_prompt_tokens = 32 if index % 2 else 0
+        # Dispatch clocks would pass; arrival clocks carry the slowdown.
+        record.arrival_first_output_ms = current_first
+    if missing:
+        report.requests[0].arrival_first_output_ms = None
+    return report
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("missing", [False, True])
+def test_arrival_load_points_split_on_arrival_clock_and_flag_only_missing_timing(missing):
+    current, old = arrival_points(current_first=6, missing=missing), arrival_points()
+    compared = compare_baseline(current, old)
+    split = [row for row in compared.baseline["targets"][0]["comparisons"]
+             if row["metric"] in SPLIT and row["check"] == "load"]
+    assert split and len(split) == 2 * len({row["scenario"] for row in split})
+    for row in split:
+        assert (row["baseline"], row["current"]) == (2, 6)
+        # Each split cohort is a part of the first answers, so completeness is judged on all of them.
+        flagged = "missing_timing" in [w["code"] for w in row["warnings"]]
+        assert flagged is (missing and row["scenario"] == current.requests[0].scenario + ".short_short")
+        assert row["status"] == ("inconclusive" if flagged else "fail")
+
+
+def test_metric_values_split_uses_arrival_clock_and_partitions_first_answers():
+    records = [RequestRecord(id=f"r{index}", target="local", fixture_id="f", scenario="s", check_ids=["load"],
+                             started_at="now", status="completed", valid=True, elapsed_ms=10, first_output_ms=2,
+                             arrival_elapsed_ms=30, arrival_first_output_ms=20 + index, input_tokens=10,
+                             cached_prompt_tokens=cached, load_point={"pattern": "poisson"})
+               for index, cached in enumerate((0, 5, None, 11, 0))]
+    timing = {}
+    values = _metric_values(records, timing_records=timing)
+    assert values["first_output_ms"] == [20, 21, 22, 23, 24]
+    assert values["first_output_uncached_ms"] == [20, 24]
+    assert values["first_output_cached_ms"] == [21]
+    assert [r.id for r in timing["first_output_uncached_ms"]] == ["r0", "r4"]
+    assert list(values).index("first_output_uncached_ms") == list(values).index("first_output_ms") + 1
+
+
+def scheduled_users(cached_count):
+    from tests.test_multi_user_reporting import user_report
+
+    report = user_report()
+    settings = report.manifest["config"]["multi_user"]
+    settings["scenarios"] = ["arrivals"]
+    source = report.observations["targets"]["local"]["multi_user"]
+    window = source["windows"][0]
+    window.update(scenario="arrivals", role="arrivals", offer_accounting={
+        "planned": len(report.requests), "offered": len(report.requests), "dispatched": len(report.requests)})
+    for request in report.requests:
+        request.workload.update(scenario="arrivals", role="arrivals", population=window["population"])
+        index = int(request.id.rsplit("-", 1)[1])
+        request.cached_prompt_tokens = 100 if index < cached_count else 0
+    source["settings"] = settings
+    summary = summarize(source, report.requests)
+    report.checks[0].metrics["multi_user"] = summary
+    report.checks[0].status = report.overall = summary["status"]
+    return report
+
+
+def test_scheduled_users_compare_uncached_first_answers_when_cache_share_changes():
+    compared = compare_baseline(scheduled_users(3), scheduled_users(1))
+    by_user = {}
+    for row in compared.baseline["targets"][0]["comparisons"]:
+        if row["check"] == "multi_user" and row["metric"] in {"first_output_ms", "first_output_uncached_ms"}:
+            by_user.setdefault(row["user_id"], {})[row["metric"]] = row
+    assert by_user
+    for user in by_user.values():
+        assert user["first_output_ms"]["status"] == "inconclusive"
+        assert "input_work_changed" in [w["code"] for w in user["first_output_ms"]["warnings"]]
+        assert user["first_output_uncached_ms"]["status"] == "pass"
+        assert "input_work_changed" not in [w["code"] for w in user["first_output_uncached_ms"]["warnings"]]
+
+
+def test_headline_keeps_pooled_rows_unless_a_split_row_fails():
+    passing = compare_baseline(cache_report(cached=2, cached_ms=100), cache_report("baseline", cached_ms=100))
+    stripped = passing.model_copy(deep=True)
+    for target in stripped.baseline["targets"]:
+        target["comparisons"] = [row for row in target["comparisons"] if row["metric"] not in SPLIT]
+    assert any(row["metric"] in SPLIT and row["status"] != "fail"
+               for row in passing.baseline["targets"][0]["comparisons"])
+    assert comparison_summary(passing)["rows"] == comparison_summary(stripped)["rows"]
+
+    failing = comparison_summary(compare_baseline(cache_report(uncached_ms=200), cache_report("baseline")))
+    first = failing["rows"][0]
+    assert first["metric"] == "first_output_uncached_ms"
+    assert first["label"] == "First useful output · uncached prompt · median"
+    assert first["verdict"] == "Regression detected"
+
+
+def test_summary_labels_and_unknown_cache_counts():
+    compared = compare_baseline(cache_report(unknown=3), cache_report("baseline"))
+    projected = []
+    for metric in SPLIT:
+        row = next(row for row in compared.baseline["targets"][0]["comparisons"] if row["metric"] == metric)
+        target = {**compared.baseline["targets"][0], "comparisons": [row], "observed_outputs": []}
+        only = compared.model_copy(deep=True)
+        only.baseline["targets"] = [target]
+        projected.append(comparison_summary(only)["rows"][0])
+    by_metric = {row["metric"]: row for row in projected}
+    assert by_metric["first_output_cached_ms"]["label"] == "First useful output · cached prompt · median"
+    assert by_metric["first_output_uncached_ms"]["label"] == "First useful output · uncached prompt · median"
+    assert by_metric["first_output_uncached_ms"]["samples"] == "Baseline n=5 · Current n=2 · 3 unknown cache"
+    assert all(row["evidence_section"] == "timing" for row in projected)
+
+
+def test_performance_view_lists_split_timing_rows():
+    from tests.test_performance import summary
+
+    compared = compare_baseline(cache_report(uncached_ms=200), cache_report("baseline"))
+    timing = summary(compared)["metrics"]["baseline_timing"]
+    assert any(row["metric"] == "first_output_uncached_ms" and row["status"] == "fail" for row in timing["value"])
+    assert any(row["metric"] == "first_output_cached_ms" for row in timing["value"])
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_browser_comparison_labels_and_unknown_cache_counts():
+    run_render_checks(r"""
+for(const [metric,label] of [['first_output_uncached_ms','First useful output · uncached prompt'],['first_output_cached_ms','First useful output · cached prompt']]){
+ const row={metric,aggregation:'median',status:'inconclusive',baseline:100,current:110,baseline_samples:40,current_samples:37,
+   cache_unknown_samples:{baseline:0,current:3},
+   warnings:[{code:'cache_evidence_missing',message:'3 current and 0 baseline first-answer samples lacked usable prompt-cache evidence.'}]};
+ const html=comparisonTable([row]);
+ assert(html.includes(`<h4>${label}</h4>`));
+ assert(html.includes('n=37 · 3 unknown cache'));
+ assert(html.includes('<small>n=40</small>'));
+ assert(html.includes('Some responses lack prompt-cache evidence.'));
+}
+""")
