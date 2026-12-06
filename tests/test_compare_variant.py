@@ -661,7 +661,8 @@ assert.deepEqual(Array.from(head[1].querySelectorAll('th'),th=>th.textContent.tr
 const variant=main.querySelector('tr[data-compare-question="refund.v2"]');
 assert.equal(variant.querySelectorAll('.compare-verdict-cell').length,3);
 assert.match(variant.textContent,/median difference/);
-assert.match(variant.textContent,/Cache use not reported|Cache reuse differed/);
+assert.doesNotMatch(variant.textContent,/Cache use not reported|Cache reuse differed/);  // said once, under the table
+assert.match(main.querySelector('.compare-variant').textContent,/Cache use not reported/);
 assert.match(main.querySelector('.compare-variant-heading').getAttribute('class'),/blocked/);
 assert.doesNotMatch(html,/data-action="rerun"/);
 state.detail={id:'r2',state:'error',kind:'compare_variant',config:saved.manifest.config,error:'Runner failed'};renderDetail();
@@ -669,6 +670,32 @@ const page=document.querySelector('#main').innerHTML;
 assert.doesNotMatch(page,/data-action="rerun"/);
 assert.match(page,/Compare variant · Run/);
 assert.match(page,/0 of 3 rounds completed/);
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_cache_line_sits_under_uncached_input_tokens():
+    from tests.test_ux_results import run_render_checks
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    records = [record(name, number, position, score=True, elapsed_ms=10.0, input_tokens=50,
+                      cached_prompt_tokens=40 if name == "refund" or number == 1 else 0)
+               for number in (1, 2, 3) for position, name in enumerate(("refund", "refund.v2"))]
+    saved = json.loads(compare_report().model_copy(update={
+        "requests": records, "observations": {"compare_variant": cv.build_comparison(config, records)}}).model_dump_json())
+    run_render_checks("const saved=" + json.dumps(saved) + r""";
+state.detail={id:'r1',state:'completed',kind:'compare_variant',report:saved};renderDetail();
+const main=document.querySelector('#main');
+const heads=Array.from(main.querySelectorAll('.compare-table thead tr:first-child th'),th=>th.textContent.trim());
+const uncached=heads.findIndex(text=>text.startsWith('Uncached input tokens'));
+assert.ok(uncached>0);
+const variant=main.querySelector('tr[data-compare-question="refund.v2"]');
+const cells=Array.from(variant.querySelectorAll('td'));
+const note=variant.querySelector('.compare-cache-note');
+assert.equal(note.textContent,'Cache reuse differed in 2 of 3 rounds');
+assert.equal(cells.findIndex(cell=>cell.querySelector('.compare-cache-note')),uncached+1);  // after the row th; Verdicts spans three cells
+assert.doesNotMatch(Array.from(variant.querySelectorAll('.compare-verdict-cell'),cell=>cell.textContent).join(' '),/Cache/);
+assert.equal(main.querySelector('tr[data-compare-question="refund"] .compare-cache-note'),null);
 """, dom=True)
 
 

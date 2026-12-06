@@ -1911,6 +1911,7 @@ main > #report-results { padding-top:20px; }
 .compare-table tbody th .text-button { min-height: 0; text-align: left; }
 .compare-table .compare-change { display: block; margin-top: 2px; color: var(--text-3); font-size: 12px; font-weight: 400; }
 .compare-table td.compare-answers { min-width: 72px; }
+.compare-table .compare-cache-note { display: block; margin-top: 4px; max-width: 120px; color: var(--text-2); font: 12px/1.35 var(--font); white-space: normal; }
 .compare-table td.mono { font-family: var(--mono); font-size: 12.5px; white-space: nowrap; }
 .compare-row { cursor: pointer; }
 .compare-row:hover { background: var(--surface-2); }
