@@ -2336,11 +2336,15 @@ def _result_text(run, target, points, status, settings):
     if len(groups) == 1 and groups[0]["code"] == "internal_error":
         text = f"{head}: {groups[0]['cause']}"
         return text, text, None
-    # A queueing server explains timing and delivery shortfalls, so it leads when present.
-    leading = next((g for g in groups if g["detail"] in SERVER_LIMITED),
-                   max(groups, key=lambda g: len(g["members"])))
+    # A queueing server leads only for conditions it left unfinished; a condition that failed a
+    # criterion (correctness, errors) is led by that criterion, and the queueing stays a detail.
+    def _explained(group):
+        return [p for p in group["members"] if group["code"] != "load_not_delivered"
+                or _point_code(p) == "load_not_delivered"]
+    leading = next((g for g in groups if g["detail"] in SERVER_LIMITED and _explained(g)),
+                   max(groups, key=lambda g: len(_explained(g))))
     finding = (f"{head}: {leading['cause']}." if len(groups) == 1
-               else f"{head}; leading cause ({len(leading['members'])} of {len(failing)}): {leading['cause']}.")
+               else f"{head}; leading cause ({len(_explained(leading))} of {len(failing)}): {leading['cause']}.")
     remedy = leading["remedy"] or next((g["remedy"] for g in groups if g["remedy"]), None)
     measure_only = settings.pass_criteria.max_first_answer_ms is None and settings.pass_criteria.max_completion_ms is None
     unscored = any(group.get("unscored", 0) for p in points for group in p.get("groups", []))

@@ -258,7 +258,7 @@ def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
     run, config, points = _mixed_points()
     summary, finding, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert summary == (
-        "3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): the endpoint did not "
+        "3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (1 of 3): the endpoint did not "
         "run requests in parallel, so 4 concurrent was never reached (Giraffe cannot tell whether a gateway or the "
         "server limits it). Raise the parallel request limit of the server (or of each replica behind a gateway) "
         "to at least 4, then rerun.")
@@ -282,6 +282,17 @@ def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
         "Short input / short output · 4 concurrent", "Short input / long output · 4 concurrent",
         "Long input / short output · 2 req/s · Constant"}
     assert lines[-1].startswith("Other next steps: Reduce the offered load") and "correct the answers" in lines[-1]
+
+
+def test_failed_criterion_leads_over_queueing_it_did_not_cause():
+    run, config, points = _mixed_points()
+    for point in points:
+        if not point["id"].endswith("short_long_concurrent_c4"):
+            point.update(status="pass", reason_code="criteria_met")
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert summary == ("1 of 12 load conditions fail; leading cause (1 of 1): answer correctness below the "
+                       "requirement. Correct the answers or scoring configuration recorded in the affected conditions.")
+    assert "did not run requests in parallel" in detail.split("\n", 2)[2]
 
 
 def test_visible_card_text_is_the_two_sentence_verdict():
