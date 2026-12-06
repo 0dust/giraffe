@@ -347,8 +347,8 @@ export const activeState = (run) => run && RUN_IN_PROGRESS_STATES.includes(run.s
 // Every measurement state (giraffe.states.METRIC_STATES) has its own label.
 export const metricStateLabels = {measured:'Measured',estimated:'Estimated',not_measured:'Not measured',not_collected:'Not collected',not_applicable:'Not applicable',insufficient_evidence:'Insufficient evidence',not_supported:'Not supported',not_observed:'Not observed',no_baseline:'No baseline'};
 const metricStateLabel = state => metricStateLabels[state] || human(state);
-export const statusLabels = {not_applicable:'Not applicable',measured:'Measured',warmup:'Warmup',pass:'Passed',fail:'Failed',failed:'Failed',timeout:'Timed out',inconclusive:'Inconclusive',skipped:'Not run',idle:'Unused',blocked:'Blocked',suspended:'Suspended',no_recent_activity:'No recent activity',running:'Running',queued:'Queued',reserved:'Reserved',stopping:'Stopping',error:'Runner error',completed:'Finished',stopped:'Stopped',cancelled:'Cancelled',interrupted:'Interrupted'};
-export const statusIcons = {pass:'✓',fail:'×',failed:'×',timeout:'◷',inconclusive:'?',skipped:'–',idle:'○',blocked:'!',suspended:'Ⅱ',no_recent_activity:'◷',running:'·',queued:'○',reserved:'○',stopping:'·',error:'×',completed:'✓',stopped:'⊘',cancelled:'⊘',interrupted:'!'};
+export const statusLabels = {not_applicable:'Not applicable',measured:'Measured',warmup:'Warmup',pass:'Passed',fail:'Failed',failed:'Failed',timeout:'Timed out',inconclusive:'Inconclusive',skipped:'Not run',idle:'Unused',blocked:'Blocked',suspended:'Suspended',no_recent_activity:'No recent activity',running:'Running',queued:'Queued',reserved:'Reserved',stopping:'Stopping',error:'Runner error',completed:'Finished',stopped:'Stopped',cancelled:'Cancelled',interrupted:'Interrupted',compare_variant:'Compare variant'};
+export const statusIcons = {pass:'✓',fail:'×',failed:'×',timeout:'◷',inconclusive:'?',skipped:'–',idle:'○',blocked:'!',suspended:'Ⅱ',no_recent_activity:'◷',running:'·',queued:'○',reserved:'○',stopping:'·',error:'×',completed:'✓',stopped:'⊘',cancelled:'⊘',interrupted:'!',compare_variant:'⇄'};
 export function spotGlyph(points,status) {
   const vertices=points.split(' ').map(point=>point.split(',').map(Number)),x=vertices.reduce((sum,p)=>sum+p[0],0)/vertices.length,y=vertices.reduce((sum,p)=>sum+p[1],0)/vertices.length;
   return `<text class="spot-glyph" x="${x.toFixed(2)}" y="${y.toFixed(2)}" aria-hidden="true">${statusIcons[status] || '?'}</text>`;
@@ -623,7 +623,7 @@ export function createRunViewState() {
     // Report navigation is scoped to this visit. Polls never override an explicit tab choice.
     reportView:{id:null,tab:null,explicit:false,wasLive:false,terminalSwitch:false,performance:null,target:null,window:null,error:'',pending:false,sequence:0,lastFetch:0},announcedRuns:new Set(),
     performanceCharts:new Map(),performancePlotViews:new Map(),performanceChartWidths:new Map(),performanceResizeObserver:null,performancePlotScope:null,
-    pendingReportReveal:null,pendingComparisonFocus:null,requestEvidenceSequence:0,requestEvidenceFocus:null,requestEvidenceCache:new Map(),spotTipTarget:null,spotTipPosition:null};
+    pendingReportReveal:null,pendingComparisonFocus:null,requestEvidenceSequence:0,requestEvidenceFocus:null,requestEvidenceCache:new Map(),spotTipTarget:null,spotTipPosition:null,compareQuestion:null};
 }
 export const mosaicPageSize=240;
 // Coat geometry for recent request counts; pure, so a small shared memo is safe.
@@ -654,8 +654,13 @@ export function runOutcome(run) {
   if(activity)return activity;
   // Legacy saved runs can still have cancelled or failed lifecycle states.
   if(run.state==='cancelled'||run.state===RUN.COMPLETED&&(run.abort_reason||run.report?.abort_reason||run.summary?.abort_reason))return 'stopped';
-  return activeState(run)||[RUN.ERROR,'failed','cancelled',RUN.INTERRUPTED].includes(run.state)?run.state:run.overall || run.state;
+  const outcome=activeState(run)||[RUN.ERROR,'failed','cancelled',RUN.INTERRUPTED].includes(run.state)?run.state:run.overall || run.state;
+  // A Compare variant run has no pass/fail result: it is labelled by its kind instead.
+  return run.kind===COMPARE_VARIANT&&outcome==='skipped'?COMPARE_VARIANT:outcome;
 }
+export const COMPARE_VARIANT='compare_variant';
+export const CACHE_NOT_REPORTED='Cache use not reported';
+export const isCompareVariantRun=run=>run?.kind===COMPARE_VARIANT;
 export const answerChecks={judge:'AI evaluator',exact:'Exact match',contains:'Contains text',json:'JSON check',none:'No answer check'};
 
 export function liveNodeKey(node) {
@@ -1818,8 +1823,96 @@ function renderAnsweredBy(report,target) {
   const value=parts.length?`${parts.map((part,index)=>`<span class="mono">${index?'· ':''}${escape(part)}</span>`).join(' ')}${row.other_replicas?` <span class="hint">· other replicas ${escape(row.other_replicas)}</span>`:''}`:'<span class="hint">Not reported by the server</span>';
   return `<p class="deployment-answered-by"><strong>Answered by</strong> ${value}</p>`;
 }
+// Compare variant: one row per question (reference first), verdicts vs the reference and a side-by-side detail.
+function compareSection(report,detail=source.detail){return report?.observations?.compare_variant || detail?.live_comparison || null;}
+function isCompareRun(report,detail=source.detail){return detail?.kind===COMPARE_VARIANT||Boolean(reportConfig(report).compare_variant)||Boolean(compareSection(report,detail));}
+function compareHeading(report,detail=source.detail) {
+  const section=compareSection(report,detail);if(section)return {title:section.title,rounds:section.rounds_text};
+  const settings=reportConfig(report).compare_variant || {},target=(reportConfig(report).targets || [])[0]?.name || '';
+  const variants=(settings.questions || []).length,rounds=settings.rounds ?? 0;
+  const done=[...(detail?.events || [])].reverse().find(event=>event.event==='compare_variant_round')?.rounds_completed ?? 0;
+  return {title:`Compare variant: ${settings.reference || ''} vs ${variants} ${variants===1?'variant':'variants'}${target?` · ${target}`:''} · ${rounds} rounds`,rounds:`${done} of ${rounds} rounds completed`};
+}
+const compareMs=value=>value==null?'Not measured':ms(value);
+const compareTokens=value=>value==null?'Not measured':number(value);
+const compareSigned=value=>value==null?'—':`${value>0?'+':value<0?'−':''}${number(Math.abs(value),1)} ms`;
+const comparePill=(text,status)=>`<span class="status ${escape(status)} compare-verdict">${escape(text)}</span>`;
+const timingStatus={Faster:'pass',Slower:'fail',Inconclusive:'inconclusive'};
+const answerStatus={'More correct answers':'pass','Fewer correct answers':'fail',Same:'skipped','Different answer checks':'inconclusive','Not checked':'skipped',Unknown:'inconclusive'};
+function compareTimingVerdict(label,verdict) {
+  if(!verdict)return '';
+  const text=`${verdict.verdict}${verdict.reason?` (${verdict.reason})`:''}`;
+  return `<li><span class="compare-verdict-label">${escape(label)}</span>${comparePill(text,timingStatus[verdict.verdict] || 'inconclusive')}<small>${escape(verdict.won)} · median difference ${escape(compareSigned(verdict.median_difference_ms))}</small></li>`;
+}
+function compareVerdicts(row) {
+  if(row.reference)return '<span class="compare-reference-tag">Reference</span>';
+  const v=row.verdicts;if(!v)return '—';
+  return `<ul class="compare-verdicts">${compareTimingVerdict('Time to first output',v.first_output)}${compareTimingVerdict('Time per output token',v.time_per_output_token)}${v.answers?`<li><span class="compare-verdict-label">Answers</span>${comparePill(v.answers.text || v.answers.verdict,answerStatus[v.answers.verdict] || 'inconclusive')}</li>`:''}${v.cache?`<li><span class="compare-verdict-label">Cache</span><small>${escape(v.cache.text)}</small></li>`:''}</ul>`;
+}
+function compareChanges(row) {
+  if(row.reference)return 'Reference';
+  if(!row.changes)return '—';
+  if(row.changes.identical)return 'No changes';
+  return (row.changes.summary || []).join(', ') || 'Changed';
+}
+function compareSelected(section) {
+  const rows=section.rows || [],chosen=viewState.compareQuestion?.id===source.detail?.id?viewState.compareQuestion.question:null;
+  return rows.find(row=>row.question===chosen) || rows.find(row=>!row.reference) || rows[0] || null;
+}
+function compareCases(report) {return new Map((reportConfig(report).request_pack?.cases || []).map(item=>[item.fixture_id,item]));}
+function compareMessageText(message) {
+  const calls=(message?.tool_calls || []).map(call=>`${call?.function?.name || 'unnamed tool'} (${call?.id || 'no call ID'}) · ${call?.function?.arguments ?? ''}`);
+  return [typeof message?.content==='string'?message.content:'',...calls].filter(Boolean).join('\n\n');
+}
+function compareStackRowText(row,message) {
+  const content=typeof message?.content==='string'?Array.from(message.content).length:null;
+  const parts=[`[${row.index}] ${row.label}`,`${number(row.chars)} chars`];
+  if(row.tool_names?.length)parts.push(row.tool_names.map(name=>name || 'unnamed tool').join(', '));
+  if(row.role==='tool')parts.push(`answers ${row.answers_call || 'no call'}${row.answers_tool?` (${row.answers_tool})`:''}`);
+  const opening=String(row.opening || '').replace(/\s*[\r\n]+\s*/g,' ');
+  if(opening)parts.push(`"${opening}${content==null||content>Array.from(row.opening).length?'…':''}"`);
+  return parts.join(' · ');
+}
+function compareStack(row,item,{changes=null,removed=[],other=''}={}) {
+  const stack=row.stack || {messages:[],tools:{count:0}};
+  const marker=index=>{const change=changes?.[index];if(change==='edited')return 'Edited';if(change==='added')return 'Added';if(removed.includes(index))return `Not in ${other}`;return '';};
+  return `<div class="compare-stack paste-stack">${stack.messages.map(message=>{const mark=marker(message.index);return `<details class="stack-message${mark?' message-changed':''}" data-live-key="stack-${escape(row.question)}-${message.index}"><summary class="stack-row">${mark?`<span class="message-change-marker">${escape(mark)}</span> `:''}${escape(compareStackRowText(message,item?.messages?.[message.index]))}</summary><pre class="stack-message-body">${item?.messages?.[message.index]?escape(compareMessageText(item.messages[message.index])):'Full message not saved in this report.'}</pre></details>`;}).join('')}${stack.tools?.count?`<p class="hint">${escape(`Tools · ${number(stack.tools.count)} ${stack.tools.count===1?'tool':'tools'} · ${number(stack.tools.chars)} chars${stack.tools.names?.length?' · '+stack.tools.names.join(', '):''}`)}</p>`:''}</div>`;
+}
+function compareResult(result) {
+  if(!result)return '<p class="hint">Not sent in this round.</p>';
+  const score=result.error?comparePill('Error','fail'):result.answered_with_tool_call?comparePill('Answered with a tool call','inconclusive'):result.score===true?comparePill('Correct','pass'):result.score===false?comparePill('Incorrect','fail'):comparePill('Unscored','skipped');
+  const timings=[`first output ${compareMs(result.first_output_ms)}`,`per output token ${compareMs(result.time_per_output_token_ms)}`,`total ${compareMs(result.total_ms)}`];
+  const tokens=[`input ${compareTokens(result.input_tokens)}`,...(result.uncached_input_tokens!=null?[`uncached ${number(result.uncached_input_tokens)}`]:[]),`output ${compareTokens(result.output_tokens)}`,...(result.reasoning_tokens!=null?[`reasoning ${number(result.reasoning_tokens)}`]:[])];
+  const reply=result.reply_saved?(result.reply?escape(result.reply):result.tool_calls?.length?escape(toolCallsText(result.tool_calls)):'<span class="hint">Empty reply</span>'):'<span class="hint">Reply not saved</span>';
+  return `<div class="compare-result"><div class="statline">${score}${result.answered_with_tool_call&&result.score!=null?`<small>${escape(TOOL_CALL_REPLY)}</small>`:''}</div>${result.error?`<p class="compare-error">${escape(result.error)}</p>`:''}${result.score_message?`<p class="hint">${escape(result.score_message)}</p>`:''}<p class="hint">${escape(timings.join(' · '))}</p><p class="hint">${escape(tokens.join(' · '))} tokens</p><div class="compare-reply">${reply}</div></div>`;
+}
+function compareRounds(section,row,reference) {
+  if(!Array.isArray(section.rounds))return `<p class="hint">${activeState(source.detail)?'Replies for each round appear when the run finishes.':'Round details were not saved in this report.'}</p>`;
+  if(!section.rounds.length)return '<p class="hint">No rounds were sent.</p>';
+  const same=row.question===reference.question;
+  return `<div class="compare-rounds">${section.rounds.map(round=>{const find=id=>(round.results || []).find(result=>result.question===id);return `<article class="compare-round${round.complete?'':' incomplete'}" data-live-key="round-${round.round}"><h4>Round ${number(round.round)}${round.complete?'':' · incomplete, left out of verdicts'}</h4><div class="compare-pair${same?' single':''}"><div><p class="compare-side">${escape(reference.question)} · reference</p>${compareResult(find(reference.question))}</div>${same?'':`<div><p class="compare-side">${escape(row.question)}</p>${compareResult(find(row.question))}</div>`}</div></article>`;}).join('')}</div>`;
+}
+function renderCompareDetail(section,report) {
+  const row=compareSelected(section),reference=(section.rows || []).find(item=>item.reference);
+  if(!row||!reference)return '';
+  const cases=compareCases(report),same=row.question===reference.question;
+  return `<section class="compare-detail" id="compare-detail" aria-label="${escape(same?reference.question:`${row.question} vs ${reference.question}`)}" tabindex="-1"><h3>${same?`${escape(reference.question)} · reference`:`${escape(row.question)} vs ${escape(reference.question)}`}</h3><div class="compare-pair${same?' single':''}"><div><p class="compare-side">${escape(reference.question)} · reference</p>${compareStack(reference,cases.get(reference.question),same?{}:{removed:row.changes?.removed || [],other:row.question})}</div>${same?'':`<div><p class="compare-side">${escape(row.question)}</p>${compareStack(row,cases.get(row.question),{changes:row.changes?.messages})}</div>`}</div><h3>Rounds</h3>${compareRounds(section,row,reference)}</section>`;
+}
+function renderCompareVariant(report,detail=source.detail,{framed=true}={}) {
+  const frame=framed?'panel compare-variant':'compare-variant compare-inline',heading=framed?'section-heading':'viz-heading';
+  const section=compareSection(report,detail);
+  if(!section)return `<section class="${frame}" data-live-key="compare-variant"><div class="${heading}"><h2>Results</h2></div><p class="compare-empty hint">Results appear after the first round finishes.</p></section>`;
+  const rows=section.rows || [],selected=compareSelected(section),defs=section.definitions || {};
+  const reasoning=rows.some(row=>row.reasoning_tokens!=null),cache=Boolean(section.cache_reported);
+  const head=(label,key,help)=>`<th scope="col"><span class="compare-th">${escape(label)}${help?infoHelp(`compare_${key}`,label,help):''}</span></th>`;
+  const verdictHelp=[defs.verdicts,`Minimum rounds for a verdict here: ${number(section.minimum_rounds)}; fewer counted rounds stay Inconclusive.`,defs.rounds].filter(Boolean).join(' ');
+  const table=`<div class="metric-table compare-table"><table><thead><tr>${head('Question','question')}${head('Change','change')}${head('Answers','answers')}${head('Time to first output','first_output',defs.first_output_ms)}${head('Time per output token','per_token',defs.time_per_output_token_ms)}${head('Total time','total',defs.total_ms)}${head('Input tokens','input')}${cache?head('Uncached input tokens','uncached',defs.uncached_input_tokens):''}${reasoning?head('Reasoning tokens','reasoning'):''}${head('Verdicts vs reference','verdicts',verdictHelp)}</tr></thead><tbody>${rows.map(row=>`<tr class="compare-row${row.reference?' is-reference':''}${row===selected?' is-selected':''}" data-compare-question="${escape(row.question)}" data-live-key="row-${escape(row.question)}"><th scope="row"><button type="button" class="text-button" data-compare-question="${escape(row.question)}" aria-pressed="${row===selected}" aria-controls="compare-detail">${escape(row.question)}</button></th><td>${escape(compareChanges(row))}</td><td>${escape(row.answers?.text || '—')}</td><td class="mono">${escape(compareMs(row.first_output_ms))}</td><td class="mono">${escape(compareMs(row.time_per_output_token_ms))}</td><td class="mono">${escape(compareMs(row.total_ms))}</td><td class="mono">${escape(compareTokens(row.input_tokens))}</td>${cache?`<td class="mono">${escape(compareTokens(row.uncached_input_tokens))}</td>`:''}${reasoning?`<td class="mono">${escape(compareTokens(row.reasoning_tokens))}</td>`:''}<td>${compareVerdicts(row)}</td></tr>`).join('')}</tbody></table></div>`;
+  const notes=[cache?'':`<p class="hint">${escape(CACHE_NOT_REPORTED)}${infoHelp('compare_cache','Prompt cache',defs.cache || '')}</p>`,section.save_answers===false?'<p class="hint">Answers were not saved for this comparison.</p>':'',section.judge_requests?`<p class="hint">AI evaluation requests: ${number(section.judge_requests.completed)} of ${number(section.judge_requests.planned)}${section.judge_requests.errors?` · ${number(section.judge_requests.errors)} errors`:''}</p>`:''].join('');
+  return `<section class="${frame}" id="compare-variant" data-live-key="compare-variant"><div class="${heading}"><h2>Results</h2><span class="hint">Medians of completed rounds</span></div><div class="compare-body">${notes}${table}${renderCompareDetail(section,report)}</div></section>`;
+}
 function renderReport() {
   const d=source.detail,report=d.report;
+  if(isCompareRun(report,d)){renderCompareReport();return;}
   const config=reportConfig(report),checks=report.checks.filter(c=>c.id!=='baseline');
   const required=checks.filter(c=>c.required);
   const memoryInterrupted=report.observations?.resources?.memory_interrupted_checks || [];
@@ -1841,6 +1934,23 @@ function renderReport() {
   <section id="results-requests" class="report-result-section">${renderAllRequests(orderedRequests(report))}</section><section id="results-resources" class="report-result-section">${renderDiagnostics(report,d)}</section></section>
   <div class="actions" style="margin-top:24px">${keepButton()}${downloadLink('html','Download HTML report','button small')}${downloadLink('json','Download JSON','button small')}${savedBaseline?`<button class="button small" data-action="compare-run">Compare a new run with this baseline</button><button class="button small" data-action="baseline-dialog">Save again under another name</button>`:!completePass&&d.state===RUN.COMPLETED?'<button class="button small" data-action="baseline-dialog">Save as reference baseline</button>':''}</div>`);
   syncAllRequestsFilter();syncPerformanceSelection();syncComparisonFilters();refreshConditionDialog();loadFindingEvidence();
+}
+// Compare variant has no pass/fail verdict and is never a baseline: its page shows the comparison instead.
+function renderCompareReport() {
+  const d=source.detail,report=d.report,config=reportConfig(report),heading=compareHeading(report,d);
+  const blocked=report.checks.find(c=>c.status==='blocked'),failed=d.state===RUN.ERROR;
+  const entering=viewState.enteredRun!==d.id;viewState.enteredRun=d.id;
+  const stopped=userStopped(report)?'Stopped by you':report.abort_reason?`Run stopped: ${report.abort_reason}`:'';
+  env.patch($('#main'),`<div class="page-heading result-heading compare-variant-heading${failed?' error':blocked?' blocked':''}${entering?' is-entering':''}"><div><div class="eyebrow">Compare variant · Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(failed?'Run could not finish':heading.title)}</h1><p class="result-guidance">${escape([heading.rounds,stopped].filter(Boolean).join(' · '))}</p>${blocked?`<p class="hint">${escape(shortReason(blocked.summary).summary)}</p>`:''}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div></div>
+  ${d.error?notice(d.error,failed?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
+  ${renderReportToolbar({preparation:'workload'})}${renderPerformance()}
+  <section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${viewState.reportView.tab==='results'?'':'hidden'}>
+  <section id="results-checks" class="report-result-section"><section id="result-content">${renderCompareVariant(report,d,{framed:false})}</section></section>
+  <section id="results-configuration" class="report-result-section"><details id="report-config-reference" class="report-reference" ${viewState.tab==='config'?'open':''}><summary><h2>Run configuration</h2></summary>${renderConfig(report)}</details></section>
+  <details class="report-reference condition-reference"><summary>Test conditions</summary>${renderTests(report.requests,{report})}</details>
+  <section id="results-requests" class="report-result-section">${renderAllRequests(orderedRequests(report))}</section><section id="results-resources" class="report-result-section">${renderDiagnostics(report,d)}</section></section>
+  <div class="actions" style="margin-top:24px">${keepButton()}${downloadLink('html','Download HTML report','button small')}${downloadLink('json','Download JSON','button small')}</div>`);
+  syncAllRequestsFilter();syncPerformanceSelection();refreshConditionDialog();
 }
 function renderChecks(report) {
   const checks=report.checks.filter(c=>c.id!=='baseline'),unselected=checks.filter(c=>unselectedCheck(c,report));
@@ -2029,6 +2139,9 @@ function handleReportSelectionClick(event) {
     const detail=$('.check-detail'),top=detail?.getBoundingClientRect?.().top;
     if(Number.isFinite(top)&&(top<64||top>env.window.innerHeight*.6))env.window.scrollTo?.({top:env.window.scrollY+top-76,behavior:'smooth'});
     const heading=$('.check-detail h2');heading?.setAttribute('tabindex','-1');heading?.focus({preventScroll:true});return true;}
+  const compare=event.target.closest('[data-compare-question]');if(compare&&!event.target.closest('.field-info, .field-help, a, details')){
+    viewState.compareQuestion={id:source.detail.id,question:compare.dataset.compareQuestion};env.rerender();
+    $('#compare-detail')?.scrollIntoView?.({block:'nearest',behavior:'smooth'});return true;}
   const request=event.target.closest('[data-request]');if(request){openRequest(request.dataset.request);return true;}
   return false;
 }
@@ -2164,5 +2277,5 @@ function handleDialogCancel(event) {
   if(event.target.id==='request-dialog'){event.preventDefault();closeRequestEvidence();return true;}
   return false;
 }
-return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
+return {isCompareRun,compareHeading,renderCompareVariant,displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
 }

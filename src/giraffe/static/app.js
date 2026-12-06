@@ -1,5 +1,5 @@
 import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, messagesFromValues, toolsFromValues, stackDetails, stackRowText, stackToolsText, messageType, messageExcerpt, questionChars, usesTools, MESSAGE_TYPE_LABELS, EDITOR_ORIGIN, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
-import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
+import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, isCompareVariantRun, COMPARE_VARIANT, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
 
 
 // A live run never moves backwards: stopping does not return to running/queued, and a terminal run does not become active again.
@@ -51,7 +51,7 @@ const runViewData={
 const runViewActions={saveBaseline:()=>openBaselineDialog(),runAgain:options=>rerun(options),compareWithBaseline:()=>openComparisonDialog(),keepRun:()=>toggleKept(),chooseNextChecks:()=>rerun({step:2}),download:kind=>({href:`${runPath(state.detail.id)}/${{config:'config.json',reproduction:'reproduction.json'}[kind]||`report.${kind}`}`})};
 const runViewState=createRunViewState();
 const runView=createRunView({source:runViewSource,view:runViewState,env:runViewEnv,data:runViewData,actions:runViewActions});
-const {badge,requestStatus,conditionInfo,testLabel,scenarioLabel,requestIdentityContent,renderRequestContext,renderPhases,renderLoadTestResults,reportConfig,userStopped,bestKnownCounts,renderRequestCounts,renderAllRequests,renderTests,refreshConditionDialog,closeConditionDialog,handleConditionClick,syncAllRequestsFilter,focusMosaicStart,keepButton,renderGuidance,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,chooseReportTab,syncPerformanceSelection,renderReportToolbar,hidePerformanceTooltip,handlePerformanceClick,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,renderReport,renderChecks,liveStopReasons,conditionEvidenceIdentityText,closeRequestEvidence,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel}=runView;
+const {isCompareRun,compareHeading,renderCompareVariant,badge,requestStatus,conditionInfo,testLabel,scenarioLabel,requestIdentityContent,renderRequestContext,renderPhases,renderLoadTestResults,reportConfig,userStopped,bestKnownCounts,renderRequestCounts,renderAllRequests,renderTests,refreshConditionDialog,closeConditionDialog,handleConditionClick,syncAllRequestsFilter,focusMosaicStart,keepButton,renderGuidance,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,chooseReportTab,syncPerformanceSelection,renderReportToolbar,hidePerformanceTooltip,handlePerformanceClick,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,renderReport,renderChecks,liveStopReasons,conditionEvidenceIdentityText,closeRequestEvidence,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel}=runView;
 state.setupWorkspace=null;
 function resetJsonDraft(){state.jsonDraft=null;state.jsonBase=null;}
 const diskSize = (value) => {const size=Number(value || 0),units=['B','KiB','MiB','GiB','TiB'],i=size>0?Math.min(4,Math.floor(Math.log(size)/Math.log(1024))):0;return `${number(size/1024**i,i?1:0)} ${units[i]}`;};
@@ -132,7 +132,7 @@ let commandList=commandItems;
 function openCommands(shortcuts=false) {
   if(state.setupWorkspace)return;
   const dialog=$('#command-dialog');
-  const recent=shortcuts?[]:state.runs.slice(0,5).map(run=>({label:(run.targets || []).map(t=>t.model).filter(Boolean).join(', ') || 'Unknown model',key:'',meta:relativeTime(run.started_at),icon:'go',group:'Recent runs',status:runOutcome(run),action:()=>{location.hash=linkRun(run.id);}}));
+  const recent=shortcuts?[]:state.runs.slice(0,5).map(run=>({label:(run.targets || []).map(t=>t.model).filter(Boolean).join(', ') || 'Unknown model',key:'',meta:`${isCompareVariantRun(run)?'Compare variant · ':''}${relativeTime(run.started_at)}`,icon:'go',group:'Recent runs',status:runOutcome(run),action:()=>{location.hash=linkRun(run.id);}}));
   commandList=shortcuts?commandItems.filter(item=>item.key):[...commandItems,...recent];
   const groups=[...new Set(commandList.map(item=>item.group))];
   dialog.innerHTML=`<div class="dialog-head command-head">${shortcuts?'<h2 id="command-title">Keyboard shortcuts</h2>':`<h2 id="command-title" class="sr-only">Go to…</h2><svg class="command-search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13 13 3.5 3.5"/></svg><label class="sr-only" for="command-search">Find a command</label><input id="command-search" placeholder="Type a command or search runs…" autocomplete="off">`}<button class="text-button" data-action="close-commands" aria-label="Close commands"><kbd>Esc</kbd></button></div><div class="command-list">${groups.map(group=>`<div class="command-group" role="group" aria-label="${escape(group)}"><p class="command-group-title">${escape(group)}</p>${commandList.map((item,i)=>item.group!==group?'':`<button class="command-item" data-command="${i}">${item.status?`<span class="command-glyph status-spot ${escape(item.status)}" aria-hidden="true"></span>`:`<span class="command-glyph" aria-hidden="true">${commandIcons[item.icon] || ''}</span>`}<span class="command-label">${escape(item.label)}</span>${item.meta?`<span class="command-meta">${escape(item.meta)}</span>`:''}${item.key?`<kbd>${escape(item.key)}</kbd>`:''}</button>`).join('')}</div>`).join('')}</div><p class="command-hint"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> select</span><span><kbd>Esc</kbd> close</span></p>`;
@@ -332,7 +332,8 @@ function mergeRunEvents(detail, delta) {
   for(const key of keys)if(Object.hasOwn(delta,key))detail[key]=delta[key];
   detail.activity=delta.activity ?? null;
   detail.seq=delta.seq;
-  detail.events=[...(detail.events || []),...events].slice(-100);
+  for(const event of events)if(event.comparison&&typeof event.comparison==='object')detail.live_comparison=event.comparison;
+  detail.events=[...(detail.events || []),...events.map(({comparison,...event})=>event)].slice(-100);
   const records=new Map((detail.live_requests || []).map(record=>[record.slot,record]));
   for(const record of delta.records || []){
     // Named completions without a budget slot are report evidence, not mosaic traffic.
@@ -364,7 +365,7 @@ function renderRailRuns() {
     const useDetail=detail&&(!activeState(detail)||(current===saved.id&&state.reportRouteActive&&detail.stoppable===false));
     const run=useDetail?{...saved,state:detail.state,activity:detail.activity,overall:detail.report?.overall || saved.overall}:saved;
     const model=(run.targets || []).map(t=>t.model).filter(Boolean).join(', ') || 'Unknown model',outcome=runOutcome(run);
-    return `<li data-live-key="${escape(run.id)}"><a href="${linkRun(run.id)}" class="${run.id===current?'current':''}" ${run.id===current?'aria-current="page"':''} title="${escape(model)} · ${escape(statusLabels[outcome] || outcome)}"><span class="status-spot ${escape(outcome)}" aria-hidden="true">${statusIcons[outcome] || '?'}</span><span class="rail-run-model">${escape(model)}<small>${escape(statusLabels[outcome] || outcome)} · ${escape(relativeTime(run.started_at))} · ${escape(run.started_at?new Date(run.started_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):run.id)}</small></span></a></li>`;
+    return `<li data-live-key="${escape(run.id)}"><a href="${linkRun(run.id)}" class="${run.id===current?'current':''}" ${run.id===current?'aria-current="page"':''} title="${escape(model)} · ${escape(statusLabels[outcome] || outcome)}"><span class="status-spot ${escape(outcome)}" aria-hidden="true">${statusIcons[outcome] || '?'}</span><span class="rail-run-model">${escape(model)}<small>${isCompareVariantRun(run)&&outcome!==COMPARE_VARIANT?'Compare variant · ':''}${escape(statusLabels[outcome] || outcome)} · ${escape(relativeTime(run.started_at))} · ${escape(run.started_at?new Date(run.started_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):run.id)}</small></span></a></li>`;
   }).join(''));
 }
 // Route changes glide in; re-renders within a view (polling, toggles) stay still.
@@ -619,14 +620,14 @@ function renderRuns() {
     return;
   }
   const runs=filteredRuns();
-  $('#main').innerHTML=`<div class="page-heading"><h1>Runs</h1><a class="button primary" href="#new">${icon('plus')} New run</a></div>${storageLine()}${cleanupResultNotice()}${renderOutcomeStrip()}<div class="history-chips" aria-label="Filter runs">${['all','pass','fail','inconclusive','blocked','skipped','active','stopped',RUN.INTERRUPTED,RUN.ERROR].filter(status=>status==='all'||status===state.filter||state.runs.some(r=>(activeState(r)?'active':runOutcome(r))===status)).map(status=>`<button class="filter-chip" data-run-filter="${status}" aria-pressed="${state.filter===status}">${status==='all'?'All runs':status==='active'?'Active':statusLabels[status]}</button>`).join('')}</div>
-  <div class="history-layout history-focused"><section class="panel"><div class="section-heading"><div class="history-tools"><label class="history-search"><span class="sr-only">Search runs</span><input id="run-search" type="search" placeholder="Search runs" value="${escape(state.historySearch)}" autocomplete="off"></label><div class="filter-group"><label class="sr-only" for="run-filter">Filter run status</label><select id="run-filter" aria-label="Filter run status"><option value="all">All outcomes</option><option value="fail">Failed</option><option value="pass">Passed</option><option value="inconclusive">Inconclusive</option><option value="blocked">Blocked</option><option value="skipped">Not run</option><option value="active">Active</option><option value="stopped">Stopped</option><option value="interrupted">Interrupted</option><option value="error">Runner error</option></select></div></div></div>
+  $('#main').innerHTML=`<div class="page-heading"><h1>Runs</h1><a class="button primary" href="#new">${icon('plus')} New run</a></div>${storageLine()}${cleanupResultNotice()}${renderOutcomeStrip()}<div class="history-chips" aria-label="Filter runs">${['all','pass','fail','inconclusive','blocked','skipped',COMPARE_VARIANT,'active','stopped',RUN.INTERRUPTED,RUN.ERROR].filter(status=>status==='all'||status===state.filter||state.runs.some(r=>(activeState(r)?'active':runOutcome(r))===status)).map(status=>`<button class="filter-chip" data-run-filter="${status}" aria-pressed="${state.filter===status}">${status==='all'?'All runs':status==='active'?'Active':statusLabels[status]}</button>`).join('')}</div>
+  <div class="history-layout history-focused"><section class="panel"><div class="section-heading"><div class="history-tools"><label class="history-search"><span class="sr-only">Search runs</span><input id="run-search" type="search" placeholder="Search runs" value="${escape(state.historySearch)}" autocomplete="off"></label><div class="filter-group"><label class="sr-only" for="run-filter">Filter run status</label><select id="run-filter" aria-label="Filter run status"><option value="all">All outcomes</option><option value="fail">Failed</option><option value="pass">Passed</option><option value="inconclusive">Inconclusive</option><option value="blocked">Blocked</option><option value="skipped">Not run</option><option value="compare_variant">Compare variant</option><option value="active">Active</option><option value="stopped">Stopped</option><option value="interrupted">Interrupted</option><option value="error">Runner error</option></select></div></div></div>
   ${runs.length?`<div class="history-table"><table aria-label="Saved endpoint runs"><thead><tr><th>Model</th><th>Outcome</th><th>Started</th><th><span class="sr-only">Open run</span></th></tr></thead><tbody>${runs.map(r=>{
     const targets=r.targets || [],model=targets.map(t=>t.model).filter(Boolean).join(', ') || 'Unknown model';
     const names=targets.map(t=>t.name).filter(name=>name&&name!=='local').join(', ');
     const started=`<time${r.started_at?` datetime="${escape(r.started_at)}"`:''}>${date(r.started_at)}</time>`;
     const hosts=[...new Set(targets.map(t=>{try{return new URL(t.url).host;}catch{return '';}}).filter(Boolean))].join(', ');
-    return `<tr class="history-row ${escape(runOutcome(r))}"><td class="history-identity"><span class="status-spot ${escape(runOutcome(r))}" aria-hidden="true"></span><span class="history-names"><a class="run-link" href="${linkRun(r.id)}"${names?` title="${escape(names)}"`:''}>${escape(model)}</a>${hosts?`<small class="history-host">${escape(hosts)}</small>`:''}<small class="history-mobile-date">${started}</small><small class="history-storage">${diskSize(r.bytes)} on disk${r.kept?' · <span class="kept-marker">Kept</span>':''}</small></span></td><td class="history-result">${badge(runOutcome(r),null,r)}</td><td class="history-date">${started}</td><td class="history-open"><a class="text-button history-run-action" href="${linkRun(r.id)}" aria-label="Open run for ${escape(model)}${r.started_at?` from ${escape(date(r.started_at))}`:''}">${icon('arrow')}</a></td></tr>`;}).join('')}</tbody></table></div>`:
+    return `<tr class="history-row ${escape(runOutcome(r))}"><td class="history-identity"><span class="status-spot ${escape(runOutcome(r))}" aria-hidden="true"></span><span class="history-names"><a class="run-link" href="${linkRun(r.id)}"${names?` title="${escape(names)}"`:''}>${escape(model)}</a>${hosts?`<small class="history-host">${escape(hosts)}</small>`:''}${isCompareVariantRun(r)&&runOutcome(r)!==COMPARE_VARIANT?'<small class="history-kind">Compare variant</small>':''}<small class="history-mobile-date">${started}</small><small class="history-storage">${diskSize(r.bytes)} on disk${r.kept?' · <span class="kept-marker">Kept</span>':''}</small></span></td><td class="history-result">${badge(runOutcome(r),null,r)}</td><td class="history-date">${started}</td><td class="history-open"><a class="text-button history-run-action" href="${linkRun(r.id)}" aria-label="Open run for ${escape(model)}${r.started_at?` from ${escape(date(r.started_at))}`:''}">${icon('arrow')}</a></td></tr>`;}).join('')}</tbody></table></div>`:
   `<div class="empty-state"><h2>No matching runs</h2><button class="button" data-action="clear-filter">Clear filters</button></div>`}</section></div>`;
   $('#run-filter').value=state.filter;
   if(focusId){const control=$('#'+focusId);control?.focus({preventScroll:true});if(selection&&selection[0]!=null)control?.setSelectionRange?.(...selection);}
@@ -2139,12 +2140,15 @@ function openQuestionImport(action='import-pack') {
   }catch(error){configError(error);}
 }
 function handleQuestionWorkspaceInput(event) {
+  if(event.target.closest?.('#compare-variant-choice')){compareChoiceChanged(event);return true;}
   if(event.target.closest?.('#dataset-example-form')){refreshExampleStack(event.target);scheduleVariantChanges();return false;}
   if(event.target.closest?.('#paste-request-form')){handlePasteInput(event.target);return true;}
   if(event.target.name!=='question_search')return false;
   questionManagerContext.search=event.target.value;updateQuestionManagerList();return true;
 }
 function handleQuestionWorkspaceChange(event) {
+  if(event.target.closest?.('#compare-variant-choice')){compareChoiceChanged(event);return true;}
+  if(event.target.name==='try_target'&&$('#compare-variant-choice'))syncCompareChoice();
   if(event.target.id==='request-pack-file'){const file=event.target.files[0];event.target.value='';importRequestPack(file);return true;}
   if(event.target.id==='paste-request-file'){const file=event.target.files[0];event.target.value='';readPasteFile(file);return true;}
   if(event.target.closest?.('#paste-request-form'))return true;
@@ -2588,9 +2592,85 @@ function openTryExample(index,targetName=null) {
   try{
     datasetEditingAllowed();captureFormDraft();rememberQuestionManagerContext();const item=datasetCases()[index];if(!item)return;
     state.datasetTry={fixture_id:item.fixture_id,revision:state.configRevision,route:state.routeVersion};
-    datasetDialog('Try one example',`<form id="dataset-try-form"><div class="dialog-body"><p><strong>${escape(item.fixture_id)}</strong></p><p class="hint">Sends this question once to the selected server, then checks the answer${item.scorer==='judge'?' with your configured AI evaluators':''}. No traffic stages or restart commands run.</p><div class="example-check">${selectField('try_target','Target',state.config.targets.map(target=>`<option value="${escape(target.name)}">${escape(target.name)} · ${escape(target.model || 'model needed')}</option>`).join(''))}</div><label class="trial-retention"><input name="save_try_output" type="checkbox" checked><span>Save this trial’s answer and judge reasons</span></label><p class="hint">Save the answer and evaluator reasons in this trial report so you can inspect them. If unchecked, only measurements and results are saved. This does not change what your main run saves.</p><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="close-dataset">Cancel</button><button type="submit" class="button primary" ${state.active?'disabled':''}>Send one request</button></div></form>`);
+    const family=questionFamily(datasetCases(),item.fixture_id),compare=family.members.length>=2?renderCompareChoice(item,family):'';
+    datasetDialog('Try one example',`<form id="dataset-try-form"><div class="dialog-body"><p><strong>${escape(item.fixture_id)}</strong></p><p class="hint">Sends this question once to the selected server, then checks the answer${item.scorer==='judge'?' with your configured AI evaluators':''}. No traffic stages or restart commands run.</p><div class="example-check">${selectField('try_target','Target',state.config.targets.map(target=>`<option value="${escape(target.name)}">${escape(target.name)} · ${escape(target.model || 'model needed')}</option>`).join(''))}</div><label class="trial-retention"><input name="save_try_output" type="checkbox" checked><span>Save this trial’s answer and judge reasons</span></label><p class="hint">Save the answer and evaluator reasons in this trial report so you can inspect them. If unchecked, only measurements and results are saved. This does not change what your main run saves.</p>${compare}<div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="close-dataset">Cancel</button><button type="submit" class="${compare?'button':'button primary'}" ${state.active?'disabled':''}>Send one request</button></div></form>`);
     if(targetName&&state.config.targets.some(target=>target.name===targetName))$('#dataset-try-form').elements.try_target.value=targetName;
+    if(compare){state.datasetTry.compare={sequence:0,preview:null,pending:false,error:'',reference:family.root};syncCompareChoice();}
   }catch(error){configError(error);}
+}
+// Compare variant (Try one on a question whose family has two or more questions).
+const COMPARE_MAX_QUESTIONS=10,COMPARE_ROUNDS={min:3,max:30,default:10};
+function questionFamily(cases,id) {
+  const byId=new Map(cases.map(item=>[item.fixture_id,item]));
+  const root=start=>{let current=start;const seen=new Set();while(!seen.has(current)&&byId.has(byId.get(current)?.parent)){seen.add(current);current=byId.get(current).parent;}return current;};
+  const top=root(id);
+  return {root:top,members:cases.map(item=>item.fixture_id).filter(other=>root(other)===top)};
+}
+// Smallest round count where a clean sweep passes the Bonferroni-corrected two-sided sign test.
+function compareMinimumRounds(variants){let n=1;while(2*0.5**n>0.05/Math.max(1,variants))n++;return n;}
+function renderCompareChoice(item,family) {
+  const help='Each round sends the reference and every chosen question once, in a newly shuffled order, one request at a time, with identical settings except what each question stores. Timing verdicts (time to first output, time per output token) compare the two questions round by round: a round counts when both values are measured, and equal values are neither a win nor a loss. "Faster" or "Slower" needs a two-sided sign test at 5%, divided by the number of questions compared (Bonferroni); otherwise, or with too few rounds, the verdict is "Inconclusive". Total time is shown without a verdict. Answers compare correct counts. Stopping keeps completed rounds.';
+  const others=family.members.filter(id=>id!==family.root),checked=new Set(item.fixture_id===family.root?others.slice(0,COMPARE_MAX_QUESTIONS):[item.fixture_id]);
+  return `<section id="compare-variant-choice" class="compare-variant-choice example-check" aria-labelledby="compare-variant-title"><div class="field-label"><h3 id="compare-variant-title">Compare variant</h3>${infoHelp('compare_variant','Compare variant',help)}</div>${selectField('compare_reference','Reference',family.members.map(id=>`<option value="${escape(id)}" ${id===family.root?'selected':''}>${escape(id)}${id===family.root?' · original':''}</option>`).join(''),{hint:'',help:''})}<fieldset class="compare-questions"><legend>Compare with <span class="hint">up to ${COMPARE_MAX_QUESTIONS}</span></legend><div id="compare-question-list">${compareQuestionList(family.members,family.root,checked)}</div></fieldset>${renderField('compare_rounds','Rounds',`<input id="field-compare_rounds" name="compare_rounds" type="number" min="${COMPARE_ROUNDS.min}" max="${COMPARE_ROUNDS.max}" step="1" value="${COMPARE_ROUNDS.default}" aria-describedby="field-compare_rounds-hint">`,{hint:'',hintAlways:true,help:'',includeLimitHelp:false})}<label class="trial-retention"><input name="compare_save_answers" type="checkbox" checked><span>Save answers</span></label><div id="compare-variant-preview" class="compare-preview" role="status" aria-live="polite"></div><div class="actions"><button type="button" class="button primary" data-action="compare-variant" disabled>Checking request count…</button></div></section>`;
+}
+function compareQuestionList(members,reference,checked) {
+  return members.filter(id=>id!==reference).map(id=>`<label class="compare-question"><input type="checkbox" name="compare_question" value="${escape(id)}" ${checked.has(id)?'checked':''}><span>${escape(id)}</span></label>`).join('');
+}
+function compareChoices() {
+  const form=$('#dataset-try-form');if(!form||!$('#compare-variant-choice'))return null;
+  const rounds=Number(form.elements.compare_rounds.value);
+  return {target_name:form.elements.try_target.value,reference:form.elements.compare_reference.value,fixture_ids:$$('input[name="compare_question"]:checked',form).map(input=>input.value),rounds,save_answers:form.elements.compare_save_answers.checked};
+}
+function compareChoiceChanged(event) {
+  const draft=state.datasetTry;if(!draft?.compare)return;
+  if(event.target.name==='compare_reference'){
+    const family=questionFamily(datasetCases(),draft.fixture_id),reference=event.target.value,previous=draft.compare.reference;
+    const checked=new Set(compareChoices().fixture_ids);checked.delete(reference);
+    if(!checked.size){const fallback=previous&&previous!==reference?previous:family.members.find(id=>id!==reference);if(fallback)checked.add(fallback);}
+    draft.compare.reference=reference;
+    $('#compare-question-list').innerHTML=compareQuestionList(family.members,reference,checked);
+  }
+  syncCompareChoice();
+}
+let compareTimer=null;
+function syncCompareChoice() {
+  const draft=state.datasetTry,choices=compareChoices();if(!draft?.compare||!choices)return;
+  const boxes=$$('input[name="compare_question"]'),full=choices.fixture_ids.length>=COMPARE_MAX_QUESTIONS;
+  for(const box of boxes)box.disabled=!box.checked&&full;
+  const k=Math.max(1,choices.fixture_ids.length),minimum=compareMinimumRounds(k);
+  const hint=$('#field-compare_rounds-hint');if(hint)hint.textContent=`${COMPARE_ROUNDS.min}–${COMPARE_ROUNDS.max}. A timing verdict needs at least ${minimum} rounds with ${k} ${k===1?'question':'questions'} compared.`;
+  draft.compare.sequence++;draft.compare.preview=null;draft.compare.error='';
+  const local=!choices.fixture_ids.length?'Choose at least one question to compare with the reference.':!Number.isInteger(choices.rounds)||choices.rounds<COMPARE_ROUNDS.min||choices.rounds>COMPARE_ROUNDS.max?`Choose ${COMPARE_ROUNDS.min} to ${COMPARE_ROUNDS.max} rounds.`:'';
+  draft.compare.pending=!local;draft.compare.error=local;renderComparePreview();
+  clearTimeout(compareTimer);if(!local)compareTimer=setTimeout(()=>previewCompareVariant(draft,draft.compare.sequence),200);
+}
+async function previewCompareVariant(draft,sequence) {
+  if(state.datasetTry!==draft||draft.compare.sequence!==sequence)return;
+  try{
+    const config=readForm(true).config,choices=compareChoices();
+    const result=await api('/api/runs/compare-variant/preview',{method:'POST',body:JSON.stringify({config,...choices,api_keys:sessionAPIKeys(config)})});
+    if(state.datasetTry!==draft||draft.compare.sequence!==sequence)return;
+    draft.compare.preview=result;
+  }catch(error){if(state.datasetTry!==draft||draft.compare.sequence!==sequence)return;draft.compare.error=error.message;}
+  draft.compare.pending=false;renderComparePreview();
+}
+function renderComparePreview() {
+  const draft=state.datasetTry,compare=draft?.compare,element=$('#compare-variant-preview'),button=$('#compare-variant-choice [data-action="compare-variant"]');
+  if(!compare||!element||!button)return;
+  const preview=compare.preview,refusal=compare.error || preview?.refusal || '';
+  element.innerHTML=`${preview?.judge_requests?`<p class="hint">Plus ${counted(preview.judge_requests,'AI evaluator request')} after the rounds.</p>`:''}${(preview?.warnings || []).map(warning=>`<p class="notice warning">${escape(warning)}</p>`).join('')}${refusal?`<p class="error-message">${escape(refusal)}</p>`:''}`;
+  button.disabled=Boolean(refusal)||compare.pending||!preview||Boolean(state.active)||state.submitting;
+  button.textContent=preview&&!compare.pending?`Send ${number(preview.requests)} ${preview.requests===1?'request':'requests'}`:compare.pending?'Checking request count…':'Send requests';
+}
+async function startCompareVariant() {
+  const draft=state.datasetTry;if(!draft?.compare?.preview||state.active||state.submitting)return;
+  try{
+    datasetEditingAllowed();if(draft.route!==state.routeVersion||draft.revision!==state.configRevision)throw new Error('Configuration changed. Reopen Try one example.');
+    const config=readForm(true).config,choices=compareChoices();
+    state.submitting=true;renderComparePreview();
+    const result=await api('/api/runs/compare-variant',{method:'POST',body:JSON.stringify({config,...choices,api_keys:sessionAPIKeys(config)})});
+    setActive(result.id);if(state.datasetTry===draft){closeDatasetDialog();if(draft.route===state.routeVersion)location.hash=linkRun(result.id);else toast('Compare variant started. Open the active run to inspect it.');}else toast('Compare variant started. Open the active run to inspect it.');
+  }catch(error){if(state.datasetTry===draft)datasetError(error.message);}finally{state.submitting=false;renderComparePreview();}
 }
 async function tryDatasetExample(event) {
   event.preventDefault();const draft=state.datasetTry;if(!draft||state.active||state.submitting)return;
@@ -3448,8 +3528,9 @@ function renderLive() {
   const bounds=judging?[['Evaluator concurrency',c.judging?.concurrency],['Evaluation duration',elapsed(c.judging?.max_duration_seconds)],['Judge deadline',elapsed(c.judging?.request_timeout_seconds)],['Judge output cap',`${c.judging?.max_output_tokens} tokens`]]:[['Simultaneous limit',c.concurrency??'Not set'],['Maximum requests',c.max_requests??'Not set'],['Maximum duration',c.max_duration_seconds==null?'Not set':elapsed(c.max_duration_seconds)],['Request timeout',elapsed(c.request_timeout_seconds)],['Maximum output tokens',`${c.max_output_tokens} tokens`]];
   const activityDescription=activity==='suspended'?'Resume the CLI process from its terminal to continue.':
     activity==='no_recent_activity'?'Check the CLI terminal for progress.':null;
-  patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">Live run <span class="mono">${escape(d.id)}</span></div><h1>${activity?statusLabels[activity]:p.phase==='saving_partial_report'?'Saving partial report…':stopping?'Stopping your check':title}</h1><p>${activityDescription || (stopping?'Stopping further work and saving the evidence collected so far.':description)}</p><p class="live-progress">${judging?`Evaluation calls · ${number(judgeDone)} of ${number(judgeTotal)}`:`${counts?(planned==null?`${number(counts.budget_counted)} requests counted`:`${number(counts.budget_counted)} of ~${number(planned)} planned requests`):`${planned==null?'':`~${number(planned)} planned requests · `}Request counts unavailable`} · ${elapsed(secs)} · limit ${c.max_requests==null?'not set':number(c.max_requests)}${counts?.budget_exempt?` · ${number(counts.budget_exempt)} exempt`:''}`}</p></div>${d.stoppable===false?'':`<button class="button danger" data-action="stop" aria-label="${confirmation?'Confirm stop run':'Stop run'}" ${stopping||stopPending?'disabled':''}>${icon('stop')}${stopping||stopPending?'Stopping…':confirmation?'Confirm stop':'Stop run'}</button>`}</div>
-  ${renderReportToolbar()}${renderPerformance()}<section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${runViewState.reportView.tab==='results'?'':'hidden'}><section class="panel check-verdict-summary"><h2>Checks & evidence</h2><p>${activity?'Checks have no final verdict yet.':'Checks are still running. Finished requests are not a passing check verdict.'}</p></section>
+  const compare=isCompareRun(d.report,d)?compareHeading(d.report,d):null;
+  patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">${compare?'Compare variant · ':''}Live run <span class="mono">${escape(d.id)}</span></div><h1>${activity?statusLabels[activity]:p.phase==='saving_partial_report'?'Saving partial report…':stopping?'Stopping your check':compare?escape(compare.title):title}</h1><p>${compare&&!activity&&!stopping?escape(compare.rounds):activityDescription || (stopping?'Stopping further work and saving the evidence collected so far.':description)}</p><p class="live-progress">${judging?`Evaluation calls · ${number(judgeDone)} of ${number(judgeTotal)}`:`${counts?(planned==null?`${number(counts.budget_counted)} requests counted`:`${number(counts.budget_counted)} of ~${number(planned)} planned requests`):`${planned==null?'':`~${number(planned)} planned requests · `}Request counts unavailable`} · ${elapsed(secs)} · limit ${c.max_requests==null?'not set':number(c.max_requests)}${counts?.budget_exempt?` · ${number(counts.budget_exempt)} exempt`:''}`}</p></div>${d.stoppable===false?'':`<button class="button danger" data-action="stop" aria-label="${confirmation?'Confirm stop run':'Stop run'}" ${stopping||stopPending?'disabled':''}>${icon('stop')}${stopping||stopPending?'Stopping…':confirmation?'Confirm stop':'Stop run'}</button>`}</div>
+  ${renderReportToolbar()}${renderPerformance()}<section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${runViewState.reportView.tab==='results'?'':'hidden'}>${compare?renderCompareVariant(d.report,d):`<section class="panel check-verdict-summary"><h2>Checks & evidence</h2><p>${activity?'Checks have no final verdict yet.':'Checks are still running. Finished requests are not a passing check verdict.'}</p></section>`}
   ${d.live_request_summary?.evicted?`<p class="hint live-eviction-summary">${number(d.live_request_summary.evicted)} earlier requests outside the live window · ${Object.entries(d.live_request_summary.statuses||{}).map(([status,count])=>`${number(count)} ${escape(human(status))}`).join(' · ')}</p>`:''}${stopReasons.length?`<section class="notice warning live-stop-reason" role="status"><strong>Run stop reason</strong><ul>${stopReasons.map(reason=>`<li>${escape(reason)}</li>`).join('')}</ul></section>`:''}${renderScaleDownControl(d)}${renderTests(d.live_requests || [],{conditions:d.live_conditions || [],live:true})}${renderLiveLoadResults(d)}<div class="live-layout"><div><section class="panel live-state">${badge(activity || d.state)}<h2>${judging?escape(testLabel({...progress,scenario:'judging'})):escape(progress.scenario?scenarioLabel(progress):human(progress.event || (activity?'No phase recorded':'Preparing requests')))}</h2><p class="live-phase">${escape(progress.target || (c.targets || []).map(t=>t.name).join(', '))} · ${escape((c.targets || []).map(t=>t.model).join(', '))}</p>
 </section>
   <details class="panel live-activity"><summary>Activity · last 5 events</summary><div class="event-list">${[...events].reverse().slice(0,5).map(e=>`<div class="event-row"><span class="time">${elapsed(e.elapsed_seconds)}</span><span>${escape(({request_started:'Request sent',request_completed:'Response received',timeout_warning:'Requests timing out',run_started:'Run started',run_stopping:'Stopping run',run_completed:'Run complete',judging_started:'Answer evaluation started',judging_progress:'Evaluating answers'})[e.event] || human(e.event || 'Progress'))}${e.scenario?` · ${escape(scenarioLabel(e))}`:''}</span></div>`).join('')||'<p class="hint">No events recorded yet.</p>'}</div></details></div>
@@ -3926,6 +4007,7 @@ document.addEventListener('click',async(event)=>{
   if(action==='sample-dataset')await sampleDataset();
   if(action==='apply-answer-check')await applyAnswerCheck();
   if(action==='preview-dataset-mapping')await previewDatasetMapping();
+  if(action==='compare-variant'){startCompareVariant();return;}
   if(action==='try-example')openTryExample(caseIndex,event.target.closest('[data-try-target]')?.dataset.tryTarget);
   if(action==='close-dataset')closeDatasetDialog();
   if(['add-message','remove-message','add-tool-call','remove-tool-call','add-offered-tool','remove-offered-tool'].includes(action))editExampleStack(action,event.target);
