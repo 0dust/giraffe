@@ -223,14 +223,14 @@ is only `dispatching`; `OFFER_TERMINAL_OUTCOMES` contains every other union valu
 Here terminal means eligible for final accounting, not immutable: dispatch can still
 revise `started` and cancellation can still revise `cancelled`.
 
-| Value | Meaning | Terminal? | Summary / verdict effect |
+| Value | Meaning | Terminal? | Load-test summary effect |
 | --- | --- | --- | --- |
-| `not_offered` | Initial entry or offer that never dispatched. | Initial and final | Counts as `not_offered`; prevents fully offered stage |
-| `dispatching` | Slot acquired, coroutine not yet entered. | No | Folded into `not_offered` |
-| `started` | Dispatch coroutine entered; transport dispatch is not yet established. | Yes, revisable | Counts as `started`; request evidence determines verdict |
-| `cancelled` | Dispatch coroutine was cancelled. | Yes, revisable | Folded into `started`; cancellation provenance determines request outcome |
-| `dropped_local` | No immediate local slot. | Yes | Generator-limited; prevents stage pass |
-| `dropped_late` | Scheduled arrival missed its lag tolerance. | Yes | Generator-limited; prevents stage pass |
+| `not_offered` | Initial entry or offer that never dispatched. | Initial and final | Counts in `not_offered` and `not_sent`; the point cannot pass (`incomplete_delivery`) |
+| `dispatching` | Slot acquired, coroutine not yet entered. | No | Counted as `not_offered` |
+| `started` | Dispatch coroutine entered; transport dispatch is not yet established. | Yes, revisable | Not counted from the ledger; `dispatched` comes from request records |
+| `cancelled` | Dispatch coroutine was cancelled. | Yes, revisable | Not counted from the ledger; the request record's cancellation provenance sets its outcome |
+| `dropped_local` | No immediate local slot. | Yes | Counts in `local_drops` and `not_sent`; the point cannot pass |
+| `dropped_late` | Scheduled arrival missed its lag tolerance. | Yes | Counts in `late_arrivals` and `not_sent`; the point cannot pass |
 
 Every traffic ledger write is guarded against `OFFER_TRANSITIONS`, including the
 idempotent `not_offered` write. Initialization fills the ledger with `not_offered`.
