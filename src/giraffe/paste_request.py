@@ -645,7 +645,7 @@ def change_answer_check(cases: list[dict[str, Any]], fixture_id: str, scorer: st
         case["schema"] = schema
     if rubric is not None:
         case["rubric"] = rubric
-    validated = RequestPackCase.model_validate(case).model_dump(mode="json")
+    validated = _json_numbers(RequestPackCase.model_validate(case).model_dump(mode="json"))
     parent = next((item for item in cases if isinstance(item, dict) and validated.get("parent") is not None
                    and item.get("fixture_id") == validated["parent"]), None)
     if parent is not None:  # A question variant must still differ from its parent, as in the web UI.

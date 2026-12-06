@@ -809,3 +809,39 @@ def test_ui_config_prints_missing_parent_warnings(tmp_path, capsys, monkeypatch)
     assert main(["ui", "--config", str(path), "--no-browser", "--port", "8765", "--runs-dir", str(tmp_path)]) != 0
     assert ("Warning: Question 'orphan': parent 'gone' not found; imported as an ordinary question."
             in capsys.readouterr().err)
+
+
+def test_cli_make_variant_keeps_untouched_questions_values(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    untouched = case("other", options={"temperature": 1.0})
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(untouched, case())))
+    before = pack_identity(config([untouched, case()]))
+    edited = tmp_path / "edited.json"
+    edited.write_text('{"options": {"temperature": 0.0}}')
+    code, _, err = run_cli(capsys, "make-variant", "--config", settings, "--request-pack", path,
+                           "--case", "refund", "--from", edited)
+    assert code == 0, err
+    saved = json.loads(path.read_text())
+    assert '"temperature": 1.0' in path.read_text() and saved["cases"][2]["options"] == {"temperature": 0}
+    # A baseline made before the variant stays comparable: the untouched questions keep their identity.
+    assert pack_identity(config(saved["cases"][:2])) == before
+    code, _, err = run_cli(capsys, "note", "--config", settings, "--request-pack", path,
+                           "--case", "refund.v2", "--text", "colder")
+    assert code == 0 and '"temperature": 1.0' in path.read_text(), err
+
+
+def test_cli_answer_check_saves_whole_numbers_only_in_the_edited_question(tmp_path, capsys):
+    settings = tmp_path / "giraffe.yaml"
+    settings.write_text("targets:\n  - name: local\n    url: http://localhost\n    model: test\n")
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack(case("other", options={"temperature": 1.0}), case())))
+    schema = tmp_path / "schema.json"
+    schema.write_text('{"type": "object"}')
+    code, _, err = run_cli(capsys, "answer-check", "--config", settings, "--request-pack", path,
+                           "--case", "refund", "--scorer", "json", "--expected", '{"days": 30.0}', "--schema", schema)
+    assert code == 0, err
+    saved = json.loads(path.read_text())
+    assert saved["cases"][1]["expected"] == {"days": 30} and '"days": 30\n' in path.read_text()
+    assert '"temperature": 1.0' in path.read_text()
