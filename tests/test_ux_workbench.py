@@ -151,7 +151,7 @@ updateBounds=renderModelDiscovery=syncConfigView=toast=()=>{};renderNew=remount;
 const vllm='http://localhost:8000/v1',sglang='http://localhost:30000/v1',profile=()=>state.config.targets[0].metrics_profile;
 const loaded=structuredClone(state.config);Object.assign(loaded.targets[0],{url:vllm,metrics_profile:'vllm-v1',metrics_url:null});
 loaded.targets.push({...structuredClone(loaded.targets[0]),name:'other',url:'http://other/v1',metrics_profile:'sglang'});
-api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body),migration_notes:[]};};
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body)};};
 await applyConfig(JSON.stringify(loaded),{importing:true});assert.equal(profile(),'vllm-v1');
 // Typing goes through the real form reader; leaving and returning restores the known profile.
 form.elements.url.value=sglang;captureFormDraft();assert.equal(profile(),'unknown');
@@ -227,7 +227,7 @@ def test_metrics_profile_matrix_follows_target_and_normalized_scrape_url():
     browser_logic(FORM + r"""
 const remount=()=>{mount();for(const name of ['url','model'])form.elements[name].setCustomValidity=()=>{};};remount();
 updateBounds=renderModelDiscovery=syncConfigView=toast=()=>{};renderNew=remount;configError=error=>{if(error)throw error;};
-api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body),migration_notes:[]};};
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body)};};
 const base=structuredClone(state.config.targets[0]),profile=()=>state.config.targets[0].metrics_profile;
 const load=async(...targets)=>{metricsProfiles.clear();state.runs=[];const config=structuredClone(state.config);
  config.targets=targets.map((t,i)=>({...structuredClone(base),name:i?'t'+i:'local',model:'m',metrics_url:null,...t}));

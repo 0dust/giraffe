@@ -12,7 +12,7 @@ from giraffe.models import RunReport
 def test_cli_one_command_has_builtin_suite():
     config = configuration(parser().parse_args([
         "run", "--url", "http://localhost:11434/v1", "--model", "tiny",
-        "--max-requests", "50", "--structured-output", "--latency-ms", "5000",
+        "--max-requests", "50", "--checks", "access,serving,correctness,first_output,json", "--latency-ms", "5000",
     ]))
     assert config.checks == ["access", "serving", "correctness", "first_output", "json"]
     assert "json" in config.checks and "gpu" not in config.checks
@@ -25,7 +25,7 @@ def test_cli_one_command_has_builtin_suite():
 def test_explicit_cli_budget_covers_default_preview(output_format, tmp_path, monkeypatch, capsys):
     config = configuration(parser().parse_args([
         "run", "--url", "http://127.0.0.1:11434/v1", "--model", "llama3.2:3b",
-        "--max-requests", "300", "--max-duration", "300", "--concurrency", "4",
+        "--max-requests", "300", "--max-duration", "300", "--simultaneous-limit", "4", "--default-concurrency", "4",
     ]))
     assert config.max_requests == 300
     assert (config.max_duration_seconds, config.request_timeout_seconds, config.max_output_tokens) == (300, 300, 128)
@@ -48,15 +48,16 @@ def test_explicit_cli_budget_covers_default_preview(output_format, tmp_path, mon
     assert not captured.err
 
 
-def test_cli_optional_flags_extend_saved_selection_but_explicit_checks_win(tmp_path):
+def test_cli_explicit_checks_replace_saved_selection(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({
         "targets": [{"name": "test", "url": "http://localhost", "model": "tiny"}],
         "checks": ["correctness"],
     }))
-    args = ["run", "--config", str(path), "--structured-output", "--metrics", "--tool-calling"]
-    selected = configuration(parser().parse_args(args))
+    args = ["run", "--config", str(path)]
+    selected = configuration(parser().parse_args(args + ["--checks", "correctness,json,gpu,tools"]))
     assert selected.checks == ["correctness", "json", "gpu", "tools"]
+    assert selected.structured_json and selected.metrics and selected.tool_calling
     explicit = configuration(parser().parse_args(args + ["--checks", "correctness"]))
     assert explicit.checks == ["correctness"]
     assert not explicit.structured_json and not explicit.metrics and not explicit.tool_calling
@@ -203,7 +204,7 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
     assert not output.err
     assert captured["defaults"]["restart_target"] is None
     assert captured["defaults"]["targets"][0]["restart_command"] == ["false"]
-    assert captured["migration_notes"] == []
+    assert "migration_notes" not in captured
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
@@ -538,7 +539,7 @@ def test_preview_stdin_allows_blank_model_without_side_effects(monkeypatch, caps
                     resource_issues=[dict(issue, blocking=True) for issue in guard["errors"]]
                     + [dict(issue, blocking=False) for issue in guard["warnings"]])
     assert json.loads(capsys.readouterr().out) == {
-        "config": draft.model_dump(mode="json"), "migration_notes": [], "request_pack_preview": pack_preview(draft),
+        "config": draft.model_dump(mode="json"), "request_pack_preview": pack_preview(draft),
         "request_plan": expected}
     assert not list(tmp_path.iterdir())
 
@@ -666,7 +667,6 @@ def test_cli_rejects_credential_query_urls_without_echoing_values(suffix, capsys
 
 
 def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, capsys):
-    from giraffe.cli import migrated_configuration
     from giraffe.models import RunConfig
     values = {
         "targets": [{"name": "one", "url": "http://local", "model": "m"}],
@@ -675,9 +675,7 @@ def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, cap
                       "patterns": {"concurrent": {"levels": [1]}},
                       "schedule": {"duration_seconds": 20}},
     }
-    assert RunConfig.model_validate(values)._migration_notes == []
-    config = migrated_configuration(values)
-    assert config._migration_notes == []
+    config = RunConfig.model_validate(values)
     assert config.max_requests is config.max_duration_seconds is config.concurrency is None
     path = tmp_path / "current-load.json"
     path.write_text(json.dumps(values))

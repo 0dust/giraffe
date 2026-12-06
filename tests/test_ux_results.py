@@ -1174,7 +1174,7 @@ def test_timeout_rerun_opens_and_focuses_actual_setting(setting, field):
 state.config={...structuredClone(bootstrap.defaults),targets:[{name:'local',url:'http://localhost:8000/v1',model:'m'}]};state.bootstrap.config=structuredClone(state.config);
 state.config.checks=['serving','load'];
 state.detail={id:'live',state:'running',config:structuredClone(state.config)};
-api=async(path,options)=>path==='/api/config/draft'?{config:JSON.parse(options.body),migration_notes:[]}:{};
+api=async(path,options)=>path==='/api/config/draft'?{config:JSON.parse(options.body)}:{};
 updateNav=()=>{};
 Object.defineProperty(Object.getPrototypeOf(document.body),'parentElement',{get(){return this.parentNode;}});
 let revealedStep,revealedCheck;

@@ -83,7 +83,7 @@ renderRequestPreview=()=>{};
 renderNew=()=>{};
 enterRoute=()=>{};setActive=()=>{};validateRunForm=()=>true;
 api=async(path,request)=>{const body=JSON.parse(request.body);sent.push({path,body});
-  return {id:'mock-run',config:body,migration_notes:[],request_plan:{errors:[]}};};
+  return {id:'mock-run',config:body,request_plan:{errors:[]}};};
 const assertActiveError=()=>{
   if(malformed==='request_timeout_seconds')assert(localSettingErrors().some(issue=>issue.fields.includes('gateway_access.request_timeout_seconds')));
   else assert.throws(()=>readForm(false),malformed==='cases'?/case name, identity alias/:/Environment references/);

@@ -68,7 +68,7 @@ api=()=>assert.fail('invalid local field reached API');await assert.rejects(refr
     (False,False,160,1,'160'),(False,True,760,1,'≈ 760'),(True,True,1520,2,'≈ 1,520')])
 async def test_worked_plan_examples_use_preview_numbers(tmp_path,constant,poisson,expected,tests,label):
     config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'],concurrency=128,max_requests=20000,max_duration_seconds=1800,
-        load_test={'workloads':{'combinations':{'selected':['short_short']}},'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':constant},'poisson':{'enabled':poisson},'bursts':{'enabled':True,'first_seconds':10,'gap_seconds':10,'size':32},'rates':[10]},'schedule':{'duration_seconds':60,'finish_seconds':30}})
+        load_test={'workloads':{'combinations':{'selected':['short_short']}},'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':constant},'poisson':{'enabled':poisson},'bursts':{'enabled':True,'first_seconds':10,'gap_seconds':10,'size':32},'rates':[10]},'schedule':{'duration_seconds':60}})
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)),base_url='http://127.0.0.1:8787') as client:
         body=(await client.post('/api/config/preview',json=config.model_dump(mode='json'))).json()
     plan=body['request_plan']
@@ -224,7 +224,7 @@ def test_python_interference_conditions_name_baseline_and_probe():
 @pytest.mark.parametrize('poisson,label',[(False,'Unknown + 20'),(True,'Unknown + ≈ 20')])
 def test_mixed_unknown_count_keeps_scheduled_requests_in_headline_and_footer(poisson,label):
     config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'],
-        load_test={'workloads':{'combinations':{'selected':['short_short']}},'patterns':{'concurrent':{'levels':[1]},'constant':{'enabled':not poisson},'poisson':{'enabled':poisson},'rates':[2]},'schedule':{'duration_seconds':10,'finish_seconds':0}})
+        load_test={'workloads':{'combinations':{'selected':['short_short']}},'patterns':{'concurrent':{'levels':[1]},'constant':{'enabled':not poisson},'poisson':{'enabled':poisson},'rates':[2]},'schedule':{'duration_seconds':10}})
     plan=request_plan(config)
     assert plan['request_count_label']==label
     browser_logic('const plan='+json.dumps(plan)+',label='+json.dumps(label)+r''';
@@ -246,7 +246,7 @@ assert(!localSettingErrors().some(issue=>issue.fields.includes('load_test.patter
 @pytest.mark.parametrize('poisson,label,headline',[(False,'20','20 requests planned'),(True,'≈ 20','≈ 20 requests')])
 def test_local_preparation_preserves_exact_and_expected_scheduled_counts(poisson,label,headline):
     config=RunConfig(targets=[{'name':'local','url':'http://unused.test/v1','model':'test'}],checks=['load'],
-        load_test={'workloads':{'combinations':{'selected':['short_short']}},'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':not poisson},'poisson':{'enabled':poisson},'rates':[2]},'schedule':{'duration_seconds':10,'finish_seconds':0}})
+        load_test={'workloads':{'combinations':{'selected':['short_short']}},'patterns':{'concurrent':{'enabled':False},'constant':{'enabled':not poisson},'poisson':{'enabled':poisson},'rates':[2]},'schedule':{'duration_seconds':10}})
     plan=request_plan(config)
     assert plan['count_kind']==('estimate' if poisson else 'exact')
     assert next(row for row in plan['rows'] if row['id']=='load_calibration')['requests_per_target']==0
@@ -343,3 +343,35 @@ assert(coverage.includes('at least 410 tokens (80% of Long output cap 512)'));
 assert(coverage.includes('actual sent budgets: 24 tokens'));
 assert(!coverage.includes('20 tokens'));
 ''', config=configuration)
+
+
+@pytest.mark.realtime(reason="runs the Node render harness as a subprocess")
+def test_saved_prompt_cache_warmup_table_renders_only_when_reported():
+    run_render_checks(r'''
+const side=(p50,share,n)=>({requests:n,first_answer_p50_ms:p50,first_answer_p95_ms:p50+10,cached_input_share:share,cache_reported:n});
+const base={id:'load_primary_concurrent_c2',type:'concurrent',workload:'combinations',pattern:'concurrent',level:2,groups:[{id:'short',shape:'short_short'}]};
+const plain=renderLoadTestResults({points:[base]});
+assert.doesNotMatch(plain,/cache warm-up/);
+const point={...base,groups:[{id:'short',shape:'short_short',cache_warmup:{early:side(400,0,2),later:side(110,null,5),cached_input_share:0.5,cache_reported:4,valid:7,method:'Earliest dispatch per saved prompt.'}}]};
+const html=renderLoadTestResults({points:[point]});
+assert.match(html,/aria-label="Saved-prompt cache warm-up"/);
+assert.match(html,/data-live-key="cache:short"/);
+assert.match(html,/400 ms \/ 410 ms<small>2 valid responses<\/small>/);
+assert.match(html,/110 ms \/ 120 ms<small>5 valid responses<\/small>/);
+assert.match(html,/0% \/ not reported \/ 50% \(partial\)<small>Responses reporting cached tokens: early 2 \/ 2 · later 5 \/ 5 · all 4 \/ 7<\/small>/);
+assert.doesNotMatch(html,/0% \(partial\) \/ not reported \(partial\)/);
+assert.doesNotMatch(html,/not reported \(partial\)/);
+const partial=renderLoadTestResults({points:[{...base,groups:[{id:'short',shape:'short_short',cache_warmup:{early:{...side(400,0.9,100),cache_reported:10},later:{...side(110,0.9,100),cache_reported:90},cached_input_share:0.9,cache_reported:100,valid:200,method:'m'}}]}]});
+assert.match(partial,/90% \(partial\) \/ 90% \(partial\) \/ 90% \(partial\)<small>Responses reporting cached tokens: early 10 \/ 100 · later 90 \/ 100 · all 100 \/ 200<\/small>/);
+const full=renderLoadTestResults({points:[{...base,groups:[{id:'short',shape:'short_short',cache_warmup:{early:side(400,0.9,100),later:side(110,0.9,100),cached_input_share:0.9,cache_reported:200,valid:200,method:'m'}}]}]});
+assert.match(full,/90% \/ 90% \/ 90%<small>/);
+assert.doesNotMatch(full,/partial/);
+const cache=html.match(/<div[^>]*aria-label="Saved-prompt cache warm-up">[\s\S]*?<\/table><\/div>/)[0];
+assert.match(cache,/Early half of sends[\s\S]*Later half of sends[\s\S]*early \/ later \/ all/);
+assert.doesNotMatch(cache,/not reported%/);
+assert.match(html,/id="field-load-cache-load_primary_concurrent_c2-help"/);
+assert.match(html,/<div class="hint">Saved-prompt cache warm-up <button[^>]*field-load-cache[\s\S]*?<\/div><\/div><div[^>]*aria-label="Saved-prompt cache warm-up">/);
+assert.doesNotMatch(html,/<p class="hint">Saved-prompt cache warm-up/);
+const strip=text=>text.replace(/\n  [^\n]*Saved-prompt cache warm-up[^\n]*/,'\n  ').replace(/<pre[\s\S]*?<\/pre>/g,'');
+assert.equal(strip(html),strip(plain));
+''')

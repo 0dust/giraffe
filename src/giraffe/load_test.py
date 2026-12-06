@@ -1420,6 +1420,7 @@ def measurements(run, target, settings, point, records, shape):
             for spec in eligible
         }
     if getattr(run, "pack_specs", []) or getattr(run, "load_custom_specs", []):
+        group["cache_warmup"] = _cache_warmup(valid, arrival)
         group["saved_question_budgets"] = []
         seen = set()
         for record in rows:
@@ -1453,6 +1454,63 @@ def measurements(run, target, settings, point, records, shape):
             "required": criteria.min_valid_responses,
         }
     return group
+
+
+CACHE_WARMUP_METHOD = (
+    "Early = the first half of this group's valid responses by dispatch time; later = the "
+    "second half. Halves can overlap in time under concurrency. First-answer times use the "
+    "same clock as the Response timing table. A high early-half cached share means prompts "
+    "were already cached early in this load test, from earlier passes or from earlier sends "
+    "in this test. Cached input share = reported cached prompt tokens / prompt tokens on "
+    "valid responses that report both. Some servers omit cached tokens on a cache miss; a "
+    "share marked partial covers only the responses that report them."
+)
+
+
+def _cached_share(records):
+    """Return (share, reported) over records reporting both cached and prompt tokens."""
+    usable = [
+        r for r in records
+        if r.cached_prompt_tokens is not None and r.input_tokens is not None
+        and 0 <= r.cached_prompt_tokens <= r.input_tokens
+    ]
+    total = sum(r.input_tokens for r in usable)
+    share = sum(r.cached_prompt_tokens for r in usable) / total if total else None
+    return share, len(usable)
+
+
+def _cache_warmup(valid, arrival):
+    """Split a saved-prompt group's valid responses into early and later halves."""
+    order = sorted(
+        range(len(valid)),
+        key=lambda i: (valid[i].dispatch_ms is None, valid[i].dispatch_ms or 0, i),
+    )
+    ordered = [valid[i] for i in order]
+    half = math.ceil(len(ordered) / 2)
+
+    def summary(records):
+        first = [
+            r.arrival_first_output_ms if arrival else r.first_output_ms for r in records
+        ]
+        first = [v for v in first if v is not None]
+        share, reported = _cached_share(records)
+        return {
+            "requests": len(records),
+            "first_answer_p50_ms": percentile(first, 0.5),
+            "first_answer_p95_ms": percentile(first, 0.95),
+            "cached_input_share": share,
+            "cache_reported": reported,
+        }
+
+    share, reported = _cached_share(valid)
+    return {
+        "early": summary(ordered[:half]),
+        "later": summary(ordered[half:]),
+        "cached_input_share": share,
+        "cache_reported": reported,
+        "valid": len(valid),
+        "method": CACHE_WARMUP_METHOD,
+    }
 
 
 def score_group(settings, point, group, records):

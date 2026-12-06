@@ -1049,7 +1049,7 @@ async def test_listing_trusts_a_validated_report_without_parsing(tmp_path, monke
         storage.report_facts.cache_clear()  # a fresh process
         calls.clear()
         capsys.readouterr()
-        json_output = [] if command[0] == "cleanup" else ["--output-format", "json"]
+        json_output = [] if command[1] == "cleanup" else ["--output-format", "json"]
         assert main([*command, "--runs-dir", str(tmp_path), *json_output]) == 0
         capsys.readouterr()
         return len(calls)
@@ -1058,7 +1058,7 @@ async def test_listing_trusts_a_validated_report_without_parsing(tmp_path, monke
     storage.report_facts.cache_clear()
     async with served(tmp_path):
         pass  # the sweep validates each report and records its identity
-    for command in (["runs", "list"], ["storage"], ["cleanup", "--older-than", "0"]):
+    for command in (["runs", "list"], ["runs", "cleanup", "--older-than", "0"]):
         assert parses(command) == 0, command
     (tmp_path / "run0" / "report.json").write_text("{")
     assert parses(["runs", "list"]) == 1  # a changed report is parsed again
@@ -1089,8 +1089,7 @@ def test_cli_run_records_report_identity_so_listings_never_parse(tmp_path, monke
     original = models.RunReport.model_validate_json
     monkeypatch.setattr(models.RunReport, "model_validate_json",
                         lambda text, *a, **k: calls.append(1) or original(text, *a, **k))
-    for command in (["runs", "list", "--output-format", "json"], ["storage", "--output-format", "json"],
-                    ["cleanup", "--older-than", "0"]):
+    for command in (["runs", "list", "--output-format", "json"], ["runs", "cleanup", "--older-than", "0"]):
         storage.report_facts.cache_clear()  # a fresh process
         calls.clear()
         assert main([*command, "--runs-dir", str(tmp_path)]) == 0
@@ -1342,8 +1341,8 @@ async def test_unreadable_run_row_has_the_same_shape_and_the_rest_still_list(tmp
     assert rows.keys() == {"good-run", "bad-run"} and rows["bad-run"].keys() == rows["good-run"].keys()
     assert rows["bad-run"]["recovery"] == storage.NO_RECOVERY and rows["bad-run"]["protected"] is True
     assert rows["good-run"]["recovery"]["state"] == states.RECOVERY_PENDING
-    for command in (["runs", "list"], ["runs", "list", "--output-format", "json"], ["storage"],
-                    ["storage", "--output-format", "json"], ["cleanup", "--older-than", "0"]):
+    for command in (["runs", "list"], ["runs", "list", "--output-format", "json"],
+                    ["runs", "cleanup", "--older-than", "0"]):
         capsys.readouterr()
         assert main([*command, "--runs-dir", str(tmp_path)]) == 0, command
         out = capsys.readouterr().out

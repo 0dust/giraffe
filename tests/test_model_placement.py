@@ -145,12 +145,16 @@ async def test_llamacpp_unclassifiable_inventory_is_unavailable(monkeypatch, pay
     assert "/home/private" not in json.dumps(record)
 
 
-UNSUPPORTED = [("vllm", "vLLM"), ("sglang", "SGLang"), ("tgi", "TGI"), ("lmdeploy", "LMDeploy"),
-               ("tensorrt-llm", "TensorRT-LLM")]
+UNSUPPORTED = {
+    "vllm": "vLLM reports KV-cache usage only as a fraction, not where it loaded the model.",
+    "tensorrt-llm": "TensorRT-LLM reports model memory only through its opt-in signed /memory_report, which Giraffe does not read.",
+    "tgi": "TGI /info names the model but reports no device or memory.",
+    "lmdeploy": "LMDeploy reports model identity only, not device or memory.",
+}
 
 
 @pytest.mark.parametrize("discovery,runtime,reason", [
-    *[(engine, engine, f"{name} does not report where it loaded the model.") for engine, name in UNSUPPORTED],
+    *[(engine, engine, reason) for engine, reason in UNSUPPORTED.items()],
     ("none", None, "Runtime discovery is not enabled.")])
 async def test_unsupported_runtime_sends_no_request(monkeypatch, discovery, runtime, reason):
     from giraffe.deployment import placement_visible
@@ -188,7 +192,126 @@ async def test_llamacpp_router_matches_id_then_aliases(monkeypatch, rows, state,
         assert record["reason"] == detail
 
 
+GIB = 1 << 30
+SGLANG_SCOPE = ("configured endpoint; one reading per data-parallel rank in reply order, ranks not identified, "
+                "each measured on that rank's first tensor-parallel device; other replicas unverified")
+
+
+def sglang(*usages, device="cuda", model="tiny"):
+    return {"served_model_name": model, "model_path": "/home/private/weights", "api_key": SECRET, "device": device,
+            "tp_size": 2, "internal_states": [{"memory_usage": {"weight": w, "kvcache": k, "graph": 0.5},
+                                               "last_gen_throughput": 1.0} for w, k in usages or [(1.5, 2.25)]]}
+
+
+@REALTIME
+@pytest.mark.parametrize("device,location", [("cuda", "gpu"), ("cpu", "cpu"), ("npu", None)])
+async def test_sglang_reports_memory_only(monkeypatch, device, location):
+    record, calls = await observe(monkeypatch, sglang(device=device), "sglang")
+    assert [call.url.path for call in calls] == ["/get_server_info"]
+    assert record == record | {
+        "state": "partial", "placement": None, "gpu_share": None, "share_basis": None, "runtime": "sglang",
+        "model": "tiny", "source": "sglang /get_server_info", "scope": SGLANG_SCOPE,
+        "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
+        "memory": [{"measure": "weight_load_delta", "device": device, "location": location, "bytes": 3 * GIB // 2},
+                   {"measure": "kv_cache_pool", "device": device, "location": location, "bytes": 9 * GIB // 4}]}
+    assert record["collected_at"]
+    assert "/home/private" not in json.dumps(record) and "model_path" not in json.dumps(record)
+
+
+@REALTIME
+async def test_sglang_records_each_data_parallel_rank_without_inventing_ranks(monkeypatch):
+    record, _ = await observe(monkeypatch, sglang((1, 2), (0.001, 3)), "sglang")
+    assert [(row["measure"], row["device"], row["bytes"]) for row in record["memory"]] == [
+        ("weight_load_delta", "cuda", GIB), ("kv_cache_pool", "cuda", 2 * GIB),
+        ("weight_load_delta", "cuda", round(0.001 * GIB)), ("kv_cache_pool", "cuda", 3 * GIB)]
+
+
+@REALTIME
+@pytest.mark.parametrize("weight", [0, -0.5])
+async def test_sglang_omits_non_positive_readings(monkeypatch, weight):
+    payload = {"served_model_name": "tiny", "device": "cpu",
+               "internal_states": [{"memory_usage": {"weight": weight, "kvcache": 2}}]}
+    record, _ = await observe(monkeypatch, payload, "sglang")
+    assert record["state"] == "partial"
+    assert record["memory"] == [{"measure": "kv_cache_pool", "device": "cpu", "location": "cpu", "bytes": 2 * GIB}]
+
+
+@REALTIME
+async def test_sglang_with_no_positive_readings_is_unavailable(monkeypatch):
+    record, _ = await observe(monkeypatch, sglang((0, 0), (-1, 0)), "sglang")
+    assert (record["state"], record["memory"]) == ("unavailable", [])
+    assert record["reason"] == "Runtime reported no usable memory readings for the model."
+
+
+def _padded_sglang(ranks, pad):
+    payload = sglang(*[(1, 2)] * ranks)
+    for state in payload["internal_states"]:
+        state.update({f"server_arg_{i}": "x" * 100 for i in range(pad // 100)})
+    return payload
+
+
+@REALTIME
+async def test_sglang_placement_reads_beyond_the_discovery_bound(monkeypatch):
+    payload = _padded_sglang(8, 10_000)
+    assert 64 * 1024 < len(json.dumps(payload)) < 1 << 20
+    record, _ = await observe(monkeypatch, payload, "sglang")
+    assert record["state"] == "partial" and len(record["memory"]) == 16
+
+
+@REALTIME
+async def test_oversized_placement_response_is_unavailable(monkeypatch):
+    payload = _padded_sglang(8, 140_000)
+    assert len(json.dumps(payload)) > 1 << 20
+    record, _ = await observe(monkeypatch, payload, "sglang")
+    assert (record["state"], record["memory"]) == ("unavailable", [])
+    assert record["reason"] == "Runtime placement response exceeds 1 MiB."
+
+
+def _without(payload, key):
+    return {k: v for k, v in payload.items() if k != key}
+
+
+INVALID_VALUES = "Runtime reported invalid placement values."
+
+
+@REALTIME
+@pytest.mark.parametrize("payload,reason", [
+    (sglang(model="other"), "Runtime serves a different model than the one tested."),
+    (_without(sglang(), "served_model_name"), "Runtime placement inventory unavailable or invalid."),
+    ([], "Runtime placement inventory unavailable or invalid."),
+    (_without(sglang(), "internal_states"), INVALID_VALUES),
+    (sglang() | {"internal_states": []}, INVALID_VALUES),
+    (sglang() | {"internal_states": [{"memory_usage": [1, 2]}]}, INVALID_VALUES),
+    (sglang() | {"internal_states": ["x"]}, INVALID_VALUES),
+    (sglang((True, 1)), INVALID_VALUES),
+    (sglang((1, None)), INVALID_VALUES),
+    (sglang(("1", 1)), INVALID_VALUES),
+    (sglang() | {"internal_states": [{"memory_usage": {"weight": 1}}]}, INVALID_VALUES),
+    (_without(sglang(), "device"), INVALID_VALUES),
+], ids=range(12))
+async def test_sglang_unusable_server_info_is_unavailable(monkeypatch, payload, reason):
+    record, _ = await observe(monkeypatch, payload, "sglang")
+    assert (record["state"], record["memory"], record["reason"]) == ("unavailable", [], reason)
+    assert record["scope"] == "configured endpoint; other replicas unverified"
+    assert "/home/private" not in json.dumps(record)
+
+
+@pytest.mark.parametrize("usage", [(float("nan"), 1), (1, float("inf"))], ids=repr)
+def test_sglang_non_finite_memory_is_invalid(usage):
+    # Python's json accepts NaN/Infinity, which the mock transport refuses to send.
+    from giraffe.deployment import _PlacementUnavailable, _sglang_placement
+    with pytest.raises(_PlacementUnavailable, match="invalid placement values"):
+        _sglang_placement(sglang(usage), config("sglang").targets[0])
+
+
+@REALTIME
+async def test_sglang_http_error_leaks_nothing(monkeypatch):
+    record, _ = await observe(monkeypatch, {"error": SECRET, "model_path": "/home/private"}, "sglang", status=500)
+    assert record["state"] == "unavailable" and "/home/private" not in json.dumps(record)
+
+
 PARSED_FIELDS = {
+    "sglang": ("served_model_name", "device", "internal_states", "memory_usage", "weight", "kvcache"),
     "ollama": ("models", "name", "model", "size", "size_vram"),
     "llamacpp": ("data", "id", "aliases", "status", "value", "memory", "effective", "devices", "kind", "name",
                  "model", "context", "compute"),
@@ -205,6 +328,8 @@ def _replace_field(value, field, bad):
 
 
 def _valid_inventory(discovery):
+    if discovery == "sglang":
+        return sglang()
     if discovery == "ollama":
         return ollama(10, 10, name="tiny")
     payload = llamacpp([device("device", "CUDA0", 10)])
@@ -223,11 +348,13 @@ async def test_wrong_typed_runtime_fields_never_raise(monkeypatch, discovery, fi
     if ((discovery, field) in {("ollama", "name"), ("llamacpp", "aliases")}
             or (discovery, bad) == ("llamacpp", "x") and field in {"id", "name"}):
         assert record["state"] == "observed" and record["placement"] == "gpu"
+    elif discovery == "sglang" and (field, repr(bad)) in {("device", "'x'"), ("weight", "1.5"), ("kvcache", "1.5")}:
+        assert record["state"] == "partial" and record["placement"] is None
     else:
         assert (record["state"], record["placement"]) == ("unavailable", None) and record["reason"]
 
 
-@pytest.mark.parametrize("discovery", ["ollama", "llamacpp"])
+@pytest.mark.parametrize("discovery", ["ollama", "llamacpp", "sglang"])
 async def test_stopped_or_expired_run_sends_no_request(monkeypatch, discovery):
     calls = inventory(monkeypatch, ollama(1, 1))
     cfg = config(discovery)
@@ -272,6 +399,64 @@ def test_placement_comparison_never_mixes_sources_or_invents_changes():
     assert placement_comparison(None, None) is None
 
 
+def test_placement_comparison_compares_memory_only_readings():
+    rows = [{"measure": "weight_load_delta", "device": "cuda", "bytes": 100},
+            {"measure": "kv_cache_pool", "device": "cuda", "bytes": 50}]
+    partial = record(state="partial", source="sglang /get_server_info", runtime="sglang", memory=rows)
+    grown = record(state="partial", source="sglang /get_server_info", runtime="sglang",
+                   memory=[rows[0], {**rows[1], "bytes": 80}])
+    value = placement_comparison(grown, partial)
+    assert value["changed"] is None and value["memory_note"] is None
+    assert value["memory"] == [
+        {"measure": "weight_load_delta", "device": "cuda", "baseline": 100, "current": 100, "difference": 0},
+        {"measure": "kv_cache_pool", "device": "cuda", "baseline": 50, "current": 80, "difference": 30}]
+    mixed = placement_comparison(partial, record())
+    assert mixed["changed"] is None and mixed["memory"] == []
+    assert mixed["memory_note"] == "Memory values come from different sources and are not compared."
+
+
+def _sglang_rows(*usages):
+    return [{"measure": measure, "device": "cuda", "bytes": value * GIB}
+            for weight, kv in usages for measure, value in (("weight_load_delta", weight), ("kv_cache_pool", kv))]
+
+
+def test_placement_comparison_skips_readings_without_worker_identity():
+    def partial(*usages):
+        return record(state="partial", source="sglang /get_server_info", runtime="sglang", memory=_sglang_rows(*usages))
+    value = placement_comparison(partial((5, 2), (3, 1)), partial((3, 1), (5, 2)))
+    assert value["memory"] == []
+    assert value["memory_note"] == "Memory readings without a worker identity are not compared."
+
+
+@REALTIME
+async def test_placement_comparison_skips_multi_entry_rows_left_unique_by_omission(monkeypatch):
+    baseline, _ = await observe(monkeypatch, sglang((0, 2), (5, 2)), "sglang")
+    current, _ = await observe(monkeypatch, sglang((3, 2), (0, 2)), "sglang")
+    assert all(row["identified"] is False for row in baseline["memory"] + current["memory"])
+    value = placement_comparison(current, baseline)
+    assert value["memory"] == []
+    assert value["memory_note"] == "Memory readings without a worker identity are not compared."
+
+
+def test_placement_comparison_compares_single_entry_readings():
+    def partial(*usages):
+        return record(state="partial", source="sglang /get_server_info", runtime="sglang", memory=_sglang_rows(*usages))
+    single = placement_comparison(partial((5, 2)), partial((3, 1)))
+    assert single["memory_note"] is None
+    assert [row["difference"] for row in single["memory"]] == [2 * GIB, GIB]
+
+
+def test_placement_comparison_with_unique_devices_is_unchanged():
+    baseline = record(memory=[{"measure": "weights", "device": "CUDA0", "bytes": 100},
+                              {"measure": "weights", "device": "CUDA1", "bytes": 20}], source="llamacpp /models")
+    current = record(memory=[{"measure": "weights", "device": "CUDA1", "bytes": 30},
+                             {"measure": "weights", "device": "CUDA0", "bytes": 90}], source="llamacpp /models")
+    value = placement_comparison(current, baseline)
+    assert value["memory_note"] is None
+    assert value["memory"] == [{"measure": "weights", "device": "CUDA1", "baseline": 20, "current": 30, "difference": 10},
+                               {"measure": "weights", "device": "CUDA0", "baseline": 100, "current": 90, "difference": -10}]
+
+
 def test_placement_never_changes_the_comparison_outcome():
     from giraffe.reporting import compare_baseline
     from tests.test_reporting import make_report
@@ -291,7 +476,8 @@ def test_placement_never_changes_the_comparison_outcome():
     plain = compared(None, None)
     assert plain[3] is None
     for pair in [(record(), None), (None, record()), (record("cpu", 0.0), record()),
-                 (record(state="unavailable"), record(source="llamacpp /models"))]:
+                 (record(state="unavailable"), record(source="llamacpp /models")),
+                 (record(state="partial", source="sglang /get_server_info"), record())]:
         changed = compared(*pair)
         assert changed[3] is not None
         assert changed[:3] == plain[:3]
@@ -397,6 +583,19 @@ def test_cold_model_is_read_after_the_first_successful_inference(monkeypatch, di
     report, requests, calls = _virtual_run(monkeypatch, discovery, respond, stream=False)
     assert requests and calls == ["local"]
     assert _placement(report)["state"] == "observed" and _placement(report)["placement"] == "gpu"
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_sglang_run_saves_memory_only_placement(monkeypatch):
+    async def respond(request, endpoint):
+        if request.url.path == "/get_server_info":
+            return httpx.Response(200, json=sglang(model="fake-model"))
+        return httpx.Response(404, json={})
+    report, requests, calls = _virtual_run(monkeypatch, "sglang", respond)
+    assert requests and calls == ["local"] and _status(report) == "pass"
+    placement = _placement(report)
+    assert placement["state"] == "partial" and placement["placement"] is None and len(placement["memory"]) == 2
+    assert "/home/private" not in json.dumps(report.observations)
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -576,6 +775,17 @@ def test_cancelled_run_leaves_no_placement_task_running(monkeypatch):
     assert calls == ["local"] and seen["pending"] == []
     assert _placement(report)["reason"] == "Run stopped before placement could be observed."
 
+
+def test_every_discovery_engine_has_exactly_one_placement_outcome():
+    from typing import get_args
+
+    from giraffe import deployment
+    from giraffe.models import Deployment
+    engines = get_args(Deployment.model_fields["discovery"].annotation)
+    assert engines and "none" in engines
+    for engine in engines:
+        if engine != "none":
+            assert (engine in deployment.PLACEMENT_RUNTIMES) != (engine in deployment._PLACEMENT_UNREPORTED), engine
 
 
 def _stop_during_collection(monkeypatch, release_after=None, *, targets=("local",), finished=(), discovery="llamacpp"):
