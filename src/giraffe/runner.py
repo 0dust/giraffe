@@ -3161,10 +3161,11 @@ def _output_budget_guidance(config, records, check_id):
         cases = {case.fixture_id: (index, case) for index, case in enumerate(config.request_pack.cases)}
         explicit = {cases[record.workload["case_id"]][0] for record in capped
                     if record.workload.get("case_id") in cases
-                    and cases[record.workload["case_id"]][1].max_tokens is not None}
+                    and cases[record.workload["case_id"]][1].token_limit is not None}
         if explicit and len(explicit) == 1:
             index = explicit.pop()
-            field, value = f"request_pack.cases.{index}.max_tokens", config.request_pack.cases[index].max_tokens
+            case = config.request_pack.cases[index]
+            field, value = f"request_pack.cases.{index}.{case.token_field}", case.token_limit
     elif capped and all(record.workload.get("request_source") == "custom_fixtures" for record in capped):
         field, value = "custom_fixtures request max_tokens", max(record.requested_max_tokens for record in capped)
     if capped and all(r.requested_max_tokens < value for r in capped):

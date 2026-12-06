@@ -243,5 +243,11 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
                               "not correct for an answer check; an HTTP error reply is 'Server rejected the request' and "
                               "counts as an error, not a wrong answer."),
             "stack_cli": "giraffe questions show --config FILE [--request-pack PATH] --case ID [--output-format text|json]",
+            "paste_request_api": "POST /api/questions/paste/preview",
+            "paste_request_fields": ["config", "text", "names"],
+            "paste_request_cli": ("giraffe questions paste --config FILE [--request-pack PATH] --file REQUEST "
+                                  "[--name NAME ...] [--save] [--output-format text|json]"),
+            "answer_check_cli": ("giraffe questions answer-check --config FILE [--request-pack PATH] --case ID "
+                                 "--scorer none|exact|contains|json|judge [--expected TEXT] [--schema PATH] [--rubric TEXT]"),
         },
     }

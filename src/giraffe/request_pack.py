@@ -78,8 +78,8 @@ def pack_settings(config: RunConfig) -> dict[str, Any]:
                                     "source": source("request_timeout_seconds")},
         "max_output_tokens": {"value": output_limit, "source": output_source},
         "case_output_limits": [{"fixture_id": case.fixture_id,
-                                "value": case.max_tokens if case.max_tokens is not None else output_limit,
-                                "source": f"request_pack.cases.{index}.max_tokens" if case.max_tokens is not None else output_source}
+                                "value": case.token_limit if case.token_limit is not None else output_limit,
+                                "source": f"request_pack.cases.{index}.{case.token_field}" if case.token_limit is not None else output_source}
                                for index, case in enumerate(cases)],
     }
     return {
@@ -108,17 +108,20 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
         if config.stream:
             options.setdefault("stream_options", {"include_usage": True})
         messages = [message.model_dump() for message in case.messages]
+        workload = {"case_id": case.fixture_id, "request_source": "request_pack"}
+        if case.max_completion_tokens is not None:
+            workload["token_field"] = "max_completion_tokens"
         specs.append(RequestSpec(
             fixture_id=f"pack:{case.fixture_id}", scenario="request_pack",
             check_ids=[check for check in ("load", "correctness") if check in config.checks],
             messages=messages, scorer=case.scorer, expected=case.expected, schema=case.schema_,
             expected_provided="expected" in case.model_fields_set, rubric=case.rubric,
-            max_tokens=case.max_tokens or cap, stream=config.stream, options=options,
+            max_tokens=case.token_limit or cap, stream=config.stream, options=options,
             request_timeout_seconds=effective.get("request_timeout_seconds", config.request_timeout_seconds),
             deadline_source="load" if consumer == "load" else "check" if timeout_check else "run",
             timeout_check=timeout_check,
             input_chars=sum(map(message_chars, case.messages)) + tools_chars(case.tools),
-            workload={"case_id": case.fixture_id, "request_source": "request_pack"},
+            workload=workload,
         ))
     return specs
 
@@ -137,9 +140,12 @@ def _digest(value: Any) -> str:
 
 
 def _effective(spec: RequestSpec) -> dict[str, Any]:
-    return {"max_tokens": spec.max_tokens, "stream": spec.stream,
-            "request_timeout_seconds": spec.request_timeout_seconds,
-            "options": spec.options}
+    effective = {"max_tokens": spec.max_tokens, "stream": spec.stream,
+                 "request_timeout_seconds": spec.request_timeout_seconds,
+                 "options": spec.options}
+    if "token_field" in spec.workload:
+        effective["token_field"] = spec.workload["token_field"]
+    return effective
 
 
 def judging_identity(config: RunConfig) -> dict[str, Any] | None:
@@ -261,7 +267,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
             "cases": [{"fixture_id": spec.workload["case_id"], "scorer": spec.scorer,
                        "weight": cases[spec.workload["case_id"]].weight,
                        "input_chars": spec.input_chars,
-                       "requested": {"max_tokens": cases[spec.workload["case_id"]].max_tokens,
+                       "requested": {cases[spec.workload["case_id"]].token_field: cases[spec.workload["case_id"]].token_limit,
                                      "options": cases[spec.workload["case_id"]].options},
                        "effective": _effective(spec)} for spec in specs],
             "quiet_requests": summary["quiet_requests"],

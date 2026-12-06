@@ -338,6 +338,52 @@ giraffe questions show --config giraffe.yaml --request-pack questions.json --cas
 
 Add `--output-format json` for the same details as JSON.
 
+### Paste request
+
+**Paste request** turns a raw chat request body (the OpenAI-compatible JSON your
+program sent) into a saved question. In the UI, open **My questions → Add question →
+Paste request**, paste the body or pick a file, and choose **Preview**. A JSONL file
+with one request per line imports many.
+
+The preview sorts every pasted field into one of four lists:
+
+- **Kept**: stored exactly as pasted: messages (system, user, assistant, tool), tool
+  calls and results, `tools`, `tool_choice`, the token limit under the name you
+  pasted (`max_tokens` or `max_completion_tokens`) and every other request setting.
+- **Ignored**: `model`, `stream` and `n`. Each target's own model is used; a warning
+  shows when the pasted model differs from a target's.
+- **Added by run settings**: what Giraffe adds when sending, such as a token limit
+  when none was pasted, usage reporting while streaming, and run-level
+  `request_options` the request did not set. Shown for transparency; not a mismatch.
+- **Rejected**: anything Giraffe cannot send exactly as given, each with a reason:
+  unknown roles or message fields, images, multi-part content, credential-like
+  settings such as `api_key`, or both token limits. Nothing is silently dropped.
+
+The **match check** compares the request Giraffe would send with the pasted one. It
+shows "Matches the pasted request" when the only differences are in the Ignored and
+Added lists, and lists the differences otherwise. Any Rejected field blocks saving,
+and a JSONL file saves all requests or none.
+
+Questions are named `request-1`, `request-2`… by default (skipping IDs already
+saved); you can rename them in the preview, and names that clash are refused. They
+start with **No answer check**; add one later in the question editor or with
+`giraffe questions answer-check`. The original reply is never used as the expected
+answer.
+
+```sh
+# Preview: the four lists, match check and stack for each request.
+giraffe questions paste --config giraffe.json --file request.json
+# Save into the config's saved questions (JSON config) or a request-pack file.
+giraffe questions paste --config giraffe.yaml --request-pack questions.json --file requests.jsonl --save
+# Add an answer check after import.
+giraffe questions answer-check --config giraffe.yaml --request-pack questions.json \
+  --case request-1 --scorer contains --expected "refunded"
+```
+
+`--name NAME` (repeat in request order) names the questions; `--output-format json`
+prints the preview as JSON. Without `--request-pack`, `--save` rewrites the JSON
+`--config` file; for a YAML config pass `--request-pack PATH` (created if missing).
+
 ### Replay saved prompts against vLLM
 
 Edit the endpoint and model in `examples/vllm.yaml` first, then save your prompts

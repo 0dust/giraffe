@@ -451,6 +451,44 @@ def _retry_after_seconds(value: str | None) -> float | None:
     return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
 
 
+def request_stream(config: RunConfig, spec: RequestSpec) -> bool:
+    return spec.stream if spec.workload.get("logprobs") else config.stream and spec.stream
+
+
+def request_budget(config: RunConfig, spec: RequestSpec) -> int:
+    return spec.max_tokens if spec.max_tokens is not None else config.max_output_tokens
+
+
+def build_request_payload(config: RunConfig, model: str, spec: RequestSpec, *,
+                          access_probe: bool = False, session_id: str | None = None) -> dict[str, Any]:
+    """The request body before runtime token-evidence additions (usage, logprobs probe).
+
+    Pure: shared by the client and the Paste request preview's match check."""
+    stream = request_stream(config, spec)
+    options = spec.options if access_probe else config.request_options | spec.options
+    payload = {
+        key: value for key, value in options.items()
+        if key not in _RESERVED_OPTIONS and value is not None
+    }
+    if session_id is not None:
+        payload["litellm_session_id"] = session_id
+    # A saved question keeps the token-limit name it was pasted with.
+    payload.update({"model": model, "messages": spec.messages, "stream": stream,
+                    spec.workload.get("token_field", "max_tokens"): request_budget(config, spec), "n": 1})
+    if not stream:
+        payload.pop("stream_options", None)
+    if spec.scorer == "tool" and spec.tool_expectation and spec.tool_expectation.choice:
+        payload["tools"] = spec.tool_expectation.tools
+        payload.pop("parallel_tool_calls", None)
+        payload.update(spec.tool_expectation.choice.request_options())
+    # Continuous usage is a server-specific, explicit opt-in. It requires
+    # include_usage on compatible endpoints, unless the caller disables it.
+    stream_options = payload.get("stream_options")
+    if stream and isinstance(stream_options, dict) and stream_options.get("continuous_usage_stats") is True:
+        payload["stream_options"] = {"include_usage": True, **stream_options}
+    return payload
+
+
 class LLMClient:
     _supports_rate_limit_control = True
     reports_response_activity = True
@@ -697,8 +735,8 @@ class LLMClient:
         if self._client is None:
             raise RuntimeError("Use LLMClient as an async context manager")
         preparation_start = clock.perf_counter()
-        stream = spec.stream if spec.workload.get("logprobs") else self.config.stream and spec.stream
-        budget = spec.max_tokens if spec.max_tokens is not None else self.config.max_output_tokens
+        stream = request_stream(self.config, spec)
+        budget = request_budget(self.config, spec)
         record = RequestRecord(
             identity=spec.identity,
             id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
@@ -737,34 +775,17 @@ class LLMClient:
                 selected_headers["x-litellm-session-id"] = spec.workload["gateway_run"]
                 selected_headers["x-litellm-spend-logs-metadata"] = json.dumps({
                     "giraffe_run": spec.workload["gateway_run"], "giraffe_request": record.id})
-        options = spec.options if access_probe else self.config.request_options | spec.options
-        payload = {
-            key: value for key, value in options.items()
-            if key not in _RESERVED_OPTIONS and value is not None
-        }
-        if attribution:
+        payload = build_request_payload(
+            self.config, self.target.model, spec, access_probe=access_probe,
             # LiteLLM can log an explicit caller session instead of the trace header.
-            payload["litellm_session_id"] = spec.workload["gateway_run"]
-        payload.update(model=self.target.model, messages=spec.messages, stream=stream,
-                       max_tokens=budget, n=1)
-        if not stream:
-            payload.pop("stream_options", None)
+            session_id=spec.workload["gateway_run"] if attribution else None)
         if spec.scorer == "tool":
-            if spec.tool_expectation and spec.tool_expectation.choice:
-                payload["tools"] = spec.tool_expectation.tools
-                payload.pop("parallel_tool_calls", None)
-                payload.update(spec.tool_expectation.choice.request_options())
             record.tool_request_options = {key: payload[key] for key in
                 ("tools", "tool_choice", "parallel_tool_calls") if key in payload}
         request_option_keys = sorted(
             key for key, value in self.config.request_options.items()
             if key in payload and key not in _RESERVED_OPTIONS and value is not None
         ) if spec.scenario == "connection" and not access_probe else []
-        # Continuous usage is a server-specific, explicit opt-in. It requires
-        # include_usage on compatible endpoints, unless the caller disables it.
-        options = payload.get("stream_options")
-        if stream and isinstance(options, dict) and options.get("continuous_usage_stats") is True:
-            payload["stream_options"] = {"include_usage": True, **options}
         probing = spec.workload.get("performance_evidence_probe")
         # The shared key may route to a different backend from marked identities.
         if stream and not probing and not attribution:

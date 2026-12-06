@@ -36,7 +36,9 @@ def fixture_keys(config):
         "messages": spec.messages, "scorer": spec.scorer, "expected": spec.expected,
         "expected_provided": spec.expected_provided, "schema": spec.schema_, "rubric": spec.rubric,
         "max_tokens": spec.max_tokens, "timeout": float(spec.request_timeout_seconds or config.request_timeout_seconds),
-        "options": spec.options}), "scorer": spec.scorer,
+        "options": spec.options,
+        **({"token_field": spec.workload["token_field"]} if "token_field" in spec.workload else {})}),
+        "scorer": spec.scorer,
         "case_id": spec.workload.get("case_id")} for spec in specs if spec.scorer != "none"}
 
 

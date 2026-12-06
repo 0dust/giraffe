@@ -1129,26 +1129,35 @@ _CREDENTIAL_OPTION = re.compile(
 )
 
 
+def credential_option_paths(options: dict[str, Any]) -> list[str]:
+    """Paths of credential-like request settings, such as `api_key` or `extra_body.headers`."""
+    found: list[str] = []
+
+    def visit(value: Any, path: str) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                where = f"{path}.{key}" if path else key
+                if _CREDENTIAL_OPTION.search(key) or key.lower() in {
+                    "token", "tokens", "headers", "env", "environment"
+                }:
+                    found.append(where)
+                # Field names inside output schemas describe answers, not credentials.
+                elif key != "schema":
+                    visit(child, where)
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                visit(child, f"{path}[{index}]")
+
+    visit(options, "")
+    return found
+
+
 def validate_pack_options(options: dict[str, Any]) -> None:
     """Reject credential fields; leave request text and response schemas untouched."""
     if _RESERVED_PACK_OPTIONS.intersection(options):
         raise ValueError("options cannot override model/messages/tools/stream/token budget/n")
-
-    def visit(value: Any) -> None:
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if _CREDENTIAL_OPTION.search(key) or key.lower() in {
-                    "token", "tokens", "headers", "env", "environment"
-                }:
-                    raise ValueError("credential-bearing request options are not allowed")
-                # Field names inside output schemas describe answers, not credentials.
-                if key != "schema":
-                    visit(child)
-        elif isinstance(value, list):
-            for child in value:
-                visit(child)
-
-    visit(options)
+    if credential_option_paths(options):
+        raise ValueError("credential-bearing request options are not allowed")
 
 
 def validated_json_schema(schema: dict[str, Any], expected: Any = None, *,
@@ -1549,6 +1558,8 @@ class RequestPackCase(Model):
     rubric: str | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
+    # Sent under its own name instead of max_tokens; never both.
+    max_completion_tokens: int | None = Field(default=None, ge=1)
     options: dict[str, Any] = Field(default_factory=dict)
     # Tools offered to the model, sent as the request's `tools`; Giraffe never runs them.
     tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
@@ -1558,6 +1569,8 @@ class RequestPackCase(Model):
         value = handler(self)
         if self.tools is None:
             value.pop("tools", None)
+        if self.max_completion_tokens is None:
+            value.pop("max_completion_tokens", None)
         if "expected" not in self.model_fields_set:
             value.pop("expected", None)
         elif self.expected is None:
@@ -1569,6 +1582,8 @@ class RequestPackCase(Model):
     def validate_case(self):
         if not self.fixture_id.strip():
             raise ValueError("fixture_id must contain text")
+        if self.max_tokens is not None and self.max_completion_tokens is not None:
+            raise ValueError("max_tokens and max_completion_tokens cannot both be set")
         if self.scorer in {"exact", "contains", "judge"} and (
             not isinstance(self.expected, str) or not self.expected.strip()
         ):
@@ -1594,6 +1609,15 @@ class RequestPackCase(Model):
     @property
     def uses_tools(self) -> bool:
         return self.tools is not None or any(message.uses_tools for message in self.messages)
+
+    @property
+    def token_field(self) -> str:
+        """Request field that carries this case's output limit."""
+        return "max_completion_tokens" if self.max_completion_tokens is not None else "max_tokens"
+
+    @property
+    def token_limit(self) -> int | None:
+        return self.max_tokens if self.max_tokens is not None else self.max_completion_tokens
 
 
 class RequestPack(Model):

@@ -192,7 +192,7 @@ def saved_shape_warnings(config):
         estimates = [(sum(map(message_chars, case.messages)) + tools_chars(case.tools)) / 4
                      for case in config.request_pack.cases]
         cap = config.effective_check("load").get("max_output_tokens", config.max_output_tokens)
-        budgets = [case.max_tokens or cap for case in config.request_pack.cases]
+        budgets = [case.token_limit or cap for case in config.request_pack.cases]
     if not estimates and config.custom_fixtures:
         try:
             sources = load_custom_fixtures(config.custom_fixtures)
