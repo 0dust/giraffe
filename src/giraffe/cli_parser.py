@@ -419,7 +419,10 @@ def removed_flag_replacement(parsed: argparse.Namespace, flag: str, value: str |
     """What replaces a removed flag; --concurrency keeps only the halves the parsed flags leave unset."""
     if flag != "--concurrency":
         return REMOVED_FLAGS[flag]
-    value = value if value and value.isdigit() else "N"
+    try:
+        value = str(int(value))
+    except (TypeError, ValueError):
+        value = "N"
     parts = []
     if parsed.simultaneous_limit is None and not parsed.no_simultaneous_limit:
         parts.append(f"--simultaneous-limit {value}")

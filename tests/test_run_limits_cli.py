@@ -72,6 +72,29 @@ def test_a24_removed_concurrency_hint_keeps_explicit_flags(capsys, given, hint, 
     assert config.effective_check("correctness")["concurrency"] == default
 
 
+@pytest.mark.parametrize(("given", "hint", "expected"), [
+    (["--default-conc", "2", "--concurrency", "+40"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--concurrency", "1_0"], "use --simultaneous-limit 10 --default-concurrency 10.", (10, 10)),
+    (["--concurrency=+40"], "use --simultaneous-limit 40 --default-concurrency 40.", (40, 40)),
+    (["--concurrency", "\u00b2"], "use --simultaneous-limit N --default-concurrency N.", None),
+    (["--concurrency", "4.0"], "use --simultaneous-limit N --default-concurrency N.", None),
+    (["--concurrency", "abc"], "use --simultaneous-limit N --default-concurrency N.", None),
+])
+def test_removed_concurrency_hint_value_matches_int_conversion(capsys, given, hint, expected):
+    assert main(BASE + given) == 4
+    assert capsys.readouterr().err == f"giraffe: --concurrency was removed; {hint}\n"
+    if expected is None:
+        return
+    index = next(i for i, flag in enumerate(given) if flag.partition("=")[0] == "--concurrency")
+    takes_value = "=" not in given[index]
+    suggested = hint.removeprefix("use ").removesuffix(".").split()
+    applied = given[:index] + suggested + given[index + 1 + takes_value:]
+    config = configuration(parser().parse_args(BASE + applied))
+    limit, default = expected
+    assert (config.concurrency, config.default_concurrency) == (limit, default)
+    assert config.effective_check("correctness")["concurrency"] == default
+
+
 @pytest.mark.parametrize(("flag", "removed", "replacement"), [
     ("--nonstr", "--nonstream", "use --no-stream"),
     ("--struct", "--structured-output", "add json to --checks"),
