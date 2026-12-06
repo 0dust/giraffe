@@ -355,3 +355,14 @@ def test_failed_criteria_lead_over_queueing_of_unfinished_conditions():
                        "correctness below the requirement. Correct the answers or scoring configuration recorded in "
                        "the affected conditions.")
     assert "did not run requests in parallel" in detail and "Raise the parallel request limit" in detail
+
+
+@pytest.mark.parametrize("cause", ["no_baseline", "no_queue_growth"])
+def test_grouped_overlap_never_pairs_peak_and_level_across_conditions(cause):
+    # Reviewer repro: max level and max peak came from different conditions ("3 of 8" was never measured).
+    members = [_point(4, peak=3), _point(8, peak=1)]
+    text, _ = load_test._delivery_cause_remedy(_fake_run(), _target(), cause, members)
+    assert " of 8" not in text and " of 4" not in text
+    assert text.startswith("answers overlapped less than requested")
+    same, _ = load_test._delivery_cause_remedy(_fake_run(), _target(), cause, [_point(4, peak=2), _point(4, peak=2)])
+    assert same.startswith("at most 2 of 4 answers overlapped")

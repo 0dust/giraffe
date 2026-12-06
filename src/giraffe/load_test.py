@@ -2170,6 +2170,10 @@ def _delivery_cause_remedy(run, target, cause, members):
         cause_text = f"{delivery_phrase(cause, peak, engine_subject(engine))}, so {level} concurrent was never reached"
         return (cause_text if engine else f"{cause_text} ({UNATTRIBUTED})"), remedy
     window = max(((p.get("delivery_evidence") or {}).get("completion_p50_ms") or 0) for p in members)
+    # Level and peak are maxima over the group; pair them only when every condition measured the same.
+    measured = {(point["level"], point.get("server_evidenced_concurrency") or 0) for point in members}
+    overlap = (_overlap_text(level, peak) if len(measured) == 1 or peak <= 1
+               else "answers overlapped less than requested")
     return {
         "no_stream": ("streaming is off, so concurrent answers could not be observed",
                       STREAMING_OFF_REMEDY),
@@ -2183,9 +2187,9 @@ def _delivery_cause_remedy(run, target, cause, members):
         "few_streams": ("cause unknown, too few multi-chunk streamed answers to show whether answers overlapped",
                         "Use longer streamed answers (load_test.profile output tokens) or an endpoint that streams "
                         "tokens as they are generated, then rerun."),
-        "no_baseline": (f"{_overlap_text(level, peak)} but the cause is unknown without a 1-concurrent condition of the same shape",
+        "no_baseline": (f"{overlap} but the cause is unknown without a 1-concurrent condition of the same shape",
                         "Add 1 to load_test.patterns.concurrent.levels and rerun."),
-        "no_queue_growth": (f"{_overlap_text(level, peak)} but first-answer time did not grow with queue position, so the cause is unknown",
+        "no_queue_growth": (f"{overlap} but first-answer time did not grow with queue position, so the cause is unknown",
                             "Inspect the per-request timings of these conditions before changing server settings."),
     }.get(cause, (f"the client kept fewer than {level} requests open for an unidentified reason",
                   "Inspect the per-request timings of these conditions and rerun."))
