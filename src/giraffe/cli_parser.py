@@ -398,6 +398,20 @@ REMOVED_FLAGS = {"--nonstream": "use --no-stream", "--structured-output": "add j
 REMOVED_COMMANDS = {"storage": "runs list", "cleanup": "runs cleanup", "keep": "runs keep"}
 
 
+def concurrency_replacement(arguments: list[str], value: str) -> str:
+    """Replace --concurrency with only the halves the other flags leave unset, as it used to."""
+    options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+    given = {argument.partition("=")[0] for argument in options}
+    parts = []
+    if given.isdisjoint({"--simultaneous-limit", "--max-concurrency", "--no-simultaneous-limit"}):
+        parts.append(f"--simultaneous-limit {value}")
+    if "--default-concurrency" not in given:
+        parts.append(f"--default-concurrency {value}")
+    if not parts:
+        return "remove it, since your other concurrency flags already set both values"
+    return "use " + " ".join(parts)
+
+
 def reject_removed_arguments(arguments: list[str]) -> None:
     """Name the replacement of a removed command or flag before argparse sees it."""
     if arguments and arguments[0] in REMOVED_COMMANDS:
@@ -410,7 +424,7 @@ def reject_removed_arguments(arguments: list[str]) -> None:
             replacement = REMOVED_FLAGS[flag]
             if flag == "--concurrency":
                 value = value or (arguments[index + 1] if index + 1 < len(arguments) else "")
-                replacement = replacement.replace("N", value) if value.isdigit() else replacement
+                replacement = concurrency_replacement(arguments, value if value.isdigit() else "N")
             raise UsageError(f"{flag} was removed; {replacement}.")
 
 

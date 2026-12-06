@@ -48,7 +48,7 @@ def test_validate_rejects_removed_restart_settings(tmp_path, capsys):
     assert main(["validate", "--config", str(path), "--output-format", "json"]) == 4
     errors = json.loads(capsys.readouterr().out)["errors"]
     messages = [error["message"] for error in errors]
-    assert messages == [TIMEOUT_MESSAGE]
+    assert messages == [f"{TIMEOUT_MESSAGE} {SCRIPT_MESSAGE}"]
     assert {error["type"] for error in errors} == {"removed_setting"}
 
 
@@ -70,6 +70,28 @@ def test_draft_rejects_removed_restart_settings(tmp_path):
     assert error["type"] == "removed_setting"
     assert error["field"] == "targets.0.restart_script"
     assert error["msg"] == SCRIPT_MESSAGE
+
+
+NESTED_REMOVED = {"config_version": 2, "targets": [{"name": "local", "url": "http://127.0.0.1:8149/v1", "model": "demo",
+                                                   "restart_script": "/opt/restart.sh"}],
+                  "checks": ["access"], "restart_script_timeout_seconds": 60,
+                  "load_test": {"schedule": {"duration_seconds": 1, "finish_seconds": 1}}}
+FINISH_MESSAGE = "'finish_seconds' was removed; there is no replacement: each request finishes or reaches its own timeout."
+
+
+@pytest.mark.realtime(reason="TestClient app lifespan timers")
+def test_draft_reports_root_and_nested_removed_settings_together(tmp_path):
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        response = client.post("/api/config/draft", json=NESTED_REMOVED)
+    assert response.status_code == 422, response.text
+    (error,) = response.json()["detail"]
+    assert error["fields"] == ["restart_script_timeout_seconds", "targets.0.restart_script",
+                               "load_test.schedule.finish_seconds"]
+    assert "restart_command" in error["msg"] and "no replacement" in error["msg"]
+    with pytest.raises(ValidationError) as caught:
+        RunConfig.model_validate(NESTED_REMOVED)
+    for message in (SCRIPT_MESSAGE, TIMEOUT_MESSAGE, FINISH_MESSAGE):
+        assert message in str(caught.value)
 
 
 @pytest.mark.realtime(reason="TestClient app lifespan timers")

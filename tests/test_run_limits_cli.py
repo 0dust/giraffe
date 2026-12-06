@@ -33,6 +33,23 @@ def test_a24_removed_concurrency_flag_names_its_replacement(capsys, flag):
     assert config.effective_check("correctness")["concurrency"] == 40
 
 
+@pytest.mark.parametrize(("given", "hint"), [
+    (["--default-concurrency", "2"], "use --simultaneous-limit 40."),
+    (["--max-concurrency", "8"], "use --default-concurrency 40."),
+    (["--simultaneous-limit=8"], "use --default-concurrency 40."),
+    (["--no-simultaneous-limit"], "use --default-concurrency 40."),
+    (["--simultaneous-limit", "8", "--default-concurrency", "2"],
+     "remove it, since your other concurrency flags already set both values."),
+])
+def test_a24_removed_concurrency_hint_keeps_explicit_flags(capsys, given, hint):
+    assert main(BASE + given + ["--concurrency", "40"]) == 4
+    assert capsys.readouterr().err == f"giraffe: --concurrency was removed; {hint}\n"
+    if given == ["--default-concurrency", "2"]:
+        config = configuration(parser().parse_args(BASE + ["--default-concurrency", "2", "--simultaneous-limit", "40"]))
+        assert config.concurrency == 40 and config.default_concurrency == 2
+        assert config.effective_check("correctness")["concurrency"] == 2
+
+
 def test_a24_simultaneous_limit_does_not_set_default_parallelism(capsys):
     config = configuration(parser().parse_args(BASE + ["--simultaneous-limit", "40"]))
     assert config.concurrency == 40 and config.default_concurrency == 4

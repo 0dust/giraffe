@@ -296,14 +296,19 @@ class LoadPatterns(Model):
         return values
 
 
+REMOVED_TARGET_SETTINGS = {"restart_script": "'restart_script' was removed; "
+                                             "to use cold start, set restart_command for this endpoint."}
+REMOVED_SCHEDULE_SETTINGS = {"finish_seconds": "'finish_seconds' was removed; there is no replacement: "
+                                               "each request finishes or reaches its own timeout."}
+
+
 class LoadWindow(Model):
     duration_seconds: StrictInt = Field(default=15, ge=1, le=MAX_STAGE_SECONDS)
 
     @model_validator(mode="before")
     @classmethod
     def reject_removed_settings(cls, value):
-        return reject_removed_keys(value, {"finish_seconds": "'finish_seconds' was removed; there is no replacement: "
-                                           "each request finishes or reaches its own timeout."})
+        return reject_removed_keys(value, REMOVED_SCHEDULE_SETTINGS)
 
 
 class ResponseCriteria(Model):
@@ -872,8 +877,7 @@ class Target(Model):
     @model_validator(mode="before")
     @classmethod
     def reject_removed_settings(cls, value):
-        return reject_removed_keys(value, {"restart_script": "'restart_script' was removed; "
-                                           "to use cold start, set restart_command for this endpoint."})
+        return reject_removed_keys(value, REMOVED_TARGET_SETTINGS)
 
     @model_serializer(mode="wrap")
     def serialize_optional_identity_settings(self, handler):
@@ -1830,6 +1834,15 @@ class RunConfig(Model):
         if "restart_script_timeout_seconds" in value:
             problems.append(("restart_script_timeout_seconds", "'restart_script_timeout_seconds' was removed; "
                              "cold start uses each target's restart_command."))
+        if problems:  # Raising here skips the nested validators, so report their removed keys too.
+            targets = value.get("targets")
+            for index, target in enumerate(targets if isinstance(targets, list) else []):
+                if isinstance(target, dict) and "restart_script" in target:
+                    problems.append((f"targets.{index}.restart_script", REMOVED_TARGET_SETTINGS["restart_script"]))
+            load_test = value.get("load_test")
+            schedule = load_test.get("schedule") if isinstance(load_test, dict) else None
+            if isinstance(schedule, dict) and "finish_seconds" in schedule:
+                problems.append(("load_test.schedule.finish_seconds", REMOVED_SCHEDULE_SETTINGS["finish_seconds"]))
         raise_removed_settings(problems)
         return value
 
