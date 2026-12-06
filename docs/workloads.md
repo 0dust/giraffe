@@ -502,7 +502,7 @@ family, the rounds (3–30, default 10) and **Save answers**; the button shows t
 request count ("Send 30 requests"). From the CLI:
 
 ```sh
-# Preview: request count, AI judge requests, minimum rounds and any refusal. Sends nothing.
+# Preview: request count, AI evaluator requests, minimum rounds and any refusal. Sends nothing.
 giraffe compare-variant --config giraffe.yaml --request-pack questions.json --target local \
   --case refund.v2 --case refund.v3 --rounds 10 --dry-run
 giraffe compare-variant --config giraffe.yaml --request-pack questions.json --target local \
@@ -515,7 +515,7 @@ giraffe report runs/<run> --output-format json
 - **Rounds.** Each round sends every selected question once, in a newly
   shuffled order, one streamed request at a time, with the same settings except
   what each question stores. There are no traffic stages or restarts.
-  Requests = rounds × questions; AI judge requests are counted separately.
+  Requests = rounds × questions; AI evaluator requests are counted separately.
 - **Limits.** The run keeps your Max requests and Max duration. When Max requests
   cannot fit every round, the run is refused before sending and names the limit, for example
   `Cannot compare variant: 30 requests exceed the run's maximum of 20 requests (Max requests).`

@@ -1901,11 +1901,12 @@ main > #report-results { padding-top:20px; }
 .compare-inline .compare-empty { padding: 14px 0 0; }
 .compare-table { margin-top: 0; }
 .compare-table thead th { vertical-align: bottom; }
-.compare-th { display: inline-flex; align-items: center; gap: 4px; }
+.compare-th { display: inline; }
+.compare-th .field-info { vertical-align: middle; }
 .compare-table td, .compare-table tbody th { vertical-align: top; }
-.compare-table th, .compare-table td { padding: 9px 10px; }
+.compare-table th, .compare-table td { padding: 9px 7px; }
 .compare-table thead th { white-space: normal; }
-.compare-table tbody th { font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--text); white-space: normal; overflow-wrap: anywhere; min-width: 130px; max-width: 220px; }
+.compare-table tbody th { font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--text); white-space: normal; overflow-wrap: anywhere; min-width: 104px; max-width: 200px; }
 .compare-table tbody th .text-button { min-height: 0; text-align: left; }
 .compare-table .compare-change { display: block; margin-top: 2px; color: var(--text-3); font-size: 12px; font-weight: 400; }
 .compare-table td.compare-answers { min-width: 72px; }
@@ -1916,7 +1917,7 @@ main > #report-results { padding-top:20px; }
 .compare-row.is-selected th { box-shadow: inset 3px 0 0 var(--accent); }
 .compare-reference-tag { display: inline-block; color: var(--text-2); font-size: 12.5px; }
 .compare-table thead th.compare-verdict-group { border-bottom: 1px solid var(--line); }
-.compare-verdict-cell { display: grid; justify-items: start; gap: 4px; min-width: 118px; max-width: 170px; }
+.compare-verdict-cell { display: grid; justify-items: start; gap: 4px; min-width: 96px; max-width: 150px; }
 .compare-verdict-cell small { display: block; margin: 0; color: var(--text-2); font-size: 12px; }
 .compare-verdict { height: auto; min-height: 22px; padding: 2px 9px; border-radius: 11px; white-space: normal; }
 .compare-detail { display: grid; gap: 12px; padding-top: 4px; }

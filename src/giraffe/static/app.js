@@ -2639,6 +2639,8 @@ function compareChoiceChanged(event) {
 let compareTimer=null;
 function syncCompareChoice() {
   const draft=state.datasetTry,choices=compareChoices();if(!draft?.compare||!choices)return;
+  // A field's change event repeats the input event already handled: keep that preview so the click that blurred it lands.
+  const key=JSON.stringify(choices);if(key===draft.compare.key&&(draft.compare.pending||draft.compare.preview))return;draft.compare.key=key;
   const boxes=$$('input[name="compare_question"]'),full=choices.fixture_ids.length>=compareLimits().questions;
   for(const box of boxes)box.disabled=!box.checked&&full;
   syncCompareRoundsHint(null);
@@ -4087,6 +4089,11 @@ document.addEventListener('change',event=>{
 let navigationPrefix=0;
 document.addEventListener('keydown',event=>{
   if(event.isComposing)return;
+  // Enter in a Compare variant field starts the comparison when it is ready, never the dialog's Send one request.
+  if(event.key==='Enter'&&event.target.closest?.('#compare-variant-choice')&&event.target.matches?.('input,select')){
+    event.preventDefault();const button=$('#compare-variant-choice [data-action="compare-variant"]');
+    if(button&&!button.disabled&&!event.repeat)startCompareVariant();return;
+  }
   if(state.setupWorkspace){
     const editing=event.target.closest?.('input,textarea,select,[contenteditable="true"]');
     const command=(event.metaKey||event.ctrlKey)&&['Enter','k'].includes(event.key);

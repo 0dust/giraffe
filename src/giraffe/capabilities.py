@@ -236,7 +236,7 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
             "compare_variant_behavior": ("One target; the reference (default: the family's original) and up to 10 other "
                                          "questions of its family; 3-30 rounds (default 10), each sending every question once "
                                          "in a new shuffled order, one streamed request at a time. Requests = rounds × "
-                                         "questions; AI judge requests are separate. Refused before sending when Max requests, "
+                                         "questions; AI evaluator requests are separate. Refused before sending when Max requests, "
                                          "or Max duration by latency estimates from earlier runs, cannot fit every round; "
                                          "without an estimate the preview warns that Max duration may stop the run early. "
                                          "If the server cannot stream, the request that found it is resent once without "

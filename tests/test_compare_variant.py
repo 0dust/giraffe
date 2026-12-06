@@ -607,7 +607,9 @@ def test_durations_use_one_rule(value, text):
 
 
 def test_signed_durations_and_token_counts():
-    assert cv._signed_ms(-0.004) == "−0.0040 ms" and cv._signed_ms(0.07) == "+0.070 ms"
+    assert cv._signed_ms(-0.004) == "<0.01 ms" and cv._signed_ms(0.07) == "+0.070 ms"
+    assert cv._signed_ms(-0.00052) == "<0.01 ms" and cv._signed_ms(0.0) == "0.00 ms"
+    assert cv._signed_ms(-0.01) == "−0.010 ms"
     assert cv._signed_ms(None) == "not measured"
     assert cv._tokens(1234567.0) == "1,234,567" and cv._tokens(2.5) == "3"
 
@@ -996,3 +998,85 @@ assert.deepEqual(answers,['3/3 correct','0/0 correct · 3 not scored']);
 const result=main.querySelectorAll('.compare-round')[0].querySelectorAll('.compare-result')[1].textContent;
 assert.match(result,/Unscored/);assert.doesNotMatch(result,/Answered with a tool call/);
 """, dom=True)
+
+
+# UI/UX review of PR 308
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_change_after_input_keeps_the_preview_so_one_click_sends():
+    from tests.test_ux_results import run_render_checks
+
+    run_render_checks(r"""
+let choices={target_name:'local',reference:'a',fixture_ids:['a.v2'],rounds:3,save_answers:true};
+compareChoices=()=>choices;renderComparePreview=()=>{};
+const draft={compare:{sequence:0,preview:null,pending:false,error:''}};state.datasetTry=draft;
+syncCompareChoice();assert.equal(draft.compare.sequence,1);assert.equal(draft.compare.pending,true);
+draft.compare.pending=false;draft.compare.preview={requests:6};
+// The blur after typing fires change with the same choices: the preview (and the enabled button) stay.
+syncCompareChoice();assert.equal(draft.compare.sequence,1);assert.deepEqual(draft.compare.preview,{requests:6});
+choices={...choices,rounds:4};syncCompareChoice();
+assert.equal(draft.compare.sequence,2);assert.equal(draft.compare.preview,null);
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_enter_in_compare_fields_never_sends_one_request():
+    from tests.test_ux_results import run_render_checks
+
+    run_render_checks(r"""
+let started=0;startCompareVariant=()=>{started++;};
+document.querySelector('#main').innerHTML='<form id="dataset-try-form"><section id="compare-variant-choice"><input id="rounds" name="compare_rounds" type="number"><button type="button" data-action="compare-variant">Send 6 requests</button></section><button type="submit">Send one request</button></form>';
+const press=target=>{let prevented=false;listeners.keydown({key:'Enter',target,preventDefault(){prevented=true;}});return prevented;};
+const rounds=document.querySelector('#rounds'),button=document.querySelector('[data-action="compare-variant"]');
+assert.equal(press(rounds),true);assert.equal(started,1);
+button.disabled=true;assert.equal(press(rounds),true);assert.equal(started,1);
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_results_table_fits_neutral_same_verdict_labels_and_answers_help():
+    from tests.test_ux_results import run_render_checks
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    records = [record(name, number, position, score=True, elapsed_ms=10.0, input_tokens=5, cached_prompt_tokens=4)
+               for number in (1, 2, 3) for position, name in enumerate(("refund", "refund.v2"))]
+    section = cv.build_comparison(config, records)
+    assert section["rows"][1]["verdicts"]["answers"]["verdict"] == "Same"
+    section["judge_requests"] = {"completed": 2, "planned": 3, "errors": 0}
+    saved = json.loads(RunReport(
+        run_id="r1", started_at="2026-12-06T00:00:00+00:00", finished_at="2026-12-06T00:01:00+00:00",
+        overall="skipped", manifest={"config": config.model_dump(mode="json")}, requests=records,
+        observations={"compare_variant": section}).model_dump_json())
+    run_render_checks("const saved=" + json.dumps(saved) + r""";
+state.detail={id:'r1',state:'completed',kind:'compare_variant',report:saved};renderDetail();
+const main=document.querySelector('#main');
+const box=main.querySelector('.compare-table');
+assert.equal(box.getAttribute('tabindex'),'0');assert.equal(box.getAttribute('role'),'region');
+assert.equal(box.getAttribute('aria-label'),'Compare variant results');
+const same=[...main.querySelectorAll('.compare-verdict')].find(pill=>/^Same/.test(pill.textContent));
+assert.match(same.getAttribute('class'),/status measured/);
+assert.match(main.querySelector('#field-compare_answers-help-text').textContent,/output limit/);
+assert.match(main.innerHTML,/AI evaluator requests: 2 of 3/);
+assert.match(main.querySelector('.compare-round').textContent,/uncached 1 token ·/);
+const pick=main.querySelector('#condition-selection .eyebrow');
+assert.equal(pick.textContent,'Individual requests');
+""", dom=True)
+    css = (Path(__file__).parents[1] / "src/giraffe/static/styles.css").read_text()
+    assert ".compare-th { display: inline; }" in css  # headers wrap with their i button instead of widening columns
+    assert "min-width: 96px; max-width: 150px;" in css
+
+
+def test_cli_wording_matches_the_ui():
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    preview = {"reference": "refund", "variants": 1, "rounds": 3, "requests": 6, "questions": ["refund", "refund.v2"],
+               "judge_requests": 3, "minimum_rounds": 6, "save_answers": True, "warnings": [], "refusal": None}
+    assert "AI evaluator requests: 3 (separate from the request count)" in cv.preview_lines(config, preview)
+    records = [record(name, number, position, score=True, elapsed_ms=10.0, input_tokens=5, cached_prompt_tokens=4)
+               for number in (1, 2, 3) for position, name in enumerate(("refund", "refund.v2"))]
+    text = "\n".join(cv.comparison_lines(cv.build_comparison(config, records)))
+    assert "input 5 tokens · uncached 1 token" in text and "1 tokens" not in text
+    assert "output limit" in cv.DEFINITIONS["answers"]
+    root = Path(__file__).parents[1] / "src/giraffe"
+    for path in ("static/app.js", "static/run-view.mjs", "compare_variant.py", "capabilities.py"):
+        assert not {"AI judge requests", "AI evaluation requests"} & {
+            phrase for phrase in ("AI judge requests", "AI evaluation requests") if phrase in (root / path).read_text()}

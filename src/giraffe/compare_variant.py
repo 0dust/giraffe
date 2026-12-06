@@ -64,6 +64,9 @@ DEFINITIONS = {
                 "with the reference (Bonferroni). A round counts only when both values are measured; "
                 "equal values are neither a win nor a loss.",
     "rounds": "Only complete rounds count; a round cut short by Stop or a run limit is left out.",
+    "answers": "Correct replies out of scored replies. A reply is not scored when the answer check cannot judge it, "
+               "for example when the output limit cut it off before a complete answer; errors and tool-call "
+               "replies are counted separately. Unknown: one of the two questions has no scored reply.",
 }
 
 
@@ -201,8 +204,8 @@ def preview_lines(config: Any, result: dict) -> list[str]:
              f"{config.targets[0].name} · {result['rounds']} rounds",
              f"Send {result['requests']:,} requests ({result['rounds']} rounds × {len(result['questions'])} questions, "
              "one at a time)",
-             f"AI judge requests: {result['judge_requests']:,}" + (" (separate from the request count)"
-                                                                   if result["judge_requests"] else ""),
+             f"AI evaluator requests: {result['judge_requests']:,}" + (" (separate from the request count)"
+                                                                       if result["judge_requests"] else ""),
              f"Minimum rounds for a timing verdict with {variants} question{'s' if variants != 1 else ''} compared: "
              f"{result['minimum_rounds']}",
              "Save answers: " + ("on" if result["save_answers"] else "off")]
@@ -466,11 +469,18 @@ def _ms(value: float | None) -> str:
 def _signed_ms(value: float | None) -> str:
     if value is None:
         return NOT_MEASURED
+    if value and abs(value) < 0.01:
+        return "<0.01 ms"  # a sign and digits this small are noise; the same as compareSigned in run-view.mjs
     return ("+" if value > 0 else "\u2212" if value < 0 else "") + _ms(abs(value))
 
 
 def _tokens(value: float) -> str:
     return _fixed(value, 0)
+
+
+def _token_count(value: float) -> str:
+    text = _tokens(value)
+    return f"{text} {'token' if text == '1' else 'tokens'}"
 
 
 def _verdict_line(title: str, verdict: dict) -> str:
@@ -525,11 +535,11 @@ def comparison_lines(section: dict, *, replies: bool = False) -> list[str]:
         medians = [f"first output {_ms(row['first_output_ms'])}",
                    f"per output token {_ms(row['time_per_output_token_ms'])}", f"total {_ms(row['total_ms'])}"]
         if row["input_tokens"] is not None:
-            medians.append(f"input {_tokens(row['input_tokens'])} tokens")
+            medians.append(f"input {_token_count(row['input_tokens'])}")
         if row["uncached_input_tokens"] is not None:
-            medians.append(f"uncached {_tokens(row['uncached_input_tokens'])} tokens")
+            medians.append(f"uncached {_token_count(row['uncached_input_tokens'])}")
         if row["reasoning_tokens"] is not None:
-            medians.append(f"reasoning {_tokens(row['reasoning_tokens'])} tokens")
+            medians.append(f"reasoning {_token_count(row['reasoning_tokens'])}")
         lines.append("  Median: " + " · ".join(medians))
         if row["verdicts"]:
             lines.append("  " + _verdict_line("Time to first output", row["verdicts"]["first_output"]))
