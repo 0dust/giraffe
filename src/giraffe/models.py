@@ -1207,6 +1207,15 @@ class RequestPackMessage(Model):
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_null_tool_fields(cls, data):
+        # An explicit null tool field means no tool field: never sent, never hashed.
+        if isinstance(data, dict) and any(key in data and data[key] is None for key in ("tool_calls", "tool_call_id")):
+            data = {key: value for key, value in data.items()
+                    if not (key in {"tool_calls", "tool_call_id"} and value is None)}
+        return data
+
     @model_serializer(mode="wrap")
     def only_set_fields(self, handler):
         # A plain {role, content} message dumps exactly as before; content: null
@@ -1279,6 +1288,8 @@ def validate_stack(messages: list[RequestPackMessage]) -> None:
             call_id = message.tool_call_id
             if not isinstance(call_id, str) or not call_id.strip():
                 raise ValueError(f"{where}: tool result needs the tool_call_id of the call it answers")
+            if not call_id.isprintable():
+                raise ValueError(f"{where}: tool_call_id must be printable text without control characters")
             if not isinstance(message.content, str):
                 raise ValueError(f"{where}: tool result content must be text (it may be empty)")
             if call_id in answered:
@@ -1301,10 +1312,14 @@ def validate_stack(messages: list[RequestPackMessage]) -> None:
             call_id = call["id"]
             if not isinstance(call_id, str) or not call_id.strip():
                 raise ValueError(f"{where}: tool call id must contain text")
+            if not call_id.isprintable():
+                raise ValueError(f"{where}: tool call id must be printable text without control characters")
             if call["type"] != "function":
                 raise ValueError(f"{where}: tool call type must be \"function\"")
             if not isinstance(function["name"], str) or not function["name"].strip():
                 raise ValueError(f"{where}: tool call {call_id!r} needs a function name")
+            if not function["name"].isprintable():
+                raise ValueError(f"{where}: tool call {call_id!r} function name must be printable text without control characters")
             arguments = function["arguments"]
             try:
                 if not isinstance(arguments, str):
