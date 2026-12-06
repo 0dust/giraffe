@@ -2395,6 +2395,13 @@ class ConfigDraft(RunConfig):
     targets: list[DraftTarget] = Field(min_length=1)
     checks: list[str] = Field(default_factory=lambda: list(DEFAULT_CHECKS))
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_compare_variant(cls, values: Any) -> Any:
+        """A Compare variant run's saved config opens as ordinary editable settings."""
+        if isinstance(values, dict) and "compare_variant" in values:
+            values = {key: value for key, value in values.items() if key != "compare_variant"}
+        return values
 
     def validate_request_pack_presence(self) -> None:
         # Selecting an empty dataset is a valid editing state, never a runnable one.

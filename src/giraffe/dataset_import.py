@@ -156,5 +156,5 @@ def try_example_config(draft: ConfigDraft, fixture_id: str, target_name: str) ->
                   request_pack={"version": 1, "cases": [strip_family(case.model_dump(mode="json"))]},
                   max_output_tokens=effective.get("max_output_tokens", draft.max_output_tokens),
                   request_timeout_seconds=effective.get("request_timeout_seconds", draft.request_timeout_seconds),
-                  limits=draft.effective_check("correctness")["limits"], test_options={})
+                  limits=draft.effective_check("correctness")["limits"], test_options={}, compare_variant=None)
     return RunConfig.model_validate(values)

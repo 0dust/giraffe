@@ -168,7 +168,7 @@ async function api(path, options={}) {
   let body;
   try { body = await response.json(); } catch(error) { if(error.name==='AbortError')throw error;throw new Error(`The local server returned an unreadable response (${response.status}).`); }
   if (!response.ok) {
-    if(response.status===404 && (path.startsWith('/api/config/')||path==='/api/datasets/preview'||path==='/api/runs/try-example'||path.startsWith('/api/questions/'))){
+    if(response.status===404 && (path.startsWith('/api/config/')||path==='/api/datasets/preview'||path==='/api/runs/try-example'||path.startsWith('/api/runs/compare-variant')||path.startsWith('/api/questions/'))){
       const error=new Error('The running Giraffe server does not support this configuration operation. Restart giraffe ui from the updated installation, then refresh this page and try again.');
       error.status=response.status;throw error;
     }
@@ -2599,19 +2599,19 @@ function openTryExample(index,targetName=null) {
   }catch(error){configError(error);}
 }
 // Compare variant (Try one on a question whose family has two or more questions).
-const COMPARE_MAX_QUESTIONS=10,COMPARE_ROUNDS={min:3,max:30,default:10};
+// Bounds come from the RunConfig schema (bootstrap limits), never copied into browser code.
+const COMPARE_DEFAULT_ROUNDS=10;
+const compareLimits=()=>({questions:state.bootstrap.limits['compare_variant.questions'].maxItems,rounds:state.bootstrap.limits['compare_variant.rounds']});
 function questionFamily(cases,id) {
   const byId=new Map(cases.map(item=>[item.fixture_id,item]));
   const root=start=>{let current=start;const seen=new Set();while(!seen.has(current)&&byId.has(byId.get(current)?.parent)){seen.add(current);current=byId.get(current).parent;}return current;};
   const top=root(id);
   return {root:top,members:cases.map(item=>item.fixture_id).filter(other=>root(other)===top)};
 }
-// Smallest round count where a clean sweep passes the Bonferroni-corrected two-sided sign test.
-function compareMinimumRounds(variants){let n=1;while(2*0.5**n>0.05/Math.max(1,variants))n++;return n;}
 function renderCompareChoice(item,family) {
   const help='Each round sends the reference and every chosen question once, in a newly shuffled order, one request at a time, with identical settings except what each question stores. Timing verdicts (time to first output, time per output token) compare the two questions round by round: a round counts when both values are measured, and equal values are neither a win nor a loss. "Faster" or "Slower" needs a two-sided sign test at 5%, divided by the number of questions compared (Bonferroni); otherwise, or with too few rounds, the verdict is "Inconclusive". Total time is shown without a verdict. Answers compare correct counts. Stopping keeps completed rounds.';
-  const others=family.members.filter(id=>id!==family.root),checked=new Set(item.fixture_id===family.root?others.slice(0,COMPARE_MAX_QUESTIONS):[item.fixture_id]);
-  return `<section id="compare-variant-choice" class="compare-variant-choice example-check" aria-labelledby="compare-variant-title"><div class="field-label"><h3 id="compare-variant-title">Compare variant</h3>${infoHelp('compare_variant','Compare variant',help)}</div>${selectField('compare_reference','Reference',family.members.map(id=>`<option value="${escape(id)}" ${id===family.root?'selected':''}>${escape(id)}${id===family.root?' · original':''}</option>`).join(''),{hint:'',help:''})}<fieldset class="compare-questions"><legend>Compare with <span class="hint">up to ${COMPARE_MAX_QUESTIONS}</span></legend><div id="compare-question-list">${compareQuestionList(family.members,family.root,checked)}</div></fieldset>${renderField('compare_rounds','Rounds',`<input id="field-compare_rounds" name="compare_rounds" type="number" min="${COMPARE_ROUNDS.min}" max="${COMPARE_ROUNDS.max}" step="1" value="${COMPARE_ROUNDS.default}" aria-describedby="field-compare_rounds-hint">`,{hint:'',hintAlways:true,help:'',includeLimitHelp:false})}<label class="trial-retention"><input name="compare_save_answers" type="checkbox" checked><span>Save answers</span></label><div id="compare-variant-preview" class="compare-preview" role="status" aria-live="polite"></div><div class="actions"><button type="button" class="button primary" data-action="compare-variant" disabled>Checking request count…</button></div></section>`;
+  const others=family.members.filter(id=>id!==family.root),checked=new Set(item.fixture_id===family.root?others.slice(0,compareLimits().questions):[item.fixture_id]);
+  return `<section id="compare-variant-choice" class="compare-variant-choice example-check" aria-labelledby="compare-variant-title"><div class="field-label"><h3 id="compare-variant-title">Compare variant</h3>${infoHelp('compare_variant','Compare variant',help)}</div>${selectField('compare_reference','Reference',family.members.map(id=>`<option value="${escape(id)}" ${id===family.root?'selected':''}>${escape(id)}${id===family.root?' · original':''}</option>`).join(''),{hint:'',help:''})}<fieldset class="compare-questions"><legend>Questions to send <span class="hint">up to ${compareLimits().questions}</span></legend><div id="compare-question-list">${compareQuestionList(family.members,family.root,checked)}</div></fieldset>${renderField('compare_rounds','Rounds',`<input id="field-compare_rounds" name="compare_rounds" type="number" min="${compareLimits().rounds.minimum}" max="${compareLimits().rounds.maximum}" step="1" value="${COMPARE_DEFAULT_ROUNDS}" aria-describedby="field-compare_rounds-hint">`,{hint:'',hintAlways:true,help:'',includeLimitHelp:false})}<label class="trial-retention"><input name="compare_save_answers" type="checkbox" checked><span>Save answers</span></label><div id="compare-variant-preview" class="compare-preview" role="status" aria-live="polite"></div><div class="actions"><button type="button" class="button primary" data-action="compare-variant" disabled>Checking request count…</button></div></section>`;
 }
 function compareQuestionList(members,reference,checked) {
   return members.filter(id=>id!==reference).map(id=>`<label class="compare-question"><input type="checkbox" name="compare_question" value="${escape(id)}" ${checked.has(id)?'checked':''}><span>${escape(id)}</span></label>`).join('');
@@ -2635,12 +2635,11 @@ function compareChoiceChanged(event) {
 let compareTimer=null;
 function syncCompareChoice() {
   const draft=state.datasetTry,choices=compareChoices();if(!draft?.compare||!choices)return;
-  const boxes=$$('input[name="compare_question"]'),full=choices.fixture_ids.length>=COMPARE_MAX_QUESTIONS;
+  const boxes=$$('input[name="compare_question"]'),full=choices.fixture_ids.length>=compareLimits().questions;
   for(const box of boxes)box.disabled=!box.checked&&full;
-  const k=Math.max(1,choices.fixture_ids.length),minimum=compareMinimumRounds(k);
-  const hint=$('#field-compare_rounds-hint');if(hint)hint.textContent=`${COMPARE_ROUNDS.min}–${COMPARE_ROUNDS.max}. A timing verdict needs at least ${minimum} rounds with ${k} ${k===1?'question':'questions'} compared.`;
+  syncCompareRoundsHint(null);
   draft.compare.sequence++;draft.compare.preview=null;draft.compare.error='';
-  const local=!choices.fixture_ids.length?'Choose at least one question to compare with the reference.':!Number.isInteger(choices.rounds)||choices.rounds<COMPARE_ROUNDS.min||choices.rounds>COMPARE_ROUNDS.max?`Choose ${COMPARE_ROUNDS.min} to ${COMPARE_ROUNDS.max} rounds.`:'';
+  const local=!choices.fixture_ids.length?'Choose at least one question to compare with the reference.':!Number.isInteger(choices.rounds)||choices.rounds<compareLimits().rounds.minimum||choices.rounds>compareLimits().rounds.maximum?`Choose ${compareLimits().rounds.minimum} to ${compareLimits().rounds.maximum} rounds.`:'';
   draft.compare.pending=!local;draft.compare.error=local;renderComparePreview();
   clearTimeout(compareTimer);if(!local)compareTimer=setTimeout(()=>previewCompareVariant(draft,draft.compare.sequence),200);
 }
@@ -2654,10 +2653,17 @@ async function previewCompareVariant(draft,sequence) {
   }catch(error){if(state.datasetTry!==draft||draft.compare.sequence!==sequence)return;draft.compare.error=error.message;}
   draft.compare.pending=false;renderComparePreview();
 }
+// The minimum rounds for a timing verdict come from the preview (compare_variant.minimum_rounds), never a copy of the rule.
+function syncCompareRoundsHint(preview) {
+  const hint=$('#field-compare_rounds-hint');if(!hint)return;
+  const k=preview?.variants;
+  hint.textContent=`${compareLimits().rounds.minimum}–${compareLimits().rounds.maximum}.${preview?` A timing verdict needs at least ${preview.minimum_rounds} rounds with ${k} ${k===1?'question':'questions'} compared.`:''}`;
+}
 function renderComparePreview() {
   const draft=state.datasetTry,compare=draft?.compare,element=$('#compare-variant-preview'),button=$('#compare-variant-choice [data-action="compare-variant"]');
   if(!compare||!element||!button)return;
   const preview=compare.preview,refusal=compare.error || preview?.refusal || '';
+  if(preview)syncCompareRoundsHint(preview);
   element.innerHTML=`${preview?.judge_requests?`<p class="hint">Plus ${counted(preview.judge_requests,'AI evaluator request')} after the rounds.</p>`:''}${(preview?.warnings || []).map(warning=>`<p class="notice warning">${escape(warning)}</p>`).join('')}${refusal?`<p class="error-message">${escape(refusal)}</p>`:''}`;
   button.disabled=Boolean(refusal)||compare.pending||!preview||Boolean(state.active)||state.submitting;
   button.textContent=preview&&!compare.pending?`Send ${number(preview.requests)} ${preview.requests===1?'request':'requests'}`:compare.pending?'Checking request count…':'Send requests';
@@ -3492,7 +3498,8 @@ function renderDetail() {
   if(!report){
     const hadTestDialog=$('#test-dialog')?.open;if(hadTestDialog)closeConditionDialog({reveal:false});
     const summary=d.summary,records=d.live_requests||[],partial=summaryReport(d),counts=bestKnownCounts(null,d);
-    patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">Run ${escape(d.id)}</div><h1>${userStopped(partial)?'Stopped by you':'Run could not finish'}</h1>${userStopped(partial)?renderGuidance(partial,d):`<p>${summary?'Only a summary was saved; request evidence may be unavailable.':'No report was saved. Review the error and settings before trying again.'}</p>`}</div></div>${notice(d.error || 'The runner did not produce a report.','error')}${renderReportToolbar()}${renderPerformance()}<section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${runViewState.reportView.tab==='results'?'':'hidden'}>${summary?`<section class="panel saved-summary"><h2>Saved summary</h2><p>Recorded overall: ${escape(statusLabels[summary.overall] || summary.overall)}${counts?` · ${counted(counts.sent,'request')} sent`:""}</p>${renderRequestCounts(partial,d)}<section id="result-content">${renderChecks(partial)}</section></section>`:'<section class="panel check-verdict-summary"><h2>Checks & evidence</h2><p>No final check verdicts were saved.</p></section>'}${renderTests(records,{conditions:d.live_conditions||[],live:false})}${renderLiveLoadResults(d)}${renderAllRequests(records)}${renderDiagnostics(null,d)}</section><div class="actions">${keepButton()}${summary?resultActions(partial):''}<button class="button" data-action="rerun">Run again</button><a class="button" href="#runs">Back to runs</a></div>`);syncAllRequestsFilter();syncPerformanceSelection();if(hadTestDialog)$(`#tab-${runViewState.reportView.tab}`)?.focus({preventScroll:true});return;
+    const compare=isCompareRun(null,d)?compareHeading(null,d):null;
+    patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">${compare?'Compare variant · ':''}Run ${escape(d.id)}</div><h1>${userStopped(partial)?'Stopped by you':'Run could not finish'}</h1>${compare?`<p class="result-guidance">${escape(compare.rounds)}</p>`:''}${userStopped(partial)?renderGuidance(partial,d):`<p>${summary?'Only a summary was saved; request evidence may be unavailable.':'No report was saved. Review the error and settings before trying again.'}</p>`}</div></div>${notice(d.error || 'The runner did not produce a report.','error')}${renderReportToolbar()}${renderPerformance()}<section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${runViewState.reportView.tab==='results'?'':'hidden'}>${summary?`<section class="panel saved-summary"><h2>Saved summary</h2><p>Recorded overall: ${escape(statusLabels[summary.overall] || summary.overall)}${counts?` · ${counted(counts.sent,'request')} sent`:""}</p>${renderRequestCounts(partial,d)}<section id="result-content">${renderChecks(partial)}</section></section>`:'<section class="panel check-verdict-summary"><h2>Checks & evidence</h2><p>No final check verdicts were saved.</p></section>'}${renderTests(records,{conditions:d.live_conditions||[],live:false})}${renderLiveLoadResults(d)}${renderAllRequests(records)}${renderDiagnostics(null,d)}</section><div class="actions">${keepButton()}${summary&&!compare?resultActions(partial):''}${compare?'':'<button class="button" data-action="rerun">Run again</button>'}<a class="button" href="#runs">Back to runs</a></div>`);syncAllRequestsFilter();syncPerformanceSelection();if(hadTestDialog)$(`#tab-${runViewState.reportView.tab}`)?.focus({preventScroll:true});return;
   }
   renderReport();
 }

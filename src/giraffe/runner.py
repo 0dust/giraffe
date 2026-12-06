@@ -1623,7 +1623,9 @@ class _Run:
                         results[index] = await self.request(
                             target, client, spec, request_parameters=request_parameters)
                         if after_request is not None:
-                            after_request(index, results[index])
+                            outcome = after_request(index, results[index])
+                            if asyncio.iscoroutine(outcome):
+                                await outcome
                     except BaseException:
                         failed = True
                         current = asyncio.current_task()
@@ -3840,8 +3842,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                              memory_limit_interrupted=memory_required_interrupted)
     if config.compare_variant is not None:
         from .compare_variant import build_comparison, without_verdict
-        checks, overall = without_verdict(checks)
         observations["compare_variant"] = build_comparison(config, run.records, judging=judging_summary)
+        checks, overall = without_verdict(checks, observations["compare_variant"])
     report = RunReport(run_id=run_id, suite_version=__version__,
                      started_at=started_at, finished_at=_now(),
                      overall=overall, manifest=manifest, checks=checks,

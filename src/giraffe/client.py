@@ -91,6 +91,9 @@ def no_response_failure(record: RequestRecord, *, include_timeouts=True) -> bool
         f"request failed ({kind.__name__})" for kind in network_errors}
 
 
+JSON_INSTEAD_OF_SSE = "endpoint returned JSON instead of an SSE stream"
+
+
 class _ProtocolError(Exception):
     pass
 
@@ -1388,7 +1391,7 @@ class LLMClient:
                     if stream:
                         if "application/json" in response.headers.get("content-type", ""):
                             _object(await _limited_body(response, on_body=body_received))
-                            raise _ProtocolError("endpoint returned JSON instead of an SSE stream")
+                            raise _ProtocolError(JSON_INSTEAD_OF_SSE)
                         chunk_limit = spec.cancel_after_chunks
                         terminal_usage = (None, None, None)
                         events = _sse_events(response, on_read=stream_body_received,

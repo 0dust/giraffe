@@ -24,11 +24,14 @@ Definitions (also in each section's ``definitions``):
 from __future__ import annotations
 
 import json
+import math
 import random
 from collections import defaultdict
+from decimal import ROUND_HALF_UP, Decimal
 from statistics import median
 from typing import Any
 
+from .client import JSON_INSTEAD_OF_SSE
 from .question_variants import _root, strip_family, variant_changes
 from .request_outcome import request_outcome
 from .variant_stats import minimum_rounds, timing_verdict, alpha_for
@@ -37,9 +40,12 @@ KIND = "compare_variant"
 LABEL = "Compare variant"
 MAX_QUESTIONS = 10
 DEFAULT_ROUNDS, MIN_ROUNDS, MAX_ROUNDS = 10, 3, 30
-NO_VERDICT = "Compare variant runs have no pass/fail result."
 NOT_A_BASELINE = "A Compare variant run cannot be a baseline."
+NOT_A_RUN = ("This configuration is from a Compare variant run; run it with giraffe compare-variant "
+             "or Compare variant in Try one.")
 REPLY_NOT_SAVED = "Reply not saved"
+NOT_MEASURED = "not measured"
+NO_SUCCESSFUL_REPLIES = "No successful replies"
 CACHE_NOT_REPORTED = "Cache use not reported"
 DEFINITIONS = {
     "first_output_ms": "Time to the first streamed output of either kind (reasoning or answer); "
@@ -66,6 +72,12 @@ def is_compare_variant(config: Any) -> bool:
 def run_kind(config: Any) -> str:
     """Run listing kind: "compare_variant" or "run"."""
     return KIND if is_compare_variant(config) else "run"
+
+
+def refuse_ordinary_run(config: Any) -> None:
+    """A Compare variant configuration only runs through ``giraffe compare-variant`` or Try one."""
+    if is_compare_variant(config):
+        raise ValueError(NOT_A_RUN)
 
 
 def refuse_baseline(report: Any) -> None:
@@ -104,6 +116,11 @@ def compare_config(draft: Any, *, target_name: str, questions: list[str], refere
     members = family(cases, reference)
     if len(members) < 2:
         raise ValueError(f"Question '{reference}' has no question variants to compare")
+    # Checked here, before the pack is built, so the message is the only error shown.
+    if reference in questions:
+        raise ValueError(f"Question '{reference}' is the reference; choose other questions to compare")
+    if len(set(questions)) != len(questions):
+        raise ValueError("Choose each question once")
     outside = [name for name in questions if name not in members]
     if outside:
         raise ValueError(f"Question '{outside[0]}' is not in the family of '{reference}'")
@@ -197,7 +214,16 @@ async def execute_rounds(run: Any, target: Any, client: Any) -> None:
             ordered.append(spec.model_copy(update={"workload": {
                 **spec.workload, "compare_round": number, "compare_position": position}}))
 
-    def round_finished(index: int, record: Any) -> None:
+    async def round_finished(index: int, record: Any) -> None:
+        if record is not None and record.error == JSON_INSTEAD_OF_SSE and record.stream:
+            # The server cannot stream: resend this question once without streaming (an extra request that
+            # counts toward the run's limits) and send the rest of the run without streaming.
+            ordered[index + 1:] = [spec.model_copy(update={"stream": False}) for spec in ordered[index + 1:]]
+            again = ordered[index].model_copy(update={"stream": False, "workload": {
+                **ordered[index].workload, "compare_resent": True}})
+            from .runner import _spec
+            await run.request(target, client, _spec(again, "pack_control", ["correctness"]),
+                              request_parameters={"concurrency": 1, "same_prompt": False})
         if (index + 1) % len(specs):
             return
         section = build_comparison(run.config, run.records, include_rounds=False)
@@ -210,10 +236,14 @@ async def execute_rounds(run: Any, target: Any, client: Any) -> None:
                     after_request=round_finished)
 
 
-def without_verdict(checks: list) -> tuple[list, str]:
-    """No pass/fail: only a blocked check (the target could not be used) is kept; overall is "skipped"."""
+def without_verdict(checks: list, section: dict) -> tuple[list, str]:
+    """No pass/fail: only a blocked check (the target could not be used) is kept; overall is "skipped".
+
+    A run in which requests were sent but none got a successful reply is "blocked" too.
+    """
     result = [check for check in checks if check.status == "blocked" and check.required]
-    return result, "blocked" if result else "skipped"
+    failed = section["requests"]["recorded"] and not section["successful_replies"]
+    return result, "blocked" if result or failed else "skipped"
 
 
 # Results
@@ -292,7 +322,7 @@ def build_comparison(config: Any, records: list, *, judging: dict | None = None,
     for record in records:
         number, name = record.workload.get("compare_round"), record.workload.get("case_id")
         if record.target == target.name and isinstance(number, int) and name in cases:
-            by_round[number][name] = record
+            by_round[number][name] = record  # a request resent without streaming replaces the failed one
     complete = [number for number in sorted(by_round) if len(by_round[number]) == len(order)
                 and all(record.status != "cancelled" for record in by_round[number].values())]
     measured = {number: {name: _measures(record) for name, record in rows.items()} for number, rows in by_round.items()}
@@ -334,6 +364,7 @@ def build_comparison(config: Any, records: list, *, judging: dict | None = None,
             results.append({
                 "question": name, "position": record.workload.get("compare_position"), "request_id": record.id,
                 "outcome": request_outcome(record), "error": None if values["ok"] else record.error or record.status,
+                "resent_without_streaming": bool(record.workload.get("compare_resent")),
                 "reply_saved": settings.save_answers,
                 "reply": record.output if settings.save_answers else None,
                 "tool_calls": record.tool_calls if settings.save_answers else [],
@@ -346,12 +377,22 @@ def build_comparison(config: Any, records: list, *, judging: dict | None = None,
         rounds.append({"round": number, "complete": number in complete, "order": [name for name, _ in entries],
                        "results": results})
     plural = "variant" if variants == 1 else "variants"
+    recorded = [record for rows in by_round.values() for record in rows.values()]
+    successful = sum(request_outcome(record) == "ok" for record in recorded)
+    rounds_text = f"{len(complete)} of {settings.rounds} rounds completed"
+    if recorded and not successful:
+        rounds_text = f"{NO_SUCCESSFUL_REPLIES} · {rounds_text}"
+    resent = sum(bool(record.workload.get("compare_resent")) for record in records
+                 if record.target == target.name)
     section = {
         "version": 1, "kind": KIND, "label": LABEL,
         "title": f"{LABEL}: {settings.reference} vs {variants} {plural} · {target.name} · {settings.rounds} rounds",
         "target": target.name, "model": target.model, "reference": settings.reference, "questions": order,
         "variants": variants, "rounds_planned": settings.rounds, "rounds_completed": len(complete),
-        "rounds_text": f"{len(complete)} of {settings.rounds} rounds completed",
+        "rounds_text": rounds_text, "successful_replies": successful,
+        "not_streamed": None if not resent else (
+            f"The server cannot stream: {resent} request{'s' if resent != 1 else ''} resent without streaming; "
+            "first output and time per output token are not measured"),
         "save_answers": settings.save_answers, "alpha": alpha_for(variants), "minimum_rounds": minimum_rounds(variants),
         "cache_reported": reported, "requests": {"planned": settings.rounds * len(order),
                                                  "recorded": sum(len(rows) for rows in by_round.values())},
@@ -367,26 +408,43 @@ def build_comparison(config: Any, records: list, *, judging: dict | None = None,
 
 # Text
 
+def _fixed(value: float, digits: int) -> str:
+    """Round the shortest decimal form half away from zero, with thousands separators, as the UI's
+    toLocaleString does (so 1.005 is 1.01 in both)."""
+    return f"{Decimal(repr(value)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP):,f}"
+
+
+def ms_digits(value: float) -> int:
+    """Decimals for a duration (the same rule as compareDigits in run-view.mjs): none from 100 ms, one from
+    10 ms, two from 1 ms, and two significant digits below 1 ms so a sub-millisecond value never prints as 0."""
+    size = abs(value)
+    if size >= 100:
+        return 0
+    if size >= 10:
+        return 1
+    if size >= 1 or size == 0:
+        return 2
+    return 1 - math.floor(math.log10(size))
+
+
 def _ms(value: float | None) -> str:
-    if value is None:
-        return "not measured"
-    return f"{value:,.0f} ms" if abs(value) >= 100 else f"{value:.1f} ms" if abs(value) >= 10 else f"{value:.2f} ms"
+    return NOT_MEASURED if value is None else f"{_fixed(value, ms_digits(value))} ms"
 
 
 def _signed_ms(value: float | None) -> str:
-    return "" if value is None else ("+" if value > 0 else "") + _ms(value)
+    if value is None:
+        return NOT_MEASURED
+    return ("+" if value > 0 else "\u2212" if value < 0 else "") + _ms(abs(value))
 
 
-def _tokens(value: float | None) -> str:
-    return f"{value:,g}"
+def _tokens(value: float) -> str:
+    return _fixed(value, 0)
 
 
 def _verdict_line(title: str, verdict: dict) -> str:
     text = verdict["verdict"] + (f" ({verdict['reason']})" if verdict["reason"] else "")
-    parts = [f"{title}: {text}", verdict["won"]]
-    if verdict["median_difference_ms"] is not None:
-        parts.append(f"median difference {_signed_ms(verdict['median_difference_ms'])}")
-    return " · ".join(parts)
+    return " · ".join([f"{title}: {text}", verdict["won"],
+                       f"median difference {_signed_ms(verdict['median_difference_ms'])}"])
 
 
 def _reply_text(result: dict) -> str:
@@ -405,6 +463,8 @@ def comparison_lines(section: dict, *, replies: bool = False) -> list[str]:
     """Plain-text results for ``giraffe report`` and ``giraffe compare-variant``."""
     lines = [section["title"], section["rounds_text"] + " · " + (
         "cached tokens reported" if section["cache_reported"] else CACHE_NOT_REPORTED)]
+    if section.get("not_streamed"):
+        lines.append(section["not_streamed"] + ".")
     lines.append(f"Timing verdicts need at least {section['minimum_rounds']} counted rounds "
                  f"(sign test at {section['alpha']:.3g} per question).")
     for row in section["rows"]:

@@ -81,6 +81,7 @@ class RunSummary:
     json_path: Path | None = None
     html_path: Path | None = None  # only when written
     directory: Path | None = None
+    compare_variant: bool = False  # a Compare variant run: no pass/fail status word
 
     @property
     def multi(self) -> bool:
@@ -308,4 +309,4 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
         performance=_performance(report), sections=_sections(report), telemetry=_telemetry(report, targets),
         placement=_placement(report, targets),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
-        directory=directory)
+        directory=directory, compare_variant=bool(_config(report).get("compare_variant")))

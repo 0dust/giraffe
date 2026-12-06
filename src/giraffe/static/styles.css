@@ -1914,10 +1914,9 @@ main > #report-results { padding-top:20px; }
 .compare-row.is-selected { background: var(--accent-soft); }
 .compare-row.is-selected th { box-shadow: inset 3px 0 0 var(--accent); }
 .compare-reference-tag { display: inline-block; color: var(--text-2); font-size: 12.5px; }
-.compare-verdicts { display: grid; gap: 6px; min-width: 460px; margin: 0; padding: 0; list-style: none; }
-.compare-verdicts li { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
-.compare-verdicts small { display: inline; margin: 0; }
-.compare-verdict-label { flex: 0 0 140px; color: var(--text-2); font-size: 12px; }
+.compare-table thead th.compare-verdict-group { border-bottom: 1px solid var(--line); }
+.compare-verdict-cell { display: grid; justify-items: start; gap: 4px; min-width: 150px; }
+.compare-verdict-cell small { display: block; margin: 0; color: var(--text-2); font-size: 12px; }
 .compare-verdict { height: 22px; padding: 0 9px; }
 .compare-detail { display: grid; gap: 12px; padding-top: 4px; }
 .compare-detail:focus { outline: none; }

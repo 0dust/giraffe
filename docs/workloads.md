@@ -488,6 +488,15 @@ giraffe report runs/<run> --output-format json
   `Cannot compare variant: 30 requests exceed the run's maximum of 20 requests (Max requests).`
 - **Stop.** Stopping keeps completed rounds ("4 of 10 rounds completed"); a round
   cut short is listed but left out of the results.
+- **Server that cannot stream.** When the server answers a streamed request with
+  plain JSON, that request is sent once more without streaming and the rest of the
+  run is not streamed. The extra request counts toward Max requests (a run planned
+  at exactly Max requests may then end one request short). Answers are still
+  scored; time to first output and time per output token show "not measured" and
+  their verdicts are "Inconclusive (Not measured)".
+- **No successful replies.** When requests were sent but none got a successful
+  reply, the run is shown as blocked ("No successful replies"), the per-round
+  errors stay listed, and `giraffe compare-variant` exits with the blocked exit code.
 - **Results.** One row per question, reference first: change summary, answers
   (correct/scored, errors, tool-call replies), median time to first output, time
   per output token and total time, input tokens, median uncached input tokens
@@ -515,7 +524,9 @@ giraffe report runs/<run> --output-format json
 - **Not a check run.** Compare variant runs are listed in recent runs as
   **Compare variant**, can be reopened and exported (report.html, `giraffe report`),
   have no pass/fail result, are never baselines, and never feed request planning or
-  the "previously failed answers" warnings.
+  the "previously failed answers" warnings. Their settings run again only through
+  `giraffe compare-variant` or Try one: `giraffe run` (including `--from`) refuses
+  them, and opening them in Setup drops the Compare variant choices.
 
 ### Replay saved prompts against vLLM
 

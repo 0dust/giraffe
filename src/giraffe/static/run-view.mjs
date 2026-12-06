@@ -661,6 +661,14 @@ export function runOutcome(run) {
 export const COMPARE_VARIANT='compare_variant';
 export const CACHE_NOT_REPORTED='Cache use not reported';
 export const isCompareVariantRun=run=>run?.kind===COMPARE_VARIANT;
+// The same numbers as the CLI (compare_variant._ms / ms_digits): none from 100 ms, one decimal from 10 ms,
+// two from 1 ms, two significant digits below 1 ms so a sub-millisecond value never prints as 0.
+export function compareDigits(value) {const size=Math.abs(value);return size>=100?0:size>=10?1:size>=1||size===0?2:1-Math.floor(Math.log10(size));}
+const NOT_MEASURED='not measured';
+const compareFixed=(value,digits)=>Number(value).toLocaleString('en-US',{minimumFractionDigits:digits,maximumFractionDigits:digits});
+export const compareMs=value=>value==null?NOT_MEASURED:`${compareFixed(value,compareDigits(value))} ms`;
+export const compareTokens=value=>value==null?NOT_MEASURED:compareFixed(value,0);
+export const compareSigned=value=>value==null?NOT_MEASURED:`${value>0?'+':value<0?'−':''}${compareMs(Math.abs(value))}`;
 export const answerChecks={judge:'AI evaluator',exact:'Exact match',contains:'Contains text',json:'JSON check',none:'No answer check'};
 
 export function liveNodeKey(node) {
@@ -1833,21 +1841,19 @@ function compareHeading(report,detail=source.detail) {
   const done=[...(detail?.events || [])].reverse().find(event=>event.event==='compare_variant_round')?.rounds_completed ?? 0;
   return {title:`Compare variant: ${settings.reference || ''} vs ${variants} ${variants===1?'variant':'variants'}${target?` · ${target}`:''} · ${rounds} rounds`,rounds:`${done} of ${rounds} rounds completed`};
 }
-const compareMs=value=>value==null?'Not measured':ms(value);
-const compareTokens=value=>value==null?'Not measured':number(value);
-const compareSigned=value=>value==null?'—':`${value>0?'+':value<0?'−':''}${number(Math.abs(value),1)} ms`;
 const comparePill=(text,status)=>`<span class="status ${escape(status)} compare-verdict">${escape(text)}</span>`;
 const timingStatus={Faster:'pass',Slower:'fail',Inconclusive:'inconclusive'};
 const answerStatus={'More correct answers':'pass','Fewer correct answers':'fail',Same:'skipped','Different answer checks':'inconclusive','Not checked':'skipped',Unknown:'inconclusive'};
-function compareTimingVerdict(label,verdict) {
-  if(!verdict)return '';
+// One cell per verdict (First output, Per output token, Answers with the cache line under it).
+function compareTimingVerdict(verdict) {
+  if(!verdict)return '<td>—</td>';
   const text=`${verdict.verdict}${verdict.reason?` (${verdict.reason})`:''}`;
-  return `<li><span class="compare-verdict-label">${escape(label)}</span>${comparePill(text,timingStatus[verdict.verdict] || 'inconclusive')}<small>${escape(verdict.won)} · median difference ${escape(compareSigned(verdict.median_difference_ms))}</small></li>`;
+  return `<td><div class="compare-verdict-cell">${comparePill(text,timingStatus[verdict.verdict] || 'inconclusive')}<small>${escape(verdict.won)} · median difference ${escape(compareSigned(verdict.median_difference_ms))}</small></div></td>`;
 }
 function compareVerdicts(row) {
-  if(row.reference)return '<span class="compare-reference-tag">Reference</span>';
-  const v=row.verdicts;if(!v)return '—';
-  return `<ul class="compare-verdicts">${compareTimingVerdict('Time to first output',v.first_output)}${compareTimingVerdict('Time per output token',v.time_per_output_token)}${v.answers?`<li><span class="compare-verdict-label">Answers</span>${comparePill(v.answers.text || v.answers.verdict,answerStatus[v.answers.verdict] || 'inconclusive')}</li>`:''}${v.cache?`<li><span class="compare-verdict-label">Cache</span><small>${escape(v.cache.text)}</small></li>`:''}</ul>`;
+  if(row.reference)return '<td colspan="3"><span class="compare-reference-tag">Reference</span></td>';
+  const v=row.verdicts;if(!v)return '<td colspan="3">—</td>';
+  return `${compareTimingVerdict(v.first_output)}${compareTimingVerdict(v.time_per_output_token)}<td><div class="compare-verdict-cell">${v.answers?comparePill(v.answers.text || v.answers.verdict,answerStatus[v.answers.verdict] || 'inconclusive'):'—'}${v.cache?`<small>${escape(v.cache.text)}</small>`:''}</div></td>`;
 }
 function compareChanges(row) {
   if(row.reference)return 'Reference';
@@ -1882,9 +1888,9 @@ function compareResult(result) {
   if(!result)return '<p class="hint">Not sent in this round.</p>';
   const score=result.error?comparePill('Error','fail'):result.answered_with_tool_call?comparePill('Answered with a tool call','inconclusive'):result.score===true?comparePill('Correct','pass'):result.score===false?comparePill('Incorrect','fail'):comparePill('Unscored','skipped');
   const timings=[`first output ${compareMs(result.first_output_ms)}`,`per output token ${compareMs(result.time_per_output_token_ms)}`,`total ${compareMs(result.total_ms)}`];
-  const tokens=[`input ${compareTokens(result.input_tokens)}`,...(result.uncached_input_tokens!=null?[`uncached ${number(result.uncached_input_tokens)}`]:[]),`output ${compareTokens(result.output_tokens)}`,...(result.reasoning_tokens!=null?[`reasoning ${number(result.reasoning_tokens)}`]:[])];
+  const tokens=[`input ${compareTokens(result.input_tokens)}`,...(result.uncached_input_tokens!=null?[`uncached ${compareTokens(result.uncached_input_tokens)}`]:[]),`output ${compareTokens(result.output_tokens)}`,...(result.reasoning_tokens!=null?[`reasoning ${compareTokens(result.reasoning_tokens)}`]:[])];
   const reply=result.reply_saved?(result.reply?escape(result.reply):result.tool_calls?.length?escape(toolCallsText(result.tool_calls)):'<span class="hint">Empty reply</span>'):'<span class="hint">Reply not saved</span>';
-  return `<div class="compare-result"><div class="statline">${score}${result.answered_with_tool_call&&result.score!=null?`<small>${escape(TOOL_CALL_REPLY)}</small>`:''}</div>${result.error?`<p class="compare-error">${escape(result.error)}</p>`:''}${result.score_message?`<p class="hint">${escape(result.score_message)}</p>`:''}<p class="hint">${escape(timings.join(' · '))}</p><p class="hint">${escape(tokens.join(' · '))} tokens</p><div class="compare-reply">${reply}</div></div>`;
+  return `<div class="compare-result"><div class="statline">${score}${result.resent_without_streaming?'<small>Resent without streaming</small>':''}</div>${result.error?`<p class="compare-error">${escape(result.error)}</p>`:''}${result.score_message?`<p class="hint">${escape(result.score_message)}</p>`:''}<p class="hint">${escape(timings.join(' · '))}</p><p class="hint">${escape(tokens.join(' · '))} tokens</p><div class="compare-reply">${reply}</div></div>`;
 }
 function compareRounds(section,row,reference) {
   if(!Array.isArray(section.rounds))return `<p class="hint">${activeState(source.detail)?'Replies for each round appear when the run finishes.':'Round details were not saved in this report.'}</p>`;
@@ -1904,9 +1910,9 @@ function renderCompareVariant(report,detail=source.detail,{framed=true}={}) {
   if(!section)return `<section class="${frame}" data-live-key="compare-variant"><div class="${heading}"><h2>Results</h2></div><p class="compare-empty hint">Results appear after the first round finishes.</p></section>`;
   const rows=section.rows || [],selected=compareSelected(section),defs=section.definitions || {};
   const reasoning=rows.some(row=>row.reasoning_tokens!=null),cache=Boolean(section.cache_reported);
-  const head=(label,key,help)=>`<th scope="col"><span class="compare-th">${escape(label)}${help?infoHelp(`compare_${key}`,label,help):''}</span></th>`;
+  const head=(label,key,help,span='rowspan="2"')=>`<th scope="col" ${span}><span class="compare-th">${escape(label)}${help?infoHelp(`compare_${key}`,label,help):''}</span></th>`;
   const verdictHelp=[defs.verdicts,`Minimum rounds for a verdict here: ${number(section.minimum_rounds)}; fewer counted rounds stay Inconclusive.`,defs.rounds].filter(Boolean).join(' ');
-  const table=`<div class="metric-table compare-table"><table><thead><tr>${head('Question','question')}${head('Change','change')}${head('Answers','answers')}${head('Time to first output','first_output',defs.first_output_ms)}${head('Time per output token','per_token',defs.time_per_output_token_ms)}${head('Total time','total',defs.total_ms)}${head('Input tokens','input')}${cache?head('Uncached input tokens','uncached',defs.uncached_input_tokens):''}${reasoning?head('Reasoning tokens','reasoning'):''}${head('Verdicts vs reference','verdicts',verdictHelp)}</tr></thead><tbody>${rows.map(row=>`<tr class="compare-row${row.reference?' is-reference':''}${row===selected?' is-selected':''}" data-compare-question="${escape(row.question)}" data-live-key="row-${escape(row.question)}"><th scope="row"><button type="button" class="text-button" data-compare-question="${escape(row.question)}" aria-pressed="${row===selected}" aria-controls="compare-detail">${escape(row.question)}</button></th><td>${escape(compareChanges(row))}</td><td>${escape(row.answers?.text || '—')}</td><td class="mono">${escape(compareMs(row.first_output_ms))}</td><td class="mono">${escape(compareMs(row.time_per_output_token_ms))}</td><td class="mono">${escape(compareMs(row.total_ms))}</td><td class="mono">${escape(compareTokens(row.input_tokens))}</td>${cache?`<td class="mono">${escape(compareTokens(row.uncached_input_tokens))}</td>`:''}${reasoning?`<td class="mono">${escape(compareTokens(row.reasoning_tokens))}</td>`:''}<td>${compareVerdicts(row)}</td></tr>`).join('')}</tbody></table></div>`;
+  const table=`<div class="metric-table compare-table"><table><thead><tr>${head('Question','question')}${head('Change','change')}${head('Answers','answers')}${head('Time to first output','first_output',defs.first_output_ms)}${head('Time per output token','per_token',defs.time_per_output_token_ms)}${head('Total time','total',defs.total_ms)}${head('Input tokens','input')}${cache?head('Uncached input tokens','uncached',defs.uncached_input_tokens):''}${reasoning?head('Reasoning tokens','reasoning'):''}<th scope="colgroup" colspan="3" class="compare-verdict-group"><span class="compare-th">Verdicts vs reference${infoHelp('compare_verdicts','Verdicts vs reference',verdictHelp)}</span></th></tr><tr>${['First output','Per output token','Answers'].map((label,index)=>head(label,`verdict_${index}`,'','')).join('')}</tr></thead><tbody>${rows.map(row=>`<tr class="compare-row${row.reference?' is-reference':''}${row===selected?' is-selected':''}" data-compare-question="${escape(row.question)}" data-live-key="row-${escape(row.question)}"><th scope="row"><button type="button" class="text-button" data-compare-question="${escape(row.question)}" aria-pressed="${row===selected}" aria-controls="compare-detail">${escape(row.question)}</button></th><td>${escape(compareChanges(row))}</td><td>${escape(row.answers?.text || '—')}</td><td class="mono">${escape(compareMs(row.first_output_ms))}</td><td class="mono">${escape(compareMs(row.time_per_output_token_ms))}</td><td class="mono">${escape(compareMs(row.total_ms))}</td><td class="mono">${escape(compareTokens(row.input_tokens))}</td>${cache?`<td class="mono">${escape(compareTokens(row.uncached_input_tokens))}</td>`:''}${reasoning?`<td class="mono">${escape(compareTokens(row.reasoning_tokens))}</td>`:''}${compareVerdicts(row)}</tr>`).join('')}</tbody></table></div>`;
   const notes=[cache?'':`<p class="hint">${escape(CACHE_NOT_REPORTED)}${infoHelp('compare_cache','Prompt cache',defs.cache || '')}</p>`,section.save_answers===false?'<p class="hint">Answers were not saved for this comparison.</p>':'',section.judge_requests?`<p class="hint">AI evaluation requests: ${number(section.judge_requests.completed)} of ${number(section.judge_requests.planned)}${section.judge_requests.errors?` · ${number(section.judge_requests.errors)} errors`:''}</p>`:''].join('');
   return `<section class="${frame}" id="compare-variant" data-live-key="compare-variant"><div class="${heading}"><h2>Results</h2><span class="hint">Medians of completed rounds</span></div><div class="compare-body">${notes}${table}${renderCompareDetail(section,report)}</div></section>`;
 }
@@ -1941,7 +1947,7 @@ function renderCompareReport() {
   const blocked=report.checks.find(c=>c.status==='blocked'),failed=d.state===RUN.ERROR;
   const entering=viewState.enteredRun!==d.id;viewState.enteredRun=d.id;
   const stopped=userStopped(report)?'Stopped by you':report.abort_reason?`Run stopped: ${report.abort_reason}`:'';
-  env.patch($('#main'),`<div class="page-heading result-heading compare-variant-heading${failed?' error':blocked?' blocked':''}${entering?' is-entering':''}"><div><div class="eyebrow">Compare variant · Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(failed?'Run could not finish':heading.title)}</h1><p class="result-guidance">${escape([heading.rounds,stopped].filter(Boolean).join(' · '))}</p>${blocked?`<p class="hint">${escape(shortReason(blocked.summary).summary)}</p>`:''}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div></div>
+  env.patch($('#main'),`<div class="page-heading result-heading compare-variant-heading${failed?' error':blocked||report.overall==='blocked'?' blocked':''}${entering?' is-entering':''}"><div><div class="eyebrow">Compare variant · Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(failed?'Run could not finish':heading.title)}</h1><p class="result-guidance">${escape([heading.rounds,stopped].filter(Boolean).join(' · '))}</p>${blocked?`<p class="hint">${escape(shortReason(blocked.summary).summary)}</p>`:''}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div></div>
   ${d.error?notice(d.error,failed?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
   ${renderReportToolbar({preparation:'workload'})}${renderPerformance()}
   <section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${viewState.reportView.tab==='results'?'':'hidden'}>

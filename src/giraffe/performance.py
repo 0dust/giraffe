@@ -34,6 +34,7 @@ SPEC_DECODE_ROWS = (
 
 KPI_IDS = ("request_throughput", "output_throughput", "response_latency", "first_useful_output",
            "tpot", "generation_pace", "client_ttft", "itl", "first_reasoning", "server_ttft")
+COMPARE_VARIANT_HIDDEN_KPIS = frozenset({"tpot", "generation_pace", "itl"})
 
 
 def _number(value):
@@ -572,7 +573,10 @@ def _window_summary(report, target, window, records, series, observation):
     availability = explain_window(metrics, distributions, facts)
     for row in (*metrics.values(), *distributions.values()):
         states.check_metric_state(row["state"], row["value"])
-    return {"availability": availability, "metrics": metrics, "kpis": list(KPI_IDS), "distributions": distributions,
+    # Compare variant defines its own time per output token and skips the token-evidence probe on purpose.
+    compare = bool(((report.manifest or {}).get("config") or {}).get("compare_variant"))
+    kpis = [key for key in KPI_IDS if not (compare and key in COMPARE_VARIANT_HIDDEN_KPIS)]
+    return {"availability": availability, "metrics": metrics, "kpis": kpis, "distributions": distributions,
             "sections": {name: [metrics[key] for key in keys] for name, keys in sections.items()},
             "request_row_indices": [row["number"] - 1 for row in selected_series],
             "window": window,
@@ -1100,7 +1104,7 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
         availability = summary.get("availability")
         window = next((item for item in target["windows"] if item["id"] == wid), {})
         rows, shared, groups = [], [], {}
-        for key in KPI_IDS:
+        for key in summary.get("kpis", KPI_IDS):
             row = summary["metrics"][key]
             if row["value"] is not None:
                 rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (" (estimate)" if row["state"] == "estimated" else "")))

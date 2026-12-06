@@ -188,7 +188,8 @@ def _depth_indent(depth: int) -> str:
 
 
 def _headline_block(term: Terminal, summary: RunSummary, *, verbose: bool) -> list[str]:
-    token = summary.status.upper()
+    token = ("COMPARE VARIANT" if summary.compare_variant and summary.status == states.CHECK_SKIPPED
+             else summary.status.upper())
     indent = " " * (len(token) + 2)
     lines = wrap(summary.headline, term.width, indent)
     lines[0] = term.status(token, summary.status) + "  " + lines[0][len(indent):]

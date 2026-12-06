@@ -2943,7 +2943,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         config, result = await run_in_threadpool(compare_variant_run, body)
         if result["refusal"]:
             raise HTTPException(422, result["refusal"])
-        return await start_run(StartRun(config=config, api_keys=[credential for credential
+        return await launch_run(StartRun(config=config, api_keys=[credential for credential
                                in body.api_keys if credential.target == body.target_name]))
 
     @app.get("/api/storage")
@@ -3061,12 +3061,27 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def copy_cli(body: StartRun):
         from giraffe.handoff import cli_command
 
+        from giraffe.compare_variant import refuse_ordinary_run
+
+        try:
+            refuse_ordinary_run(body.config)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
         config, baseline = prepare_run(body, execute=False)
         return {"command": cli_command(config, mode=body.mode, restart_target=body.restart_target,
                                        baseline=baseline)}
 
     @app.post("/api/runs", status_code=202)
     async def start_run(body: StartRun):
+        from giraffe.compare_variant import refuse_ordinary_run
+
+        try:
+            refuse_ordinary_run(body.config)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        return await launch_run(body)
+
+    async def launch_run(body: StartRun):
         nonlocal active
         # The reservation is taken before awaiting start_lock, so a probe that
         # arrives while this start waits behind storage work sees run_starting.

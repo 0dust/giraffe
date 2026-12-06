@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from giraffe import runner
@@ -401,6 +402,9 @@ async def test_web_preview_start_listing_and_baseline_refusal(tmp_path, monkeypa
         assert limited.status_code == 422 and "(Max requests)" in limited.json()["detail"]
         bad = await ui.post("/api/runs/compare-variant/preview", json={**body, "fixture_ids": ["other"]})
         assert bad.status_code == 422
+        same = await ui.post("/api/runs/compare-variant/preview",
+                             json={**body, "fixture_ids": ["refund.v2", "refund"], "reference": "refund"})
+        assert same.json()["detail"] == "Question 'refund' is the reference; choose other questions to compare"
         started = await ui.post("/api/runs/compare-variant", json=body)
         assert started.status_code == 202, started.text
         identifier = started.json()["id"]
@@ -413,6 +417,13 @@ async def test_web_preview_start_listing_and_baseline_refusal(tmp_path, monkeypa
         saved = await ui.post("/api/baselines", json={"run_id": identifier, "name": "fast"})
         assert saved.status_code == 422 and saved.json()["detail"] == "A Compare variant run cannot be a baseline."
         assert (await ui.get("/api/baselines")).json()["baselines"] == []
+        saved_config = detail["report"]["manifest"]["config"]
+        edited = (await ui.post("/api/config/draft", json=saved_config)).json()["config"]
+        assert "compare_variant" not in edited
+        refused = await ui.post("/api/runs", json={"config": saved_config})
+        assert refused.status_code == 422 and "giraffe compare-variant" in refused.json()["detail"]
+        copied = await ui.post("/api/config/cli", json={"config": saved_config})
+        assert copied.status_code == 422
     assert Path(tmp_path / identifier / "report.html").exists()
 
 
@@ -426,3 +437,182 @@ def test_live_progress_keeps_the_latest_comparison_out_of_stored_events():
     assert job["live_comparison"] == {"rounds_completed": 2, "rows": []}
     assert published["comparison"] == job["live_comparison"]  # the delta feed carries it
     assert "comparison" not in job["events"][-1] and job["progress"]["round"] == 2
+
+
+# Review fixes
+
+class RejectingEndpoint(MemoryEndpoint):
+    """Every request is rejected by the server."""
+
+    async def handle(self, request):
+        self.requests.append(json.loads(request.content))
+        return httpx.Response(400, json={"error": {"message": "bad request"}})
+
+
+class JSONOnlyEndpoint(MemoryEndpoint):
+    """A server that cannot stream: it answers every request with plain JSON."""
+
+    async def handle(self, request):
+        payload = json.loads(request.content)
+        self.streamed = [*getattr(self, "streamed", []), payload["stream"]]
+        payload["stream"] = False
+        return await super().handle(httpx.Request(request.method, request.url, json=payload))
+
+
+def test_no_successful_replies_is_blocked(monkeypatch):
+    endpoint = RejectingEndpoint(monkeypatch)
+    config = cv.compare_config(draft(max_requests=None), target_name="local", questions=["refund.v2"], rounds=3)
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    section = report.observations["compare_variant"]
+    assert endpoint.requests and section["successful_replies"] == 0
+    assert report.overall == "blocked"
+    assert section["rounds_text"].startswith("No successful replies · ")
+    assert all(result["error"] for item in section["rounds"] for result in item["results"])  # errors stay listed
+    from giraffe.summary_model import run_headline
+    assert run_headline(report).startswith("Compare variant: No successful replies")
+    # One successful reply is enough for an ordinary (no pass/fail) result.
+    ok = compare_report()
+    assert cv.without_verdict([], ok.observations["compare_variant"])[1] == "skipped"
+
+
+@pytest.mark.realtime(reason="the CLI runs its own asyncio loop with real-loop timers")
+def test_cli_no_successful_replies_exits_blocked(tmp_path, capsys, monkeypatch):
+    RejectingEndpoint(monkeypatch)
+    path = write_config(tmp_path, max_requests=None)
+    assert main(["compare-variant", "--config", str(path), "--target", "local", "--case", "refund.v2",
+                 "--rounds", "3", "--runs-dir", str(tmp_path / "runs")]) == 3
+    out = capsys.readouterr().out
+    assert out.startswith("BLOCKED  Compare variant: No successful replies")
+
+
+def test_server_that_cannot_stream_resends_without_streaming(monkeypatch):
+    endpoint = JSONOnlyEndpoint(monkeypatch)
+    config = cv.compare_config(draft(max_requests=None), target_name="local", questions=["refund.v2"], rounds=3)
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    # The first request found it out and was sent once more; every later request was not streamed.
+    assert endpoint.streamed == [True, False, False, False, False, False, False]
+    assert len(report.requests) == 7
+    section = report.observations["compare_variant"]
+    assert section["rounds_completed"] == 3 and section["successful_replies"] == 6 and report.overall == "skipped"
+    assert "1 request resent without streaming" in section["not_streamed"]
+    assert sum(result["resent_without_streaming"] for item in section["rounds"] for result in item["results"]) == 1
+    reference, variant = section["rows"]
+    assert reference["answers"]["text"] == "3/3 correct" and variant["answers"]["text"] == "3/3 correct"
+    assert reference["first_output_ms"] is None and variant["time_per_output_token_ms"] is None
+    for key in ("first_output", "time_per_output_token"):
+        assert variant["verdicts"][key]["verdict"] == "Inconclusive"
+        assert variant["verdicts"][key]["reason"] == "Not measured"
+    lines = cv.comparison_lines(section)
+    assert any(line.startswith("The server cannot stream: 1 request resent") for line in lines)
+    assert "  Time to first output: Inconclusive (Not measured) · won 0 of 0 rounds · " \
+           "median difference not measured" in lines
+
+
+def test_compare_settings_never_leak_into_ordinary_runs(tmp_path, capsys):
+    from giraffe.dataset_import import try_example_config
+    from giraffe.report_export import next_run
+
+    saved = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3).model_dump(mode="json")
+    assert ConfigDraft.model_validate(saved).compare_variant is None
+    assert "compare_variant" not in ConfigDraft.model_validate(saved).model_dump(mode="json")
+    assert try_example_config(ConfigDraft.model_validate(saved), "refund", "local").compare_variant is None
+    with pytest.raises(ValueError, match="giraffe compare-variant"):
+        cv.refuse_ordinary_run(saved)
+    path = tmp_path / "compare.json"
+    path.write_text(json.dumps(saved))
+    assert main(["run", "--config", str(path), "--runs-dir", str(tmp_path / "runs")]) != 0
+    assert "run it with giraffe compare-variant or Compare variant in Try one" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
+    result = next_run(compare_report(), tmp_path / "run", ["correctness"])
+    assert result["from"] is None and result["portable"] is None
+
+
+def test_reference_choice_errors_come_before_the_pack():
+    with pytest.raises(ValueError) as error:
+        cv.compare_config(draft(), target_name="local", questions=["refund.v2", "refund"], reference="refund")
+    assert str(error.value) == "Question 'refund' is the reference; choose other questions to compare"
+    with pytest.raises(ValueError) as error:
+        cv.compare_config(draft(), target_name="local", questions=["refund.v2", "refund.v2"])
+    assert str(error.value) == "Choose each question once"
+
+
+@pytest.mark.parametrize("value,text", [(None, "not measured"), (0.004, "0.0040 ms"), (0.42, "0.42 ms"),
+                                        (1.005, "1.01 ms"), (12.25, "12.3 ms"), (150.5, "151 ms"),
+                                        (1234.5, "1,235 ms")])
+def test_durations_use_one_rule(value, text):
+    assert cv._ms(value) == text
+
+
+def test_signed_durations_and_token_counts():
+    assert cv._signed_ms(-0.004) == "−0.0040 ms" and cv._signed_ms(0.07) == "+0.070 ms"
+    assert cv._signed_ms(None) == "not measured"
+    assert cv._tokens(1234567.0) == "1,234,567" and cv._tokens(2.5) == "3"
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_formats_durations_like_the_cli():
+    import shutil
+    import subprocess
+
+    if shutil.which("node") is None:
+        pytest.skip("node is not installed")
+    values = [0.004, 0.42, 1.005, 9.999, 12.25, 150.5, 1234.5, 0, -0.004, 0.07, -12.2, 1234567, 2.5]
+    module = (Path(__file__).parents[1] / "src/giraffe/static/run-view.mjs").as_uri()
+    script = (f"import {{compareMs,compareSigned,compareTokens}} from '{module}';"
+              f"const values={json.dumps(values)};"
+              "console.log(JSON.stringify({ms:values.map(compareMs),signed:values.map(compareSigned),"
+              "tokens:values.map(compareTokens),missing:[compareMs(null),compareSigned(null),compareTokens(null)]}));")
+    shown = json.loads(subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True,
+                                      check=True).stdout)
+    assert shown["ms"] == [cv._ms(value) for value in values]
+    assert shown["signed"] == [cv._signed_ms(value) for value in values]
+    assert shown["tokens"] == [cv._tokens(value) for value in values]
+    assert shown["missing"] == ["not measured"] * 3
+
+
+def test_performance_hides_token_timing_rows_for_compare_runs(monkeypatch):
+    from giraffe.performance import build_performance, default_window_summaries
+
+    _, report = compare(monkeypatch, rounds=3)
+    target = build_performance(report)["targets"][0]
+    assert not {"tpot", "generation_pace", "itl"} & set(target["summaries"][target["default_window"]]["kpis"])
+    labels = [label for entry in default_window_summaries(report) for label, _ in entry.rows]
+    labels += [label for entry in default_window_summaries(report) for group in entry.unavailable
+               for label in group.metrics]
+    assert labels and not any("TPOT" in label or "Generation pace" in label or "ITL" in label for label in labels)
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_verdict_columns_and_no_report_page():
+    from tests.test_ux_results import run_render_checks
+
+    saved = json.loads(compare_report().model_copy(update={"overall": "blocked"}).model_dump_json())
+    run_render_checks("const saved=" + json.dumps(saved) + r""";
+state.detail={id:'r1',state:'completed',kind:'compare_variant',report:saved};renderDetail();
+const main=document.querySelector('#main'),html=main.innerHTML;
+const head=main.querySelectorAll('.compare-table thead tr');
+assert.equal(head.length,2);
+assert.deepEqual(Array.from(head[1].querySelectorAll('th'),th=>th.textContent.trim()),['First output','Per output token','Answers']);
+const variant=main.querySelector('tr[data-compare-question="refund.v2"]');
+assert.equal(variant.querySelectorAll('.compare-verdict-cell').length,3);
+assert.match(variant.textContent,/median difference/);
+assert.match(variant.textContent,/Cache use not reported|Cache reuse differed/);
+assert.match(main.querySelector('.compare-variant-heading').getAttribute('class'),/blocked/);
+assert.doesNotMatch(html,/data-action="rerun"/);
+state.detail={id:'r2',state:'error',kind:'compare_variant',config:saved.manifest.config,error:'Runner failed'};renderDetail();
+const page=document.querySelector('#main').innerHTML;
+assert.doesNotMatch(page,/data-action="rerun"/);
+assert.match(page,/Compare variant · Run/);
+assert.match(page,/0 of 3 rounds completed/);
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_choice_reads_bounds_from_the_schema():
+    from tests.test_ux_results import run_render_checks
+
+    run_render_checks(r"""
+const html=renderCompareChoice({fixture_id:'a'},{root:'a',members:['a','a.v2','a.v3']});
+assert.match(html,/Questions to send <span class="hint">up to 10</);
+assert.match(html,/min="3" max="30" step="1" value="10"/);
+""")

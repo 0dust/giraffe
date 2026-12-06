@@ -1041,6 +1041,8 @@ def _main(argv: list[str] | None = None) -> int:
             # resolves an input again, so a file that appears after the read (recovery) cannot redirect it.
             opened: dict[str, Path] = {}
             config = configuration(args, opened=opened)
+            from giraffe.compare_variant import refuse_ordinary_run
+            refuse_ordinary_run(config)
             baseline = None
             if args.baseline is not None or args.baseline_name is not None:
                 from giraffe.baselines import resolve_reference
@@ -1383,7 +1385,7 @@ def _main(argv: list[str] | None = None) -> int:
                 _print_result(report, json_path, html_path, resources, directory=directory, verbose=getattr(args, "verbose", False),
                               quiet=getattr(args, "quiet", False), after_progress=_console().printed,
                               replies=getattr(args, "replies", False))
-                if live is not None and (hint := live.rerun_hint(directory, skip_preflight=args.skip_preflight)):
+                if live is not None and config.compare_variant is None and (hint := live.rerun_hint(directory, skip_preflight=args.skip_preflight)):
                     _say(hint)
             sys.stdout.flush()
             return states.EXIT_CODE_CANCELLED if interrupted["requested"] else exit_code
