@@ -1232,7 +1232,7 @@ def test_answer_failure_summary_identifies_fixture_and_warmup_failure(client, mo
         # sustained.copy.v3 is equally wrong in the baseline before any sustained traffic.
         expected = {"cancellation": "uncontrolled", "recovery": "model"}[check_id]
         assert result.metrics["answer_verdict"]["kind"] == expected
-        assert ("The model answered wrong" in result.summary) == (expected == "model")
+        assert ("the model answered" in result.summary) == (expected == "model")
 
     run_virtual(monkeypatch, scenario())
 
@@ -1332,9 +1332,9 @@ def test_wrong_answers_only_under_sustained_traffic_read_as_condition_dependent(
         # The sustained-traffic fixtures never run without load: the cause is stated as unknown.
         assert result.metrics["answer_verdict"]["kind"] == "uncontrolled"
         assert "so the cause (model or sustained traffic) is unknown" in result.summary
-        assert result.summary.startswith("Answers went wrong")
-        assert "sustained traffic" in result.summary.split(".")[0]
-        for blame in ("The model answered wrong", "needs no change", "regardless of"):
+        assert result.summary.startswith("Recovery worked; ")
+        assert "during sustained traffic; it never ran without sustained traffic" in result.summary
+        for blame in ("the model answered", "needs no change", "regardless of"):
             assert blame not in result.summary
         assert "Recovery itself worked" in result.detail and "Expected:" in result.detail
         # The detail layer is one fact per line: Expected and Received each on their own line.
@@ -1404,8 +1404,9 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
         row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
         assert row["control_scored"] and not row["control_failed"]
         assert result.metrics["answer_verdict"]["kind"] == "condition"
-        assert result.summary.startswith("Answers went wrong only with cancellation: short.code.v2 wrong in")
-        assert "but were right before it" in result.summary
+        assert result.summary.startswith("Cancellation worked; answers went wrong only with cancellation: "
+                                         "short.code.v2 wrong in")
+        assert "but right before it" in result.summary
         assert "reuses state from cancelled requests" in result.summary
         assert "model" not in result.summary.lower()
 
@@ -1481,8 +1482,8 @@ def test_fixture_wrong_with_and_without_load_blames_the_model(client, monkeypatc
         assert row["control_failed"] == row["control_scored"] > 0
         assert row["condition_failed"] == row["condition_scored"] > 0
         assert result.metrics["answer_verdict"]["kind"] == "model"
-        assert result.summary.startswith("The model answered wrong regardless of sustained traffic: "
-                                         "sustained.copy.v3 refused in")
+        assert result.summary.startswith("Recovery worked; the model refused sustained.copy.v3 in")
+        assert "and also before any sustained traffic" in result.summary
         assert "check its chat template and system prompt" in result.summary
 
     run_virtual(monkeypatch, scenario())

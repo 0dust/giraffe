@@ -35,7 +35,7 @@ from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, l
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
 from .check_verdicts import (CONTROL_SCENARIOS, answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
-                             correctness_sentence, remedy_engine, load_pass, mechanism_remedy, misses, misses_text, parallel_remedy,
+                             correctness_sentence, remedy_engine, load_pass, mechanism_remedy, miss_kind, misses, misses_text, parallel_remedy,
                              recovery_pass, serving_pass, timing_pass)
 from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows, solo_flags
 from .pack_results import (CACHE_NOTE, LOAD_PASS, describe_pack_passes, observed_pack_traffic,
@@ -2438,12 +2438,14 @@ def _answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) ->
     scored = Counter(r.fixture_id for r in records if r.score is not None)
     control_failed = Counter(r.fixture_id for r in warm if r.score is False)
     control_scored = Counter(r.fixture_id for r in warm if r.score is not None)
+    control_refused = Counter(r.fixture_id for r in warm if r.score is False and miss_kind(r) == "refused")
     # Answers under the check's own condition, so control and condition miss rates can be compared.
     controls = {r.id for r in warm}
     condition_failed = Counter(r.fixture_id for r in records if r.score is False and r.id not in controls)
     condition_scored = Counter(r.fixture_id for r in records if r.score is not None and r.id not in controls)
     return [{"fixture_id": fixture, "failed": failed[fixture], "scored": scored[fixture],
              "control_failed": control_failed[fixture], "control_scored": control_scored[fixture],
+             "control_refused": control_refused[fixture],
              "condition_failed": condition_failed[fixture], "condition_scored": condition_scored[fixture]}
             for fixture in sorted(failed)]
 

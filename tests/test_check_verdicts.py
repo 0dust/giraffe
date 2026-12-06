@@ -79,8 +79,7 @@ def test_misses_confined_to_the_baseline_say_so():
     records = [record(f"b{i}", "f", "Mip", expected="B", scenario="recovery_baseline") for i in range(2)]
     failures = [row("f", 2, 2, 0, 2)]
     head, _ = answer_verdict("recovery", "baseline", failures, records, {}, Limits(), PASSED, [])
-    assert head == ("Answers went wrong only before any sustained traffic: f wrong 2 of 2; "
-                    "with sustained traffic they were right (f right 2 of 2).")
+    assert head == ("Recovery worked; f wrong 2 of 2 only before any sustained traffic, right with it (2 of 2).")
     remedy = answer_remedy("recovery", "baseline", misses(records), failures)
     assert "sustained traffic" not in remedy.split(",")[0] and remedy.endswith(", then rerun")
 
@@ -89,7 +88,7 @@ def test_misses_with_no_scored_answers_under_the_condition_keep_the_cause_open()
     records = [record("b", "f", "Mip", expected="B", scenario="cancellation_baseline")]
     failures = [row("f", 1, 1, 0, 0)]
     head, _ = answer_verdict("cancellation", "uncertain", failures, records, {}, Limits(), PASSED, [])
-    assert head == ("Answers went wrong before any cancellation: f wrong 1 of 1; no answers with cancellation "
+    assert head == ("Cancellation worked; f wrong 1 of 1 before any cancellation; no answers with cancellation "
                     "were scored, so the cause is unknown.")
     assert answer_remedy("cancellation", "uncertain", misses(records), failures).startswith(
         "get scored f answers with cancellation to compare with those before it")
@@ -98,7 +97,8 @@ def test_misses_with_no_scored_answers_under_the_condition_keep_the_cause_open()
 def test_thin_control_miss_reads_as_condition_dependent():
     records = [record(str(i), "f", "Mip", expected="B") for i in range(4)]
     head, _ = answer_verdict("recovery", "condition", [row("f", 1, 5, 4, 4)], records, {}, Limits(), PASSED, [])
-    assert head == "Answers went wrong far more often with sustained traffic: f wrong in 4 of 4 sustained-traffic requests, versus f wrong 1 of 5 before it."
+    assert head == ("Recovery worked; answers went wrong far more often with sustained traffic: f wrong in 4 of 4 "
+                    "sustained-traffic requests, versus 1 of 5 before it.")
     assert "check how the server handles concurrent requests" in answer_remedy(
         "recovery", "condition", misses(records), [row("f", 1, 5, 4, 4)])
 
@@ -108,8 +108,9 @@ def test_mixed_fixtures_report_each_fixture_with_its_own_evidence():
                *(record(f"b{i}", "b", "Mip", expected="B", scenario="cancellation_probe") for i in range(2))]
     failures = [row("a", 3, 3, 3, 3), row("b", 0, 0, 2, 2)]
     head, _ = answer_verdict("cancellation", "mixed", failures, records, {}, Limits(), PASSED, [])
-    assert head == ("Answers went wrong with cancellation: a refused in 3 of 3 (about as often before any cancellation: "
-                    "a wrong 3 of 3); b wrong in 2 of 2 (never ran without cancellation).")
+    assert head == ("Cancellation worked; answers went wrong with cancellation: the model answered a wrong in 3 of 3 "
+                    "(refused ×3), and also before any cancellation (3 of 3); b wrong in 2 of 2, never ran without "
+                    "cancellation.")
     remedy = answer_remedy("cancellation", "mixed", misses(records), failures)
     assert remedy.startswith("send one failing b prompt on its own")
 
@@ -119,9 +120,9 @@ def test_uncontrolled_recovery_miss_does_not_blame_the_model_or_claim_recovery_n
     failures = [row("traffic.long_output.v1", 0, 0, 25, 25)]
     metrics = {"correct": 38, "scored": 63, "latency_ratio": 1.04, "sustained_error_rate": 0}
     head, detail = answer_verdict("recovery", "uncontrolled", failures, records, metrics, Limits(), PASSED, [])
-    assert head.startswith("Answers went wrong during sustained traffic: traffic.long_output.v1 kept going past the "
-                           "expected answer (32 words, expected 30) in 25 of 25 sustained-traffic requests")
-    assert "so the cause (model or sustained traffic) is unknown" in head
+    assert head == ("Recovery worked; traffic.long_output.v1 kept going past the expected answer (32 words, expected 30) "
+                    "in 25 of 25 during sustained traffic; it never ran without sustained traffic, so the cause "
+                    "(model or sustained traffic) is unknown.")
     assert "Overall 38 of 63 recovery-check answers correct (60.3%; required 100%)." in detail
     # One fact per detail line: each piece of recovery evidence is its own list item.
     assert ("Recovery itself worked:\n- sustained traffic had no request errors\n"
@@ -133,13 +134,12 @@ def test_uncontrolled_recovery_miss_does_not_blame_the_model_or_claim_recovery_n
 def test_controlled_model_miss_names_the_model_and_keeps_mechanism_in_detail():
     records = [record(str(i), "short.copy.v2", "I can't fulfill this request.", scenario="cancellation_probe",
                       expected="The blue box holds seven red cards.") for i in range(3)]
-    failures = [row("short.copy.v2", 3, 3, 3, 3)]
+    failures = [{**row("short.copy.v2", 3, 3, 3, 3), "control_refused": 3}]
     metrics = {"cancellation_results": {"server_stopped": {"status": "unverified",
                                                            "summary": "Backend verification was not enabled."}}}
     head, detail = answer_verdict("cancellation", "model", failures, records, metrics, Limits(), PASSED, [])
-    assert head == ("The model answered wrong regardless of cancellation: short.copy.v2 refused in 3 of 3; it was "
-                    "wrong about as often before any cancellation (short.copy.v2 wrong 3 of 3).")
-    # Unverified server stop is never called "worked".
+    assert head == "Cancellation worked; the model refused short.copy.v2 in 3 of 3, and also before any cancellation (3 of 3)."
+    # Unverified server stop is never called "worked" in the detail; the head's "worked" covers the passed mechanism.
     # Verified and not verified are separate detail lines.
     assert ("Cancellation verified: client disconnect, output cap, stop sequence and follow-up requests passed.\n"
             "Not verified: server-side stop (backend verification was not enabled).") in detail
@@ -271,7 +271,7 @@ assert.match(html,/class="field-help"[^>]*>[\s\S]*Enable parallel serving\./);
 
 
 def test_detail_stays_out_of_the_short_verdict_until_asked_for(monkeypatch):
-    value = report([check("recovery", "fail", "Answers went wrong during sustained traffic. To conclude, rerun.",
+    value = report([check("recovery", "fail", "Recovery worked; x wrong in 2 of 2 during sustained traffic. To conclude, rerun.",
                           detail="Recovery itself worked.")], overall="fail")
     short = render_summary(value, monkeypatch=monkeypatch)[0]
     assert "Recovery itself worked." not in short and "--verbose" in short
@@ -334,9 +334,9 @@ def test_ui_details_text_uses_the_finding_card_type_scale():
 @pytest.mark.realtime(reason="renders the finding card in a Node subprocess")
 def test_ui_finding_card_puts_detail_behind_details():
     run_render_checks(r"""
-const value=report([check('recovery','fail',{summary:'Answers went wrong during sustained traffic. To conclude, rerun.',detail:'Recovery itself worked.'})],{overall:'fail'});
+const value=report([check('recovery','fail',{summary:'Recovery worked; x wrong in 2 of 2 during sustained traffic. To conclude, rerun.',detail:'Recovery itself worked.'})],{overall:'fail'});
 const html=detail(value);
-assert.match(html,/<p class="finding-check-reason">Answers went wrong during sustained traffic\. Rerun\.<\/p>/);
+assert.match(html,/<p class="finding-check-reason">Recovery worked; x wrong in 2 of 2 during sustained traffic\. Rerun\.<\/p>/);
 assert.match(html,/<details><summary>Details<\/summary><p>Recovery itself worked\.<\/p><\/details>/);
 """)
 
@@ -373,8 +373,8 @@ def test_condition_counts_exclude_baseline_answers():
     records += [record(f"s{i}", "f", "Mip") for i in range(20)]
     records += [record(f"r{i}", "f", LIST.strip(), score=True, scenario="recovery") for i in range(10)]
     head, _ = answer_verdict("recovery", "condition", [row("f", 1, 10, 20, 30)], records, {}, Limits(), PASSED, [])
-    assert head == ("Answers went wrong far more often with sustained traffic: f wrong in 20 of 30, "
-                    "versus f wrong 1 of 10 before it.")
+    assert head == ("Recovery worked; answers went wrong far more often with sustained traffic: f wrong in 20 of 30, "
+                    "versus 1 of 10 before it.")
 
 
 @pytest.mark.parametrize("check_id, baseline, condition, mechanism", [
@@ -404,3 +404,14 @@ def test_mechanism_lead_unscored_baseline_misses_are_uncertain(check_id, conditi
                              Limits(), mechanism, [])
     assert "only before any" not in head
     assert f"f wrong 2 of 2 (before any {condition}; none scored with it)" in head
+
+
+@pytest.mark.parametrize("mechanism", [{"status": "fail", "summary": "Follow-up requests failed."},
+                                       {"status": "inconclusive", "summary": "Not exercised."}])
+def test_failed_or_unverified_mechanism_is_never_called_worked(mechanism):
+    records = [record(str(i), "f", "Mip", expected="B") for i in range(2)]
+    failures = [row("f", 2, 2, 2, 2)]
+    kind = answer_attribution(failures, mechanism, [])
+    head, _ = answer_verdict("cancellation", kind, failures, records, {}, Limits(), mechanism, [])
+    assert kind == "mechanism" and "worked" not in head
+

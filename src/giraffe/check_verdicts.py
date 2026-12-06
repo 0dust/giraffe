@@ -188,16 +188,36 @@ def _right(rows: list[dict]) -> str:
     return "; ".join(f"{row['fixture_id']} right {row['condition_scored']} of {row['condition_scored']}" for row in rows)
 
 
-def _group_text(group: str, rows: list[dict], wrong: str, condition: str) -> str:
+def _row_text(group: str, row: dict, miss: dict | None, scope: str, condition: str) -> str:
+    """One fixture, named once: its misses with the condition, then how it did before it."""
+    fixture, before = row["fixture_id"], f"{row['control_failed']} of {row['control_scored']}"
     if group == "baseline":
-        return f"{'; '.join(_control(row) for row in rows)} (only before any {condition}; right with it: {_right(rows)})"
+        return (f"{fixture} wrong {before} only before any {condition}, "
+                f"right with it ({row['condition_scored']} of {row['condition_scored']})")
     if group == "uncertain":
-        return f"{'; '.join(_control(row) for row in rows)} (before any {condition}; none scored with it)"
+        return f"{fixture} wrong {before} before any {condition}, none scored with it"
     if group == "model":
-        return f"{wrong} (about as often before any {condition}: {'; '.join(_control(row) for row in rows)})"
+        kinds = miss["kinds"]
+        counted = (f"in {miss['failed']} of {miss['scored']}{scope}"
+                   + (f" ({miss['unscored']} more not scored)" if miss.get("unscored") else ""))
+        # One miss word for both phases: "refused" only when every miss in both was a refusal.
+        if set(kinds) == {"refused"} and row.get("control_refused") == row["control_failed"]:
+            text = f"refused {fixture} {counted}"
+        else:
+            text = f"answered {fixture} wrong {counted}" + (
+                "" if set(kinds) == {"wrong answer"} else
+                " (" + ", ".join(f"{kind} ×{count}" for kind, count in kinds.items()) + ")")
+        return f"{text}, and also before any {condition} ({before})"
+    wrong = misses_text([miss], scope)
     if group == "condition":
-        return f"{wrong} (less often before {condition}: {'; '.join(_control(row) for row in rows)})"
-    return f"{wrong} (never ran without {condition})"
+        return (f"{wrong}, but right before it ({row['control_scored']} of {row['control_scored']})"
+                if not row["control_failed"] else f"{wrong}, versus {before} before it")
+    return f"{wrong}, never ran without {condition}"
+
+
+def _group_text(group: str, rows: list[dict], by_fixture: dict, scope: str, condition: str) -> str:
+    return ("the model " if group == "model" else "") + "; ".join(
+        _row_text(group, row, by_fixture.get(row["fixture_id"]), scope, condition) for row in rows)
 
 
 def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list, metrics: dict, limits,
@@ -209,7 +229,7 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
     scope = _scope(check_id, records)
     by_fixture = {row["fixture_id"]: row for row in misses(records)}
 
-    def wrong(rows):
+    def wrong(rows, scope=scope):
         return misses_text([by_fixture[row["fixture_id"]] for row in rows if row["fixture_id"] in by_fixture], scope)
 
     detail = []
@@ -221,30 +241,28 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
     groups = {}
     for row in failures:
         groups.setdefault(fixture_attribution(row), []).append(row)
+    # Only answers failed and the mechanism itself passed: say so first, then name each fixture once.
+    worked = f"{name.split()[0]} worked; "
+
+    def text(group, rows=failures):
+        return _group_text(group, rows, by_fixture, scope, condition)
+
     if kind == "model":
-        head = (f"The model answered wrong regardless of {condition}: {wrong(failures)}; it was wrong about as "
-                f"often before any {condition} ({'; '.join(_control(row) for row in failures)}).")
+        head = f"{worked}{text('model')}."
     elif kind == "condition":
-        if all(not row["control_failed"] for row in failures):
-            right = "; ".join(f"{row['fixture_id']} right {row['control_scored']} of {row['control_scored']}"
-                              for row in failures)
-            head = f"Answers went wrong only with {condition}: {wrong(failures)}, but were right before it ({right})."
-        else:
-            head = (f"Answers went wrong far more often with {condition}: {wrong(failures)}, versus "
-                    f"{'; '.join(_control(row) for row in failures)} before it.")
+        lead = "only with" if all(not row["control_failed"] for row in failures) else "far more often with"
+        head = f"{worked}answers went wrong {lead} {condition}: {text('condition')}."
     elif kind == "baseline":
-        head = (f"Answers went wrong only before any {condition}: {'; '.join(_control(row) for row in failures)}; "
-                f"with {condition} they were right ({_right(failures)}).")
+        head = f"{worked}{text('baseline')}."
     elif kind == "uncertain":
-        head = (f"Answers went wrong before any {condition}: {'; '.join(_control(row) for row in failures)}; "
+        head = (f"{worked}{'; '.join(_control(row) for row in failures)} before any {condition}; "
                 f"no answers with {condition} were scored, so the cause is unknown.")
     elif kind == "uncontrolled":
-        head = (f"Answers went wrong during {condition}: {wrong(failures)}; it never ran without {condition}, "
+        head = (f"{worked}{wrong(failures, '')} during {condition}; it never ran without {condition}, "
                 f"so the cause (model or {condition}) is unknown.")
     elif kind == "mixed":
-        head = (f"Answers went wrong with {condition}: "
-                + "; ".join(_group_text(group, rows, wrong(rows), condition)
-                            for group, rows in groups.items()) + ".")
+        head = (f"{worked}answers went wrong with {condition}: "
+                + "; ".join(text(group, rows) for group, rows in groups.items()) + ".")
     else:
         if mechanism["status"] == "pass":
             lead = _cap("; ".join(PROBLEMS[code] for code in problems))
@@ -259,7 +277,8 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
         unscored = [row for row in before if not row["condition_scored"]]
         parts = ([wrong(during)] if during else []) + (
             [f"{'; '.join(_control(row) for row in right)} (only before any {condition})"] if right else []) + (
-            [_group_text("uncertain", unscored, "", condition)] if unscored else [])
+            [f"{'; '.join(_control(row) for row in unscored)} (before any {condition}; none scored with it)"]
+            if unscored else [])
         head = f"{lead}; answers were also wrong: {'; '.join(parts)}." if parts else f"{lead}."
     if kind != "mechanism":
         detail.append(mechanism_sentence(check_id, mechanism, metrics))
