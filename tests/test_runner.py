@@ -562,11 +562,14 @@ def test_wrong_answer_summary_has_expected_and_received(monkeypatch, client):
         assert "0 of 3 answers correct (0%; required 100%)" in check.summary
         assert "Observed: correctness" not in check.summary + check.detail
         assert check.summary.count(" wrong in 1 of 1") == 3
-        # Requests overlapped, but the same fixtures were also wrong when sent alone: no concurrency remedy.
+        # Two fixtures were wrong only while overlapping and never ran alone; the third was wrong alone.
+        # Its solo miss says nothing about the other two, so concurrency stays a possible cause for them.
         assert check.metrics["evidenced_overlap"] >= 2
-        assert check.metrics["concurrency_role"] == "excluded"
-        assert "also wrong when sent alone, so concurrency is not the cause" in check.detail
-        assert "--concurrency 1" not in check.summary
+        assert check.metrics["concurrency_role"] == "untested"
+        assert ("Wrong while requests overlapped and never sent alone: correctness.arithmetic.v1, "
+                "correctness.extraction.v2;") in check.detail
+        assert "not the cause" not in check.detail
+        assert "--concurrency 1" in check.summary
 
     run_virtual(monkeypatch, scenario())
 
@@ -3394,3 +3397,62 @@ def test_measure_only_load_keeps_detail_out_of_concise_stop_summary(monkeypatch)
         assert result.metrics["points"][0]["reason_code"] == "budget_limited"
 
     run_virtual(monkeypatch, scenario())
+
+
+def _timed(fixture, start, *, score, stream=True, target="service"):
+    return RequestRecord(id=uuid.uuid4().hex, target=target, fixture_id=fixture, scenario="known_answer",
+                         check_ids=["correctness"], started_at="now", status="completed", valid=True, score=score,
+                         stream=stream, timing_start_ms=start, first_output_ms=1, stream_end_ms=100)
+
+
+class _NoDelays:
+    timing_health = None
+
+
+def test_concurrency_attribution_compares_overlapping_misses_with_solo_runs_of_the_same_fixture():
+    # arithmetic and extraction failed only while overlapping each other; classification failed alone.
+    records = [_timed("arithmetic", 0, score=False), _timed("extraction", 10, score=False),
+               _timed("classification", 500, score=False)]
+    metrics = {}
+    detail = runner._concurrency_role(_NoDelays(), metrics, records, [], records)
+    assert metrics["concurrency_role"] == "untested"
+    assert "not the cause" not in detail
+    assert "arithmetic, extraction" in detail and "classification" not in detail
+
+
+def test_concurrency_attribution_needs_evidenced_solo_runs():
+    # Each fixture's other run has no streamed timing: missing overlap evidence is not "ran alone".
+    records = [_timed("a", 0, score=False), _timed("b", 10, score=False),
+               _timed("a", 500, score=False, stream=False), _timed("b", 900, score=True, stream=False)]
+    metrics = {}
+    detail = runner._concurrency_role(_NoDelays(), metrics, records, [], records)
+    assert metrics["concurrency_role"] == "untested" and "a, b" in detail
+
+
+def test_concurrency_attribution_names_each_fixture_by_its_own_evidence():
+    records = [_timed("a", 0, score=False), _timed("b", 10, score=False), _timed("c", 20, score=False),
+               _timed("a", 500, score=False), _timed("b", 900, score=True)]
+    metrics = {}
+    detail = runner._concurrency_role(_NoDelays(), metrics, records, [], records)
+    assert metrics["concurrency_role"] == "suspected"
+    lines = detail.split("\n")
+    assert any(line.startswith("Right when sent alone") and line.endswith(": b.") for line in lines)
+    assert any("never sent alone" in line and ": c;" in line for line in lines)
+    assert any("also wrong when sent alone, so concurrency is not the cause: a." in line for line in lines)
+
+
+def test_concurrency_attribution_computes_overlap_once_per_target(monkeypatch):
+    from giraffe import overlap
+
+    calls = 0
+    original = overlap.output_window
+
+    def counted(record):
+        nonlocal calls
+        calls += 1
+        return original(record)
+
+    monkeypatch.setattr(overlap, "output_window", counted)
+    records = [_timed(f"f{i % 50}", i * 50, score=i % 3 == 0) for i in range(800)]
+    runner._concurrency_role(_NoDelays(), {}, records, [], records)
+    assert calls <= 3 * len(records)  # near-linear: never one sweep over every record per answer

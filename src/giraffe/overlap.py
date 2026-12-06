@@ -8,7 +8,7 @@ window instead. Client in-flight counts alone cannot establish either claim.
 from __future__ import annotations
 
 import math
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from itertools import groupby
 
@@ -127,6 +127,32 @@ def max_evidenced_overlap(records, others, delay_windows=()):
                 if delta == -1:
                     active, chosen, other = active - 1, chosen - is_selected, other - is_other
     return maximum
+
+
+def overlap_flags(records, others, delay_windows=()):
+    """Per record, keyed by ``id()``: True when its response overlapped another same-target response outside
+    scheduling delays (as ``max_evidenced_overlap([record], ...) >= 2``), False when it has unstalled streamed
+    evidence and overlapped none, None without that evidence. One sort per target, not one sweep per record."""
+    delays, pieces, segments = _delays(delay_windows), {}, defaultdict(list)
+    for key, record in ({id(r): r for r in others} | {id(r): r for r in records}).items():
+        window = output_window(record)
+        if window is None:
+            continue
+        # Closed intervals, as the sweep trims each end by the margin; one record's pieces never touch.
+        pieces[key] = [(start, end - MIN_OVERLAP_MS) for start, end in _unstalled(window, delays)]
+        segments[record.target].extend(pieces[key])
+    bounds = {target: (sorted(start for start, _ in items), sorted(end for _, end in items))
+              for target, items in segments.items()}
+    flags = {}
+    for record in records:
+        parts = pieces.get(id(record))
+        if not parts:
+            flags[id(record)] = None
+            continue
+        starts, ends = bounds[record.target]
+        # Intervals meeting [start, end]: those starting by its end, less those ending before its start; less itself.
+        flags[id(record)] = any(bisect_right(starts, end) - bisect_left(ends, start) > 1 for start, end in parts)
+    return flags
 
 
 def peak_evidenced_concurrency(records, delay_windows=()):

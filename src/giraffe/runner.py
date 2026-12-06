@@ -37,7 +37,7 @@ from .identities import gateway_identities_only
 from .check_verdicts import (answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
                              correctness_sentence, remedy_engine, load_pass, mechanism_remedy, misses, misses_text, parallel_remedy,
                              recovery_pass, serving_pass, timing_pass)
-from .overlap import NEEDS_STREAM, max_evidenced_overlap, scheduling_delay_windows
+from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows
 from .pack_results import (CACHE_NOTE, LOAD_PASS, describe_pack_passes, observed_pack_traffic,
                            pack_overlap_missing, pack_schedule_note, pack_verdict_text, repeat_pass_label)
 from .request_pack import pack_identity, pack_preview, pack_specs
@@ -2449,29 +2449,36 @@ def _answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) ->
 
 
 def _concurrency_role(run, metrics: dict, records: list, warm: list, all_records: list) -> str:
-    """Whether concurrency could explain wrong answers, from overlap evidence; returns the detail sentence.
+    """Whether concurrency could explain wrong answers, from overlap evidence; returns the detail lines.
 
-    ``excluded``: the wrong answers never overlapped another stream, or the same fixtures were also wrong
-    when sent alone. ``suspected``: they were right alone. ``untested``: they overlapped and never ran alone.
+    Each fixture wrong while overlapping is compared with its own evidenced solo runs (streamed, overlapping
+    nothing): ``suspected`` when one was right alone, ``untested`` when none ran alone, ``excluded`` when every
+    one was also wrong alone or no wrong answer overlapped. The role is the most concurrency-implicating one.
     """
-    delays = scheduling_delay_windows(run)
-    wrong = [r for r in records if r.score is False]
-    if max_evidenced_overlap(wrong, all_records, delays) < 2:
+    scored = [r for r in records + warm if r.score is not None]
+    flags = overlap_flags(scored, all_records, scheduling_delay_windows(run))
+    overlapped = sorted({r.fixture_id for r in records if r.score is False and flags[id(r)]})
+    if not overlapped:
         metrics["concurrency_role"] = "excluded"
         return ""
-    fixtures = {r.fixture_id for r in wrong}
-    alone = [r for r in records + warm if r.fixture_id in fixtures and r.score is not None
-             and max_evidenced_overlap([r], all_records, delays) < 2]
-    if not alone:
-        metrics["concurrency_role"] = "untested"
-        return ("These answers overlapped other requests and none of these fixtures ran alone, "
-                "so concurrent load may contribute to the misses.")
-    right = sorted({r.fixture_id for r in alone if r.score is True})
+    alone = defaultdict(list)
+    for r in scored:
+        if flags[id(r)] is False:
+            alone[r.fixture_id].append(r.score)
+    right = [f for f in overlapped if any(alone[f])]
+    untested = [f for f in overlapped if not alone[f]]
+    wrong_alone = [f for f in overlapped if alone[f] and not any(alone[f])]
+    metrics["concurrency_role"] = "suspected" if right else "untested" if untested else "excluded"
+    lines = []
     if right:
-        metrics["concurrency_role"] = "suspected"
-        return f"Right when sent alone but wrong while requests overlapped: {', '.join(right)}."
-    metrics["concurrency_role"] = "excluded"
-    return "The same fixtures were also wrong when sent alone, so concurrency is not the cause."
+        lines.append(f"Right when sent alone but wrong while requests overlapped: {', '.join(right)}.")
+    if untested:
+        lines.append(f"Wrong while requests overlapped and never sent alone: {', '.join(untested)}; "
+                     "concurrent load may contribute to the misses.")
+    if wrong_alone:
+        lines.append("Wrong while requests overlapped and also wrong when sent alone, so concurrency is not the cause: "
+                     f"{', '.join(wrong_alone)}.")
+    return "\n".join(lines)
 
 
 def _pack_results(run: _Run, target: Target) -> dict:
