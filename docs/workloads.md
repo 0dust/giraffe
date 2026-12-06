@@ -316,11 +316,12 @@ case field.
 Invalid stacks are refused before any request is sent, naming the message index:
 a tool result must answer a call from the assistant message directly before it
 (only tool results in between), every call needs exactly one result, call IDs are
-unique, and arguments must be JSON text. The credential check covers request
+unique within an assistant message (a later turn may reuse an answered ID), and
+arguments must be JSON text. The credential check covers request
 settings and headers only, not tool definitions, tool-call arguments or messages.
 
-Scoring applies to the final answer. A reply that makes tool calls instead of
-answering shows "Answered with a tool call" with the calls; a question with an
+Scoring applies to the final answer. A reply that makes tool calls, with or without
+text beside them, shows "Answered with a tool call" with the calls; a question with an
 answer check counts it as not correct, it is never sent to AI judges, and its
 first-output timing is unknown. When the server answers with an HTTP error, the
 request shows "Server rejected the request" with the server's reason (for example
@@ -386,7 +387,9 @@ giraffe questions answer-check --config giraffe.yaml --request-pack questions.js
 
 `--name NAME` (repeat in request order) names the questions; `--output-format json`
 prints the preview as JSON. Without `--request-pack`, `--save` rewrites the JSON
-`--config` file; for a YAML config pass `--request-pack PATH` (created if missing).
+`--config` file; for a YAML config pass `--request-pack PATH` (created if missing),
+or `--output PATH` to write the whole configuration with its saved questions as JSON,
+as the UI's Save setup does (needed when the YAML holds an inline `request_pack`).
 
 ### Question variants
 

@@ -189,7 +189,7 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
              **({"request_settings": pack_settings(configured)}
                 if key == "correctness" and configured.request_source == "request_pack" else {})} for key, title in CHECK_NAMES.items()
         ],
-        "telemetry": {"runtime": {"collection": "Automatic alongside inference, independent of GPU checks and the legacy metrics flag.",
+        "telemetry": {"runtime": {"collection": "Automatic alongside inference, independent of GPU checks.",
             "discovery": "Configured metrics_url, otherwise one same-origin /metrics route; no port scanning or inference credential forwarding.",
             "profiles": "Explicit metric-name contracts; unknown profiles are detected only from published exact names."},
             "token_evidence": {"collection": "Bounded, request-budgeted setup probes negotiate streamed logprobs and usage before timed workloads.",
@@ -240,15 +240,15 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
             "input_retention_notice": INPUT_RETENTION_NOTICE,
             "tool_messages": ("Saved questions may hold offered tools (case tools), assistant tool calls and tool results, "
                               "sent as stored; Giraffe does not run tools. Invalid stacks are refused before sending. "
-                              "A reply with tool calls instead of an answer is labelled 'Answered with a tool call' and is "
+                              "A reply with tool calls, with or without text, is labelled 'Answered with a tool call' and is "
                               "not correct for an answer check; an HTTP error reply is 'Server rejected the request' and "
                               "counts as an error, not a wrong answer."),
             "stack_cli": "giraffe questions show --config FILE [--request-pack PATH] --case ID [--output-format text|json]",
             "paste_request_api": "POST /api/questions/paste/preview",
             "paste_request_fields": ["config", "text", "names"],
-            "paste_request_cli": ("giraffe questions paste --config FILE [--request-pack PATH] --file REQUEST "
+            "paste_request_cli": ("giraffe questions paste --config FILE [--request-pack PATH | --output PATH] --file REQUEST "
                                   "[--name NAME ...] [--save] [--output-format text|json]"),
-            "answer_check_cli": ("giraffe questions answer-check --config FILE [--request-pack PATH] --case ID "
+            "answer_check_cli": ("giraffe questions answer-check --config FILE [--request-pack PATH | --output PATH] --case ID "
                                  "--scorer none|exact|contains|json|judge [--expected TEXT] [--schema PATH] [--rubric TEXT]"),
         },
     }

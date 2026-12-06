@@ -3301,8 +3301,8 @@ def _verdict_summary(check, config, records, budget):
                     "The recorded streaming/client timing did not expose overlapping answers; server concurrency is unverified."
                     if config.stream else " Plain words: streaming was disabled, so answers could not be checked under concurrent load; server parallelism is unverified.")
         remedy = ("enable parallel serving on the server (for example OLLAMA_NUM_PARALLEL=2 for Ollama, or the engine's equivalent), "
-                  "restart the server to apply the configuration and rerun with streaming (stream: true, omit --nonstream); "
-                  "or rerun with --concurrency 1 to check answers sequentially, which does not test concurrent load")
+                  "restart the server to apply the configuration and rerun with streaming (stream: true, omit --no-stream); "
+                  "or rerun with --simultaneous-limit 1 --default-concurrency 1 to check answers sequentially, which does not test concurrent load")
     elif check.status == "inconclusive" and (reason == "client_delayed" or (
             reason is None and "scheduling delay" in text and metrics.get("timing_quality", {}).get("status") == "client_delayed")):
         remedy = "rerun from an idle load-generator machine and reduce competing client work so streaming timing can be measured"
@@ -3356,10 +3356,10 @@ def _verdict_summary(check, config, records, budget):
                           if config.max_duration_seconds is not None else "")
     elif check.status == "inconclusive" and (pack_overlap_missing(metrics["request_pack"])
             if metrics.get("request_pack") else any(word in text for word in ("overlap", "concurrent"))):
-        remedy = ("enable parallel serving on the server and streaming (stream: true, omit --nonstream), "
+        remedy = ("enable parallel serving on the server and streaming (stream: true, omit --no-stream), "
                   "disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel")
     elif check.id == "cancellation" and not config.stream:
-        remedy = "enable streaming (stream: true, omit --nonstream) so the client can observe output and interrupt the request, then rerun cancellation"
+        remedy = "enable streaming (stream: true, omit --no-stream) so the client can observe output and interrupt the request, then rerun cancellation"
     elif reason == "unseparated_reasoning_tokens":
         remedy = ("use a server that reports reasoning-token usage separately from total completion usage, "
                   "or configure the model to answer without reasoning (for example reasoning_effort or chat_template_kwargs in YAML request_options); streamed reasoning logprobs alone "
@@ -3374,7 +3374,7 @@ def _verdict_summary(check, config, records, budget):
     elif any(word in text for word in ("stream", "timing", "measurable", "measured", "token measurements", "first-output baseline")) and check.status == "inconclusive":
         usage_guidance = (_READ_COUNT_GUIDANCE + "; "
                           if "generation_tokens_per_second" in metrics.get("missing_timing_metrics", []) else "")
-        remedy = (f"enable streaming (stream: true, omit --nonstream), disable response buffering along the route; "
+        remedy = (f"enable streaming (stream: true, omit --no-stream), disable response buffering along the route; "
                   f"{usage_guidance}"
                   f"collect at least {limits.min_samples} responses with the required timing measurements, then rerun the same workload")
     elif "sample" in text or "score" in text or "scor" in text:
@@ -3781,7 +3781,6 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                     del spec[field]
     manifest = {"config": config_values,
                 "invocation": {"source": "python_api", "argv": None},
-                "config_migration_notes": list(config._migration_notes),
                 "timing_measurement_version": 4,
                 "outcome_counting_version": states.OUTCOME_COUNTING_VERSION,
                 **({"gateway_access_workload_version": workload_identity["workload_versions"]["gateway_access"]}

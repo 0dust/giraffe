@@ -1192,7 +1192,8 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             effective_windows[target.name] = {"value": value, "source": entry["source"] if entry else "configuration"}
     selected = set(config.checks)
     rows: list[dict[str, Any]] = []
-    warnings: list[str] = []
+    # Variants whose parent was missing were loaded as ordinary questions; say so wherever plans are shown.
+    warnings: list[str] = list(config.request_pack._detached) if config.request_pack is not None else []
     target_count = len(config.targets)
     attribution_counts = {target.name: configured_probe_count(config, target) for target in config.targets}
     quotas = _request_quotas(config)

@@ -224,3 +224,25 @@ console.log(JSON.stringify({shown,cases,added:{max_tokens:added.max_tokens??null
     assert result["shown"] == ["512", "64"]
     assert result["cases"] == [{"max_tokens": None, "max_completion_tokens": 256}, {"max_tokens": 32, "max_completion_tokens": None}]
     assert result["added"] == {"max_tokens": 99, "max_completion_tokens": None}
+
+
+def test_ui_saves_the_same_values_as_the_cli(tmp_path, capsys):
+    from giraffe.cli import main
+    from giraffe.models import ConfigDraft
+    from giraffe.paste_request import preview_paste
+
+    pasted = json.dumps({"messages": [{"role": "user", "content": "Hi"}], "temperature": 1.0, "top_p": 0.5})
+    target = {"name": "local", "url": "http://localhost/v1", "model": "test"}
+    preview = preview_paste(ConfigDraft.model_validate({"targets": [target], "checks": ["correctness"]}), pasted)
+    request_file, configuration = tmp_path / "request.json", tmp_path / "giraffe.json"
+    request_file.write_text(pasted)
+    configuration.write_text(json.dumps({"targets": [target], "checks": ["correctness"]}))
+    assert main(["questions", "paste", "--config", str(configuration), "--file", str(request_file), "--save"]) == 0
+    capsys.readouterr()
+    cli_case = json.loads(configuration.read_text())["request_pack"]["cases"][0]
+    result = paste_browser(r"""
+await openPaste('{}');await submit(view());await until(()=>state.setupWorkspace?.view==='questions');
+console.log(JSON.stringify({saved:JSON.stringify(datasetCases().at(-1))}));
+""", [preview])
+    # The browser re-serialises with JSON.stringify; both saves must give the same JSON numbers (1, not 1.0).
+    assert json.dumps(json.loads(result["saved"]), sort_keys=True) == json.dumps(cli_case, sort_keys=True)

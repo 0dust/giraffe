@@ -487,14 +487,14 @@ const form=document.querySelector('#dataset-example-form'),editor=state.datasetE
 type(form.elements.message_0_content,'Unsaved question after New run');
 window.scrollY=418;
 const focus=document.activeElement,step=state.setupStep,revision=state.configRevision;
-finish({config:{...posted,max_requests:1},migration_notes:['Stale normalization']});await pending;
+finish({config:{...posted,max_requests:1}});await pending;
 assert.equal(state.setupWorkspace.view,'question-editor');assert.equal(state.datasetEditor,editor);
 assert.equal(document.querySelector('#dataset-example-form'),form);
 assert.equal(form.elements.message_0_content.value,'Unsaved question after New run');
 assert.equal(document.querySelector('#new-run-form'),setup);assert.equal(setup.elements.url,endpoint);
 assert.equal(state.config.max_requests,55);assert.equal(state.setupStep,step);assert.equal(state.configRevision,revision);
 assert.equal(window.scrollY,418);assert.equal(document.activeElement,focus);
-assert(!state.migrationNotes.includes('Stale normalization'));assert.equal(location.hash,'#new');
+assert.equal(location.hash,'#new');
 ''')
 
 

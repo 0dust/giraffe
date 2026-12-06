@@ -265,7 +265,7 @@ def test_inline_config_converts_missing_parents_like_files(tmp_path, capsys):
     path = tmp_path / "config.json"
     path.write_text(json.dumps(values))
     assert main(["validate", "--config", str(path)]) == 0
-    assert "Question 'orphan': parent 'gone' not found; imported as an ordinary question." in capsys.readouterr().err
+    assert "Warning: Question 'orphan': parent 'gone' not found; imported as an ordinary question." in capsys.readouterr().out
     loaded = RunConfig.model_validate(values)
     assert loaded.request_pack.cases[1].parent is None and loaded.request_pack.cases[1].note is None
     # PR2's question commands read the same conversion and warning.

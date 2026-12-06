@@ -54,7 +54,7 @@ from giraffe import __version__
 from . import baselines
 from .caps import (
     MAX_BASELINE_NAME_CHARS, MAX_LIVE_CONDITIONS, MAX_LIVE_EVENTS,
-    MAX_LIVE_PHASES, MAX_LIVE_REQUESTS, MAX_MIGRATION_NOTES,
+    MAX_LIVE_PHASES, MAX_LIVE_REQUESTS,
     MAX_SESSION_CREDENTIALS, MAX_WEB_IDENTIFIER_CHARS,
 )
 from giraffe.configuration_errors import configuration_errors as _configuration_errors
@@ -769,7 +769,6 @@ class SessionCredentials(Model):
 
 class StartRun(SessionCredentials):
     config: RunConfig
-    migration_notes: list[str] = Field(default_factory=list, max_length=MAX_MIGRATION_NOTES)
     baseline_id: str | None = None
     mode: Literal["normal", "cold-start"] = "normal"
     restart_target: str | None = None
@@ -1160,7 +1159,6 @@ def _bootstrap_config(defaults: dict | None) -> dict:
 
 
 def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
-               migration_notes: list[str] | None = None,
                token: str | None = None,
                allow_restart_command: bool = False,
                host: str = "127.0.0.1",
@@ -2783,7 +2781,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         resolved = ConfigDraft.model_validate(configuration)
         return {**capabilities(resolved, restart_allowed=allow_restart_command), "config": resolved.model_dump(mode="json"),
                 "baseline_configs": await run_in_threadpool(setup_baseline_configs),
-                "migration_notes": list(dict.fromkeys([*(migration_notes or []), *resolved._migration_notes])),
                 "active_run_id": active.get("id"), "disk_active_id": await run_in_threadpool(disk_active_id), "request_plan": await run_in_threadpool(preview_plan, resolved)}
 
     @app.get("/api/capabilities")
@@ -2834,19 +2831,19 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @app.post("/api/config/draft")
     def validate_draft(config: ConfigDraft):
         """Normalize a draft for editing or export without requiring run readiness."""
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_plan": preview_plan(config)}
+        return {"config": config.model_dump(mode="json"), "request_plan": preview_plan(config)}
 
     @app.post("/api/config/plan")
     @app.post("/api/config/validate")
     def validate_config(config: RunConfig):
         """Normalize edits using the same contract as a run without sending traffic."""
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_plan": preview_plan(config, validate=True)}
+        return {"config": config.model_dump(mode="json"), "request_plan": preview_plan(config, validate=True)}
 
     @app.post("/api/config/preview")
     def preview_config(config: ConfigDraft):
         """Describe effective requests and coverage without target calls or file imports."""
         preview = pack_preview(config)
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_pack_preview": preview,
+        return {"config": config.model_dump(mode="json"), "request_pack_preview": preview,
                 "request_plan": preview_plan(config, pack_details=preview, validate=True)}
 
     @app.post("/api/datasets/preview")
@@ -2990,7 +2987,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         config = body.config
         if execute:
             require_restart_allowed(config, mode=body.mode, restart_target=body.restart_target)
-        config._migration_notes = list(dict.fromkeys([*config._migration_notes, *body.migration_notes]))
         body.attach_api_keys(config)
         if body.mode == "normal":
             if config.restart_target or body.restart_target:
@@ -3079,7 +3075,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             while len(feeds) > 4:
                 feeds.popitem(last=False)
             active["task"] = asyncio.create_task(execute(active, config, baseline))
-            return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False, "migration_notes": config._migration_notes,
+            return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False,
                     "live_conditions": waiting}
 
     def unsaved(identifier: str) -> bool:
