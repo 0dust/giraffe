@@ -273,11 +273,14 @@ export function toolCallReply(record) {
 }
 export const toolCallsText=calls=>(calls || []).map(call=>`${call?.function?.name || call?.name || 'unnamed tool'}(${call?.function?.arguments ?? call?.arguments ?? ''})`).join('\n');
 export const serverRejected=record=>typeof record?.error==='string'&&record.error.startsWith('Server rejected the request');
+// The editor's message-type names (form-config MESSAGE_TYPE_LABELS); this module cannot import it.
+export const INPUT_MESSAGE_LABELS={system:'System',user:'User',assistant:'Assistant',assistant_tool_call:'Assistant tool call',tool:'Tool result'};
 function renderInputMessage(message) {
   const calls=Array.isArray(message?.tool_calls)?message.tool_calls:[];
-  const heading=`${escape(message?.role)}${calls.length?' · tool call':''}${message?.role==='tool'?` · answers ${escape(message.tool_call_id || 'no call')}`:''}`;
+  const type=message?.role==='assistant'&&calls.length?'assistant_tool_call':message?.role;
+  const heading=`${escape(INPUT_MESSAGE_LABELS[type] || message?.role)}${message?.role==='tool'?` · answers ${message.tool_call_id?`<code>${escape(message.tool_call_id)}</code>`:'no call'}`:''}`;
   const text=typeof message?.content==='string'||!calls.length?`<div class="body-output"><pre>${escape(message?.content)}</pre></div>`:'';
-  return `<h4>${heading}</h4>${text}${calls.length?`<div class="body-output"><pre>${escape(toolCallsText(calls))}</pre></div>`:''}`;
+  return `<h4 class="input-message">${heading}</h4>${text}${calls.length?`<div class="body-output"><pre>${escape(toolCallsText(calls))}</pre></div>`:''}`;
 }
 export function renderActualToolCalls(record) {
   if(!record.tool_evaluation&&!record.evaluation?.tool_expectation&&!record.tool_calls?.length)return '';
@@ -536,6 +539,13 @@ export function shortReason(reason) {
     .map(sentence=>sentence.replace(/^(\s*["'“‘(\[{]*)(\p{L})/u,(_,prefix,letter)=>prefix+letter.toUpperCase()));
   const summary=sentences.slice(0,2).join('').trim();
   return {summary,rest:sentences.slice(2).join('').trim()};
+}
+// A results card keeps the error count on its visible reason line, as the CLI prints it.
+const ERROR_COUNT=/^\s*\d+ errors?, not counted as wrong answers\.$/;
+export function cardReason(reason) {
+  const {summary,rest}=shortReason(reason),sentences=rest.match(/[\s\S]+?(?:[.!?]+(?=\s|$)|$)/g)||[];
+  const count=sentences.filter(sentence=>ERROR_COUNT.test(sentence));
+  return count.length?{summary:`${summary} ${count.join('').trim()}`,rest:sentences.filter(sentence=>!ERROR_COUNT.test(sentence)).join('').trim()}:{summary,rest};
 }
 export function storageOmission(report) {
   const storage=report.manifest?.storage;if(!storage||!storage.response_bodies_omitted&&!storage.limit_exceeded)return '';
@@ -1978,7 +1988,7 @@ function renderChecks(report) {
   const attention=selected.filter(c=>c.status!=='pass'),passed=selected.filter(c=>c.status==='pass');
   const item=c=>{
     const key=`${c.target}:${c.id}`,excerpts=inlineAnswerRequests(c,report);
-    const reason=shortReason(c.summary);
+    const reason=cardReason(c.summary);
     return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${reason.rest?`<details><summary>Details</summary><p>${escape(reason.rest)}</p></details>`:''}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small></div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
   };
   const available=checkGroups.flatMap(group=>group.checks).filter(id=>!source.bootstrap?.checks||source.bootstrap.checks.some(check=>check.id===id));

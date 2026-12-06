@@ -222,9 +222,11 @@ const pack=renderPackResults(value.checks[0].metrics.request_pack);
 assert.match(pack,/0 \/ 1 scored · 2 errors · 1 valid/);assert.match(pack,/0 \/ 1 scored · 1 error · 1 valid/);
 assert.match(pack,/1 \/ 1 scored · 1 valid/);
 const evidence=renderEvaluationEvidence({evaluation:{scorer:'contains',expected:'x',expected_provided:true,messages:[{role:'user',content:'Hi'},{role:'assistant',content:null,tool_calls:[call]},{role:'tool',tool_call_id:'call_9',content:'done'}]}},value);
-assert.match(evidence,/<h4>user<\/h4><div class="body-output"><pre>Hi<\/pre><\/div>/);
-assert.match(evidence,/<h4>assistant · tool call<\/h4><div class="body-output"><pre>get_order/);
-assert.match(evidence,/<h4>tool · answers call_9<\/h4><div class="body-output"><pre>done<\/pre>/);
+// The editor's message-type names; the call ID stays verbatim in <code>, outside the capitalized heading style.
+assert.match(evidence,/<h4 class="input-message">User<\/h4><div class="body-output"><pre>Hi<\/pre><\/div>/);
+assert.match(evidence,/<h4 class="input-message">Assistant tool call<\/h4><div class="body-output"><pre>get_order/);
+assert.match(evidence,/<h4 class="input-message">Tool result · answers <code>call_9<\/code><\/h4><div class="body-output"><pre>done<\/pre>/);
+assert.match(renderEvaluationEvidence({evaluation:{scorer:'contains',expected:'x',expected_provided:true,messages:[{role:'tool',tool_call_id:'Call_AbC-1',content:'ok'}]}},value),/<code>Call_AbC-1<\/code>/);
 assert.doesNotMatch(evidence,/null/);
 """)
 
@@ -258,4 +260,25 @@ assert.doesNotMatch(markup,/No answer text was recorded/);
 Object.assign(record,{tool_calls:[call],output:'Let me look that up.',output_chars:20});openRequest('request-one');
 markup=nodes['#request-dialog'].innerHTML;
 assert.match(markup,/<strong>Answered with a tool call<\/strong><\/p><pre>get_order\(\{\}\)<\/pre><pre>Let me look that up.<\/pre>/);
+""")
+
+
+def test_input_message_labels_match_the_editor_and_keep_call_ids_uncapitalized():
+    run_view, form_config = ((STATIC / name).read_text() for name in ("run-view.mjs", "form-config.mjs"))
+    labels = run_view.split("export const INPUT_MESSAGE_LABELS=", 1)[1].split(";", 1)[0]
+    editor = form_config.split("export const MESSAGE_TYPE_LABELS = ", 1)[1].split(";", 1)[0]
+    assert labels == editor.replace(" ", "").replace("Assistanttoolcall", "Assistant tool call").replace(
+        "Toolresult", "Tool result")
+    assert ".request-comparison h4.input-message { text-transform: none; }" in (STATIC / "styles.css").read_text()
+
+
+def test_correctness_card_shows_error_count_on_its_visible_reason_line():
+    run_render_checks(r"""
+const summary='One request at a time: request-pack answers failed. See concurrent requests for the second pass. 3 errors, not counted as wrong answers. Concurrent requests sent 4 requests.';
+assert.deepEqual(cardReason(summary),{summary:'One request at a time: request-pack answers failed. See concurrent requests for the second pass. 3 errors, not counted as wrong answers.',rest:'Concurrent requests sent 4 requests.'});
+assert.deepEqual(cardReason('First. Second. 1 error, not counted as wrong answers.'),{summary:'First. Second. 1 error, not counted as wrong answers.',rest:''});
+assert.deepEqual(cardReason('First. Second. Third.'),shortReason('First. Second. Third.'));
+const html=detail(report([check('correctness','fail',{summary})],{overall:'fail'}));
+assert(html.includes('<p class="finding-check-reason">'+escape(cardReason(summary).summary)+'</p>'),'error count on the visible card line');
+assert(html.includes('<details><summary>Details</summary><p>Concurrent requests sent 4 requests.</p></details>'));
 """)

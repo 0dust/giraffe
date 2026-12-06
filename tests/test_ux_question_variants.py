@@ -370,3 +370,47 @@ assert(shown().includes('parent &#39;gone&#39; not found')||shown().includes("pa
 configChanged();
 assert(!shown().includes('not found'));
 """)
+
+
+def test_import_preview_lists_warnings_above_the_import_button():
+    run(r"""
+await click('import-pack');
+const detached="Question 'refund.v2': parent 'refund' not found; imported as an ordinary question.";
+const echo="Case 'refund': expected text appears verbatim in its messages; an echo would pass.";
+const pack={version:1,cases:PACK.cases.slice(0,2).map(item=>({...item,parent:null}))};
+api=async()=>({columns:[],preview_rows:pack.cases,request_pack:pack,errors:[],warnings:[detached,echo],needs_mapping:false});
+await importRequestPack({name:'questions.json',size:100,text:async()=>JSON.stringify(pack)});
+const notice=document.querySelector('#dataset-import-form .notice.warning');
+assert(notice,'Import warnings are not shown');
+same(notice.querySelectorAll('li').map(item=>item.textContent),[detached,echo]);
+assert.equal(document.querySelector('#dataset-import-form .pack-summary').textContent,'2 questions ready to import.');
+const html=document.querySelector('#dataset-import-form').innerHTML;
+assert(html.indexOf('notice warning')<html.indexOf('type="submit"'));
+""")
+
+
+def test_family_toggle_is_hidden_while_search_shows_variants():
+    run(r"""
+const toggle=()=>row('refund')?.querySelector('[data-action="toggle-family"]');
+await press(toggle());assert.equal(toggle().textContent,'Show 3 variants');
+type(document.querySelector('[name="question_search"]'),'refund');
+same(names(),['refund','refund.v2','refund.v3','refund.v4']);
+assert.equal(document.querySelectorAll('#question-manager-list [data-action="toggle-family"]').length,0);
+type(document.querySelector('[name="question_search"]'),'');
+same(names(),['refund','other']);assert.equal(toggle().textContent,'Show 3 variants');
+""")
+
+
+def test_size_limit_refusal_reads_without_the_field_prefix():
+    run(r"""
+responses['/api/questions/changes']=()=>({identical:false,summary:[],messages:[],removed:[]});
+await press(button('edit-example','refund.v4'));
+const limit='Saved questions would use 1,200,374 of 1,048,576 allowed bytes.';
+const original=api;api=async(path,options)=>{
+ if(path==='/api/config/draft'){const error=Error('request_pack: '+limit);error.status=422;throw error;}
+ return original(path,options);};
+await submit(document.querySelector('#dataset-example-form'));
+const error=document.querySelector('#dataset-error');await until(()=>!error.hidden);
+assert.equal(error.textContent,limit);
+assert.equal(state.setupWorkspace.view,'question-editor');
+""")
