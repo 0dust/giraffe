@@ -150,6 +150,31 @@ def test_large_answers_are_compared_in_linear_time():
     assert time.perf_counter() - started < 2 and diff.position == 500_001
 
 
+class _CountingText(str):
+    """Counts the characters copied by slicing, so the test measures work, not wall-clock time."""
+    copied = 0
+
+    def __getitem__(self, key):
+        part = str.__getitem__(self, key)
+        if isinstance(key, slice):
+            _CountingText.copied += len(part)
+        return part
+
+
+def test_many_reasoning_blocks_map_to_utf16_offsets_in_linear_work():
+    def work(blocks):
+        output = _CountingText("<think>why 𠀀</think>ab " * blocks)
+        _CountingText.copied = 0
+        _, diff = exact_answer_difference("ab " * blocks + "x", output)
+        assert len(diff.received_spans) == blocks
+        # Each block is 24 UTF-16 units (the astral character is two).
+        assert diff.received_spans[-1] == (24 * blocks - 3, 24 * blocks)
+        return _CountingText.copied
+
+    # Four times the blocks: linear work grows about fourfold, quadratic work sixteenfold.
+    assert work(2_000) <= 5 * work(500)
+
+
 PARITY_CASES = [
     (EXPECTED, EXPECTED + " blue red green"),
     (EXPECTED, EXPECTED[:120]),

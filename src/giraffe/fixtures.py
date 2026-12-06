@@ -882,12 +882,15 @@ def exact_answer_difference(expected: str, output: str, *, finish_reason: str | 
                               context_start=utf16(start_of(context) if context < len(norm) else start_of(first)),
                               context_end=utf16(max(end_of(shown), start_of(first))), length=utf16(len(raw)),
                               more_before=context > 0, more_after=shown < len(norm))
-    def utf16_of(index: int) -> int:
-        return len(output[:index].encode("utf-16-le", "surrogatepass")) // 2
+    # One forward pass over the span boundaries: encoding each prefix would be quadratic in the block count.
+    utf16_of, done, units = {}, 0, 0
+    for index in sorted({index for span in spans for index in span}):
+        units += len(output[done:index].encode("utf-16-le", "surrogatepass")) // 2
+        utf16_of[index], done = units, index
     diff = AnswerDiff(kind=kind, position=same + 1, summary=summary,
                       expected=side(expected, want, want_at, len(want) - tail),
                       received=side(output, got, got_at, len(got) - tail),
-                      received_spans=[(utf16_of(start), utf16_of(end)) for start, end in spans])
+                      received_spans=[(utf16_of[start], utf16_of[end]) for start, end in spans])
     return (f" {summary}" if summary else "") + _excerpt_sentence(want, got, context), diff
 
 
