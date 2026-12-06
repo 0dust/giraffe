@@ -1571,8 +1571,10 @@ function renderGuidance(report,detail) {
   const raw=named || reportSummary(report) || report.abort_reason || reason?.summary || resultGuidance(report),text=named?{summary:named,rest:''}:shortReason(raw);
   const stopped=Object.entries(report.observations?.target_abort_reasons||{}).filter(([,item])=>typeof item==='string'&&item&&item!==report.abort_reason).map(([target,item])=>`Target stopped: ${target} — ${item}`);
   const savedSummary=named?reportSummary(report):'';
-  const extra=[text.rest,savedSummary,report.abort_reason&&!raw.includes(report.abort_reason)&&!savedSummary.includes(report.abort_reason)?`Run stopped: ${report.abort_reason}`:'',...stopped].filter(Boolean);
+  const cancelled=report.abort_reason==='run cancelled';  // the bare "Stopped" headline: the line under it says why
+  const extra=[text.rest,savedSummary,report.abort_reason&&!cancelled&&!raw.includes(report.abort_reason)&&!savedSummary.includes(report.abort_reason)?`Run stopped: ${report.abort_reason}`:'',...stopped].filter(Boolean);
   if(text.summary===mainFinding(report))text.summary='';  // the headline already says it (a connection failure)
+  if(cancelled&&!text.summary.includes(report.abort_reason))text.summary=`Stopped: ${report.abort_reason}.${text.summary?` ${text.summary}`:''}`;
   return `${text.summary?`<p class="result-guidance">${escape(text.summary)}</p>`:''}${extra.length?`<details class="finding-reason"><summary>Details</summary>${extra.map(part=>`<p>${escape(part)}</p>`).join('')}</details>`:''}`;
 }
 const reportSections=[['overview','Performance overview',null],['scenarios','By scenario',null],['timing','Request timing',null],['throughput','Throughput & capacity','throughput_capacity'],['delivery','Load delivery','delivery'],['outcomes','Outcomes & quality','outcomes'],['tokens','Workload & tokens','token_accounting'],['effects','Conversations & workload effects','conversations'],['server','Server observations','server'],['baseline','Baseline comparison','baseline']];

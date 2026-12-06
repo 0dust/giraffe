@@ -306,7 +306,23 @@ def parity_cases():
             "clean pass": report([check("access", "pass"), check("json", "pass")]),
             "summary only": report([check("access", "pass")], overall="inconclusive",
                                    observations={"summary": "Saved note. To conclude, rerun the same checks."}),
-            "user stop": report([check("access", "pass")], overall="inconclusive", abort_reason="cancelled by user")}
+            "user stop": report([check("access", "pass")], overall="inconclusive", abort_reason="cancelled by user"),
+            "run cancelled": cancelled_report()}
+
+
+def cancelled_report():
+    return report([check("access", "pass")], overall="inconclusive", abort_reason="run cancelled",
+                  observations={"summary": "Partial evidence saved."})
+
+
+def test_a_cancelled_run_says_why_it_stopped_under_the_bare_headline():
+    value = cancelled_report()
+    assert run_headline(value) == "Stopped"
+    line, details = under_headline(value)
+    assert line == "Stopped: run cancelled. Partial evidence saved."
+    assert not any("run cancelled" in part for part in details)  # said once, where it is visible
+    plain = render_summary(value)[0]
+    assert "Stopped: run cancelled" in plain
 
 
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")
