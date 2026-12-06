@@ -404,3 +404,13 @@ def test_load_report_refuses_a_conflict_report_through_a_symlink(tmp_path):
     with pytest.raises(ValueError) as caught:
         load_report(alias)
     assert storage.RECOVERY_DESTINATION_GUIDANCE in str(caught.value)
+
+
+def test_cli_baseline_reports_a_symlink_loop_as_a_cli_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    Path("report-alias.json").symlink_to("report-alias.json")
+    code = main(["baseline", "save", "report-alias.json", "baseline.json"])
+    output = capsys.readouterr()
+    assert code == 4
+    assert "Not a regular report file" in output.out + output.err
+    assert not Path("baseline.json").exists()

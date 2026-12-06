@@ -343,7 +343,7 @@ def run_folder_of(source: Path) -> Path | None:
         folder = source.resolve().parent
         if (folder / "report.json").exists() and os.path.samefile(source, folder / "report.json"):
             return folder
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: symlink loop on Python < 3.13
         pass
     return source.parent if source.name == "report.json" else None
 
