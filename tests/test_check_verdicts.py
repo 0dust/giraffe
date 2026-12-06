@@ -375,3 +375,19 @@ def test_condition_counts_exclude_baseline_answers():
     head, _ = answer_verdict("recovery", "condition", [row("f", 1, 10, 20, 30)], records, {}, Limits(), PASSED, [])
     assert head == ("Answers went wrong far more often with sustained traffic: f wrong in 20 of 30, "
                     "versus f wrong 1 of 10 before it.")
+
+
+@pytest.mark.parametrize("check_id, baseline, condition, mechanism", [
+    ("recovery", "recovery_baseline", "sustained traffic",
+     {"status": "fail", "summary": "Sustained traffic had 1 request error."}),
+    ("cancellation", "cancellation_baseline", "cancellation",
+     {"status": "fail", "summary": "Follow-up requests failed after cancellation."}),
+])
+def test_mechanism_lead_names_baseline_only_misses(check_id, baseline, condition, mechanism):
+    # Reviewer repro: two wrong baseline answers, two right follow-ups, and a mechanism failure.
+    records = [record(f"b{i}", "sustained.copy.v3", "Mip", scenario=baseline) for i in range(2)]
+    records += [record(f"r{i}", "sustained.copy.v3", LIST.strip(), score=True, scenario="recovery") for i in range(2)]
+    head, _ = answer_verdict(check_id, "mechanism", [row("sustained.copy.v3", 2, 2, 0, 2)], records, {}, Limits(),
+                             mechanism, [])
+    assert head == (mechanism["summary"].rstrip(".") + "; answers were also wrong: sustained.copy.v3 wrong 2 of 2 "
+                    f"(only before any {condition}).")

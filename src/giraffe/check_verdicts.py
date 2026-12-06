@@ -252,7 +252,12 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
             lead = mechanism["summary"].rstrip(".") + "".join("; " + PROBLEMS[code] for code in problems)
         else:
             lead = f"{name} {mechanism['status']}: {_low(mechanism['summary'].rstrip('.'))}"
-        head = f"{lead}; answers were also wrong: {wrong(failures)}."
+        # Misses with no condition answer wrong happened only in the baseline phase; name them as such.
+        during = [row for row in failures if row["fixture_id"] in by_fixture]
+        before = [row for row in failures if row["fixture_id"] not in by_fixture and row["control_failed"]]
+        parts = ([wrong(during)] if during else []) + (
+            [f"{'; '.join(_control(row) for row in before)} (only before any {condition})"] if before else [])
+        head = f"{lead}; answers were also wrong: {'; '.join(parts)}." if parts else f"{lead}."
     if kind != "mechanism":
         detail.append(mechanism_sentence(check_id, mechanism, metrics))
     if check_id == "recovery" and metrics.get("scored"):
