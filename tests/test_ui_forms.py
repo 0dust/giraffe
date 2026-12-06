@@ -236,12 +236,12 @@ let comparisonToast;toast=text=>{{comparisonToast=text;}};
 api=async()=>{{throw Object.assign(new Error('Extra inputs are not permitted'),{{status:422,errors:[{{type:'extra_forbidden',field:'targets.0.bogus_setting'}}]}});}};
 await listeners.click({{target:{{closest:q=>q==='[data-action]'?{{dataset:{{action:'compare-run'}}}}:null}}}});
 assert.equal(state.prefillBaseline,'');assert.equal(location.hash,'#runs/saved');assert.match(comparisonToast,/bogus_setting/);
-api=async(path,options)=>{{assert.equal(path,'/api/config/draft');return {{config:JSON.parse(options.body),migration_notes:[]}};}};
+api=async(path,options)=>{{assert.equal(path,'/api/config/draft');return {{config:JSON.parse(options.body)}};}};
 delete nodes['#new-run-form'];await startNewRun();nodes['#new-run-form']=form;
 assert.equal(location.hash,'#new');renderNew();assert.equal(form.elements.baseline_id.value,'');
 // Reruns and imported advanced selections infer Custom without rewriting them.
 const custom={{...structuredClone(config),checks:['access','correctness','recovery'],concurrency:16}};
-api=async(path,options)=>{{assert.equal(path,'/api/config/draft');return {{config:JSON.parse(options.body),migration_notes:[]}};}};
+api=async(path,options)=>{{assert.equal(path,'/api/config/draft');return {{config:JSON.parse(options.body)}};}};
 state.detail={{report:{{manifest:{{config:custom}}}},baseline_id:'saved-baseline'}};await rerun();
 const rerunBefore=JSON.stringify(state.config);renderNew();
 assert.equal(state.setupPreset,'custom');assert.equal(JSON.stringify(state.config),rerunBefore);

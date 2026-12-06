@@ -62,7 +62,7 @@ def test_unknown_after_covered_windows_is_risk_without_a_lower_budget_action():
                         structured_json=True,
                         load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
                                    "patterns": {"concurrent": {"enabled": False}, "rates": [1]},
-                                   "schedule": {"duration_seconds": 1, "finish_seconds": .1}})
+                                   "schedule": {"duration_seconds": 1}})
     configured.load_test.request_timeout_seconds = .1
     plan = request_plan(configured)
     risk, = plan["time_warnings"]

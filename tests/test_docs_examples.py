@@ -34,7 +34,7 @@ def test_examples_validate_and_preview_without_traffic(path, monkeypatch, capsys
     assert not validated.err
     assert main(['validate', '--config', str(path), '--output-format', 'json']) == 0
     validation = json.loads(capsys.readouterr().out)
-    assert validation['migration_notes'] == []
+    assert 'migration_notes' not in validation
     assert validation['warnings'] == []
     assert main(['preview', '--config', str(path)]) == 0
     preview = json.loads(capsys.readouterr().out)
@@ -77,14 +77,15 @@ def test_readme_quickstart_uses_shared_defaults_and_model_discovery():
 
 
 def test_docs_use_current_flags_and_describe_output_controls():
-    # Legacy spellings remain documented as migrations, but runnable examples
-    # should teach the current interface.
+    # Runnable examples teach the current interface; removed flags are not documented.
     for document in DOCUMENTS:
         for block in re.findall(r'```sh\n(.*?)```', document, re.DOTALL):
             assert '--concurrency' not in block
-    assert '`--concurrency` still sets both and prints a migration note' in RUNNING
+    for document in (README, RUNNING):
+        for flag in ('--concurrency ', '--nonstream', '--structured-output', '--tool-calling', '`--metrics`'):
+            assert flag not in document
     assert '--output-format json' in README and '--json' in README
-    assert '--structured-output' in README and '--verbose' in README
+    assert '--checks' in README and '--verbose' in README
 
 
 @pytest.mark.parametrize('command', ['run', 'cold-start'])

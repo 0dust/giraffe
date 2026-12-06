@@ -193,7 +193,7 @@ def test_question_execution_refreshes_after_edits_success_errors_and_cold_start_
 const realSyncInlineErrors=syncInlineErrors;
 const panel={innerHTML:'',dataset:{},attributes:{},getAttribute(name){return this.attributes[name]||'';},setAttribute(name,value){this.attributes[name]=value;},removeAttribute(name){delete this.attributes[name];},focus(){this.focused=true;}};
 nodes['[data-correctness-execution]']=panel;nodes['#field-request_pack_correctness']=panel;nodes['#field-request_pack_correctness-error']={};
-syncInlineErrors=()=>{};renderRequestPlan=()=>{};syncLoadDisplay=()=>{};acceptMigrationNotes=()=>{};localSettingErrors=()=>[];
+syncInlineErrors=()=>{};renderRequestPlan=()=>{};syncLoadDisplay=()=>{};localSettingErrors=()=>[];
 readForm=()=>({config,mode:'cold-start',restart_target:'local'});
 state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:{...config,restart_target:'local'},plan:plan(300)};
 renderRequestPreview();assert.match(panel.innerHTML,/300 seconds/);assert.equal(panel.hidden,false);
