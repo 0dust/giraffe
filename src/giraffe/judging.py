@@ -112,7 +112,7 @@ async def judge_records(
         record.reasoning_stripped = record.reasoning_stripped or stripped
         reason = (REASONING_WITHOUT_ANSWER if stripped and not answer.strip() else
                   TRUNCATED_ANSWER if record.finish_reason == "length" else None)
-        if reason == TRUNCATED_ANSWER and loop_scored(record.check_ids):
+        if reason == TRUNCATED_ANSWER and loop_scored(record):
             spec = by_id[record.fixture_id]
             kind = capped_reply_kind(record.output, spec.expected, spec.expected_provided, "judge")
             # A rubric reference is not literal text, so a judge loop is never provably wrong.

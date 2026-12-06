@@ -3265,3 +3265,20 @@ def test_baseline_counts_cap_exclusions_per_missing_check(monkeypatch, client):
         assert "output cap" not in baseline_text(moved, base)
 
     run_virtual(monkeypatch, scenario())
+
+
+def test_loaded_request_pack_loops_are_scored_like_control_loops(monkeypatch, client):
+    from giraffe.fixtures import REPEATED_AT_CAP
+    _patch_outputs(monkeypatch, lambda spec: {"output": LOOPING, "finish_reason": "length"}
+                   if spec.fixture_id.startswith("pack:") else None)
+
+    async def scenario():
+        report = await runner.run_suite(pack_config())
+        result = check(report, "correctness")
+        pack = [r for r in report.requests if r.fixture_id.startswith("pack:") and r.finish_reason == "length"]
+        assert {"load"} <= {i for r in pack for i in r.check_ids}
+        assert pack and {r.score_message for r in pack} == {REPEATED_AT_CAP}
+        assert "repeated text without an answer" in result.summary and "stopped partway" not in result.summary
+        assert "check the model's chat template" in result.summary and "raise max_output_tokens" not in result.summary
+
+    run_virtual(monkeypatch, scenario())

@@ -375,7 +375,10 @@ def capped_reply_kind(output: str, expected, expected_provided: bool, scorer: st
         return "reasoning_only"
     if not repetition_loop(answer) or (scorer == "json" and _incomplete_json(answer)):
         return "incomplete"
-    if scorer == "judge" or not (expected_provided or expected is not None):
+    if not (expected_provided or expected is not None):
+        # JSON schema scoring still decides a reply with no expected answer.
+        return "incomplete" if scorer == "json" else "repeated_answer"
+    if scorer == "judge":
         return "repeated_answer"
     wanted = _normalized(expected if isinstance(expected, str) else json.dumps(expected, sort_keys=True, ensure_ascii=False))
     actual = _normalized(answer)
@@ -384,8 +387,9 @@ def capped_reply_kind(output: str, expected, expected_provided: bool, scorer: st
     return "incomplete" if wanted.startswith(actual) or repetition_loop(wanted) else "repeated_no_answer"
 
 
-def loop_scored(check_ids) -> bool:
-    return bool(LOOP_SCORED_CHECKS & set(check_ids))
+def loop_scored(record: RequestRecord) -> bool:
+    # Loaded request-pack traffic carries check_ids=["load"] but still feeds pack correctness.
+    return bool(LOOP_SCORED_CHECKS & set(record.check_ids)) or record.workload.get("request_source") == "request_pack"
 
 
 def lenient_exact(text: str, expected: str = "") -> str:
@@ -802,7 +806,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
     if (spec.scorer in {"exact", "contains", "json"} and record.finish_reason == "length"
-            and loop_scored(spec.check_ids)):
+            and loop_scored(record)):
         kind = capped_reply_kind(record.output, spec.expected, spec.expected_provided, spec.scorer)
         if kind == "repeated_no_answer":
             return record.model_copy(update={"score": False, "score_message": REPEATED_AT_CAP})

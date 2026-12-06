@@ -448,3 +448,10 @@ def test_capped_loop_that_could_still_be_the_answer_stays_unscored(scorer, expec
     spec = fixture(scorer, expected, **({"schema": {}} if scorer == "json" else {}))
     scored = score_response(spec, record(spec, output, finish_reason="length"))
     assert scored.score is None and scored.score_message == "truncated before a complete answer"
+
+
+def test_capped_json_loop_without_expected_answer_keeps_schema_scoring():
+    spec = fixture("json", None, schema={"type": "object"})
+    scored = score_response(spec, record(spec, "I am not able to produce that record right now. " * 12,
+                                         finish_reason="length"))
+    assert scored.score is False and scored.score_message.startswith("Invalid JSON at line 1, column 1.")
