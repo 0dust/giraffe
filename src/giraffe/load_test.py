@@ -2353,20 +2353,18 @@ def _result_text(run, target, points, status, settings):
         if additions:
             remedy = (remedy.rstrip(".") + "; " if remedy else "") + " and ".join(additions) + "."
     summary = finding + (" " + remedy if remedy else "")
-    detail = None
-    if len(groups) > 1 or len(failing) < len(points):
-        # One line per cause (stated once), each failing condition it explains listed under it.
-        # A condition with several causes appears under each of them.
-        lines = []
-        for group in [leading, *(g for g in groups if g is not leading)]:
-            cause = group["cause"]
-            lines.append(cause[:1].upper() + cause[1:] + ":")
-            lines.extend("- " + point_short_label(point) for point in failing
-                         if any(member is point for member in group["members"]))
-        detail = "\n".join(lines)
-        others = _join_remedies(g["remedy"] for g in groups if g["remedy"] and g["remedy"] != leading["remedy"])
-        if others:
-            detail += "\nOther next steps: " + others
+    # One line per cause (stated once), each failing condition it explains listed under it, even when one
+    # cause explains them all: the finding only counts them. A condition with several causes appears under each.
+    lines = []
+    for group in [leading, *(g for g in groups if g is not leading)]:
+        cause = group["cause"]
+        lines.append(cause[:1].upper() + cause[1:] + ":")
+        lines.extend("- " + point_short_label(point) for point in failing
+                     if any(member is point for member in group["members"]))
+    detail = "\n".join(lines)
+    others = _join_remedies(g["remedy"] for g in groups if g["remedy"] and g["remedy"] != leading["remedy"])
+    if others:
+        detail += "\nOther next steps: " + others
     return summary, finding, detail
 
 

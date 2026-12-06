@@ -93,6 +93,26 @@ def test_summary_leads_with_one_cause_and_lists_every_condition_in_detail(monkey
     )
 
 
+def test_single_cause_summary_still_names_each_condition_in_detail(monkeypatch):
+    check, _ = summary(monkeypatch, causes=["missing_judgments", "missing_judgments"])
+    assert check.summary.startswith("2 of 2 load conditions unfinished: answer judgments missing.")
+    assert check.detail == (
+        "Answer judgments missing:\n"
+        "- Condition 0 · 10 req/s · Constant\n"
+        "- Condition 1 · 10 req/s · Constant"
+    )
+    # The same detail layer as the multi-cause case: terminal --verbose and the CI markdown list the conditions.
+    from giraffe.ci_output import _md_lines
+    from giraffe.summary_model import build_run_summary
+    from tests.summary_fixtures import render_summary, report
+    value = report([check.model_copy(update={"target": "local"})], overall="inconclusive")
+    rows = [row.strip() for row in render_summary(value, monkeypatch=monkeypatch, verbose=True)[0].splitlines()]
+    cause = rows.index("Answer judgments missing:")
+    assert rows[cause + 1:cause + 3] == ["• Condition 0 · 10 req/s · Constant", "• Condition 1 · 10 req/s · Constant"]
+    assert ("Answer judgments missing:\n\n- Condition 0 · 10 req/s · Constant\n- Condition 1 · 10 req/s · Constant"
+            in "\n".join(_md_lines(build_run_summary(value))))
+
+
 def test_measure_only_summary_names_acceptance_keys(monkeypatch):
     check, _ = summary(monkeypatch, causes=["measure_only"])
     assert "load_test.pass_criteria.max_first_answer_ms" in check.summary
