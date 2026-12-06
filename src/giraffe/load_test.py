@@ -1377,6 +1377,7 @@ def measurements(run, target, settings, point, records, shape):
         scored=len(scored),
         correct=sum(r.score is True for r in scored),
         refused=sum(r.score is False and r.refused for r in scored),
+        wrong_fixtures=sorted({r.fixture_id for r in scored if r.score is False}),
         unscored=len(valid) - len(scored),
         correct_percent=sum(r.score is True for r in scored) / len(scored) * 100
         if scored
@@ -2234,7 +2235,7 @@ _DESCRIPTIONS = {
     "calibration_failed": ("input preparation failed", "Correct the input preparation failure recorded in the affected conditions."),
     "error_rate": ("endpoint error allowance exceeded", "Correct the endpoint errors recorded in the affected conditions."),
     "output_cap": ("endpoint exceeded the requested output cap", "Configure the endpoint to respect the requested output cap."),
-    "correctness": ("answer correctness below the requirement", "Correct the answers or scoring configuration recorded in the affected conditions."),
+    "correctness": ("the model answered wrong", "Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun."),
     "timing": ("response timing limit exceeded", "Reduce the offered load or adjust load_test.pass_criteria to the required service target."),
 }
 _USER_STOP_CODES = {"run_stopped", "cancelled", "unfinished", "budget_limited", "time_limited"}
@@ -2260,10 +2261,18 @@ def _cause_remedy(run, target, code, members):
     if code == "correctness":
         groups = [group for point in members for group in point.get("groups", [])
                   if group.get("reason_code") == "correctness"]
+        fixtures = list(dict.fromkeys(f for group in groups for f in group.get("wrong_fixtures", [])))
+        named = ", ".join(fixtures[:3]) + (f" and {len(fixtures) - 3} more" if len(fixtures) > 3 else "")
         refused = sum(group.get("refused", 0) for group in groups)
         if refused:
             wrong = sum(group["scored"] - group["correct"] for group in groups)
-            cause += f" (model refusals accounted for {refused} of {wrong} wrong answers)"
+            named += ("; " if named else "") + f"model refusals accounted for {refused} of {wrong} wrong answers"
+        if named:
+            cause += f" ({named})"
+        unloaded = any(p.get("level") == 1 or p.get("rate") == 1 for p in members)
+        cause += (", also at 1 concurrent, so load is not the cause" if unloaded
+                  else "; not checked without load")
+        if refused:
             remedy = (
                 "Rerun with response retention enabled to inspect the model's refusal messages."
                 if run.config.retention == "none"

@@ -273,13 +273,13 @@ def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
     parallel = next(cause for cause in causes if "did not run requests in parallel" in cause)
     assert list(causes)[0] == "Response timing limit exceeded"  # the leading cause leads the detail too
     assert causes[parallel] == ["Short input / short output · 4 concurrent", "Short input / long output · 4 concurrent"]
-    assert causes["Answer correctness below the requirement"] == ["Short input / long output · 4 concurrent"]
+    assert causes["The model answered wrong; not checked without load"] == ["Short input / long output · 4 concurrent"]
     assert causes["Response timing limit exceeded"] == ["Long input / short output · 2 req/s · Constant"]
     assert detail.count("did not run requests in parallel") == 1
     assert {row for rows in causes.values() for row in rows} == {
         "Short input / short output · 4 concurrent", "Short input / long output · 4 concurrent",
         "Long input / short output · 2 req/s · Constant"}
-    assert lines[-1].startswith("Other next steps: Raise the parallel request limit") and "correct the answers" in lines[-1]
+    assert lines[-1].startswith("Other next steps: Raise the parallel request limit") and "compare the expected and received answers" in lines[-1]
 
 
 def test_failed_criterion_leads_over_queueing_it_did_not_cause():
@@ -288,8 +288,8 @@ def test_failed_criterion_leads_over_queueing_it_did_not_cause():
         if not point["id"].endswith("short_long_concurrent_c4"):
             point.update(status="pass", reason_code="criteria_met")
     summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
-    assert summary == ("1 of 12 load conditions fail; leading cause (1 of 1): answer correctness below the "
-                       "requirement. Correct the answers or scoring configuration recorded in the affected conditions.")
+    assert summary == ("1 of 12 load conditions fail; leading cause (1 of 1): the model answered wrong; not checked "
+                       "without load. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail.split("\n", 2)[2]
 
 
@@ -351,9 +351,8 @@ def test_failed_criteria_lead_over_queueing_of_unfinished_conditions():
     by_id = {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
     by_id["long_short_constant_r2"].update(status="fail", reason_code="correctness")
     summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
-    assert summary == ("3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): answer "
-                       "correctness below the requirement. Correct the answers or scoring configuration recorded in "
-                       "the affected conditions.")
+    assert summary == ("3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): the model "
+                       "answered wrong; not checked without load. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail and "Raise the parallel request limit" in detail
 
 
@@ -366,3 +365,35 @@ def test_grouped_overlap_never_pairs_peak_and_level_across_conditions(cause):
     assert text.startswith("answers overlapped less than requested")
     same, _ = load_test._delivery_cause_remedy(_fake_run(), _target(), cause, [_point(4, peak=2), _point(4, peak=2)])
     assert same.startswith("at most 2 of 4 answers overlapped")
+
+
+def _wrong(point, fixture):
+    point.update(status="fail", reason_code="correctness",
+                 groups=[{"reason_code": "correctness", "refused": 0, "scored": 5, "correct": 2,
+                          "wrong_fixtures": [fixture]}])
+
+
+@pytest.mark.parametrize("unloaded", [True, False])
+def test_correctness_cause_names_wrong_fixtures_and_whether_load_was_ruled_out(unloaded):
+    run, config, points = _mixed_points()
+    for point in points:
+        point.update(status="pass", reason_code="criteria_met", delivery_cause=None)
+    by_id = {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
+    _wrong(by_id["long_short_concurrent_c1" if unloaded else "long_short_concurrent_c4"], "load.long_short.short_answer")
+    _wrong(by_id["short_long_concurrent_c4"], "load.short_long.long_output")
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    cause = ("the model answered wrong (load.long_short.short_answer, load.short_long.long_output)"
+             + (", also at 1 concurrent, so load is not the cause" if unloaded else "; not checked without load"))
+    assert summary == f"2 of 12 load conditions fail: {cause}. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun."
+    assert detail.startswith(cause[:1].upper() + cause[1:] + ":")
+
+
+def test_correctness_cause_names_at_most_three_fixtures():
+    run, config, points = _mixed_points()
+    for point in points:
+        point.update(status="pass", reason_code="criteria_met", delivery_cause=None)
+    point = next(p for p in points if p["id"].endswith("short_long_concurrent_c4"))
+    _wrong(point, "a")
+    point["groups"][0]["wrong_fixtures"] = ["a", "b", "c", "d", "e"]
+    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert "(a, b, c and 2 more)" in summary

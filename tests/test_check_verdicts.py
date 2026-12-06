@@ -283,8 +283,8 @@ def test_detail_stays_out_of_the_short_verdict_until_asked_for(monkeypatch):
 
 LOAD_DETAIL = ("Ollama did not run requests in parallel, so 4 concurrent was never reached:\n"
                "- Short input / short output · 4 concurrent\n- Long input / short output · 4 concurrent\n"
-               "Answer correctness below the requirement:\n- Short input / long output · 1 concurrent\n"
-               "Other next steps: Correct the answers or scoring configuration recorded in the affected conditions.")
+               "The model answered wrong, also at 1 concurrent, so load is not the cause:\n- Short input / long output · 1 concurrent\n"
+               "Other next steps: Compare the expected and received answers in the failing requests, then rerun.")
 
 
 def test_detail_layer_is_one_fact_per_line_in_terminal_and_markdown(monkeypatch):
@@ -296,13 +296,13 @@ def test_detail_layer_is_one_fact_per_line_in_terminal_and_markdown(monkeypatch)
     assert rows[cause + 1:cause + 3] == ["• Short input / short output · 4 concurrent",
                                          "• Long input / short output · 4 concurrent"]
     assert text.count("did not run requests in parallel") == 1
-    assert rows[cause + 3] == "Answer correctness below the requirement:"
-    assert any(row.startswith("Other next steps: Correct the answers") for row in rows)
+    assert rows[cause + 3] == "The model answered wrong, also at 1 concurrent, so load is not the cause:"
+    assert any(row.startswith("Other next steps: Compare the expected") for row in rows)
     markdown = "\n".join(_md_lines(build_run_summary(value)))
     assert ("Ollama did not run requests in parallel, so 4 concurrent was never reached:\n\n"
             "- Short input / short output · 4 concurrent\n- Long input / short output · 4 concurrent\n\n"
-            "Answer correctness below the requirement:\n\n- Short input / long output · 1 concurrent\n\n"
-            "Other next steps: Correct the answers") in markdown
+            "The model answered wrong, also at 1 concurrent, so load is not the cause:\n\n- Short input / long output · 1 concurrent\n\n"
+            "Other next steps: Compare the expected") in markdown
 
 
 def test_detail_answer_excerpts_are_two_lines_and_retention_still_removes_them():
@@ -320,7 +320,7 @@ def test_ui_details_lists_conditions_under_their_cause():
     run_render_checks(r"""
 const value=report([check('load','fail',{summary:'5 of 12 load conditions did not pass. Rerun.',detail:%s})],{overall:'fail'});
 const html=detail(value);
-assert.match(html,/<details><summary>Details<\/summary><p>Ollama did not run requests in parallel, so 4 concurrent was never reached:<\/p><ul><li>Short input \/ short output · 4 concurrent<\/li><li>Long input \/ short output · 4 concurrent<\/li><\/ul><p>Answer correctness below the requirement:<\/p><ul><li>Short input \/ long output · 1 concurrent<\/li><\/ul><p>Other next steps: /);
+assert.match(html,/<details><summary>Details<\/summary><p>Ollama did not run requests in parallel, so 4 concurrent was never reached:<\/p><ul><li>Short input \/ short output · 4 concurrent<\/li><li>Long input \/ short output · 4 concurrent<\/li><\/ul><p>The model answered wrong, also at 1 concurrent, so load is not the cause:<\/p><ul><li>Short input \/ long output · 1 concurrent<\/li><\/ul><p>Other next steps: /);
 """ % __import__("json").dumps(LOAD_DETAIL))
 
 
