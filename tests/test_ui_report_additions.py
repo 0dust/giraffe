@@ -200,6 +200,63 @@ assert(timed.includes('CPU · ollama /api/ps · '));
 ''' % (json.dumps(PLACEMENTS), json.dumps(PLACEMENT_TEXT), json.dumps(PLACEMENT_MEMORY)), dom=True)
 
 
+def _host_record(ram, swap):
+    def metric(values, definition, total):
+        if values is None:
+            return {"state": "not_measured", "reason": "Not measured on this platform or the measurement failed."}
+        start, peak = values
+        return {"definition": definition, "unit": "bytes", "total_bytes": total, "total_changed": False,
+                "start_used_bytes": start, "peak_used_bytes": peak, "end_used_bytes": peak, "samples": 12}
+    return {"scope": "host-wide", "source": "giraffe-local-sampler",
+            "host": {"label": "Machine running Giraffe", "os": "macOS"},
+            "window": {"definition": "this target's requests", "interval_seconds": 1.0, "elapsed_seconds": 11.0,
+                       "started_at": "2026-12-07T10:00:00+00:00", "finished_at": "2026-12-07T10:00:11+00:00"},
+            "ram": metric(ram, "macos-app-wired-compressed", 64 * 1024**3),
+            "swap": metric(swap, "macos-vm-swapusage", 6 * 1024**3)}
+
+
+def _host_memory_comparison():
+    from giraffe.resources import host_memory_comparison
+    return host_memory_comparison(_host_record((17 * 1024**3, 18 * 1024**3), None),
+                                  _host_record((20 * 1024**3, 22 * 1024**3), (1024**3, 1536 * 1024**2)))
+
+
+HOST_MEMORY_COMPARISON = _host_memory_comparison()
+HOST_MEMORY_COMPARISON_LINES = [
+    "Host RAM used (host-wide, start → peak): baseline 20 GiB → 22 GiB of 64 GiB (+2 GiB), "
+    "current 17 GiB → 18 GiB of 64 GiB (+1 GiB); peak difference -4 GiB",
+    "Host swap used (host-wide, start → peak): baseline 1 GiB → 1.5 GiB of 6 GiB (+512 MiB), "
+    "current not measured; comparison unavailable: not measured in the current run",
+    "Measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s, 12 readings."]
+HOST_MEMORY_OVERLAP_SOURCE_LINES = [
+    "Baseline: measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s, 12 readings.",
+    "Current: measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s, 12 readings; targets overlapped."]
+HOST_MEMORY_UNMEASURED_LINES = ["Host memory comparison unavailable: not measured in either run."]
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_comparison_shows_host_memory_side_by_side():
+    import json
+    from giraffe.resources import host_memory_comparison
+    run_render_checks(r'''
+const comparison=%s,expected=%s,unmeasured=%s,unmeasuredLines=%s,overlapSources=%s;
+const container=document.createElement('div');
+const lines=()=>[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
+container.innerHTML=renderHostMemoryComparison(comparison,'local');
+assert.deepEqual(lines(),expected);
+const help=container.querySelector('.field-help').textContent;
+assert(help.includes('not only Giraffe')&&help.includes('targets[].host_metrics_url')&&help.includes(comparison.interpretation));
+container.innerHTML=renderHostMemoryComparison(unmeasured,'local');
+assert.deepEqual(lines(),unmeasuredLines);
+assert.equal(renderHostMemoryComparison(null),'');
+const overlapped={...comparison,current:{...comparison.current,window:{...comparison.current.window,overlapping_targets:true}}};
+container.innerHTML=renderHostMemoryComparison(overlapped,'local');
+assert.deepEqual(lines().slice(-2),overlapSources);
+''' % (json.dumps(HOST_MEMORY_COMPARISON), json.dumps(HOST_MEMORY_COMPARISON_LINES),
+       json.dumps(host_memory_comparison(None, None)), json.dumps(HOST_MEMORY_UNMEASURED_LINES),
+       json.dumps(HOST_MEMORY_OVERLAP_SOURCE_LINES)), dom=True)
+
+
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_comparison_shows_both_placements_and_comparable_memory():
     import json

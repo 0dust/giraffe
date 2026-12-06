@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import states
 from .conditions import condition_display_name, condition_for
-from .display_format import elapsed, memory_size
+from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
@@ -119,6 +119,57 @@ def placement_comparison_lines(placement: dict | None) -> list[str]:
                  f"({_signed_size(row['difference'])})" for row in placement.get("memory") or [])
     if placement.get("memory_note"):
         lines.append(placement["memory_note"])
+    return lines
+
+
+HOST_MEMORY_LABELS = {"ram": "Host RAM used", "swap": "Host swap used"}
+HOST_MEMORY_SOURCES = {"giraffe-local-sampler": "Giraffe's local sampler", "node_exporter": "node_exporter"}
+
+
+def _host_memory_side(row: dict | None) -> str:
+    if not row:
+        return "not measured"
+    start, peak = row["start_used_bytes"], row["peak_used_bytes"]
+    return f"{memory_size(start)} → {memory_size(peak)} of {memory_size(row['total_bytes'])} ({_signed_size(peak - start)})"
+
+
+def _host_memory_source(record: dict | None) -> str | None:
+    if not isinstance(record, dict) or not any(isinstance(record.get(metric), dict) and "peak_used_bytes" in record[metric]
+                                               for metric in HOST_MEMORY_LABELS):
+        return None
+    host, window = record.get("host") or {}, record.get("window") or {}
+    label = host.get("label") or "unknown host"
+    if host.get("os"):
+        label += f" ({host['os']})"
+    interval = window.get("interval_seconds")
+    every = f", every {number(interval, 1)} s" if isinstance(interval, (int, float)) else ""
+    readings = max(record[metric].get("samples") or 0 for metric in HOST_MEMORY_LABELS if isinstance(record.get(metric), dict))
+    overlapped = "; targets overlapped" if window.get("overlapping_targets") else ""
+    return (f"measured on {label} by {HOST_MEMORY_SOURCES.get(record.get('source'), record.get('source'))}; "
+            f"window: {window.get('definition') or 'not recorded'}{every}, {number(readings)} readings{overlapped}.")
+
+
+def host_memory_comparison_lines(comparison: dict | None) -> list[str]:
+    """Host RAM and swap, start → peak on each side, worded as ``renderHostMemoryComparison``."""
+    if not comparison:
+        return []
+    rows = comparison.get("metrics") or {}
+    if all(rows.get(metric, {}).get("reason") == "Not measured in either run" for metric in HOST_MEMORY_LABELS):
+        return ["Host memory comparison unavailable: not measured in either run."]
+    lines = []
+    for metric, label in HOST_MEMORY_LABELS.items():
+        row = rows.get(metric) or {}
+        result = (f"peak difference {_signed_size(row['difference_bytes'])}" if row.get("difference_bytes") is not None
+                  else f"comparison unavailable: {(row.get('reason') or 'not recorded')[:1].lower()}{(row.get('reason') or 'not recorded')[1:]}")
+        lines.append(f"{label} (host-wide, start → peak): baseline {_host_memory_side(row.get('baseline'))}, "
+                     f"current {_host_memory_side(row.get('current'))}; {result}")
+        if row.get("note"):
+            lines.append(row["note"])
+    sources = [_host_memory_source(comparison.get(side)) for side in ("baseline", "current")]
+    if sources[0] and sources[0] == sources[1]:
+        lines.append(sources[0][:1].upper() + sources[0][1:])
+    else:
+        lines.extend(f"{side}: {source}" for side, source in zip(("Baseline", "Current"), sources) if source)
     return lines
 
 
@@ -429,6 +480,7 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
         if diff.get("interpretation"):
             lines.append((1, diff["interpretation"]))
         lines.extend((1, line) for line in placement_comparison_lines(target.get("placement")))
+        lines.extend((1, line) for line in host_memory_comparison_lines(target.get("host_memory")))
     return f"Baseline comparison vs {comparison['reference']['name']}", lines
 
 

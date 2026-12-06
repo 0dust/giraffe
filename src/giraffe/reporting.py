@@ -27,6 +27,7 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
+from .resources import host_memory_comparison
 from .report_inputs import input_ref as _input_ref
 from .request_outcome import request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
@@ -2282,6 +2283,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         configuration_diff = deployment_diff(current_deployment, old_deployment)
         placement = placement_comparison((current_deployment or {}).get("model_placement"),
                                          (old_deployment or {}).get("model_placement"))
+        host_memory = host_memory_comparison(report.observations.get("targets", {}).get(name, {}).get("host_memory"),
+                                             baseline.observations.get("targets", {}).get(name, {}).get("host_memory"))
         consistency_changes = []
         for check in report.checks:
             if check.target == name and check.id == "consistency":
@@ -2744,7 +2747,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                  "client_delayed_runs": saturated_runs,
                  "generator_saturated_runs": saturated_runs,
                  "identity_changes": identity_changes, "configuration_diff": configuration_diff,
-                 "placement": placement,
+                 "placement": placement, "host_memory": host_memory,
                  "consistency_changes": consistency_changes,
                  "telemetry": {"current": report.observations.get("targets", {}).get(name, {}).get("serving_telemetry"),
                                "baseline": baseline.observations.get("targets", {}).get(name, {}).get("serving_telemetry")},

@@ -1294,6 +1294,30 @@ def test_model_placement_block_matches_the_run_page(monkeypatch, tmp_path):
     assert "Model placement" not in render_summary(value, monkeypatch=monkeypatch)[0]
 
 
+def test_baseline_section_shows_host_memory_like_the_comparison_page(monkeypatch, tmp_path):
+    from giraffe.ci_output import write_summary_md
+    from giraffe.resources import host_memory_comparison
+    from giraffe.summary_text import host_memory_comparison_lines
+    from tests.test_ui_report_additions import (HOST_MEMORY_COMPARISON, HOST_MEMORY_COMPARISON_LINES,
+                                                HOST_MEMORY_OVERLAP_SOURCE_LINES, HOST_MEMORY_UNMEASURED_LINES)
+    current = HOST_MEMORY_COMPARISON["current"]
+    overlapped = {**HOST_MEMORY_COMPARISON, "current": {**current, "window": {**current["window"], "overlapping_targets": True}}}
+    assert host_memory_comparison_lines(overlapped)[-2:] == HOST_MEMORY_OVERLAP_SOURCE_LINES
+    value = baseline_regression_report()
+    value.baseline["targets"][0]["host_memory"] = HOST_MEMORY_COMPARISON
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    section = text.split("Baseline comparison vs before\n")[1].split("\n\n")[0]
+    # Long lines wrap at the terminal width; the words and their order are what must match.
+    assert " ".join(HOST_MEMORY_COMPARISON_LINES) in " ".join(section.split())
+    assert f"\n    {HOST_MEMORY_COMPARISON_LINES[0][:40]}" in section
+    markdown = tmp_path / "summary.md"
+    write_summary_md(value, markdown, tmp_path / "report.json")
+    assert all(line in markdown.read_text() for line in HOST_MEMORY_COMPARISON_LINES)
+    value.baseline["targets"][0]["host_memory"] = host_memory_comparison(None, None)
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    assert f"    {HOST_MEMORY_UNMEASURED_LINES[0]}" in text
+
+
 def test_baseline_section_shows_both_placements_like_the_comparison_page(monkeypatch):
     from tests.test_ui_report_additions import PLACEMENT_COMPARISON, PLACEMENT_COMPARISON_LINES
     value = baseline_regression_report()

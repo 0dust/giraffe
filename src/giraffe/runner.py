@@ -42,7 +42,7 @@ from .timeout_warning import TimeoutWatch, format_timeout_warning
 from .request_outcome import count_outcomes, preparation_failure_reason, request_outcome
 from .stats import percentile
 from .local_tokenizer import TokenizerUnavailable
-from .resources import PhaseSampler, SAMPLING, peak_rss_bytes
+from .resources import HostMemoryTracker, PhaseSampler, SAMPLING, is_loopback_url, not_measured_host_memory, peak_rss_bytes
 from .timing import TimingHealth, configured_metrics, exceeded_unfinished, qualified_violations, run_quality
 from .models import (
     INTERNAL_CHECK_NAMES as CHECK_NAMES, CHECK_NAMES as PUBLIC_CHECK_NAMES,
@@ -3491,13 +3491,39 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     loop = asyncio.get_running_loop()
     run.rss_at_start_bytes = sampler.initial_rss_bytes
     samples = []
+    host_tracker = HostMemoryTracker([target.name for target in config.targets if is_loopback_url(target.url)],
+                                    sampler.interval)
+    def running(name):
+        task = run.target_tasks.get(name)
+        return task is not None and not task.done()
     def consume_samples():
         with sampler._lock:
             pending, samples[:] = samples[:], []
-        for rss, unfinished in pending:
+        for rss, unfinished, host in pending:
             run.memory_sample(rss, unfinished)
+            if host is not None:
+                try:
+                    host_tracker.add(host)
+                except Exception:
+                    logger.debug("Host memory aggregation failed", exc_info=True)
+    def host_boundary(name):
+        # One reading at each end of a target's requests, so a target shorter than the interval is measured.
+        if name not in host_tracker.windows:
+            return
+        try:
+            consume_samples()  # earlier queued readings first, so start/peak/end stay in time order
+            tagged = host_tracker.tag(lambda other: other == name or running(other), _now(), clock.monotonic() - run.start)
+            if tagged is not None:
+                host_tracker.add(tagged)
+        except Exception:
+            logger.debug("Host memory reading failed", exc_info=True)
     def sampled(rss):
-        samples.append((rss, tuple(run.pending_checks)))
+        try:
+            host = host_tracker.tag(running, _now(), clock.monotonic() - run.start)
+        except Exception:
+            logger.debug("Host memory reading failed", exc_info=True)
+            host = None
+        samples.append((rss, tuple(run.pending_checks), host))
         loop.call_soon_threadsafe(consume_samples)
     with sampler._lock:
         sampler.on_sample = sampled
@@ -3550,12 +3576,15 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     async def target_task(target, execute):
         task = asyncio.create_task(execute(target))
         run.target_tasks[target.name] = task
+        host_boundary(target.name)
         try:
             await task
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling() or not run.endpoint_health[target.name]["abort_reason"]:
                 raise
             run.unfinished[target.name].update(config.checks)
+        finally:
+            host_boundary(target.name)
 
     def start_targets(execute):
         if config.overlap_models:
@@ -3617,6 +3646,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         for target in config.targets:
             record_unstarted(run, target)
     inference_duration = clock.monotonic() - run.start
+    host_tracker.stopped = True
     sampler.set_phase("scoring")
     consume_samples()
     run.inference_finished = True
@@ -3716,6 +3746,13 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if "correctness" in config.checks:
             repeat = LOAD_PASS if "load" in config.checks else repeat_pass_label(config.effective_check("correctness")["concurrency"])
             warnings.append(pack_schedule_note(repeat))
+    from .telemetry import host_memory_from_snapshots
+    for target in config.targets:
+        run.observations[target.name]["host_memory"] = (
+            host_tracker.record(target.name) if target.name in host_tracker.windows
+            else host_memory_from_snapshots(run.observations[target.name].get("serving_telemetry"))
+            if target.host_metrics_url else not_measured_host_memory(
+                "Remote target without a host exporter; this machine's memory is not the inference host's."))
     observations = {"resources": {
                         "sampled_peak_rss_bytes": dict(sampler.peaks),
                         "rss_at_start_bytes": run.rss_at_start_bytes,
