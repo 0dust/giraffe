@@ -307,7 +307,9 @@ def parity_cases():
             "summary only": report([check("access", "pass")], overall="inconclusive",
                                    observations={"summary": "Saved note. To conclude, rerun the same checks."}),
             "user stop": report([check("access", "pass")], overall="inconclusive", abort_reason="cancelled by user"),
-            "run cancelled": cancelled_report()}
+            "run cancelled": cancelled_report(),
+            "run cancelled without summary": report([check("access", "pass")], overall="inconclusive",
+                                                    abort_reason="run cancelled")}
 
 
 def cancelled_report():
@@ -323,6 +325,11 @@ def test_a_cancelled_run_says_why_it_stopped_under_the_bare_headline():
     assert not any("run cancelled" in part for part in details)  # said once, where it is visible
     plain = render_summary(value)[0]
     assert "Stopped: run cancelled" in plain
+
+
+def test_a_cancelled_run_without_a_summary_names_the_reason_once():
+    value = parity_cases()["run cancelled without summary"]
+    assert under_headline(value) == ("Stopped: run cancelled.", [])
 
 
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")

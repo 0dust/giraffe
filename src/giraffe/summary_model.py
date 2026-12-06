@@ -322,7 +322,9 @@ def under_headline(report: RunReport) -> tuple[str, list[str]]:
         line = ""  # the headline already says it (a connection failure)
     saved = summary if named else ""
     cancelled = abort == states.STOP_RUN_CANCELLED  # the bare "Stopped" headline: the line under it says why
-    if cancelled and abort not in line:
+    if cancelled and line.rstrip(".").lower() == abort:
+        line = ""  # only the reason itself (capitalized as a fallback); say it once below
+    if cancelled and abort not in line.lower():
         line = f"Stopped: {abort}." + (f" {line}" if line else "")
     details = [rest, saved, f"Run stopped: {abort}" if abort and not cancelled and abort not in raw and abort not in saved
                else ""]
