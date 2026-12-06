@@ -446,11 +446,10 @@ def preview_paste(config: RunConfig, text: str, names: list[str | None] | None =
                       "give at most one name per request, in request order.")
     chosen = [(names[index].strip() if index < len(names) and isinstance(names[index], str) else "") or None
               for index in range(len(bodies))]
-    for name in dict.fromkeys(name for name in chosen if name is not None):
-        if name in used:
-            errors.append(f"Name \"{name}\" is already used by a saved question.")
-        elif chosen.count(name) > 1:
-            errors.append(f"Name \"{name}\" is used by more than one pasted request.")
+    # Name errors are kept per request too, so the UI can show each under its line's name field.
+    name_errors = {name: (f"Name \"{name}\" is already used by a saved question." if name in used else
+                          f"Name \"{name}\" is used by more than one pasted request." if chosen.count(name) > 1 else None)
+                   for name in chosen if name is not None}
     taken = used | {name for name in chosen if name is not None}
     counter = 0
     requests, cases = [], []
@@ -472,6 +471,7 @@ def preview_paste(config: RunConfig, text: str, names: list[str | None] | None =
             lists["ignored"] += ignored
             cases.append(case)
         requests.append({"line": line, "name": name, **lists, "warnings": warnings, "match": match,
+                         "name_error": name_errors.get(name),
                          "stack": stack_details(case) if case is not None else None,
                          "case": _saved(case) if case is not None else None})
     complete = bool(requests) and all(request["case"] is not None for request in requests)
@@ -483,6 +483,7 @@ def preview_paste(config: RunConfig, text: str, names: list[str | None] | None =
         elif size > MAX_REQUEST_PACK_BYTES:
             errors.append(f"Cannot paste request: Saved questions would use {_number(size)} of "
                           f"{_number(MAX_REQUEST_PACK_BYTES)} allowed bytes.")
+    errors += [error for error in name_errors.values() if error is not None]
     can_save = complete and not errors
     return {"requests": requests, "errors": errors, "can_save": can_save,
             "cases": [_saved(case) for case in cases] if can_save else None}

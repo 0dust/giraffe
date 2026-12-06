@@ -2404,20 +2404,35 @@ function renderPastedStack(item) {
   const stack=stackDetails(item);
   return `<div class="paste-stack">${stack.messages.map((row,index)=>`<details class="stack-message" data-stack-message="${index}"><summary class="stack-row" data-stack-row="${index}">${escape(stackRowText(row,item.messages[index]))}</summary><pre class="stack-message-body">${escape(pasteMessageText(item.messages[index]))}</pre></details>`).join('')}${stack.tools.count?`<p class="hint" data-stack-tools>${escape(stackToolsText(stack.tools))}</p>`:''}</div>`;
 }
-function renderPastedRequest(request,index,draft) {
-  const match=request.match;
+function renderPastedRequest(request,index,draft,names) {
+  const match=request.match,nameError=names.errors[index],nameId=`field-paste_name_${index}`;
+  let nameField=field(`paste_name_${index}`,'Question name',draft.names[index] ?? request.name,{includeLimitHelp:false,help:'',placeholder:names.names[index]});
+  if(nameError)nameField=nameField.replace(`id="${nameId}" `,`id="${nameId}" aria-invalid="true" aria-describedby="${nameId}-error" `).replace(`<span class="field-error" id="${nameId}-error" hidden></span>`,`<span class="field-error" id="${nameId}-error">${escape(nameError)}</span>`);
   const matchText=match?`<div class="paste-match" data-paste-match>${escape(match.text)}${match.differences?.length?`<ul>${match.differences.map(item=>`<li><code>${escape(item.field)}</code> · pasted ${pasteJSON(item.pasted)} · sent ${item.sent==null?'nothing':pasteJSON(item.sent)}</li>`).join('')}</ul>`:''}</div>`:match===null?`<div class="field-label paste-match" data-paste-match><span>Match check not run</span>${infoHelp(`paste_match_${index}`,'Match check','Fix the Rejected fields first.')}</div>`:'';
-  return `<article class="pack-case paste-request" data-paste-request="${index}">${request.line!=null?`<h3>Line ${number(request.line)}</h3>`:''}${field(`paste_name_${index}`,'Question name',draft.names[index] ?? request.name,{includeLimitHelp:false,help:''})}${renderPastedStack(request.case)}<div class="paste-lists">${pasteList('Kept',request.kept,item=>[escape(item.detail ?? '')])}${pasteList('Ignored',request.ignored,null,{name:`paste_ignored_${index}`,text:item=>item.reason || 'Ignored.'})}${pasteList('Added by run settings',request.added,null,{name:`paste_added_${index}`,text:item=>[Object.hasOwn(item,'value')?`Value: ${typeof item.value==='string'?item.value:JSON.stringify(item.value)}.`:'',item.reason ?? ''].filter(Boolean).join(' ') || 'Added by run settings.'})}${pasteList('Rejected',request.rejected,item=>[escape(item.reason ?? '')])}</div>${matchText}${(request.warnings || []).map(warning=>notice(warning,'warning')).join('')}<div class="field-label paste-answer-check"><span>Answer check: No answer check</span>${infoHelp(`paste_answer_check_${index}`,'Answer check','Pasted questions start with no answer check. Add one later with Edit. The original reply is not used as the expected answer.')}</div></article>`;
+  return `<article class="pack-case paste-request" data-paste-request="${index}">${request.line!=null?`<h3>Line ${number(request.line)}</h3>`:''}${nameField}${renderPastedStack(request.case)}<div class="paste-lists">${pasteList('Kept',request.kept,item=>[escape(item.detail ?? '')])}${pasteList('Ignored',request.ignored,null,{name:`paste_ignored_${index}`,text:item=>item.reason || 'Ignored.'})}${pasteList('Added by run settings',request.added,null,{name:`paste_added_${index}`,text:item=>[Object.hasOwn(item,'value')?`Value: ${typeof item.value==='string'?item.value:JSON.stringify(item.value)}.`:'',item.reason ?? ''].filter(Boolean).join(' ') || 'Added by run settings.'})}${pasteList('Rejected',request.rejected,item=>[escape(item.reason ?? '')])}</div>${matchText}${(request.warnings || []).map(warning=>notice(warning,'warning')).join('')}<div class="field-label paste-answer-check"><span>Answer check: No answer check</span>${infoHelp(`paste_answer_check_${index}`,'Answer check','Pasted questions start with no answer check. Add one later with Edit. The original reply is not used as the expected answer.')}</div></article>`;
+}
+// Names only set fixture_id, so a rename is checked here (same wording as the CLI) instead of needing a new preview.
+function pasteNames(draft) {
+  const requests=draft?.preview?.requests || [],used=new Set(datasetCases().map(item=>item.fixture_id));
+  const chosen=requests.map((request,index)=>String(draft.names[index] ?? request.name ?? '').trim() || null);
+  const taken=new Set([...used,...chosen.filter(Boolean)]);let counter=0;
+  const names=chosen.map(name=>{if(name)return name;do counter++;while(taken.has(`request-${counter}`));return `request-${counter}`;});
+  const errors=chosen.map(name=>!name?null:used.has(name)?`Name "${name}" is already used by a saved question.`:chosen.filter(other=>other===name).length>1?`Name "${name}" is used by more than one pasted request.`:null);
+  return {names,errors};
+}
+function pasteErrors(draft) {
+  const nameErrors=new Set((draft?.preview?.requests || []).map(request=>request.name_error).filter(Boolean));
+  return (draft?.preview?.errors || []).filter(error=>!nameErrors.has(error));
 }
 function pasteCanSave(draft) {
-  const preview=draft?.preview;
-  return Boolean(preview?.can_save&&preview.cases?.length&&!draft.stale&&!draft.loading);
+  const requests=draft?.preview?.requests || [];
+  return Boolean(requests.length&&requests.every(request=>request.case)&&!pasteErrors(draft).length&&!pasteNames(draft).errors.some(Boolean)&&!draft.stale&&!draft.loading);
 }
 function renderQuestionPaste() {
   const draft=state.questionPaste;if(!draft||state.setupWorkspace?.view!=='question-paste')return;
-  const preview=draft.preview,count=preview?.requests?.length || 0;
-  const errors=(preview?.errors || []).map(error=>`<li>${escape(error)}</li>`).join('');
-  const content=`<div class="dialog-body"><input type="file" id="paste-request-file" accept=".json,.jsonl,application/json" hidden>${textField('paste_text','Chat request body · JSON or JSONL',draft.text,{rows:8,help:'Paste the JSON body your program sent to the chat completions endpoint. For several questions, use JSONL: one request per line.'})}<div class="actions"><button type="button" class="button" data-action="choose-paste-file">Choose JSON / JSONL file</button><button type="button" class="button" data-action="preview-paste-request" ${draft.loading?'disabled':''}>Preview</button></div>${draft.loading?'<p role="status">Reading request…</p>':''}${errors?`<div class="notice error"><ul>${errors}</ul></div>`:''}${draft.stale?'<p class="hint">Changed since the preview. Preview again before saving.</p>':''}${preview?.requests?.length?`<div class="paste-requests">${preview.requests.map((request,index)=>renderPastedRequest(request,index,draft)).join('')}</div>`:''}<div id="dataset-error" class="error-message" role="alert" ${draft.error?'':'hidden'}>${escape(draft.error || '')}</div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-paste">Cancel</button><button type="submit" class="button primary" ${pasteCanSave(draft)?'':'disabled'}>${count>1?`Save ${number(count)} questions`:'Save question'}</button></div>`;
+  const preview=draft.preview,count=preview?.requests?.length || 0,names=pasteNames(draft);
+  const errors=pasteErrors(draft).map(error=>`<li>${escape(error)}</li>`).join('');
+  const content=`<div class="dialog-body"><input type="file" id="paste-request-file" accept=".json,.jsonl,application/json" hidden>${textField('paste_text','Chat request body · JSON or JSONL',draft.text,{rows:8,help:'Paste the JSON body your program sent to the chat completions endpoint. For several questions, use JSONL: one request per line.'})}<div class="actions"><button type="button" class="button" data-action="choose-paste-file">Choose JSON / JSONL file</button><button type="button" class="button" data-action="preview-paste-request" ${draft.loading?'disabled':''}>Preview</button></div>${draft.loading?'<p role="status">Reading request…</p>':''}${errors?`<div class="notice error"><ul>${errors}</ul></div>`:''}${draft.stale?'<p class="hint">Changed since the preview. Preview again before saving.</p>':''}${preview?.requests?.length?`<div class="paste-requests">${preview.requests.map((request,index)=>renderPastedRequest(request,index,draft,names)).join('')}</div>`:''}<div id="dataset-error" class="error-message" role="alert" ${draft.error?'':'hidden'}>${escape(draft.error || '')}</div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-paste">Cancel</button><button type="submit" class="button primary" ${pasteCanSave(draft)?'':'disabled'}>${count>1?`Save ${number(count)} questions`:'Save question'}</button></div>`;
   const form=$('#paste-request-form');
   if(form?.isConnected){const top=window.scrollY||0,left=window.scrollX||0;patchHTML(form,content);window.scrollTo?.({top,left,behavior:'instant'});}
   else renderSetupWorkspace('Paste request',`<form id="paste-request-form">${content}</form>`,{backAction:'questions',backLabel:'Back to questions'});
@@ -2454,7 +2469,7 @@ function handlePasteInput(target) {
   const draft=state.questionPaste;if(!draft)return;
   if(target.name==='paste_text'){draft.text=target.value;draft.names=[];markPasteStale(draft);return;}
   const name=/^paste_name_(\d+)$/.exec(target.name || '');
-  if(name){draft.names[Number(name[1])]=target.value;markPasteStale(draft);}
+  if(name){draft.names[Number(name[1])]=target.value;renderQuestionPaste();}
 }
 async function savePastedQuestions(event) {
   event.preventDefault();const draft=state.questionPaste;
@@ -2462,7 +2477,7 @@ async function savePastedQuestions(event) {
   let unlock=()=>{};
   try{
     if(draft.route!==state.routeVersion||draft.revision!==state.configRevision)throw new Error('Configuration changed. Preview the request again before saving.');
-    const added=clone(draft.preview.cases);
+    const names=pasteNames(draft).names,added=draft.preview.requests.map((request,index)=>({...clone(request.case),fixture_id:names[index]}));
     unlock=lockQuestionForm($('#paste-request-form'));
     if(await applyDataset({version:1,cases:[...clone(datasetCases()),...added]},{guard:()=>state.questionPaste===draft})){
       openQuestionManager();toast(added.length===1?'Question saved.':`${number(added.length)} questions saved.`);
