@@ -122,6 +122,12 @@ assert.deepEqual([...document.querySelectorAll('.comparison-group-heading')].map
 ''', dom=True)
 
 
+UNSUPPORTED = {
+    "vllm": "vLLM reports KV-cache usage only as a fraction, not where it loaded the model.",
+    "tensorrt-llm": "TensorRT-LLM reports model memory only through its opt-in signed /memory_report, which Giraffe does not read.",
+    "tgi": "TGI /info names the model but reports no device or memory.",
+    "lmdeploy": "LMDeploy reports model identity only, not device or memory.",
+}
 PLACEMENTS = {
     "cpu": {"state": "observed", "placement": "cpu", "gpu_share": 0.0, "share_basis": "total_allocation", "runtime": "ollama",
             "source": "ollama /api/ps", "memory": [{"measure": "total_allocation", "device": None, "bytes": 4 * 1024**3},
@@ -134,21 +140,28 @@ PLACEMENTS = {
                       "runtime": "llamacpp", "source": "llamacpp /models", "memory": []},
     "unavailable": {"state": "unavailable", "placement": None, "runtime": "ollama", "source": "ollama /api/ps",
                     "reason": "Requested model was not loaded when placement was observed.", "memory": []},
-    **{engine: {"state": "unavailable", "placement": None, "runtime": engine, "source": None,
-                "reason": f"{name} does not report where it loaded the model.", "memory": []}
-       for engine, name in (("vllm", "vLLM"), ("sglang", "SGLang"), ("tgi", "TGI"), ("lmdeploy", "LMDeploy"),
-                            ("tensorrt-llm", "TensorRT-LLM"))},
+    "sglang": {"state": "partial", "placement": None, "gpu_share": None, "share_basis": None, "runtime": "sglang",
+               "source": "sglang /get_server_info",
+               "scope": "configured endpoint; per data-parallel rank, measured on each rank's first tensor-parallel "
+                        "device; other replicas unverified",
+               "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
+               "memory": [{"measure": "weight_load_delta", "device": "cuda DP0", "location": "gpu", "bytes": 3 * 1024**3},
+                          {"measure": "kv_cache_pool", "device": "cuda DP0", "location": "gpu", "bytes": 1024**3}]},
+    **{engine: {"state": "unavailable", "placement": None, "runtime": engine, "source": None, "reason": reason, "memory": []}
+       for engine, reason in UNSUPPORTED.items()},
     "disabled": {"state": "unavailable", "placement": None, "runtime": None, "source": None,
                  "reason": "Runtime discovery is not enabled.", "memory": []},
 }
-UNSUPPORTED_PLACEMENTS = ("vllm", "sglang", "tgi", "lmdeploy", "tensorrt-llm")
+UNSUPPORTED_PLACEMENTS = tuple(UNSUPPORTED)
 PLACEMENT_TEXT = {
     "cpu": "CPU · ollama /api/ps", "gpu": "GPU · llamacpp /models", "mixed": "Mixed · 19% CPU / 81% GPU · ollama /api/ps",
     "mixed_weights": "Mixed · 5% CPU / 95% GPU of weights · llamacpp /models",
     "unavailable": "Unavailable · Requested model was not loaded when placement was observed. · ollama /api/ps",
+    "sglang": "Memory only · SGLang reports device memory for the model but not a CPU/GPU split. · sglang /get_server_info",
     **{engine: f"Unavailable · {PLACEMENTS[engine]['reason']}" for engine in UNSUPPORTED_PLACEMENTS},
 }
-PLACEMENT_MEMORY = {"cpu": "Total allocation 4 GiB · GPU memory (VRAM) 0 MiB", "gpu": "Weights (CUDA0) 512 MiB"}
+PLACEMENT_MEMORY = {"cpu": "Total allocation 4 GiB · GPU memory (VRAM) 0 MiB", "gpu": "Weights (CUDA0) 512 MiB",
+                    "sglang": "Weight load memory (cuda DP0) 3 GiB · KV cache pool (cuda DP0) 1 GiB"}
 PLACEMENT_COMPARISON = {"baseline": PLACEMENTS["cpu"], "current": {**PLACEMENTS["cpu"], "memory": [
     {"measure": "total_allocation", "device": None, "bytes": 5 * 1024**3},
     {"measure": "gpu_allocation", "device": None, "bytes": 0}]}, "changed": False, "memory": [
@@ -180,6 +193,8 @@ for(const [index,name] of Object.keys(texts).entries()){
   if(memory[name])assert.equal(next.textContent,memory[name]);
 }
 assert(lines[0].querySelector('.field-help').textContent.includes('other replicas unverified'));
+const sglangHelp=lines[Object.keys(texts).indexOf('sglang')].querySelector('.field-help').textContent;
+assert(sglangHelp.includes(`Scope: ${placements.sglang.scope}.`));
 const timed=renderPlacement({...placements.cpu,collected_at:'2026-12-04T10:00:00Z'});
 assert(timed.includes('CPU · ollama /api/ps · '));
 ''' % (json.dumps(PLACEMENTS), json.dumps(PLACEMENT_TEXT), json.dumps(PLACEMENT_MEMORY)), dom=True)
@@ -189,7 +204,7 @@ assert(timed.includes('CPU · ollama /api/ps · '));
 def test_comparison_shows_both_placements_and_comparable_memory():
     import json
     run_render_checks(r'''
-const placement=%s,expected=%s,unsupported=%s;
+const placement=%s,expected=%s,unsupported=%s,sglang=%s;
 const container=document.createElement('div');
 container.innerHTML=renderPlacementComparison(placement,'local');
 const text=[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
@@ -198,10 +213,13 @@ assert(container.querySelector('.field-help').textContent.includes(placement.int
 container.innerHTML=renderPlacementComparison({...placement,memory:[],memory_note:'Memory values come from different sources and are not compared.'},'local');
 assert.equal(container.querySelectorAll('p.hint')[0].textContent,'Memory values come from different sources and are not compared.');
 assert.equal(renderPlacementComparison(null),'');
+container.innerHTML=renderPlacementComparison({...placement,current:sglang},'local');
+assert(container.querySelector('.field-help').textContent.includes(`Scope: ${sglang.scope}.`));
 for(const [record,line] of unsupported){
   container.innerHTML=renderPlacementComparison({baseline:record,current:record,changed:null,memory:[],memory_note:null},'local');
   assert.deepEqual([...container.querySelectorAll('p.deployment-placement')].map(node=>node.childNodes[0].textContent),
     [`Baseline model placement: ${line}`,`Current model placement: ${line}`]);
 }
 ''' % (json.dumps(PLACEMENT_COMPARISON), json.dumps(PLACEMENT_COMPARISON_LINES),
-       json.dumps([[PLACEMENTS[e], PLACEMENT_TEXT[e]] for e in UNSUPPORTED_PLACEMENTS])), dom=True)
+       json.dumps([[PLACEMENTS[e], PLACEMENT_TEXT[e]] for e in UNSUPPORTED_PLACEMENTS]),
+       json.dumps(PLACEMENTS["sglang"])), dom=True)
