@@ -1293,6 +1293,7 @@ details.connection-row > .row-control .form-field > .field-label { display: flex
 .request-comparison h3:first-child { margin-top: 0 !important; }
 .request-comparison h3 .hint { font: 400 12px var(--font); letter-spacing: 0; text-transform: none; margin-left: 6px; }
 .request-comparison h4 { font: 600 12px var(--font); color: var(--text-3); margin: 0; text-transform: capitalize; }
+.request-comparison h4.input-message { text-transform: none; }
 .request-comparison .body-output { background: var(--surface); }
 .request-comparison > section > p { color: var(--text); font-size: 14px; }
 #request-dialog .statline { padding: 12px 14px; border-radius: var(--r); background: var(--bg-elev); border: 1px solid var(--line); }
