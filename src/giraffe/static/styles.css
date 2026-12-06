@@ -717,7 +717,8 @@ main:has(.new-run-layout.connecting) .setup-lede { font-size: 16px; margin-top: 
 .paste-list h4 { font-size: 12.5px; font-weight: 600; margin-bottom: 4px; }
 .paste-list ul, .paste-match ul { display: grid; gap: 4px; padding-left: 16px; font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
 .paste-match { font-size: 13px; }
-.paste-answer-check { margin: 0; font-size: 13px; }
+.paste-answer-check, .paste-match.field-label { margin: 0; font-size: 13px; }
+.paste-list li .field-info { margin-left: 6px; vertical-align: middle; }
 @media (max-width: 640px) { .paste-lists { grid-template-columns: 1fr; } }
 .trial-retention { display: flex; gap: 10px; align-items: center; margin-top: 14px; }
 .request-probe { color: var(--unknown) !important; }

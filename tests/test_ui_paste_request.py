@@ -53,6 +53,9 @@ api=async(path,options={})=>{
  return base(path,options);
 };
 const view=()=>document.querySelector('#paste-request-form');
+function visibleText(node){if(node.nodeType===3)return node.nodeValue;if(node.matches('.field-help,.field-info'))return '';return node.childNodes.map(visibleText).join('');}
+const listItems=form=>form.querySelectorAll('.paste-list').map(section=>[section.querySelector('h4').textContent,section.querySelectorAll('li').map(li=>visibleText(li)),section.querySelector(':scope > p.hint')?.textContent??null]);
+const listHelp=form=>form.querySelectorAll('.paste-list li').filter(li=>li.querySelector('.field-info')).map(li=>[li.querySelector('.field-info').getAttribute('aria-label'),li.querySelector('.field-help p').textContent]);
 const saveButton=()=>view().querySelector('.dialog-footer button[type="submit"]');
 async function openPaste(text){
  renderNew();await click('manage-questions');await click('paste-request');
@@ -90,8 +93,8 @@ await openPaste('{"model":"gpt-4o","messages":[]}');
 const form=view(),sent=requests.find(item=>item.path==='/api/questions/paste/preview').body;
 assert.equal(sent.text,'{"model":"gpt-4o","messages":[]}');assert.deepEqual(sent.names,[]);
 assert.equal(sent.config.request_pack.cases.length,2);assert.equal(sent.config.targets[0].name,'local');
-const lists=form.querySelectorAll('.paste-list').map(section=>[section.querySelector('h4').textContent,section.querySelectorAll('li').map(li=>li.textContent),section.querySelector('p')?.textContent??null]);
-const out={lists,rows:form.querySelectorAll('.stack-row').map(node=>node.textContent),tools:form.querySelector('[data-stack-tools]').textContent,
+const lists=listItems(form),help=listHelp(form);
+const out={lists,help,rows:form.querySelectorAll('.stack-row').map(node=>node.textContent),tools:form.querySelector('[data-stack-tools]').textContent,
  match:form.querySelector('[data-paste-match]').textContent,warning:form.querySelector('.notice.warning').textContent,
  check:form.querySelector('.paste-answer-check').textContent,name:form.elements.paste_name_0.value,line:form.querySelector('.paste-request h3'),
  save:saveButton().textContent,disabled:saveButton().disabled};
@@ -101,9 +104,14 @@ console.log(JSON.stringify(out));
 """, [response(request())])
     assert result["lists"] == [
         ["Kept", ["messages · 4 messages", "max_completion_tokens · 512"], None],
-        ["Ignored", ["model · The target's model is used.", "stream · Set by the run."], None],
-        ["Added by run settings", ["stream_options.include_usage · true · Usage reporting for streaming."], None],
+        ["Ignored", ["model", "stream"], None],
+        ["Added by run settings", ["stream_options.include_usage"], None],
         ["Rejected", [], "None"],
+    ]
+    assert result["help"] == [
+        ["About model", "The target's model is used."],
+        ["About stream", "Set by the run."],
+        ["About stream_options.include_usage", "Value: true. Usage reporting for streaming."],
     ]
     assert result["rows"][0] == '[0] System · 24 chars · "You are a support agent."'
     assert result["rows"][2].startswith("[2] Assistant tool call · ") and result["rows"][2].endswith("get_order (call_1)")
@@ -141,7 +149,8 @@ def test_save_is_disabled_while_anything_is_rejected_or_errors(kind):
 await openPaste('{"messages":[]}');
 const form=view(),before=JSON.stringify(state.config.request_pack),drafts=requests.filter(item=>item.path==='/api/config/draft').length;
 const out={disabled:saveButton().disabled,save:saveButton().textContent,
- rejected:form.querySelectorAll('.paste-list').filter(section=>section.querySelector('h4').textContent==='Rejected').map(section=>section.textContent),
+ rejected:listItems(form).filter(([title])=>title==='Rejected').map(([,items])=>items),
+ match:form.querySelectorAll('[data-paste-match]').map(node=>[visibleText(node),node.querySelector('.field-info')?.getAttribute('aria-label')??null,node.querySelector('.field-help p')?.textContent??null]),
  errors:form.querySelector('.notice.error')?.textContent??null};
 await submit(form);await Promise.resolve();
 out.unchanged=JSON.stringify(state.config.request_pack)===before&&requests.filter(item=>item.path==='/api/config/draft').length===drafts;
@@ -152,7 +161,11 @@ console.log(JSON.stringify(out));
     assert result["unchanged"] is True and result["view"] == "question-paste"
     if kind == "rejected":
         assert result["save"] == "Save 2 questions"
-        assert "messages[1].content · Images cannot be sent exactly." in result["rejected"][1]
+        assert result["rejected"] == [[], ["messages[1].content · Images cannot be sent exactly."]]
+        assert result["match"] == [
+            ["Matches the pasted request", None, None],
+            ["Match check not run", "About Match check", "Fix the Rejected fields first."],
+        ]
     else:
         assert result["errors"] == 'Name "alpha" is already used by a saved question.'
 

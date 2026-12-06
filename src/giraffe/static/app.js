@@ -2404,8 +2404,9 @@ function openQuestionPaste() {
   }catch(error){configError(error);}
 }
 const pasteJSON=value=>escape(typeof value==='string'?value:JSON.stringify(value));
-function pasteList(title,items,detail) {
-  return `<section class="paste-list"><h4>${title}</h4>${items?.length?`<ul>${items.map(item=>`<li><code>${escape(item.field)}</code>${detail(item).filter(part=>part!=null&&part!=='').map(part=>` · ${part}`).join('')}</li>`).join('')}</ul>`:'<p class="hint">None</p>'}</section>`;
+function pasteList(title,items,detail,help) {
+  const line=(item,index)=>help?`<code>${escape(item.field)}</code>${infoHelp(`${help.name}_${index}`,item.field,help.text(item))}`:`<code>${escape(item.field)}</code>${detail(item).filter(part=>part!=null&&part!=='').map(part=>` · ${part}`).join('')}`;
+  return `<section class="paste-list"><h4>${title}</h4>${items?.length?`<ul>${items.map((item,index)=>`<li>${line(item,index)}</li>`).join('')}</ul>`:'<p class="hint">None</p>'}</section>`;
 }
 function pasteMessageText(message) {
   const calls=(message?.tool_calls || []).map(call=>`${call?.function?.name || 'unnamed tool'} (${call?.id || 'no call ID'}) · ${call?.function?.arguments ?? ''}`);
@@ -2418,8 +2419,8 @@ function renderPastedStack(item) {
 }
 function renderPastedRequest(request,index,draft) {
   const match=request.match;
-  const matchText=match?`<div class="paste-match" data-paste-match>${escape(match.text)}${match.differences?.length?`<ul>${match.differences.map(item=>`<li><code>${escape(item.field)}</code> · pasted ${pasteJSON(item.pasted)} · sent ${item.sent==null?'nothing':pasteJSON(item.sent)}</li>`).join('')}</ul>`:''}</div>`:'';
-  return `<article class="pack-case paste-request" data-paste-request="${index}">${request.line!=null?`<h3>Line ${number(request.line)}</h3>`:''}${field(`paste_name_${index}`,'Question name',draft.names[index] ?? request.name,{includeLimitHelp:false,help:''})}${renderPastedStack(request.case)}<div class="paste-lists">${pasteList('Kept',request.kept,item=>[escape(item.detail ?? '')])}${pasteList('Ignored',request.ignored,item=>[escape(item.reason ?? '')])}${pasteList('Added by run settings',request.added,item=>[Object.hasOwn(item,'value')?pasteJSON(item.value):'',escape(item.reason ?? '')])}${pasteList('Rejected',request.rejected,item=>[escape(item.reason ?? '')])}</div>${matchText}${(request.warnings || []).map(warning=>notice(warning,'warning')).join('')}<div class="field-label paste-answer-check"><span>Answer check: No answer check</span>${infoHelp(`paste_answer_check_${index}`,'Answer check','Pasted questions start with no answer check. Add one later with Edit. The original reply is not used as the expected answer.')}</div></article>`;
+  const matchText=match?`<div class="paste-match" data-paste-match>${escape(match.text)}${match.differences?.length?`<ul>${match.differences.map(item=>`<li><code>${escape(item.field)}</code> · pasted ${pasteJSON(item.pasted)} · sent ${item.sent==null?'nothing':pasteJSON(item.sent)}</li>`).join('')}</ul>`:''}</div>`:match===null?`<div class="field-label paste-match" data-paste-match><span>Match check not run</span>${infoHelp(`paste_match_${index}`,'Match check','Fix the Rejected fields first.')}</div>`:'';
+  return `<article class="pack-case paste-request" data-paste-request="${index}">${request.line!=null?`<h3>Line ${number(request.line)}</h3>`:''}${field(`paste_name_${index}`,'Question name',draft.names[index] ?? request.name,{includeLimitHelp:false,help:''})}${renderPastedStack(request.case)}<div class="paste-lists">${pasteList('Kept',request.kept,item=>[escape(item.detail ?? '')])}${pasteList('Ignored',request.ignored,null,{name:`paste_ignored_${index}`,text:item=>item.reason || 'Ignored.'})}${pasteList('Added by run settings',request.added,null,{name:`paste_added_${index}`,text:item=>[Object.hasOwn(item,'value')?`Value: ${typeof item.value==='string'?item.value:JSON.stringify(item.value)}.`:'',item.reason ?? ''].filter(Boolean).join(' ') || 'Added by run settings.'})}${pasteList('Rejected',request.rejected,item=>[escape(item.reason ?? '')])}</div>${matchText}${(request.warnings || []).map(warning=>notice(warning,'warning')).join('')}<div class="field-label paste-answer-check"><span>Answer check: No answer check</span>${infoHelp(`paste_answer_check_${index}`,'Answer check','Pasted questions start with no answer check. Add one later with Edit. The original reply is not used as the expected answer.')}</div></article>`;
 }
 function pasteCanSave(draft) {
   const preview=draft?.preview;
