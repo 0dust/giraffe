@@ -280,3 +280,102 @@ async def test_tool_call_reply_is_never_sent_to_judges():
     summary = await judge_records(config, [record], [spec])
     assert summary["eligible_requests"] == 0 and summary["judge_calls_total"] == 0
     assert record.score is False and record.score_message == "Answered with a tool call"
+
+
+def streamed(*chunks):
+    return httpx.Response(200, text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n",
+                          headers={"content-type": "text/event-stream"})
+
+
+@pytest.mark.parametrize("content", ["  \n", "<think>Look it up.</think>\n"])
+def test_tool_call_reply_with_blank_or_reasoning_text_is_still_a_tool_call_reply(monkeypatch, content):
+    def reply(payload):
+        return httpx.Response(200, json={"choices": [{"message": {"content": content, "tool_calls": [call("call_2")]},
+                                                      "finish_reason": "tool_calls"}]})
+
+    record, _, spec = execute(monkeypatch, reply)
+    assert record.status == "completed" and record.valid and record.first_token_reason == "Answered with a tool call"
+    assert score_response(spec, record).score_message == "Answered with a tool call"
+
+
+@pytest.mark.parametrize("reasoning,error", [
+    (False, "response contained no useful answer output"),
+    (True, "reasoning exhausted the output budget before an answer"),
+])
+def test_truncated_tool_call_follows_the_length_rules(monkeypatch, reasoning, error):
+    cut = {"index": 0, "id": "call_2", "type": "function", "function": {"name": "get_order", "arguments": '{"order_'}}
+    chunks = [{"choices": [{"delta": {"reasoning_content": "Thinking"}, "finish_reason": None}]}] if reasoning else []
+    record, _, spec = execute(monkeypatch, lambda payload: streamed(
+        *chunks, {"choices": [{"delta": {"tool_calls": [cut]}, "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": "length"}]}), stream=True)
+    assert not record.valid and record.error == error
+    assert record.first_token_reason != "Answered with a tool call"
+    assert score_response(spec, record).score is None
+
+
+@pytest.mark.parametrize("missing", ["id", "type", "name"])
+def test_malformed_streamed_tool_call_reply_is_refused(monkeypatch, missing):
+    part = {"index": 0, "id": "call_2", "type": "function", "function": {"name": "get_order", "arguments": "{}"}}
+    if missing == "name":
+        del part["function"]["name"]
+    else:
+        del part[missing]
+    record, _, _ = execute(monkeypatch, lambda payload: streamed(
+        {"choices": [{"delta": {"tool_calls": [part]}, "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}), stream=True)
+    assert not record.valid and record.error == "incomplete tool-call ID/type/function structure"
+
+
+def test_server_rejection_reason_is_redacted(monkeypatch):
+    message = ("bad key sk-live1234567890abcdef in api_key=hunter2 for "
+               "https://user:pw@api.example.com/v1/chat?key=AIzaSecret123&x=1 rejected")
+    record, _, _ = execute(monkeypatch, lambda payload: httpx.Response(400, json={"error": {"message": message}}))
+    assert record.error.startswith("Server rejected the request: HTTP 400: bad key [redacted] in [redacted] for ")
+    for secret in ("sk-live", "hunter2", "AIzaSecret123", "key=", "user:pw"):
+        assert secret not in record.error
+
+
+def test_saved_question_load_context_rejection_still_counts_as_serving_failure(monkeypatch):
+    from giraffe import runner
+    spec = pack_specs(pack_config([case()]))[0].model_copy(update={"scenario": "load_primary_1"})
+    message = "This model's maximum context length is 4096 tokens. However, you requested 5000 tokens."
+    record, _, _ = execute(monkeypatch, lambda payload: httpx.Response(400, json={"error": {"message": message}}),
+                           spec=spec)
+    assert record.error.startswith("Server rejected the request: HTTP 400: This model's maximum context length")
+    assert not runner._context_rejection(record)
+    assert runner._serving_failure(record, "load_primary_1")
+    # Client-classified context rejections are unchanged.
+    own = record.model_copy(update={"error": "HTTP 400: context length rejection"})
+    assert runner._context_rejection(own) and not runner._serving_failure(own, "load_primary_1")
+
+
+@pytest.mark.parametrize("field,value", [("id", "call\n1"), ("id", "call\x1b[31m"), ("name", "get\norder"),
+                                         ("name", "get\x1b]0;x\x07")])
+def test_tool_call_ids_and_names_must_be_printable(field, value):
+    bad = call(call_id=value) if field == "id" else call(name=value)
+    error = refused(stack({"role": "assistant", "tool_calls": [bad]},
+                          {"role": "tool", "tool_call_id": bad["id"], "content": "r"}))
+    assert "message [2]" in error and "printable" in error
+    error = refused(stack({"role": "assistant", "tool_calls": [call()]},
+                          {"role": "tool", "tool_call_id": "call_1\x1b", "content": "r"}))
+    assert "message [3]" in error and "printable" in error
+
+
+def test_tools_size_counts_numbers_as_the_browser_writes_them():
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {
+        "type": "number", "minimum": 1.0, "maximum": 1e21, "multipleOf": 1e-7, "10": 0.5}}}]
+    expected = ('[{"type":"function","function":{"name":"f","parameters":{"10":0.5,"type":"number",'
+                '"minimum":1,"maximum":1e+21,"multipleOf":1e-7}}}]')
+    assert tools_chars(tools) == len(expected)
+
+
+def test_null_tool_fields_on_plain_messages_are_dropped():
+    nulls = {"role": "user", "content": "Return A", "tool_calls": None, "tool_call_id": None}
+    assert RequestPackMessage.model_validate(nulls).model_dump() == {"role": "user", "content": "Return A"}
+    with_nulls = pack_config([{"fixture_id": "a", "scorer": "exact", "expected": "A", "messages": [nulls]}])
+    plain = pack_config([{"fixture_id": "a", "scorer": "exact", "expected": "A",
+                          "messages": [{"role": "user", "content": "Return A"}]}])
+    assert pack_specs(with_nulls)[0].messages == [{"role": "user", "content": "Return A"}]
+    from giraffe.request_pack import pack_identity
+    assert pack_identity(with_nulls)["sha256"] == pack_identity(plain)["sha256"]
+    assert "message content must contain text" in refused([{"role": "assistant", "content": None, "tool_calls": None}])

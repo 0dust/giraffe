@@ -237,7 +237,9 @@ def _ordinary_rate_limit_scope(scenario: str) -> bool:
 
 
 def _context_rejection(record):
-    return record.http_status in {400, 413, 422} and any(word in (record.error or "").lower()
+    # Decide only from client-written errors; quoted server text never classifies a rejection.
+    error = record.error or ""
+    return record.http_status in {400, 413, 422} and not error.startswith(SERVER_REJECTED) and any(word in error.lower()
         for word in ("context length", "context_length", "maximum context", "too many tokens",
                      "context size", "context window", "max_model_len"))
 
