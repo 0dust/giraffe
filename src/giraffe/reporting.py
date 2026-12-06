@@ -2208,7 +2208,6 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
 
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
-    from .fixtures import TRUNCATED_ANSWER
     from .gateway_policy import VERSION as POLICY_VERSION
 
     result = report.model_copy(deep=True)
@@ -2738,8 +2737,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 and set(missing_checks) - {"gateway_access", "gateway_attribution"}):
             summary += (f" To conclude, collect at least {minimum} measured samples per metric in both the current and baseline runs,"
                         " using the same workload and settings; rerun longer if variation remains uncertain.")
-            capped = sum(r.target == name and r.score is None and r.score_message == TRUNCATED_ANSWER
-                         and bool({"correctness", "context"} & set(r.check_ids)) for r in report.requests)
+            capped = sum(check.metrics.get(key) or 0 for run in (report, baseline) for check in run.checks
+                         if check.target == name and check.id in missing_checks
+                         for key in ("capped_unscored", "capped_repeated_answer", "capped_reasoning"))
             if capped:
                 summary += (f" {capped} {'reply was' if capped == 1 else 'replies were'} excluded because "
                             f"{'it' if capped == 1 else 'they'} hit the output cap.")

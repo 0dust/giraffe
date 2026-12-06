@@ -417,16 +417,32 @@ def test_capped_partial_answer_and_loop_containing_answer_stay_unscored():
     spec = fixture("exact", "The answer is 42 because six times seven is 42.")
     partial = score_response(spec, record(spec, "The answer is 42 because six", finish_reason="length"))
     assert partial.score is None and partial.score_message == "truncated before a complete answer"
-    spec = fixture("exact", "42")
-    looped = score_response(spec, record(spec, "Maybe 42. " * 12, finish_reason="length"))
-    assert looped.score is None and looped.score_message == "truncated before a complete answer"
+
+
+
+@pytest.mark.parametrize("scorer,output", [
+    ("exact", "42\n" * 60), ("exact", "The answer is 42. " * 12), ("contains", "Maybe 42. " * 12),
+])
+def test_capped_loop_repeating_the_answer_is_unscored_as_repeated(scorer, output):
+    from giraffe.fixtures import REPEATED_ANSWER_AT_CAP
+    spec = fixture(scorer, "42")
+    looped = score_response(spec, record(spec, output, finish_reason="length"))
+    assert looped.score is None and looped.score_message == REPEATED_ANSWER_AT_CAP
+
+
+@pytest.mark.parametrize("check_id", ["sessions", "cancellation", "consistency", "recovery"])
+def test_loops_outside_answer_checks_keep_truncated_behaviour(check_id):
+    spec = fixture("exact", "42").model_copy(update={"check_ids": [check_id]})
+    for output in (LOOP, "42\n" * 60):
+        scored = score_response(spec, record(spec, output, finish_reason="length"))
+        assert scored.score is None and scored.score_message == "truncated before a complete answer"
 
 
 @pytest.mark.parametrize("scorer,expected,output", [
     ("exact", " ".join(["0"] * 200), " ".join(["0"] * 60)),
     ("contains", "ha " * 50, "ha " * 30),
     ("json", [{"id": 1}] * 40, '[' + '{"id": 1}, ' * 20),
-    ("exact", "东京", "东京" * 40),
+    ("exact", "东京东京", "东京" * 3 + "东"),
 ])
 def test_capped_loop_that_could_still_be_the_answer_stays_unscored(scorer, expected, output):
     spec = fixture(scorer, expected, **({"schema": {}} if scorer == "json" else {}))

@@ -3169,7 +3169,7 @@ def test_capped_partial_answer_keeps_raise_cap_remedy():
 def test_capped_loops_with_plain_wrong_answers_keep_wrong_answer_remedy():
     check = _capped_correctness([("41", "stop")] * 4 + [("Unrelated filler text. " * 10, "length")] * 2)
     assert "compare the expected and received answer" in check.summary
-    assert "for replies that repeated text, check repetition_penalty" in check.summary
+    assert "for replies that repeated text, check the chat template, stop sequences and repetition_penalty" in check.summary
 
 
 def test_single_capped_reply_counts_agree_in_number():
@@ -3217,5 +3217,51 @@ def test_baseline_names_replies_excluded_at_the_output_cap(monkeypatch, client):
         result = next(c for c in compare_baseline(await runner.run_suite(settings), base).checks if c.id == "baseline")
         assert result.status == "inconclusive"
         assert "2 replies were excluded because they hit the output cap." in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_capped_replies_repeating_the_answer_point_to_stop_settings():
+    check = _capped_correctness([("42\n" * 60, "length")] * 6)
+    assert check.status == "inconclusive" and check.metrics["capped_repeated_answer"] == 6
+    assert "6 kept repeating the answer without stopping and were not scored." in check.summary
+    assert "stop sequences" in check.summary and "max_output_tokens" not in check.summary
+
+
+def test_capped_reasoning_keeps_raise_cap_remedy_with_repetition_hint():
+    check = _capped_correctness([("<think>Working it out.</think>", "length")] * 4
+                                + [("Unrelated filler text. " * 10, "length")] * 2)
+    assert check.metrics["capped_reasoning"] == 4 and check.metrics["capped_repetition"] == 2
+    assert "4 ran out of output while still reasoning and were not scored" in check.summary
+    assert "raise max_output_tokens" in check.summary and "repetition_penalty" in check.summary
+
+
+def test_passing_check_keeps_cap_facts_out_of_the_summary():
+    check = _capped_correctness([("42", "stop")] * 5 + [("42", "length")])
+    assert check.status == "pass" and check.metrics["capped_replies"] == 1
+    assert "output cap" not in check.summary and "repetition" not in check.summary
+
+
+def test_baseline_counts_cap_exclusions_per_missing_check(monkeypatch, client):
+    from giraffe.reporting import compare_baseline
+    state = {"on": False}
+    _patch_outputs(monkeypatch, lambda spec: None if not state["on"] or not spec.fixture_id.startswith("correctness.")
+                   else {"output": "wrong"} if "arithmetic" in spec.fixture_id
+                   else {"output": "The label you asked about is the one that", "finish_reason": "length"})
+
+    async def scenario():
+        settings = config(checks=["correctness"], samples=3, concurrency=1, limits=Limits(min_samples=3))
+        base = await runner.run_suite(settings)
+        state["on"] = True
+        current = await runner.run_suite(settings)
+
+        def baseline_text(now, before):
+            return next(c for c in compare_baseline(now, before).checks if c.id == "baseline").summary
+        assert "2 replies were excluded because they hit the output cap." in baseline_text(base, current)
+        moved = current.model_copy(deep=True)
+        answers = check(moved, "correctness")
+        answers.metrics.pop("capped_unscored")
+        moved.checks.append(answers.model_copy(update={"id": "context", "metrics": {"capped_unscored": 2}}))
+        assert "output cap" not in baseline_text(moved, base)
 
     run_virtual(monkeypatch, scenario())

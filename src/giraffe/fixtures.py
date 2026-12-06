@@ -32,6 +32,9 @@ _CONTEXT_POSITION_SEPARATION = 32
 REASONING_WITHOUT_ANSWER = "reasoning without final answer"
 TRUNCATED_ANSWER = "truncated before a complete answer"
 REPEATED_AT_CAP = "Answer degenerated into repeated text at the output cap; no answer was given."
+REPEATED_ANSWER_AT_CAP = "Answer kept repeating without stopping at the output cap, so it could not be scored."
+# Only these checks score a repetition loop at the cap; other checks keep treating it as truncated.
+LOOP_SCORED_CHECKS = frozenset({"correctness", "context", "json"})
 # Degenerate-loop detection for capped replies: inspect at most the last _LOOP_WINDOW
 # characters; a period of up to _LOOP_MAX_PERIOD characters must repeat _LOOP_MIN_REPEATS
 # times and cover _LOOP_MIN_COVERAGE of the inspected text.
@@ -358,22 +361,31 @@ def repetition_loop(text: str) -> bool:
     return False
 
 
-def _capped_loop(record: RequestRecord, scorer: str, expected) -> bool:
-    """A capped reply that loops without the expected answer is wrong, not truncated.
+def capped_reply_kind(output: str, expected, expected_provided: bool, scorer: str) -> str:
+    """Classify a reply that hit the output cap; the single source for capped scoring.
 
-    Stay unscored when the loop could still be the answer: the expected answer appears
-    in the final answer, the final answer is a prefix of it, the expected answer itself
-    repeats, or capped JSON could still complete.
+    ``reasoning_only``: no final answer outside reasoning. ``repeated_no_answer``: the final
+    answer loops and cannot contain the expected answer. ``repeated_answer``: it loops but
+    contains the expected answer, or nothing literal can be compared (judge rubrics).
+    ``incomplete``: anything else, including loops that could still become the answer
+    (a prefix of the expected answer, a repetitive expected answer, or completable JSON).
     """
-    if record.finish_reason != "length" or not repetition_loop(record.output):
-        return False
-    answer = _normalized(final_answer(record.output)[0])
-    if scorer == "json" and _incomplete_json(answer):
-        return False
-    if expected is None:
-        return True
+    answer, stripped, unclosed = final_answer(output)
+    if unclosed or (stripped and not answer.strip()):
+        return "reasoning_only"
+    if not repetition_loop(answer) or (scorer == "json" and _incomplete_json(answer)):
+        return "incomplete"
+    if scorer == "judge" or not (expected_provided or expected is not None):
+        return "repeated_answer"
     wanted = _normalized(expected if isinstance(expected, str) else json.dumps(expected, sort_keys=True, ensure_ascii=False))
-    return not (wanted in answer or wanted.startswith(answer) or repetition_loop(wanted))
+    actual = _normalized(answer)
+    if wanted in actual:
+        return "repeated_answer"
+    return "incomplete" if wanted.startswith(actual) or repetition_loop(wanted) else "repeated_no_answer"
+
+
+def loop_scored(check_ids) -> bool:
+    return bool(LOOP_SCORED_CHECKS & set(check_ids))
 
 
 def lenient_exact(text: str, expected: str = "") -> str:
@@ -787,11 +799,15 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })
-    if spec.scorer in {"exact", "contains", "json"} and _capped_loop(
-            record, spec.scorer, spec.expected):
-        return record.model_copy(update={"score": False, "score_message": REPEATED_AT_CAP})
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
+    if (spec.scorer in {"exact", "contains", "json"} and record.finish_reason == "length"
+            and loop_scored(spec.check_ids)):
+        kind = capped_reply_kind(record.output, spec.expected, spec.expected_provided, spec.scorer)
+        if kind == "repeated_no_answer":
+            return record.model_copy(update={"score": False, "score_message": REPEATED_AT_CAP})
+        if kind == "repeated_answer":
+            return record.model_copy(update={"score": None, "score_message": REPEATED_ANSWER_AT_CAP})
     # Judge rubrics decide whether a refusal is acceptable.
     if record.refused and spec.scorer != "judge":
         return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})

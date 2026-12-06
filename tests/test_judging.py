@@ -385,12 +385,15 @@ async def test_repeated_vote_failures_log_one_traceback_and_a_count(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_capped_looping_reply_is_failed_before_judging():
-    from giraffe.fixtures import REPEATED_AT_CAP, TRUNCATED_ANSWER
-    looping = record(0, output="Please hold. " * 20, finish_reason="length")
+@pytest.mark.parametrize("output", [
+    "Please hold. " * 20, "Refunds are accepted within 30 days. " * 12,
+    "Refunds are accepted within 30 days. " + "Thank you. " * 30,
+])
+async def test_capped_looping_judge_reply_is_unscored_as_repeated(output):
+    from giraffe.fixtures import REPEATED_ANSWER_AT_CAP, TRUNCATED_ANSWER
+    looping = record(0, output=output, finish_reason="length")
     partial = record(1, output="Bring your receipt within", finish_reason="length")
     summary = await judge_records(configuration(), [looping, partial], [fixture()])
-    assert (looping.score, looping.score_message, looping.judgement) == (False, REPEATED_AT_CAP, None)
+    assert (looping.score, looping.score_message) == (None, REPEATED_ANSWER_AT_CAP)
     assert (partial.score, partial.score_message) == (None, TRUNCATED_ANSWER)
-    assert summary["scored_requests"] == summary["failed_requests"] == 1
-    assert summary["inconclusive_requests"] == 1 and summary["judge_calls_total"] == 0
+    assert summary["scored_requests"] == 0 and summary["inconclusive_requests"] == 2
