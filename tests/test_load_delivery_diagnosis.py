@@ -258,11 +258,9 @@ def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
     run, config, points = _mixed_points()
     summary, finding, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert summary == (
-        "3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (1 of 3): the endpoint did not "
-        "run requests in parallel, so 4 concurrent was never reached (Giraffe cannot tell whether a gateway or the "
-        "server limits it). Raise the parallel request limit of the server (or of each replica behind a gateway) "
-        "to at least 4, then rerun.")
-    assert finding == summary.split(". Raise")[0] + "."
+        "3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (1 of 3): response timing limit "
+        "exceeded. Reduce the offered load or adjust load_test.pass_criteria to the required service target.")
+    assert finding == summary.split(" Reduce")[0]
     # One line per cause, stated once; each failing condition listed under every cause that applies to it.
     lines = detail.split("\n")
     causes, cause = {}, None
@@ -273,7 +271,7 @@ def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
             cause = line.rstrip(":")
             causes[cause] = []
     parallel = next(cause for cause in causes if "did not run requests in parallel" in cause)
-    assert list(causes)[0] == parallel  # the leading cause leads the detail too
+    assert list(causes)[0] == "Response timing limit exceeded"  # the leading cause leads the detail too
     assert causes[parallel] == ["Short input / short output · 4 concurrent", "Short input / long output · 4 concurrent"]
     assert causes["Answer correctness below the requirement"] == ["Short input / long output · 4 concurrent"]
     assert causes["Response timing limit exceeded"] == ["Long input / short output · 2 req/s · Constant"]
@@ -281,7 +279,7 @@ def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
     assert {row for rows in causes.values() for row in rows} == {
         "Short input / short output · 4 concurrent", "Short input / long output · 4 concurrent",
         "Long input / short output · 2 req/s · Constant"}
-    assert lines[-1].startswith("Other next steps: Reduce the offered load") and "correct the answers" in lines[-1]
+    assert lines[-1].startswith("Other next steps: Raise the parallel request limit") and "correct the answers" in lines[-1]
 
 
 def test_failed_criterion_leads_over_queueing_it_did_not_cause():
@@ -306,7 +304,7 @@ def test_visible_card_text_is_the_two_sentence_verdict():
     shown = json.loads(subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True,
                                       text=True, check=True).stdout)
     assert shown == {"summary": summary, "rest": ""}
-    assert "leading cause" in shown["summary"] and "then rerun." in shown["summary"]
+    assert "leading cause" in shown["summary"] and "Reduce the offered load" in shown["summary"]
 
 
 def test_terminal_shows_detail_only_with_verbose():
@@ -345,3 +343,15 @@ def test_partial_overlap_is_not_called_no_overlap(evidence):
         load_test._delivery_cause_remedy(_fake_run(), _target(), cause, [point]))
     assert "at most 2 of 4 answers overlapped" in text
     assert "did not overlap" not in text and "parallel" not in text
+
+
+def test_failed_criteria_lead_over_queueing_of_unfinished_conditions():
+    # Reviewer repro: 2 correctness fails and 1 queueing-inconclusive condition.
+    run, config, points = _mixed_points()
+    by_id = {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
+    by_id["long_short_constant_r2"].update(status="fail", reason_code="correctness")
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert summary == ("3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): answer "
+                       "correctness below the requirement. Correct the answers or scoring configuration recorded in "
+                       "the affected conditions.")
+    assert "did not run requests in parallel" in detail and "Raise the parallel request limit" in detail

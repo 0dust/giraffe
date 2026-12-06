@@ -2343,14 +2343,15 @@ def _result_text(run, target, points, status, settings):
         return text, text, None
     # A queueing server leads only for conditions it left unfinished; a condition that failed a
     # criterion (correctness, errors) is led by that criterion, and the queueing stays a detail.
+    # When the check failed, only failed conditions (a criterion) lead; unfinished ones stay in Details.
     def _explained(group):
-        return [p for p in group["members"] if group["code"] != "load_not_delivered"
-                or _point_code(p) == "load_not_delivered"]
+        return [p for p in group["members"] if (group["code"] != "load_not_delivered"
+                or _point_code(p) == "load_not_delivered") and (status != "fail" or p["status"] == "fail")]
     leading = next((g for g in groups if g["detail"] in SERVER_LIMITED and _explained(g)),
                    max(groups, key=lambda g: len(_explained(g))))
     finding = (f"{head}: {leading['cause']}." if len(groups) == 1
                else f"{head}; leading cause ({len(_explained(leading))} of {len(failing)}): {leading['cause']}.")
-    remedy = leading["remedy"] or next((g["remedy"] for g in groups if g["remedy"]), None)
+    remedy = leading["remedy"] or next((g["remedy"] for g in groups if g["remedy"] and _explained(g)), None)
     measure_only = settings.pass_criteria.max_first_answer_ms is None and settings.pass_criteria.max_completion_ms is None
     unscored = any(group.get("unscored", 0) for p in points for group in p.get("groups", []))
     if counts.get("inconclusive") and run.reason != states.STOP_CANCELLED_BY_USER and (measure_only or unscored):
