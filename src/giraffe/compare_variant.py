@@ -183,6 +183,10 @@ def preview(config: Any, *, observations: dict | None = None) -> dict:
         # Only latency-based estimates warn; the timeout worst case (requests × request timeout) alone does not.
         warnings.append(f"The run's maximum duration ({config.max_duration_seconds:,g} s, Max duration) may "
                         "stop the comparison early; completed rounds are kept.")
+    elif refusal is None and config.max_duration_seconds is not None and not plan.get("has_complete_time_estimate"):
+        warnings.append(f"No latency estimate from earlier runs: the run's maximum duration "
+                        f"({config.max_duration_seconds:,g} s, Max duration) may stop the comparison early; "
+                        "completed rounds are kept.")
     return {"reference": settings.reference, "questions": [settings.reference, *settings.questions],
             "rounds": settings.rounds, "variants": variants, "requests": requests,
             "judge_requests": settings.rounds * judged * judges, "judges": judges,

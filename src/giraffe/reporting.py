@@ -2971,6 +2971,29 @@ def _json_size(report: RunReport) -> int:
     return sum(len(chunk.encode("utf-8")) for chunk in _report_json_chunks(report))
 
 
+def _without_compare_reply(report: RunReport, request_id: str) -> bool:
+    """Drop the Compare variant copy of a reply whose request body was omitted; results and verdicts stay."""
+    section = report.observations.get("compare_variant")
+    if not isinstance(section, dict) or not section.get("rounds"):
+        return False
+    changed = False
+    rounds = []
+    for item in section["rounds"]:
+        results = []
+        for result in item.get("results", []):
+            if result.get("request_id") == request_id and (result.get("reply") or result.get("tool_calls")):
+                message = result.get("score_message")
+                result = {**result, "reply_saved": False, "reply": None, "tool_calls": [],
+                          "score_message": _without_answer_excerpts(message) if message else message}
+                changed = True
+            results.append(result)
+        rounds.append({**item, "results": results})
+    if changed:
+        # Copies, so the in-memory report used for report.html keeps its replies.
+        report.observations = {**report.observations, "compare_variant": {**section, "rounds": rounds}}
+    return changed
+
+
 def _storage_limited(report: RunReport, limit: int) -> None:
     storage = {"limit_bytes": limit, "response_bodies_omitted": 0,
                "reason": "Per-run JSON storage limit on disk.", "limit_exceeded": False}
@@ -3002,6 +3025,8 @@ def _storage_limited(report: RunReport, limit: int) -> None:
         size += len(str(storage["response_bodies_omitted"])) - len(str(previous_count))
         if original.evaluation and record.evaluation and original.evaluation.messages != record.evaluation.messages:
             # Tool-conversation retention can also remove an input-table entry.
+            size = _json_size(report)
+        if _without_compare_reply(report, original.id):
             size = _json_size(report)
         if size <= limit:
             return
@@ -3499,8 +3524,11 @@ def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]
     if counts.get("complete") is False:
         lines[0] += " (recovered; may be incomplete)"
     if counts["budget_exempt"]:
-        labels = {states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT: "connection preflight", states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS: "restart readiness probe"}
-        reasons = [f"{format_number(count)} {labels[reason]}{'s' if count != 1 else ''}"
+        labels = {states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT: ("connection preflight", "connection preflights"),
+                  states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS: ("restart readiness probe", "restart readiness probes"),
+                  states.REQUEST_BUDGET_EXEMPTION_STREAM_RESEND: ("Compare variant resend without streaming",
+                                                                  "Compare variant resends without streaming")}
+        reasons = [f"{format_number(count)} {labels[reason][count != 1]}"
                    for reason, count in counts["budget_exempt_by_reason"].items() if count]
         lines.append("Exempt: " + ", ".join(reasons))
     return lines

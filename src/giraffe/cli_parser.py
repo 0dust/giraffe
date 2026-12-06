@@ -331,7 +331,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--simultaneous-limit", "--max-concurrency", type=int, help="Simultaneous limit across the suite (default: Not set)")
         run.add_argument("--default-concurrency", type=int, help="Default parallelism for checks (default: 4)")
         run.add_argument("--no-simultaneous-limit", action="store_true", help="Leave simultaneous target requests without a suite ceiling")
-        run.add_argument("--max-requests", type=int, help="Maximum inference requests charged across all targets. Not charged: the connection preflight and the readiness probe after a cold-start restart; the report lists them as exempt (default: Not set)")
+        run.add_argument("--max-requests", type=int, help="Maximum inference requests charged across all targets. Not charged: the connection preflight, the readiness probe after a cold-start restart and Compare variant's resend without streaming; the report lists them as exempt (default: Not set)")
         run.add_argument("--no-max-requests", action="store_true", help="Leave the suite request budget Not set")
         run.add_argument("--no-max-duration", action="store_true", help="Leave the suite traffic duration Not set")
         run.add_argument("--max-memory", type=int, dest="max_memory_mb",

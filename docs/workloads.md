@@ -494,15 +494,19 @@ giraffe report runs/<run> --output-format json
   shuffled order, one streamed request at a time, with the same settings except
   what each question stores. There are no traffic stages or restarts.
   Requests = rounds × questions; AI judge requests are counted separately.
-- **Limits.** The run keeps your Max requests and Max duration. When they cannot
-  fit every round, the run is refused before sending and names the limit, for example
+- **Limits.** The run keeps your Max requests and Max duration. When Max requests
+  cannot fit every round, the run is refused before sending and names the limit, for example
   `Cannot compare variant: 30 requests exceed the run's maximum of 20 requests (Max requests).`
+  Max duration is refused the same way only when latency estimates from earlier runs
+  show the rounds cannot fit. Without such an estimate the preview warns
+  `No latency estimate from earlier runs: the run's maximum duration (60 s, Max duration) may stop the comparison early; completed rounds are kept.`
+  and a run cut short keeps its completed rounds.
 - **Stop.** Stopping keeps completed rounds ("4 of 10 rounds completed"); a round
   cut short is listed but left out of the results.
 - **Server that cannot stream.** When the server answers a streamed request with
   plain JSON, that request is sent once more without streaming and the rest of the
-  run is not streamed. The extra request counts toward Max requests (a run planned
-  at exactly Max requests may then end one request short). Answers are still
+  run is not streamed. The extra request does not count toward Max requests; it is
+  listed as exempt (`stream_resend`) in the request counts. Answers are still
   scored; time to first output and time per output token show "not measured" and
   their verdicts are "Inconclusive (Not measured)".
 - **No successful replies.** When requests were sent but none got a successful

@@ -1971,7 +1971,7 @@ class RunConfig(Model):
     concurrency: int | None = Field(default=None, ge=1, le=MAX_SIMULTANEOUS_REQUESTS,
                              description="Maximum simultaneous target requests across the run, chosen by the user; not detected hardware capacity.")
     max_requests: int | None = Field(default=None, ge=1,
-                              description="Maximum inference requests charged across all targets; the connection preflight and readiness probe after a cold-start restart are not charged and are reported as exempt, while scheduled requests can use budget without being sent to the endpoint and AI judge calls use separate limits.")
+                              description="Maximum inference requests charged across all targets; the connection preflight, readiness probe after a cold-start restart and Compare variant's resend without streaming are not charged and are reported as exempt, while scheduled requests can use budget without being sent to the endpoint and AI judge calls use separate limits.")
     max_duration_seconds: float | None = Field(default=None, gt=0)
     max_memory_mb: int = Field(default=4096, ge=0,
         description="Maximum memory (RAM growth during this run) in MiB, sampled about once per second; 0 disables. Exceeding it stops unfinished work with partial evidence.")

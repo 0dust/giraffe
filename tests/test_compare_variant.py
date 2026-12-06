@@ -141,8 +141,13 @@ def test_preview_warns_about_max_duration_only_from_latency_evidence(monkeypatch
 
     config = cv.compare_config(draft(max_requests=None, max_duration_seconds=7200), target_name="local",
                                questions=["refund.v2"], rounds=30)
-    # 60 requests × 300 s timeout exceeds 7,200 s, but with no observations that is no evidence.
-    assert cv.preview(config)["warnings"] == [] and cv.preview(config)["refusal"] is None
+    # 60 requests × 300 s timeout exceeds 7,200 s, but with no observations that is no evidence: only a warning.
+    assert cv.preview(config)["refusal"] is None
+    assert cv.preview(config)["warnings"] == ["No latency estimate from earlier runs: the run's maximum duration "
+                                              "(7,200 s, Max duration) may stop the comparison early; completed "
+                                              "rounds are kept."]
+    assert cv.preview(cv.compare_config(draft(max_requests=None), target_name="local", questions=["refund.v2"],
+                                        rounds=30))["warnings"] == []
     monkeypatch.setattr(latency, "comparable_latency",
                         lambda *args, **kwargs: {"n": 200, "p50_ms": 105_000, "p90_ms": 160_000, "cohort": "x"})
     result = cv.preview(config, observations={"local": [{}]})
@@ -767,3 +772,104 @@ const last=rounds[rounds.length-1].textContent;
 assert.match(last,/Reasoning budget exhausted/);assert.match(last,/first output 40/);
 assert.doesNotMatch(last,/Not received/);
 """, dom=True)
+
+
+def test_resend_is_listed_as_exempt_in_summary_report_and_ci_output(monkeypatch, tmp_path, capsys):
+    from giraffe.ci_output import write_junit, write_summary_md
+    from giraffe.reporting import request_count_lines, write_report
+
+    JSONOnlyEndpoint(monkeypatch)
+    config = cv.compare_config(draft(max_requests=None), target_name="local", questions=["refund.v2"], rounds=3)
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    assert request_count_lines(report)[-1] == "Exempt: 1 Compare variant resend without streaming"
+    write_report(report, tmp_path / "run")
+    write_junit(report, tmp_path / "junit.xml")
+    write_summary_md(report, tmp_path / "summary.md")
+    assert "Requests: 7 sent · 6 counted toward the limit · 1 exempt" in (tmp_path / "summary.md").read_text()
+    assert (tmp_path / "junit.xml").is_file()
+    capsys.readouterr()
+    assert main(["report", str(tmp_path / "run")]) == 0
+    out = capsys.readouterr().out
+    assert "Requests: 7 sent · 6 counted toward the limit · 1 exempt" in out
+    assert "The server cannot stream: 1 request resent without streaming" in out
+
+
+@pytest.mark.realtime(reason="the CLI runs its own asyncio loop with real-loop timers")
+def test_cli_compare_variant_prints_results_when_the_server_cannot_stream(tmp_path, capsys, monkeypatch):
+    JSONOnlyEndpoint(monkeypatch)
+    path = write_config(tmp_path, max_requests=None)
+    assert main(["compare-variant", "--config", str(path), "--target", "local", "--case", "refund.v2",
+                 "--rounds", "3", "--output", str(tmp_path / "run"), "--runs-dir", str(tmp_path / "runs")]) == 0
+    captured = capsys.readouterr()
+    assert "stream_resend" not in captured.err
+    assert "refund.v2 · message [0] edited" in captured.out
+
+
+def test_storage_limit_also_drops_compare_reply_copies(tmp_path):
+    from giraffe.reporting import write_report
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    long = "K7P4 " + "x" * 20000
+    records = [record(name, number, position, score=True, output=long, elapsed_ms=10.0, input_tokens=5)
+               for number in (1, 2, 3) for position, name in enumerate(("refund", "refund.v2"))]
+    section = cv.build_comparison(config, records)
+    report = RunReport(run_id="r", started_at="2026-12-06T00:00:00+00:00", finished_at="2026-12-06T00:01:00+00:00",
+                       overall="skipped", manifest={"config": config.model_dump(mode="json")}, requests=records,
+                       checks=[], observations={"compare_variant": section})
+    write_report(report, tmp_path / "full")
+    full = (tmp_path / "full" / "report.json").stat().st_size
+    # Room for the metadata but not for the six replies held twice.
+    write_report(report, tmp_path / "run", max_run_storage=full - 100_000)
+    saved = json.loads((tmp_path / "run" / "report.json").read_text())
+    assert (tmp_path / "run" / "report.json").stat().st_size <= full - 100_000
+    storage = saved["manifest"]["storage"]
+    assert storage["reason"] == "Response bodies omitted to fit the per-run JSON limit on disk."
+    kept = saved["observations"]["compare_variant"]
+    results = [result for item in kept["rounds"] for result in item["results"]]
+    removed = [result for result in results if not result["reply_saved"]]
+    assert removed and all(result["reply"] is None for result in removed)
+    assert len(removed) == storage["response_bodies_omitted"]
+    assert kept["rows"] == json.loads(json.dumps(section["rows"]))
+    assert all("score" in result and result["total_ms"] == 10.0 for result in results)
+    # The in-memory report (used for report.html) keeps its replies.
+    assert all(result["reply"] == long for item in report.observations["compare_variant"]["rounds"]
+               for result in item["results"])
+    assert "Reply not saved" in "\n".join(cv.comparison_lines(kept, replies=True))
+
+
+@pytest.mark.realtime(reason="runs the browser modules in a node subprocess")
+def test_ui_answers_cell_and_not_streamed_line_match_the_cli():
+    from tests.test_ux_results import run_render_checks
+
+    config = cv.compare_config(draft(), target_name="local", questions=["refund.v2"], rounds=3)
+    records = [record("refund", n, 0, score=True, elapsed_ms=10.0, input_tokens=5) for n in (1, 2, 3)]
+    records += [record("refund.v2", 1, 1, status="timeout", valid=False, error="timed out"),
+                record("refund.v2", 2, 1, status="failed", valid=False, error="HTTP 500"),
+                record("refund.v2", 3, 1, score=False, tool_calls=[{"id": "c", "function": {"name": "f", "arguments": "{}"}}])]
+    records[0].workload["compare_resent"] = True
+    section = cv.build_comparison(config, records)
+    cli = cv.comparison_lines(section)
+    assert "  Answers: 0/1 correct · 2 errors · 1 answered with a tool call · " in "\n".join(cli)
+    assert section["not_streamed"] + "." in cli
+    saved = json.loads(RunReport(
+        run_id="r1", started_at="2026-12-06T00:00:00+00:00", finished_at="2026-12-06T00:01:00+00:00",
+        overall="skipped", manifest={"config": config.model_dump(mode="json")}, requests=records, checks=[],
+        observations={"compare_variant": section}).model_dump_json())
+    run_render_checks("const saved=" + json.dumps(saved) + r""";
+state.detail={id:'r1',state:'completed',kind:'compare_variant',report:saved};renderDetail();
+const main=document.querySelector('#main');
+const answers=[...main.querySelectorAll('.compare-answers')].map(cell=>cell.textContent);
+assert.deepEqual(answers,['3/3 correct','0/1 correct · 2 errors · 1 answered with a tool call']);
+const hints=[...main.querySelectorAll('.compare-body > p.hint')].map(p=>p.textContent);
+assert.ok(hints.includes('The server cannot stream: 1 request resent without streaming; first output and time per output token are not measured.'));
+const body=main.querySelector('.compare-body').innerHTML;
+assert.ok(body.indexOf('The server cannot stream')<body.indexOf('compare-table'));
+""", dom=True)
+
+
+def test_cli_dry_run_warns_when_max_duration_has_no_estimate(tmp_path, capsys):
+    path = write_config(tmp_path, max_requests=None, max_duration_seconds=60)
+    assert main(["compare-variant", "--config", str(path), "--target", "local", "--case", "refund.v2",
+                 "--rounds", "3", "--dry-run", "--runs-dir", str(tmp_path / "runs")]) == 0
+    assert ("Warning: No latency estimate from earlier runs: the run's maximum duration (60 s, Max duration) may "
+            "stop the comparison early; completed rounds are kept.") in capsys.readouterr().out
