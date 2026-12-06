@@ -215,6 +215,17 @@ def test_cli_names_the_verbose_hint_once_per_run(capsys):
     assert "         local · A: detail one." in loud and "         other · A: detail two." in loud
 
 
+def test_commands_without_verbose_flag_are_not_told_to_add_it(capsys):
+    from giraffe.cli import _announce_plan_warnings
+
+    plan = {"warnings": ["First timing risk."],
+            "time_warnings": [{"kind": "estimate_risk", "msg": "First timing risk.", "details": ["local · A: detail one."]}]}
+    _announce_plan_warnings(plan, verbose=None)  # e.g. try-example, which has no --verbose flag
+    err = capsys.readouterr().err
+    assert "First timing risk." in err
+    assert "--verbose" not in err and "detail one" not in err
+
+
 def test_verbose_terminal_lists_each_endpoints_request_counts():
     value = report([check("access", "pass"), check("access", "pass").model_copy(update={"target": "other"})],
                    targets=("local", "other"))
