@@ -2251,6 +2251,8 @@ def _point_code(point):
 
 _LOAD_REMEDY = ("Compare a failing request at {} with the same prompt at 1 concurrent, then check the server's "
                 "batching and parallel-request settings and rerun.")
+_SERIAL_REMEDY = ("Compare a failing request at {} with the same prompt at 1 concurrent and check how the server "
+                  "handles queued requests, then rerun.")
 
 
 def _correctness_kinds(point, points):
@@ -2314,14 +2316,17 @@ def _cause_remedy(run, target, code, members, detail=None, points=()):
             wrong = sum(group["scored"] - group["correct"] for group in groups)
             named += ("; " if named else "") + f"model refusals accounted for {refused} of {wrong} wrong answers"
         named = f" ({named})" if named else ""
-        if detail == "load":
+        if detail in ("load", "serial"):
             loaded = " and ".join(dict.fromkeys(_traffic_short(p) for p in members))
-            cause = f"answers were right at 1 concurrent but wrong at {loaded}{named}, so concurrent load may be the cause"
-            remedy = _LOAD_REMEDY.format(loaded)
+            cause = f"answers were right at 1 concurrent but wrong at {loaded}{named}"
+            if detail == "load":
+                cause += ", so concurrent load may be the cause"
+                remedy = _LOAD_REMEDY.format(loaded)
+            else:
+                cause += ", where the server queued the requests and ran them one at a time, so the cause is open"
+                remedy = _SERIAL_REMEDY.format(loaded)
         elif detail == "unchecked":
             cause += f" under load{named}; it was not checked at 1 concurrent"
-        elif detail == "serial":
-            cause += f"{named} while the server ran requests one at a time, so load is not the cause"
         else:
             where = "at 1 concurrent and under load" if detail == "unloaded_and_load" else "at 1 concurrent"
             cause += f" {where}{named}, so load is not the cause"

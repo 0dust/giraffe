@@ -441,9 +441,14 @@ def test_correctness_under_serialised_load_is_not_blamed_on_load():
     by_id["short_long_concurrent_c4"]["delivery_cause"] = "serialised"
     _right(by_id["short_long_concurrent_c1"], "load.short_long.long_output")
     summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
-    assert "may be the cause" not in summary + detail and "batching" not in summary + detail
-    assert ("the model answered wrong (load.short_long.long_output) while the server ran requests one at a time, "
-            "so load is not the cause") in (summary + detail).lower()
+    text = summary + detail
+    # long_short was wrong at 1 concurrent, so only that fixture says load is not the cause.
+    assert "may be the cause" not in text and "batching" not in text
+    assert all("load is not the cause" not in line or "long_short" in line for line in text.split("\n"))
+    assert ("answers were right at 1 concurrent but wrong at 4 concurrent (load.short_long.long_output), where the "
+            "server queued the requests and ran them one at a time, so the cause is open") in text.lower()
+    assert ("Compare a failing request at 4 concurrent with the same prompt at 1 concurrent and check how the server "
+            "handles queued requests, then rerun") in text
 
 
 def test_correctness_attributes_each_request_pack_case_separately():
