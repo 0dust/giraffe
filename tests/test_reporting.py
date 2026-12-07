@@ -172,7 +172,7 @@ def test_comparison_summary_deduplicates_scopes_and_prefers_recorded_values():
             "scenario": scope, "status": "inconclusive"} for scope in ("warm", "cold", "other")],
     }]}
     summary = comparison_summary(report)
-    assert summary["total_rows"] == 4 and summary["omitted_rows"] == 2
+    assert summary["total_rows"] == 4 and summary["omitted_rows"] == 0
     assert len(summary["rows"]) == 2
     assert summary["rows"][0]["metric"] == "latency_ms"
     assert summary["rows"][0]["other_scopes"] == 2
@@ -185,6 +185,21 @@ def test_comparison_summary_deduplicates_scopes_and_prefers_recorded_values():
         "metric": "correctness_rate", "status": "inconclusive",
     })
     assert comparison_summary(report)["rows"][0]["metric"] == "latency_ms"
+
+
+def test_comparison_summary_merges_checks_that_reuse_one_sample():
+    from giraffe.reporting import comparison_summary
+
+    report = make_report()
+    shared = {"metric": "latency_ms", "aggregation": "median", "baseline": 165.3, "current": 450.1,
+              "scenario": "correctness_c4", "evidence_ids": ["correctness_c4"], "status": "fail"}
+    report.baseline = {"run_id": "old", "status": "fail", "targets": [{
+        "target": "local", "comparisons": [{**shared, "check": "correctness"}, {**shared, "check": "access"}],
+    }]}
+    summary = comparison_summary(report)
+    assert len(summary["rows"]) == 1 and summary["rows"][0]["other_scopes"] == 1
+    assert summary["rows"][0]["check"] in {"correctness", "access"}
+    assert summary["total_rows"] == 2 and summary["omitted_rows"] == 0
 
 
 @pytest.mark.parametrize("qualification", [None, "unverified"])

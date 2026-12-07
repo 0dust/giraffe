@@ -3313,7 +3313,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
               "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome"}
     core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
     rows = []
-    scope_fields = {"scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
+    # Checks that reuse one request sample record the same measurement; merge them like other scopes.
+    scope_fields = {"check", "scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
     # A scope names each part once, and the target only when the run has several.
     configured = [item.get("name") for item in (report.manifest.get("config") or {}).get("targets") or []]
     multi_target = len(set(configured) | {target.get("target") for target in baseline.get("targets", [])} - {None}) > 1
@@ -3388,7 +3389,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
         selected.extend(ordered[:3 - len(selected)])
         if len(selected) == 3:
             break
-    result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - len(selected)))
+    shown = len(selected) + sum(row.get("other_scopes", 0) for row in selected)
+    result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - shown))
     return result
 
 
