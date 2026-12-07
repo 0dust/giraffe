@@ -2256,6 +2256,7 @@ _LOAD_REMEDY = ("Compare a failing request at {} with the same prompt at 1 concu
                 "batching and parallel-request settings and rerun.")
 _SERIAL_REMEDY = ("Compare a failing request at {} with the same prompt at 1 concurrent and check how the server "
                   "handles queued requests, then rerun.")
+_COMPARE_REMEDY = "Compare a failing request at {} with the same prompt at 1 concurrent, then rerun."
 
 
 def _workload(point, points):
@@ -2264,6 +2265,11 @@ def _workload(point, points):
 
 def _unloaded(point):
     return point.get("pattern") == "concurrent" and point.get("level") == 1
+
+
+def _load_label(point):
+    """``4 concurrent`` or ``2 req/s``."""
+    return f"{point['level']} concurrent" if point.get("pattern") == "concurrent" else f"{point['rate']:g} req/s"
 
 
 def _fixture_counts(points):
@@ -2278,63 +2284,101 @@ def _fixture_counts(points):
     return counts
 
 
-def _clearly_more(unloaded, loaded):
-    """The loaded miss rate is at least double the 1-concurrent rate and at least 3 misses above it."""
-    rate = unloaded["wrong"] / unloaded["scored"]
-    return (loaded["scored"] > 0 and loaded["wrong"] / loaded["scored"] >= 2 * rate
-            and loaded["wrong"] >= rate * loaded["scored"] + 3)
+def _overlap_kind(point, points):
+    """"queued", "overlapped" or "unknown": whether this condition's requests actually overlapped."""
+    peak = point.get("server_evidenced_concurrency") or 0
+    if point.get("delivery_cause") == "serialised" or (
+            point.get("pattern") == "constant" and peak <= 1
+            and any(p.get("pattern") == "concurrent" and p.get("delivery_cause") == "serialised" for p in points)):
+        return "queued"
+    return "overlapped" if peak >= 2 else "unknown"
 
 
-_COMPARE_REMEDY = "Compare a failing request at {} with the same prompt at 1 concurrent, then rerun."
+def _attribution(point, points, fixture):
+    """(class, counts at 1 concurrent, deciding loaded condition, its counts) for one fixture in one workload.
+
+    The baseline is the fixture's counts at 1 concurrent from every scored condition, whatever its
+    status. Each loaded condition is compared with it separately; one is clearly worse with at least
+    3 misses, at least twice the baseline rate and at least 3 misses above it. Classes: "unchecked"
+    (never scored at 1 concurrent), "overlapped" / "queued" / "unknown" (a condition was clearly worse,
+    by its overlap evidence), "not_load" (wrong at 1 concurrent and not clearly worse under load),
+    "open" (right at 1 concurrent, a few misses under load).
+    """
+    same = _workload(point, points)
+    base = _fixture_counts([p for p in same if _unloaded(p)]).get(fixture)
+    if not base or not base["scored"]:
+        return "unchecked", None, None, None
+    rate = base["wrong"] / base["scored"]
+    loaded = [(p, c) for p in same if not _unloaded(p)
+              for c in [_fixture_counts([p]).get(fixture)] if c and c["scored"] and c["wrong"]]
+    worse = [(p, c) for p, c in loaded if c["wrong"] >= 3 and c["wrong"] / c["scored"] >= 2 * rate
+             and c["wrong"] - c["scored"] * rate >= 3]
+    if worse:
+        p, c = max(worse, key=lambda pc: pc[1]["wrong"] - pc[1]["scored"] * rate)
+        return _overlap_kind(p, points), base, p, c
+    if base["wrong"] or not loaded:
+        return "not_load", base, None, None
+    p, c = max(loaded, key=lambda pc: pc[1]["wrong"] / pc[1]["scored"])
+    return "open", base, p, c
 
 
 def _correctness_kinds(point, points):
-    """How each of one condition's wrong fixtures relates to load: {kind: [fixture, ...]}.
-
-    Each fixture is compared only with its own scored answers at 1 concurrent (the only unloaded
-    level) versus under load in the same workload, from every scored condition whatever its status:
-    "load" (no misses there, misses under load), "serial" (as load, but only where the server ran
-    requests one at a time), "unloaded" (misses there, none under load), "more" (misses there and a
-    clearly higher rate under load), "similar" (misses there and not clearly more under load),
-    "unchecked" (never scored there).
-    """
-    same = _workload(point, points)
-    unloaded = _fixture_counts([p for p in same if _unloaded(p)])
-    loaded_points = [p for p in same if not _unloaded(p)]
-    loaded = _fixture_counts(loaded_points)
-    empty = {"scored": 0, "wrong": 0, "refused": 0}
-
-    def kind(fixture):
-        base, under = unloaded.get(fixture, empty), loaded.get(fixture, empty)
-        if not base["scored"]:
-            return "unchecked"
-        if base["wrong"]:
-            return "unloaded" if not under["wrong"] else "more" if _clearly_more(base, under) else "similar"
-        missed = [p for p in loaded_points if _fixture_counts([p]).get(fixture, empty)["wrong"]]
-        return "serial" if missed and all(p.get("delivery_cause") == "serialised" for p in missed) else "load"
-
-    kinds = {}
+    """{class: [fixture, ...]} for the fixtures this condition answered wrong (see ``_attribution``)."""
     own = _fixture_counts([point])
+    kinds = {}
     for fixture in [f for f, c in own.items() if c["wrong"]] or [None]:
-        kinds.setdefault(kind(fixture) if own else "unchecked", []).append(fixture)
+        kinds.setdefault(_attribution(point, points, fixture)[0], []).append(fixture)
     return kinds
 
 
-def _evidence(members, points, detail):
-    """[(fixture, at-1-concurrent counts, loaded counts, loaded points with misses)] for one cause."""
+_CORRECTNESS_TAILS = {
+    "overlapped": ", so concurrent load may be the cause",
+    "unknown": ", so load may be the cause",
+    "queued": ", where the server queued the requests and ran them one at a time, so the cause is open",
+    "open": ", too few misses to tie them to load, so the cause is open",
+}
+
+
+def _correctness_cause(members, points, detail):
+    """(cause, loaded labels, refusals) for one correctness class, from each fixture's own counts."""
     rows, seen = [], set()
     for point in members:
-        same = _workload(point, points)
-        unloaded = _fixture_counts([p for p in same if _unloaded(p)])
-        loaded = _fixture_counts([p for p in same if not _unloaded(p)])
         for fixture in _correctness_kinds(point, points).get(detail, []):
             key = (point.get("type"), point.get("workload"), fixture)
-            if fixture is None or key in seen:
-                continue
-            seen.add(key)
-            missed = [p for p in same if not _unloaded(p) and _fixture_counts([p]).get(fixture, {}).get("wrong")]
-            rows.append((fixture, unloaded.get(fixture), loaded.get(fixture), missed))
-    return rows
+            if key not in seen:
+                seen.add(key)
+                rows.append((fixture, point, *_attribution(point, points, fixture)[1:]))
+    # Refusals count only in the conditions the sentence names.
+    refused = wrong = 0
+    for fixture, point, base, loaded, counts in rows:
+        same = _workload(point, points)
+        named = [p for p in same if (p is loaded or _unloaded(p) if loaded else
+                                     _unloaded(p) if detail == "not_load" else not _unloaded(p))]
+        row = _fixture_counts(named).get(fixture, {})
+        refused, wrong = refused + row.get("refused", 0), wrong + row.get("wrong", 0)
+    refusal = f"model refusals accounted for {refused} of {wrong} wrong answers" if refused else ""
+    fixtures = [f for f, *_ in rows if f is not None]
+    labels = " and ".join(dict.fromkeys(_load_label(loaded) for *_, loaded, _ in rows if loaded))
+    many = len(fixtures) > 3
+    names = ", ".join(fixtures[:3]) + (f" and {len(fixtures) - 3} more" if many else "")
+    if detail == "not_load" and not many:
+        names = "; ".join((f"{f}, " if f is not None else "") + f"{b['wrong']} of {b['scored']}" for f, _, b, *_ in rows)
+    if detail in ("unchecked", "not_load") or many:
+        inner = "; ".join(x for x in (names, refusal) if x)
+        inner = f" ({inner})" if inner else ""
+        cause = {"unchecked": f"the model answered wrong under load{inner}; it was not checked at 1 concurrent",
+                 "not_load": f"the model answered wrong at 1 concurrent too{inner}, so load is not the cause",
+                 "open": f"answers were right at 1 concurrent and wrong at {labels}{inner}"}.get(
+            detail, f"answers were wrong more often at {labels} than at 1 concurrent{inner}")
+        return cause + _CORRECTNESS_TAILS.get(detail, ""), labels, refused
+    parts = []
+    for fixture, _, base, loaded, counts in rows:
+        name = f" ({fixture})" if fixture is not None else ""
+        at = f"{counts['wrong']} of {counts['scored']} at {_load_label(loaded)}{name}"
+        parts.append(f"answers were wrong in {base['wrong']} of {base['scored']} at 1 concurrent but {at}"
+                     if base["wrong"] else f"answers were right at 1 concurrent ({base['scored']} of {base['scored']}) "
+                     + ("and" if detail == "open" else "but") + f" wrong in {at}")
+    return "; ".join([*parts, refusal] if refusal else parts) + _CORRECTNESS_TAILS[detail], labels, refused
 
 
 def _cause_remedy(run, target, code, members, detail=None, points=()):
@@ -2348,48 +2392,9 @@ def _cause_remedy(run, target, code, members, detail=None, points=()):
         "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
     ))
     if code == "correctness":
-        own = [_fixture_counts([point]).get(f, {}) for point in members
-               for f in _correctness_kinds(point, points).get(detail, [])]
-        evidence = _evidence(members, points, detail)
-        fixtures = list(dict.fromkeys(f for f, *_ in evidence))
-
-        def counts(index, names=True):
-            return "; ".join((f"{f}, " if names and f is not None else "") + f"{row[index]['wrong']} of {row[index]['scored']}"
-                             for f, *row in evidence)
-
-        loaded_counts = ""
-        if detail in ("more", "similar") and len(evidence) <= 3:
-            named, loaded_counts = counts(0), f" ({counts(1, len(evidence) > 1)})"
-        else:
-            named = ", ".join(fixtures[:3]) + (f" and {len(fixtures) - 3} more" if len(fixtures) > 3 else "")
-        refused = sum(row.get("refused", 0) for row in own)
-        if refused:
-            wrong = sum(row.get("wrong", 0) for row in own)
-            named += ("; " if named else "") + f"model refusals accounted for {refused} of {wrong} wrong answers"
-        named = f" ({named})" if named else ""
-
-        if detail in ("load", "serial"):
-            loaded = " and ".join(dict.fromkeys(_traffic_short(p) for p in members))
-            cause = f"answers were right at 1 concurrent but wrong at {loaded}{named}"
-            if detail == "load":
-                cause += ", so concurrent load may be the cause"
-                remedy = _LOAD_REMEDY.format(loaded)
-            else:
-                cause += ", where the server queued the requests and ran them one at a time, so the cause is open"
-                remedy = _SERIAL_REMEDY.format(loaded)
-        elif detail == "unchecked":
-            cause += f" under load{named}; it was not checked at 1 concurrent"
-        elif detail in ("more", "similar"):
-            if detail == "more":
-                missed = [p for *_, rows in evidence for p in rows]
-                loaded = " and ".join(dict.fromkeys(_traffic_short(p) for p in missed))
-                cause += f" at 1 concurrent{named} and more often at {loaded}{loaded_counts}, so load may add to the misses"
-                overlapped = all((p.get("server_evidenced_concurrency") or 0) > 1 for p in missed)
-                remedy = (_LOAD_REMEDY if overlapped else _COMPARE_REMEDY).format(loaded)
-            else:
-                cause += f" at 1 concurrent{named} and at a similar rate under load{loaded_counts}, so load is not the cause"
-        else:
-            cause += f" at 1 concurrent{named}, so load is not the cause"
+        cause, labels, refused = _correctness_cause(members, points, detail)
+        remedy = {"overlapped": _LOAD_REMEDY, "queued": _SERIAL_REMEDY,
+                  "unknown": _COMPARE_REMEDY}.get(detail, remedy).format(labels)
         if refused:
             remedy = (
                 "Rerun with response retention enabled to inspect the model's refusal messages."
@@ -2480,8 +2485,12 @@ def _result_text(run, target, points, status, settings):
     def _explained(group):
         return [p for p in group["members"] if (group["code"] != "load_not_delivered"
                 or _point_code(p) == "load_not_delivered") and (status != "fail" or p["status"] == "fail")]
+    # A few scattered misses under load ("open") never lead over another cause's failed criterion.
+    failed = any(p["status"] == "fail" for g in groups if (g["code"], g["detail"]) != ("correctness", "open")
+                 for p in _explained(g))
     leading = next((g for g in groups if g["detail"] in SERVER_LIMITED and _explained(g)),
-                   max(groups, key=lambda g: (len(_explained(g)), g["detail"] == "load")))
+                   max(groups, key=lambda g: (not (failed and (g["code"], g["detail"]) == ("correctness", "open")),
+                                              len(_explained(g)), g["detail"] in ("overlapped", "queued", "unknown"))))
     finding = (f"{head}: {leading['cause']}." if len(groups) == 1
                else f"{head}; leading cause ({len(_explained(leading))} of {len(failing)}): {leading['cause']}.")
     remedy = leading["remedy"] or next((g["remedy"] for g in groups if g["remedy"] and _explained(g)), None)
