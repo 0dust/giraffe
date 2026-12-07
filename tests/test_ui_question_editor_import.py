@@ -43,9 +43,9 @@ console.log(JSON.stringify({saved,added:markup}));
     assert 'name="example_id" type="text" value="example-2"' in result['added']
     assert result['added'].count('These messages form one saved conversation.') == 1
     assert 'Add message to this conversation' in result['added']
-    assert 'Message speaker' in result['added']
-    for role in ('Application instructions', 'User message', 'Saved model reply'):
-        assert role in result['added']
+    assert 'Message type' in result['added']
+    for role in ('System', 'User', 'Assistant', 'Assistant tool call', 'Tool result'):
+        assert f'>{role}</option>' in result['added']
     assert 'A weight of 2 selects this question about twice as often as weight 1' in result['added']
     assert 'standalone Answer correctness' in result['added']
     assert 'Maximum generated tokens for this question. Leave blank to inherit the effective output limit.' in result['added']

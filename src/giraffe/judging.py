@@ -12,7 +12,7 @@ from typing import Callable
 from giraffe import clock
 from .caps import MAX_JUDGE_REASON_CHARS
 from giraffe.client import LLMClient
-from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER, final_answer
+from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER, final_answer, tool_call_reply
 from giraffe.models import (
     JUDGE_PROMPT_VERSION, JudgeEndpoint, JudgeVote, RequestJudgement,
     RequestRecord, RequestSpec, RunConfig, Target,
@@ -108,6 +108,8 @@ async def judge_records(
     for record in records:
         if record.fixture_id not in by_id or not record.valid or record.status != "completed":
             continue
+        if tool_call_reply(record):
+            continue  # Already not correct: there is no answer for a judge to grade.
         answer, stripped, _ = final_answer(record.output)
         record.reasoning_stripped = record.reasoning_stripped or stripped
         reason = (REASONING_WITHOUT_ANSWER if stripped and not answer.strip() else

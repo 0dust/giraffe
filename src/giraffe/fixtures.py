@@ -712,6 +712,17 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
     return record.refused or bool(_REFUSAL_OPENING.match(answer))
 
 
+def tool_call_reply(record: RequestRecord) -> bool:
+    """A completed saved-question reply that made tool calls, with or without text beside them.
+
+    Same rule as the client: a call cut off by the output limit is not a tool-call reply; it
+    follows the truncation rules.
+    """
+    return (record.status == "completed" and record.valid and bool(record.tool_calls)
+            and record.finish_reason != "length"
+            and record.workload.get("request_source") == "request_pack")
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -742,6 +753,10 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })
+    if tool_call_reply(record):
+        # An answer check counts a tool-call reply as not correct, even with text beside it.
+        from giraffe.client import TOOL_CALL_REPLY
+        return record.model_copy(update={"score": False, "score_message": TOOL_CALL_REPLY})
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
     # Judge rubrics decide whether a refusal is acceptable.

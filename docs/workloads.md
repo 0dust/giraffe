@@ -287,6 +287,58 @@ Check a standalone dataset with its configuration before sending traffic:
 `giraffe validate --config giraffe.yaml --request-pack questions.json` (also
 accepted by `giraffe preview`).
 
+### Tool messages in saved questions
+
+A saved question can hold the tools offered to the model (case `tools`), assistant
+messages that made tool calls (their `content` may be absent, `null` or empty) and
+`tool` messages carrying each call's result. They are stored and sent exactly like
+an OpenAI chat request; Giraffe does not run tools. `tool_choice` and
+`parallel_tool_calls` stay ordinary case `options`; `tools` is accepted only as the
+case field.
+
+```json
+{
+  "fixture_id": "refund",
+  "scorer": "contains",
+  "expected": "refunded",
+  "tools": [{"type": "function", "function": {"name": "get_order",
+             "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}}}}],
+  "messages": [
+    {"role": "user", "content": "Where is my refund for order A1?"},
+    {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+      "function": {"name": "get_order", "arguments": "{\"order_id\": \"A1\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "{\"status\": \"refunded\"}"},
+    {"role": "user", "content": "Summarise it for me."}
+  ]
+}
+```
+
+Invalid stacks are refused before any request is sent, naming the message index:
+a tool result must answer a call from the assistant message directly before it
+(only tool results in between), every call needs exactly one result, call IDs are
+unique within an assistant message (a later turn may reuse an answered ID), and
+arguments must be JSON text. The credential check covers request
+settings and headers only, not tool definitions, tool-call arguments or messages.
+
+Scoring applies to the final answer. A reply that makes tool calls, with or without
+text beside them, shows "Answered with a tool call" with the calls; a question with an
+answer check counts it as not correct, it is never sent to AI judges, and its
+first-output timing is unknown. When the server answers with an HTTP error, the
+request shows "Server rejected the request" with the server's reason (for example
+llama.cpp without `--jinja`: `HTTP 500: tools param requires --jinja flag`). It
+counts as an error, not a wrong answer, and is left out of the pass rate; the error
+count is shown with the results. Authentication, rate-limit and unavailable
+responses (401, 403, 408, 429, 502, 503, 504) keep their usual labels.
+
+Show a question's stack (index, role, size in characters including tool-call JSON,
+opening words, which call a tool result answers, and the offered tools' size):
+
+```sh
+giraffe questions show --config giraffe.yaml --request-pack questions.json --case refund
+```
+
+Add `--output-format json` for the same details as JSON.
+
 ### Replay saved prompts against vLLM
 
 Edit the endpoint and model in `examples/vllm.yaml` first, then save your prompts

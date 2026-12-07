@@ -51,6 +51,11 @@ _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
+TOOL_CALL_REPLY = "Answered with a tool call"
+SERVER_REJECTED = "Server rejected the request"
+# Statuses that keep their own meaning (auth, rate limit, unavailable) rather than a rejection.
+_NOT_REJECTIONS = frozenset({401, 403, 408, 429, 502, 503, 504})
+_MAX_SERVER_REASON_CHARS = 300
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,25 @@ def no_response_failure(record: RequestRecord, *, include_timeouts=True) -> bool
 
 class _ProtocolError(Exception):
     pass
+
+
+def _server_reason(body: bytes) -> str:
+    """The server's own error message, whitespace-collapsed and bounded."""
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    reason = data.get("error")
+    if isinstance(reason, dict):
+        reason = reason.get("message")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = next((data[key] for key in ("detail", "message") if isinstance(data.get(key), str)), "")
+    # Server text can echo credentials or credential-bearing URLs: redact before keeping it.
+    from .deployment import sanitize
+    reason = sanitize(" ".join(reason.split()))
+    return reason[:_MAX_SERVER_REASON_CHARS - 1] + "…" if len(reason) > _MAX_SERVER_REASON_CHARS else reason
 
 
 class _IntentionalCancellation(Exception):
@@ -790,6 +814,7 @@ class LLMClient:
         tool_parts: dict[int, dict] = {}
         last_answer: float | None = None
         tool_output: float | None = None
+        tool_call_reply = False
         # Last content event's cumulative counts per read; trailers cannot backfill.
         # (output offset, read time, read ID, completion tokens, reasoning tokens).
         content_reads: list[tuple[int, float, int, int | None, int | None]] = []
@@ -1335,6 +1360,11 @@ class LLMClient:
                                     "context size", "context window", "max_model_len",
                                     "inputs` tokens + `max_new_tokens`", "inputs` must have less than")):
                                 raise _ProtocolError(f"HTTP {response.status_code}: context length rejection")
+                        if (spec.workload.get("request_source") == "request_pack"
+                                and response.status_code not in _NOT_REJECTIONS):
+                            reason = _server_reason(error_body)
+                            raise _ProtocolError(f"{SERVER_REJECTED}: HTTP {response.status_code}"
+                                                 + (f": {reason}" if reason else ""))
                         raise _ProtocolError(f"HTTP {response.status_code}")
                     if stream:
                         if "application/json" in response.headers.get("content-type", ""):
@@ -1411,12 +1441,25 @@ class LLMClient:
                             message += f" (finish_reason={reason})"
                         raise _ProtocolError(message)
                     record.tool_calls = [tool_parts[index] for index in sorted(tool_parts)]
-                    if spec.scorer == "tool" and record.tool_calls:
+                    def check_tool_calls():
                         ids = [call["id"] for call in record.tool_calls]
                         if any(not call["id"] or call["type"] != "function" or not call["function"]["name"] for call in record.tool_calls) or len(set(ids)) != len(ids):
                             raise _ProtocolError("incomplete tool-call ID/type/function structure")
+                    if spec.scorer == "tool" and record.tool_calls:
+                        check_tool_calls()
                     from .fixtures import final_answer
                     final, stripped, _ = final_answer(record.output)
+                    if (spec.scorer != "tool" and record.tool_calls
+                            and record.finish_reason != "length"
+                            and spec.workload.get("request_source") == "request_pack"):
+                        # A saved question answered with a complete tool call, with or without
+                        # text beside it: a valid reply that is scored as such, with no
+                        # first-answer timing. A call cut off by the output budget follows
+                        # the truncation rules below.
+                        check_tool_calls()
+                        tool_call_reply = True
+                        record.status, record.valid = "completed", True
+                        return record
                     if spec.scorer != "tool" and not final.strip():
                         if record._gateway_access_refusal:
                             record.status = "completed"
@@ -1601,6 +1644,9 @@ class LLMClient:
                 if tool_output is None:
                     record.last_output_ms = (last_read - start) * 1000 if last_read is not None else None
             record.reasoning_read_timestamps_ms.sort()
+            if tool_call_reply:
+                record.first_output_ms = record.last_output_ms = record.first_token_ms = None
+                record.first_token_reason = TOOL_CALL_REPLY
             if record.valid and record.status == "completed":
                 answer = final
                 if record.workload.get("equality") == "whitespace":
