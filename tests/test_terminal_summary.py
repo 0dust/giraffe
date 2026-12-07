@@ -143,7 +143,10 @@ def test_sections_are_ordered_and_separated_by_one_blank_line(monkeypatch):
     assert headings == ["Checks", "Optional measurements unavailable", "Performance · No requests", "Serving telemetry",
                         "Not selected", "Report"]
     assert "\n\n\n" not in text and not text.endswith("\n")
-    assert text.splitlines()[:2] == ["PASS  Selected acceptance checks passed", "      tiny · http://local/v1 · 5.5s"]
+    # Under the headline, the run page's line (here the next step after a clean pass), then where it ran.
+    assert text.splitlines()[:3] == ["PASS  Selected acceptance checks passed",
+                                     "      The recorded checks met their configured limits. Save a baseline to compare your next change.",
+                                     "      tiny · http://local/v1 · 5.5s"]
 
 
 def test_attention_checks_come_first_with_ui_names(monkeypatch):
@@ -163,7 +166,7 @@ def test_single_target_has_no_prefixes_and_multiple_targets_get_blocks(monkeypat
                  overall="fail", targets=("local", "other"))
     text, _ = render_summary(two, monkeypatch=monkeypatch)
     assert "Checks · local\n" in text and "Checks · other · 1 need attention\n" in text
-    assert text.splitlines()[1].strip() == "2 targets · 5.5s"
+    assert text.splitlines()[2].strip() == "2 targets · 5.5s"
 
 
 @pytest.mark.parametrize("configured", [True, False])
@@ -632,7 +635,7 @@ def test_numbers_and_durations_read_as_the_run_page_writes_them(monkeypatch, tmp
     value = report([check("access", "pass")], observations={"request_counts": {**counts, "targets": {"local": counts}}})
     value.finished_at = "2026-11-29T10:03:01+00:00"
     text, _ = render_summary(value, monkeypatch=monkeypatch)
-    assert "Requests: 15,014 sent · 15,013 counted toward the limit · 1 exempt · 15,012 saved observations" in text
+    assert "Requests: 15,014 sent\n" in text
     assert "tiny · http://local/v1 · 3m 1s" in text
     markdown = tmp_path / "summary.md"
     write_summary_md(value, markdown, None)
@@ -1013,7 +1016,7 @@ def test_markdown_renders_the_same_model(tmp_path):
     path = tmp_path / "summary.md"
     write_summary_md(value, path, tmp_path / "report.json", html_path=tmp_path / "report.html")
     text = path.read_text()
-    assert text.startswith("## FAIL · Answer correctness failed\n\ntiny · http://local/v1 · 5.5s\n")
+    assert text.startswith("## FAIL · Answer correctness failed\n\nWrong | answer\n\ntiny · http://local/v1 · 5.5s\n")
     assert text.index("| Answer correctness | Failed | Wrong \\| answer |") < text.index("| Endpoint response | Passed |")
     assert text.index("### Optional measurements unavailable") > text.index("| Check | Result | Finding |")
     assert f"- HTML: {tmp_path / 'report.html'}" in text and f"- JSON: {tmp_path / 'report.json'}" in text
@@ -1024,7 +1027,7 @@ def test_markdown_lists_unavailable_metrics_by_state(tmp_path):
     write_summary_md(full_report(), path, None)
     text = path.read_text()
     assert "| State | Metrics | Why, and what to try next |\n| --- | --- | --- |\n| Insufficient evidence | " in text
-    assert "| Not collected | Server TTFT | This saved run has no runtime telemetry collection evidence.<br>Next: " in text
+    assert "| Not collected | TTFT (server-reported) | This saved run has no runtime telemetry collection evidence.<br>Next: " in text
     assert "Not available" not in text
 
 

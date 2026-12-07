@@ -145,7 +145,7 @@ Object.defineProperty(state.detail.report,'requests',{get(){throw Error('Perform
 const changedMetric=summary.metrics.request_throughput;
 changedMetric.value=12345.67;
 draw();
-const throughput=$$('.performance-kpis .performance-kpi').find(card=>/Request throughput/.test(card.textContent));
+const throughput=$$('.performance-kpis .performance-kpi').find(card=>/Completed request throughput/.test(card.textContent));
 assert.match(throughput.textContent,/12,345\.67/);
 assert.match(throughput.textContent,/req\/s/);
 """)

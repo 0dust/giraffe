@@ -1,0 +1,589 @@
+"""Per-check verdict wording: who to blame, what was measured, and the one next step.
+
+The runner decides each check's status; these helpers only phrase it. Every surface (terminal, CI Markdown,
+live web UI and exported HTML) renders ``CheckResult.summary`` and ``CheckResult.caveat``, so wording lives
+here once.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+
+from .fixtures import final_answer, is_refusal
+
+# What each check exercises, as "the miss does not depend on <condition>".
+CONDITION = {"cancellation": "cancellation", "recovery": "sustained traffic"}
+MECHANISM = {"cancellation": "Cancellation", "recovery": "Recovery after load"}
+
+
+def _plain(value: float) -> str:
+    return f"{value:,.0f}" if value >= 100 else f"{value:,.3g}"
+
+
+def _percent(value: float) -> str:
+    return f"{value:.1%}".replace(".0%", "%")
+
+
+def miss_kind(record) -> str:
+    """Why one scored answer was wrong, in a user's words (never a server fault)."""
+    answer = final_answer(record.output or "")[0]
+    normalized = " ".join(answer.split())
+    evaluation = record.evaluation
+    message = record.score_message or ""
+    if is_refusal(record, normalized):
+        return "refused"
+    if record.finish_reason == "length":
+        return "cut off at the output cap"
+    if evaluation is not None and evaluation.scorer == "json":
+        if "differs from the expected" in message:
+            return "wrong JSON values"
+        return "schema violation" if "schema violation" in message.lower() else "invalid JSON"
+    expected = evaluation.expected if evaluation is not None else None
+    if isinstance(expected, str) and normalized and record.finish_reason in {"stop", None}:
+        expected = " ".join(expected.split())
+        if len(normalized) < len(expected) and expected.startswith(normalized):
+            return "stopped early"
+        if len(normalized) > len(expected) and normalized.startswith(expected):
+            return "kept going past the expected answer"
+    if evaluation is not None and evaluation.scorer == "label":
+        return "wrong label"
+    return "wrong answer"
+
+
+def _kind_text(kind: str, records: list) -> str:
+    if kind == "kept going past the expected answer":
+        words = sorted({len(final_answer(r.output or "")[0].split()) for r in records})
+        expected = len(str(records[0].evaluation.expected).split())
+        found = f"{words[0]}" if len(words) == 1 else f"{words[0]}–{words[-1]}"
+        return f"{kind} ({found} words, expected {expected})"
+    if kind != "stopped early":
+        return kind
+    tokens = sorted({r.completion_tokens if r.completion_tokens is not None else r.output_tokens
+                     for r in records} - {None})
+    reasons = sorted({r.finish_reason for r in records if r.finish_reason})
+    detail = []
+    if tokens:
+        detail.append(f"{tokens[0]} tokens" if len(tokens) == 1 else f"{tokens[0]}–{tokens[-1]} tokens")
+    if reasons:
+        detail.append("finish_reason " + "/".join(reasons))
+    return f"stopped early ({', '.join(detail)})" if detail else kind
+
+
+def misses(records: list) -> list[dict]:
+    """Wrong scored answers grouped by fixture, each with every distinct miss kind."""
+    scored = Counter(r.fixture_id for r in records if r.score is not None)
+    # Unscored answers (reasoning spent the budget, truncated, invalid) are named so counts add up.
+    unscored = Counter(r.fixture_id for r in records if r.score is None)
+    grouped: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    for record in records:
+        if record.score is False:
+            grouped[record.fixture_id][miss_kind(record)].append(record)
+    rows = []
+    for fixture in sorted(grouped):
+        kinds = grouped[fixture]
+        rows.append({"fixture_id": fixture, "failed": sum(len(items) for items in kinds.values()),
+                     "scored": scored[fixture], "unscored": unscored[fixture],
+                     "kinds": {_kind_text(kind, items): len(items) for kind, items in kinds.items()}})
+    return rows
+
+
+def misses_text(rows: list[dict], scope: str = "") -> str:
+    """'short.copy.v2 refused in 3 of 3; x wrong in 2 of 3 (refused ×1, wrong answer ×1)'."""
+    parts = []
+    for row in rows:
+        kinds = row["kinds"]
+        extra = f" ({row['unscored']} more not scored)" if row.get("unscored") else ""
+        counted = f"in {row['failed']} of {row['scored']}{scope}{extra}"
+        if len(kinds) == 1:
+            kind = next(iter(kinds))
+            parts.append(f"{row['fixture_id']} {'wrong' if kind == 'wrong answer' else kind} {counted}")
+        else:
+            parts.append(f"{row['fixture_id']} wrong {counted} ("
+                         + ", ".join(f"{kind} ×{count}" for kind, count in kinds.items()) + ")")
+    return "; ".join(parts)
+
+
+def correctness_sentence(correct: int, scored: int, required: float, what: str = "answers") -> str:
+    return (f"{correct} of {scored} {what} correct ({_percent(correct / scored)}; "
+            f"required {_percent(required)})" if scored else "")
+
+
+def _cap(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _low(text: str) -> str:
+    return text[:1].lower() + text[1:]
+
+
+CONTROL_SCENARIOS = {"warm", "cancellation_baseline", "recovery_baseline"}
+
+
+def _scope(check_id: str, records: list) -> str:
+    return (" sustained-traffic requests" if check_id == "recovery"
+            and all(r.scenario == "sustained" for r in records if r.score is not None) else "")
+
+
+PROBLEMS = {"request_errors": "request or protocol failures were observed",
+            "timing_exceeded": "configured timing limits were exceeded"}
+
+
+def fixture_attribution(row: dict) -> str:
+    """One wrong fixture: ``model`` only when it missed, scored, both before the condition and under it, about as often.
+
+    ``baseline`` when every miss came before the condition and its answers under the condition were right;
+    ``uncertain`` when nothing under the condition was scored, so the two cannot be compared.
+    """
+    if not row.get("control_scored"):
+        return "uncontrolled"
+    if not row["condition_scored"]:
+        return "uncertain"
+    if not row["condition_failed"]:
+        return "baseline"
+    control = row["control_failed"] / row["control_scored"]
+    condition = row["condition_failed"] / row["condition_scored"]
+    return "model" if row["control_failed"] and control >= condition / 2 else "condition"
+
+
+def answer_attribution(failures: list[dict], mechanism: dict, problems: list[str]) -> str:
+    """Who to blame for wrong cancellation/recovery answers, from evidence only.
+
+    ``mechanism`` when the mechanism failed or was inconclusive, or other faults occurred (it leads);
+    otherwise the shared per-fixture class (``model``, ``condition``, ``uncontrolled``) or ``mixed``.
+    """
+    if mechanism["status"] != "pass" or problems:
+        return "mechanism"
+    kinds = {fixture_attribution(row) for row in failures}
+    return kinds.pop() if len(kinds) == 1 else "mixed"
+
+
+def mechanism_sentence(check_id: str, mechanism: dict, metrics: dict) -> str:
+    """The mechanism's own result; says what was verified and what was not, one fact per detail line."""
+    status, summary = mechanism["status"], mechanism["summary"].rstrip(".")
+    name = MECHANISM[check_id]
+    if status != "pass":
+        return f"{name} itself is {status}: {_low(summary)}."
+    if check_id == "cancellation":
+        stopped = (metrics.get("cancellation_results") or {}).get("server_stopped") or {}
+        verified = "client disconnect, output cap, stop sequence and follow-up requests passed"
+        if stopped.get("status") == "pass":
+            return f"Cancellation worked:\n- {verified}\n- the server stopped the cancelled requests"
+        reason = (stopped.get("summary") or "").rstrip(".")
+        return (f"Cancellation verified: {verified}.\nNot verified: server-side stop"
+                + (f" ({_low(reason)})" if reason else "") + ".")
+    errors, ratio = metrics.get("sustained_error_rate"), metrics.get("latency_ratio")
+    parts = []
+    if errors is not None:
+        parts.append("sustained traffic had no request errors" if errors == 0 else
+                     f"sustained traffic stayed within the error allowance ({_percent(errors)} errors)")
+    if ratio is not None:
+        parts.append(f"light-load requests afterwards took {ratio:.1f}× the baseline median latency")
+    return "Recovery itself worked" + (":" + "".join("\n- " + part for part in parts) if parts else ".")
+
+
+def _control(row: dict) -> str:
+    return f"{row['fixture_id']} wrong {row['control_failed']} of {row['control_scored']}"
+
+
+def _right(rows: list[dict]) -> str:
+    return "; ".join(f"{row['fixture_id']} right {row['condition_scored']} of {row['condition_scored']}" for row in rows)
+
+
+def _row_text(group: str, row: dict, miss: dict | None, scope: str, condition: str) -> str:
+    """One fixture, named once: its misses with the condition, then how it did before it."""
+    fixture, before = row["fixture_id"], f"{row['control_failed']} of {row['control_scored']}"
+    if group == "baseline":
+        return (f"{fixture} wrong {before} only before any {condition}, "
+                f"right with it ({row['condition_scored']} of {row['condition_scored']})")
+    if group == "uncertain":
+        return f"{fixture} wrong {before} before any {condition}, none scored with it"
+    if group == "model":
+        kinds = miss["kinds"]
+        counted = (f"in {miss['failed']} of {miss['scored']}{scope}"
+                   + (f" ({miss['unscored']} more not scored)" if miss.get("unscored") else ""))
+        # One miss word for both phases: "refused" only when every miss in both was a refusal.
+        if set(kinds) == {"refused"} and row.get("control_refused") == row["control_failed"]:
+            text = f"refused {fixture} {counted}"
+        else:
+            text = f"answered {fixture} wrong {counted}" + (
+                "" if set(kinds) == {"wrong answer"} else
+                " (" + ", ".join(f"{kind} ×{count}" for kind, count in kinds.items()) + ")")
+        return f"{text}, and also before any {condition} ({before})"
+    wrong = misses_text([miss], scope)
+    if group == "condition":
+        return (f"{wrong}, but right before it ({row['control_scored']} of {row['control_scored']})"
+                if not row["control_failed"] else f"{wrong}, versus {before} before it")
+    return f"{wrong}, never ran without {condition}"
+
+
+def _group_text(group: str, rows: list[dict], by_fixture: dict, scope: str, condition: str) -> str:
+    return ("the model " if group == "model" else "") + "; ".join(
+        _row_text(group, row, by_fixture.get(row["fixture_id"]), scope, condition) for row in rows)
+
+
+def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list, metrics: dict, limits,
+                   mechanism: dict, problems: list[str]) -> tuple[str, list[str]]:
+    """One head sentence naming the failure and its layer, plus detail sentences for the detail layer."""
+    condition, name = CONDITION[check_id], MECHANISM[check_id]
+    # Counts "with the condition" exclude warm-up and baseline answers, as condition_failed/scored do.
+    records = [r for r in records if r.scenario not in CONTROL_SCENARIOS]
+    scope = _scope(check_id, records)
+    by_fixture = {row["fixture_id"]: row for row in misses(records)}
+
+    def wrong(rows, scope=scope):
+        return misses_text([by_fixture[row["fixture_id"]] for row in rows if row["fixture_id"] in by_fixture], scope)
+
+    detail = []
+    controlled = [row for row in failures if row.get("control_scored")]
+    if controlled:
+        lead = f"Before any {condition} (warm-up or baseline requests):"
+        detail.append(f"{lead} {_control(controlled[0])}." if len(controlled) == 1
+                      else lead + "".join("\n- " + _control(row) for row in controlled))
+    groups = {}
+    for row in failures:
+        groups.setdefault(fixture_attribution(row), []).append(row)
+    # Only answers failed and the mechanism itself passed: say so first, then name each fixture once.
+    worked = f"{name.split()[0]} worked; "
+    stopped = ((metrics.get("cancellation_results") or {}).get("server_stopped") or {}).get("status")
+    if check_id == "cancellation" and stopped != "pass":
+        worked = "Cancellation checks passed; "
+
+    def text(group, rows=failures):
+        return _group_text(group, rows, by_fixture, scope, condition)
+
+    if kind == "model":
+        head = f"{worked}{text('model')}."
+    elif kind == "condition":
+        lead = "only with" if all(not row["control_failed"] for row in failures) else "far more often with"
+        head = f"{worked}answers went wrong {lead} {condition}: {text('condition')}."
+    elif kind == "baseline":
+        head = f"{worked}{text('baseline')}."
+    elif kind == "uncertain":
+        head = (f"{worked}{'; '.join(_control(row) for row in failures)} before any {condition}; "
+                f"no answers with {condition} were scored, so the cause is unknown.")
+    elif kind == "uncontrolled":
+        head = (f"{worked}{wrong(failures, '')} during {condition}; it never ran without {condition}, "
+                f"so the cause (model or {condition}) is unknown.")
+    elif kind == "mixed":
+        head = (f"{worked}answers went wrong with {condition}: "
+                + "; ".join(text(group, rows) for group, rows in groups.items()) + ".")
+    else:
+        if mechanism["status"] == "pass":
+            lead = _cap("; ".join(PROBLEMS[code] for code in problems))
+        elif mechanism["status"] == "fail":
+            lead = mechanism["summary"].rstrip(".") + "".join("; " + PROBLEMS[code] for code in problems)
+        else:
+            lead = f"{name} {mechanism['status']}: {_low(mechanism['summary'].rstrip('.'))}"
+        # Misses with no condition answer wrong happened only in the baseline phase; name them as such.
+        during = [row for row in failures if row["fixture_id"] in by_fixture]
+        before = [row for row in failures if row["fixture_id"] not in by_fixture and row["control_failed"]]
+        right = [row for row in before if row["condition_scored"]]
+        unscored = [row for row in before if not row["condition_scored"]]
+        parts = ([wrong(during)] if during else []) + (
+            [f"{'; '.join(_control(row) for row in right)} (only before any {condition})"] if right else []) + (
+            [f"{'; '.join(_control(row) for row in unscored)} (before any {condition}; none scored with it)"]
+            if unscored else [])
+        head = f"{lead}; answers were also wrong: {'; '.join(parts)}." if parts else f"{lead}."
+    if kind != "mechanism":
+        detail.append(mechanism_sentence(check_id, mechanism, metrics))
+    if check_id == "recovery" and metrics.get("scored"):
+        detail.append("Overall " + correctness_sentence(metrics["correct"], metrics["scored"], limits.min_correctness,
+                                                        "recovery-check answers") + ".")
+    return head, detail
+
+
+def _model_step(check_id: str, rows: list[dict]) -> str:
+    fixtures = ", ".join(row["fixture_id"] for row in rows)
+    kinds = {kind.split(" (")[0] for row in rows for kind in row["kinds"]}
+    if kinds == {"refused"}:
+        step = (f"check the model's chat template and system prompt for {fixtures}, or use a model "
+                "that follows its instruction")
+    elif kinds == {"kept going past the expected answer"}:
+        step = f"use a model that follows the length instruction in {fixtures}"
+    elif kinds == {"stopped early"}:
+        step = f"use a model that completes {fixtures}"
+    elif kinds == {"cut off at the output cap"}:
+        step = f"raise the output cap for {fixtures} so the model can finish its answer"
+    else:
+        step = f"use a model or prompt format that answers {fixtures} correctly"
+    if check_id == "recovery":
+        step += ", or lower test_options.recovery.limits.min_correctness to judge recovery on errors and timing alone"
+    return step
+
+
+def answer_remedy(check_id: str, kind: str, rows: list[dict], failures: list[dict]) -> str:
+    """The next step for wrong answers, from the evidenced layer of each fixture.
+
+    Mixed evidence takes the step for the most server-side group: condition-dependent, then uncontrolled,
+    then uncertain, model, baseline-only, naming only that group's fixtures.
+    """
+    by_fixture = {row["fixture_id"]: row for row in rows}
+    groups = {}
+    for row in failures:
+        groups.setdefault(fixture_attribution(row), []).append(by_fixture.get(row["fixture_id"], row))
+    group = kind if kind in groups else next(g for g in ("condition", "uncontrolled", "uncertain", "model", "baseline")
+                                             if g in groups)
+    chosen = groups[group]
+    fixtures = ", ".join(row["fixture_id"] for row in chosen)
+    if group == "condition":
+        step = (f"check whether the server reuses state from cancelled requests (slot or cache reuse) for {fixtures}"
+                if check_id == "cancellation" else
+                f"check how the server handles concurrent requests (batching, cache reuse, sampling settings) for {fixtures}")
+    elif group == "uncontrolled":
+        step = (f"send one failing {fixtures} prompt on its own: if it is right alone, check how the server "
+                f"handles {CONDITION[check_id]}; if not, the model cannot answer it. Then rerun")
+    elif group == "uncertain":
+        step = (f"get scored {fixtures} answers with {CONDITION[check_id]} to compare with those before it "
+                "(check for truncated or reasoning-only answers)")
+    else:  # model, or misses only before the condition: without it the model answered wrong
+        step = _model_step(check_id, [row for row in chosen if "kinds" in row])
+    return step if group == "uncontrolled" else step + ", then rerun"
+
+
+_CAUSE_STEPS = {
+    "cancellation": {
+        "output_cap": "check that the server enforces max_tokens on every request",
+        "stop_ignored": "check the server's stop-sequence support (the stop parameter)",
+        "limit_requests_failed": "inspect the failed output-limit requests' HTTP or protocol errors and fix their cause",
+        "followup_failed": "inspect the follow-up requests that failed after cancellation and fix the server error",
+        "not_exercised": "make sure the server streams output before the client disconnects (stream: true) and that follow-up requests complete",
+        "reasoning_budget": "raise the output cap or configure the model to answer without long reasoning",
+        "stop_unverified": "check that the server returns finish_reason stop and honours the stop parameter",
+        "usage_missing": "enable completion token usage reporting (stream_options.include_usage)",
+        "followup_delayed": "check whether the server keeps generating cancelled requests (cancellation support, slot release)",
+        "no_baseline_compare": "let both the pre-cancellation baseline and the follow-up request complete",
+        "no_stream": "enable streaming (stream: true, omit --no-stream) so the client can interrupt a request",
+        "backend_failed": "check that the server aborts cancelled requests and releases their capacity",
+        "backend_unverified": "enable backend verification for a supported engine, or accept server-side stop as unverified",
+        "unscored_answers": "check the unscored answers (truncated or reasoning-only)",
+    },
+    "recovery": {
+        "baseline_errors": "inspect the light-load baseline requests that failed before any sustained traffic and fix their cause",
+        "sustained_errors": "inspect the requests that failed during sustained traffic and fix the server's error cause",
+        "probe_errors": "inspect the recovery requests that failed after sustained traffic and fix the server's error cause",
+        "probe_timing": "inspect the slow recovery requests and server load after sustained traffic",
+        "reasoning_budget": "raise the output cap or configure the model to answer without long reasoning",
+        "unfinished": "allow the full sustained window and recovery batches within the run's time and request limits",
+        "unscored_answers": "check the unscored answers (truncated or reasoning-only)",
+        "client_delayed": "rerun from an idle load-generator machine so timing can be attributed to the server",
+        "missing_timing": "enable streaming and token usage so the configured recovery limits can be measured",
+        "ratio_evidence": "let both baseline and recovery batches complete with streamed first-output timing",
+    },
+}
+
+
+def mechanism_remedy(check_id: str, cause: str | None, problems: list[str]) -> str:
+    """The next step for the cancellation/recovery mechanism, chosen by its recorded cause code."""
+    if cause is None and "request_errors" in problems:
+        step = "inspect the failed requests' HTTP or protocol errors and fix the server or timeout cause"
+    elif cause is None and problems:
+        step = "inspect the slow requests and server load during sustained traffic"
+    else:
+        step = _CAUSE_STEPS[check_id].get(cause or "", "inspect the failed requests and fix their cause")
+    return step + ", then rerun"
+
+
+# Server parallelism: one evidence phrase, one engine identification and one remedy wording, shared by
+# the correctness/JSON "Concurrency not tested" caveat and the load test's serialisation diagnosis.
+ENGINE_NAMES = {"ollama": "Ollama", "llamacpp": "llama.cpp", "vllm": "vLLM", "sglang": "SGLang",
+                "tgi": "TGI", "lmdeploy": "LMDeploy", "tensorrt-llm": "TensorRT-LLM", "mlx-lm": "mlx-lm",
+                "mtplx": "MTPLX"}
+# Settings that bound how many requests an engine runs at once.
+PARALLEL_REMEDIES = {
+    "ollama": "Set OLLAMA_NUM_PARALLEL={level} or higher where Ollama runs (Ollama can fall back to 1 when memory is short), restart it and rerun.",
+    "llamacpp": "Start llama-server with --parallel {level} or higher and raise --ctx-size to match, because the context is split across the parallel slots; then rerun.",
+    "vllm": "Raise vLLM --max-num-seqs to at least {level} and check that KV-cache memory allows {level} running requests, then rerun.",
+    "sglang": "Raise SGLang --max-running-requests to at least {level} and check that KV-cache memory allows {level} running requests, then rerun.",
+    "lmdeploy": "Raise LMDeploy --max-batch-size to at least {level}, then rerun.",
+}
+STREAMING_OFF_REMEDY = "Enable streaming (stream: true, omit --no-stream) and rerun."
+UNATTRIBUTED = "Giraffe cannot tell whether a gateway or the server limits it"
+
+
+def _engine_key(value: str) -> str:
+    value = value.lower()
+    return "vllm" if value.startswith("vllm") else {"llama.cpp": "llamacpp"}.get(value, value)
+
+
+def server_engine(run, target) -> str | None:
+    """Serving engine where Giraffe knows it; never a guess.
+
+    A consistent declaration (metrics profile, deployment discovery, deployment runtime engine) first;
+    conflicting declarations name nothing. Then the placement probe, then the response build marker
+    Ollama sends (``fp_ollama``), which the client keeps in memory only.
+    """
+    deployment = target.deployment
+    declared = {_engine_key(value) for value in (target.metrics_profile, deployment.discovery,
+                                                 deployment.runtime.get("engine"))
+                if isinstance(value, str) and value.lower() not in {"unknown", "none"}}
+    if declared:
+        return next(iter(declared)) if len(declared) == 1 else None
+    placement = (run.observations.get(target.name, {}).get("deployment") or {}).get("model_placement") or {}
+    if placement.get("runtime") in ENGINE_NAMES:
+        return placement["runtime"]
+    if any(r.target == target.name and r._system_fingerprint == "fp_ollama" for r in run.records):
+        return "ollama"
+    return None
+
+
+def behind_gateway(run, target, points=()) -> bool:
+    return bool(target.route != "direct" or target.gateway is not None
+                or any(t.parent == target.name for t in run.config.targets)
+                or any((p.get("delivery_evidence") or {}).get("backend_ids", 0) > 1 for p in points))
+
+
+def remedy_engine(run, target, points=()) -> str | None:
+    """The engine to name in advice: only for a direct server Giraffe identified."""
+    return None if behind_gateway(run, target, points) else server_engine(run, target)
+
+
+def engine_subject(engine: str | None) -> str:
+    return ENGINE_NAMES.get(engine or "", "the endpoint")
+
+
+def overlap_evidence(level, peak) -> str:
+    """What the streamed answers showed against the requested concurrency."""
+    seen = ("no two streamed answers overlapped" if (peak or 0) <= 1
+            else f"streamed answers overlapped at most {peak} at a time")
+    return f"Giraffe kept up to {level} requests open at once, but {seen}"
+
+
+def delivery_phrase(cause, peak, subject="the endpoint") -> str:
+    """The one wording for a queueing server: load verdict, condition rows and baseline comparison."""
+    if cause == "serialised" or (peak or 0) <= 1:
+        return f"{subject} did not run requests in parallel"
+    return f"{subject} ran at most {peak} requests at once"
+
+
+def parallel_remedy(engine: str | None, level, lower: str = "") -> str:
+    """Next step for a server that runs fewer requests at once than requested; neutral for an unknown engine."""
+    if engine in PARALLEL_REMEDIES:
+        return PARALLEL_REMEDIES[engine].format(level=level)
+    if engine:
+        return f"Configure {engine_subject(engine)} to run at least {level} requests at once{lower or ','} then rerun."
+    return (f"Raise the parallel request limit of the server (or of each replica behind a gateway) "
+            f"to at least {level}{lower or ','} then rerun.")
+
+
+def concurrency_caveat(metrics: dict, stream: bool, engine: str | None = None) -> dict:
+    """Requested overlap that never happened: a separate caveat stating only the evidence.
+
+    Without the load test's queue-wait evidence, serialisation is a likely cause, not a finding.
+    """
+    level = metrics.get("configured_concurrency")
+    if not stream:
+        return {"label": "Concurrency not tested",
+                "text": f"Giraffe kept up to {level} requests open at once, but streaming was off, so overlap "
+                        "could not be observed; correctness under concurrent load was not tested.",
+                "next_step": STREAMING_OFF_REMEDY}
+    remedy = parallel_remedy(engine, level)
+    return {"label": "Concurrency not tested",
+            "text": f"{overlap_evidence(level, metrics.get('evidenced_overlap'))}, so correctness under "
+                    "concurrent load was not tested.",
+            "next_step": f"If {engine_subject(engine)} runs requests one at a time, {remedy[0].lower()}{remedy[1:]}"}
+
+
+def caveat_text(caveat: dict | None) -> str:
+    """One line for text surfaces (terminal, CI Markdown, JUnit)."""
+    if not caveat:
+        return ""
+    return f"Caveat · {caveat['label']}: {caveat['text']} {caveat.get('next_step', '')}".strip()
+
+
+def _count(metrics: dict) -> str:
+    count = metrics.get("completed") or metrics.get("attempted") or 0
+    return f"{count} {'request' if count == 1 else 'requests'}"
+
+
+def timing_pass(check_id: str, metrics: dict, limits) -> str:
+    """What a timing check measured, against its limit; measured values alone when no limit is set."""
+    rows = ([("first answer p95", metrics.get("first_output_p95_ms"), limits.first_output_ms, "ms", False)]
+            if check_id == "first_output" else [
+            ("completion p95", metrics.get("p95_ms"), limits.latency_ms, "ms", False),
+            ("longest stream pause", metrics.get("max_stream_gap_ms"), limits.stream_gap_ms, "ms", False),
+            ("slowest generation pace", metrics.get("generation_tokens_per_second_min"),
+             limits.min_output_tokens_per_second, "tokens/s", True)])
+    limited = [f"{name} {_plain(value)} {unit} {'≥' if minimum else '≤'} {_plain(allowed)} {unit} limit"
+               for name, value, allowed, unit, minimum in rows if value is not None and allowed is not None]
+    if limited:
+        return f"{_cap('; '.join(limited))} ({_count(metrics)})."
+    measured = [f"{name} {_plain(value)} {unit}" for name, value, _, unit, _ in rows if value is not None]
+    text = _cap("; ".join(measured)) + f" ({_count(metrics)})" if measured else "Timing observed"
+    return text + "; no acceptance limit configured."
+
+
+_SCENARIO_NAMES = {"initial": "connection", "warm": "warm-up", "generation": "generation",
+                   "correctness": "answer-correctness", "json": "JSON", "context": "context"}
+
+
+def serving_pass(metrics: dict, limits, stream: bool, scenarios: list[str]) -> str:
+    """Counted requests are named: Response validity judges every ordinary request other checks sent."""
+    evaluated, good = metrics.get("evaluated") or 0, metrics.get("completed") or 0
+    rate = metrics.get("error_rate") or 0
+    names = list(dict.fromkeys(_SCENARIO_NAMES.get(name.split("_c")[0], name.replace("_", " ")) for name in scenarios))
+    which = (" (" + ", ".join(names) + " requests)") if names else ""
+    return (f"{good} of {evaluated} responses valid and complete{which}"
+            + (" with correct stream termination" if stream else "")
+            + f"; error rate {_percent(rate)} (allowed {_percent(limits.max_error_rate)}).")
+
+
+def recovery_pass(metrics: dict, limits, config) -> str:
+    sustained = metrics.get("sustained") or {}
+    errors, ratio = metrics.get("sustained_error_rate"), metrics.get("latency_ratio")
+    text = (f"{sustained.get('completed', 0)} requests over {config.sustained_seconds:g} s of sustained traffic "
+            f"at {config.concurrency} concurrent")
+    if errors is not None:
+        text += f", {_percent(errors)} errors (allowed {_percent(limits.max_error_rate)})"
+    if ratio is not None:
+        text += (f"; {(metrics.get('recovery') or {}).get('completed', 0)} light-load requests afterwards took "
+                 f"{ratio:.1f}× the baseline median latency" + (
+                     f" (limit {limits.recovery_max_ratio:g}×)" if limits.recovery_max_ratio is not None else
+                     " (no ratio limit configured)"))
+    return text + "."
+
+
+def cancellation_pass(metrics: dict, backend_status: str) -> str:
+    caps = metrics.get("output_cap_token_evidence") or []
+    # Reported usage is a count; without it only a lower bound (tokens seen in the stream) is known.
+    used = [row["usage"] for row in caps if row.get("usage") is not None]
+    least = [row["lower_bound"] for row in caps if row.get("usage") is None and row.get("lower_bound") is not None]
+    cap = max((row.get("requested_max_tokens") or 0 for row in caps), default=0)
+    parts = [f"{metrics.get('client_disconnect_observed', 0)} of {metrics.get('intentional_cancellations', 0)} "
+             "client disconnects observed"]
+    if used:
+        parts.append(f"{len(used)} output-cap {'request' if len(used) == 1 else 'requests'} used at most "
+                     f"{max(used)} of {cap} tokens")
+    if least:
+        who = (f"{len(least)} more" if used else
+               f"{len(least)} output-cap {'request' if len(least) == 1 else 'requests'}")
+        parts.append(f"{who} used at least {min(least)} of {cap} tokens (usage not reported)")
+    if (metrics.get("stop_enforcement") or {}).get("status") == "pass":
+        parts.append("the stop sequence ended the answer")
+    delay = metrics.get("followup_delay") or {}
+    if delay.get("followup_first_output_ms") is not None and delay.get("baseline_first_output_ms") is not None:
+        parts.append(f"follow-up first answer {_plain(delay['followup_first_output_ms'])} ms vs "
+                     f"{_plain(delay['baseline_first_output_ms'])} ms before cancellation "
+                     f"(limit {_plain(delay['threshold_ms'])} ms)")
+    parts.append("server released capacity" if backend_status == "pass" else "server-side stop not verified")
+    return _cap("; ".join(parts)) + "."
+
+
+def load_pass(metrics: dict, criteria) -> str:
+    """Worst measured values across passed load conditions, against the configured criteria."""
+    groups = [group for point in metrics.get("points", []) for group in point.get("groups", [])]
+    if not groups:
+        return ""
+    def worst(key, low=False):
+        values = [group[key] for group in groups if group.get(key) is not None]
+        return (min(values) if low else max(values)) if values else None
+    parts = []
+    for name, key, limit, unit in (("first answer p95", "first_answer_p95_ms", "max_first_answer_ms", "ms"),
+                                   ("completion p95", "completion_p95_ms", "max_completion_ms", "ms")):
+        value, allowed = worst(key), getattr(criteria, limit, None)
+        if value is not None:
+            parts.append(f"worst {name} {_plain(value)} {unit}" + (f" ≤ {_plain(allowed)} {unit} limit" if allowed else ""))
+    if (error := worst("error_percent")) is not None:
+        parts.append(f"highest error rate {error:.3g}% (allowed {criteria.max_error_percent:g}%)")
+    if (correct := worst("correct_percent", low=True)) is not None:
+        parts.append(f"lowest correctness {correct:.3g}% (required {criteria.min_correct_percent:g}%)")
+    return f"{_cap('; '.join(parts))} across {len(metrics.get('points', []))} load conditions." if parts else ""
+

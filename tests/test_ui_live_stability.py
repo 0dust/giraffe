@@ -350,14 +350,14 @@ assert.equal($$('.request-mosaic .request-spot').length,2);
 assert.equal($('.request-mosaic [data-live-slot="1"]').dataset.state,'running');
 assert.equal($('.request-mosaic .request-spot.inconclusive'),null);
 const summary=renderRequestCounts({observations:{request_counts:requestCounts({sent:3,budget_counted:2,budget_exempt:1,saved_observations:1,budget_exempt_by_reason:{restart_readiness:1}})}});
-assert.match(summary,/Requests: 3 sent · 2 counted toward the limit · 1 exempt · 1 saved observation/);
+assert.match(summary,/Requests: 3 sent /);assert.match(summary,/<dt>2<\/dt><dd><span>counted toward Maximum requests/);
 assert.match(summary,/class="field-info"/);
-assert.match(summary,/connection preflight/);
+assert.match(summary,/exempt from the limit \(1 readiness probe after a restart\)/);
 assert.match(renderRequestCounts({observations:{}}),/Requests: not recorded for this report/);
 assert.equal(renderRequestCounts({observations:{request_counts:{available:false,complete:false,saved_observations:1}}}),'<p class="hint">Requests: counts unavailable for this recovered run · 1 saved observation</p>');
 assert.match(renderRequestCounts({observations:{request_counts:{available:false,complete:false,saved_observations:2}}}),/2 saved observations/);
 const recovered=renderRequestCounts({observations:{request_counts:requestCounts({sent:3,budget_counted:4,budget_counted_unsent:2,budget_exempt:1,saved_observations:1,complete:false})}});
-assert.match(recovered,/1 saved observation · 2 counted but not sent \(recovered; may be incomplete\)/);
+assert.match(recovered,/Requests: 3 sent \(recovered; may be incomplete\)/);assert.match(recovered,/<dt>2<\/dt><dd><span>counted but not sent/);
 assert.match(recovered,/including attempts that failed to connect/);
 assert.doesNotMatch(summary,/counted but not sent|recovered;/);
 """, dom=True)
@@ -407,7 +407,7 @@ const currentDetail={report:currentReport,summary:{request_counts:{available:tru
 assert.equal(bestKnownCounts(currentReport,currentDetail).budget_counted,4);
 assert.equal(countedRequests(currentReport,currentDetail),4);
 assert.match(renderGuidance(currentReport,currentDetail),/4 of 5 planned requests counted/);
-assert.match(renderRequestCounts(currentReport,currentDetail),/4 sent · 4 counted/);
+assert.match(renderRequestCounts(currentReport,currentDetail),/Requests: 4 sent [\s\S]*<dt>4<\/dt><dd><span>counted toward/);
 assert.equal(bestKnownCounts(currentReport,{...currentDetail,summary:{request_counts:saved}}).budget_counted,3);
 assert.equal(bestKnownCounts({observations:{request_counts:reportCounts}},currentDetail).budget_counted,2);
 state.detail={...currentDetail,id:'best-counts',state:'running',config:{targets:[],max_requests:5},live_requests:[{slot:0,status:'running'}]};

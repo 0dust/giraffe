@@ -1134,12 +1134,17 @@ def _load_not_delivered(point):
                               and point.get("load_qualified") is False)))
 
 
+def _server_limited_text(point):
+    # Same wording as the load verdict; a saved report cannot name the engine.
+    from .check_verdicts import delivery_phrase
+    return (f"{delivery_phrase(point.get('delivery_cause'), point.get('server_evidenced_concurrency'))} "
+            f"at {point['level']} requested concurrent requests")
+
+
 def _server_limited_load(point):
-    return bool(_load_not_delivered(point) and point.get("pattern") == "concurrent"
-                and point.get("level") and point.get("server_evidenced_concurrency") is not None
-                and point.get("client_mean_inflight") is not None
-                and point["client_mean_inflight"] >= .9 * point["level"]
-                and 0 < point["server_evidenced_concurrency"] < point["level"]
+    # Same evidence rule as the load verdict (load_test.delivery_cause).
+    from .load_test import SERVER_LIMITED
+    return bool(_load_not_delivered(point) and point.get("delivery_cause") in SERVER_LIMITED
                 and not point.get("concurrency_reason"))
 
 
@@ -1249,7 +1254,7 @@ def _compare_load_tests(
         return text
 
     def server_reason(point):
-        return f"streamed output evidenced peak overlap of {point['server_evidenced_concurrency']} against {point['level']} requested concurrent requests"
+        return _server_limited_text(point)
 
     current_points, old_points = points(current), points(old)
     for cohort in dict.fromkeys([*old_points, *current_points]):
@@ -2593,7 +2598,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                 point = load_points[label].get(records[0].load_point.get("point_id"), records[0].load_point)
                                 if _load_not_delivered(point):
                                     if _server_limited_load(point):
-                                        message = f"{label} streamed output evidenced peak overlap of {point['server_evidenced_concurrency']} against {point['level']} requested concurrent requests; requested load was not evidenced, so the timing populations differ."
+                                        message = f"{label}: {_server_limited_text(point)}; requested load was not evidenced, so the timing populations differ."
                                     else:
                                         detail = point.get("concurrency_reason") or point.get("reason") or "Client occupancy or stream concurrency evidence is insufficient."
                                         message = f"{label} requested concurrency was not delivered or evidenced; {detail} Server queueing is not established."
@@ -2795,14 +2800,16 @@ def _retained(report: RunReport) -> RunReport:
         result.checks = []
         for check in report.checks:
             summary = _without_answer_excerpts(check.summary)
+            # The detail layer carries the same Expected/received excerpts as a summary can.
+            detail = _without_answer_excerpts(check.detail) if check.detail else check.detail
             scenarios = check.metrics.get("scenarios", {})
             changed = {name: {**scenario, "summary": _without_answer_excerpts(scenario["summary"])}
                        for name, scenario in scenarios.items()
                        if _without_answer_excerpts(scenario["summary"]) != scenario["summary"]}
             metrics = ({**check.metrics, "scenarios": {**scenarios, **changed}}
                        if changed else check.metrics)
-            result.checks.append(check.model_copy(update={"summary": summary, "metrics": metrics})
-                                 if summary != check.summary or changed else check)
+            result.checks.append(check.model_copy(update={"summary": summary, "detail": detail, "metrics": metrics})
+                                 if summary != check.summary or detail != check.detail or changed else check)
     failed_evidence = {rid for check in result.checks if check.status in {"fail", "blocked", "inconclusive"}
                        for rid in check.evidence_ids}
     result.requests = []
@@ -3005,7 +3012,8 @@ def _storage_limited(report: RunReport, limit: int) -> None:
 
 
 def _without_answer_excerpts(text: str) -> str:
-    return re.sub(r' Expected: "(?:[^"\\]|\\.)*"; received: "(?:[^"\\]|\\.)*"\.', '', text)
+    from .fixtures import without_answer_excerpts
+    return without_answer_excerpts(text)
 
 
 def connection_summary(records: list[RequestRecord], url: str) -> str | None:
@@ -3499,6 +3507,45 @@ def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]
         reasons = [f"{format_number(count)} {labels[reason]}{'s' if count != 1 else ''}"
                    for reason, count in counts["budget_exempt_by_reason"].items() if count]
         lines.append("Exempt: " + ", ".join(reasons))
+    return lines
+
+
+def request_count_summary(report: RunReport) -> str:
+    """The one request number a reader needs, ``Requests: 1,561 sent`` (``renderRequestCounts`` in run-view.mjs).
+
+    The limit, exempt and saved-observation counts are in ``request_count_breakdown``."""
+    counts = known_request_counts(report.observations.get("request_counts"))
+    if counts is None:
+        return request_count_lines(report)[0]
+    return (f"Requests: {_format_number(counts['sent'])} sent"
+            + (" (recovered; may be incomplete)" if counts.get("complete") is False else ""))
+
+
+def request_count_breakdown(report: RunReport) -> list[str]:
+    """Each secondary request count with what it means; empty when counts were not recorded."""
+    counts = known_request_counts(report.observations.get("request_counts"))
+    if counts is None:
+        return []
+    labels = {states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT: "connection preflight",
+              states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS: "readiness probe after a restart"}
+    exempt = ", ".join(f"{_format_number(count)} {labels[reason]}"
+                       for reason, count in counts["budget_exempt_by_reason"].items() if count)
+    lines = [f"{_format_number(counts['budget_counted'])} counted toward Maximum requests: the requests the limit charges.",
+             f"{_format_number(counts['budget_exempt'])} exempt from the limit"
+             + (f" ({exempt})" if exempt else "") + ": setup requests the limit does not charge.",
+             f"{_format_number(counts['saved_observations'])} saved in report.json: the measurement requests you can inspect; "
+             "setup probes are not saved."]
+    if counts.get("budget_counted_unsent", 0):
+        lines.append(f"{_format_number(counts['budget_counted_unsent'])} counted but not sent: scheduled requests that "
+                     "used the limit without reaching the endpoint.")
+    targets = counts.get("targets") or {}
+    if len(targets) > 1:
+        # Several endpoints: each one's own counts (``targetCounts`` in run-view.mjs).
+        for name, item in targets.items():
+            unsent = (f" · {_format_number(item['budget_counted_unsent'])} counted but not sent"
+                      if item.get("budget_counted_unsent") else "")
+            lines.append(f"{_format_number(item['sent'])} sent to {name}: {_format_number(item['budget_counted'])} counted · "
+                         f"{_format_number(item['budget_exempt'])} exempt · {_format_number(item['saved_observations'])} saved{unsent}.")
     return lines
 
 

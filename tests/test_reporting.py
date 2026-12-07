@@ -1512,12 +1512,13 @@ def test_written_request_counts_are_explicit_and_match_cli_summaries(tmp_path, c
     expected = f"Requests: {count} sent · {count} counted toward the limit · 0 exempt · {count} saved observation"
     if count != 1:
         expected += "s"
-    assert expected in live and expected in replay
+    # Quiet output keeps every count for machines; the summary leads with the one number and explains the rest.
+    assert expected in live and f"      Requests: {count} sent\n" in replay
     assert f"{count} {'request' if count == 1 else 'requests'} sent" in live
     from giraffe.report_html import write_report_html
     from tests.test_report_export import rendered_text
     assert write_report_html(tmp_path).status == "written"
-    assert expected in rendered_text(tmp_path, checks=False)
+    assert f"Requests: {count} sent" in rendered_text(tmp_path, checks=False)
 
 
 def test_unavailable_recovered_counts_render_without_inventing_totals(tmp_path, capsys):
@@ -1583,3 +1584,15 @@ def test_comparison_scope_names_each_part_once_and_the_target_only_with_several_
     multi = comparison_summary(compared(["alpha", "beta"], "Warm-up"))
     assert {row["scope"] for row in multi["rows"]} <= {"alpha · Answer correctness · Warm-up", "beta · Answer correctness · Warm-up"}
     assert multi["rows"][0].get("other_scopes") == 1
+
+
+def test_retention_none_strips_answer_excerpts_from_the_detail_layer():
+    # Verdict evidence (CheckResult.detail) can carry the same Expected/received excerpt as a summary.
+    from giraffe.reporting import _retained
+
+    source = make_report()
+    source.manifest["config"]["retention"] = "none"
+    source.checks[0].detail = 'Cancellation itself worked. Answer differs from the fixture. Expected: "B"; received: "Mip".'
+    retained = _retained(source)
+    assert retained.checks[0].detail == "Cancellation itself worked. Answer differs from the fixture."
+    assert "Mip" in source.checks[0].detail
