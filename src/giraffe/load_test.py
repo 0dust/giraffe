@@ -2348,8 +2348,8 @@ def _cause_remedy(run, target, code, members, detail=None, points=()):
         "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
     ))
     if code == "correctness":
-        groups = [group for point in members for group in point.get("groups", [])
-                  if group.get("reason_code") == "correctness"]
+        own = [_fixture_counts([point]).get(f, {}) for point in members
+               for f in _correctness_kinds(point, points).get(detail, [])]
         evidence = _evidence(members, points, detail)
         fixtures = list(dict.fromkeys(f for f, *_ in evidence))
 
@@ -2362,9 +2362,9 @@ def _cause_remedy(run, target, code, members, detail=None, points=()):
             named, loaded_counts = counts(0), f" ({counts(1, len(evidence) > 1)})"
         else:
             named = ", ".join(fixtures[:3]) + (f" and {len(fixtures) - 3} more" if len(fixtures) > 3 else "")
-        refused = sum(group.get("refused", 0) for group in groups)
+        refused = sum(row.get("refused", 0) for row in own)
         if refused:
-            wrong = sum(group["scored"] - group["correct"] for group in groups)
+            wrong = sum(row.get("wrong", 0) for row in own)
             named += ("; " if named else "") + f"model refusals accounted for {refused} of {wrong} wrong answers"
         named = f" ({named})" if named else ""
 

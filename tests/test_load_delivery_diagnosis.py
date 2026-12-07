@@ -536,3 +536,19 @@ def test_correctness_scored_at_1_concurrent_that_failed_on_errors_is_checked():
     assert "not checked" not in summary + detail
     assert ("The model answered wrong at 1 concurrent (case-a, 4 of 4) and at a similar rate under load (20 of 20), "
             "so load is not the cause:\n- Short input / long output · 4 concurrent") in detail
+
+
+def test_refusals_count_only_in_the_cause_of_the_refusing_fixture():
+    # Reviewer repro: case-a refused, case-b was ordinarily wrong in the same 4-concurrent condition.
+    run, config, points, by_id = _clean_points()
+    _right(by_id["short_long_concurrent_c1"], "case-a", "case-b")
+    point = by_id["short_long_concurrent_c4"]
+    _wrong(point, "case-a", wrong=1, refused=1)
+    point["groups"][0]["fixtures"] += _rows("case-b", wrong=1)
+    point["groups"][0].update(scored=10, correct=8)
+    by_id["short_long_concurrent_c1"]["groups"][0]["fixtures"] = _rows("case-b")  # case-a unchecked there
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert ("The model answered wrong under load (case-a; model refusals accounted for 1 of 1 wrong answers); "
+            "it was not checked at 1 concurrent:") in detail
+    assert ("answers were right at 1 concurrent but wrong at 4 concurrent (case-b), so concurrent load may be "
+            "the cause. " + LOAD_REMEDY) in summary
