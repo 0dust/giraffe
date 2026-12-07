@@ -2269,7 +2269,18 @@ def _unloaded(point):
 
 def _load_label(point):
     """``4 concurrent`` or ``2 req/s``."""
-    return f"{point['level']} concurrent" if point.get("pattern") == "concurrent" else f"{point['rate']:g} req/s"
+    if point.get("pattern") == "concurrent" and point.get("level"):
+        return f"{point['level']} concurrent"
+    if isinstance(point.get("rate"), (int, float)) and point["rate"]:
+        return f"{point['rate']:g} req/s"
+    return point_traffic_label(point)
+
+
+def _missed_loaded(point, points, fixture, deciding):
+    """[(condition, counts)] for every loaded condition where the fixture missed, the deciding one first."""
+    missed = [(p, c) for p in _workload(point, points) if not _unloaded(p)
+              for c in [_fixture_counts([p]).get(fixture)] if c and c["wrong"]]
+    return sorted(missed, key=lambda pc: pc[0] is not deciding)
 
 
 def _fixture_counts(points):
@@ -2352,7 +2363,8 @@ def _correctness_cause(members, points, detail):
     refused = wrong = 0
     for fixture, point, base, loaded, counts in rows:
         same = _workload(point, points)
-        named = [p for p in same if (p is loaded or _unloaded(p) if loaded else
+        loads = [p for p, _ in _missed_loaded(point, points, fixture, loaded)] if loaded else []
+        named = [p for p in same if (p in loads or _unloaded(p) if loaded else
                                      _unloaded(p) if detail == "not_load" else not _unloaded(p))]
         row = _fixture_counts(named).get(fixture, {})
         refused, wrong = refused + row.get("refused", 0), wrong + row.get("wrong", 0)
@@ -2374,11 +2386,13 @@ def _correctness_cause(members, points, detail):
     parts = []
     for fixture, _, base, loaded, counts in rows:
         name = f" ({fixture})" if fixture is not None else ""
-        at = f"{counts['wrong']} of {counts['scored']} at {_load_label(loaded)}{name}"
+        at = " and ".join(f"{c['wrong']} of {c['scored']} at {_load_label(p)}"
+                          for p, c in _missed_loaded(point, points, fixture, loaded)) + name
         parts.append(f"answers were wrong in {base['wrong']} of {base['scored']} at 1 concurrent but {at}"
                      if base["wrong"] else f"answers were right at 1 concurrent ({base['scored']} of {base['scored']}) "
                      + ("and" if detail == "open" else "but") + f" wrong in {at}")
-    return "; ".join([*parts, refusal] if refusal else parts) + _CORRECTNESS_TAILS[detail], labels, refused
+    return ("; ".join(parts) + _CORRECTNESS_TAILS[detail] + (f"; {refusal}" if refusal else ""),
+            labels, refused)
 
 
 def _cause_remedy(run, target, code, members, detail=None, points=()):
@@ -2394,7 +2408,7 @@ def _cause_remedy(run, target, code, members, detail=None, points=()):
     if code == "correctness":
         cause, labels, refused = _correctness_cause(members, points, detail)
         remedy = {"overlapped": _LOAD_REMEDY, "queued": _SERIAL_REMEDY,
-                  "unknown": _COMPARE_REMEDY}.get(detail, remedy).format(labels)
+                  "unknown": _COMPARE_REMEDY, "open": _COMPARE_REMEDY}.get(detail, remedy).format(labels)
         if refused:
             remedy = (
                 "Rerun with response retention enabled to inspect the model's refusal messages."

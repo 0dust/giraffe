@@ -450,7 +450,7 @@ def test_scenario_a_live_ollama_few_misses_at_a_rate_leave_the_cause_open():
     assert summary.startswith(
         "2 of 12 load conditions did not pass (1 fail, 1 unfinished); leading cause (1 of 2): answers were right at "
         "1 concurrent (43 of 43) and wrong in 1 of 30 at 2 req/s (case-a), too few misses to tie them to load, so the "
-        "cause is open. " + REMEDY)
+        "cause is open. Compare a failing request at 2 req/s with the same prompt at 1 concurrent, then rerun.")
     assert "may be the cause" not in summary and "batching" not in summary + detail
 
 
@@ -627,6 +627,15 @@ def test_refusals_count_only_in_the_conditions_the_cause_names():
            server_evidenced_concurrency=4)
     _wrong(by_id["short_long_constant_r2"], "case-a", scored=20, wrong=1, refused=1)
     summary, _, _ = _summary(run, config, points)
-    assert ("answers were right at 1 concurrent (10 of 10) but wrong in 6 of 10 at 4 concurrent (case-a); model "
-            "refusals accounted for 2 of 6 wrong answers, so concurrent load may be the cause. ") in summary
+    # Every loaded condition with misses is named, deciding one first; refusals follow the tail.
+    assert ("answers were right at 1 concurrent (10 of 10) but wrong in 6 of 10 at 4 concurrent and 1 of 20 at "
+            "2 req/s (case-a), so concurrent load may be the cause; model refusals accounted for 3 of 7 wrong "
+            "answers. ") in summary
     assert "refusal messages" in summary and "batching" not in summary
+
+
+def test_load_label_handles_conditions_without_a_rate():
+    assert load_test._load_label({"pattern": "concurrent", "level": 4}) == "4 concurrent"
+    assert load_test._load_label({"pattern": "constant", "rate": 2}) == "2 req/s"
+    point = {"pattern": "bursts", "rate": None, "level": None}
+    assert load_test._load_label(point) == load_test.point_traffic_label(point)
