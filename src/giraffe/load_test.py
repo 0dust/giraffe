@@ -1377,8 +1377,11 @@ def measurements(run, target, settings, point, records, shape):
         scored=len(scored),
         correct=sum(r.score is True for r in scored),
         refused=sum(r.score is False and r.refused for r in scored),
-        wrong_fixtures=sorted({r.fixture_id for r in scored if r.score is False}),
-        scored_fixtures=sorted({r.fixture_id for r in scored}),
+        # Per-fixture scoring evidence, used to attribute wrong answers whatever the condition's status.
+        fixtures=[{"fixture": f, "scored": sum(r.fixture_id == f for r in scored),
+                   "wrong": sum(r.fixture_id == f and r.score is False for r in scored),
+                   "refused": sum(r.fixture_id == f and r.score is False and r.refused for r in scored)}
+                  for f in sorted({r.fixture_id for r in scored}, key=lambda f: (f is None, str(f)))],
         unscored=len(valid) - len(scored),
         correct_percent=sum(r.score is True for r in scored) / len(scored) * 100
         if scored
@@ -2255,44 +2258,83 @@ _SERIAL_REMEDY = ("Compare a failing request at {} with the same prompt at 1 con
                   "handles queued requests, then rerun.")
 
 
+def _workload(point, points):
+    return [p for p in points if (p.get("type"), p.get("workload")) == (point.get("type"), point.get("workload"))]
+
+
+def _unloaded(point):
+    return point.get("pattern") == "concurrent" and point.get("level") == 1
+
+
+def _fixture_counts(points):
+    """{fixture: {"scored", "wrong", "refused"}} summed over the given conditions' groups."""
+    counts = {}
+    for p in points:
+        for group in p.get("groups", []):
+            for row in group.get("fixtures", []):
+                total = counts.setdefault(row["fixture"], {"scored": 0, "wrong": 0, "refused": 0})
+                for key in total:
+                    total[key] += row.get(key, 0)
+    return counts
+
+
+def _clearly_more(unloaded, loaded):
+    """The loaded miss rate is at least double the 1-concurrent rate and at least 3 misses above it."""
+    rate = unloaded["wrong"] / unloaded["scored"]
+    return (loaded["scored"] > 0 and loaded["wrong"] / loaded["scored"] >= 2 * rate
+            and loaded["wrong"] >= rate * loaded["scored"] + 3)
+
+
+_COMPARE_REMEDY = "Compare a failing request at {} with the same prompt at 1 concurrent, then rerun."
+
+
 def _correctness_kinds(point, points):
     """How each of one condition's wrong fixtures relates to load: {kind: [fixture, ...]}.
 
     Each fixture is compared only with its own scored answers at 1 concurrent (the only unloaded
-    level) in the same workload: "unloaded" (wrong there), "unloaded_and_load" (wrong there and
-    under load), "load" (right there, wrong under load), "serial" (right there, wrong only where
-    the server ran requests one at a time), "unchecked" (never scored there). A condition without
-    recorded fixtures is one unnamed fixture (None) covering all its answers.
+    level) versus under load in the same workload, from every scored condition whatever its status:
+    "load" (no misses there, misses under load), "serial" (as load, but only where the server ran
+    requests one at a time), "unloaded" (misses there, none under load), "more" (misses there and a
+    clearly higher rate under load), "similar" (misses there and not clearly more under load),
+    "unchecked" (never scored there).
     """
-    same = [p for p in points if (p.get("type"), p.get("workload")) == (point.get("type"), point.get("workload"))]
-    unloaded = [p for p in same if p.get("pattern") == "concurrent" and p.get("level") == 1]
-
-    def fixtures(p, field):
-        return {f for g in p.get("groups", []) for f in g.get(field, [])}
-
-    def wrong(p, fixture):
-        return (p.get("status") == "fail" and _point_code(p) == "correctness"
-                and (fixture is None or fixture in fixtures(p, "wrong_fixtures")))
-
-    def right(p, fixture):
-        if fixture is not None:
-            return fixture in fixtures(p, "scored_fixtures") - fixtures(p, "wrong_fixtures")
-        scored = [g for g in p.get("groups", []) if "scored" in g]
-        return (not wrong(p, None) and sum(g["scored"] for g in scored) > 0
-                and all(g["scored"] == g.get("correct") for g in scored))
+    same = _workload(point, points)
+    unloaded = _fixture_counts([p for p in same if _unloaded(p)])
+    loaded_points = [p for p in same if not _unloaded(p)]
+    loaded = _fixture_counts(loaded_points)
+    empty = {"scored": 0, "wrong": 0, "refused": 0}
 
     def kind(fixture):
-        if any(wrong(p, fixture) for p in unloaded):
-            return "unloaded_and_load" if any(wrong(p, fixture) for p in same if p not in unloaded) else "unloaded"
-        if not any(right(p, fixture) for p in unloaded):
+        base, under = unloaded.get(fixture, empty), loaded.get(fixture, empty)
+        if not base["scored"]:
             return "unchecked"
-        loaded = [p for p in same if p not in unloaded and wrong(p, fixture)]
-        return "serial" if loaded and all(p.get("delivery_cause") == "serialised" for p in loaded) else "load"
+        if base["wrong"]:
+            return "unloaded" if not under["wrong"] else "more" if _clearly_more(base, under) else "similar"
+        missed = [p for p in loaded_points if _fixture_counts([p]).get(fixture, empty)["wrong"]]
+        return "serial" if missed and all(p.get("delivery_cause") == "serialised" for p in missed) else "load"
 
     kinds = {}
-    for fixture in sorted(fixtures(point, "wrong_fixtures")) or [None]:
-        kinds.setdefault(kind(fixture), []).append(fixture)
+    own = _fixture_counts([point])
+    for fixture in [f for f, c in own.items() if c["wrong"]] or [None]:
+        kinds.setdefault(kind(fixture) if own else "unchecked", []).append(fixture)
     return kinds
+
+
+def _evidence(members, points, detail):
+    """[(fixture, at-1-concurrent counts, loaded counts, loaded points with misses)] for one cause."""
+    rows, seen = [], set()
+    for point in members:
+        same = _workload(point, points)
+        unloaded = _fixture_counts([p for p in same if _unloaded(p)])
+        loaded = _fixture_counts([p for p in same if not _unloaded(p)])
+        for fixture in _correctness_kinds(point, points).get(detail, []):
+            key = (point.get("type"), point.get("workload"), fixture)
+            if fixture is None or key in seen:
+                continue
+            seen.add(key)
+            missed = [p for p in same if not _unloaded(p) and _fixture_counts([p]).get(fixture, {}).get("wrong")]
+            rows.append((fixture, unloaded.get(fixture), loaded.get(fixture), missed))
+    return rows
 
 
 def _cause_remedy(run, target, code, members, detail=None, points=()):
@@ -2308,14 +2350,24 @@ def _cause_remedy(run, target, code, members, detail=None, points=()):
     if code == "correctness":
         groups = [group for point in members for group in point.get("groups", [])
                   if group.get("reason_code") == "correctness"]
-        fixtures = list(dict.fromkeys(f for point in members for f in _correctness_kinds(point, points).get(detail, [])
-                                      if f is not None))
-        named = ", ".join(fixtures[:3]) + (f" and {len(fixtures) - 3} more" if len(fixtures) > 3 else "")
+        evidence = _evidence(members, points, detail)
+        fixtures = list(dict.fromkeys(f for f, *_ in evidence))
+
+        def counts(index, names=True):
+            return "; ".join((f"{f}, " if names and f is not None else "") + f"{row[index]['wrong']} of {row[index]['scored']}"
+                             for f, *row in evidence)
+
+        loaded_counts = ""
+        if detail in ("more", "similar") and len(evidence) <= 3:
+            named, loaded_counts = counts(0), f" ({counts(1, len(evidence) > 1)})"
+        else:
+            named = ", ".join(fixtures[:3]) + (f" and {len(fixtures) - 3} more" if len(fixtures) > 3 else "")
         refused = sum(group.get("refused", 0) for group in groups)
         if refused:
             wrong = sum(group["scored"] - group["correct"] for group in groups)
             named += ("; " if named else "") + f"model refusals accounted for {refused} of {wrong} wrong answers"
         named = f" ({named})" if named else ""
+
         if detail in ("load", "serial"):
             loaded = " and ".join(dict.fromkeys(_traffic_short(p) for p in members))
             cause = f"answers were right at 1 concurrent but wrong at {loaded}{named}"
@@ -2327,9 +2379,17 @@ def _cause_remedy(run, target, code, members, detail=None, points=()):
                 remedy = _SERIAL_REMEDY.format(loaded)
         elif detail == "unchecked":
             cause += f" under load{named}; it was not checked at 1 concurrent"
+        elif detail in ("more", "similar"):
+            if detail == "more":
+                missed = [p for *_, rows in evidence for p in rows]
+                loaded = " and ".join(dict.fromkeys(_traffic_short(p) for p in missed))
+                cause += f" at 1 concurrent{named} and more often at {loaded}{loaded_counts}, so load may add to the misses"
+                overlapped = all((p.get("server_evidenced_concurrency") or 0) > 1 for p in missed)
+                remedy = (_LOAD_REMEDY if overlapped else _COMPARE_REMEDY).format(loaded)
+            else:
+                cause += f" at 1 concurrent{named} and at a similar rate under load{loaded_counts}, so load is not the cause"
         else:
-            where = "at 1 concurrent and under load" if detail == "unloaded_and_load" else "at 1 concurrent"
-            cause += f" {where}{named}, so load is not the cause"
+            cause += f" at 1 concurrent{named}, so load is not the cause"
         if refused:
             remedy = (
                 "Rerun with response retention enabled to inspect the model's refusal messages."
