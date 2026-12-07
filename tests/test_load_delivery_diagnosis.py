@@ -379,8 +379,9 @@ LOAD_REMEDY = ("Compare a failing request at 4 concurrent with the same prompt a
                "server's batching and parallel-request settings and rerun.")
 
 
-def _right(point):
-    point.update(groups=[{"reason_code": "criteria_met", "refused": 0, "scored": 5, "correct": 5, "wrong_fixtures": []}])
+def _right(point, *fixtures):
+    point.update(groups=[{"reason_code": "criteria_met", "refused": 0, "scored": 5, "correct": 5, "wrong_fixtures": [],
+                          "scored_fixtures": list(fixtures)}])
 
 
 def _clean_points():
@@ -394,7 +395,7 @@ def test_correctness_run_a_attributes_each_workload_separately():
     run, config, points, by_id = _clean_points()
     _wrong(by_id["long_short_concurrent_c1"], "load.long_short.short_answer")
     _wrong(by_id["short_long_concurrent_c4"], "load.short_long.long_output")
-    _right(by_id["short_long_concurrent_c1"])
+    _right(by_id["short_long_concurrent_c1"], "load.short_long.long_output")
     summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert summary == ("2 of 12 load conditions fail; leading cause (1 of 2): answers were right at 1 concurrent but "
                        "wrong at 4 concurrent (load.short_long.long_output), so concurrent load may be the cause. "
@@ -426,7 +427,7 @@ def test_correctness_wrong_at_1_concurrent_and_under_load():
 def test_correctness_only_under_load_after_right_unloaded():
     run, config, points, by_id = _clean_points()
     _wrong(by_id["short_long_concurrent_c4"], "load.short_long.long_output")
-    _right(by_id["short_long_concurrent_c1"])
+    _right(by_id["short_long_concurrent_c1"], "load.short_long.long_output")
     summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert summary == ("1 of 12 load conditions fail: answers were right at 1 concurrent but wrong at 4 concurrent "
                        "(load.short_long.long_output), so concurrent load may be the cause. " + LOAD_REMEDY)
@@ -438,11 +439,37 @@ def test_correctness_under_serialised_load_is_not_blamed_on_load():
     _wrong(by_id["long_short_concurrent_c1"], "load.long_short.short_answer")
     _wrong(by_id["short_long_concurrent_c4"], "load.short_long.long_output")
     by_id["short_long_concurrent_c4"]["delivery_cause"] = "serialised"
-    _right(by_id["short_long_concurrent_c1"])
+    _right(by_id["short_long_concurrent_c1"], "load.short_long.long_output")
     summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert "may be the cause" not in summary + detail and "batching" not in summary + detail
     assert ("the model answered wrong (load.short_long.long_output) while the server ran requests one at a time, "
             "so load is not the cause") in (summary + detail).lower()
+
+
+def test_correctness_attributes_each_request_pack_case_separately():
+    # Reviewer repro: case-a wrong at 1 concurrent, case-b wrong only at 4 concurrent, same workload.
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c1"], "case-a")
+    by_id["short_long_concurrent_c1"]["groups"][0]["scored_fixtures"] = ["case-a"]
+    _wrong(by_id["short_long_concurrent_c4"], "case-b")
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert "at 1 concurrent and under load" not in summary + detail
+    assert ("The model answered wrong at 1 concurrent (case-a), so load is not the cause:\n"
+            "- Short input / long output · 1 concurrent") in detail
+    assert ("The model answered wrong under load (case-b); it was not checked at 1 concurrent:\n"
+            "- Short input / long output · 4 concurrent") in detail
+
+
+def test_correctness_mixed_classes_in_one_condition_are_listed_under_each():
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c1"], "case-a")
+    by_id["short_long_concurrent_c1"]["groups"][0]["scored_fixtures"] = ["case-a", "case-b"]
+    _wrong(by_id["short_long_concurrent_c4"], "case-a")
+    by_id["short_long_concurrent_c4"]["groups"][0]["wrong_fixtures"] = ["case-a", "case-b", "case-c"]
+    _, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    assert "The model answered wrong at 1 concurrent and under load (case-a), so load is not the cause:" in detail
+    assert "Answers were right at 1 concurrent but wrong at 4 concurrent (case-b), so concurrent load" in detail
+    assert "The model answered wrong under load (case-c); it was not checked at 1 concurrent:" in detail
 
 
 def test_correctness_at_1_req_per_second_is_not_unloaded():

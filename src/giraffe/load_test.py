@@ -1378,6 +1378,7 @@ def measurements(run, target, settings, point, records, shape):
         correct=sum(r.score is True for r in scored),
         refused=sum(r.score is False and r.refused for r in scored),
         wrong_fixtures=sorted({r.fixture_id for r in scored if r.score is False}),
+        scored_fixtures=sorted({r.fixture_id for r in scored}),
         unscored=len(valid) - len(scored),
         correct_percent=sum(r.score is True for r in scored) / len(scored) * 100
         if scored
@@ -2252,33 +2253,47 @@ _LOAD_REMEDY = ("Compare a failing request at {} with the same prompt at 1 concu
                 "batching and parallel-request settings and rerun.")
 
 
-def _correctness_kind(point, points):
-    """How one workload's wrong answers relate to load, from that workload's own conditions.
+def _correctness_kinds(point, points):
+    """How each of one condition's wrong fixtures relates to load: {kind: [fixture, ...]}.
 
-    Only 1 concurrent counts as unloaded: "unloaded" (wrong there), "unloaded_and_load" (wrong there
-    and under load), "load" (right there, wrong under load), "serial" (right there, wrong only where
-    the server ran requests one at a time), "unchecked" (never scored there).
+    Each fixture is compared only with its own scored answers at 1 concurrent (the only unloaded
+    level) in the same workload: "unloaded" (wrong there), "unloaded_and_load" (wrong there and
+    under load), "load" (right there, wrong under load), "serial" (right there, wrong only where
+    the server ran requests one at a time), "unchecked" (never scored there). A condition without
+    recorded fixtures is one unnamed fixture (None) covering all its answers.
     """
     same = [p for p in points if (p.get("type"), p.get("workload")) == (point.get("type"), point.get("workload"))]
     unloaded = [p for p in same if p.get("pattern") == "concurrent" and p.get("level") == 1]
 
-    def wrong(p):
-        return p.get("status") == "fail" and _point_code(p) == "correctness"
+    def fixtures(p, field):
+        return {f for g in p.get("groups", []) for f in g.get(field, [])}
 
-    def right(p):
+    def wrong(p, fixture):
+        return (p.get("status") == "fail" and _point_code(p) == "correctness"
+                and (fixture is None or fixture in fixtures(p, "wrong_fixtures")))
+
+    def right(p, fixture):
+        if fixture is not None:
+            return fixture in fixtures(p, "scored_fixtures") - fixtures(p, "wrong_fixtures")
         scored = [g for g in p.get("groups", []) if "scored" in g]
-        return (not wrong(p) and sum(g["scored"] for g in scored) > 0
+        return (not wrong(p, None) and sum(g["scored"] for g in scored) > 0
                 and all(g["scored"] == g.get("correct") for g in scored))
 
-    if any(wrong(p) for p in unloaded):
-        return "unloaded_and_load" if any(wrong(p) for p in same if p not in unloaded) else "unloaded"
-    if not any(right(p) for p in unloaded):
-        return "unchecked"
-    loaded = [p for p in same if p not in unloaded and wrong(p)]
-    return "serial" if loaded and all(p.get("delivery_cause") == "serialised" for p in loaded) else "load"
+    def kind(fixture):
+        if any(wrong(p, fixture) for p in unloaded):
+            return "unloaded_and_load" if any(wrong(p, fixture) for p in same if p not in unloaded) else "unloaded"
+        if not any(right(p, fixture) for p in unloaded):
+            return "unchecked"
+        loaded = [p for p in same if p not in unloaded and wrong(p, fixture)]
+        return "serial" if loaded and all(p.get("delivery_cause") == "serialised" for p in loaded) else "load"
+
+    kinds = {}
+    for fixture in sorted(fixtures(point, "wrong_fixtures")) or [None]:
+        kinds.setdefault(kind(fixture), []).append(fixture)
+    return kinds
 
 
-def _cause_remedy(run, target, code, members, detail=None):
+def _cause_remedy(run, target, code, members, detail=None, points=()):
     if code == "internal_error":
         return next(p["execution_error"] for p in members if p.get("execution_error")), None
     if (run.reason == states.STOP_CANCELLED_BY_USER and code in _USER_STOP_CODES
@@ -2291,7 +2306,8 @@ def _cause_remedy(run, target, code, members, detail=None):
     if code == "correctness":
         groups = [group for point in members for group in point.get("groups", [])
                   if group.get("reason_code") == "correctness"]
-        fixtures = list(dict.fromkeys(f for group in groups for f in group.get("wrong_fixtures", [])))
+        fixtures = list(dict.fromkeys(f for point in members for f in _correctness_kinds(point, points).get(detail, [])
+                                      if f is not None))
         named = ", ".join(fixtures[:3]) + (f" and {len(fixtures) - 3} more" if len(fixtures) > 3 else "")
         refused = sum(group.get("refused", 0) for group in groups)
         if refused:
@@ -2347,8 +2363,9 @@ def _cause_groups(points):
         code = _point_code(point)
         key = ((code, point.get("delivery_cause")) if code == "load_not_delivered"
                else (code, point.get("execution_error")) if code == "internal_error"
-               else (code, _correctness_kind(point, points)) if code == "correctness" else (code, None))
-        groups.setdefault(key, []).append(point)
+               else (code, None))
+        for key in ([(code, kind) for kind in _correctness_kinds(point, points)] if code == "correctness" else [key]):
+            groups.setdefault(key, []).append(point)
         if code != "load_not_delivered" and point.get("delivery_cause") in SERVER_LIMITED:
             groups.setdefault(("load_not_delivered", point["delivery_cause"]), []).append(point)
     return groups
@@ -2387,7 +2404,7 @@ def _result_text(run, target, points, status, settings):
         if code == "load_not_delivered":
             cause, remedy = _delivery_cause_remedy(run, target, detail, members)
         else:
-            cause, remedy = _cause_remedy(run, target, code, members, detail)
+            cause, remedy = _cause_remedy(run, target, code, members, detail, points)
         groups.append({"code": code, "detail": detail, "members": members, "cause": cause, "remedy": remedy})
     if len(groups) == 1 and groups[0]["code"] == "internal_error":
         text = f"{head}: {groups[0]['cause']}"
