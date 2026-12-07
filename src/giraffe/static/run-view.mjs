@@ -2008,7 +2008,10 @@ function handleReportSelectionClick(event) {
   const check=event.target.closest('[data-check]');if(check){
     // Keep the user's place: the list keeps its scroll, the clicked check stays marked, and the page only moves enough to show its details.
     const list=$('.check-list'),listScroll=list?.scrollTop || 0;
-    viewState.selectedCheck=check.dataset.check;viewState.failingRequestsOnly=false;viewState.checkNavigatorOpen=false;env.patch($('#result-content'),renderChecks(source.detail.report||summaryReport(source.detail)));
+    // Clicking the open check again closes it; any other check opens instead.
+    const key=check.dataset.check,closing=viewState.selectedCheck===key;
+    viewState.selectedCheck=closing?null:key;viewState.failingRequestsOnly=false;viewState.checkNavigatorOpen=false;env.patch($('#result-content'),renderChecks(source.detail.report||summaryReport(source.detail)));
+    if(closing){const nextList=$('.check-list');if(nextList)nextList.scrollTop=listScroll;$$('[data-check]').find(node=>node.dataset.check===key)?.focus({preventScroll:true});return true;}
     const disclosure=$('.check-detail')?.closest('details');if(disclosure)disclosure.open=true;
     const nextList=$('.check-list');if(nextList)nextList.scrollTop=listScroll;
     const detail=$('.check-detail'),top=detail?.getBoundingClientRect?.().top;
