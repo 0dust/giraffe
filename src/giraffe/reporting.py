@@ -2737,6 +2737,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 and set(missing_checks) - {"gateway_access", "gateway_attribution"}):
             summary += (f" To conclude, collect at least {minimum} measured samples per metric in both the current and baseline runs,"
                         " using the same workload and settings; rerun longer if variation remains uncertain.")
+            capped = sum(check.metrics.get(key) or 0 for run in (report, baseline) for check in run.checks
+                         if check.target == name and check.id in missing_checks
+                         for key in ("capped_unscored", "capped_repeated_answer", "capped_reasoning"))
+            if capped:
+                summary += (f" {capped} {'reply was' if capped == 1 else 'replies were'} excluded because "
+                            f"{'it' if capped == 1 else 'they'} hit the output cap.")
         entry = {"target": name, "status": status, "summary": summary, "reasons": verdict_reasons,
                  "load_exclusions": load_exclusions,
                  "observed_outputs": observed_outputs,

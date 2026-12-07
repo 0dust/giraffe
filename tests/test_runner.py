@@ -3129,3 +3129,156 @@ def test_measure_only_load_keeps_detail_out_of_concise_stop_summary(monkeypatch)
         assert result.metrics["points"][0]["reason_code"] == "budget_limited"
 
     run_virtual(monkeypatch, scenario())
+
+
+def _capped_correctness(outputs):
+    from giraffe.fixtures import score_response
+    from giraffe.models import RequestSpec
+    from tests.test_timing import request
+
+    settings = config(checks=["correctness"], concurrency=1, limits=Limits(min_samples=5))
+    state = runner._Run(settings, None, None)
+    spec = RequestSpec(fixture_id="answer", scenario="correctness", check_ids=["correctness"],
+                       messages=[{"role": "user", "content": "Compute."}], scorer="exact", expected="42")
+    state.records = [score_response(spec, request(str(i), start=i * 1000).model_copy(update={
+        "target": "service", "scenario": "correctness", "check_ids": ["correctness"],
+        "output": output, "finish_reason": finish, "requested_max_tokens": settings.max_output_tokens}))
+        for i, (output, finish) in enumerate(outputs)]
+    return next(c for c in runner._checks(state, settings.targets[0]) if c.id == "correctness")
+
+
+def test_capped_loops_are_counted_and_cross_the_sample_minimum():
+    loop = ("Unrelated filler text. " * 10, "length")
+    check = _capped_correctness([("41", "stop")] * 4 + [loop] * 2)
+    assert check.status == "fail"
+    assert check.metrics["scored"] == 6 and check.metrics["capped_replies"] == 2
+    assert check.metrics["capped_repetition"] == 2 and "capped_unscored" not in check.metrics
+    assert "2 of 6 replies hit the output cap: 2 repeated text without an answer and were scored wrong." in check.summary
+    assert "6 of 6 replies were scored." in check.summary
+    assert "max_output_tokens" not in check.summary and "repetition_penalty" in check.summary
+
+
+def test_capped_partial_answer_keeps_raise_cap_remedy():
+    check = _capped_correctness([("42", "stop")] * 5 + [("4", "length")])
+    assert check.status == "inconclusive"
+    assert check.metrics["capped_unscored"] == 1 and "capped_repetition" not in check.metrics
+    assert "1 stopped partway through an answer and was not scored." in check.summary
+    assert "raise max_output_tokens" in check.summary
+
+
+def test_capped_loops_with_plain_wrong_answers_keep_wrong_answer_remedy():
+    check = _capped_correctness([("41", "stop")] * 4 + [("Unrelated filler text. " * 10, "length")] * 2)
+    assert "compare the expected and received answer" in check.summary
+    assert "for replies that repeated text, check the chat template, stop sequences and repetition_penalty" in check.summary
+
+
+def test_single_capped_reply_counts_agree_in_number():
+    check = _capped_correctness([("4", "length")])
+    assert "1 of 1 reply hit the output cap" in check.summary and "0 of 1 reply were scored." in check.summary
+
+
+LOOPING = " The box is gray." * 12
+
+
+def _patch_outputs(monkeypatch, change):
+    original = FakeClient.execute
+
+    async def execute(self, spec, *, first_output_event=None):
+        record = await original(self, spec, first_output_event=first_output_event)
+        update = change(spec)
+        return record.model_copy(update=update) if update else record
+
+    monkeypatch.setattr(FakeClient, "execute", execute)
+
+
+def test_request_pack_summary_keeps_capped_counts(monkeypatch, client):
+    _patch_outputs(monkeypatch, lambda spec: {"output": LOOPING, "finish_reason": "length"}
+                   if spec.fixture_id.startswith("pack:") else None)
+
+    async def scenario():
+        report = await runner.run_suite(_pack_config(checks=["correctness"], concurrency=1, max_requests=4))
+        result = check(report, "correctness")
+        assert "4 of 4 replies hit the output cap: 4 repeated text without an answer" in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_baseline_names_replies_excluded_at_the_output_cap(monkeypatch, client):
+    from giraffe.reporting import compare_baseline
+    state = {"on": False}
+    _patch_outputs(monkeypatch, lambda spec: None if not state["on"] or not spec.fixture_id.startswith("correctness.")
+                   else {"output": "wrong"} if "arithmetic" in spec.fixture_id
+                   else {"output": "The label you asked about is the one that", "finish_reason": "length"})
+
+    async def scenario():
+        settings = config(checks=["correctness"], samples=3, concurrency=1, limits=Limits(min_samples=3))
+        base = await runner.run_suite(settings)
+        state["on"] = True
+        result = next(c for c in compare_baseline(await runner.run_suite(settings), base).checks if c.id == "baseline")
+        assert result.status == "inconclusive"
+        assert "2 replies were excluded because they hit the output cap." in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_capped_replies_repeating_the_answer_point_to_stop_settings():
+    check = _capped_correctness([("42\n" * 60, "length")] * 6)
+    assert check.status == "inconclusive" and check.metrics["capped_repeated_answer"] == 6
+    assert "6 kept repeating the answer without stopping and were not scored." in check.summary
+    assert "stop sequences" in check.summary and "max_output_tokens" not in check.summary
+
+
+def test_capped_reasoning_keeps_raise_cap_remedy_with_repetition_hint():
+    check = _capped_correctness([("<think>Working it out.</think>", "length")] * 4
+                                + [("Unrelated filler text. " * 10, "length")] * 2)
+    assert check.metrics["capped_reasoning"] == 4 and check.metrics["capped_repetition"] == 2
+    assert "4 ran out of output while still reasoning and were not scored" in check.summary
+    assert "raise max_output_tokens" in check.summary and "repetition_penalty" in check.summary
+
+
+def test_passing_check_keeps_cap_facts_out_of_the_summary():
+    check = _capped_correctness([("42", "stop")] * 5 + [("42", "length")])
+    assert check.status == "pass" and check.metrics["capped_replies"] == 1
+    assert "output cap" not in check.summary and "repetition" not in check.summary
+
+
+def test_baseline_counts_cap_exclusions_per_missing_check(monkeypatch, client):
+    from giraffe.reporting import compare_baseline
+    state = {"on": False}
+    _patch_outputs(monkeypatch, lambda spec: None if not state["on"] or not spec.fixture_id.startswith("correctness.")
+                   else {"output": "wrong"} if "arithmetic" in spec.fixture_id
+                   else {"output": "The label you asked about is the one that", "finish_reason": "length"})
+
+    async def scenario():
+        settings = config(checks=["correctness"], samples=3, concurrency=1, limits=Limits(min_samples=3))
+        base = await runner.run_suite(settings)
+        state["on"] = True
+        current = await runner.run_suite(settings)
+
+        def baseline_text(now, before):
+            return next(c for c in compare_baseline(now, before).checks if c.id == "baseline").summary
+        assert "2 replies were excluded because they hit the output cap." in baseline_text(base, current)
+        moved = current.model_copy(deep=True)
+        answers = check(moved, "correctness")
+        answers.metrics.pop("capped_unscored")
+        moved.checks.append(answers.model_copy(update={"id": "context", "metrics": {"capped_unscored": 2}}))
+        assert "output cap" not in baseline_text(moved, base)
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_loaded_request_pack_loops_are_scored_like_control_loops(monkeypatch, client):
+    from giraffe.fixtures import REPEATED_AT_CAP
+    _patch_outputs(monkeypatch, lambda spec: {"output": LOOPING, "finish_reason": "length"}
+                   if spec.fixture_id.startswith("pack:") else None)
+
+    async def scenario():
+        report = await runner.run_suite(pack_config())
+        result = check(report, "correctness")
+        pack = [r for r in report.requests if r.fixture_id.startswith("pack:") and r.finish_reason == "length"]
+        assert {"load"} <= {i for r in pack for i in r.check_ids}
+        assert pack and {r.score_message for r in pack} == {REPEATED_AT_CAP}
+        assert "repeated text without an answer" in result.summary and "stopped partway" not in result.summary
+        assert "check the model's chat template" in result.summary and "raise max_output_tokens" not in result.summary
+
+    run_virtual(monkeypatch, scenario())

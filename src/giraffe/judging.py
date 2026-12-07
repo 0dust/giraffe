@@ -12,7 +12,7 @@ from typing import Callable
 from giraffe import clock
 from .caps import MAX_JUDGE_REASON_CHARS
 from giraffe.client import LLMClient
-from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER, final_answer
+from giraffe.fixtures import REASONING_WITHOUT_ANSWER, REPEATED_ANSWER_AT_CAP, TRUNCATED_ANSWER, capped_reply_kind, final_answer, loop_scored
 from giraffe.models import (
     JUDGE_PROMPT_VERSION, JudgeEndpoint, JudgeVote, RequestJudgement,
     RequestRecord, RequestSpec, RunConfig, Target,
@@ -112,6 +112,11 @@ async def judge_records(
         record.reasoning_stripped = record.reasoning_stripped or stripped
         reason = (REASONING_WITHOUT_ANSWER if stripped and not answer.strip() else
                   TRUNCATED_ANSWER if record.finish_reason == "length" else None)
+        if reason == TRUNCATED_ANSWER and loop_scored(record):
+            spec = by_id[record.fixture_id]
+            kind = capped_reply_kind(record.output, spec.expected, spec.expected_provided, "judge")
+            # A rubric reference is not literal text, so a judge loop is never provably wrong.
+            reason = REPEATED_ANSWER_AT_CAP if kind == "repeated_answer" else reason
         if reason:
             record.score, record.score_message = None, reason
             record.judgement = RequestJudgement(status="inconclusive", votes=[])
