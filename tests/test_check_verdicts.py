@@ -460,6 +460,17 @@ def test_context_recall_misses_split_format_from_wrong_value(output, kind):
     assert miss_kind(miss) == kind
 
 
+@pytest.mark.parametrize(("output", "kind"), [
+    ("CC17C4 or DEAFED", "wrong value"),
+    ("DEAFED", "wrong value"),
+    ("1. CC17C4", "format failure: right value with extra text"),
+    ("CC17C4 (from paragraph 3)", "format failure: right value with extra text"),
+])
+def test_context_recall_distinguishes_hex_labels_from_prose_numbers(output, kind):
+    miss = record("a", "context.long.beginning.v2", output, scenario="context", expected="CC17C4")
+    assert miss_kind(miss) == kind
+
+
 def test_context_recall_miss_text_and_non_context_kept_going():
     def ctx(name, output, score=False):
         return record(name, "context.long.end.v2", output, scenario="context", expected="123456", score=score)

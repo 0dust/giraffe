@@ -9,7 +9,7 @@ import pytest
 
 from giraffe import runner
 from giraffe.client import LLMClient
-from giraffe.fixtures import final_answer, score_response
+from giraffe.fixtures import _context_request, final_answer, score_response
 from giraffe.judging import _vote
 from giraffe.models import EvaluationEvidence, JudgeEndpoint, RequestRecord, RequestSpec, RunConfig, ToolExpectation
 from tests.test_tool_contract import call, evaluate_fixture, fixture as tool_fixture
@@ -403,3 +403,23 @@ def test_near_limit_recall_miss_names_format_failure_or_wrong_value():
     assert 'Expected: "K7P4"; received: "The box label is K7P4."' in result.summary
     assert result.summary.startswith("Near-limit recall missed the fact at position(s): long/12000 chars/beginning "
                               "(format failure: right value with extra text), long/12000 chars/middle (wrong value).")
+
+
+@pytest.mark.parametrize("minimum", [.8, 1.0], ids=["near-limit", "pooled"])
+def test_context_recall_does_not_describe_a_longer_label_as_continued_output(minimum):
+    run = context_run()
+    run.config.limits.min_correctness = minimum
+    spec = _context_request(run.config, "long", "beginning")
+    output = f"{spec.expected}0"
+    miss = score_response(spec, record(spec, output, input_tokens=3400, workload=spec.workload))
+    run.records = [context_record(p, chars=4000, tokens=1000) for p in ("beginning", "middle", "end")] * 4
+    run.records += [miss, *(context_record(p, chars=spec.input_chars) for p in ("middle", "end"))]
+
+    result = next(r for r in runner._checks(run, run.config.targets[0]) if r.id == "context")
+    assert miss.score is False and result.status == "fail"
+    assert "wrong value" in result.summary
+    report = f"{result.summary}\n{result.detail or ''}"
+    assert f'Expected: "{spec.expected}"' in report and f'"{output}"' in report
+    assert "Kept going past the expected answer" not in report
+    assert "Kept going past the expected answer" not in miss.score_message
+    assert miss.answer_diff is not None and not miss.answer_diff.summary
