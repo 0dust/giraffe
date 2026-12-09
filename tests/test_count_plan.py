@@ -1,5 +1,6 @@
 """Runtime budget and condition planning reads request counts without the duration estimator."""
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -82,6 +83,7 @@ def test_runner_does_not_run_estimator(monkeypatch, estimator_calls):
                    load_test=load_settings())
     budget = config(checks=["access", "serving", "correctness"], max_requests=3)
     arrivals = config(checks=["serving", "load"], max_requests=3, load_test=load_settings())
+    stopped_run = config()
     calls = estimator_calls()
 
     runner._Run(everything, None, None)
@@ -110,6 +112,22 @@ def test_runner_does_not_run_estimator(monkeypatch, estimator_calls):
     assert remediation["limit"] == "max_requests" and remediation["minimum"] > 3
     advised, unknown = _minimum_request_budget(SimpleNamespace(config=arrivals))
     assert unknown is None and advised > 0
+    assert calls == []
+
+    # The stopped-by-user summary reads the planned total.
+    async def stopped():
+        FakeClient.delay = .5
+        stop = asyncio.Event()
+        task = asyncio.create_task(runner.run_suite(stopped_run, stop_event=stop))
+        for _ in range(100):
+            if FakeClient.active:
+                break
+            await asyncio.sleep(.002)
+        stop.set()
+        return await task
+    report = run_virtual(monkeypatch, stopped())
+    assert next(check for check in report.checks if check.id == "serving").summary.startswith(
+        "Stopped by you after 1 of ")
     assert calls == []
 
 
@@ -167,7 +185,8 @@ def test_count_plan_matches_request_plan(name):
 
 
 def test_request_plan_still_runs_estimator_for_preview(estimator_calls):
-    configuration = config(checks=["access", "serving", "load"], load_test=load_settings())
+    # recovery nests recovery_later_reserves, which must not run a second estimator.
+    configuration = config(checks=["access", "serving", "recovery", "load"], load_test=load_settings())
     calls = estimator_calls()
     result = planning.request_plan(configuration)
     assert len(calls) == 1
