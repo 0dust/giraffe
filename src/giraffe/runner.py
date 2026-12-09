@@ -2761,7 +2761,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                         input_label = f"{chars} chars" if isinstance(chars, int) else chars
                         label = f"{size}/{input_label}/{position}"
                         if row["scored"] > row["correct"]:
-                            near_missed.append(label)
+                            kinds = dict.fromkeys(miss_kind(r) for r in samples if r.score is False)
+                            near_missed.append(f"{label} ({', '.join(kinds)})" if kinds else label)
                         if (not samples or row["scored"] < len(samples) or any(
                                 r.input_tokens is None or r.input_tokens < config.context_limit * .8 for r in samples)):
                             near_unverified.append(label)

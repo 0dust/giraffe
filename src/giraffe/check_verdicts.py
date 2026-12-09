@@ -6,6 +6,7 @@ here once.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 
 from .fixtures import final_answer, is_refusal
@@ -23,6 +24,20 @@ def _percent(value: float) -> str:
     return f"{value:.1%}".replace(".0%", "%")
 
 
+RECALL_FORMAT = "format failure: right value with extra text"
+RECALL_WRONG_VALUE = "wrong value"
+
+
+def _recall_kind(answer: str, expected: str) -> str | None:
+    """Context recall miss: the expected label among extra text, a different value, or neither (None)."""
+    tokens = re.findall(r"[^\W_]+", answer)
+    names = [token.casefold() == expected.casefold() for token in tokens]
+    candidates = [named for token, named in zip(tokens, names) if named or any(c.isdigit() for c in token)]
+    if any(names) and all(candidates):
+        return RECALL_FORMAT
+    return RECALL_WRONG_VALUE if candidates else None
+
+
 def miss_kind(record) -> str:
     """Why one scored answer was wrong, in a user's words (never a server fault)."""
     answer = final_answer(record.output or "")[0]
@@ -38,6 +53,11 @@ def miss_kind(record) -> str:
             return "wrong JSON values"
         return "schema violation" if "schema violation" in message.lower() else "invalid JSON"
     expected = evaluation.expected if evaluation is not None else None
+    if (record.fixture_id.startswith("context.") and record.scenario in {"context", "context_calibration"}
+            and evaluation is not None and evaluation.scorer == "exact" and isinstance(expected, str)):
+        kind = _recall_kind(answer, expected.strip())
+        if kind:
+            return kind
     if isinstance(expected, str) and normalized and record.finish_reason in {"stop", None}:
         expected = " ".join(expected.split())
         if len(normalized) < len(expected) and expected.startswith(normalized):
