@@ -12,6 +12,7 @@ import heapq
 import random
 from typing import Any
 
+from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe
 from giraffe.caps import MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
 from giraffe.fixtures import builtin_fixtures
 from giraffe.gateway_access import (configured_probe_count as configured_access_probe_count,
@@ -1330,16 +1331,14 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         add("json", count, f"{count} generated structured-answer requests.")
 
     if "cancellation" in selected:
-        options = config.effective_check("cancellation")
-        normal = sum(spec.cancel_after_ms is None and not spec.fixture_id.startswith("limits.stop_control")
-                     for spec in fixtures["limits"])
-        cancelled = sum(spec.cancel_after_ms is not None for spec in fixtures["limits"])
-        add("limits.stop_control", 1, "One full-output control for stop-sequence enforcement.")
-        count = max(options["samples"], normal) + cancelled + 2 * bool(cancelled) + options["samples"]
+        recipe = {step.scenario: step for step in cancellation_recipe(config.effective_check("cancellation"), fixtures["limits"])}
+        add("limits.stop_control", recipe["stop_control"].count, "One full-output control for stop-sequence enforcement.")
+        count = sum(step.count for step in recipe.values()
+                    if step.kind == "exact" and step.scenario != "stop_control")
         add("cancellation", count, "Output/stop controls, a pre-cancellation baseline, a client cancellation, a client deadline self-test and follow-up health requests.")
-        if options["backend_verification"] == "required":
+        if BACKEND_STEP in recipe:
             add("backend_cancellation", None,
-                f"Runtime and local evidence availability determine whether up to {3 * options['samples']} additional verification requests run.",
+                f"Runtime and local evidence availability determine whether up to {recipe[BACKEND_STEP].count} additional verification requests run.",
                 kind="bounded", title="Backend cancellation verification")
     if "recovery" in selected:
         options = config.effective_check("recovery")

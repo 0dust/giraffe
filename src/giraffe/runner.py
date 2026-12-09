@@ -2116,6 +2116,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 effective = _check_config(config, "cancellation")
                 options = config.effective_check("cancellation")
                 cancellation_fixtures = builtin_fixtures(effective)
+                from .cancellation_recipe import cancellation_recipe
+                planned = {step.scenario: step.count for step in cancellation_recipe(options, cancellation_fixtures["limits"])}
                 normal = [spec.model_copy(update={"scorer": "none", "options": deterministic_options(config, spec.options)})
                                  if spec.fixture_id.startswith("limits.stop.") else spec
                                  for spec in cancellation_fixtures["limits"] if spec.cancel_after_ms is None
@@ -2125,25 +2127,25 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                           for spec in cancellation_fixtures["limits"] if spec.cancel_after_ms is not None]
                 await run.group(target, client, [spec for spec in cancellation_fixtures["limits"]
                                 if spec.fixture_id.startswith("limits.stop_control")], "stop_control",
-                                count=1, checks=["cancellation"])
+                                count=planned["stop_control"], checks=["cancellation"])
                 await run.group(target, client, normal, "limits",
-                                count=max(effective.samples, len(normal)), checks=["cancellation"])
-                if cancel:
+                                count=planned["limits"], checks=["cancellation"])
+                if "cancellation_baseline" in planned:
                     # Same-fixture baseline: a follow-up queued behind leaked generation shows as delay.
                     await run.group(target, client, cancellation_fixtures["short"][:1], "cancellation_baseline",
-                                    count=1, checks=["cancellation"])
-                await run.group(target, client, cancel, "client_cancel", count=len(cancel),
+                                    count=planned["cancellation_baseline"], checks=["cancellation"])
+                await run.group(target, client, cancel, "client_cancel", count=planned.get("client_cancel", 0),
                                 checks=["cancellation"])
                 # Follow-ups go immediately after the disconnect, while leaked work would still run.
                 await run.group(target, client, cancellation_fixtures["short"], "cancellation_probe",
-                                count=effective.samples, checks=["cancellation"])
-                if cancel:
+                                count=planned["cancellation_probe"], checks=["cancellation"])
+                if "client_deadline" in planned:  # Only planned with a cancel fixture, so cancel[0] exists.
                     deadline_spec = _spec(cancel[0].model_copy(update={"cancel_after_ms": None, "cancel_after_chunks": None}),
                                           "client_deadline", ["cancellation"])
                     probe_timeout = min(options["deadline_probe_ms"] / 1000, effective.request_timeout_seconds)
                     run.observations[target.name]["deadline_probe_ms"] = probe_timeout * 1000
                     await run.request(target, client, deadline_spec, timeout_override=probe_timeout)
-                if options["backend_verification"] == "required":
+                if "backend_cancellation" in planned:
                     from giraffe.backend_cancellation import exercise
                     await exercise(run, target, client, cancellation_fixtures)
             run.finish_checks(target.name, {"cancellation"})
