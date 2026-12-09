@@ -148,16 +148,39 @@ def test_backend_stage_follows_the_recipe(monkeypatch, backend):
         assert f"up to {recipe[-1].count} additional verification requests" in rows[BACKEND_STEP]["summary"]
     else:
         assert BACKEND_STEP not in rows
-    assert not any(scenario.startswith("backend_") for scenario, _, _ in cancellation_conditions(configuration))
     assert ("backend_cancellation" in report.observations["targets"]["fixture"]) == (backend == "required")
 
 
-@pytest.mark.parametrize("options", [{}, {"samples": 1}, {"samples": 4, "backend_verification": "required"}])
-def test_estimator_cancellation_components_sum_to_recipe(options):
+def test_backend_stage_has_no_planned_condition():
+    def condition_ids(backend):
+        configuration = RunConfig(targets=[Target(name="local", model="test", url="http://localhost:11434/v1")],
+                                  checks=["cancellation"],
+                                  test_options={"cancellation": {"samples": 4, "backend_verification": backend}})
+        return [entry["condition"]["id"] for entry in planned_conditions(configuration)]
+
+    required = condition_ids("required")
+    assert not any(identifier.startswith("backend_") for identifier in required)
+    assert required == condition_ids("off")
+
+
+@pytest.mark.parametrize("options", [{}, {"samples": 1}, {"samples": 4},
+                                     {"samples": 4, "backend_verification": "required"}])
+def test_estimator_cancellation_components_follow_the_recipe(options):
     configuration = RunConfig(targets=[Target(name="local", model="test", url="http://localhost:11434/v1")],
                               checks=["cancellation"], test_options={"cancellation": options})
     plan = planning.request_plan(configuration)
-    components = plan["time_components"] + plan["unknown_time_components"]
-    estimated = sum(component.get("requests", 0) for component in components
-                    if component["id"] in {"cancellation", "cancellation_intentional", "limits.stop_control"})
-    assert estimated == sum(step.count for step in recipe_for(configuration) if step.kind == "exact")
+    components = {(component["id"], component["title"]): component.get("requests", 0)
+                  for component in plan["time_components"] + plan["unknown_time_components"]
+                  if component["id"] in {"cancellation", "cancellation_intentional", "limits.stop_control",
+                                         BACKEND_STEP}}
+    steps = {step.scenario: step.count for step in recipe_for(configuration)}
+    expected = {
+        ("limits.stop_control", "Stop-sequence control"): steps["stop_control"],
+        ("cancellation", "Cancellation & timeouts"): steps["limits"],
+        ("cancellation", "Cancellation health probes"): steps["cancellation_probe"] + steps["cancellation_baseline"],
+        ("cancellation_intentional", "Cancellation and deadline self-tests"):
+            steps["client_cancel"] + steps["client_deadline"],
+    }
+    if BACKEND_STEP in steps:
+        expected[(BACKEND_STEP, "Backend cancellation verification")] = steps[BACKEND_STEP]
+    assert components == expected

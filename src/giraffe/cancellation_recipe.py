@@ -1,7 +1,9 @@
 """The requests the cancellation check sends to one target.
 
-Planned conditions, the request-plan rows and the cancellation executor read
-their counts, and whether a step runs at all, from this recipe.
+Planned conditions, the request-plan rows and the cancellation executor take
+each step's count, and whether the step runs, from this recipe. The executor
+still selects fixtures and sequences its steps itself; a test keeps that order
+equal to the recipe's.
 """
 
 from __future__ import annotations
@@ -25,9 +27,9 @@ def cancellation_recipe(options: Mapping[str, Any], limits_fixtures: Sequence[An
 
     ``options`` is ``config.effective_check("cancellation")`` and
     ``limits_fixtures`` is the caller's built-in ``limits`` fixture list. Every
-    step but the last is an executor scenario with an exact count per target.
-    The backend verification step is identified by its plan row id, not by an
-    executor scenario; its count is an upper bound for the whole stage, because
+    step except ``BACKEND_STEP`` is an executor scenario with an exact count per
+    target. ``BACKEND_STEP`` is present only when backend verification is
+    required and is identified by its plan row id, not by an executor scenario; its count is an upper bound for the whole stage, because
     ``backend_cancellation.py`` runs its own loop and decides at run time which
     requests it sends.
     """

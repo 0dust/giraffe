@@ -2116,7 +2116,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 effective = _check_config(config, "cancellation")
                 options = config.effective_check("cancellation")
                 cancellation_fixtures = builtin_fixtures(effective)
-                from .cancellation_recipe import cancellation_recipe
+                from .cancellation_recipe import BACKEND_STEP, cancellation_recipe
                 planned = {step.scenario: step.count for step in cancellation_recipe(options, cancellation_fixtures["limits"])}
                 normal = [spec.model_copy(update={"scorer": "none", "options": deterministic_options(config, spec.options)})
                                  if spec.fixture_id.startswith("limits.stop.") else spec
@@ -2145,7 +2145,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                     probe_timeout = min(options["deadline_probe_ms"] / 1000, effective.request_timeout_seconds)
                     run.observations[target.name]["deadline_probe_ms"] = probe_timeout * 1000
                     await run.request(target, client, deadline_spec, timeout_override=probe_timeout)
-                if "backend_cancellation" in planned:
+                if BACKEND_STEP in planned:
                     from giraffe.backend_cancellation import exercise
                     await exercise(run, target, client, cancellation_fixtures)
             run.finish_checks(target.name, {"cancellation"})
