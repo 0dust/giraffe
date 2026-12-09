@@ -286,7 +286,7 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
     from .gateway_access import eligible_probe_count
     from .load_test import scheduled_count, test_points
     from .logprob_workload import corpus_width, sample_count
-    from .planning import request_plan
+    from .planning import count_plan
     from .session_metrics import workload_plan
     from .tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
@@ -313,7 +313,7 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
     # The request preview already accounts for shared initial work and finite
     # core batches; only rows that actually have a meaningful executor scenario
     # are cells (never check aliases that merely reuse another request).
-    plan = request_plan(config)
+    plan = count_plan(config)
     plan_rows = {row["id"]: row for row in plan["rows"]}
     # Preview/catalogue order differs from dispatch order. Match _target first,
     # then workloads.execute; ordering changes metadata only, never execution.
