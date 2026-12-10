@@ -231,8 +231,9 @@ def summarize(settings, observation, records, why=None, stop=(), stopped_by="non
             summary["reasons"].append(reason)
             labels.extend(label)
         if status == "fail":
-            # reasoning_budget_exhausted is registered for inconclusive only: the fail code labels this sentence.
+            # A fail excludes only the budget sentence; its label follows the leading one, in sentence order.
             summary["reasons"].extend(excluded_reasons)
+            labels.extend(excluded_why)
         return summary
 
     if settings is None:

@@ -549,6 +549,10 @@ async def test_run_deadline_during_attribution_preflight_preserves_configured_pr
     assert check.metrics["planned_requests"] == 2 and check.metrics["observed_requests"] == 0
     assert check.metrics["collection_attempts"] == 0 and len(reads) == 1
     assert "reader preflight" in check.finding_summary
+    # The deadline sentence replaces the generic preflight-stop sentence; so does its label.
+    assert_reasons(check, "time_limited",
+                   sentence="The run deadline interrupted the gateway spend-log reader preflight.")
+    assert_reason_codes(check, ["time_limited"])
     assert check.remediation == {"action": "set_limit", "limit": "max_duration", "minimum": 2}
     assert len(report.requests) == 1 and report.requests[0].identity is None
 
@@ -583,6 +587,10 @@ def test_stop_while_building_spend_reader_sends_no_get(monkeypatch, local_tokeni
         assert check.metrics["observed_requests"] == (0 if preflight else 2)
         assert check.metrics["collection_attempts"] == 0
         assert ("reader preflight" if preflight else "evidence collection") in check.finding_summary
+        assert_reasons(check, "run_stopped_by_user", sentence=(
+            "The user stopped the run during the gateway spend-log reader preflight." if preflight
+            else "Gateway evidence collection was interrupted."))
+        assert_reason_codes(check, ["run_stopped_by_user"])
         assert len(report.requests) == (1 if preflight else 2)
 
     run_virtual(monkeypatch, scenario())
@@ -736,6 +744,15 @@ def test_collection_discards_late_status_and_retains_prior_read(
         assert check.metrics.get("reason_code") == ("time_limited" if interruption == "duration" else None)
         assert report.abort_reason == {"settle": None, "duration": "maximum run duration reached",
                                        "user": "cancelled by user"}[interruption]
+        # Each final sentence replaces the earlier evidence-incomplete one; its own label must replace that label.
+        if interruption == "settle":
+            assert_reasons(check, "spend_log_collection_incomplete", attempts=2,
+                           sentence="The final spend-log read could not qualify within the run budget.")
+        elif interruption == "duration":
+            assert_reasons(check, "time_limited", sentence="did not leave the configured spend-log settle window")
+        else:
+            assert_reasons(check, "run_stopped_by_user", sentence="Gateway evidence collection was interrupted.")
+        assert len(check.reasons) == 1
 
     run_virtual(monkeypatch, scenario())
 
@@ -763,6 +780,12 @@ def test_collection_does_not_dispatch_next_page_after_deadline(monkeypatch, loca
         assert check.metrics["planned_requests"] == check.metrics["observed_requests"] == 2
         assert check.metrics["collection_complete"] is False and check.metrics["matched_requests"] == 0
         assert report.abort_reason == ("maximum run duration reached" if reason else None)
+        if reason is None:
+            assert_reasons(check, "spend_log_collection_incomplete", attempts=1,
+                           sentence="The final spend-log read could not qualify within the run budget.")
+        else:
+            assert_reasons(check, "time_limited", sentence="did not leave the configured spend-log settle window")
+        assert len(check.reasons) == 1
 
     run_virtual(monkeypatch, scenario())
 
@@ -2103,6 +2126,12 @@ def test_duration_limit_preserves_only_shared_work_completed_before_gateway_phas
                 record.request_hash for record in baseline.requests]
             assert all(check.status == "pass" for check in current.checks if check.id == "serving")
             assert next(check for check in current.checks if check.id == "gateway_attribution").metrics["reason_code"] == "time_limited"
+        # A target whose attribution phase the deadline never reached names the duration stop.
+        for check in current.checks:
+            if check.id == "gateway_attribution" and (expiry == "shared" or check.target == "second"):
+                assert_reasons(check, "gateway_not_exercised", sentence="Gateway attribution was not exercised.",
+                               stopped_by="duration")
+                assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": "duration"})])
 
         for report, previous in ((current, baseline), (baseline, current)):
             compared = compare_baseline(report, previous).baseline
@@ -2373,6 +2402,12 @@ def test_spend_reader_does_not_extend_shared_endpoint_watchdog(
         assert {event["target"] for event in events if event["event"] == "target_stopping"} == expected_aborts
         observed = {request.url.host for request in reads}
         assert observed == set(current.observations["targets"]) - expected_aborts
+        if active_outage and targets == 1:
+            check = next(check for check in current.checks if check.id == "gateway_attribution")
+            assert_reasons(check, "gateway_not_exercised", stopped_by="endpoints_unresponsive", planned=2,
+                           sentence="No identified requests were admitted within the run budget.")
+            assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": "endpoints_unresponsive",
+                                                                    "planned": 2})])
         if not active_outage:
             assert current.abort_reason is None
             assert all(check.status == "pass" for check in current.checks if check.id == "gateway_attribution")

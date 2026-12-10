@@ -1,5 +1,6 @@
 """PR 7: the gateway verdicts' reasons (access, policy, attribution), from real runs where one exists."""
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -20,6 +21,45 @@ OK = {"choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_re
 def _transport(monkeypatch, handler):
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+
+
+def _edit_replies(monkeypatch, edit):
+    """Wrap the fake gateway a test fixture installs: ``edit(request, reply)`` returns a replacement or None."""
+    original = httpx.MockTransport
+
+    class Edited(original):
+        def __init__(self, handler):
+            async def edited(request):
+                reply = handler(request)
+                if asyncio.iscoroutine(reply):
+                    reply = await reply
+                return edit(request, reply) or reply
+            super().__init__(edited)
+
+    monkeypatch.setattr(httpx, "MockTransport", Edited)
+
+
+def _nth_post(identity, nth, replace):
+    """An ``edit`` that replaces the ``nth`` reply the gateway sends to ``identity`` (counted from 1)."""
+    seen = []
+
+    def edit(request, reply):
+        if request.method == "POST" and request.headers.get("authorization") == f"Bearer {identity}-secret":
+            seen.append(reply)
+            if len(seen) == nth:
+                return replace(reply)
+        return None
+    return edit
+
+
+def _budget_exhausted(reply):
+    """The same reply, ended by Giraffe's output budget with reasoning and no answer."""
+    body = json.loads(reply.content)
+    body["choices"] = [{"message": {"role": "assistant", "content": "", "reasoning_content": "thinking"},
+                        "finish_reason": "length"}]
+    headers = {name: value for name, value in reply.headers.items()
+               if name.lower() not in {"content-length", "content-type"}}
+    return httpx.Response(200, headers=headers, json=body)
 
 
 def _access_handler(deny):
@@ -353,6 +393,81 @@ def test_policy_branch_leads_with_its_code(monkeypatch, mode, kwargs, code, para
     assert_reason_codes(check, [(code, params)])
 
 
+BUDGET_SENTENCE = "Some responses exhausted Giraffe's output budget before an answer; policy evidence is incomplete."
+PREPARATION_SENTENCE = "1 request(s) could not be prepared locally and were not sent"
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize(("mode", "kwargs", "code", "params", "sentence"), [
+    ("key_rpm", {"behavior": "overadmit"}, "policy_limit_exceeded", {"limit": "rpm_allowance", "admitted": 3, "allowance": 2},
+     "Admitted requests exceeded the declared RPM allowance in the isolated window."),
+    # One limited admission more than POLICY_CASES: the peer reply ended by the budget is no admission.
+    ("priority_rpm", {"behavior": "overadmit", "admitted_affected": 4}, "policy_limit_exceeded",
+     {"limit": "model_rpm", "admitted": 11, "allowance": 10},
+     "Total admitted requests exceeded the declared model RPM in the isolated window."),
+    ("key_rpm", {"behavior": "early"}, "rejected_before_allowance", {"prior_admissions": 1, "declared_rpm": 2},
+     "Attributed rejection occurred before the declared RPM allowance was served."),
+])
+def test_a_policy_fail_labels_its_budget_sentence_after_the_lead(monkeypatch, mode, kwargs, code, params, sentence):
+    """Row A17: a fail states [reason, budget?]; the first peer reply ends at Giraffe's output budget."""
+    _edit_replies(monkeypatch, _nth_post("peer", 1, _budget_exhausted))
+    check, run, _ = _policy(monkeypatch, mode, **kwargs)
+    assert any(record.error_code == "reasoning_budget_exhausted" for record in run.records)
+    assert check.status == "fail"
+    assert check.summary == f"{sentence} {BUDGET_SENTENCE}"
+    assert_reasons(check, code, sentence=sentence, **params)
+    assert_reason_codes(check, [(code, params), "reasoning_budget_exhausted"])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_both_excluded_policy_sentences_are_labelled_in_order(monkeypatch):
+    """A request that could not be prepared and a reply ended by the output budget each keep their label."""
+    _edit_replies(monkeypatch, _nth_post("peer", 1, _budget_exhausted))
+    build_request, built = httpx.AsyncClient.build_request, []
+
+    def unprepared_fourth(self, method, url, *args, **kwargs):
+        if method == "POST":
+            built.append(url)
+            if len(built) == 4:
+                raise ValueError("invalid request inputs")
+        return build_request(self, method, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "build_request", unprepared_fourth)
+    check, run, _ = _policy(monkeypatch)
+    assert sum(record.not_dispatched for record in run.records) == 1
+    assert check.status == "inconclusive"
+    assert check.summary.index(PREPARATION_SENTENCE) < check.summary.index(BUDGET_SENTENCE)
+    assert_reasons(check, "not_dispatched", sentence="1 request(s) could not be prepared locally and were not sent")
+    assert_reason_codes(check, ["not_dispatched", "reasoning_budget_exhausted",
+                                ("policy_timing_unavailable", {"records_outside_window": 1})])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_peer_rejection_names_the_rejected_peer_alias(monkeypatch):
+    """The gateway sends one 429 to the peer; later peer replies still show continued service."""
+    _edit_replies(monkeypatch, _nth_post("peer", 1, lambda reply: httpx.Response(
+        429, json={"error": {"type": "throttling_error", "code": "429", "message": "busy"}})))
+    check, run, _ = _policy(monkeypatch)
+    assert [record.http_status for record in run.records if record.identity == "peer"].count(429) == 1
+    assert_reasons(check, "peer_rejected",
+                   sentence="Peer rejections prevent establishing continued service within declared limits.",
+                   peers=["peer"])
+    assert_reason_codes(check, [("peer_rejected", {"peers": ["peer"]})])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_a_failed_first_limited_request_leaves_prior_admissions_uncertain(monkeypatch):
+    """The gateway answers the first limited request with a 500: it may still have been charged."""
+    _edit_replies(monkeypatch, _nth_post("limited", 1, lambda reply: httpx.Response(
+        500, json={"error": {"type": "internal_error"}})))
+    check, run, _ = _policy(monkeypatch)
+    assert [record.http_status for record in run.records if record.identity == "limited"][0] == 500
+    assert_reasons(check, "prior_admissions_uncertain",
+                   sentence="Prior requests with unknown admission could have consumed the declared RPM allowance.",
+                   prior_admissions=1, uncertain_prior=1)
+    assert_reason_codes(check, [("prior_admissions_uncertain", {"prior_admissions": 1, "uncertain_prior": 1})])
+
+
 def test_unconfigured_policy_is_gateway_not_configured(monkeypatch):
     from tests.test_gateway_policy import configuration
     cfg = configuration()
@@ -402,34 +517,6 @@ def test_missing_policy_credential_is_carried_from_execute(monkeypatch):
     assert_reasons(check, "identity_credentials_unavailable",
                    sentence="Required policy identity credentials are unavailable.")
     assert_reason_codes(check, ["identity_credentials_unavailable"])
-
-
-def test_peer_rejection_names_the_rejected_peer_alias(monkeypatch):
-    """Hand-built: the stand-in gateway never rejects the peer, so one peer record is turned into a 429."""
-    from giraffe.gateway_policy import result
-    _, run, _ = _policy(monkeypatch)
-    peer = [record for record in run.records if record.identity == "peer"][-1]
-    peer.status, peer.http_status, peer.valid, peer.gateway_evidence = "failed", 429, False, None
-    check = result(run, run.config.targets[0])
-    assert_reasons(check, "peer_rejected",
-                   sentence="Peer rejections prevent establishing continued service within declared limits.",
-                   peers=["peer"])
-    assert_reason_codes(check, [("peer_rejected", {"peers": ["peer"]})])
-
-
-@pytest.mark.parametrize("stopped_by", ["none", "user"])
-def test_policy_without_traffic_is_not_exercised(monkeypatch, stopped_by):
-    """Hand-built: summarize over a real observation with no records (a run stopped before the probes)."""
-    from giraffe.gateway_policy import summarize
-    _, run, _ = _policy(monkeypatch)
-    why = []
-    summary = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], [], why,
-                        stopped_by=stopped_by)
-    from giraffe.models import CheckResult
-    check = CheckResult(id="gateway_policy", title="t", target="proxy", status=summary["status"],
-                        summary=" ".join(summary["reasons"]), reasons=why)
-    assert_reasons(check, "gateway_not_exercised", sentence="No policy traffic was dispatched.", stopped_by=stopped_by)
-    assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": stopped_by})])
 
 
 # --- gateway_attribution ----------------------------------------------------------------------------

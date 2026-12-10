@@ -331,6 +331,8 @@ async def test_same_resolved_key_cannot_exercise_two_identities(monkeypatch, bob
     assert not requests and not reads and not run.records
     assert check.status == "inconclusive" and check.metrics["state"] == "unverified"
     assert "distinct" in check.summary
+    assert_reasons(check, "credentials_not_distinct", sentence="Selected aliases must resolve to distinct LiteLLM keys.")
+    assert_reason_codes(check, ["credentials_not_distinct"])
     assert "secret-ALICE" not in check.model_dump_json()
 
 
@@ -528,7 +530,11 @@ async def test_missing_observer_reference_sends_no_requests(monkeypatch):
     monkeypatch.delenv("OBSERVER", raising=False)
     run = _Run(cfg, None, None)
     await execute(run, cfg.targets[0], None)
-    assert not run.records and result(run, cfg.targets[0]).metrics["state"] == "unavailable"
+    check = result(run, cfg.targets[0])
+    assert not run.records and check.metrics["state"] == "unavailable"
+    assert_reasons(check, "identity_credentials_unavailable",
+                   sentence="Gateway reader or selected identity credentials are unavailable.")
+    assert_reason_codes(check, ["identity_credentials_unavailable"])
 
 
 def test_conflicting_repeated_row_and_anonymous_attribution_are_unverified():

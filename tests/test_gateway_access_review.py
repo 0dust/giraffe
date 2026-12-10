@@ -13,7 +13,7 @@ from giraffe.reporting import compare_baseline, reproduction_export, write_repor
 from giraffe.runner import _Run, run_suite
 from tests.virtual_clock import run_virtual
 from tests.test_gateway_access import config
-from tests.reasons import assert_reasons
+from tests.reasons import assert_reason_codes, assert_reasons
 
 
 def test_cancelled_probe_retains_case_evidence_in_saved_reports(monkeypatch, tmp_path):
@@ -224,6 +224,9 @@ def test_slow_unsupported_gateway_access_waits_for_all_shared_targets(monkeypatc
         allowed, denied = access.metrics["gateway_access"]["cases"]
         assert access.status == "inconclusive" and allowed["http_status"] == 501 and allowed["observed"] == "unverified"
         assert denied["observed"] == "unverified" and "max_duration_seconds" in report.limits_reached
+        # The unsupported allow reply leads; the deny probe cut by the deadline follows.
+        assert_reason_codes(access, [("incomplete_or_unsupported_response",
+                                      {"request_id": allowed["request_id"], "http_status": 501}), "cancelled"])
         timeline = request_plan(cfg)["time_timeline"]
         assert [(item["target"], item["id"]) for item in timeline] == [
             ("proxy", "prefix"), ("second", "prefix"), ("proxy", "gateway_access"), ("second", "gateway_access")]
@@ -537,6 +540,13 @@ def test_access_probes_leave_shared_token_evidence_budget(monkeypatch, local_tok
             assert any(item["id"] == "performance_evidence_probe" for item in plan["time_timeline"])
         else:
             assert rows[1]["reason"] == ("identity_conflict" if availability == "conflicting_keys" else "identity_unavailable")
+        if availability == "unsupported_response":
+            assert_reason_codes(checks["gateway_access"], [
+                ("incomplete_or_unsupported_response", {"request_id": rows[0]["request_id"], "http_status": 501}),
+                "budget_limited"])
+        elif availability == "partial_env":
+            # The second case's own identity, not the first configured one.
+            assert_reason_codes(checks["gateway_access"], [("identity_credentials_unavailable", {"identity": "denied"})])
 
     run_virtual(monkeypatch, scenario())
 
@@ -690,6 +700,8 @@ def test_access_refusal_survives_report_round_trip(monkeypatch, tmp_path):
         assert [case["observed"] for case in cases] == ["allow", "allow"]
         assert [case["reason"] for case in cases] == ["assistant_refusal", "assistant_refusal"]
         assert [case["status"] for case in cases] == ["pass", "fail"]
+        assert_reasons(check, "access_policy_mismatch", sentence="Observed access differs from the declared policy.",
+                       failed_cases=["invalid"], evidence=["assistant_refusal"])
 
     run_virtual(monkeypatch, scenario())
 
@@ -1006,6 +1018,7 @@ def test_shared_deadline_classifies_only_eligible_access_cases(monkeypatch):
         cases = check.metrics["gateway_access"]["cases"]
         assert [(case["reason"], case["request_id"]) for case in cases] == [
             ("run_deadline", None), ("identity_unavailable", None)]
+        assert_reason_codes(check, ["time_limited", ("identity_credentials_unavailable", {"identity": "denied"})])
         condition = next(row for row in report.conditions if row["condition_id"] == "gateway_access")
         assert condition["status"] == "inconclusive"
         assert (condition["planned_kind"], condition["planned"], condition["started"], condition["not_started"]) == (
@@ -1181,6 +1194,9 @@ def test_reasoning_only_access_requires_metered_cap_exhaustion(monkeypatch, usag
         assert allowed_case["observed"] == "allow" and allowed_case["reason"] == "valid_completion"
         assert report.overall == check.status == denied_case["status"] == ("fail" if observed == "allow" else "inconclusive")
         assert denied_case["observed"] == observed
+        if observed == "allow":
+            assert_reasons(check, "access_policy_mismatch", sentence="Observed access differs from the declared policy.",
+                           failed_cases=["invalid"], evidence=["metered_reasoning_completion"])
         assert not record.valid and record.answer_chars == 0
         assert "deny-secret" not in report.model_dump_json()
 
