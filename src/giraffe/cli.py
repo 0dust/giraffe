@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .live_progress import LiveProgress
 
-from . import states
+from . import reason_codes as rc, states
 
 REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken", "rich")
 
@@ -1000,7 +1000,7 @@ def _main(argv: list[str] | None = None) -> int:
             if guard["errors"]:
                 message = guard["errors"][0]["msg"]
                 _say(f"giraffe: {message}")
-                _blocked_outputs(config, args, directory, message)
+                _blocked_outputs(config, args, directory, message, "open_file_limit")
                 if json_output:
                     emit("blocked", states.EXIT_CODE_BLOCKED, message=message, errors=guard["errors"])
                 return states.EXIT_CODE_BLOCKED
@@ -1012,7 +1012,7 @@ def _main(argv: list[str] | None = None) -> int:
             asyncio.run(ensure_tokenizers(config))
         except TokenizerUnavailable as error:
             _say(f"giraffe: {error}")
-            _blocked_outputs(config, args, directory, str(error))
+            _blocked_outputs(config, args, directory, str(error), "tokenizer_unavailable")
             if json_output:
                 emit("blocked", states.EXIT_CODE_BLOCKED, message=str(error))
             return states.EXIT_CODE_BLOCKED
@@ -1044,7 +1044,7 @@ def _main(argv: list[str] | None = None) -> int:
             if blocked:
                 target, message = blocked
                 _say(f"giraffe: preflight failed for {target}: {message}")
-                _blocked_outputs(config, args, directory, message)
+                _blocked_outputs(config, args, directory, message, "preflight_failed")
                 if json_output:
                     emit("blocked", states.EXIT_CODE_BLOCKED, target=target, message=message)
                 return states.EXIT_CODE_BLOCKED
@@ -1323,8 +1323,11 @@ def _main(argv: list[str] | None = None) -> int:
         return failure([{"loc": [], "message": str(error), "type": type(error).__name__}])
 
 
-def _blocked_outputs(config: RunConfig, args: argparse.Namespace, directory: Path, reason: str) -> None:
-    """Export CI evidence for a valid configuration blocked before suite traffic."""
+def _blocked_outputs(config: RunConfig, args: argparse.Namespace, directory: Path, reason: str, blocker: str) -> None:
+    """Export CI evidence for a valid configuration blocked before suite traffic.
+
+    ``blocker`` names the guard that blocked (``blocked_before_start.blocker``).
+    """
     if not (getattr(args, "junit", None) or getattr(args, "summary_md", None)):
         return
     from giraffe.models import CheckResult
@@ -1333,8 +1336,11 @@ def _blocked_outputs(config: RunConfig, args: argparse.Namespace, directory: Pat
                        abort_reason=reason, manifest={
                            "config": config.model_dump(mode="json"), "outcome_counting_version": states.OUTCOME_COUNTING_VERSION},
                        checks=[CheckResult(id=check, target=target.name, title=CHECK_NAMES[check],
-                                           status="blocked", summary=reason)
+                                           status="blocked", summary=reason,
+                                           reasons=[rc.reason("blocked_before_start", blocker=blocker)])
                                for target in config.targets for check in config.checks])
+    for check in report.checks:
+        rc.check_reasons(check, labelled=True)
     _ci_outputs(report, args, None, None, None)
 
 
