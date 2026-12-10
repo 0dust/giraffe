@@ -225,12 +225,12 @@ revise `started` and cancellation can still revise `cancelled`.
 
 | Value | Meaning | Terminal? | Load-test summary effect |
 | --- | --- | --- | --- |
-| `not_offered` | Initial entry or offer that never dispatched. | Initial and final | Counts in `not_offered` and `not_sent`; the point is `inconclusive`: a cut-short point reports its deadline or budget cause, otherwise `incomplete_delivery` |
+| `not_offered` | Initial entry or offer that never dispatched. | Initial and final | Counts in `not_offered` and `not_sent`; if no earlier fail, blocked, client-delay or cut-short reason applies, the point is `inconclusive` with `incomplete_delivery` |
 | `dispatching` | Slot acquired, coroutine not yet entered. | No | Counted as `not_offered` |
 | `started` | Dispatch coroutine entered; transport dispatch is not yet established. | Yes, revisable | Not counted from the ledger; `dispatched` comes from request records |
 | `cancelled` | Dispatch coroutine was cancelled. | Yes, revisable | Not counted from the ledger; the request record's cancellation provenance sets its outcome |
-| `dropped_local` | No immediate local slot. | Yes | Counts in `local_drops` and `not_sent`; the point is `inconclusive`, as for `not_offered` |
-| `dropped_late` | Scheduled arrival missed its lag tolerance. | Yes | Counts in `late_arrivals` and `not_sent`; the point is `inconclusive`, as for `not_offered` |
+| `dropped_local` | No immediate local slot. | Yes | Counts in `local_drops` and `not_sent`; same verdict rule as `not_offered` |
+| `dropped_late` | Scheduled arrival missed its lag tolerance. | Yes | Counts in `late_arrivals` and `not_sent`; same verdict rule as `not_offered` |
 
 Every traffic ledger write is guarded against `OFFER_TRANSITIONS`, including the
 idempotent `not_offered` write. Initialization fills the ledger with `not_offered`.
