@@ -312,6 +312,11 @@ class _Scenario:
         prompt = "\n".join(message.get("content") or "" for message in payload["messages"])
         applies = endpoint.fault_contains is None or endpoint.fault_contains in prompt
         mode = endpoint.mode if applies else "healthy"
+        if (endpoint.timings is not None and (window := endpoint.timings.get("context"))
+                and len(endpoint._prompt_tokens(prompt)) > window):
+            yield from self._json(400, {"error": {"code": 400, "type": "exceed_context_size_error",
+                                                  "message": "the request exceeds the available context size, try increasing it"}})
+            return
         if mode == "http_error":
             yield from self._json(503, {"error": {"message": "seeded unavailable response"}})
             return
@@ -423,7 +428,8 @@ class FakeEndpoint:
         timings: dict[str, Any] | None = None,
     ):
         # llama.cpp-style response timings: {"preamble": template tokens shared by every
-        # prompt, "ms_per_token": prompt cost, optional "build", "rate_skew", "metrics"}.
+        # prompt, "ms_per_token": prompt cost, optional "build", "rate_skew", "metrics", "chars_per_token",
+        # "context" (tokens; longer prompts get llama-server's context-size 400)}.
         self.timings = timings
         self._previous_tokens: list[str] = []
         self.prompt_tokens_total = 0
@@ -469,11 +475,15 @@ class FakeEndpoint:
     def _now(self) -> float:
         return time.monotonic()
 
+    def _prompt_tokens(self, prompt: str) -> list[str]:
+        width = self.timings.get("chars_per_token", 4)
+        return ["<tpl>"] * self.timings.get("preamble", 30) + [prompt[i:i + width] for i in range(0, len(prompt), width)]
+
     def _prefill_timings(self, prompt: str) -> dict[str, Any]:
         """Four characters per token after a fixed template preamble; reuse is the
         longest common token prefix with the previous prompt, as one llama.cpp slot."""
         settings = self.timings
-        tokens = ["<tpl>"] * settings.get("preamble", 30) + [prompt[i:i + 4] for i in range(0, len(prompt), 4)]
+        tokens = self._prompt_tokens(prompt)
         with self._lock:
             reused = 0
             for left, right in zip(tokens, self._previous_tokens):

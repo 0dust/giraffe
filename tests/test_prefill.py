@@ -1,0 +1,343 @@
+"""Prompt processing speed (#283): the engine's own prefill rate per prompt length."""
+
+import json
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from giraffe import states
+from giraffe.cli import load_report, main
+from giraffe.conditions import condition_for
+from giraffe.display_format import number
+from giraffe.models import PrefillEvidence, RequestRecord, RunConfig
+from giraffe.planning import request_plan
+from giraffe.prefill import classify
+from giraffe.reporting import compare_baseline, comparison_summary
+from giraffe.runner import run_suite
+from giraffe.summary_model import build_run_summary
+from giraffe.summary_text import extra_section
+from tests.fake_endpoint import FakeEndpoint
+from tests.sim_endpoint import SimEndpoint
+from tests.test_report_export import rendered_text
+from tests.test_ux_results import run_render_checks
+from tests.test_workloads import check, config
+from tests.virtual_clock import run_virtual
+
+pytestmark = pytest.mark.usefixtures("local_tokenizer")
+LLAMACPP = {"preamble": 30, "metrics": True}
+
+
+def runs(monkeypatch, *plans):
+    """Run each (endpoint timings, prefill settings, target fields, run fields) against its own server."""
+    async def scenario():
+        reports = []
+        for timings, settings, target, extra in plans:
+            with SimEndpoint(timings=timings) as endpoint:
+                values = config(endpoint, **{"checks": ["prefill"], **extra}, prefill=settings).model_dump(mode="json")
+                values["targets"][0].update(target)
+                reports.append(await run_suite(RunConfig.model_validate(values)))
+        return reports
+    return run_virtual(monkeypatch, scenario(), exporter=True)
+
+
+def plan(timings=LLAMACPP, settings=None, target=None, **extra):
+    return timings, {"input_tokens": [1024, 2048], "cold_repeats": 3, **(settings or {})}, target or {}, extra
+
+
+def lengths(report):
+    return {entry["requested_input_tokens"]: entry for entry in check(report, "prefill").metrics["prefill"]["lengths"]}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_llamacpp_timings_give_a_cold_and_cache_hit_rate_per_length(monkeypatch, stream):
+    # A 30-token chat template ahead of the changed first line is still a cold prompt.
+    report, = runs(monkeypatch, plan(stream=stream))
+    result = check(report, "prefill")
+    assert (result.status, result.required) == ("pass", False)
+    assert result.summary == "1,024 tokens: measured · 2,048 tokens: measured"
+    for length, entry in lengths(report).items():
+        cold, hit = entry["conditions"]["cold"], entry["conditions"]["cache_hit"]
+        assert entry["local_input_tokens"] == length
+        assert (cold["state"], cold["n"], cold["planned"], cold["excluded"]) == ("measured", 3, 3, {})
+        assert cold["median_tokens_per_second"] == pytest.approx(20000)
+        assert cold["cached_tokens_median"] == 31 and cold["input_tokens_median"] == length + 30
+        assert cold["processed_tokens_median"] == length - 1
+        assert (hit["state"], hit["n"], hit["processed_tokens_median"]) == ("measured", 1, 1)
+        assert entry["aggregate"]["state"] == "measured"
+        assert entry["aggregate"]["tokens_per_second"] == pytest.approx(20000)
+        assert entry["aggregate"]["token_delta"] == sum(
+            r.prefill.processed_tokens for r in report.requests if r.scenario == f"prefill_cold_{length}")
+    metrics = result.metrics["prefill"]
+    assert metrics["definition"]["id"] == "prefill-v1" and metrics["builds"] == ["b9999-fake"]
+    records = [r for r in report.requests if "prefill" in r.check_ids]
+    assert len(records) == 8 and {r.workload["prefill_definition"] for r in records} == {"prefill-v1"}
+    assert {r.requested_input_tokens for r in records} == {1024, 2048}
+    assert all(r.prefill.build == "b9999-fake" and r.prefill.cached_tokens is not None for r in records)
+    repeat = next(r for r in records if r.scenario == "prefill_cache_hit_1024")
+    assert repeat.workload["planned_cache"] == "repeat" and repeat.workload["prefill_condition"] == "cache_hit"
+    assert condition_for("prefill_cold_8192")["label"] == "Cold · 8,192 tokens"
+    assert condition_for("prefill_cache_hit_8192")["check"] == "prefill"
+
+
+def test_missing_engine_timing_is_unavailable_and_never_fails(monkeypatch):
+    report, = runs(monkeypatch, plan(timings=None))
+    result = check(report, "prefill")
+    assert result.status == "inconclusive"
+    assert result.summary == ("1,024 tokens: unavailable (no engine timing in 3 of 3) · "
+                              "2,048 tokens: unavailable (no engine timing in 3 of 3)")
+    assert report.overall != "fail" and not check(report, "prefill").required
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["median_tokens_per_second"] is None and cold["excluded"] == {"no_engine_timing": 3}
+    assert lengths(report)[1024]["aggregate"] is None
+
+
+def test_a_different_identified_engine_is_not_qualified(monkeypatch):
+    report, = runs(monkeypatch, plan(target={"metrics_profile": "ollama"}))
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["state"] == "unavailable" and cold["excluded"] == {"unqualified_engine": 3}
+    assert check(report, "prefill").metrics["prefill"]["engine"] == "ollama"
+
+
+def test_engine_count_far_from_the_requested_length_is_noted(monkeypatch):
+    # The engine's tokenizer splits this prompt into more tokens than the local one counted.
+    report, = runs(monkeypatch, plan(timings={**LLAMACPP, "chars_per_token": 2}, settings={"input_tokens": [1024]}))
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["state"] == "measured"
+    assert "The engine counted a median of 2,078 input tokens for a 1,024-token request." in cold["notes"]
+
+
+def test_context_rejection_stops_that_length_and_longer_ones(monkeypatch):
+    report, = runs(monkeypatch, plan(timings={**LLAMACPP, "context": 1500}, settings={"input_tokens": [1024, 2048, 4096]}))
+    entries = lengths(report)
+    assert entries[1024]["conditions"]["cold"]["state"] == "measured"
+    assert entries[2048]["conditions"]["cold"]["excluded"] == {"context_rejected": 1, "not_sent": 2}
+    assert entries[4096]["conditions"]["cold"]["excluded"] == {"not_sent": 3}
+    assert entries[4096]["conditions"]["cold"]["reason"] == "Not sent: a smaller prompt was rejected for context length."
+    rejected = [r for r in report.requests if r.workload.get("prefill_exclusion") == "context_rejected"]
+    assert len(rejected) == 1 and rejected[0].check_ids == ["prefill"]
+    assert check(report, "prefill").status == "inconclusive"
+    assert check(report, "serving").status == "skipped"
+
+
+def test_known_context_window_skips_a_length_before_sending(monkeypatch):
+    report, = runs(monkeypatch, plan(target={"deployment": {"serving": {"context_limit": 1500}}}))
+    entry = lengths(report)[2048]
+    assert entry["conditions"]["cold"]["excluded"] == {"window_exceeded": 3}
+    assert entry["conditions"]["cold"]["reason"] == (
+        "2,048 input tokens plus the 8-token output cap exceed the 1,500-token context window.")
+    assert not [r for r in report.requests if r.workload.get("prefill_length") == 2048]
+
+
+def record(planned="unique", *, processed=1000, cached=0, duration=50., reported=None, usage=None, **fields):
+    reported = processed / (duration / 1000) if reported is None else reported
+    values = {"status": "completed", "valid": True, "http_status": 200, **fields}
+    return RequestRecord(
+        id="r", target="local", fixture_id="prefill.1024.v1", scenario="prefill_cold_1024", check_ids=["prefill"],
+        started_at="2026-12-01T00:00:00Z", input_tokens=processed + cached if usage is None else usage,
+        workload={"planned_cache": planned},
+        prefill=PrefillEvidence(processed_tokens=processed, cached_tokens=cached, duration_ms=duration,
+                                reported_tokens_per_second=reported), **values)
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (record(cached=100, processed=900), ("cold", None)),
+    (record(cached=101, processed=899), (None, "partial_reuse")),
+    (record("repeat", cached=500, processed=500), ("cache_hit", None)),
+    (record("repeat", cached=499, processed=501), (None, "partial_reuse")),
+    (record(reported=20000 * 1.02), (None, "inconsistent_timing")),
+    (record(reported=20000 * 1.009), ("cold", None)),
+    (record(usage=1001), (None, "inconsistent_timing")),
+    (record().model_copy(update={"input_tokens": None}), (None, "inconsistent_timing")),
+    (record().model_copy(update={"prefill": PrefillEvidence(processed_tokens=1000)}), (None, "inconsistent_timing")),
+    (record().model_copy(update={"prefill": None}), (None, "no_engine_timing")),
+    (record(status="failed", http_status=500), (None, "failed")),
+    (record(status="failed", http_status=400, error="the request exceeds the available context size"), (None, "context_rejected")),
+])
+def test_prefill_v1_classification(value, expected):
+    assert classify(value, "llamacpp")[:2] == expected
+    assert classify(value, None)[:2] == expected
+
+
+def test_every_exclusion_has_reason_text():
+    from giraffe.prefill import EXCLUSION_TEXT
+
+    assert list(EXCLUSION_TEXT) == list(states.PREFILL_EXCLUSIONS)
+
+
+def test_classification_rejects_other_engines():
+    assert classify(record(), "vllm")[:2] == (None, "unqualified_engine")
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ({"prompt_n": 10, "cache_n": 2, "prompt_ms": 5, "prompt_per_second": 2000.0}, (10, 2, 5., 2000.)),
+    ({"prompt_n": "10", "cache_n": True, "prompt_ms": float("nan"), "prompt_per_second": -1}, None),
+    ({"prompt_n": 10}, (10, None, None, None)),
+])
+def test_client_reads_engine_timings_strictly(raw, expected):
+    from giraffe.client import _prefill_evidence
+
+    evidence = _prefill_evidence(raw, "b1")
+    fields = ("processed_tokens", "cached_tokens", "duration_ms", "reported_tokens_per_second")
+    assert (None if evidence is None else tuple(getattr(evidence, name) for name in fields)) == expected
+    record_json = record().model_copy(update={"prefill": None}).model_dump(mode="json")
+    assert "prefill" not in record_json
+
+
+@pytest.mark.parametrize(("settings", "message"), [
+    ({"input_tokens": [2048, 2048]}, "increasing order"),
+    ({"input_tokens": [512]}, "greater than or equal to 1024"),
+    ({"input_tokens": list(range(1024, 10240, 1024))}, "at most 8 items"),
+    ({"cold_repeats": 0}, "greater than or equal to 1"),
+    ({"input_tokens": [2048.0]}, "valid integer"),
+])
+def test_settings_are_validated(settings, message):
+    with pytest.raises(ValidationError, match=message):
+        RunConfig(targets=[{"name": "a", "url": "http://localhost:1/v1", "model": "m"}], checks=["prefill"],
+                  prefill=settings)
+
+
+def test_selecting_the_check_adds_defaults_and_plans_twelve_requests():
+    values = {"targets": [{"name": "a", "url": "http://localhost:1/v1", "model": "m",
+                           "deployment": {"serving": {"context_limit": 4096}}}]}
+    selected = RunConfig(**values, checks=["prefill"])
+    assert selected.prefill.model_dump() == {"input_tokens": [2048, 8192], "cold_repeats": 5, "max_tokens": 8}
+    assert RunConfig(**values, prefill={}).checks[-1] == "prefill"
+    preview = request_plan(selected)
+    assert [(row["id"], row["requests_per_target"]) for row in preview["rows"]] == [("prefill", 12)]
+    assert preview["warnings"] == [
+        "Prompt processing speed: 8,192-token prompts plus the 8-token output cap exceed the a server's "
+        "4,096-token context window. Giraffe will not send them."]
+    few = request_plan(RunConfig(**values, checks=["prefill"], prefill={"input_tokens": [2048], "cold_repeats": 2}))
+    assert few["warnings"] == ["Prompt processing speed: prefill.cold_repeats=2 is below min_samples=5; "
+                               "each median rests on fewer samples."]
+
+
+def rows(result):
+    return [(row["scenario_label"], row["metric"], row["status"])
+            for target in result.baseline["targets"] for row in target["comparisons"] if row["check"] == "prefill"]
+
+
+def test_slower_prompt_processing_is_a_baseline_regression(monkeypatch):
+    # Same Giraffe configuration; only the server's prompt speed changes (as with llama-server -ub).
+    baseline, slower, same = runs(monkeypatch, plan(), plan(timings={**LLAMACPP, "ms_per_token": .1}), plan())
+    result = compare_baseline(slower, baseline)
+    assert result.baseline["status"] == "fail"
+    assert ("Cold · 1,024 tokens", "prefill_tokens_per_second", "fail") in rows(result)
+    assert ("Cold · 2,048 tokens", "prefill_tokens_per_second", "fail") in rows(result)
+    assert not any(label.startswith("Cache hit") for label, _, _ in rows(result))
+    labels = {row["label"] for row in comparison_summary(result)["rows"]}
+    assert "Prefill rate · median" in labels or "Prefill rate" in labels
+    unchanged = compare_baseline(same, baseline)
+    assert unchanged.baseline["status"] == "pass"
+    assert ("Cold · 2,048 tokens", "prefill_tokens_per_second", "pass") in rows(unchanged)
+
+
+def test_changed_prefill_settings_are_not_comparable(monkeypatch):
+    baseline, changed, added, checks = runs(monkeypatch, plan(), plan(settings={"cold_repeats": 4}),
+                                            plan(settings={"input_tokens": [1024, 2048, 4096]}),
+                                            plan(checks=["first_output", "prefill"]))
+    for current, reasons in ((changed, {"Run setting prefill differs.", "Fixture pack identity differs."}),
+                             (added, {"Run setting prefill differs.", "Fixture pack identity differs."}),
+                             (checks, {"Run setting checks differs."})):
+        result = compare_baseline(current, baseline)
+        target = result.baseline["targets"][0]
+        assert result.baseline["status"] == "inconclusive"
+        assert reasons <= set(target["reasons"])
+        assert not rows(result)
+
+
+def test_all_inconclusive_prefill_rows_leave_the_comparison_inconclusive(monkeypatch):
+    baseline, current = runs(monkeypatch, plan(settings={"cold_repeats": 1}), plan(settings={"cold_repeats": 1}))
+    result = compare_baseline(current, baseline)
+    assert rows(result) and {status for _, _, status in rows(result)} == {"inconclusive"}
+    assert result.baseline["status"] == "inconclusive"
+
+
+def test_changed_classification_definition_makes_rate_rows_inconclusive(monkeypatch):
+    baseline, current = runs(monkeypatch, plan(), plan())
+    definition = check(baseline, "prefill").metrics["prefill"]["definition"]
+    definition["thresholds"] = {**definition["thresholds"], "cold_max_cached_fraction": .2}
+    result = compare_baseline(current, baseline)
+    target = result.baseline["targets"][0]
+    rate = next(row for row in target["comparisons"] if row["metric"] == "prefill_tokens_per_second")
+    assert rate["status"] == "inconclusive"
+    assert "measurement_definition_changed" in {warning["code"] for warning in rate["warnings"]}
+
+
+def terminal_lines(report):
+    summary = build_run_summary(report)
+    section = next(section for section in summary.sections if section.kind == "prefill")
+    return extra_section(summary, section)
+
+
+def test_terminal_rows_match_the_stored_measurements(monkeypatch):
+    measured, missing = runs(monkeypatch, plan(), plan(timings=None, settings={"input_tokens": [1024]}))
+    title, lines = terminal_lines(measured)
+    text = [line for _, line in lines]
+    assert title == "Prompt processing speed"
+    assert text[0] == ("Cold · 1,024 tokens: 20,000 tok/s median · 3 of 3 samples · input 1,054 tokens "
+                       "(new 1,023 / cached 31) · first answer 5.5 ms · llama.cpp response timings")
+    assert text[1].startswith("Cache hit · 1,024 tokens: 1 of 1 samples · input 1,054 tokens (new 1 / cached 1,053)")
+    assert "tok/s" not in text[1]
+    assert (1, "Engine rate on the repeat: 20,000 tok/s; prompt time 0.1 ms.") in lines
+    assert text[3] == ("Server-wide · 1,024 tokens: 20,000 tok/s · llama.cpp /metrics, includes other traffic; "
+                       "never compared")
+    assert text[-1] == "Definition prefill-v1 · engine not identified · version not reported · build b9999-fake"
+    _, lines = terminal_lines(missing)
+    assert lines[0] == (0, "Cold · 1,024 tokens: Unavailable · no engine timing in 3 of 3")
+
+
+@pytest.mark.realtime(reason="executes the run view in a Node subprocess")
+def test_run_view_renders_one_row_per_length_and_condition(monkeypatch):
+    measured, missing = runs(monkeypatch, plan(), plan(timings=None, settings={"input_tokens": [1024]}))
+    checks = json.dumps([check(report, "prefill").model_dump(mode="json") for report in (measured, missing)])
+    run_render_checks(r'''
+const [measured,missing]=%s;
+const html=renderCheck(measured,report([measured]));
+assert.match(html,/Prompt processing by length/);
+assert.equal((html.match(/<tr><td>1,024 tokens<\/td>/g)||[]).length,3);
+assert.match(html,/<td>Cold<\/td><td>20,000 tok\/s/);
+assert.match(html,/<td>Cache hit<\/td><td>—<button[^>]*aria-label="About Cache hit · 1,024 tokens"/);
+assert.match(html,/Engine rate on the repeat: 20,000 tok\/s/);
+assert.match(html,/<td>Server-wide<\/td><td>20,000 tok\/s/);
+assert.match(html,/3 of 3/);assert.match(html,/1,054/);assert.match(html,/1,023 \/ 31/);
+assert.match(html,/Lengths measured/);assert.doesNotMatch(html,/More measurements|Response time · p95/);
+assert.equal(keyMetric(measured),'2 / 2 lengths measured');
+const unavailable=renderCheck(missing,report([missing]));
+assert.match(unavailable,/<td>Cold<\/td><td>Unavailable<button/);
+assert.match(unavailable,/no engine timing in 3 of 3/);
+assert.equal(phaseName('prefill_cold_8192'),'Cold · 8,192 tokens');
+const row={check:'prefill',metric:'prefill_tokens_per_second',scenario:'prefill_cold_2048',scenario_label:'Cold · 2,048 tokens'};
+assert.equal(comparisonMetricLabel(row),'Prefill rate');
+''' % checks)
+
+
+@pytest.mark.realtime(reason="runs the CLI against a socket endpoint and mounts the exported page in Node")
+def test_exported_report_shows_the_terminal_rows(tmp_path):
+    path = tmp_path / "prefill.yaml"
+    with FakeEndpoint(timings=LLAMACPP) as endpoint:
+        path.write_text(yaml.safe_dump({"targets": [{"name": "local", "url": endpoint.url, "model": "fake-model"}],
+                                        "checks": ["prefill"], "prefill": {"input_tokens": [1024], "cold_repeats": 2}}))
+        code = main(["run", "--config", str(path), "--output", str(tmp_path / "run")])
+    report = load_report(tmp_path / "run" / "report.json")
+    assert code == states.EXIT_CODES[report.overall] and report.overall != "fail"
+    page = rendered_text(tmp_path / "run")
+    data = check(report, "prefill").metrics["prefill"]["lengths"][0]
+    cold, hit = data["conditions"]["cold"], data["conditions"]["cache_hit"]
+    assert "Prompt processing by length" in page
+    # The same numbers, formatted by display_format.number (the port of the page's number()).
+    values = [f"{number(cold['median_tokens_per_second'])} tok/s", f"{cold['n']} of {cold['planned']}",
+              f"{number(cold['processed_tokens_median'])} / {number(cold['cached_tokens_median'])}",
+              f"{number(hit['processed_tokens_median'])} / {number(hit['cached_tokens_median'])}",
+              f"{number(cold['first_output_median_ms'], 1)} ms"]
+    for value in [*values, "llama.cpp timings", "Server-wide"]:
+        assert value in page, value
+    _, lines = terminal_lines(report)
+    terminal = "\n".join(line for _, line in lines)
+    assert f"{number(cold['median_tokens_per_second'])} tok/s median · {cold['n']} of {cold['planned']} samples" in terminal
+    for condition in (cold, hit):
+        assert (f"(new {number(condition['processed_tokens_median'])} / cached {number(condition['cached_tokens_median'])})"
+                f" · first answer {number(condition['first_output_median_ms'], 1)} ms") in terminal
+    assert check(report, "prefill").status == "pass"
+    assert states.PREFILL_MEASURED == cold["state"]
