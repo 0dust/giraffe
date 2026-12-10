@@ -285,12 +285,14 @@ def test_backend_verification_setting_is_gone(make):
 
 def test_reasoning_model_without_a_trace_gets_the_trace_step_not_budget_advice(monkeypatch):
     # The output-cap fixture ends as a reasoning-budget record; the cap held, so only server stop is open.
+    from giraffe import reason_codes as rc
     from giraffe.client import REASONING_BUDGET_ERROR
 
     def reasoning_cap(spec, record):
         if spec.fixture_id.startswith("limits.output_cap"):
             record.status, record.valid, record.finish_reason = "completed", False, "length"
             record.output, record.reasoning, record.error = "", "thinking...", REASONING_BUDGET_ERROR
+            record.error_code = rc.REASONING_BUDGET_EXHAUSTED
             record.completion_tokens = record.requested_max_tokens
     target = Target(name="service", model="local", url="http://localhost:1234", metrics_profile="vllm-v1")
     _, result = run_cancellation(monkeypatch, settings=config(targets=[target], checks=["cancellation"]),
