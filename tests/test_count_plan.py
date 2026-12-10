@@ -74,8 +74,8 @@ def test_runner_does_not_run_estimator(monkeypatch, estimator_calls):
     from giraffe.conditions import planned_conditions
     from giraffe.load_test import _minimum_request_budget
 
-    # Every config is validated before recording starts: validation of a load
-    # config may consult the full plan.
+    # Every config is built before recording starts, so only the runner is measured;
+    # validation has its own test below.
     everything = config(checks=["access", "serving", "first_output", "correctness", "cancellation",
                                 "recovery", "sessions", "load"], load_test=load_settings())
     whole_run = config(checks=RUN_CHECKS)
