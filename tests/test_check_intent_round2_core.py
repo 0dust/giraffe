@@ -81,7 +81,8 @@ def test_v3_recovery_budget_is_inconclusive_not_error(scenario):
     run = runner._Run(cfg(checks=["recovery"], limits=Limits(min_samples=2, latency_ms=500)), None, None)
     run.records = [record(scenario=s, check_ids=["recovery"]) for s in ("sustained", "recovery_baseline", "recovery")]
     r = next(r for r in run.records if r.scenario == scenario)
-    r.valid, r.error, r.finish_reason, r.output, r.reasoning = False, REASONING_BUDGET_ERROR, "length", "", "thinking"
+    r.valid, r.error, r.error_code, r.finish_reason, r.output, r.reasoning = (
+        False, REASONING_BUDGET_ERROR, "reasoning_budget_exhausted", "length", "", "thinking")
     result = next(c for c in runner._checks(run, run.config.targets[0]) if c.id == "recovery")
     assert result.status == "inconclusive" and "reasoning exhausted the output budget" in result.summary.lower()
     assert result.metrics["sustained_error_rate"] == (None if scenario == "sustained" else 0)
@@ -95,7 +96,7 @@ def test_v3_reasoning_budget_does_not_hide_a_real_failure(check_id, scenario):
     config = cfg().model_copy(update={"checks": [check_id]})
     run = runner._Run(config, None, None)
     run.records = [record("budget", scenario=scenario, check_ids=[check_id], valid=False, score=None,
-        output="", reasoning="thinking", error=REASONING_BUDGET_ERROR, finish_reason="length"),
+        output="", reasoning="thinking", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted", finish_reason="length"),
         record("failure", scenario=scenario, check_ids=[check_id], status="failed", valid=False, score=None)]
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == check_id)
     assert result.status == "fail"
@@ -212,7 +213,8 @@ def test_v6_budget_classifier_evidence(shape, evidence):
     # The client writes the completed budget diagnostic only after seeing reasoning,
     # so that diagnostic is the evidence (retention may have cleared the reasoning).
     r = record(valid=False, status=shape, finish_reason="length", output=" \n",
-        error=REASONING_BUDGET_ERROR if shape == "completed" else "response contained no useful answer output")
+        error=REASONING_BUDGET_ERROR if shape == "completed" else "response contained no useful answer output",
+        error_code="reasoning_budget_exhausted" if shape == "completed" else "no_answer_output")
     if evidence == "separate":
         r.reasoning = "thinking"
     elif evidence == "inline":
@@ -278,7 +280,7 @@ def test_v12_budget_caps_still_require_consistent_usage(usage, expected):
     config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
     run = runner._Run(config, None, None)
     cap = record("cap", scenario="limits", fixture_id="limits.output_cap.v1", check_ids=["cancellation"],
-        valid=False, output="", reasoning="thinking", finish_reason="length", error=REASONING_BUDGET_ERROR,
+        valid=False, output="", reasoning="thinking", finish_reason="length", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted",
         requested_max_tokens=8, completion_tokens=usage, output_tokens=0)
     run.records = [*cancellation_records(), cap]
     run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
@@ -360,7 +362,7 @@ def test_v16_context_estimates_need_density_margin(estimated, reported, expected
     config = cfg(checks=["context"], context_limit=1000)
     run = runner._Run(config, None, None)
     run.records = [record(status="failed", valid=False, score=None, scenario="context", check_ids=["context"],
-        http_status=400, error="context length rejection", input_tokens=reported,
+        http_status=400, error="context length rejection", error_code="context_length_rejected", input_tokens=reported,
         workload={"calibrated_input_tokens": estimated})]
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "context")
     assert result.status == expected

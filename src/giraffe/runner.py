@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import math
-import re
 import platform
 import socket
 import ssl
@@ -24,7 +23,7 @@ from typing import Callable, Iterable
 import httpx
 
 from giraffe import clock
-from . import states
+from . import reason_codes as rc, states
 from .stop_cause import (StopCause as StopCause, cause_of as cause_of, finished_fields as finished_fields,
                          latch_cause as latch_cause, stop_kind_of as stop_kind_of, stopping_fields as stopping_fields)
 from . import __version__
@@ -240,9 +239,7 @@ def _ordinary_rate_limit_scope(scenario: str) -> bool:
 
 
 def _context_rejection(record):
-    return record.http_status in {400, 413, 422} and any(word in (record.error or "").lower()
-        for word in ("context length", "context_length", "maximum context", "too many tokens",
-                     "context size", "context window", "max_model_len"))
+    return record.http_status in {400, 413, 422} and record.error_code == rc.CONTEXT_LENGTH_REJECTED
 
 
 def _serving_failure(record, scenario):
@@ -252,7 +249,7 @@ def _serving_failure(record, scenario):
         return False
     if (scenario.startswith("load_calibration_") and record.input_tokens is not None
             and outcome == "failed" and (record.http_status is None or record.http_status < 400)
-            and record.error == "response contained no useful answer output"):
+            and record.error_code == rc.NO_ANSWER_OUTPUT):
         return False
     if _stress(scenario) and (outcome == "timeout" or _context_rejection(record)):
         return False
@@ -265,7 +262,7 @@ def _request_failed(record):
     if outcome == "not_dispatched":
         return True
     if (record.intentional or record.scenario in {"client_cancel", "client_deadline", "deadline_probe"}
-            or "intentional cancellation" in (record.error or "").lower()):
+            or record.error_code == rc.INTENTIONAL_CANCELLATION):
         return False
     return outcome in states.REQUEST_OUTCOME_ERRORS or outcome == "ok" and record.score is False
 
@@ -1192,6 +1189,7 @@ class _Run:
                     id=uuid.uuid4().hex, target=target.name, fixture_id=spec.fixture_id,
                     scenario=spec.scenario, check_ids=spec.check_ids, started_at=_now(),
                     status="failed", sent=False, valid=False, not_dispatched=True, error=f"request could not be prepared ({kind})",
+                    error_code=rc.NOT_PREPARED, exception_class=kind,
                     input_chars=spec.input_chars, requested_max_tokens=output_cap, stream=spec.stream,
                 )
 
@@ -1327,14 +1325,17 @@ class _Run:
                             return None
                         admission_clock()
                         on_preparation_failure(record)
-                    kind = re.fullmatch(r"request (?:failed|timeout) \(([A-Za-z_]\w*)\)", record.error or "")
-                    record = preparation_failure(kind[1] if kind else "Exception")
+                    kind = (record.exception_class
+                            if record.error_code in {rc.REQUEST_FAILED, rc.TRANSPORT_TIMEOUT} else None)
+                    record = preparation_failure(kind or "Exception")
                     if record is None:
                         return None
                 elif deadline.expired():
                     record.status, record.valid = ("cancelled" if global_deadline else "timeout"), False
-                    record.error = states.STOP_MAX_DURATION if global_deadline else (
-                        "intentional request deadline" if intentional_deadline_expired() else "request deadline exceeded")
+                    record.error, record.error_code, record.exception_class = (
+                        (states.STOP_MAX_DURATION, rc.RUN_DURATION_LIMIT, None) if global_deadline else (
+                            ("intentional request deadline", rc.INTENTIONAL_DEADLINE, None) if intentional_deadline_expired()
+                            else ("request deadline exceeded", rc.REQUEST_DEADLINE, None)))
             except _DispatchRefused:
                 return None
             except (asyncio.CancelledError, TimeoutError) as exc:
@@ -1348,13 +1349,17 @@ class _Run:
                     if isinstance(exc, asyncio.CancelledError) and task.cancelling() > cancellations:
                         failure = exc
                     run_deadline_expired = global_deadline and deadline is not None and deadline.expired()
+                    stop_error, stop_code = (("run cancelled", rc.EXTERNAL_CANCELLATION)
+                                         if isinstance(exc, asyncio.CancelledError)
+                                         else (states.STOP_MAX_DURATION, rc.RUN_DURATION_LIMIT) if run_deadline_expired
+                                         else ("request deadline exceeded", rc.REQUEST_DEADLINE))
                     record = RequestRecord(
                         id=uuid.uuid4().hex, target=target.name, fixture_id=spec.fixture_id,
                         scenario=spec.scenario, check_ids=spec.check_ids, started_at=started_at,
                         status="cancelled" if isinstance(exc, asyncio.CancelledError) or run_deadline_expired else "timeout",
                         sent=sent,
-                        error="run cancelled" if isinstance(exc, asyncio.CancelledError)
-                        else (states.STOP_MAX_DURATION if run_deadline_expired else "request deadline exceeded"), elapsed_ms=(clock.monotonic()-started)*1000,
+                        error=stop_error, error_code=stop_code, exception_class=None,
+                        elapsed_ms=(clock.monotonic()-started)*1000,
                         input_chars=spec.input_chars, requested_max_tokens=output_cap, stream=spec.stream,
                     )
             except Exception as exc:
@@ -1370,6 +1375,7 @@ class _Run:
                         id=uuid.uuid4().hex, target=target.name, fixture_id=spec.fixture_id,
                         scenario=spec.scenario, check_ids=spec.check_ids, started_at=started_at,
                         status="failed", sent=sent, error=f"client failure ({type(exc).__name__})",
+                        error_code=rc.CLIENT_FAILURE, exception_class=type(exc).__name__,
                         elapsed_ms=(clock.monotonic()-started)*1000,
                         input_chars=spec.input_chars, requested_max_tokens=output_cap,
                     )
@@ -1394,7 +1400,8 @@ class _Run:
                 failure.giraffe_record = record
             # A transport may catch cancellation to preserve partial streamed output.
             if clock.monotonic() >= self.deadline and record.status == "cancelled":
-                record.error = states.STOP_MAX_DURATION
+                record.error, record.error_code, record.exception_class = (
+                    states.STOP_MAX_DURATION, rc.RUN_DURATION_LIMIT, None)
             record.completed_at = completed_before_progress[0] if completed_before_progress else _now()
             record.identity = spec.identity
             record.request_timeout_seconds = spec.request_timeout_seconds or self.config.request_timeout_seconds
@@ -1424,27 +1431,33 @@ class _Run:
                     reason = self.endpoint_health[target.name]["abort_reason"] or self.reason
                 if self.stop.is_set() or reason == states.STOP_CANCELLED_BY_USER:
                     record.termination_reason, record.termination_limit_seconds = "user_stop", None
-                    record.error = states.STOP_CANCELLED_BY_USER
+                    record.error, record.error_code, record.exception_class = (
+                        states.STOP_CANCELLED_BY_USER, rc.USER_STOP, None)
                 elif clock.monotonic() >= self.deadline:
                     record.termination_reason = "run_duration_limit"
                     record.termination_limit_seconds = self.config.max_duration_seconds
-                    record.error = states.STOP_MAX_DURATION
+                    record.error, record.error_code, record.exception_class = (
+                        states.STOP_MAX_DURATION, rc.RUN_DURATION_LIMIT, None)
                 elif self.memory_limit_reached:
                     record.termination_reason, record.termination_limit_seconds = "memory_limit", None
-                    record.error = self.reason
+                    record.error, record.error_code, record.exception_class = self.reason, rc.MEMORY_LIMIT, None
                 elif reason == states.STOP_ERROR_THRESHOLD:
                     record.termination_reason, record.termination_limit_seconds = "error_threshold", None
-                    record.error = f"stopped after {self.config.stop_after_errors} request errors"
+                    record.error, record.error_code, record.exception_class = (
+                        f"stopped after {self.config.stop_after_errors} request errors", rc.ERROR_THRESHOLD, None)
                 elif reason == states.STOP_RATE_LIMIT:
                     record.termination_reason, record.termination_limit_seconds = "rate_limit_threshold", None
-                    record.error = states.STOP_RATE_LIMIT
+                    record.error, record.error_code, record.exception_class = (
+                        states.STOP_RATE_LIMIT, rc.RATE_LIMIT_THRESHOLD, None)
                 elif self.endpoint_health[target.name]["abort_reason"]:
                     record.termination_reason, record.termination_limit_seconds = "endpoint_unresponsive", self.config.unresponsive_for_seconds
-                    record.error = self.endpoint_health[target.name]["abort_reason"]
+                    record.error, record.error_code, record.exception_class = (
+                        self.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
                 elif intentional_deadline_expired():
                     record.termination_reason = "intentional_deadline"
                     record.termination_limit_seconds = timeout
-                    record.error = "intentional request deadline"
+                    record.error, record.error_code, record.exception_class = (
+                        "intentional request deadline", rc.INTENTIONAL_DEADLINE, None)
                 elif record.status == "timeout" and record.termination_reason in {None, "external_cancellation"}:
                     record.termination_reason = "request_timeout"
                     record.termination_limit_seconds = record.request_timeout_seconds
@@ -1511,7 +1524,8 @@ class _Run:
                     # Stress phases can cancel their own requests while the run continues.
                     if reason or not _stress(spec.scenario):
                         if self.endpoint_health[target.name]["abort_reason"]:
-                            record.error = self.endpoint_health[target.name]["abort_reason"]
+                            record.error, record.error_code, record.exception_class = (
+                                self.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
                         self.mark_unfinished(target.name, _scenario_checks(spec))
                 budget_only = bool(set(spec.check_ids) & {"prefix", "sessions", "tools"}) and reasoning_budget(record)
                 if rate_limit_control and not observes_headers and record.http_status is not None:
@@ -1560,9 +1574,8 @@ class _Run:
                     if record.outcome == "budget_exhausted":
                         # Preserve the budget predicate when live reports rebuild records,
                         # without retaining any response or reasoning content.
-                        request_snapshot.update(reasoning_stripped=True, error=(
-                            "reasoning exhausted the output budget before an answer"
-                            if record.status == "completed" else "response contained no useful answer output"))
+                        request_snapshot.update(reasoning_stripped=True, error=record.error,
+                                                error_code=record.error_code)
                     self.emit("request_completed", target.name, spec.scenario, status=record.status,
                               request_budget_exempt=budget_exempt, budget_request_slot=record._budget_request_slot,
                               condition_id=condition_id, condition_summary=dict(condition) if condition else None,
@@ -1841,9 +1854,7 @@ def _expected_setup_error(exc):
     # failures are operational. Arbitrary ValueError/RuntimeError can be bugs.
     if isinstance(exc, (httpx.HTTPError, httpx.InvalidURL, OSError, TokenizerUnavailable)):
         return True
-    return isinstance(exc, ValueError) and str(exc).startswith((
-        "Missing API key environment variable:", "API key environment variable ",
-        "Missing header environment variable:"))
+    return isinstance(exc, ValueError) and getattr(exc, "code", None) in rc.CLIENT_SETUP_ERROR_CODES
 
 
 def _target_error(run, target, enabled, exc):
@@ -2620,7 +2631,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         elif check_id == "access":
             denied = [r for r in records if r.http_status in {401, 403}]
             disconnected = [r for r in records if r.http_status is None and request_outcome(r) == "failed"
-                            and any(name in (r.error or "") for name in
+                            and any(name in (r.exception_class or "") for name in
                                     ("ConnectError", "ConnectTimeout", "SSLError", "ConnectionError",
                                      "ProxyError", "UnsupportedProtocol"))]
             if denied or disconnected:

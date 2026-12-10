@@ -381,7 +381,7 @@ def test_error_threshold_stop_preserves_connection_cause_for_unfinished_checks(c
         async def disconnected(self, spec, **kwargs):
             return RequestRecord(id=uuid.uuid4().hex, target=self.target.name,
                 fixture_id=spec.fixture_id, scenario=spec.scenario, check_ids=spec.check_ids,
-                started_at="2026-10-19T00:00:00Z", status="failed", error="request failed (ConnectError)")
+                started_at="2026-10-19T00:00:00Z", status="failed", error="request failed (ConnectError)", error_code="request_failed", exception_class="ConnectError")
 
         monkeypatch.setattr(client, "execute", disconnected)
         report = await runner.run_suite(config(checks=["serving", "correctness"], stop_after_errors=1))
@@ -453,7 +453,7 @@ def test_builtin_output_budget_remedy_names_effective_configured_allowance(clien
             return record.model_copy(update={"output": "", "reasoning": "still thinking",
                 "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
                 "valid": False, "finish_reason": "length",
-                "error": "reasoning exhausted the output budget before an answer"})
+                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
 
         monkeypatch.setattr(client, "execute", reasoning_only)
         report = await runner.run_suite(config(checks=checks, max_output_tokens=128, test_options=options,
@@ -523,7 +523,7 @@ def test_dead_endpoint_keeps_verdicts_and_reports_connection_cause(client, monke
         async def disconnected(self, spec, **kwargs):
             return RequestRecord(id=uuid.uuid4().hex, target=self.target.name,
                 fixture_id=spec.fixture_id, scenario=spec.scenario, check_ids=spec.check_ids,
-                started_at="2026-10-19T00:00:00Z", status="failed", error="request failed (ConnectError)")
+                started_at="2026-10-19T00:00:00Z", status="failed", error="request failed (ConnectError)", error_code="request_failed", exception_class="ConnectError")
 
         monkeypatch.setattr(client, "execute", disconnected)
         report = await runner.run_suite(config(checks=["access", "serving", "load"]))
@@ -2682,7 +2682,8 @@ def test_disconnected_sustained_endpoint_aborts_and_keeps_partial_evidence(clien
             if spec.scenario == "sustained":
                 record.status, record.valid = "failed", False
                 record.http_status, record.output, record.chunks = None, "", 0
-                record.error = "request failed (ConnectError)"
+                record.error, record.error_code, record.exception_class = (
+                    "request failed (ConnectError)", "request_failed", "ConnectError")
             return record
 
         monkeypatch.setattr(client, "execute", silent)
@@ -3208,7 +3209,9 @@ async def test_stress_watchdog_counts_connection_failures_but_not_overload_timeo
         return RequestRecord(id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
             scenario=spec.scenario, check_ids=spec.check_ids, started_at="now",
             status="timeout" if fault == "timeout" else "failed",
-            error="request deadline exceeded" if fault == "timeout" else "request failed (ConnectError)")
+            error="request deadline exceeded" if fault == "timeout" else "request failed (ConnectError)",
+            error_code="request_deadline" if fault == "timeout" else "request_failed",
+            exception_class=None if fault == "timeout" else "ConnectError")
 
     monkeypatch.setattr(client, "execute", unavailable)
     settings = config(stop_after_errors=100, unresponsive_after_failures=2, unresponsive_for_seconds=.001)

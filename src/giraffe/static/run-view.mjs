@@ -195,7 +195,7 @@ export function loadAcceptanceChangeLabel(change, status) {
   if(change===undefined)return `Recorded: ${human(status||'inconclusive')}`;
   return ({gained:'Newly accepted',lost:'Lost',unchanged_accepted:'Still accepted',unchanged_not_accepted:'Still not accepted',not_established_in_baseline:'Not established in baseline',accepted_baseline_not_established:'Accepted now; not established in baseline',not_established_in_current:'Not established in current',not_established:'Not established',not_tested_in_baseline:'Not tested in baseline',not_tested_in_current:'Not tested in current',work_changed:'Requested work changed'})[change]||human(change||'inconclusive');
 }
-export function isProbe(r){return ['client_cancel','client_deadline','deadline_probe'].includes(r.scenario)||/intentional cancellation/i.test(r.error || '');}
+export function isProbe(r){return ['client_cancel','client_deadline','deadline_probe'].includes(r.scenario)||r.error_code==='intentional_cancellation';}
 export function comparisonOutputs(target) {
   if(target.observed_outputs)return target.observed_outputs;
   const seen=new Set(),rows=[];

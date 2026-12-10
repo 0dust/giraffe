@@ -69,10 +69,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "6"
+CURRENT_SCHEMA = "7"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -2344,7 +2344,8 @@ class RequestRecord(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
-        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff"):
+        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
+                     "error_code", "exception_class"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2382,6 +2383,11 @@ class RequestRecord(PersistedModel):
     )
     response_body_bytes: int = Field(default=0, ge=0)
     error: str | None = None
+    # Machine-readable label of ``error`` (reason_codes.REQUEST_ERROR_CODES); readers
+    # use it, never the sentence. ``exception_class`` names the exception where the
+    # sentence states one.
+    error_code: str | None = None
+    exception_class: str | None = None
     request_timeout_seconds: float | None = None
     deadline_source: Literal["run", "check", "load"] = "run"
     timeout_check: str | None = None
