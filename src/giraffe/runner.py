@@ -853,6 +853,28 @@ class _Run:
             self.emit("run_stopping", **stopping_fields(self.stop_cause))
         return (self.endpoint_health[target]["abort_reason"] if target else None) or self.reason
 
+    def stop_cause_reason(self, target: str):
+        """The verdict reason for the latched stop cause, whose text (``self.reason``) a check's sentence states.
+
+        None when no cause is latched or its reason was not recorded; ``rc.lead`` reports that.
+        """
+        kind = self.stop_cause.kind if self.stop_cause is not None else None
+        if kind == states.STOP_KIND_MEMORY:
+            return self.memory_limit_reason
+        if kind == states.STOP_KIND_ENDPOINTS_UNRESPONSIVE:
+            return self.endpoint_abort_reasons.get(target)
+        if kind == states.STOP_KIND_USER:
+            return rc.reason("run_stopped_by_user")
+        if kind == states.STOP_KIND_DURATION:
+            return rc.reason("time_limited")
+        if kind == states.STOP_KIND_REQUEST_BUDGET:
+            return rc.reason("budget_limited")
+        if kind == states.STOP_KIND_ERROR_THRESHOLD:
+            return rc.reason("error_threshold_reached", max_errors=self.config.stop_after_errors)
+        if kind in {states.STOP_KIND_CANCELLED, states.STOP_KIND_RATE_LIMIT}:
+            return rc.reason("run_stopped", stop_kind=kind)
+        return None
+
     def _check_endpoint_watchdog(self, target):
         health = self.endpoint_health[target]
         if (target in self._retired_endpoint_watchdogs or health["abort_reason"]
@@ -3286,8 +3308,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             check.finding_summary = "Run stopped after the configured number of request errors before this check finished."
             check.summary = (check.finding_summary + " Inspect the failed requests, fix the error cause, "
                              "then rerun the unfinished checks.")
-            check.reasons = rc.lead(rc.reason("error_threshold_reached", max_errors=run.config.stop_after_errors),
-                                    check.reasons)
+            check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
         elif check.id != "load":
             check.summary = _verdict_summary(check, config, records, budget, remedy_engine(run, target))
         if disconnected:
@@ -3939,7 +3960,10 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if (check.target, check.id) in run.memory_interrupted_checks and check.status == "pass":
             check.status = "inconclusive"
             check.summary = run.reason + ". This check was interrupted."
-            check.reasons = rc.lead(run.memory_limit_reason, check.reasons)
+            # The latched stop leads, as in the sentence; the exceeded memory limit follows when it is another cause.
+            context = (check.reasons if run.stop_cause.kind == states.STOP_KIND_MEMORY
+                       else rc.lead(run.memory_limit_reason, check.reasons))
+            check.reasons = rc.lead(run.stop_cause_reason(check.target), context)
         if check.target in target_abort_reasons and check.status == "pass":
             check.status = "inconclusive"
             check.summary = target_abort_reasons[check.target] + ". This check was interrupted."
