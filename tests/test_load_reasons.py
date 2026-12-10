@@ -6,7 +6,7 @@ import pytest
 from giraffe import load_test as load
 from giraffe import states
 from giraffe.runner import _Run
-from tests.reasons import assert_reasons
+from tests.reasons import assert_reason_codes, assert_reasons
 from tests.test_concurrent_load import Client, configuration, perform, run_load_virtual, short_windows
 
 
@@ -29,7 +29,8 @@ def test_serialised_load_is_not_delivered(monkeypatch):
                                                          "combinations": {"selected": ["long_short"]}}),
                        Client(serial=True))
     assert check.status == "inconclusive"
-    assert_reasons(check, "load_not_delivered", sentence="load conditions unfinished: ", delivery_cause="no_baseline", level=2, peak=1)
+    assert_reasons(check, "load_not_delivered", sentence="the cause is unknown without a 1-concurrent condition of the same shape",
+                   delivery_cause="no_baseline", level=2, peak=1)
 
 
 def test_cached_long_input(monkeypatch):
@@ -102,12 +103,11 @@ def test_user_stop_leaves_the_condition_unfinished(monkeypatch):
     assert_reasons(found[0], "run_stopped_by_user", sentence="unfinished: stopped by you.")
 
 
-def _assessed(stop=None, **flags):
+def _assessed(**flags):
     """Hand-built: one scored short_short condition with ``flags`` set, re-assessed by ``result``."""
     from tests.test_load_executor_regressions import record
     c = configuration()
     run = _Run(c, None, None)
-    run.reason = stop
     point = load.test_points(c.load_test)[0]
     point.update(sending_start_ms=0, sending_end_ms=500, configured_window_seconds=1, delivered_window_seconds=.5,
                  observation_seconds=.5, drain_seconds=0, cut_short=False, not_run=False, **flags)
@@ -118,62 +118,272 @@ def _assessed(stop=None, **flags):
     return load.result(run, c.targets[0])
 
 
-def test_error_threshold_stop_is_run_stopped():
-    # An unfinished condition (no status yet) takes the run's stop as its window reason.
-    assert_reasons(_assessed(stop=states.STOP_ERROR_THRESHOLD), "run_stopped", sentence="unfinished: run stopped before sufficient evidence was collected.",
-                   stop_kind=states.STOP_KIND_ERROR_THRESHOLD)
-
-
 def test_schedule_overflow_is_incomplete_delivery():
+    # Hand-built: a real overflow needs more than MAX_PLANNED_ARRIVALS (100,000) planned arrivals.
+    # The real local-drop path is test_undeliverable_rate_is_incomplete_delivery.
     assert_reasons(_assessed(status="pass", schedule_overflow=True), "incomplete_delivery", sentence="unfinished: scheduled requests were not delivered.",
                    not_sent=0, local_drops=0, late_arrivals=0, not_offered=0)
 
 
-def test_unprepared_input_is_not_calibrated():
-    assert_reasons(_assessed(status="pass", input_not_calibrated=True, preparation_reason="Tokenizer missing."),
-                   "input_not_calibrated", sentence="unfinished: input preparation unavailable.")
+def test_undeliverable_rate_is_incomplete_delivery(monkeypatch):
+    class Slow(Client):
+        async def execute(self, spec, **kw):
+            if not spec.scenario.startswith("load_calibration_"):
+                await asyncio.sleep(.2)
+            return await super().execute(spec, **kw)
+
+    # 40 requests/s at one simultaneous request, each taking 200 ms: the client drops the rest locally.
+    check = _performed(monkeypatch, configuration(concurrency=1, load={
+        "patterns": {"constant": {"enabled": True}, "rates": [40.0], "concurrent": {"enabled": False}}}), Slow())
+    assert_reasons(check, "incomplete_delivery", sentence="1 of 1 load conditions unfinished: scheduled requests were not delivered.",
+                   not_sent=7, local_drops=7, late_arrivals=0, not_offered=0)
+    assert_reason_codes(check, ["incomplete_delivery"])
 
 
-def test_interference_slowdown_fails_and_untriggered_probe_is_a_comparison():
-    from tests.test_load_test_phase_a import config, record
-    from giraffe.load_test import test_points as load_points
-    a, b, probe = record(), record(), record()
-    for r, phase in ((a, "baseline"), (b, "probe")):
-        r.load_point.update(role="short_stream", phase=phase)
-        r.answer_chunks = 5
-        r.first_output_ms = 1
-        r.last_output_ms = r.stream_end_ms = 10
-    a.id, b.id, probe.id = "baseline", "short", "probe"
-    a.elapsed_ms, b.elapsed_ms = 10, 30
-    a.timing_start_ms, b.timing_start_ms, probe.timing_start_ms = 0, 100, 102
-    probe.first_output_ms, probe.input_tokens = 3, 2048
-    probe.load_point.update(role="probe", phase="probe", shape="long_short")
-    c = config()
-    c.load_test.workloads.combinations.enabled = False
-    c.load_test.workloads.interference.enabled = True
-    c.load_test.patterns.concurrent.levels = [2]
-    run = _Run(c, None, None)
-    run.records = [a, b, probe]
-    a.dispatch_ms, a.completed_ms = 0, 10
-    b.dispatch_ms, b.completed_ms = 100, 130
-    probe.dispatch_ms, probe.completed_ms = 102, 122
-    point = load_points(c.load_test)[0]
-    for r in run.records:
-        r.load_point["point_id"] = point["id"]
-    # A status already recorded: result re-assesses the condition instead of marking it unfinished.
-    point.update(status="pass", cut_short=False, sending_start_ms=0, sending_end_ms=110, delivered_window_seconds=0.02,
-                 observation_seconds=0.04, measurement_windows=[
-                     {"phase": "baseline", "sending_start_ms": 0, "sending_end_ms": 10},
-                     {"phase": "probe", "sending_start_ms": 100, "sending_end_ms": 110, "triggered": 1}])
-    run.observations[c.targets[0].name]["load_test"] = {"points": [point]}
-    check = load.result(run, c.targets[0])
-    assert check.status == "fail"
-    assert_reasons(check, "interference_slowdown_exceeded", sentence="1 of 1 load conditions fail: ", slowdown=3)
-    point["measurement_windows"][1]["triggered"] = 0
-    check = load.result(run, c.targets[0])
+def test_unprepared_input_is_not_calibrated(monkeypatch):
+    from giraffe import local_tokenizer as sizing
+
+    async def body():
+        c = short_windows(configuration())
+        run = _Run(c, None, None)
+        # Earlier preparation used up the target's preparation budget: prepare_messages returns unavailable.
+        run._tokenizer_preparation_seconds = {c.targets[0].name: sizing.TARGET_PREPARATION_TIMEOUT_SECONDS}
+        await load.execute(run, c.targets[0], Client())
+        found.append(load.result(run, c.targets[0]))
+
+    found = []
+    run_load_virtual(monkeypatch, body())
+    assert "target budget" in found[0].metrics["points"][0]["preparation_reason"]
+    assert_reasons(found[0], "input_not_calibrated", sentence="1 of 1 load conditions unfinished: input preparation unavailable.")
+    # preparation_code is optional and not set today (undecided).
+    assert_reason_codes(found[0], [("input_not_calibrated", {})])
+    assert found[0].reasons[0].params == {}
+
+
+def test_miscounted_input_is_out_of_class(monkeypatch):
+    class Halved(Client):
+        async def execute(self, spec, **kw):
+            record = await super().execute(spec, **kw)
+            record.input_tokens = spec.requested_input_tokens // 2
+            return record
+
+    check = _performed(monkeypatch, configuration(load={"combinations": {"enabled": False},
+                                                         "stress": {"enabled": True, "large_output": False}}), Halved())
+    assert_reasons(check, "input_not_verified", sentence="1 of 1 load conditions unfinished: input token coverage not verified.",
+                   size="long", target=128, input_cause="out_of_class")
+    assert_reason_codes(check, ["input_not_verified"])
+
+
+def test_input_outside_tolerance_is_an_unverified_share(monkeypatch):
+    class Doubled(Client):
+        async def execute(self, spec, **kw):
+            record = await super().execute(spec, **kw)
+            record.input_tokens = spec.requested_input_tokens * 2
+            return record
+
+    # Twice the target is still in the large class (qualified) but outside the token tolerance.
+    check = _performed(monkeypatch, configuration(load={"combinations": {"enabled": False},
+                                                         "stress": {"enabled": True, "large_output": False}}), Doubled())
+    assert_reasons(check, "input_not_verified", sentence="1 of 1 load conditions unfinished: input token coverage not verified.",
+                   input_cause="unverified_share")
+    assert_reason_codes(check, [("input_not_verified", {"input_cause": "unverified_share"})])
+    assert check.reasons[0].params == {"input_cause": "unverified_share"}
+
+
+def test_streaming_off_is_not_delivered(monkeypatch):
+    check = _performed(monkeypatch, configuration(stream=False, load={"schedule": {"levels": [1, 2]}}))
+    assert_reasons(check, "load_not_delivered", sentence="1 of 2 load conditions unfinished: streaming is off, so concurrent answers could not be observed.",
+                   delivery_cause="no_stream", level=2, peak=0)
+    assert_reason_codes(check, ["load_not_delivered"])
+
+
+@pytest.mark.parametrize(("slots", "level", "chunks", "cause", "peak", "sentence"), [
+    (1, 3, 6, "serialised", 1, "1 of 2 load conditions unfinished: the endpoint did not run requests in parallel, so 3 concurrent was never reached"),
+    (1, 3, 1, "few_streams", 0, "1 of 2 load conditions unfinished: cause unknown, too few multi-chunk streamed answers"),
+    (2, 4, 6, "server_limited", 2, "1 of 2 load conditions unfinished: the endpoint ran at most 2 requests at once, so 4 concurrent was never reached"),
+])
+def test_limited_service_slots_are_not_delivered(monkeypatch, slots, level, chunks, cause, peak, sentence):
+    from tests.test_load_delivery_diagnosis import QueueServer
+    check = _performed(monkeypatch, configuration(concurrency=4, load={"schedule": {"levels": [1, level]}}),
+                       QueueServer(slots=slots, chunks=chunks))
+    assert_reasons(check, "load_not_delivered", sentence=sentence, delivery_cause=cause, level=level, peak=peak)
+    assert_reason_codes(check, ["load_not_delivered"])
+
+
+def test_unstreamed_short_answers_leave_interference_unexercised(monkeypatch):
+    # Buffered short answers (one chunk) cannot be matched to the probe's prefill.
+    check = _performed(monkeypatch, configuration(load={"combinations": {"enabled": False}, "schedule": {"levels": [2]},
+                                                         "interference": {"enabled": True}}), Client(buffered=True))
     assert check.status == "inconclusive"
-    assert_reasons(check, "interference_comparison", sentence="unfinished: comparison workload not sufficiently exercised.", causes=["interference_not_exercised"])
+    assert_reasons(check, "interference_comparison", sentence="1 of 1 load conditions unfinished: comparison workload not sufficiently exercised.",
+                   causes=["interference_not_exercised"])
+    assert_reason_codes(check, ["interference_comparison"])
 
+
+def test_interference_slowdown_on_a_one_slot_server_fails(monkeypatch):
+    from tests.test_load_delivery_diagnosis import QueueServer
+    check = _performed(monkeypatch, configuration(concurrency=4, load={"combinations": {"enabled": False}, "schedule": {"levels": [2]},
+                                                                      "interference": {"enabled": True}}), QueueServer(slots=1))
+    assert check.status == "fail"
+    # The fail sentence is the comparison's sentence while the code names the slowdown (F8, undecided).
+    assert_reasons(check, "interference_slowdown_exceeded", sentence="1 of 1 load conditions fail: comparison workload not sufficiently exercised.",
+                   max_slowdown=1.5)
+    assert check.reasons[0].params["slowdown"] == pytest.approx(2)
+    assert_reason_codes(check, ["interference_slowdown_exceeded"])
+
+
+# --- Several causes: the full ordered list ------------------------------------------------------
+# reasons[0] is the cause the summary states; the other cause groups follow in condition order.
+
+def _performed_run(monkeypatch, config, client=None):
+    """(run, load check) of one fake-client run on virtual time."""
+    found = []
+
+    async def body():
+        found.append((await perform(config, client))[:2])
+
+    run_load_virtual(monkeypatch, body())
+    return found[0]
+
+
+class _Errors(Client):
+    async def execute(self, spec, **kw):
+        self.failure = not spec.scenario.startswith("load_calibration_")
+        return await super().execute(spec, **kw)
+
+
+def test_error_threshold_fails_one_condition_and_stops_the_next(monkeypatch):
+    run, check = _performed_run(monkeypatch, configuration(stop_after_errors=1, load={
+        "combinations": {"selected": ["short_short", "long_short"]}}), _Errors())
+    assert run.stop_cause.kind == states.STOP_KIND_ERROR_THRESHOLD
+    assert [(p["status"], p["reason_code"]) for p in check.metrics["points"]] == [
+        ("fail", "error_rate"), ("inconclusive", "run_stopped")]
+    assert_reasons(check, "error_rate_exceeded",
+                   sentence="2 of 2 load conditions did not pass (1 fail, 1 unfinished); leading cause (1 of 2): endpoint error allowance exceeded.")
+    assert_reason_codes(check, ["error_rate_exceeded", ("run_stopped", {"stop_kind": states.STOP_KIND_ERROR_THRESHOLD})])
+
+
+def test_unresponsive_endpoint_fails_one_condition_and_stops_the_next(monkeypatch):
+    from giraffe import reason_codes as rc
+
+    class Unreachable(Client):
+        async def execute(self, spec, **kw):
+            record = await super().execute(spec, **kw)
+            if not spec.scenario.startswith("load_calibration_"):
+                await asyncio.sleep(.05)
+                # A transport failure with no response body: the endpoint watchdog counts it.
+                record.status, record.valid, record.error, record.http_status = "failed", False, "connect error", None
+                record.error_code, record.exception_class, record.response_body_bytes, record.output = (
+                    rc.REQUEST_FAILED, "ConnectError", 0, "")
+            return record
+
+    run, check = _performed_run(monkeypatch, configuration(
+        stop_after_errors=1000, unresponsive_after_failures=2, unresponsive_for_seconds=.1,
+        load={"combinations": {"selected": ["short_short", "long_short"]}}), Unreachable())
+    assert run.stop_cause.kind == states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
+    assert_reasons(check, "error_rate_exceeded",
+                   sentence="2 of 2 load conditions did not pass (1 fail, 1 unfinished); leading cause (1 of 2): endpoint error allowance exceeded.")
+    assert_reason_codes(check, ["error_rate_exceeded", ("run_stopped", {"stop_kind": states.STOP_KIND_ENDPOINTS_UNRESPONSIVE})])
+
+
+def test_cancelled_executor_without_a_run_stop_is_run_stopped_none(monkeypatch):
+    class Paused(Client):
+        def __init__(self):
+            super().__init__()
+            self.sent = asyncio.Event()
+
+        async def execute(self, spec, **kw):
+            if not spec.scenario.startswith("load_calibration_"):
+                self.sent.set()
+                await asyncio.Event().wait()
+            return await super().execute(spec, **kw)
+
+    async def body():
+        c = short_windows(configuration(load={"schedule": {"levels": [2]},
+                                              "combinations": {"selected": ["short_short", "long_short"]}}))
+        run, client = _Run(c, None, None), Paused()
+        task = asyncio.create_task(load.execute(run, c.targets[0], client))
+        await asyncio.wait_for(client.sent.wait(), 1)
+        task.cancel()  # cancelled from outside, with no run stop latched
+        await asyncio.gather(task, return_exceptions=True)
+        found.append((run, load.result(run, c.targets[0])))
+
+    found = []
+    run_load_virtual(monkeypatch, body())
+    run, check = found[0]
+    assert run.stop_cause is None and check.status == "inconclusive"
+    assert [p["status"] for p in check.metrics["points"]] == ["inconclusive", "inconclusive"]
+    assert_reasons(check, "run_stopped", sentence="2 of 2 load conditions unfinished: run stopped before sufficient evidence was collected.",
+                   stop_kind="none")
+    assert_reason_codes(check, [("run_stopped", {"stop_kind": "none"})])
+
+
+def test_request_budget_leaves_every_condition_budget_limited(monkeypatch):
+    check = _performed(monkeypatch, configuration(max_requests=2, load={
+        "combinations": {"selected": ["short_short", "long_short"]}}))
+    assert check.status == "inconclusive"
+    assert [p["reason_code"] for p in check.metrics["points"]] == ["budget_limited", "budget_limited"]
+    assert_reasons(check, "budget_limited", sentence="2 of 2 load conditions unfinished: request budget reached.")
+    assert_reason_codes(check, ["budget_limited"])
+
+
+_MEASURE_ONLY = {"max_first_answer_ms": None, "max_completion_ms": None}
+
+
+def test_the_larger_cause_group_leads_even_when_it_comes_later(monkeypatch):
+    # short_short: no acceptance limit (1); long_short and long_long: cached (2).
+    check = _performed(monkeypatch, configuration(load={
+        "combinations": {"selected": ["short_short", "long_short", "long_long"]}, "pass_criteria": _MEASURE_ONLY}),
+        Client(cached=True))
+    assert [p["reason_code"] for p in check.metrics["points"]] == ["measure_only", "cached_input", "cached_input"]
+    assert_reasons(check, "cached_input", sentence="3 of 3 load conditions unfinished; leading cause (2 of 3): long input was mostly cached.")
+    assert_reason_codes(check, ["cached_input", "missing_acceptance_limit"])
+
+
+def test_on_a_tie_the_earlier_condition_s_cause_leads(monkeypatch):
+    check = _performed(monkeypatch, configuration(load={
+        "combinations": {"selected": ["short_short", "long_short"]}, "pass_criteria": _MEASURE_ONLY}), Client(cached=True))
+    assert [p["reason_code"] for p in check.metrics["points"]] == ["measure_only", "cached_input"]
+    assert_reasons(check, "missing_acceptance_limit",
+                   sentence="2 of 2 load conditions unfinished; leading cause (1 of 2): no latency acceptance limit configured.")
+    assert_reason_codes(check, ["missing_acceptance_limit", "cached_input"])
+
+
+def test_a_mixed_condition_carries_its_first_group_s_label(monkeypatch):
+    # Both result groups are unverified for the same reason with different params; the first decides.
+    check = _performed(monkeypatch, configuration(load={"combinations": {"enabled": False},
+                                                         "mixed": {"enabled": True, "shares": {"short_short": 50, "long_short": 50}}}),
+                       Client(unknown=True))
+    assert [(g["shape"], g["status"], g["reason_code"]) for g in check.metrics["points"][0]["groups"]] == [
+        ("short_short", "inconclusive", "input_not_verified"), ("long_short", "inconclusive", "input_not_verified")]
+    assert_reasons(check, "input_not_verified", sentence="1 of 1 load conditions unfinished: input token coverage not verified.",
+                   size="short", target=64, input_cause="tokens_not_reported")
+    assert_reason_codes(check, ["input_not_verified"])
+
+
+def test_a_failed_comparison_s_label_leads_over_an_unfinished_one(monkeypatch):
+    class SlowedAtThree(Client):
+        async def execute(self, spec, first_output_event=None):
+            record = await super().execute(spec, first_output_event)
+            where = spec.load_point or {}
+            if where.get("level") == 2:
+                record.answer_chunks = 1  # buffered: the comparison is not exercised
+            elif where.get("phase") == "probe" and where.get("role") == "short_stream":
+                record.elapsed_ms *= 3  # short answers slow down beside the long-input probe
+            return record
+
+    # The unfinished comparison comes first in condition order; the failed one's label still leads.
+    check = _performed(monkeypatch, configuration(concurrency=4, load={
+        "combinations": {"enabled": False}, "schedule": {"levels": [2, 3]}, "interference": {"enabled": True}}),
+        SlowedAtThree())
+    assert [(p["level"], p["status"], p["reason_code"]) for p in check.metrics["points"]] == [
+        (2, "inconclusive", "comparison"), (3, "fail", "comparison")]
+    # One cause group (code "comparison"), so one reason; its sentence is the comparison's (F8, undecided).
+    assert_reasons(check, "interference_slowdown_exceeded",
+                   sentence="2 of 2 load conditions did not pass (1 fail, 1 unfinished): comparison workload not sufficiently exercised.",
+                   max_slowdown=1.5)
+    assert check.reasons[0].params["slowdown"] == pytest.approx(3)
+    assert_reason_codes(check, ["interference_slowdown_exceeded"])
 
 
 # --- Blocked load check led by an inconclusive cause group -------------------------------------
@@ -202,6 +412,7 @@ def test_blocked_check_led_by_missing_timing(monkeypatch):
         "pass_criteria": {"max_first_answer_ms": 10_000}})), NoFirstAnswer())
     assert check.status == "blocked"
     assert_reasons(check, "missing_timing", sentence="leading cause (2 of 3): required timing measurements missing.")
+    assert_reason_codes(check, ["missing_timing", ("context_exceeded", {"context": 100})])
 
 
 def test_blocked_check_led_by_a_serialising_server(monkeypatch):
@@ -213,6 +424,7 @@ def test_blocked_check_led_by_a_serialising_server(monkeypatch):
     assert [p["status"] for p in check.metrics["points"]].count("blocked") == 2
     assert_reasons(check, "load_not_delivered", sentence="the endpoint did not run requests in parallel",
                    delivery_cause="serialised", level=4, peak=1)
+    assert_reason_codes(check, ["load_not_delivered", ("context_exceeded", {"context": 100})])
 
 
 def test_blocked_check_led_by_a_user_stop(monkeypatch):
@@ -242,6 +454,7 @@ def test_blocked_check_led_by_a_user_stop(monkeypatch):
     run_load_virtual(monkeypatch, body())
     assert found[0].status == "blocked"
     assert_reasons(found[0], "run_stopped_by_user", sentence="leading cause (2 of 3): stopped by you.")
+    assert_reason_codes(found[0], ["run_stopped_by_user", ("context_exceeded", {"context": 100})])
 
 
 def test_blocked_check_led_by_a_missing_acceptance_limit(monkeypatch):
@@ -250,6 +463,7 @@ def test_blocked_check_led_by_a_missing_acceptance_limit(monkeypatch):
         "pass_criteria": {"max_first_answer_ms": None, "max_completion_ms": None}})))
     assert check.status == "blocked"
     assert_reasons(check, "missing_acceptance_limit", sentence="leading cause (2 of 3): no latency acceptance limit configured.")
+    assert_reason_codes(check, ["missing_acceptance_limit", ("context_exceeded", {"context": 100})])
 
 
 def _inconclusive_condition_codes():
