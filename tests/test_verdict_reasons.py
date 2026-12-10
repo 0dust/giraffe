@@ -572,8 +572,8 @@ def test_user_stop_overlay_leads_with_its_code():
                    sent=0, planned=planned)
 
 
-def _user_stopped_run(monkeypatch, *, prepare_fails=False, preflight_counts=None, **settings):
-    """A real ``run_suite`` the user stops when its first request completes: (report, last published counts).
+def _user_stopped_run(monkeypatch, *, prepare_fails=False, preflight_counts=None, stop_after=1, **settings):
+    """A real ``run_suite`` the user stops when its ``stop_after``-th request completes: (report, last published counts).
 
     With ``prepare_fails`` every inference request fails local preparation, so it is retained but never sent.
     """
@@ -599,13 +599,15 @@ def _user_stopped_run(monkeypatch, *, prepare_fails=False, preflight_counts=None
                                          "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}})
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client(**kwargs, transport=httpx.MockTransport(respond)))
-    stop, counts = asyncio.Event(), []
+    stop, counts, completed = asyncio.Event(), [], []
 
     def progress(event):
         if "request_counts" in event:
             counts.append(event["request_counts"])
         if event["event"] == "request_completed":
-            stop.set()
+            completed.append(event)
+            if len(completed) == stop_after:
+                stop.set()
 
     report = run_virtual(monkeypatch, runner.run_suite(config(stream=False, **settings), progress=progress,
                                                        stop_event=stop, preflight_counts=preflight_counts))
@@ -657,6 +659,69 @@ def test_user_stop_reason_counts_charged_sends_not_records_or_exempt_probes(monk
     assert_reasons(check, "run_stopped_by_user", sentence="Stopped by you after 1 of 3 planned requests.",
                    sent=0, planned=3)
     assert check.reasons[0].params["sent"] == counts["sent"] - counts["budget_exempt"]
+
+
+def test_user_stop_reason_counts_run_wide_sends_on_every_target(monkeypatch):
+    """Two overlapping targets stopped mid-run: each target's reason states the run's sends, not its own."""
+    from giraffe.models import Target
+    from giraffe.planning import count_plan
+    from tests.test_runner import config
+    settings = dict(checks=["serving"], overlap_models=True,
+                    targets=[Target(name=name, model="local", url=f"http://localhost:{port}")
+                             for name, port in [("a", 1234), ("b", 1235)]])
+    report, counts = _user_stopped_run(monkeypatch, stop_after=3, **settings)
+    planned = count_plan(config(stream=False, **settings))["planned_total"]
+    per_target = {name: row["sent"] for name, row in counts["targets"].items()}
+    # No budget-exempt sends, so charged sends and all dispatches agree. The overlapping targets may split either way.
+    assert (counts["sent"], counts["budget_exempt"], sorted(per_target.values()), planned) == (3, 0, [1, 2], 6)
+    stopped = [check for check in report.checks
+               if check.reasons and check.reasons[0].code == "run_stopped_by_user" and check.reasons[0].params]
+    assert {check.target for check in stopped} == {"a", "b"}
+    for check in stopped:
+        assert check.summary == f"Stopped by you after {len(report.requests)} of {planned} planned requests."
+        assert_reasons(check, "run_stopped_by_user", sentence="Stopped by you after ",
+                       sent=counts["sent"], planned=planned)
+        assert check.reasons[0].params["sent"] != counts["targets"][check.target]["sent"]
+
+
+def test_user_stop_reason_plans_at_least_the_requests_sent(monkeypatch):
+    """More charged sends than the plan total: the reason's planned count rises to the sent count."""
+    import httpx
+
+    from giraffe import runner
+    from giraffe.client import LLMClient
+    from giraffe.models import RequestSpec
+    from giraffe.planning import count_plan
+    from tests.test_runner import config
+    from tests.virtual_clock import run_virtual
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "42"}, "finish_reason": "stop"}],
+                                                  "usage": {"prompt_tokens": 2, "completion_tokens": 1,
+                                                            "total_tokens": 3}}))))
+    plan_total = count_plan(config(checks=["serving"], stream=False))["planned_total"]
+
+    async def send():
+        run = runner._Run(config(checks=["serving"], stream=False), None, None)
+        target = run.config.targets[0]
+        async with LLMClient(target, run.config) as client:
+            for scenario in ["initial"] + ["warm"] * plan_total:
+                spec = RequestSpec(fixture_id="answer", scenario=scenario, check_ids=["serving"], stream=False,
+                                   messages=[{"role": "user", "content": "Return 42"}])
+                await run.request(target, client, spec)
+        return run
+
+    run = run_virtual(monkeypatch, send())
+    target = run.config.targets[0]
+    run.unfinished["service"].add("serving")
+    run.reason = states.STOP_CANCELLED_BY_USER
+    counts = run.request_counts()
+    assert (plan_total, counts["sent"], counts["budget_exempt"], len(run.records)) == (3, 4, 0, 4)
+    check = next(check for check in runner._checks(run, target) if check.id == "serving")
+    assert check.summary == "Stopped by you after 4 of 4 planned requests."
+    assert_reasons(check, "run_stopped_by_user", sentence="Stopped by you after 4 of 4 planned requests.",
+                   sent=counts["sent"], planned=counts["sent"])
+    assert check.reasons[0].params["planned"] == check.reasons[0].params["sent"] == counts["sent"] > plan_total
 
 
 def test_user_stop_reason_leaves_out_a_retained_budget_exempt_request(monkeypatch):
