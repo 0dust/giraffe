@@ -1840,12 +1840,19 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
             "first_output_ms": [[r.first_output_ms for r in records if r.first_output_ms is not None] for records in cold],
             "error_rate": [_metric_values(records, check="prefill")["error_rate"] for records in cohorts],
         }
+        rate_status = None
         for metric, (current, old) in values.items():
             if not current and not old:
                 continue
             row = _compare_metric(metric, current, old, minimum, threshold, rate_threshold=rate_threshold)
             warnings = []
             initial_uncertainty = row["reason"] if row["status"] == "inconclusive" else None
+            if metric == "prefill_tokens_per_second":
+                rate_status = row["status"]
+            elif rate_status not in {"pass", "fail"}:
+                # Errors and first answers alone do not establish a prompt processing comparison.
+                warnings.append({"code": "prefill_rate_not_comparable",
+                                 "message": "No comparable prefill rate at this length; this row does not count toward the comparison."})
             if metric != "error_rate":
                 if definition_changed:
                     warnings.append({"code": "measurement_definition_changed", "message": (
@@ -3399,7 +3406,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
               "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",
               "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome",
               "prefill_tokens_per_second": "Prefill rate"}
-    core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
+    core_metrics = ["prefill_tokens_per_second", "correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
     rows = []
     # Checks that reuse one request sample record the same measurement; merge them like other scopes.
     scope_fields = {"check", "scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
@@ -3452,7 +3459,9 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             changed = row.get("baseline") is not None and row.get("current") is not None and row["baseline"] != row["current"]
             severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2}.get(row_status, 1)
             empty = display["baseline"] == display["current"] == "Not recorded"
-            priority = (display["verdict"] == "Observed result", empty, severity, not changed,
+            # Prefill rate is that check's headline: shown even when it did not move.
+            priority = (display["verdict"] == "Observed result", empty, severity,
+                        not changed and metric != "prefill_tokens_per_second",
                         core_metrics.index(metric) if metric in core_metrics else len(core_metrics))
             evidence = json.dumps({name: value for name, value in row.items()
                                    if name not in scope_fields}, sort_keys=True)
