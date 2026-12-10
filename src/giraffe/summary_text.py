@@ -285,6 +285,47 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
+    """Same rows as ``renderPrefillResults`` in static/run-view.mjs; its tooltips become indented lines."""
+    def number(value, digits=0):
+        return "unknown" if value is None else f"{value:,.{digits}f}"
+
+    sources = {"llamacpp.timings": "llama.cpp response timings", "llamacpp.metrics": "llama.cpp /metrics",
+               "mtplx.latest": "MTPLX latest request on the server"}
+    lines: list[SectionLine] = []
+    for entry in data.get("lengths", []):
+        length = entry["requested_input_tokens"]
+        for condition, label in (("cold", "Cold"), ("cache_hit", "Cache hit")):
+            row = entry["conditions"][condition]
+            scope = f"{label} · {length:,} tokens"
+            if row["state"] == states.PREFILL_UNAVAILABLE:
+                lines.append((0, f"{scope}: Unavailable · {row['reason'] or 'no qualified sample'}"))
+            else:
+                rate = (f"{number(row['median_tokens_per_second'])} tok/s median · " if condition == "cold" else "")
+                lines.append((0, f"{scope}: {rate}{row['n']} of {row['planned']} samples · input "
+                                 f"{number(row['input_tokens_median'])} tokens (new {number(row['processed_tokens_median'])}"
+                                 f" / cached {number(row['cached_tokens_median'])}) · first answer "
+                                 f"{number(row['first_output_median_ms'])} ms · {sources[row['source']]}"))
+                if condition == "cache_hit":
+                    lines.append((1, f"Engine rate on the repeat: {number(row['median_tokens_per_second'])} tok/s; "
+                                     f"prompt time {number(row['prompt_ms_median'], 1)} ms."))
+            lines.extend((1, note) for note in row.get("notes", []))
+        if aggregate := entry.get("aggregate"):
+            value = (f"{number(aggregate['tokens_per_second'])} tok/s" if aggregate["state"] == states.PREFILL_MEASURED
+                     else f"Unavailable · {aggregate['reason']}")
+            lines.append((0, f"Server-wide · {length:,} tokens: {value} · {sources[aggregate['source']]}, "
+                             "includes other traffic; never compared"))
+    if receipt := data.get("latest_receipt"):
+        value = (f"{number(receipt['tokens_per_second'])} tok/s" if receipt["state"] == states.PREFILL_MEASURED
+                 else f"Unavailable · {receipt['reason']}")
+        lines.append((0, f"Latest request on the server: {value} · {sources[receipt['source']]}, "
+                         "not linked to these requests; never compared"))
+    builds = ", ".join(data.get("builds") or []) or "not reported"
+    lines.append((0, f"Definition {data['definition']['id']} · engine {data.get('engine') or 'not identified'} "
+                     f"· version {data.get('engine_version')} · build {builds}"))
+    return titled("Prompt processing speed", target), lines
+
+
 def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
     out: list[SectionLine] = []
 
@@ -434,4 +475,4 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
 
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
-    "gateway_access": _gateway_access, "multi_user": _multi_user}
+    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}
