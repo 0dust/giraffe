@@ -191,3 +191,31 @@ def test_request_plan_still_runs_estimator_for_preview(estimator_calls):
     result = planning.request_plan(configuration)
     assert len(calls) == 1
     assert {"estimated_seconds", "time_timeline", "errors"} <= set(result)
+
+
+def test_load_config_validation_does_not_run_estimator(estimator_calls):
+    from pydantic import ValidationError
+
+    from giraffe.models import ConfigDraft
+
+    calls = estimator_calls()
+    base = config().model_dump(exclude_unset=True, mode="json")
+    pairs = [("a", 1234), ("b", 1235)]
+    variants = [
+        {"checks": ["serving", "load"], "load_test": load_settings()},
+        {"checks": ["serving", "load"], "load_test": load_settings(concurrent=True)},
+        {"checks": ["access", "recovery", "load"], "load_test": load_settings(concurrent=True),
+         "targets": [{"name": name, "model": "local", "url": f"http://localhost:{port}"} for name, port in pairs]},
+    ]
+    for model in (RunConfig, ConfigDraft):
+        for variant in variants:
+            assert model.model_validate(base | variant).checks[-1] == "load"
+    assert calls == []
+
+    # The remaining load validation still runs: a level above the run ceiling is rejected.
+    too_high = load_settings(concurrent=True)
+    too_high["patterns"]["concurrent"]["levels"] = [4]
+    for model in (RunConfig, ConfigDraft):
+        with pytest.raises(ValidationError, match="Concurrency levels exceed the run ceiling"):
+            model.model_validate(base | {"checks": ["load"], "load_test": too_high})
+    assert calls == []
