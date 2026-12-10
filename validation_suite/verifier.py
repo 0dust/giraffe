@@ -116,8 +116,8 @@ def _compact_row(row: dict[str, Any], source: str) -> dict[str, Any] | None:
                       "output_tokens", "timing", "error", "error_type", "exception_type", "exception_class") if name in row})
         raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
         common["raw"] = {name: raw[name] for name in ("id", "scenario", "output_tokens_source", "error", "error_type",
-                                                      "exception_class") if name in raw
-                         and (name not in {"error", "error_type", "exception_class"} or raw[name] is not None)}
+                                                      "error_code", "exception_class") if name in raw
+                         and (name not in {"error", "error_type", "error_code", "exception_class"} or raw[name] is not None)}
         if "timing" in common:
             common["timing"] = {name: value for name, value in common["timing"].items() if value is not None}
         return common
@@ -701,6 +701,16 @@ def _reference_health(directory: Path, rows: list[dict[str, Any]]) -> tuple[str,
     return ("no", reasons) if reasons else ("yes", ["Recorder checkpoint and ordered evidence agree."])
 
 
+def _refuse_results_before_request_codes(directory: Path, results: Iterable[dict[str, Any]]) -> None:
+    # Saved Giraffe requests carry no report schema in results.jsonl; every current
+    # request error is written with an error_code, so an error without one is older.
+    for row in results:
+        raw = row.get("raw")
+        if isinstance(raw, dict) and raw.get("error") is not None and raw.get("error_code") is None:
+            raise ValueError(f"{directory / 'results.jsonl'} was produced by an older Giraffe (before request "
+                             "diagnostic codes; report schema 6); rerun the case with the current Giraffe.")
+
+
 def _connect_error(result: dict[str, Any]) -> bool:
     raw = result.get("raw") or {}
     error_type = result.get("error_type", result.get("exception_type", raw.get("error_type")))
@@ -1260,6 +1270,7 @@ def _verify_case(case_dir: str | Path, manifest: dict[str, Any] | None = None,
             artifacts = {name: [] for name in names}
         artifact_errors.extend(storage.errors)
     planned, client, receiver, results = (artifacts[name] for name in names)
+    _refuse_results_before_request_codes(directory, results if storage is None else storage.compact.get("results", []))
     try:
         reconciled, issues = reconcile(planned, client, receiver, results, scenario,
                                        storage=None if safety_limited else storage, productivity=productivity)
