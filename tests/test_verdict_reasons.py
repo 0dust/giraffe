@@ -139,6 +139,7 @@ VERDICT_FUNCTIONS = [
     ("load_test.py", "result", None, "why"),
     # A load condition's status: each comparison override labels what the check copies for "comparison".
     ("load_test.py", "assess_point", None, "carried"),
+    ("gateway_access.py", "result", None, "why"),
 ]
 # Non-literal status writes, keyed by function (``module:function`` where two modules share the
 # name) and the status expression's source text. Exempt only from the literal rule: each must
@@ -162,6 +163,7 @@ NON_LITERAL_STATUSES = {
     ("load_test.py:result", "status"): "the aggregate above, passed to CheckResult with why",
     ("assess_point", "aggregate([g['status'] for g in point['groups']])"):
         "the groups' aggregate; the deciding group's label (score_group labels) is kept beside the code",
+    ("gateway_access.py:result", "status"): "the access ladder's local, passed to CheckResult with why",
 }
 # Status writes allowed without a fresh label, keyed by function and the statement's first source
 # line, each with why the label it keeps (or lacks) is right there.
@@ -1126,6 +1128,11 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "run_stopped", "load_not_delivered", "context_exceeded", "incomplete_delivery", "input_not_calibrated",
         "missing_case_coverage", "cached_input", "insufficient_coverage", "input_not_verified",
         "interference_comparison", "interference_slowdown_exceeded",
+        # PR 7: gateway_access.
+        "access_policy_mismatch", "gateway_not_configured", "access_matrix_incomplete",
+        "identity_credentials_unavailable", "identity_changed", "auth_header_unverified", "credentials_not_distinct",
+        "gateway_profile_unsupported", "fallback_reported", "model_group_mismatch",
+        "incomplete_or_unsupported_response",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
@@ -1156,10 +1163,20 @@ def test_verdict_reasons_are_a_closed_snapshot():
             "comparison": "interference_comparison", "context_exceeded": "context_exceeded",
             "error_rate": "error_rate_exceeded", "output_cap": "output_cap_exceeded",
             "correctness": "correctness_below_limit", "timing": "timing_limit_exceeded"},
+        "GATEWAY_ACCESS_CASE_REASONS": {
+            "not_run": "unfinished", "request_cancelled": "cancelled", "identity_changed": "identity_changed",
+            "identity_unavailable": "identity_credentials_unavailable", "fallback_reported": "fallback_reported",
+            "model_group_mismatch": "model_group_mismatch",
+            "incomplete_or_unsupported_response": "incomplete_or_unsupported_response",
+            "auth_header_unverified": "auth_header_unverified", "identity_conflict": "credentials_not_distinct",
+            "unsupported_profile": "gateway_profile_unsupported", "run_deadline": "time_limited",
+            "run_stopped": "run_stopped", "request_budget_exhausted": "budget_limited",
+            "request_not_dispatched": "not_dispatched"},
     }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                             "correctness", "json", "cancellation", "recovery", "gpu",
-                                            "prefix", "sessions", "consistency", "tools", "multi_user", "load"})
+                                            "prefix", "sessions", "consistency", "tools", "multi_user", "load",
+                                            "gateway_access"})
     assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
     assert snapshot["interference_comparison"][0] == ["blocked", "inconclusive"]  # owner decision 2026-12-10, option a
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]

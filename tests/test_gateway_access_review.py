@@ -13,6 +13,7 @@ from giraffe.reporting import compare_baseline, reproduction_export, write_repor
 from giraffe.runner import _Run, run_suite
 from tests.virtual_clock import run_virtual
 from tests.test_gateway_access import config
+from tests.reasons import assert_reasons
 
 
 def test_cancelled_probe_retains_case_evidence_in_saved_reports(monkeypatch, tmp_path):
@@ -969,6 +970,13 @@ async def test_access_only_counts_requests_admitted_to_transport(monkeypatch, li
     assert report.overall == check.status == "inconclusive" and report.abort_reason == abort_reason
     assert allowed["observed"] == "allow" and denied["observed"] == "unverified"
     assert denied["reason"] == case_reason and denied["request_id"] is None
+    if limit == "stop":
+        assert_reasons(check, "run_stopped", sentence="Access policy unverified: configure a supported profile", stop_kind="user")
+    elif limit == "deadline":
+        assert_reasons(check, "time_limited", sentence="Access policy unverified: configure a supported profile")
+    else:
+        assert_reasons(check, "budget_limited", sentence="Access policy unverified: configure a supported profile")
+    assert len(check.reasons) == 1
     assert check.evidence_ids == [allowed["request_id"]] == [record.id for record in report.requests]
     assert report.observations["request_counts"]["budget_counted"] == events[-1]["request_counts"]["budget_counted"] == 1
     assert [event["fixture_id"] for event in events if event["event"] == "request_started"] == ["gateway-access-valid"]

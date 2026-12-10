@@ -161,6 +161,11 @@ TOOL_CONVERSATION_REASONS = frozenset({
     "protocol_or_api_failure", "not_dispatched", "validation_limit", "invalid_call", "unexpected_call",
     "expected_calls", "reasoning_without_answer", "completed", "final_answer_mismatch", "failed", "timeout",
     "cancelled"})
+# gateway_access.observation: the evidence a case row that observed allow or deny names.
+GATEWAY_ACCESS_EVIDENCE = frozenset({"valid_completion", "assistant_refusal", "metered_reasoning_completion",
+                                     "gateway_authentication", "gateway_model_access"})
+# models.GatewayAccessCase.expected.
+GATEWAY_ACCESS_EXPECTED = frozenset({"allow", "deny"})
 
 # Every code an inconclusive load condition can carry (LOAD_POINT_REASONS, run_stopped_by_user) also
 # allows blocked: a blocked load check leads with the cause group that explains the most conditions.
@@ -390,6 +395,22 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "slowdown": "float", "max_slowdown": "float"}, values={"causes": INTERFERENCE_CAUSES}),
     "interference_slowdown_exceeded": ReasonSpec(frozenset({FAIL}), optional={"slowdown": "float",
                                                                                "max_slowdown": "float"}),
+    # Gateway access (gateway_access.result): the case rows' causes, table GATEWAY_ACCESS_CASE_REASONS.
+    "access_policy_mismatch": ReasonSpec(frozenset({FAIL}), required={"failed_cases": "list[str]", "evidence": "list[str]"},
+                                         values={"evidence": GATEWAY_ACCESS_EVIDENCE}),
+    "gateway_not_configured": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "access_matrix_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"expected_values": "list[str]"},
+                                           values={"expected_values": GATEWAY_ACCESS_EXPECTED}),
+    "identity_credentials_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"identity": "str", "reader": "bool"}),
+    "identity_changed": ReasonSpec(frozenset({INCONCLUSIVE}), required={"identity": "str"}),
+    # header_names (row A16) is not declared: header names are never params.
+    "auth_header_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"identity": "str"}),
+    "credentials_not_distinct": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "gateway_profile_unsupported": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "fallback_reported": ReasonSpec(frozenset({INCONCLUSIVE}), required={"request_id": "str"}),
+    "model_group_mismatch": ReasonSpec(frozenset({INCONCLUSIVE}), required={"request_id": "str"}),
+    "incomplete_or_unsupported_response": ReasonSpec(frozenset({INCONCLUSIVE}), required={"request_id": "str"},
+                                                     optional={"http_status": "int"}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -440,17 +461,37 @@ LOAD_POINT_REASONS = {
     "correctness": "correctness_below_limit",
     "timing": "timing_limit_exceeded",
 }
+# gateway_access case ``reason`` of an unverified row (gateway_access.result); the five evidence
+# literals of allow / deny rows never reach it.
+GATEWAY_ACCESS_CASE_REASONS = {
+    "not_run": "unfinished",
+    "request_cancelled": "cancelled",
+    "identity_changed": "identity_changed",
+    "identity_unavailable": "identity_credentials_unavailable",
+    "fallback_reported": "fallback_reported",
+    "model_group_mismatch": "model_group_mismatch",
+    "incomplete_or_unsupported_response": "incomplete_or_unsupported_response",
+    "auth_header_unverified": "auth_header_unverified",
+    "identity_conflict": "credentials_not_distinct",
+    "unsupported_profile": "gateway_profile_unsupported",
+    "run_deadline": "time_limited",
+    "run_stopped": "run_stopped",
+    "request_budget_exhausted": "budget_limited",
+    "request_not_dispatched": "not_dispatched",
+}
 VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {
     "CANCELLATION_FACT_REASONS": CANCELLATION_FACT_REASONS,
     "RECOVERY_FACT_REASONS": RECOVERY_FACT_REASONS,
     "ANSWER_PROBLEM_REASONS": ANSWER_PROBLEM_REASONS,
     "LOAD_POINT_REASONS": LOAD_POINT_REASONS,
+    "GATEWAY_ACCESS_CASE_REASONS": GATEWAY_ACCESS_CASE_REASONS,
 }
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                              "correctness", "json", "cancellation", "recovery", "gpu", "prefix",
-                                             "sessions", "consistency", "tools", "multi_user", "load"})
+                                             "sessions", "consistency", "tools", "multi_user", "load",
+                                             "gateway_access"})
 
 _logger = logging.getLogger(__name__)
 
