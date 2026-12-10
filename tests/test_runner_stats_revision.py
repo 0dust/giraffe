@@ -167,11 +167,11 @@ def test_setup_failure_and_internal_error_differ_only_by_reason(monkeypatch, err
     assert report.overall == "blocked" and report.requests == []
     assert {check.id: check.status for check in report.checks if check.id in {"serving", "prefix"}} == {
         "serving": "blocked", "prefix": "blocked"}
-    # The ladder head (serving) is labelled with the ladder; the override labels the rest.
-    check = next(check for check in report.checks if check.id == "prefix")
+    # The ladder head labels serving; the override labels the rest (prefix).
     sentence = ("Internal error in Giraffe (KeyError)" if code == "internal_error" else "Client setup failed (")
-    assert_reasons(check, code, sentence=sentence, **params)
-    assert check.reasons[0].params == params
+    for check in (check for check in report.checks if check.id in {"serving", "prefix"}):
+        assert_reasons(check, code, sentence=sentence, **params)
+        assert check.reasons[0].params == params
 
 
 def test_setup_failure_and_internal_error_are_otherwise_identical(monkeypatch):
@@ -186,9 +186,9 @@ def test_setup_failure_and_internal_error_are_otherwise_identical(monkeypatch):
         outcomes.add((tuple((check.id, check.status) for check in report.checks), report.overall,
                       states.EXIT_CODES[report.overall], len(report.requests),
                       json.dumps(report.observations.get("request_counts"), sort_keys=True)))
-        codes.append(next(check for check in report.checks if check.id == "prefix").reasons[0].code)
+        codes.append(tuple(check.reasons[0].code for check in report.checks if check.id in {"serving", "prefix"}))
     assert len(outcomes) == 1
-    assert codes == [code for _, code, _ in E6_CASES] and len(set(codes)) == 2
+    assert codes == [(code, code) for _, code, _ in E6_CASES] and len(set(codes)) == 2
 
 
 async def test_stop_event_closes_inflight_requests_within_one_second(monkeypatch):

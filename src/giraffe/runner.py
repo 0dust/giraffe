@@ -448,6 +448,8 @@ class _Run:
         self.memory_limit_reason = None
         self.endpoint_abort_reasons = {}
         self.client_error_reasons = {}
+        # Verdict reasons the ladder copies: a blocked restart, a backend cancellation result.
+        self.restart_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks
@@ -1701,9 +1703,11 @@ async def _restart(run: _Run, target: Target) -> bool:
     run.observations[target.name]["restart"] = observation
     if not target.restart_command:
         observation["reason"] = "Explicit restart requires a configured restart_command"
+        run.restart_reasons[target.name] = rc.reason("restart_command_missing")
         return False
     if not run.allowed(target.name):
         observation["reason"] = "No remaining run budget for restart and readiness"
+        run.restart_reasons[target.name] = rc.reason("budget_limited")
         return False
     process = None
     started = clock.monotonic()
@@ -1717,12 +1721,14 @@ async def _restart(run: _Run, target: Target) -> bool:
         observation["hook_ms"] = round((clock.monotonic()-started)*1000, 3)
         if process.returncode:
             observation["reason"] = f"Restart hook exited with status {process.returncode}"
+            run.restart_reasons[target.name] = rc.reason("restart_hook_failed", exit_status=process.returncode)
             return False
         observation["status"] = states.RESTART_HOOK_COMPLETED
         observation["started_monotonic"] = started
         return True
     except (OSError, TimeoutError) as exc:
         observation["reason"] = f"Restart hook did not complete ({type(exc).__name__})"
+        run.restart_reasons[target.name] = rc.reason("restart_hook_failed")
         return False
     finally:
         if process and process.returncode is None:
@@ -2024,6 +2030,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                     restart["readiness_ms"] = round((clock.monotonic()-restart.pop("started_monotonic"))*1000, 3)
                     if restart["status"] == states.RESTART_BLOCKED:
                         restart["reason"] = "No successful inference within readiness budget"
+                        run.restart_reasons[target.name] = rc.reason("restart_not_ready")
                         run.stop_reason(target.name)
                         return
                 else:
@@ -2590,7 +2597,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         if check_id == "load":
             from giraffe.load_test import result as load_result
             item = load_result(run, target) if check_id in run.config.checks else CheckResult(
-                id=check_id, title=title, target=target.name, required=False, status="skipped", summary="Not selected.")
+                id=check_id, title=title, target=target.name, required=False, status="skipped", summary="Not selected.",
+                reasons=[rc.reason("not_selected")])
             if item.status == "pass" and (measured := load_pass(item.metrics, run.config.load_test.pass_criteria)):
                 item.summary = measured
             result.append(item)
@@ -2611,7 +2619,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         if check_id == "generation":
             records = [r for r in records if r.scenario == "generation"]
         metrics = _stats(records, separate_rate_limits=check_id == "serving")
-        status, summary = "pass", "Observed requests met configured checks."
+        # ``why``: the verdict reasons, written with every status (``reasons`` names other lists here).
+        status, summary, why = "pass", "Observed requests met configured checks.", []
         caveat = detail = None
         timing_records = records
         if check_id == "recovery":
@@ -2621,11 +2630,13 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         if check_id in {"first_output", "generation", "recovery"}:
             metrics["timing_quality"] = quality
         if check_id not in config.checks:
-            status, summary = "skipped", "Not selected for this run."
+            status, summary, why = "skipped", "Not selected for this run.", [rc.reason("not_selected")]
         elif observations["restart"] and observations["restart"]["status"] == states.RESTART_BLOCKED:
-            status, summary = "blocked", observations["restart"].get("reason", "Restart readiness unavailable")
+            status, summary, why = "blocked", observations["restart"].get("reason", "Restart readiness unavailable"), [
+                run.restart_reasons.get(target.name, rc.reason("restart_not_ready"))]
         elif observations.get("client_error"):
-            status, summary = "blocked", observations["client_error"]
+            status, summary, why = "blocked", observations["client_error"], rc.lead(
+                run.client_error_reasons.get(target.name), [])
         elif check_id == "gpu":
             from .telemetry import assess_gpu
             metrics, status, summary = assess_gpu(observations["metrics"], config.metrics_max_age_seconds,
@@ -2641,9 +2652,11 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             metrics.update(calibration=observations["context_calibration"], declared_context_limit=config.context_limit,
                            near_limit_coverage=False, observed_max_input_tokens=None)
         elif not records:
-            status, summary = "inconclusive", "No applicable requests completed within the run budget."
+            status, summary, why = ("inconclusive", "No applicable requests completed within the run budget.",
+                                    [rc.reason("no_applicable_requests_completed")])
             if check_id in run.unfinished[target.name]:
                 metrics["reason_code"] = "unfinished"
+                why = [rc.reason("unfinished")]
         elif check_id == "access":
             denied = [r for r in records if r.http_status in {401, 403}]
             disconnected = [r for r in records if r.http_status is None and request_outcome(r) == "failed"
@@ -2653,8 +2666,12 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             if denied or disconnected:
                 status = "blocked" if not any(request_outcome(r) == "ok" for r in records) else "fail"
                 summary = "Authentication or transport continuity failed on the configured route."
+                why = [rc.reason("auth_or_transport_failed", denied=len(denied), disconnected=len(disconnected),
+                                 failed=[name for name, seen in (("auth_denied", denied), ("transport_failed", disconnected))
+                                         if seen])]
             elif not any(request_outcome(r) == "ok" for r in records):
-                status, summary = "inconclusive", "No valid access response; timeout or inference failure observed."
+                status, summary, why = ("inconclusive", "No valid access response; timeout or inference failure observed.",
+                                        [rc.reason("no_valid_access_response")])
             else:
                 summary = "Configured route accepted requests; TLS trust is enforced for HTTPS."
             metrics["tls"] = "verified by transport" if target.url.startswith("https:") else "not applicable (HTTP)"
@@ -2662,17 +2679,23 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         elif check_id == "serving":
             if metrics["error_rate"] is not None and metrics["error_rate"] > limits.max_error_rate:
                 status, summary = "fail", "Invalid completions, errors or timeouts exceeded the configured allowance."
+                why = [rc.reason("error_rate_exceeded", error_rate=metrics["error_rate"],
+                                 max_error_rate=limits.max_error_rate, rate_limited=metrics["rate_limited"])]
                 if metrics["rate_limited"]:
                     summary += f" {metrics['rate_limited']} requests were also rate limited (HTTP 429)."
             elif metrics["rate_limited"]:
                 status, summary = "inconclusive", f"{metrics['rate_limited']} requests were rate limited (HTTP 429)."
                 metrics["reason_code"] = "rate_limited"
+                why = [rc.reason("rate_limited", rate_limited=metrics["rate_limited"])]
             elif metrics["reasoning_budget_exhausted"]:
-                status, summary = "inconclusive", "Reasoning exhausted the output budget before an answer."
+                status, summary, why = ("inconclusive", "Reasoning exhausted the output budget before an answer.",
+                                        [rc.reason("reasoning_budget_exhausted", count=metrics["reasoning_budget_exhausted"])])
             elif (not metrics["evaluated"] and not metrics["not_dispatched"]
                   and check_id not in run.unfinished[target.name]):
                 # Preparation failures and unfinished runs keep their own later reasons.
-                status, summary = "inconclusive", "No request reached an evaluated outcome; every request was stopped or not sent."
+                status, summary, why = ("inconclusive",
+                                        "No request reached an evaluated outcome; every request was stopped or not sent.",
+                                        [rc.reason("no_evaluated_requests")])
             else:
                 summary = serving_pass(metrics, limits, config.stream, list(dict.fromkeys(r.scenario for r in records)))
         elif check_id in {"first_output", "generation"}:
@@ -3104,14 +3127,15 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             summary = (f"Server stopped: {outcomes['server_stopped']['status']}; "
                        f"answer check: {outcomes['answer']['status']}. {summary}")
         if status == "pass" and check_id in run.unfinished[target.name]:
-            status, summary = "inconclusive", "This check was unfinished when a run budget or stop condition was reached."
+            status, summary, why = ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.",
+                                    [rc.reason("unfinished")])
             metrics["reason_code"] = "unfinished"
         if metrics.get("completed", 0) < limits.min_samples and status not in {"skipped", "blocked"}:
             metrics["low_confidence"] = True
         result.append(CheckResult(id=check_id, target=target.name, title=title, status=status,
                                   required=not optional and check_id in config.checks,
                                   summary=summary, caveat=caveat, detail=detail, metrics=metrics,
-                                  evidence_ids=[r.id for r in records]))
+                                  evidence_ids=[r.id for r in records], reasons=why))
     from giraffe.workloads import results
     workload_results = results(run, target, _stats, _timing_violations, _missing_timing)
     for check in workload_results:

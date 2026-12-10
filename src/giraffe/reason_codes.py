@@ -131,6 +131,8 @@ CLIENT_SETUP_CAUSES = frozenset({"credential_env_missing", "http_client_error", 
                                  "tokenizer_unavailable"})
 BLOCKERS = frozenset({"open_file_limit", "tokenizer_unavailable", "preflight_failed"})
 UNMAPPED_CAUSE = "unmapped_cause"
+# The ``phase`` of a recovery or scale-down window cause.
+WINDOW_PHASES = frozenset({"recovery", "continuity", "drain_window", "post_removal"})
 
 VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Cross-cutting overlays after the ladder (runner._checks, runner._run_suite).
@@ -175,6 +177,27 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "run_blocked_before_check": ReasonSpec(frozenset({BLOCKED})),
     # mapped_reason's production fallback: the check keeps its branch's status and sentence.
     UNMAPPED_CAUSE: ReasonSpec(NON_PASS),
+    # Runner ladder (runner._checks): cross-cutting causes.
+    "not_selected": ReasonSpec(frozenset({SKIPPED})),
+    "unfinished": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"no_records": "bool"}),
+    "no_applicable_requests_completed": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "reasoning_budget_exhausted": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "count": "int", "fixture": "str", "phase": "str"}, values={"fixture": frozenset({"followup", "stop"}),
+                                                                  "phase": WINDOW_PHASES}),
+    "rate_limited": ReasonSpec(frozenset({INCONCLUSIVE}), required={"rate_limited": "int"}),
+    "error_rate_exceeded": ReasonSpec(frozenset({FAIL}), optional={
+        "error_rate": "float", "max_error_rate": "float", "phase": "str", "rate_limited": "int"},
+        values={"phase": frozenset({"sustained"})}),
+    # Ladder head: restart and client setup.
+    "restart_command_missing": ReasonSpec(frozenset({BLOCKED})),
+    "restart_hook_failed": ReasonSpec(frozenset({BLOCKED}), optional={"exit_status": "int"}),
+    "restart_not_ready": ReasonSpec(frozenset({BLOCKED, INCONCLUSIVE})),
+    # access, serving.
+    "auth_or_transport_failed": ReasonSpec(frozenset({BLOCKED, FAIL}), required={
+        "failed": "list[str]", "denied": "int", "disconnected": "int"},
+        values={"failed": frozenset({"auth_denied", "transport_failed"})}),
+    "no_valid_access_response": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "no_evaluated_requests": ReasonSpec(frozenset({INCONCLUSIVE})),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -182,7 +205,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
 VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {}
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
-LABELLED_CHECKS: frozenset[str] = frozenset({"baseline"})
+LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving"})
 
 _logger = logging.getLogger(__name__)
 

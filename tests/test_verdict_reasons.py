@@ -106,16 +106,16 @@ def test_runtime_gate_rejects_each_rule(check, problem, monkeypatch, caplog):
 
 
 def test_runtime_gate_requires_reasons_only_for_labelled_checks():
-    unlabelled = _check("fail", check_id="serving")
-    assert "serving" not in rc.LABELLED_CHECKS
+    unlabelled = _check("fail", check_id="sessions")
+    assert "sessions" not in rc.LABELLED_CHECKS
     rc.check_reasons(unlabelled)
     with pytest.raises(AssertionError, match="no reason"):
         rc.check_reasons(unlabelled, labelled=True)
     # Reasons present on an unlabelled check are still checked.
     with pytest.raises(AssertionError, match="does not allow status"):
-        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="serving"))
+        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="sessions"))
     rc.check_reasons(_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError"]),
-                                     rc.reason("not_dispatched")], check_id="serving"))
+                                     rc.reason("not_dispatched")], check_id="sessions"))
 
 
 # --- G2: static pairing gate --------------------------------------------------------------------
@@ -522,13 +522,18 @@ def test_verdict_reasons_are_a_closed_snapshot():
         return {name: sorted(value) if isinstance(value, frozenset) else value for name, value in spec.values.items()}
     snapshot = {code: [sorted(spec.statuses), dict(spec.required), dict(spec.optional), values(spec)]
                 for code, spec in sorted(rc.VERDICT_REASONS.items())}
-    assert list(snapshot) == [
+    assert list(snapshot) == sorted([
+        # PR 2: overlays, recovery, baseline, synthesised checks.
         "baseline_check_not_covered", "baseline_load_acceptance_unverified", "baseline_nothing_comparable",
         "baseline_partially_comparable", "baseline_regression", "blocked_before_start", "budget_limited",
         "client_setup_failed", "endpoint_unavailable", "endpoint_unresponsive", "error_threshold_reached",
         "giraffe_stopped_before_finish", "internal_error", "memory_limit_reached", "not_dispatched",
         "run_blocked_before_check", "run_stopped_by_user", "time_limited", "unmapped_cause",
-    ]
+        # PR 3: the runner ladder.
+        "not_selected", "unfinished", "no_applicable_requests_completed", "reasoning_budget_exhausted",
+        "rate_limited", "error_rate_exceeded", "restart_command_missing", "restart_hook_failed",
+        "restart_not_ready", "auth_or_transport_failed", "no_valid_access_response", "no_evaluated_requests",
+    ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
         "credential_env_missing", "http_client_error", "local_os_error", "tokenizer_unavailable"]}]
@@ -537,7 +542,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["baseline_nothing_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"]}
     assert rc.VERDICT_REASON_MAPS == {}
-    assert rc.LABELLED_CHECKS == frozenset({"baseline"})
+    assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving"})
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES
