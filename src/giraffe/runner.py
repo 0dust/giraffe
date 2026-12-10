@@ -641,6 +641,10 @@ class _Run:
             self.exempt_counts[target][exempt_reason] += 1
         self._publish_request_counts()
 
+    def sent_total(self, *, charged: bool = False) -> int:
+        """Run-wide requests that reached transport; ``charged`` leaves out budget-exempt ones."""
+        return sum((self.charged_sent_counts if charged else self.sent_counts).values())
+
     def request_counts(self, *, saved_counts=None) -> dict:
         """Snapshot charged offers, actual dispatches, and retained measurements."""
         saved = (Counter(record.target for record in self.records
@@ -659,7 +663,7 @@ class _Run:
                 "saved_observations": saved[target.name],
                 "budget_exempt_by_reason": dict(exempt),
             }
-        return {"sent": sum(self.sent_counts.values()), "budget_counted": self.budget_used,
+        return {"sent": self.sent_total(), "budget_counted": self.budget_used,
                 "budget_counted_unsent": sum(self.budget_unsent_counts.values()), "complete": True, "available": True,
                 "budget_exempt": sum(reasons.values()), "saved_observations": sum(saved.values()),
                 "budget_exempt_by_reason": dict(reasons), "targets": targets}
