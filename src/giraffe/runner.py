@@ -3033,19 +3033,21 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 summary, parts = answer_verdict(check_id, kind, answer_failures, answered, metrics, limits,
                                                 mechanism, problems)
                 detail = "\n".join(parts)
+        prefix = ""  # Every cancellation part, in front of whatever sentence the verdict ends with.
         if check_id == "cancellation" and "cancellation_results" in metrics and "answer_verdict" not in metrics:
             outcomes = metrics["cancellation_results"]
-            summary = (f"Client cancelled: {outcomes['client_cancelled']['status']}; "
-                       f"follow-up: {outcomes['followup']['status']}; "
-                       f"output limits: {outcomes['output_limits']['status']}; "
-                       f"server stopped: {outcomes['server_stopped']['status']}; "
-                       f"answer check: {outcomes['answer']['status']}. {summary}")
+            prefix = (f"Client cancelled: {outcomes['client_cancelled']['status']}; "
+                      f"follow-up: {outcomes['followup']['status']}; "
+                      f"output limits: {outcomes['output_limits']['status']}; "
+                      f"server stopped: {outcomes['server_stopped']['status']}; "
+                      f"answer check: {outcomes['answer']['status']}. ")
         # A cut-short check says so, also when only cancellation's server stop was unconfirmed:
         # the unrun requests, not the server evidence, are what to fix first.
         if check_id in run.unfinished[target.name] and (status == "pass" or (
                 check_id == "cancellation" and server_stop_only({"status": status, "cause": metrics.get("mechanism_cause")}))):
             status, summary = "inconclusive", "This check was unfinished when a run budget or stop condition was reached."
             metrics["reason_code"] = "unfinished"
+        summary = prefix + summary
         if metrics.get("completed", 0) < limits.min_samples and status not in {"skipped", "blocked"}:
             metrics["low_confidence"] = True
         result.append(CheckResult(id=check_id, target=target.name, title=title, status=status,
@@ -3348,6 +3350,14 @@ def _verdict_summary(check, config, records, budget, engine=None):
                   else answer_remedy(check.id, verdict["kind"], metrics["answer_misses"], metrics["answer_failures"]))
     elif check.status == "fail" and check.id in {"cancellation", "recovery"} and metrics.get("mechanism_cause"):
         remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [])
+    # The cancellation cause names the step, ahead of generic output-budget advice: a reasoning-budget
+    # record elsewhere in the check must not replace, say, the missing-trace step. Its own
+    # reasoning_budget cause keeps the generic, figure-specific budget advice below.
+    elif (check.id == "cancellation" and check.status == "inconclusive" and reason != "unfinished"
+          and metrics.get("mechanism_cause") in _CAUSE_STEPS["cancellation"]
+          and metrics["mechanism_cause"] != "reasoning_budget"):
+        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [],
+                                  (metrics.get("cancellation_results") or {}).get("server_stopped"))
     elif check.status == "fail" and metrics.get("concurrency_role") == "untested":
         remedy = ("compare the expected and received answers, then rerun with --simultaneous-limit 1 --default-concurrency 1 to see whether the "
                   "misses depend on concurrent load")
@@ -3410,10 +3420,6 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = _deadline_guidance(config).rstrip(".")
     elif check.id == "gateway_attribution" and reason == "budget_limited":
         remedy = f"raise max_requests (or --max-requests) to at least {check.remediation['minimum']} and rerun the configured attribution probes"
-    elif (check.id == "cancellation" and check.status == "inconclusive" and reason != "unfinished"
-          and metrics.get("mechanism_cause") in _CAUSE_STEPS["cancellation"]):
-        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [],
-                                  (metrics.get("cancellation_results") or {}).get("server_stopped"))
     elif any(word in text for word in ("run budget", "run deadline", "no applicable")):
         remedy = budget + (" Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic"
                           if config.max_duration_seconds is not None else "")

@@ -783,7 +783,7 @@ function requestOutcome(record) {
 }
 function renderCancellationResults(metrics){
   const results=metrics.cancellation_results;
-  if(!results)return notice('This older report has no separate server-stop and answer verdicts. Rerun Limits and cancellation to record them.');
+  if(!results?.client_cancelled)return notice('This older report has no separate client, output-limit, follow-up, server-stop and answer verdicts. Rerun Limits and cancellation to record them.');
   const counts={
     client_cancelled:result=>`${result.cancelled} / ${result.attempted} cancelled after ${result.cancel_after_chunks} chunks`,
     output_limits:result=>`Output cap ${result.output_cap} · stop sequence ${result.stop_sequence}${result.failed_requests?` · ${counted(result.failed_requests,'request')} failed`:''}`,

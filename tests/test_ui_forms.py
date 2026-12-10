@@ -1431,6 +1431,10 @@ assert.match(probed,/Backend evidence/);assert.match(probed,/Every probe aborted
 assert.ok(keyMetric(check).includes('Server stopped:'));
 assert.ok(keyMetric(check).includes('Answer:'));
 assert.match(renderCancellationResults({{}}),/older report/);
+// A report saved before client/output/follow-up results existed shows the rerun notice, not an error.
+const older={{...check,metrics:{{cancellation_results:{{server_stopped:outcomes.server_stopped,answer:outcomes.answer}}}}}};
+assert.match(renderCheck(older,report),/This older report has no separate client.*Rerun Limits and cancellation/);
+assert.ok(keyMetric(older).includes('Server stopped:'));
 `);
 """
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)

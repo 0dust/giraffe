@@ -242,6 +242,8 @@ class _NoRequests:
     ({"metrics_profile": "tgi"}, {"trace_file": "traces.jsonl"}, True, "runtime_unsupported"),
     ({"metrics_profile": "vllm-v1", "url": "http://10.0.0.5:8000/v1"}, {"trace_file": "traces.jsonl"}, True,
      "remote_target"),
+    ({"url": "https://api.example.com/v1"}, {}, True, "remote_target"),
+    ({"metrics_profile": "tgi", "url": "https://api.example.com/v1"}, {}, True, "runtime_unsupported"),
     ({"metrics_profile": "vllm-v1"}, {}, True, "no_trace_configured"),
     ({"metrics_profile": "ollama"}, {"trace_file": "traces.jsonl"}, True, "no_trace_configured"),
     ({"metrics_profile": "vllm-v1"}, {"trace_file": "/missing/traces.jsonl"}, True, "trace_unavailable"),
@@ -279,3 +281,93 @@ async def test_unmet_ollama_prerequisite_is_named_and_sends_no_requests(tmp_path
 def test_backend_verification_setting_is_gone(make):
     with pytest.raises(ValidationError, match="backend_verification"):
         make()
+
+
+def test_reasoning_model_without_a_trace_gets_the_trace_step_not_budget_advice(monkeypatch):
+    # The output-cap fixture ends as a reasoning-budget record; the cap held, so only server stop is open.
+    from giraffe.client import REASONING_BUDGET_ERROR
+
+    def reasoning_cap(spec, record):
+        if spec.fixture_id.startswith("limits.output_cap"):
+            record.status, record.valid, record.finish_reason = "completed", False, "length"
+            record.output, record.reasoning, record.error = "", "thinking...", REASONING_BUDGET_ERROR
+            record.completion_tokens = record.requested_max_tokens
+    target = Target(name="service", model="local", url="http://localhost:1234", metrics_profile="vllm-v1")
+    _, result = run_cancellation(monkeypatch, settings=config(targets=[target], checks=["cancellation"]),
+                                 change=reasoning_cap)
+    assert result.metrics["reasoning_budget_exhausted"]
+    assert result.metrics["cancellation_results"]["output_limits"]["status"] == "pass"
+    assert result.metrics["mechanism_cause"] == "server_no_trace_configured"
+    assert "To conclude, start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler" in result.summary
+    assert "tokens" not in result.summary.split("To conclude, ", 1)[1]
+
+
+@pytest.mark.parametrize("fault,status,cause", [
+    (None, "inconclusive", "no_stream"),
+    ("cap", "fail", "output_cap"),
+    ("followup", "fail", "followup_failed"),
+])
+def test_streaming_off_still_fails_a_failing_section(monkeypatch, fault, status, cause):
+    def change(spec, record):
+        if fault == "cap" and spec.fixture_id.startswith("limits.output_cap"):
+            record.completion_tokens = record.output_tokens = (record.requested_max_tokens or 8) + 5
+        if fault == "followup" and spec.scenario == "cancellation_probe":
+            record.status, record.valid = "failed", False
+    _, result = run_cancellation(monkeypatch, settings=config(checks=["cancellation"], stream=False), change=change)
+    statuses = {key: result.metrics["cancellation_results"][key]["status"] for key in SECTIONS}
+    assert (result.status, result.metrics["mechanism_cause"]) == (status, cause), statuses
+    assert statuses["client_cancelled"] == "inconclusive"
+    assert result.metrics["cancellation_results"]["server_stopped"]["reason"] == "no_stream"
+    # Same invariant as streaming runs (answers are exempt without streaming: F5).
+    others = {key: value for key, value in statuses.items() if key != "answer"}
+    assert ("fail" in others.values()) == (status == "fail")
+
+
+def test_cut_short_run_keeps_every_part_in_front_of_the_unfinished_sentence(monkeypatch):
+    # A stop with no budget or deadline rewrite leaves cancellation unfinished: everything that ran
+    # passed and server stop alone is open, so the check is unfinished with every part still named.
+    import giraffe.backend_cancellation
+    real = giraffe.backend_cancellation.exercise
+
+    async def cut_short(run, target, client, fixtures):
+        await real(run, target, client, fixtures)
+        run.mark_unfinished(target.name, ["cancellation"])
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", cut_short)
+    _, result = run_cancellation(monkeypatch)
+    assert result.metrics["mechanism_cause"] == "server_runtime_undeclared"
+    assert (result.status, result.metrics["reason_code"]) == ("inconclusive", "unfinished")
+    assert result.summary.startswith("Client cancelled: pass; follow-up: pass; output limits: pass; "
+                                     "server stopped: inconclusive; answer check: pass. "
+                                     "This check was unfinished when a run budget or stop condition was reached.")
+
+
+def _record(**changes):
+    from giraffe.models import RequestRecord
+    values = {"id": "r", "target": "t", "fixture_id": "f", "scenario": "client_cancel", "check_ids": ["cancellation"],
+              "started_at": "now", "status": "cancelled", "valid": False, "finish_reason": None,
+              "client_cancelled_at_ns": 1, "client_cancelled_ms": 10, "first_output_ms": 2, "answer_chunks": 5}
+    return RequestRecord(**(values | changes))
+
+
+@pytest.mark.parametrize("chunks,status", [(4, "inconclusive"), (5, "pass"), (6, "pass")])
+def test_client_cut_needs_the_five_chunk_trigger(chunks, status):
+    from giraffe.cancellation_results import client_cancelled
+    section = client_cancelled([_record(answer_chunks=chunks)], 5, True)
+    assert (section["status"], section["cancelled"]) == (status, int(status == "pass"))
+    if status != "pass":
+        assert section["reason"] == "not_exercised"
+
+
+def test_no_follow_up_means_cancellation_was_not_exercised():
+    from giraffe.cancellation_results import NOT_EXERCISED, cancellation_verdict
+    sections = {key: {"status": "pass", "reason": "ok", "summary": "ok"} for key in SECTIONS}
+    sections["followup"] = {"status": "inconclusive", "reason": "not_run", "summary": "No follow-up request ran."}
+    assert cancellation_verdict(sections, {}, True) == ("inconclusive", NOT_EXERCISED, "not_exercised")
+
+
+def test_reasoning_budget_answers_cannot_fail_the_answer_part():
+    from giraffe.cancellation_results import answer
+    spent = _record(id="spent", scenario="cancellation_probe", status="completed", score=False)
+    right = _record(id="right", scenario="cancellation_probe", status="completed", score=True)
+    assert answer([spent, right], {"spent"})["status"] != "fail"
+    assert answer([spent, right], set())["status"] == "fail"

@@ -146,6 +146,7 @@ def cancellation_verdict(sections: dict, metrics: dict, stream: bool) -> tuple[s
         status, summary, cause = "inconclusive", "Some completed answer fixtures could not be scored.", "unscored_answers"
     else:
         status, summary, cause = "pass", cancellation_pass(metrics, server), None
-    if not stream:
+    # Without streaming nothing could be cancelled, but a failed output limit or follow-up still fails.
+    if not stream and status != "fail":
         status, summary, cause = "inconclusive", "client cancellation requires streaming", "no_stream"
     return status, summary, cause

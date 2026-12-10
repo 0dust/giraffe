@@ -160,12 +160,13 @@ def _early_exit(run, target, options) -> tuple[str | None, str | None]:
     runtime = _declared_runtime(target)
     if not run.config.stream:
         return "no_stream", runtime
-    if runtime is None:
-        return "runtime_undeclared", None
-    if runtime not in SUPPORTED_RUNTIMES:
+    if runtime is not None and runtime not in SUPPORTED_RUNTIMES:
         return "runtime_unsupported", runtime
+    # A remote endpoint cannot share Giraffe's clock whatever its engine, so that is what to fix first.
     if urlsplit(target.url).hostname not in {"localhost", "127.0.0.1", "::1"}:
         return "remote_target", runtime
+    if runtime is None:
+        return "runtime_undeclared", None
     if not options["server_log" if runtime == "ollama" else "trace_file"]:
         return "no_trace_configured", runtime
     return None, runtime
