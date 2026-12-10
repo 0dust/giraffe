@@ -528,3 +528,21 @@ def test_stale_final_polls_keep_existing_cleanup_boundaries(monkeypatch, stop_at
     assert observed['snapshots'] <= observed['sample_limit'], observed
     if stop_at == 'sample_cap':
         assert observed['snapshots'] == observed['sample_limit'], observed
+
+
+def test_strict_offer_transition_error_surfaces_after_cleanup(monkeypatch):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _strict_offer_transition_error_scenario(monkeypatch))
+
+
+async def _strict_offer_transition_error_scenario(monkeypatch):
+    from giraffe import states
+    from giraffe.scale_down import execute
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
+    monkeypatch.setitem(states.OFFER_TRANSITIONS, 'dispatching',
+                        frozenset(states.OFFER_TRANSITIONS['dispatching']) - {'started'})
+    run, target, client, fixtures, _ = make_run()
+    with pytest.raises(states.OfferTransitionError):
+        await execute(run, target, client, fixtures)
+    assert run.slots.qsize() == run.slots.maxsize
+    assert run.scale_down_control.status()['phase'] == 'finished'

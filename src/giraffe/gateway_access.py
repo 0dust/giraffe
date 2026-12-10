@@ -294,12 +294,13 @@ def result(run, target):
     settings = run.config.gateway_access
     data = run.observations[target.name].get("gateway_access", {})
     rows = data.get("cases", [])
+    statuses = []
     for row in rows:
         states.check_gateway_access_observation(row["observed"], row.get("reason"))
-        states.gateway_access_case_status(row["expected"], row["observed"])
+        statuses.append(states.gateway_access_case_status(row["expected"], row["observed"]))
     matrix = {row["expected"] for row in rows} == {states.GATEWAY_ACCESS_ALLOW, states.GATEWAY_ACCESS_DENY}
     complete = bool(rows) and matrix and all(row["observed"] != states.GATEWAY_ACCESS_UNVERIFIED for row in rows)
-    status = ("fail" if any(row["status"] == "fail" for row in rows) else
+    status = ("fail" if "fail" in statuses else
               "pass" if complete else "inconclusive")
     summary = ("Observed access differs from the declared policy." if status == "fail" else
                "Declared allow and deny cases matched the observed responses." if status == "pass" else

@@ -748,8 +748,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
             for task in pending:
                 if not task.done():
                     task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            outcomes = await asyncio.gather(*pending, return_exceptions=True) if pending else []
             # A response arriving after client completion may have been captured
             # earlier. Wait for this sampler to start a new collection after the
             # client join, within the same cleanup window.
@@ -771,6 +770,10 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
                    and record.id in evidence.long_request_ids for record in run.records):
                 evidence.limitations.append("The client completion allowance or a run limit interrupted active work.")
             control.set_phase("finished")
+            if states.STRICT_TRANSITIONS:
+                for outcome in outcomes:
+                    if isinstance(outcome, states.OfferTransitionError):
+                        raise outcome
 
 
 def result(run, target):

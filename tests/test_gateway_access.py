@@ -358,3 +358,14 @@ async def test_access_baseline_requires_integer_workload_versions_on_both_sides(
     assert all(row["status"] == expected for row in rows)
     if expected == "inconclusive":
         assert all("workload version differs or is missing" in row["reason"] for row in rows)
+
+
+def test_result_uses_computed_case_status_not_recorded_status():
+    from giraffe import gateway_access, states
+    cfg = config()
+    run = _Run(cfg, None, None)
+    rows = [gateway_access._row(case) for case in cfg.gateway_access.cases]
+    for row in rows[:2]:
+        row.update(observed=states.GATEWAY_ACCESS_DENY, reason="gateway_model_access", status="pass")
+    run.observations["proxy"]["gateway_access"] = {"cases": rows}
+    assert gateway_access.result(run, cfg.targets[0]).status == "fail"
