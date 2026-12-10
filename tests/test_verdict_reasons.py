@@ -128,7 +128,7 @@ VERDICT_FUNCTIONS = [
     ("runner.py", "_run_suite", None, "reasons"),
     ("evidence.py", "_recovered_report", None, "reasons"),
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
-    ("cli.py", "_blocked_outputs", None, "reasons"),
+    ("cli.py", "_blocked_before_start", None, "reasons"),
     ("summary_model.py", "checks_with_baseline_notes", None, "reasons"),
 ]
 # Non-literal status writes, keyed by function and the status expression's source text.
@@ -788,6 +788,124 @@ def test_ci_outputs_of_a_blocked_run_name_the_guard(blocker, code, expected, tmp
     for check in report.checks:
         assert check.status == "blocked"
         assert_reasons(check, code, sentence=reason, blocker=expected)
+
+
+# The --json object and stderr line each guard printed before the reason was added: unchanged but for "reasons".
+_OPEN_FILE_ERRORS = [{"msg": "Synthetic open-file blocker", "type": "open_files"}]
+PRE_START_BLOCKS = [
+    ("preflight", "preflight_failed",
+     {"target": "local", "message": "Synthetic preflight blocker. Use --skip-preflight to run anyway."},
+     "giraffe: preflight failed for local: Synthetic preflight blocker. Use --skip-preflight to run anyway.\n"),
+    ("tokenizer", "tokenizer_unavailable", {"message": "Synthetic tokenizer blocker"},
+     "giraffe: Synthetic tokenizer blocker\n"),
+    ("open_files", "open_file_limit", {"message": "Synthetic open-file blocker", "errors": _OPEN_FILE_ERRORS},
+     "giraffe: Synthetic open-file blocker\n"),
+]
+
+
+@pytest.mark.parametrize("ci_files", [False, True])
+@pytest.mark.parametrize(("guard", "blocker", "details", "stderr"), PRE_START_BLOCKS)
+def test_cli_json_of_a_run_blocked_before_start_names_the_guard(guard, blocker, details, stderr, ci_files,
+                                                                 tmp_path, monkeypatch, capsys):
+    """The reviewer's repro and its two siblings, through ``main`` with ``--json``, with and without CI files."""
+    import xml.etree.ElementTree as ET
+    from giraffe import cli
+    from giraffe.local_tokenizer import TokenizerUnavailable
+    from giraffe.preflight import PreflightError
+
+    async def prepare(*args):
+        if guard == "tokenizer":
+            raise TokenizerUnavailable("Synthetic tokenizer blocker")
+
+    async def preflight(*args, **kwargs):
+        raise PreflightError("Synthetic preflight blocker", blocking=True)
+
+    monkeypatch.setattr("giraffe.local_tokenizer.ensure_tokenizers", prepare)
+    monkeypatch.setattr("giraffe.preflight.check_target", preflight)
+    if guard == "open_files":
+        monkeypatch.setattr("giraffe.open_files.open_file_guard", lambda *a, **kw: {
+            "errors": [dict(item) for item in _OPEN_FILE_ERRORS], "warnings": []})
+    monkeypatch.setattr("giraffe.cli._run", lambda *a, **kw: pytest.fail("blocked suite executed"))
+    validated, written, ci_outputs, check_reasons = [], [], cli._ci_outputs, rc.check_reasons
+    monkeypatch.setattr(rc, "check_reasons", lambda check, **kw: (validated.append(check), check_reasons(check, **kw)))
+    monkeypatch.setattr(cli, "_ci_outputs", lambda report, *args: (written.append(report), ci_outputs(report, *args)))
+    junit, summary = tmp_path / "blocked.xml", tmp_path / "blocked.md"
+    files = ["--junit", str(junit), "--summary-md", str(summary)] if ci_files else []
+    assert cli.main(["run", "--url", "http://localhost:8000/v1", "--model", "test", "--checks", "serving", "--json",
+                     "--output", str(tmp_path / "run"), *files]) == states.EXIT_CODE_BLOCKED
+    captured = capsys.readouterr()
+    reasons = [{"code": "blocked_before_start", "params": {"blocker": blocker}}]
+    assert json.loads(captured.out) == {"kind": "run", "outcome": "blocked", "exit_code": 3, "abort_reason": None,
+                                        "stop_kind": None, **details, "reasons": reasons}
+    assert captured.err == stderr
+    # The JSON reason is the one the runtime gate validated on every synthesised check.
+    [report] = written
+    assert validated == report.checks and len(report.checks) == 1
+    for check in report.checks:
+        assert [item.model_dump(mode="json") for item in check.reasons] == reasons
+        assert_reasons(check, "blocked_before_start", sentence=details["message"], blocker=blocker)
+    assert junit.exists() == summary.exists() == ci_files
+    if ci_files:
+        [case] = ET.parse(junit).findall(".//testcase")
+        assert case.find("error").get("message") == details["message"]
+        assert details["message"] in summary.read_text()
+    assert not (tmp_path / "run").exists()
+
+
+def pre_start_block_problems(source: str) -> list[str]:
+    """Every pre-start blocked exit in cli.py goes through ``_blocked_before_start``, once per blocker."""
+    tree = ast.parse(source)
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    if "_blocked_before_start" not in functions or "_main" not in functions:
+        return ["cli.py: _blocked_before_start or _main not found"]
+    owner = {id(node) for node in ast.walk(functions["_blocked_before_start"])}
+    problems = []
+    for node in ast.walk(tree):
+        if id(node) in owner:
+            continue
+        if isinstance(node, ast.Return) and node.value is not None and "EXIT_CODE_BLOCKED" in ast.unparse(node.value):
+            problems.append(f"cli.py:{node.lineno}: returns EXIT_CODE_BLOCKED outside _blocked_before_start")
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "emit" and (
+                node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "blocked"
+                or any("EXIT_CODE_BLOCKED" in ast.unparse(arg) for arg in node.args)):
+            problems.append(f"cli.py:{node.lineno}: emits a blocked outcome outside _blocked_before_start")
+        if _rc_call(node, "reason") and node.args and ast.unparse(node.args[0]) == "'blocked_before_start'":
+            problems.append(f"cli.py:{node.lineno}: builds blocked_before_start outside _blocked_before_start")
+    returned = {id(node.value) for node in ast.walk(functions["_main"]) if isinstance(node, ast.Return)}
+    calls = [node for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and ast.unparse(node.func) == "_blocked_before_start"]
+    for call in calls:
+        if id(call) not in returned:
+            problems.append(f"cli.py:{call.lineno}: _blocked_before_start's exit code is not what _main returns")
+    blockers = sorted(call.args[4].value for call in calls if len(call.args) > 4 and isinstance(call.args[4], ast.Constant))
+    if blockers != sorted(rc.BLOCKERS):
+        problems.append(f"cli.py: blockers {blockers} are not one call per BLOCKERS value")
+    return problems
+
+
+def test_every_pre_start_block_goes_through_one_function():
+    assert pre_start_block_problems((SRC / "cli.py").read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(("old", "new", "problem"), [
+    ("            if guard[\"errors\"]:\n",
+     "            if guard[\"errors\"]:\n                emit(\"blocked\", 3, message='x')\n",
+     "emits a blocked outcome outside"),
+    ("                return _blocked_before_start(config, args, directory, emit if json_output else None,\n"
+     "                                             \"preflight_failed\"",
+     "                _blocked_before_start(config, args, directory, emit if json_output else None,\n"
+     "                                             \"preflight_failed\"",
+     "exit code is not what _main returns"),
+    ("        except TokenizerUnavailable as error:\n",
+     "        except TokenizerUnavailable as error:\n            return states.EXIT_CODE_BLOCKED\n",
+     "returns EXIT_CODE_BLOCKED outside"),
+    ("\"tokenizer_unavailable\", str(error))", "\"open_file_limit\", str(error))", "not one call per BLOCKERS value"),
+])
+def test_pre_start_block_gate_fails_when_a_site_drifts(old, new, problem):
+    source = (SRC / "cli.py").read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    problems = pre_start_block_problems(source.replace(old, new))
+    assert len(problems) == 1 and problem in problems[0], problems
 
 
 def test_blocked_report_fills_missing_selected_checks_with_their_code():

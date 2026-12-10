@@ -169,7 +169,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                                              optional={"min_samples": "int"}),
     "baseline_load_acceptance_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "not_established_in_current": "int", "not_tested_in_current": "int", "work_changed": "int"}),
-    # Synthesised checks (cli._blocked_outputs, summary_model.checks_with_baseline_notes).
+    # Synthesised checks (cli._blocked_before_start, summary_model.checks_with_baseline_notes).
     "blocked_before_start": ReasonSpec(frozenset({BLOCKED}), required={"blocker": "str"},
                                        values={"blocker": BLOCKERS}),
     "run_blocked_before_check": ReasonSpec(frozenset({BLOCKED})),
