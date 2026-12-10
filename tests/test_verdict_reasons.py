@@ -767,6 +767,9 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "sustained_not_fully_observed", "recovery_ratio_evidence_missing", "gpu_device_disappeared",
         "gpu_device_errors", "gpu_xid_history_unknown", "gpu_telemetry_truncated", "gpu_coverage_short",
         "gpu_samples_stale", "gpu_coverage_unverified", "gpu_observation_window_incomplete",
+        # PR 4: workloads (prefix, shared tail).
+        "cache_reporting_not_discriminative", "cache_evidence_missing", "prefix_below_cache_block",
+        "prefix_reuse_not_observed", "insufficient_cache_reuse", "context_length_rejected", "workload_limits_violated",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [

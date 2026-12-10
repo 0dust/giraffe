@@ -287,6 +287,24 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "gpu_coverage_unverified": ReasonSpec(frozenset({INCONCLUSIVE})),
     "gpu_observation_window_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
         "end_scrape_fresh": "bool", "window_seconds": "float"}),
+    # Workloads (workloads.results). The prefix check is built without ``required``, so
+    # CheckResult.observation_defaults turns its every fail into inconclusive: a code a prefix
+    # check can lead with after a ladder fail lists inconclusive.
+    "cache_reporting_not_discriminative": ReasonSpec(frozenset({INCONCLUSIVE}),
+                                                     required={"misses": "int", "observed": "int"}),
+    "cache_evidence_missing": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "side": "str", "misses": "int", "observed": "int"}, optional={"controls": "int", "required": "int"},
+        values={"side": frozenset({"controls", "repeats"})}),
+    "prefix_below_cache_block": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "max_prefix_tokens": "float", "misses": "int", "observed": "int"}),
+    "prefix_reuse_not_observed": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "misses": "int", "observed": "int", "planned": "int"}),
+    "insufficient_cache_reuse": ReasonSpec(frozenset({INCONCLUSIVE}), required={"verified": "int", "required": "int"}),
+    "context_length_rejected": ReasonSpec(frozenset({INCONCLUSIVE}), required={"rejected": "int"}),
+    # The shared tail of every workload check.
+    "workload_limits_violated": ReasonSpec(frozenset({FAIL, INCONCLUSIVE}), required={
+        "violated": "list[str]", "cap_violations": "int", "failed_tasks": "int", "max_error_rate": "float"},
+        optional={"error_rate": "float"}, values={"violated": frozenset({"output_cap", "task_check", "error_rate"})}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.

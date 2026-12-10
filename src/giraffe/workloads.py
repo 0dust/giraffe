@@ -7,7 +7,7 @@ import random
 import uuid
 from collections import Counter
 
-from giraffe import clock
+from giraffe import clock, reason_codes as rc
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import corpus_width, refill, sample_count
 from giraffe.request_outcome import request_outcome
@@ -629,7 +629,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
         quality = run_quality(run, records, target.name, configured_metrics(config.limits, check))
         saturated = quality["status"] == "client_delayed"
         metrics["timing_quality"] = quality
-        status = "pass"
+        status, why = "pass", []
         summary = "Bounded workload observed; untested combinations remain unverified."
         minimum = config.limits.min_samples
         groups = {}
@@ -705,20 +705,37 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             metrics["cache_controls_discriminative"] = bool(controls) and not any(reused(r) for r in controls)
             counts = f"{misses} of {len(observed)} repeat misses."
             if any(reused(r) for r in controls):
-                status, summary = "inconclusive", "cache reporting not discriminative: independent controls also report reuse; " + counts
+                status, summary, why = (
+                    "inconclusive", "cache reporting not discriminative: independent controls also report reuse; " + counts,
+                    [rc.reason("cache_reporting_not_discriminative", misses=misses, observed=len(observed))])
             elif len(controls) < minimum or len(controls) != config.prefix.repeats:
-                status, summary = "inconclusive", "cache reuse unverified: missing independent-control cache evidence; " + counts
+                status, summary, why = (
+                    "inconclusive", "cache reuse unverified: missing independent-control cache evidence; " + counts,
+                    [rc.reason("cache_evidence_missing", side="controls", controls=len(controls), required=minimum,
+                               misses=misses, observed=len(observed))])
             elif misses > (config.prefix.repeats - 1) / 2:
                 prefix_tokens = [r.input_tokens * r.workload.get("shared_prefix_chars", 0) / max(1, r.input_chars)
                                  for r in observed]
                 if prefix_tokens and max(prefix_tokens) < 512:
-                    status, summary = "inconclusive", "Prefix is estimated below 512 tokens; cache misses do not establish failed reuse; " + counts
+                    status, summary, why = (
+                        "inconclusive",
+                        "Prefix is estimated below 512 tokens; cache misses do not establish failed reuse; " + counts,
+                        [rc.reason("prefix_below_cache_block", max_prefix_tokens=float(max(prefix_tokens)),
+                                   misses=misses, observed=len(observed))])
                 else:
-                    status, summary = "fail", "no prefix reuse observed on a majority of repeats; " + counts
+                    # Built without ``required``, the check turns this fail into inconclusive.
+                    status, summary, why = (
+                        "fail", "no prefix reuse observed on a majority of repeats; " + counts,
+                        [rc.reason("prefix_reuse_not_observed", misses=misses, observed=len(observed),
+                                   planned=config.prefix.repeats - 1)])
             elif len(observed) < config.prefix.repeats - 1:
-                status, summary = "inconclusive", "cache reuse unverified: missing repeated cache/token evidence; " + counts
+                status, summary, why = (
+                    "inconclusive", "cache reuse unverified: missing repeated cache/token evidence; " + counts,
+                    [rc.reason("cache_evidence_missing", side="repeats", misses=misses, observed=len(observed))])
             elif len(verified) < minimum:
-                status, summary = "inconclusive", "cache reuse unverified: insufficient repeats with substantial reuse; " + counts
+                status, summary, why = (
+                    "inconclusive", "cache reuse unverified: insufficient repeats with substantial reuse; " + counts,
+                    [rc.reason("insufficient_cache_reuse", verified=len(verified), required=minimum)])
             else:
                 summary = "Prefix reuse observed with discriminative independent controls; " + counts
             metrics["first_repeat"] = {
@@ -872,7 +889,8 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             metrics["reasoning_budget_unscored"] = len(budget_records)
         successful = assessed_stats["completed"] + (len(budget_records) if check == "prefix" else 0)
         if check != "tools" and successful < minimum and status != "fail":
-            status, summary = "inconclusive", "Too few successful samples for workload acceptance."
+            status, summary, why = ("inconclusive", "Too few successful samples for workload acceptance.",
+                                    [rc.reason("too_few_samples", completed=successful, required=minimum)])
         errors = stats([r for r in assessed if not (
             (check == "consistency" and r.logprob_evidence and
              r.logprob_evidence.status == "rejected" and config.consistency.logprobs and
@@ -897,32 +915,46 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             or (check not in {"consistency"} and any(r.score is False for r in assessed))
             or (errors is not None and errors > config.limits.max_error_rate)
         ):
-            status, summary = (
+            failed_tasks = sum(r.score is False for r in assessed) if check not in {"consistency"} else 0
+            violated = [name for name, hit in (
+                ("output_cap", bool(cap_violations)), ("task_check", failed_tasks > 0),
+                ("error_rate", errors is not None and errors > config.limits.max_error_rate)) if hit]
+            status, summary, why = (
                 "fail",
                 "Workload task checks or request errors violated configured limits; variation and telemetry are assessed separately.",
+                [rc.reason("workload_limits_violated", violated=violated, cap_violations=len(cap_violations),
+                           failed_tasks=failed_tasks, error_rate=errors, max_error_rate=config.limits.max_error_rate)
+                 if errors is not None else
+                 rc.reason("workload_limits_violated", violated=violated, cap_violations=len(cap_violations),
+                           failed_tasks=failed_tasks, max_error_rate=config.limits.max_error_rate)],
             )
         timing = violations(assessed, config.limits)
         missing = missing_timing(assessed, config.limits) if assessed else []
         if missing:
             metrics["missing_timing_metrics"] = missing
             if check != "tools" and status != "fail":
-                status, summary = (
+                status, summary, why = (
                     "inconclusive",
                     "Configured workload timing limits cannot be checked with available measurements.",
+                    [rc.reason("missing_timing", missing_metrics=missing)],
                 )
         if timing:
             metrics["timing_violations"] = timing
             qualified = qualified_violations(assessed, config.limits, quality)
             if qualified:
                 metrics["qualified_timing_violations"] = qualified
-                status, summary = "fail", "Workload exceeded configured timing limits without overlapping client scheduling delay."
+                status, summary, why = (
+                    "fail", "Workload exceeded configured timing limits without overlapping client scheduling delay.",
+                    [rc.reason("timing_limit_exceeded", violations=len(qualified), qualified=True)])
             elif saturated and status != "fail":
-                status, summary = (
+                status, summary, why = (
                     "inconclusive",
                     "Client scheduling delay prevents attributing timing violations to the endpoint.",
+                    [rc.reason("client_delayed", request_ids=timing)],
                 )
             elif not saturated:
-                status, summary = "fail", "Workload exceeded configured timing limits."
+                status, summary, why = ("fail", "Workload exceeded configured timing limits.",
+                                        [rc.reason("timing_limit_exceeded", violations=len(timing), qualified=False)])
         if (
             saturated
             and check != "tools"
@@ -931,17 +963,22 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                      config.limits.stream_gap_ms,
                      config.limits.min_output_tokens_per_second))
         ):
-            status, summary = (
+            status, summary, why = (
                 "inconclusive",
                 "Client scheduling delay prevents qualifying configured workload timing limits.",
+                [rc.reason("client_delayed")],
             )
         if (not records or check in run.unfinished[target.name]) and status == "pass":
-            status, summary = (
+            status, summary, why = (
                 "inconclusive",
                 "Requested workload coverage unfinished within shared budgets.",
+                [rc.reason("unfinished", no_records=not records)],
             )
         if prefix_rejected and status != "fail":
-            status, summary = "inconclusive", "Server rejected a Giraffe-built prefix prompt for context length; token admission estimate did not fit."
+            status, summary, why = (
+                "inconclusive",
+                "Server rejected a Giraffe-built prefix prompt for context length; token admission estimate did not fit.",
+                [rc.reason("context_length_rejected", rejected=len(prefix_rejected))])
         if check == "consistency" and config.consistency.logprobs:
             probability = metrics["logprobs"]
             if not probability["strict"] and any(
@@ -971,6 +1008,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 summary=summary,
                 metrics=metrics,
                 evidence_ids=[r.id for r in records],
+                reasons=why,
             )
         )
     return result
