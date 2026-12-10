@@ -1529,15 +1529,18 @@ def _cache_warmup(valid, arrival):
     }
 
 
-def score_group(settings, point, group, records):
+def score_group(settings, point, group, records, labels=None):
+    """Score one result group; ``labels[shape]`` gets the verdict reason a branch decided its params for."""
     c = settings.pass_criteria
     rows = [r for r in records if r.load_point.get("shape") == group["shape"]]
     local_failure = preparation_failure_reason(rows)
 
-    def result(status, code, reason):
+    def result(status, code, reason, why=None):
         if local_failure and status == "pass":
             status, code, reason = "inconclusive", "not_dispatched", local_failure
         group.update(status=status, reason_code=code, reason=reason)
+        if labels is not None:
+            labels[group["shape"]] = why
         return group
 
     if point.get("blocked"):
@@ -1582,6 +1585,8 @@ def score_group(settings, point, group, records):
             "inconclusive",
             "incomplete_delivery",
             "Scheduled requests were not sent; local drops/lateness are client delivery evidence, not endpoint errors.",
+            rc.reason("incomplete_delivery", not_sent=group["not_sent"], local_drops=group["local_drops"],
+                      late_arrivals=group["late_arrivals"], not_offered=group["not_offered"]),
         )
     if group["cancelled"]:
         return result(
@@ -1608,6 +1613,8 @@ def score_group(settings, point, group, records):
             "inconclusive",
             "missing_case_coverage",
             "An active saved question lacks scored evidence in this result group.",
+            rc.reason("missing_case_coverage",
+                      case_ids=[case for case, count in group["case_coverage"].items() if count == 0]),
         )
     if group["missing_timing"]:
         return result(
@@ -1621,21 +1628,29 @@ def score_group(settings, point, group, records):
     if coverage and coverage["threshold_tokens"] is not None:
         insufficient = [budget for budget in coverage.get("sent_budgets", []) if budget < coverage["threshold_tokens"]]
         if insufficient:
-            return result("inconclusive", "insufficient_coverage", stress_budget_reason(settings, min(insufficient)))
+            return result("inconclusive", "insufficient_coverage", stress_budget_reason(settings, min(insufficient)),
+                          rc.reason("insufficient_coverage", coverage_cause="saved_budget", budget=min(insufficient),
+                                    floor=coverage["threshold_tokens"]))
     qualification = group.get("input_qualification")
     if qualification and not qualification["qualified"]:
-        return result("inconclusive", "input_not_verified", qualification["reason"])
+        return result("inconclusive", "input_not_verified", qualification["reason"],
+                      # input_qualification's two sentences: no reported counts, or counts outside the class.
+                      rc.reason("input_not_verified", size=qualification["size"], target=qualification["target_tokens"],
+                                input_cause="out_of_class" if qualification["known_valid"] else "tokens_not_reported"))
     if coverage:
         if group["shape"].startswith("long_") and coverage["input_verified"] < group["valid"]:
             return result(
                 "inconclusive", "input_not_verified",
                 "Large-input token coverage was not verified for every valid response.",
+                rc.reason("input_not_verified", input_cause="unverified_share"),
             )
         if coverage["output_covered"] is not None and coverage["output_covered"] < group["valid"]:
             return result(
                 "inconclusive",
                 "insufficient_coverage",
                 "An answer ended before the required long-output coverage; length alone is not endpoint failure.",
+                rc.reason("insufficient_coverage", coverage_cause="answer_length", floor=coverage["threshold_tokens"],
+                          covered=coverage["output_covered"], valid=group["valid"]),
             )
     if point["pattern"] == "concurrent" and not point.get("load_qualified"):
         return result("inconclusive", "load_not_delivered", delivery_reason(point))
@@ -1691,9 +1706,10 @@ def assess_point(run, target, settings, point, records):
         }
         for s, v in weights.items()
     }
+    labels = {}
     point["groups"] = [
         score_group(
-            settings, point, measurements(run, target, settings, point, records, s), records
+            settings, point, measurements(run, target, settings, point, records, s), records, labels
         )
         for s in point_shapes(settings, point)
     ]
@@ -1714,6 +1730,8 @@ def assess_point(run, target, settings, point, records):
     point["outcome_counts"] = count_outcomes(records)
     status = aggregate([g["status"] for g in point["groups"]])
     reason = next((g["reason"] for g in point["groups"] if g["status"] == status), "No evidence.")
+    # The interference comparison's own label, for the point code "comparison" (no group has its status).
+    carried = None
     if point["type"] == "interference":
         reverse = settings.workloads.interference.mode == "short_during_long"
         evidence = interference_measurements(
@@ -1781,36 +1799,50 @@ def assess_point(run, target, settings, point, records):
         if status not in {"fail", "blocked"}:
             if not evidence["input_qualification"][heavy_key]["qualified"]:
                 status, reason = "inconclusive", ("Long-answer input not exercised: " if reverse else "long-input probe not exercised: ") + evidence["input_qualification"][heavy_key]["reason"]
+                carried = rc.reason("interference_comparison", causes=["input_not_exercised"])
             elif reverse and (len(evidence["long_output_coverage"]["qualified_request_ids"]) < n
                               or len(evidence["long_output_coverage"]["qualified_request_ids"])
                               != evidence["long_output_coverage"]["background_request_count"]):
                 status, reason = "inconclusive", "Long answers need streamed output and reported output longer than the Short output cap."
+                carried = rc.reason("interference_comparison", causes=["long_answers_not_exercised"])
             elif not all(evidence["input_qualification"][phase]["qualified"] for phase in ("baseline", "probe")):
                 status, reason = "inconclusive", "Short input not exercised in both short-stream comparison windows."
+                carried = rc.reason("interference_comparison", causes=["input_not_exercised"])
             elif not exercised or evidence["slowdown"] is None:
                 status, reason = (
                     "inconclusive",
                     "Trigger or matched overlap was not exercised sufficiently in both full comparison windows.",
                 )
+                carried = rc.reason("interference_comparison", causes=["interference_not_exercised"])
             elif reverse and not evidence["work_comparison"]["qualified"]:
                 status, reason = "inconclusive", evidence["work_comparison"]["reason"]
+                carried = rc.reason("interference_comparison", causes=["work_mismatch"])
             elif evidence["slowdown"] > settings.workloads.interference.max_slowdown:
                 if evidence["timing_quality"]["affected_request_ids"]:
                     status, reason = (
                         "inconclusive",
                         "Client scheduling delay overlapped the matched short-answer slowdown.",
                     )
+                    carried = rc.reason("interference_comparison", causes=["client_delayed"],
+                                        slowdown=evidence["slowdown"],
+                                        max_slowdown=settings.workloads.interference.max_slowdown)
                 else:
                     status, reason = (
                         "fail",
                         "Short-answer completion slowdown exceeded the workload limit.",
                     )
+                    carried = rc.reason("interference_slowdown_exceeded", slowdown=evidence["slowdown"],
+                                        max_slowdown=settings.workloads.interference.max_slowdown)
     local_failure = preparation_failure_reason(records)
     preparation_blocks_pass = bool(local_failure and status == "pass")
     if preparation_blocks_pass:
         status, reason = "inconclusive", local_failure
     code = ("not_dispatched" if preparation_blocks_pass else
             next((g["reason_code"] for g in point["groups"] if g["status"] == status), "comparison"))
+    # The label of the branch that decided ``code``, beside it: what _result_text copies for a carried code.
+    run.load_point_reasons[(target.name, point["id"])] = (
+        None if preparation_blocks_pass else
+        next((labels.get(g["shape"]) for g in point["groups"] if g["status"] == status), carried))
     if point.get("window_extension_note") and not preparation_blocks_pass:
         reason += " " + point["window_extension_note"]
     point.update(status=status, reason=reason, reason_code=code)
@@ -2397,18 +2429,47 @@ def _correctness_cause(members, points, detail):
             labels, refused)
 
 
+def _mapped_reason(run, target, code, members):
+    return rc.mapped_reason(rc.LOAD_POINT_REASONS, code)
+
+
+def _carried_reason(run, target, code, members):
+    """The reason assess_point kept for the branch that decided each condition's code; a failed condition's first."""
+    return next((reason for point in sorted(members, key=lambda p: p["status"] != "fail")
+                 if (reason := run.load_point_reasons.get((target.name, point["id"]))) is not None), None)
+
+
+# Cause codes whose reason is not the bare LOAD_POINT_REASONS code: params from the run, or the
+# reason labelled where the condition's group (score_group) or comparison (assess_point) decided it.
+_GROUP_REASONS = {
+    "run_stopped": lambda run, target, code, members: rc.reason(
+        "run_stopped", stop_kind=run.stop_cause.kind if run.stop_cause is not None else "none"),
+    "context_exceeded": lambda run, target, code, members: rc.reason(
+        "context_exceeded", context=(run.observations[target.name].get("load_test") or {}).get(
+            "context_windows", {}).get(target.name)),
+    "incomplete_delivery": _carried_reason,
+    "missing_case_coverage": _carried_reason,
+    "insufficient_coverage": _carried_reason,
+    "input_not_verified": _carried_reason,
+    "comparison": _carried_reason,
+}
+
+
 def _cause_remedy(run, target, code, members, detail=None, points=()):
+    """(cause sentence, remedy, reasons) for one cause group."""
     if code == "internal_error":
-        return next(p["execution_error"] for p in members if p.get("execution_error")), None
+        return next(p["execution_error"] for p in members if p.get("execution_error")), None, [rc.reason("internal_error")]
     if (run.reason == states.STOP_CANCELLED_BY_USER and code in _USER_STOP_CODES
             and all(p["status"] == "inconclusive" for p in members)):
-        return "stopped by you", None
+        return "stopped by you", None, [rc.reason("run_stopped_by_user")]
     cause, remedy = _DESCRIPTIONS.get(code, (
         "run stopped before sufficient evidence was collected",
         "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
     ))
+    why = rc.lead(_GROUP_REASONS.get(code, _mapped_reason)(run, target, code, members), [])
     if code == "correctness":
         cause, labels, refused = _correctness_cause(members, points, detail)
+        why = [rc.reason("correctness_below_limit", attribution=detail)]
         remedy = {"overlapped": _LOAD_REMEDY, "queued": _SERIAL_REMEDY,
                   "unknown": _COMPARE_REMEDY, "open": _COMPARE_REMEDY}.get(detail, remedy).format(labels)
         if refused:
@@ -2432,7 +2493,7 @@ def _cause_remedy(run, target, code, members, detail=None, points=()):
     elif code == "time_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
         from .runner import _deadline_guidance
         remedy = _deadline_guidance(run.config)
-    return cause, remedy
+    return cause, remedy, why
 
 
 def _cause_groups(points):
@@ -2468,7 +2529,7 @@ def _join_remedies(remedies):
 
 
 def _result_text(run, target, points, status, settings):
-    """(summary, finding, detail) for the load check.
+    """(summary, finding, detail, reasons) for the load check: reasons lead with the stated cause.
 
     The visible verdict is two sentences: the failing count with the leading cause,
     then that cause's next step. Each cause once, with the failing conditions it explains
@@ -2476,7 +2537,7 @@ def _result_text(run, target, points, status, settings):
     """
     if status == "pass":
         text = f"{len(points)} of {len(points)} load conditions passed."
-        return text, text, None
+        return text, text, None, []
     failing = [point for point in points if point["status"] != "pass"]
     counts = Counter(point["status"] for point in failing)
     labels = {"fail": "fail", "blocked": "blocked", "inconclusive": "unfinished"}
@@ -2489,12 +2550,16 @@ def _result_text(run, target, points, status, settings):
     for (code, detail), members in _cause_groups(points).items():
         if code == "load_not_delivered":
             cause, remedy = _delivery_cause_remedy(run, target, detail, members)
+            # ``detail`` is the delivery cause that picks the sentence; level and peak as it states them.
+            why = [rc.reason("load_not_delivered", delivery_cause=detail, level=max(p["level"] for p in members),
+                             peak=max((p.get("server_evidenced_concurrency") or 0) for p in members))]
         else:
-            cause, remedy = _cause_remedy(run, target, code, members, detail, points)
-        groups.append({"code": code, "detail": detail, "members": members, "cause": cause, "remedy": remedy})
+            cause, remedy, why = _cause_remedy(run, target, code, members, detail, points)
+        groups.append({"code": code, "detail": detail, "members": members, "cause": cause, "remedy": remedy,
+                       "why": why})
     if len(groups) == 1 and groups[0]["code"] == "internal_error":
         text = f"{head}: {groups[0]['cause']}"
-        return text, text, None
+        return text, text, None, groups[0]["why"]
     # A queueing server leads only for conditions it left unfinished; a condition that failed a
     # criterion (correctness, errors) is led by that criterion, and the queueing stays a detail.
     # When the check failed, only failed conditions (a criterion) lead; unfinished ones stay in Details.
@@ -2523,8 +2588,10 @@ def _result_text(run, target, points, status, settings):
     summary = finding + (" " + remedy if remedy else "")
     # One line per cause (stated once), each failing condition it explains listed under it, even when one
     # cause explains them all: the finding only counts them. A condition with several causes appears under each.
-    lines = []
+    # Reasons in the same order: the leading cause, then the others' as context.
+    lines, why = [], []
     for group in [leading, *(g for g in groups if g is not leading)]:
+        why += [item for item in group["why"] if item not in why]
         cause = group["cause"]
         lines.append(cause[:1].upper() + cause[1:] + ":")
         lines.extend("- " + point_short_label(point) for point in failing
@@ -2533,11 +2600,11 @@ def _result_text(run, target, points, status, settings):
     others = _join_remedies(g["remedy"] for g in groups if g["remedy"] and g["remedy"] != leading["remedy"])
     if others:
         detail += "\nOther next steps: " + others
-    return summary, finding, detail
+    return summary, finding, detail, why
 
 
 def _result_summary(run, target, points, status, settings, *, include_remedy=True):
-    summary, finding, _ = _result_text(run, target, points, status, settings)
+    summary, finding, _, _ = _result_text(run, target, points, status, settings)
     return summary if include_remedy else finding
 
 
@@ -2596,7 +2663,7 @@ def result(run, target):
             row["value"] = max(row["value"], value)
     observation["highest_accepted"] = list(accepted.values())
     status = aggregate([p["status"] for p in observation["points"]])
-    summary, finding, detail = _result_text(run, target, observation["points"], status, settings)
+    summary, finding, detail, why = _result_text(run, target, observation["points"], status, settings)
     for point in observation["points"]:
         if point.get("window_extension_note"):
             summary += " " + point["window_extension_note"]
@@ -2614,4 +2681,5 @@ def result(run, target):
         remediation=_result_remediation(run, observation["points"], status),
         metrics=observation,
         evidence_ids=[r.id for r in run.records if r.target == target.name and r.load_point],
+        reasons=why,
     )

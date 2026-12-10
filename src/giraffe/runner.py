@@ -453,6 +453,8 @@ class _Run:
         self.backend_cancellation_reasons = {}
         # The closed stop code of each stopped conversation, by session id (workloads.sessions_stopped_early).
         self.session_stop_codes = {}
+        # The verdict reason of the branch that decided each load condition's code, by (target, condition id).
+        self.load_point_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks

@@ -614,7 +614,7 @@ def test_local_preparation_failure_prevents_group_and_point_pass(server_failure)
     p, g = group_fixture(c, rows)
     expected = "fail" if server_failure else "inconclusive"
     assert score_group(c.load_test, p, g, rows)["status"] == expected
-    run = SimpleNamespace(config=c, records=rows, max_lag_ms=0)
+    run = SimpleNamespace(config=c, records=rows, max_lag_ms=0, load_point_reasons={})
     assess_point(run, c.targets[0], c.load_test, p, rows)
     assert p["status"] == expected
     assert all(group["status"] != "pass" for group in p["groups"])
@@ -633,7 +633,7 @@ def test_invalid_completion_counts_as_origin_failure():
         "load_point": {"shape": "short_short", "origin": origin, "burst_index": 0},
     }) for origin in ("arrival", "burst")]
     p, _ = group_fixture(c, rows)
-    run = SimpleNamespace(config=c, records=rows, max_lag_ms=0)
+    run = SimpleNamespace(config=c, records=rows, max_lag_ms=0, load_point_reasons={})
     assess_point(run, c.targets[0], c.load_test, p, rows)
     assert p["response_by_origin"]["arrival"]["failed"] == 1
     assert p["response_by_origin"]["burst"]["failed"] == 1
@@ -1263,7 +1263,7 @@ def test_preparation_failure_preserves_blocked_load_group_and_point(field, code)
     assert group["status"] == "blocked"
     assert group["reason_code"] == code
     assert group["reason"] == p[field]
-    assess_point(SimpleNamespace(config=c, records=rows, max_lag_ms=0), c.targets[0], c.load_test, p, rows)
+    assess_point(SimpleNamespace(config=c, records=rows, max_lag_ms=0, load_point_reasons={}), c.targets[0], c.load_test, p, rows)
     assert p["status"] == "blocked"
     assert p["reason_code"] == code
     assert p["reason"] == "Original blocking explanation."

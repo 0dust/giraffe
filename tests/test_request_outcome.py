@@ -429,10 +429,14 @@ def test_preparation_guard_preserves_nonpassing_check_status_and_prose(monkeypat
     target = Target(name="service", url="http://service", model="test")
     run = runner._Run(RunConfig(targets=[target], checks=["load"]), None, None)
     run.records = [record(status="failed", valid=False, not_dispatched=True, check_ids=["load"])]
+    from giraffe import reason_codes as rc
+    # A labelled stub: a non-pass load result carries its reason.
+    why = {"pass": [], "fail": [rc.reason("timing_limit_exceeded")], "blocked": [rc.reason("internal_error")],
+           "skipped": [rc.reason("not_selected")], "inconclusive": [rc.reason("missing_timing")]}[status]
     monkeypatch.setattr(load_test, "result", lambda *args: CheckResult(
         id="load", target=target.name, title="Load", status=status,
         summary="Original result explanation.", finding_summary="Original finding.",
-        metrics={"reason_code": "original_reason"}))
+        metrics={"reason_code": "original_reason"}, reasons=why))
     check = next(check for check in runner._checks(run, target) if check.id == "load")
     assert check.status == ("inconclusive" if status == "pass" else status)
     if status == "pass":

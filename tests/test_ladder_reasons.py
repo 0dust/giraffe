@@ -361,8 +361,8 @@ def test_wrong_answers_below_the_correctness_limit(check_id):
 
 
 def test_repeat_labels_are_the_request_pack_names():
-    from giraffe.pack_results import repeat_pass_label
-    assert rc.REPEAT_LABELS == {repeat_pass_label(concurrency) for concurrency in (None, 1, 2)}
+    from giraffe.pack_results import LOAD_PASS, repeat_pass_label
+    assert rc.REPEAT_LABELS == {repeat_pass_label(concurrency) for concurrency in (None, 1, 2)} | {LOAD_PASS}
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
