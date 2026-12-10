@@ -1994,11 +1994,11 @@ async def execute(run, target, client):
 
 
 def _minimum_request_budget(run):
-    from .planning import request_plan
+    from .planning import count_plan
     selected = test_points(run.config.load_test)
     if any(point["pattern"] in {"concurrent", "interference"} for point in selected):
         return None, "duration_based"
-    plan = request_plan(run.config.model_copy(update={"max_requests": None}))
+    plan = count_plan(run.config.model_copy(update={"max_requests": None}))
     fixed = [row for row in plan["rows"] if not row["id"].startswith("load_")]
     if any(row["requests_per_target"] is None for row in fixed):
         return None, "unknown_request_count"

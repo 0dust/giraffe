@@ -473,8 +473,8 @@ class _Run:
         self.conditions = {}
         from .conditions import planned_conditions
         self.planned_condition_ids = {(row["target"], row["condition_id"]) for row in planned_conditions(config)}
-        from .planning import request_plan
-        self.request_plan_rows = request_plan(config)["rows"]
+        from .planning import count_plan
+        self.request_plan_rows = count_plan(config)["rows"]
         self.endpoint_health = {t.name: {"first_attempt_seconds": None, "last_response_seconds": None,
             "consecutive_failures": 0, "failure_request_ids": [], "abort_reason": None} for t in config.targets}
         self._retired_endpoint_watchdogs: set[str] = set()
@@ -2145,6 +2145,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 effective = _check_config(config, "cancellation")
                 options = config.effective_check("cancellation")
                 cancellation_fixtures = builtin_fixtures(effective)
+                from .cancellation_recipe import BACKEND_STEP, cancellation_recipe
+                planned = {step.scenario: step.count for step in cancellation_recipe(options, cancellation_fixtures["limits"])}
                 normal = [spec.model_copy(update={"scorer": "none", "options": deterministic_options(config, spec.options)})
                                  if spec.fixture_id.startswith("limits.stop.") else spec
                                  for spec in cancellation_fixtures["limits"] if spec.cancel_after_ms is None
@@ -2154,25 +2156,25 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                           for spec in cancellation_fixtures["limits"] if spec.cancel_after_ms is not None]
                 await run.group(target, client, [spec for spec in cancellation_fixtures["limits"]
                                 if spec.fixture_id.startswith("limits.stop_control")], "stop_control",
-                                count=1, checks=["cancellation"])
+                                count=planned["stop_control"], checks=["cancellation"])
                 await run.group(target, client, normal, "limits",
-                                count=max(effective.samples, len(normal)), checks=["cancellation"])
-                if cancel:
+                                count=planned["limits"], checks=["cancellation"])
+                if "cancellation_baseline" in planned:
                     # Same-fixture baseline: a follow-up queued behind leaked generation shows as delay.
                     await run.group(target, client, cancellation_fixtures["short"][:1], "cancellation_baseline",
-                                    count=1, checks=["cancellation"])
-                await run.group(target, client, cancel, "client_cancel", count=len(cancel),
+                                    count=planned["cancellation_baseline"], checks=["cancellation"])
+                await run.group(target, client, cancel, "client_cancel", count=planned.get("client_cancel", 0),
                                 checks=["cancellation"])
                 # Follow-ups go immediately after the disconnect, while leaked work would still run.
                 await run.group(target, client, cancellation_fixtures["short"], "cancellation_probe",
-                                count=effective.samples, checks=["cancellation"])
-                if cancel:
+                                count=planned["cancellation_probe"], checks=["cancellation"])
+                if "client_deadline" in planned:  # Only planned with a cancel fixture, so cancel[0] exists.
                     deadline_spec = _spec(cancel[0].model_copy(update={"cancel_after_ms": None, "cancel_after_chunks": None}),
                                           "client_deadline", ["cancellation"])
                     probe_timeout = min(options["deadline_probe_ms"] / 1000, effective.request_timeout_seconds)
                     run.observations[target.name]["deadline_probe_ms"] = probe_timeout * 1000
                     await run.request(target, client, deadline_spec, timeout_override=probe_timeout)
-                if options["backend_verification"] == "required":
+                if BACKEND_STEP in planned:
                     from giraffe.backend_cancellation import exercise
                     await exercise(run, target, client, cancellation_fixtures)
             run.finish_checks(target.name, {"cancellation"})
@@ -3137,8 +3139,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         stopped_short_of_samples = (check.id in run.unfinished[target.name] and check.status == "inconclusive"
                                     and check.metrics.get("reason_code") == "insufficient_timing_samples")
         if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_USER:
-            from .planning import request_plan
-            plan = request_plan(run.config)
+            from .planning import count_plan
+            plan = count_plan(run.config)
             planned = plan["planned_total"]
             if planned is None:
                 planned = run.config.max_requests
@@ -3219,8 +3221,8 @@ def _deadline_remediation(config):
 def _budget_remediation(config, check_id):
     if check_id == "load":
         return {"action": "set_limit", "limit": "max_duration", "clear": "max_requests"}
-    from .planning import request_plan
-    plan = request_plan(config)
+    from .planning import count_plan
+    plan = count_plan(config)
     planned = plan["required_request_limit"] or max(
         plan["known_total"], (plan["conservative_requests_per_target"]
                               - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
@@ -3241,8 +3243,8 @@ def _deadline_guidance(config):
 def _budget_guidance(config, check_id=None):
     if config.max_requests is None:
         return ""
-    from .planning import request_plan
-    plan = request_plan(config)
+    from .planning import count_plan
+    plan = count_plan(config)
     if check_id == "load":
         return ("Allow the configured Load test sending windows, local preparation, and outstanding request timeouts; "
                 "set the request limit (Maximum requests) using observed throughput. Duration-based requests have no fixed count.")
