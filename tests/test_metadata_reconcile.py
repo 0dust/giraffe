@@ -11,7 +11,7 @@ from giraffe.models import RunReport
 from giraffe.storage import derive_run_metadata, reconcile_run_metadata
 
 NAME = "run-1"
-JOURNAL = '{"type":"header","run_id":"rid","started_at":"2020-01-01T00:00:00Z","manifest":{}}\n'
+JOURNAL = '{"type":"header","schema_version":"7","run_id":"rid","started_at":"2020-01-01T00:00:00Z","manifest":{}}\n'
 
 
 def make_report(*, interrupted=False, run_id="rid", finished_at="2020-01-01T00:00:01Z"):

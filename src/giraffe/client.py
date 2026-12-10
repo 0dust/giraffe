@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from giraffe import clock, outbound
-from . import states
+from . import reason_codes as rc, states
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
@@ -77,17 +77,20 @@ def no_response_failure(record: RequestRecord, *, include_timeouts=True) -> bool
     if record.response_body_bytes or record.chunks or record.output or record.reasoning:
         return False
     if record.status == "timeout":
-        return include_timeouts and record.error != "request timeout (PoolTimeout)"
+        return include_timeouts and not (record.error_code == rc.TRANSPORT_TIMEOUT
+                                         and record.exception_class == "PoolTimeout")
     network_errors = (httpx.NetworkError, httpx.ConnectError, httpx.ReadError, httpx.WriteError,
                       httpx.CloseError, httpx.ConnectTimeout, httpx.RemoteProtocolError,
                       OSError, ConnectionError, ConnectionResetError, ConnectionRefusedError,
                       BrokenPipeError)
-    return record.status == "failed" and record.error in {
-        f"request failed ({kind.__name__})" for kind in network_errors}
+    return (record.status == "failed" and record.error_code == rc.REQUEST_FAILED
+            and record.exception_class in {kind.__name__ for kind in network_errors})
 
 
 class _ProtocolError(Exception):
-    pass
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 class _IntentionalCancellation(Exception):
@@ -117,12 +120,16 @@ def _headers(target: Target) -> dict[str, str]:
     elif target.api_key_env:
         value = os.environ.get(target.api_key_env)
         if not value:
-            raise ValueError(f"API key environment variable {target.api_key_env} is not set")
+            error = ValueError(f"API key environment variable {target.api_key_env} is not set")
+            error.code = rc.API_KEY_ENV_NOT_SET
+            raise error
         headers["Authorization"] = f"Bearer {value}"
     for header, name in target.headers_env.items():
         value = os.environ.get(name)
         if not value:
-            raise ValueError(f"Missing header environment variable: {name}")
+            error = ValueError(f"Missing header environment variable: {name}")
+            error.code = rc.HEADER_ENV_NOT_SET
+            raise error
         headers[header] = value
     return headers
 
@@ -136,7 +143,7 @@ async def _limited_body(response: httpx.Response, *, on_read=None, on_body=None)
             if on_read is not None:
                 on_read(clock.perf_counter())
             if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
-                raise _ProtocolError("response exceeded the 4 MiB safety limit")
+                raise _ProtocolError(rc.RESPONSE_TOO_LARGE, "response exceeded the 4 MiB safety limit")
             body.extend(chunk)
     return bytes(body)
 
@@ -165,7 +172,7 @@ async def _sse_events(
             observed_at = clock.perf_counter()
             consumed += len(chunk)
             if consumed > _MAX_RESPONSE_BYTES:
-                raise _ProtocolError("response exceeded the 4 MiB safety limit")
+                raise _ProtocolError(rc.RESPONSE_TOO_LARGE, "response exceeded the 4 MiB safety limit")
             decoded = decoder.decode(chunk, final=final)
             if skip_lf and decoded:
                 decoded = decoded.removeprefix("\n")
@@ -196,7 +203,7 @@ async def _sse_events(
             or (not data and buffer in {"data: [DONE]", "data:[DONE]"})):
         yield "message", "[DONE]", observed_at
     elif buffer or data:
-        raise _ProtocolError("unterminated SSE event at end of response")
+        raise _ProtocolError(rc.MALFORMED_STREAM, "unterminated SSE event at end of response")
 
 
 def _object(payload: str | bytes, *, strict_gateway_json: bool = False) -> dict[str, Any]:
@@ -205,17 +212,17 @@ def _object(payload: str | bytes, *, strict_gateway_json: bool = False) -> dict[
 
         value = parse_gateway_json(payload)
         if value is None:
-            raise _ProtocolError("malformed JSON in response")
+            raise _ProtocolError(rc.INVALID_JSON, "malformed JSON in response")
     else:
         try:
             value = json.loads(payload)
         except (ValueError, RecursionError) as exc:
-            raise _ProtocolError("malformed JSON in response") from exc
+            raise _ProtocolError(rc.INVALID_JSON, "malformed JSON in response") from exc
     if not isinstance(value, dict):
-        raise _ProtocolError("response must contain a JSON object")
+        raise _ProtocolError(rc.INVALID_JSON, "response must contain a JSON object")
     if value.get("error") is not None:
         # Arbitrary endpoint messages can include prompt content or credentials.
-        raise _ProtocolError("endpoint returned an API error in the response body")
+        raise _ProtocolError(rc.ENDPOINT_ERROR_REPORTED, "endpoint returned an API error in the response body")
     return value
 
 
@@ -223,9 +230,9 @@ def _text(value: Any) -> str:
     if value is None:
         return ""
     if not isinstance(value, str):
-        raise _ProtocolError("response content must be text")
+        raise _ProtocolError(rc.INVALID_TEXT, "response content must be text")
     if not value.isascii() and _SURROGATE.search(value):
-        raise _ProtocolError("response text contains invalid Unicode")
+        raise _ProtocolError(rc.INVALID_TEXT, "response text contains invalid Unicode")
     return value
 
 
@@ -252,7 +259,7 @@ def _token_count(value: Any) -> int | None:
 def _gateway_token_count(value: Any) -> int | None:
     count = _token_count(value)
     if count is not None and count > MAX_GATEWAY_USAGE_TOKENS:
-        raise _ProtocolError("token usage exceeded the gateway evidence limit")
+        raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "token usage exceeded the gateway evidence limit")
     return count
 
 
@@ -261,13 +268,13 @@ def _gateway_usage_total(usage: dict[str, Any]) -> int | None:
         return None
     total = _gateway_token_count(usage["total_tokens"])
     if total is None:
-        raise _ProtocolError("invalid total usage in gateway response")
+        raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "invalid total usage in gateway response")
     return total
 
 
 def _check_gateway_usage_total(prompt: int | None, completion: int | None, total: int | None) -> None:
     if total is not None and prompt is not None and completion is not None and total != prompt + completion:
-        raise _ProtocolError("inconsistent total usage in gateway response")
+        raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "inconsistent total usage in gateway response")
 
 
 def _rejected_evidence_field(body: bytes) -> str | None:
@@ -698,13 +705,15 @@ class LLMClient:
             try:
                 selected_headers = identity_headers(self.target, spec.identity)
             except ValueError:
-                record.error, record.not_dispatched = "Test identity credentials are unavailable.", True
+                record.error, record.error_code, record.exception_class, record.not_dispatched = (
+                    "Test identity credentials are unavailable.", rc.IDENTITY_UNAVAILABLE, None, True)
                 return record
             if access_probe:
                 from .gateway_access import IDENTITY_CHANGED, credential_digest, denial_kind, routing_issue
 
                 if credential_digest(selected_headers) != spec._gateway_access_credential_digest:
-                    record.error, record.not_dispatched = IDENTITY_CHANGED, True
+                    record.error, record.error_code, record.exception_class, record.not_dispatched = (
+                        IDENTITY_CHANGED, rc.IDENTITY_CHANGED, None, True)
                     return record
             if attribution:
                 from .identities import litellm_key_fingerprint
@@ -951,11 +960,11 @@ class LLMClient:
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
-                raise _ProtocolError("completion request ID exceeded the safety limit")
+                raise _ProtocolError(rc.INVALID_REQUEST_ID, "completion request ID exceeded the safety limit")
             if isinstance(server_id, str) and 0 < len(server_id) <= MAX_SERVER_ID_CHARS:
                 if (spec.cancel_after_chunks is not None and record.server_request_id is not None
                         and server_id != record.server_request_id):
-                    raise _ProtocolError("completion request ID changed during the response")
+                    raise _ProtocolError(rc.INVALID_REQUEST_ID, "completion request ID changed during the response")
                 record.server_request_id = server_id
             model = data.get("model")
             if isinstance(model, str) and model:
@@ -978,12 +987,12 @@ class LLMClient:
                 cached_tokens = count(cached.get("cached_tokens")) if isinstance(cached, dict) else None
                 details = usage.get("completion_tokens_details")
                 if priority_probe and details is not None and not isinstance(details, dict):
-                    raise _ProtocolError("invalid completion token details in gateway response")
+                    raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "invalid completion token details in gateway response")
                 raw_reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
                 reasoning_tokens = count(raw_reasoning_tokens)
                 if priority_probe:
                     if raw_reasoning_tokens is not None and reasoning_tokens is None:
-                        raise _ProtocolError("invalid reasoning token usage in gateway response")
+                        raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "invalid reasoning token usage in gateway response")
                     _check_gateway_usage_total(prompt_tokens, completion_tokens, _gateway_usage_total(usage))
                 elif gateway_probe:
                     _gateway_token_count(usage.get("total_tokens"))
@@ -1018,23 +1027,23 @@ class LLMClient:
                 usage_consistent = False
             choices = data.get("choices")
             if not isinstance(choices, list) or (not choices and not streaming):
-                raise _ProtocolError("response is missing completion choices")
+                raise _ProtocolError(rc.INVALID_CHOICES, "response is missing completion choices")
             if not choices:
                 return
             if len(choices) != 1 or not isinstance(choices[0], dict):
-                raise _ProtocolError("response must contain one completion choice")
+                raise _ProtocolError(rc.INVALID_CHOICES, "response must contain one completion choice")
             choice = choices[0]
             if "index" in choice and (type(choice["index"]) is not int or choice["index"] != 0):
-                raise _ProtocolError("invalid completion choice index")
+                raise _ProtocolError(rc.INVALID_CHOICES, "invalid completion choice index")
             response_sequence += 1
             content = choice.get("delta" if streaming else "message")
             if not isinstance(content, dict):
-                raise _ProtocolError("response is missing assistant content")
+                raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "response is missing assistant content")
             if conversation:
                 if content.get("role", "assistant") != "assistant":
-                    raise _ProtocolError("conversation response must have assistant role")
+                    raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "conversation response must have assistant role")
                 if set(content) - {"role", "content", "tool_calls", "reasoning_content", "reasoning", "refusal"}:
-                    raise _ProtocolError("unsupported assistant field in conversation")
+                    raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "unsupported assistant field in conversation")
                 for key in ("reasoning_content", "reasoning", "refusal"):
                     if content.get(key) is not None:
                         value = _text(content[key])
@@ -1047,14 +1056,14 @@ class LLMClient:
             if policy_probe:
                 if (content.get("role") != "assistant" or choice.get("finish_reason") not in ("stop", "length")
                         or content.get("tool_calls") not in (None, []) or content.get("function_call") is not None):
-                    raise _ProtocolError("gateway policy probe requires a completed assistant answer")
+                    raise _ProtocolError(rc.GATEWAY_PROBE_REPLY_UNUSABLE, "gateway policy probe requires a completed assistant answer")
                 for field in ("reasoning_content", "reasoning", "refusal"):
                     _text(content.get(field))
             if (attribution and streaming and record.finish_reason is not None
                     and _has_post_finish_delta_payload(content)):
                 record._gateway_terminal_usage = False
                 kind = "reasoning" if content.get("reasoning_content") or content.get("reasoning") else "generated"
-                raise _ProtocolError(f"{kind} content arrived after the finish reason")
+                raise _ProtocolError(rc.CONTENT_AFTER_FINISH, f"{kind} content arrived after the finish reason")
             if access_probe:
                 from .gateway_access import assistant_reply
 
@@ -1101,29 +1110,29 @@ class LLMClient:
             calls = content.get("tool_calls")
             if calls is not None:
                 if not isinstance(calls, list) or len(calls) > MAX_TOOL_CALLS:
-                    raise _ProtocolError("invalid tool-call structure or count")
+                    raise _ProtocolError(rc.INVALID_TOOL_CALL, "invalid tool-call structure or count")
                 for ordinal, call in enumerate(calls):
                     if not isinstance(call, dict):
-                        raise _ProtocolError("invalid tool-call structure")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "invalid tool-call structure")
                     if conversation and set(call) - {"id", "type", "index", "function"}:
-                        raise _ProtocolError("unsupported tool-call field in conversation")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "unsupported tool-call field in conversation")
                     index = call.get("index") if streaming else ordinal
                     if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < 16:
-                        raise _ProtocolError("invalid tool-call index")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "invalid tool-call index")
                     part = tool_parts.setdefault(index, {"id": "", "type": "", "function": {"name": "", "arguments": ""}})
                     if record.finish_reason is not None:
-                        raise _ProtocolError("tool-call content arrived after finish reason")
+                        raise _ProtocolError(rc.CONTENT_AFTER_FINISH, "tool-call content arrived after finish reason")
                     for key in ("id", "type"):
                         if call.get(key) is not None:
                             value = _text(call[key])
                             if part[key] and part[key] != value:
-                                raise _ProtocolError("conflicting tool-call ID/type")
+                                raise _ProtocolError(rc.INVALID_TOOL_CALL, "conflicting tool-call ID/type")
                             part[key] = value
                     function = call.get("function", {})
                     if not isinstance(function, dict):
-                        raise _ProtocolError("invalid tool-call function")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "invalid tool-call function")
                     if conversation and set(function) - {"name", "arguments"}:
-                        raise _ProtocolError("unsupported tool function field in conversation")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "unsupported tool function field in conversation")
                     name = _text(function.get("name"))
                     arguments = _text(function.get("arguments"))
                     trace("tool_call", index=index, name_length=len(name),
@@ -1143,7 +1152,7 @@ class LLMClient:
                             pending_live_first = True
             if answer:
                 if record.finish_reason is not None:
-                    raise _ProtocolError("answer content arrived after the finish reason")
+                    raise _ProtocolError(rc.CONTENT_AFTER_FINISH, "answer content arrived after the finish reason")
                 trace("content", offset=len(record.output), length=len(answer))
                 if not content_reads or content_reads[-1][2] != read_id:
                     if len(content_reads) < _MAX_CONTENT_READS:
@@ -1181,9 +1190,9 @@ class LLMClient:
                 finish = None
             if finish is not None:
                 if not isinstance(finish, str) or not finish:
-                    raise _ProtocolError("invalid completion finish reason")
+                    raise _ProtocolError(rc.INVALID_FINISH_REASON, "invalid completion finish reason")
                 if record.finish_reason is not None:
-                    raise _ProtocolError("repeated completion finish reason")
+                    raise _ProtocolError(rc.INVALID_FINISH_REASON, "repeated completion finish reason")
                 record.finish_reason = finish
                 if streaming:
                     finish_progress(now)
@@ -1337,12 +1346,12 @@ class LLMClient:
                                     "context length", "context_length", "maximum context", "too many tokens",
                                     "context size", "context window", "max_model_len",
                                     "inputs` tokens + `max_new_tokens`", "inputs` must have less than")):
-                                raise _ProtocolError(f"HTTP {response.status_code}: context length rejection")
-                        raise _ProtocolError(f"HTTP {response.status_code}")
+                                raise _ProtocolError(rc.CONTEXT_LENGTH_REJECTED, f"HTTP {response.status_code}: context length rejection")
+                        raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"HTTP {response.status_code}")
                     if stream:
                         if "application/json" in response.headers.get("content-type", ""):
                             _object(await _limited_body(response, on_body=body_received))
-                            raise _ProtocolError("endpoint returned JSON instead of an SSE stream")
+                            raise _ProtocolError(rc.UNEXPECTED_CONTENT_TYPE, "endpoint returned JSON instead of an SSE stream")
                         chunk_limit = spec.cancel_after_chunks
                         terminal_usage = (None, None, None)
                         events = _sse_events(response, on_read=stream_body_received,
@@ -1365,7 +1374,7 @@ class LLMClient:
                                     raise _IntentionalCancellation
                                 continue
                             if event_type == "error":
-                                raise _ProtocolError("endpoint returned an SSE error event")
+                                raise _ProtocolError(rc.ENDPOINT_ERROR_REPORTED, "endpoint returned an SSE error event")
                             if event_type == "ping" and not event.strip():
                                 continue
                             if event.strip() == "[DONE]":
@@ -1384,13 +1393,13 @@ class LLMClient:
                                 if any(previous is not None and current is not None and previous != current
                                        for previous, current in zip(terminal_usage, counts)):
                                     record._gateway_terminal_usage = False
-                                    raise _ProtocolError("conflicting terminal usage in gateway response")
+                                    raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "conflicting terminal usage in gateway response")
                                 terminal_usage = tuple(current if current is not None else previous
                                                        for previous, current in zip(terminal_usage, counts))
                                 _check_gateway_usage_total(*terminal_usage)
                                 record._gateway_terminal_usage = None not in counts[:2]
                         if not record.stream_terminated:
-                            raise _ProtocolError("SSE stream ended without [DONE]")
+                            raise _ProtocolError(rc.MALFORMED_STREAM, "SSE stream ended without [DONE]")
                     else:
                         def body_read(at):
                             record.stream_end_ms = (at - start) * 1000
@@ -1404,7 +1413,7 @@ class LLMClient:
                             _check_gateway_usage_total(record.input_tokens, record.completion_tokens, _gateway_usage_total(usage))
                         record.stream_terminated = True
                     if record.finish_reason is None:
-                        raise _ProtocolError("response ended without a completion finish reason")
+                        raise _ProtocolError(rc.INVALID_FINISH_REASON, "response ended without a completion finish reason")
                     if record.finish_reason not in {"stop", "length", "tool_calls", "function_call"}:
                         message = "endpoint did not finish a usable answer"
                         if spec.identity is None:
@@ -1412,12 +1421,12 @@ class LLMClient:
                             if len(record.finish_reason) > 80:
                                 reason += "..."
                             message += f" (finish_reason={reason})"
-                        raise _ProtocolError(message)
+                        raise _ProtocolError(rc.UNUSABLE_FINISH_REASON, message)
                     record.tool_calls = [tool_parts[index] for index in sorted(tool_parts)]
                     if spec.scorer == "tool" and record.tool_calls:
                         ids = [call["id"] for call in record.tool_calls]
                         if any(not call["id"] or call["type"] != "function" or not call["function"]["name"] for call in record.tool_calls) or len(set(ids)) != len(ids):
-                            raise _ProtocolError("incomplete tool-call ID/type/function structure")
+                            raise _ProtocolError(rc.INVALID_TOOL_CALL, "incomplete tool-call ID/type/function structure")
                     from .fixtures import final_answer
                     final, stripped, _ = final_answer(record.output)
                     if spec.scorer != "tool" and not final.strip():
@@ -1428,11 +1437,12 @@ class LLMClient:
                                                                   or (record.reasoning_tokens or 0) > 0):
                             # The endpoint honoured Giraffe's own output budget: not a
                             # serving failure, but also not an answer.
-                            record.status, record.error = "completed", REASONING_BUDGET_ERROR
+                            record.status, record.error, record.error_code, record.exception_class = (
+                                "completed", REASONING_BUDGET_ERROR, rc.REASONING_BUDGET_EXHAUSTED, None)
                             return record
-                        raise _ProtocolError(NO_ANSWER_ERROR)
+                        raise _ProtocolError(rc.NO_ANSWER_OUTPUT, NO_ANSWER_ERROR)
                     if record.first_output_ms is None:
-                        raise _ProtocolError(NO_ANSWER_ERROR)
+                        raise _ProtocolError(rc.NO_ANSWER_OUTPUT, NO_ANSWER_ERROR)
                     if conversation and stream:
                         record.assistant_message = {"role": "assistant",
                             "content": record.output if assistant_content_present else None,
@@ -1453,36 +1463,44 @@ class LLMClient:
                             await response.aclose()
         except _IntentionalCancellation:
             record.intentional = True
-            record.status, record.error = "cancelled", "intentional cancellation after generation chunks"
+            record.status, record.error, record.error_code, record.exception_class = (
+                "cancelled", "intentional cancellation after generation chunks", rc.INTENTIONAL_CANCELLATION, None)
             record.termination_reason = "generation_chunk_limit"
         except TimeoutError:
             record.intentional = intentional
             record.status = "cancelled" if intentional else "timeout"
-            record.error = "intentional cancellation" if intentional else "request deadline exceeded"
+            record.error, record.error_code, record.exception_class = (
+                ("intentional cancellation", rc.INTENTIONAL_CANCELLATION, None) if intentional
+                else ("request deadline exceeded", rc.REQUEST_DEADLINE, None))
             record.termination_reason = "intentional_cancellation_deadline" if intentional else "request_deadline"
             record.termination_limit_seconds = timeout
         except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
-            record.status, record.error = "failed", f"request failed ({type(exc).__name__})"
+            record.status, record.error, record.error_code, record.exception_class = (
+                "failed", f"request failed ({type(exc).__name__})", rc.REQUEST_FAILED, type(exc).__name__)
             if isinstance(exc, httpx.ConnectTimeout):
                 record.termination_reason = "connect_timeout"
                 record.termination_limit_seconds = min(request_timeout * .9, 10)
         except httpx.TimeoutException as exc:
-            record.status, record.error = "timeout", f"request timeout ({type(exc).__name__})"
+            record.status, record.error, record.error_code, record.exception_class = (
+                "timeout", f"request timeout ({type(exc).__name__})", rc.TRANSPORT_TIMEOUT, type(exc).__name__)
             record.termination_reason = {httpx.ReadTimeout: "read_timeout", httpx.WriteTimeout: "write_timeout",
                                          httpx.PoolTimeout: "pool_timeout"}.get(type(exc), "transport_timeout")
         except asyncio.CancelledError:
-            record.status, record.error = "cancelled", "run cancelled"
+            record.status, record.error, record.error_code, record.exception_class = (
+                "cancelled", "run cancelled", rc.EXTERNAL_CANCELLATION, None)
             # The runner supplies the authoritative stop reason and enclosing limit.
             # Cancellation payloads may contain arbitrary text; never persist them.
             record.termination_reason = "external_cancellation"
         except _ProtocolError as exc:
-            record.error = str(exc)
+            record.error, record.error_code, record.exception_class = str(exc), exc.code, None
         except UnicodeDecodeError:
-            record.error = "response contains invalid UTF-8"
+            record.error, record.error_code, record.exception_class = (
+                "response contains invalid UTF-8", rc.INVALID_TEXT, None)
         except (httpx.HTTPError, OSError, ValueError) as exc:
             if spec.identity is None:
                 logger.debug("Endpoint request failed", exc_info=True)
-            record.error = f"request failed ({type(exc).__name__})"
+            record.error, record.error_code, record.exception_class = (
+                f"request failed ({type(exc).__name__})", rc.REQUEST_FAILED, type(exc).__name__)
         finally:
             if not prepared and record.status == "failed":
                 record.not_dispatched = True

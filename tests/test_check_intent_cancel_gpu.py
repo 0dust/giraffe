@@ -37,8 +37,8 @@ async def test_reasoning_budget_records_use_cap_usage_and_leave_stop_unverified(
         record = await original(self, spec, **kwargs)
         if spec.fixture_id.startswith(fixture):
             record.status, record.valid = ("failed" if shape == "legacy" else "completed"), False
-            record.error = ("response contained no useful answer output" if shape == "legacy" else
-                            "reasoning exhausted the output budget before an answer")
+            record.error, record.error_code = (("response contained no useful answer output", "no_answer_output") if shape == "legacy" else
+                                               ("reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"))
             record.output, record.reasoning = "", "Thinking through the task"
             record.answer_chunks, record.first_output_ms = 0, None
             record.completion_tokens = record.output_tokens = usage
@@ -148,7 +148,7 @@ async def test_inline_reasoning_is_not_stop_answer_evidence(client, monkeypatch)
         if spec.fixture_id.startswith("limits.stop."):
             record.output = "<think>" + " ".join(map(str, range(1, 101))) + " [END] green"
             record.status, record.valid = "completed", False
-            record.error = "reasoning exhausted the output budget before an answer"
+            record.error, record.error_code = "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"
             record.finish_reason = "length"
         return record
     monkeypatch.setattr(client, "execute", reasoning)

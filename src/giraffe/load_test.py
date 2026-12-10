@@ -12,6 +12,7 @@ from decimal import Decimal
 import math
 import random
 from giraffe import clock
+from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.stats import median, percentile
 
@@ -988,7 +989,8 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
     for record in records:
         if record.status == "cancelled":
             if record.termination_reason not in AUTHORITATIVE_TERMINATION_REASONS:
-                record.error = reason or "overall run deadline reached"
+                record.error, record.error_code, record.exception_class = (
+                    reason or "overall run deadline reached", rc.LOAD_STAGE_CANCELLED, None)
             record.load_point["cancellation_reason"] = record.error
     if extended and sending_end > end:
         point["window_extension"] = {
