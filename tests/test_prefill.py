@@ -93,10 +93,24 @@ def test_missing_engine_timing_is_unavailable_and_never_fails(monkeypatch):
 
 
 def test_a_different_identified_engine_is_not_qualified(monkeypatch):
-    report, = runs(monkeypatch, plan(target={"metrics_profile": "ollama"}))
+    report, untimed = runs(monkeypatch, plan(target={"metrics_profile": "ollama"}),
+                           plan(timings=None, target={"metrics_profile": "ollama"}))
     cold = lengths(report)[1024]["conditions"]["cold"]
     assert cold["state"] == "unavailable" and cold["excluded"] == {"unqualified_engine": 3}
-    assert check(report, "prefill").metrics["prefill"]["engine"] == "ollama"
+    assert "Response carried a timings field; engine identified as ollama." in cold["notes"]
+    metrics = check(report, "prefill").metrics["prefill"]
+    assert metrics["engine"] == "ollama" and metrics["builds"] == []
+    # No measured row: no llama.cpp source or build is shown.
+    text = [line for _, line in terminal_lines(report)[1]]
+    assert not any("llama.cpp timings" in line or "build" in line for line in text)
+    assert lengths(untimed)[1024]["conditions"]["cold"]["excluded"] == {"no_engine_timing": 3}
+
+
+def test_other_checks_do_not_keep_engine_timings(monkeypatch):
+    report, = runs(monkeypatch, plan(checks=["first_output", "prefill"]))
+    others = [r for r in report.requests if "prefill" not in r.check_ids]
+    assert others and all(r.prefill is None for r in others)
+    assert all(r.prefill is not None for r in report.requests if "prefill" in r.check_ids)
 
 
 def test_engine_count_far_from_the_requested_length_is_noted(monkeypatch):
@@ -152,6 +166,10 @@ def record(planned="unique", *, processed=1000, cached=0, duration=50., reported
     (record().model_copy(update={"prefill": PrefillEvidence(processed_tokens=1000)}), (None, "inconsistent_timing")),
     (record().model_copy(update={"prefill": None}), (None, "no_engine_timing")),
     (record(status="failed", http_status=500), (None, "failed")),
+    # Giraffe stopped or never sent these; the server reported nothing.
+    (record(status="cancelled", http_status=None), (None, "not_sent")),
+    (record(intentional=True), (None, "not_sent")),
+    (record(not_dispatched=True, http_status=None), (None, "not_sent")),
     (record(status="failed", http_status=400, error="the request exceeds the available context size"), (None, "context_rejected")),
 ])
 def test_prefill_v1_classification(value, expected):
@@ -167,6 +185,13 @@ def test_every_exclusion_has_reason_text():
 
 def test_classification_rejects_other_engines():
     assert classify(record(), "vllm")[:2] == (None, "unqualified_engine")
+
+
+def test_other_engines_without_timings_report_no_engine_timing():
+    # Ollama returns llama.cpp-style timings with system_fingerprint fp_ollama; without them nothing was timed.
+    assert classify(record(), "ollama") == (
+        None, "unqualified_engine", "Response carried a timings field; engine identified as ollama.")
+    assert classify(record().model_copy(update={"prefill": None}), "ollama") == (None, "no_engine_timing", None)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
@@ -231,6 +256,8 @@ def test_slower_prompt_processing_is_a_baseline_regression(monkeypatch):
     unchanged = compare_baseline(same, baseline)
     assert unchanged.baseline["status"] == "pass"
     assert ("Cold · 2,048 tokens", "prefill_tokens_per_second", "pass") in rows(unchanged)
+    # Passing prefill rates still appear in Key changes.
+    assert any(row["label"].startswith("Prefill rate") for row in comparison_summary(unchanged)["rows"])
 
 
 def test_changed_prefill_settings_are_not_comparable(monkeypatch):
@@ -245,6 +272,18 @@ def test_changed_prefill_settings_are_not_comparable(monkeypatch):
         assert result.baseline["status"] == "inconclusive"
         assert reasons <= set(target["reasons"])
         assert not rows(result)
+
+
+def test_errors_and_first_answers_alone_do_not_pass_a_prefill_comparison(monkeypatch):
+    # Default cold_repeats, no engine timing in either run: nothing about prompt speed was compared.
+    untimed = plan(timings=None, settings={"cold_repeats": 5})
+    baseline, current, timed = runs(monkeypatch, untimed, untimed, plan(settings={"cold_repeats": 5}))
+    for result in (compare_baseline(current, baseline), compare_baseline(current, timed)):
+        assert result.baseline["status"] == "inconclusive"
+        assert {status for _, _, status in rows(result)} == {"inconclusive"}
+        target = result.baseline["targets"][0]
+        others = [row for row in target["comparisons"] if row["metric"] in {"error_rate", "first_output_ms"}]
+        assert others and all("prefill_rate_not_comparable" in {w["code"] for w in row["warnings"]} for row in others)
 
 
 def test_all_inconclusive_prefill_rows_leave_the_comparison_inconclusive(monkeypatch):
@@ -277,15 +316,16 @@ def test_terminal_rows_match_the_stored_measurements(monkeypatch):
     text = [line for _, line in lines]
     assert title == "Prompt processing speed"
     assert text[0] == ("Cold · 1,024 tokens: 20,000 tok/s median · 3 of 3 samples · input 1,054 tokens "
-                       "(new 1,023 / cached 31) · first answer 5.5 ms · llama.cpp response timings")
+                       "(new 1,023 / cached 31) · first answer 5.5 ms · llama.cpp timings · per request")
     assert text[1].startswith("Cache hit · 1,024 tokens: 1 of 1 samples · input 1,054 tokens (new 1 / cached 1,053)")
     assert "tok/s" not in text[1]
     assert (1, "Engine rate on the repeat: 20,000 tok/s; prompt time 0.1 ms.") in lines
-    assert text[3] == ("Server-wide · 1,024 tokens: 20,000 tok/s · llama.cpp /metrics, includes other traffic; "
-                       "never compared")
+    assert text[3] == ("Server-wide · 1,024 tokens: 20,000 tok/s · llama.cpp /metrics · server-wide; "
+                       "includes other traffic; never compared")
     assert text[-1] == "Definition prefill-v1 · engine not identified · version not reported · build b9999-fake"
     _, lines = terminal_lines(missing)
     assert lines[0] == (0, "Cold · 1,024 tokens: Unavailable · no engine timing in 3 of 3")
+    assert lines[-1] == (0, "Definition prefill-v1 · engine not identified · version not reported")
 
 
 @pytest.mark.realtime(reason="executes the run view in a Node subprocess")
@@ -306,6 +346,9 @@ assert.match(html,/Lengths measured/);assert.doesNotMatch(html,/More measurement
 assert.equal(keyMetric(measured),'2 / 2 lengths measured');
 const unavailable=renderCheck(missing,report([missing]));
 assert.match(unavailable,/<td>Cold<\/td><td>Unavailable<button/);
+assert.doesNotMatch(unavailable,/llama\.cpp timings|Build /);
+assert.match(html,/<td>Cold<\/td>.*1,023 \/ 31<button[^>]*aria-label="About Cached tokens"/);
+assert.match(html,/llama\.cpp timings · per request/);
 assert.match(unavailable,/no engine timing in 3 of 3/);
 assert.equal(phaseName('prefill_cold_8192'),'Cold · 8,192 tokens');
 const row={check:'prefill',metric:'prefill_tokens_per_second',scenario:'prefill_cold_2048',scenario_label:'Cold · 2,048 tokens'};
@@ -331,7 +374,7 @@ def test_exported_report_shows_the_terminal_rows(tmp_path):
               f"{number(cold['processed_tokens_median'])} / {number(cold['cached_tokens_median'])}",
               f"{number(hit['processed_tokens_median'])} / {number(hit['cached_tokens_median'])}",
               f"{number(cold['first_output_median_ms'], 1)} ms"]
-    for value in [*values, "llama.cpp timings", "Server-wide"]:
+    for value in [*values, "llama.cpp timings · per request", "Server-wide"]:
         assert value in page, value
     _, lines = terminal_lines(report)
     terminal = "\n".join(line for _, line in lines)
