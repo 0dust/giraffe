@@ -345,6 +345,15 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "tool_evaluation_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"conversation_reasons": "list[str]"},
                                              values={"conversation_reasons": TOOL_CONVERSATION_REASONS}),
     "tool_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing_cases": "list[str]"}),
+    # Multi-user: one code per failed-criterion sentence; nested evidence families stay in metrics.
+    "user_criteria_failed": ReasonSpec(frozenset({FAIL}), required={
+        "failed_user_windows": "int", "user_id": "str", "population": "int"}),
+    "delivery_fairness_failed": ReasonSpec(frozenset({FAIL}), required={"ratio": "float", "limit": "float"},
+                                           optional={"role": "str"},
+                                           values={"role": frozenset({"arrivals", "control", "sustained", "lighter"})}),
+    "noisy_neighbor_interference_failed": ReasonSpec(frozenset({FAIL}), required={
+        "user_ids": "list[str]", "slowdown": "float", "limit": "float"}),
+    "multi_user_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE})),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -375,7 +384,8 @@ VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
-                                             "correctness", "json", "cancellation", "recovery", "gpu"})
+                                             "correctness", "json", "cancellation", "recovery", "gpu", "prefix",
+                                             "sessions", "consistency", "tools", "multi_user"})
 
 _logger = logging.getLogger(__name__)
 

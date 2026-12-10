@@ -7,6 +7,7 @@ import pytest
 
 from giraffe import runner
 from giraffe.multi_user import _planned_observation, execute, result
+from tests.reasons import assert_reasons
 from tests.test_multi_user import settings
 from tests.test_multi_user_metrics import record
 
@@ -119,6 +120,8 @@ def test_preparation_failure_stops_only_the_affected_user(monkeypatch):
         assert state.budget_used == state.attempted == calls.count("user-02")
         check = result(state, cfg.targets[0])
         assert check.status == "inconclusive"
+        assert_reasons(check, "multi_user_evidence_incomplete",
+                       sentence="Per-user acceptance is inconclusive because required evidence is incomplete.")
         assert check.metrics["multi_user"]["worst_user"]["user_id"] == "user-01"
 
     run_virtual(monkeypatch, scenario())
@@ -1327,11 +1330,15 @@ def test_http_noisy_neighbors_replay_short_work_and_observe_injected_slowdown(tr
         assert probes[0].workload["request_sequence"] > probes[0].workload["matched_work_sequence"]
         completed_probes = [r for r in state.records if r.workload.get("role") == "probe" and r.valid]
         assert all(r.timing_start_ms <= r.request_body_sent_ms <= r.completed_ms for r in completed_probes)
-        evidence = result(state, cfg.targets[0]).metrics["multi_user"]["windows"][1]["interference"]
+        check = result(state, cfg.targets[0])
+        evidence = check.metrics["multi_user"]["windows"][1]["interference"]
         user, = evidence["users"]
         assert user["matched_samples"] >= 3, evidence
         assert user["slowdown"] > 1.1, evidence
         assert evidence["status"] == "fail", user["reasons"]
+        assert_reasons(check, "noisy_neighbor_interference_failed",
+                       sentence="Observed noisy-neighbor interference failed. user-01:",
+                       user_ids=["user-01"], slowdown=user["slowdown"], limit=1.1)
         assert user["heavy_request_ids"]
         assert state.slots.qsize() == 2
 

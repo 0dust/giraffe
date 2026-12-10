@@ -106,16 +106,16 @@ def test_runtime_gate_rejects_each_rule(check, problem, monkeypatch, caplog):
 
 
 def test_runtime_gate_requires_reasons_only_for_labelled_checks():
-    unlabelled = _check("fail", check_id="sessions")
-    assert "sessions" not in rc.LABELLED_CHECKS
+    unlabelled = _check("fail", check_id="load")
+    assert "load" not in rc.LABELLED_CHECKS
     rc.check_reasons(unlabelled)
     with pytest.raises(AssertionError, match="no reason"):
         rc.check_reasons(unlabelled, labelled=True)
     # Reasons present on an unlabelled check are still checked.
     with pytest.raises(AssertionError, match="does not allow status"):
-        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="sessions"))
+        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="load"))
     rc.check_reasons(_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError"]),
-                                     rc.reason("not_dispatched")], check_id="sessions"))
+                                     rc.reason("not_dispatched")], check_id="load"))
 
 
 # --- G2: static pairing gate --------------------------------------------------------------------
@@ -134,6 +134,8 @@ VERDICT_FUNCTIONS = [
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
     ("cli.py", "_blocked_outputs", None, "reasons"),
     ("summary_model.py", "checks_with_baseline_notes", None, "reasons"),
+    ("workloads.py", "results", None, "why"),
+    ("multi_user.py", "result", None, "why"),
 ]
 # Non-literal status writes, keyed by function and the status expression's source text.
 # Exempt only from the literal rule: each must still pair reasons.
@@ -146,6 +148,10 @@ NON_LITERAL_STATUSES = {
                 "gpu_max_temperature_c=limits.gpu_max_temperature_c)"): "assess_gpu returns its reasons as why",
     ("_checks", "backend['status']"): "backend_cancellation.exercise's verdict; why copies its reason",
     ("_checks", "server_stop['status']"): "server_stop_result's verdict; why copies the reason it returns",
+    ("results", "probability_status"): "the logprob comparison verdict (fail or inconclusive); why set in the same statement",
+    ("results", "status"): "the workload ladder's local, passed to CheckResult with why",
+    ("result", "summary['status']"): "the multi_user summary verdict; each branch below sets why",
+    ("result", "'inconclusive' if status == 'measured' else status"): "the summary verdict, passed with why",
 }
 # Status writes allowed without a fresh label, keyed by function and the statement's first source
 # line, each with why the label it keeps (or lacks) is right there.
@@ -158,6 +164,8 @@ PAIRING_ALLOWED = {
         "the initial result: every branch below sets reason (one without it fails at return)",
     ("compare_baseline", "CheckResult(id='baseline', target=name"):
         "baseline_reasons is set on every branch of the ladder above; the lexically last one, [], is its pass branch",
+    ("result", "status = summary['status']"):
+        "multi_user reads the summary verdict; every branch of the ladder below it sets why",
 }
 # Statuses in a verdict function that are not check verdicts.
 NOT_VERDICTS = {
@@ -776,6 +784,9 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "logprob_consistency_failed", "logprob_comparison_incomplete",
         # PR 4: tools.
         "tool_fixture_failed", "tool_evaluation_unverified", "tool_coverage_incomplete",
+        # PR 4: multi_user.
+        "user_criteria_failed", "delivery_fairness_failed", "noisy_neighbor_interference_failed",
+        "multi_user_evidence_incomplete",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
@@ -796,7 +807,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                    "timing_exceeded": ("timing_limit_exceeded", {"phase": "recovery"})},
     }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
-                                            "correctness", "json", "cancellation", "recovery", "gpu"})
+                                            "correctness", "json", "cancellation", "recovery", "gpu",
+                                            "prefix", "sessions", "consistency", "tools", "multi_user"})
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES

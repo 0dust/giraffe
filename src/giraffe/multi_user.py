@@ -12,6 +12,7 @@ from fractions import Fraction
 
 from giraffe import clock
 from giraffe import concurrent_load
+from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.concurrent_load import OutputProgress, calibrate
 from giraffe.load_test import _shape_sources, build_spec
@@ -783,14 +784,19 @@ def result(run, target):
                 _plan_condition(run, target, window)
             run.finish_condition(target.name, window["id"], reason=window["reason"], verdict=window["status"])
     status = summary["status"]
+    # The verdict's reasons, one per sentence in sentence order (``reason`` below is the preparation sentence).
+    why = []
     if status == "measured":
         message = "Per-user delivery measured; no acceptance criteria selected."
+        why = [rc.reason("missing_acceptance_limit")]
     elif status == "fail":
         messages = []
         if summary["failed_user_windows"]:
             worst = summary["worst_user"]
             messages.append(f"{summary['failed_user_windows']} user measurements failed; "
                             f"{worst['user_id']} at {worst['population']} users: " + " ".join(worst["reasons"]))
+            why.append(rc.reason("user_criteria_failed", failed_user_windows=summary["failed_user_windows"],
+                                 user_id=worst["user_id"], population=worst["population"]))
         fairness_failures = [window for window in summary["windows"]
                              if fairness_applies(window)
                              and window.get("fairness", {}).get("status") == "fail"]
@@ -798,29 +804,44 @@ def result(run, target):
             messages.append("Observed delivery fairness failed. " + " ".join(
                 (f"Recovery {window['role']} phase. " if window.get("scenario") == "recovery" else "")
                 + " ".join(window["fairness"]["reasons"]) for window in fairness_failures))
+            unfair = max(fairness_failures, key=lambda window: window["fairness"]["ratio"])
+            why.append(rc.reason("delivery_fairness_failed", ratio=unfair["fairness"]["ratio"],
+                                 limit=unfair["fairness"]["threshold"], role=unfair["role"])
+                       if unfair.get("role") else
+                       rc.reason("delivery_fairness_failed", ratio=unfair["fairness"]["ratio"],
+                                 limit=unfair["fairness"]["threshold"]))
         interference_failures = [user for window in summary["windows"]
                                  for user in window.get("interference", {}).get("users", []) if user["status"] == "fail"]
         if interference_failures:
             messages.append("Observed noisy-neighbor interference failed. " + " ".join(
                 f"{user['user_id']}: {' '.join(user['reasons'])}" for user in interference_failures))
+            why.append(rc.reason("noisy_neighbor_interference_failed",
+                                 user_ids=list(dict.fromkeys(user["user_id"] for user in interference_failures)),
+                                 slowdown=max(user["slowdown"] for user in interference_failures),
+                                 limit=summary["settings"].get("noisy_neighbors", {}).get("max_slowdown")))
         for window in summary["windows"]:
             followup = window.get("cancellation", {}).get("followup", {})
             if followup.get("status") == "fail":
                 messages.append("Same-user cancellation follow-up failed for "
                                 + window["cancellation"]["selected_user_id"] + ".")
+                why.append(rc.reason("followup_failed", user_id=window["cancellation"]["selected_user_id"]))
         recovery_failures = [user for window in summary["windows"]
                              for user in window.get("recovery", {}).get("users", []) if user["status"] == "fail"]
         if recovery_failures:
             messages.append("Observed per-user recovery failed. " + " ".join(
                 f"{user['user_id']}: {' '.join(user['reasons'])}" for user in recovery_failures))
+            # per_user_recovery_failed is not registered: a failed recovery comparison also fails the user
+            # (multi_user_metrics folds it into the user status), so user_criteria_failed always leads (D21).
         message = " ".join(messages)
     elif status == "pass":
         message = "Every measured user met the selected criteria over the common windows."
     else:
         message = "Per-user acceptance is inconclusive because required evidence is incomplete."
+        why = [rc.reason("multi_user_evidence_incomplete")]
     if status == "measured" and (reason := preparation_failure_reason(records)):
         message += " " + reason
+        why.append(rc.reason("not_dispatched"))
     return CheckResult(id="multi_user", target=target.name, title="Multi-user",
                        status="inconclusive" if status == "measured" else status,
                        summary=message, metrics={"multi_user": summary},
-                       evidence_ids=[r.id for r in records])
+                       evidence_ids=[r.id for r in records], reasons=why)
