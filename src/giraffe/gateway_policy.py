@@ -8,7 +8,7 @@ from fractions import Fraction
 from math import ceil, floor, inf
 
 from giraffe import clock
-from . import states
+from . import reason_codes as rc, states
 from .identities import gateway_identities_only, identity_headers, litellm_key_fingerprint
 from .models import CheckResult, RequestSpec
 from .request_outcome import dispatched_count, preparation_failure_reason, request_outcome
@@ -24,9 +24,11 @@ def deferred_for_shared_targets(config):
             and not gateway_identities_only(config.checks))
 
 
-def credential_issue(settings, target):
+def credential_issue(settings, target, labels=None):
+    """The credential sentence, or None; ``labels`` (a list) receives its verdict reason."""
     # The default selects LiteLLM's native precedence, including its
     # X-LiteLLM-API-Key override. Custom deployments declare their key header.
+    labels = [] if labels is None else labels
     try:
         fingerprints = [litellm_key_fingerprint(identity_headers(target, user.identity),
                                                 auth_header=settings.custom_key_header)
@@ -34,8 +36,10 @@ def credential_issue(settings, target):
     except ValueError:
         fingerprints = []
     if not fingerprints or not all(fingerprints):
+        labels.append(rc.reason("identity_credentials_unavailable"))
         return "Required policy identity credentials are unavailable."
     if len(set(fingerprints)) != len(fingerprints):
+        labels.append(rc.reason("credentials_not_distinct"))
         return "Distinct authenticated test credentials could not be established locally."
     return None
 
@@ -63,9 +67,11 @@ async def _execute(run, target, client):
     run.plan_condition(target.name, "gateway_policy", {},
                        planned=sum(user.requests for user in settings.users))
 
-    reason = credential_issue(settings, target)
+    labels = []
+    reason = credential_issue(settings, target, labels)
     if reason:
         observation.update(credential_issue=True, stop_reason=reason, end_ms=observation["start_ms"])
+        run.gateway_policy_reasons[target.name] = labels
         run.finish_condition(target.name, "gateway_policy", reason=reason)
         return
     observation["identities_distinct"] = True
@@ -76,6 +82,7 @@ async def _execute(run, target, client):
         run.mark_request_limit(gateway_probe=True)
         reason = "The request limit left no slots for the configured gateway policy probes."
         observation.update(budget_limited=True, stop_reason=reason, end_ms=observation["start_ms"])
+        run.gateway_policy_reasons[target.name] = [rc.reason("budget_limited")]
         run.finish_condition(target.name, "gateway_policy", reason=reason)
         return
 
@@ -126,6 +133,7 @@ async def _execute(run, target, client):
             reason = observation["stop_reason"] or run.stop_reason(target.name)
             if reason in (None, states.STOP_REQUEST_BUDGET) and run.remaining(target.name) == 0:
                 observation["budget_limited"] = True
+                run.gateway_policy_reasons[target.name] = [rc.reason("budget_limited")]
                 reason = reason or "The target request limit interrupted the configured gateway policy probes."
             observation["stop_reason"] = reason
             run.mark_unfinished(target.name, ["gateway_policy"])
@@ -170,7 +178,10 @@ def _proven_admission(record):
             and record.http_status is not None and 200 <= record.http_status < 300)
 
 
-def summarize(settings, observation, records):
+def summarize(settings, observation, records, why=None, stop=(), stopped_by="none"):
+    """The policy evidence summary. ``why`` (a list) receives the verdict reasons in sentence order;
+    ``stop`` is the label of the stop sentence (credential issue or request limit), ``stopped_by`` the
+    latched stop kind."""
     users = []
     for user in settings.users if settings else []:
         own = [record for record in records if record.identity == user.identity]
@@ -199,38 +210,50 @@ def summarize(settings, observation, records):
         "response_cache_hit_reported": False,
         "interpretation": "Observed admission under declared policy and window assumptions; no queue-order, latency-causality or production-wide guarantee."}
 
-    def outcome(qualification, reason, status="inconclusive"):
+    def outcome(qualification, reason, status="inconclusive", label=()):
+        # ``label``: the branch's reasons, written with its sentence; the excluded sentences carry theirs.
         preparation_reason = preparation_failure_reason(records)
         budget_reason = ("Some responses exhausted Giraffe's output budget before an answer; policy evidence is incomplete."
                          if any(request_outcome(record) == "budget_exhausted" for record in records) else None)
         excluded_reasons = [text for text in (preparation_reason if status in {"pass", "inconclusive"} else None, budget_reason) if text]
+        excluded_why = [item for text, item in (
+            (preparation_reason if status in {"pass", "inconclusive"} else None, rc.reason("not_dispatched")),
+            (budget_reason, rc.reason("reasoning_budget_exhausted"))) if text]
         if status == "pass" and excluded_reasons:
             qualification, status = "unverified", "inconclusive"
             reason = None
         summary.update(qualification=qualification, status=status)
+        labels = [] if why is None else why
         if status != "fail":
             summary["reasons"].extend(excluded_reasons)
+            labels.extend(excluded_why)
         if reason:
             summary["reasons"].append(reason)
+            labels.extend(label)
         if status == "fail":
+            # reasoning_budget_exhausted is registered for inconclusive only: the fail code labels this sentence.
             summary["reasons"].extend(excluded_reasons)
         return summary
 
     if settings is None:
-        return outcome("unavailable", "Gateway policy is not configured; declare identities, policy and offered work.")
+        return outcome("unavailable", "Gateway policy is not configured; declare identities, policy and offered work.",
+                       label=[rc.reason("gateway_not_configured")])
     if not settings.supported:
-        return outcome("unavailable", "Selected gateway capability is unsupported.")
+        return outcome("unavailable", "Selected gateway capability is unsupported.",
+                       label=[rc.reason("gateway_capability_unsupported")])
     if observation.get("execution_error"):
-        return outcome("unverified", observation["execution_error"])
+        return outcome("unverified", observation["execution_error"], label=[rc.reason("internal_error")])
     if observation.get("credential_issue") or (observation.get("budget_limited") and not records):
-        return outcome("unverified", observation["stop_reason"])
+        return outcome("unverified", observation["stop_reason"], label=stop)
     cached = {record.id for record in records
               if record.gateway_evidence and record.gateway_evidence._response_cache_hit_reported}
     summary["response_cache_hit_reported"] = bool(cached)
     if settings.capability == "priority_rpm" and any(user.priority == "default_pool" for user in settings.users):
-        return outcome("unverified", "LiteLLM reserves default_pool for unreserved traffic. Use distinct named reservations.")
+        return outcome("unverified", "LiteLLM reserves default_pool for unreserved traffic. Use distinct named reservations.",
+                       label=[rc.reason("priority_default_pool_declared")])
     if not records:
-        return outcome("unexercised", "No policy traffic was dispatched.")
+        return outcome("unexercised", "No policy traffic was dispatched.",
+                       label=[rc.reason("gateway_not_exercised", stopped_by=stopped_by)])
     start, end = summary["start_ms"], summary["end_ms"]
     # Completion bounds when the gateway might have admitted a request. A
     # client dispatch alone cannot place that admission inside this window.
@@ -241,7 +264,9 @@ def summarize(settings, observation, records):
     if incomplete_window:
         summary["complete"] = False
     if any(record.id in cached for record in window_records):
-        return outcome("unverified", "Gateway reported a cached completion, so this policy probe could not verify fresh work.")
+        return outcome("unverified", "Gateway reported a cached completion, so this policy probe could not verify fresh work.",
+                       label=[rc.reason("gateway_cache_hit_reported",
+                                        cached_requests=sum(record.id in cached for record in window_records))])
     affected = [record for record in window_records if record.identity == settings.affected_identity]
     admissions = [record for record in window_records if _proven_admission(record)]
     affected_admissions = [record for record in admissions if record.identity == settings.affected_identity]
@@ -267,60 +292,84 @@ def summarize(settings, observation, records):
         and all(record.reasoning_tokens is None or record.reasoning_tokens < record.completion_tokens for record in admissions)
         and len(set(inputs)) == 1 and max(outputs) <= 2*min(outputs))
     if not observation.get("isolated_run"):
-        reason = (summary["stop_reason"] if observation.get("budget_limited") else
-                  "Policy qualification requires one target and only policy traffic, with no restart readiness probes.")
-        return outcome("unverified", reason)
+        reason, label = ((summary["stop_reason"], stop) if observation.get("budget_limited") else
+                         ("Policy qualification requires one target and only policy traffic, with no restart readiness probes.",
+                          [rc.reason("policy_run_not_isolated")]))
+        return outcome("unverified", reason, label=label)
     if settings.window_state == "unknown" or not settings.gateway_version:
-        return outcome("unverified", "Gateway version or isolated fresh single-target policy window is unknown.")
+        return outcome("unverified", "Gateway version or isolated fresh single-target policy window is unknown.",
+                       label=[rc.reason("policy_window_not_established", window_state=settings.window_state,
+                                        gateway_version_missing=not settings.gateway_version)])
     if settings.window_state != "isolated_fresh_single_counter":
-        return outcome("unverified", "Policy qualification requires an operator-confirmed authoritative limiter counter.")
+        return outcome("unverified", "Policy qualification requires an operator-confirmed authoritative limiter counter.",
+                       label=[rc.reason("operator_confirmation_missing", confirmation="limiter_counter")])
     if not observation.get("identities_distinct"):
-        return outcome("unverified", "Distinct authenticated test credentials could not be established locally.")
+        return outcome("unverified", "Distinct authenticated test credentials could not be established locally.",
+                       label=[rc.reason("credentials_not_distinct")])
     cutoff_reason = "Policy request timing could not be established within the observation window."
     if not recognized:
         if incomplete_window:
-            return outcome("unverified", cutoff_reason)
+            return outcome("unverified", cutoff_reason, label=[rc.reason(
+                "policy_timing_unavailable", records_outside_window=len(records) - len(window_records))])
         if affected_rejections:
-            return outcome("unverified", "Rejection does not identify the declared gateway policy.")
-        return outcome("unexercised", "No attributed policy rejection was observed within offered work.")
+            return outcome("unverified", "Rejection does not identify the declared gateway policy.",
+                           label=[rc.reason("rejection_not_attributed_to_policy",
+                                            unattributed=len(affected_rejections), some_attributed=False)])
+        return outcome("unexercised", "No attributed policy rejection was observed within offered work.",
+                       label=[rc.reason("no_policy_rejection_observed")])
     windows = [record.gateway_evidence.retry_after_seconds for record in recognized]
     # LiteLLM v3 reports the configured window and truncates bucket start
     # timestamps to whole seconds. A fresh bucket can reset almost 1s early.
     if (any(window is None or window <= 1 for window in windows) or len(set(windows)) != 1
             or start is None or end is None or end < start or end - start >= (windows[0] - 1)*1000):
-        return outcome("unverified", "Cannot establish a single policy window from Retry-After and the observation duration.")
+        return outcome("unverified", "Cannot establish a single policy window from Retry-After and the observation duration.",
+                       label=[rc.reason("policy_window_not_established")])
     summary["effective_window_seconds"] = windows[0]
     allowance = declared.rpm
     if settings.capability == "priority_rpm":
         if not settings.named_reservations_confirmed:
-            return outcome("unverified", "Operator confirmation of distinct configured named reservations is required.")
+            return outcome("unverified", "Operator confirmation of distinct configured named reservations is required.",
+                           label=[rc.reason("operator_confirmation_missing", confirmation="named_reservations")])
         if settings.saturation_cache_seconds != 0:
-            return outcome("unverified", "Cached saturation can differ between gateway nodes; this check requires zero cache delay.")
+            return outcome("unverified", "Cached saturation can differ between gateway nodes; this check requires zero cache delay.",
+                           label=[rc.reason("saturation_cache_nonzero",
+                                            saturation_cache_seconds=settings.saturation_cache_seconds)])
         evidence = [record.gateway_evidence for record in recognized]
         if any(item.model_rpm != settings.model_rpm or item.priority_matches is not True for item in evidence):
-            return outcome("unverified", "Priority tier or model RPM evidence does not match the declaration.")
+            return outcome("unverified", "Priority tier or model RPM evidence does not match the declaration.",
+                           label=[rc.reason("declared_limits_contradicted", limit="priority_tier_rpm")])
         tpm_configs = {(item._model_tpm, item._model_tpm_unconfigured) for item in evidence}
         if len(tpm_configs) != 1:
-            return outcome("unverified", "Model TPM configuration differs between rejections in the isolated window.")
+            return outcome("unverified", "Model TPM configuration differs between rejections in the isolated window.",
+                           label=[rc.reason("declared_limits_contradicted", limit="model_tpm")])
         model_tpm, rpm_only_saturation = tpm_configs.pop()
         model_limits = {"model_rpm": settings.model_rpm, "model_tpm": model_tpm}
         if any(_scoped_limit_conflicts(record, model_limits) for record in [*admissions, *recognized]):
-            return outcome("unverified", "Scoped model RPM or TPM headers contradict the policy rejection evidence.")
+            return outcome("unverified", "Scoped model RPM or TPM headers contradict the policy rejection evidence.",
+                           label=[rc.reason("declared_limits_contradicted", limit="scoped_model_limits")])
         if any(_scoped_limit_conflicts(record, {"priority_rpm": declared.rpm}) for record in recognized):
-            return outcome("unverified", "Scoped priority RPM headers contradict the declared reservation.")
+            return outcome("unverified", "Scoped priority RPM headers contradict the declared reservation.",
+                           label=[rc.reason("declared_limits_contradicted", limit="scoped_priority_rpm",
+                                            declared_rpm=declared.rpm)])
         if not summary["overlap_observed"] or not summary["comparable_actual_work"]:
-            return outcome("unverified", "Comparable actual token work and overlapping requests are required for priority observations.")
+            # Both can be missing: the first operand of the condition names the param.
+            return outcome("unverified", "Comparable actual token work and overlapping requests are required for priority observations.",
+                           label=[rc.reason("priority_evidence_incomplete", missing="overlap"
+                                            if not summary["overlap_observed"] else "comparable_work")])
         if any(record.gateway_evidence is None or record.gateway_evidence.priority_matches is not True for record in admissions):
-            return outcome("unverified", "Successful responses do not confirm each declared priority tier.")
+            return outcome("unverified", "Successful responses do not confirm each declared priority tier.",
+                           label=[rc.reason("priority_evidence_incomplete", missing="tier_confirmation")])
         groups = {record.gateway_evidence._priority_model_group if record.gateway_evidence else None
                   for record in [*recognized, *admissions]}
         if len(groups) != 1 or None in groups:
-            return outcome("unverified", "A common resolved model pool is not established by the priority evidence.")
+            return outcome("unverified", "A common resolved model pool is not established by the priority evidence.",
+                           label=[rc.reason("priority_evidence_incomplete", missing="model_pool")])
         reservations = {user.identity: user.rpm for user in settings.users}
         if any(record.gateway_evidence.limiter_version != "v3"
                or record.gateway_evidence.priority_request_limit != reservations[record.identity]
                for record in admissions):
-            return outcome("unverified", "Scoped v3 priority RPM limits are missing or differ from the declared reservations.")
+            return outcome("unverified", "Scoped v3 priority RPM limits are missing or differ from the declared reservations.",
+                           label=[rc.reason("declared_limits_contradicted", limit="priority_limits_v3")])
         # The last borrowed request crosses the same ratio threshold as LiteLLM.
         crossing = bisect_left(range(settings.model_rpm + 1), settings.saturation_threshold,
                                key=lambda count: count / settings.model_rpm)
@@ -332,10 +381,13 @@ def summarize(settings, observation, records):
         for rejection in ordered_rejections:
             bounds = rejection.gateway_evidence._saturation_bounds
             if bounds is None or bounds[1] < threshold_percent:
-                return outcome("unverified", strict_evidence_missing)
+                return outcome("unverified", strict_evidence_missing, label=[rc.reason(
+                    "saturation_not_established", cause="strict_bounds",
+                    saturation_threshold=settings.saturation_threshold)])
             completed = _completed_before_dispatch(admissions, rejection)
             if completed * 100 > bounds[1] * settings.model_rpm:
-                return outcome("unverified", "Reported saturation contradicts completed admissions in the isolated window.")
+                return outcome("unverified", "Reported saturation contradicts completed admissions in the isolated window.",
+                               label=[rc.reason("saturation_evidence_contradictory", contradiction="admissions")])
             # Both counters are nondecreasing in this window. Count only
             # admissions whose entire request fell between two known readings.
             preceding = [reading for reading in earlier_readings
@@ -346,7 +398,8 @@ def summarize(settings, observation, records):
             minimum_saturation = max(Fraction(bounds[0]), Fraction(minimum_rpm * 100, settings.model_rpm),
                                      max((saturation for _, _, saturation in preceding), default=0))
             if minimum_saturation > bounds[1]:
-                return outcome("unverified", "Reported saturation contradicts earlier limiter evidence in the isolated window.")
+                return outcome("unverified", "Reported saturation contradicts earlier limiter evidence in the isolated window.",
+                               label=[rc.reason("saturation_evidence_contradictory", contradiction="earlier_evidence")])
             reported = rejection.gateway_evidence._reported_saturation
             # A recognized priority rejection changes neither counter. Other
             # failures may have been charged before the gateway replied.
@@ -358,7 +411,8 @@ def summarize(settings, observation, records):
             maximum_count = min(possible, floor(bounds[1] * settings.model_rpm / 100))
             least_matching_rpm = _least_reported_count(reported, settings.model_rpm, minimum_count, maximum_count)
             if least_matching_rpm is None:
-                return outcome("unverified", "Reported saturation cannot match any possible model RPM count in the isolated window.")
+                return outcome("unverified", "Reported saturation cannot match any possible model RPM count in the isolated window.",
+                               label=[rc.reason("saturation_evidence_contradictory", contradiction="infeasible_count")])
             # LiteLLM reports the larger of the RPM and TPM ratios. If TPM
             # could produce that number, the printed value cannot prove the
             # RPM counter crossed the threshold. Use observed admissions.
@@ -366,40 +420,51 @@ def summarize(settings, observation, records):
                            and _least_reported_count(reported, model_tpm, 0, model_tpm) is None)
             if rpm_reading:
                 if least_matching_rpm < crossing:
-                    return outcome("unverified", strict_evidence_missing)
+                    return outcome("unverified", strict_evidence_missing, label=[rc.reason(
+                        "saturation_not_established", cause="below_crossing",
+                        saturation_threshold=settings.saturation_threshold)])
                 minimum_rpm = least_matching_rpm
                 minimum_saturation = Fraction(least_matching_rpm * 100, settings.model_rpm)
             elif minimum_rpm < crossing:
-                return outcome("unverified", "Reported saturation may reflect TPM, and observed RPM admissions do not establish strict mode.")
+                return outcome("unverified", "Reported saturation may reflect TPM, and observed RPM admissions do not establish strict mode.",
+                               label=[rc.reason("model_tpm_confounds_rpm", context="saturation")])
             if rejection.completed_ms is not None:
                 earlier_readings.append((rejection.completed_ms, minimum_rpm, minimum_saturation))
         if len(admissions) > settings.model_rpm:
-            return outcome("observed_failure", "Total admitted requests exceeded the declared model RPM in the isolated window.", "fail")
+            return outcome("observed_failure", "Total admitted requests exceeded the declared model RPM in the isolated window.", "fail",
+                           label=[rc.reason("policy_limit_exceeded", limit="model_rpm", admitted=len(admissions),
+                                            allowance=settings.model_rpm)])
         allowance = max(allowance, crossing)
     elif (any(record.gateway_evidence.request_limit != declared.rpm or record.gateway_evidence.request_remaining != 0
               for record in recognized)
           or any(_scoped_limit_conflicts(record, {"api_key_rpm": declared.rpm})
                  for record in [*affected_admissions, *recognized])):
-        return outcome("unverified", "Gateway key limit differs from the declared RPM.")
+        return outcome("unverified", "Gateway key limit differs from the declared RPM.",
+                       label=[rc.reason("declared_limits_contradicted", limit="key_rpm", declared_rpm=declared.rpm)])
     admitted = len(affected_admissions)
     if admitted > allowance:
-        return outcome("observed_failure", "Admitted requests exceeded the declared RPM allowance in the isolated window.", "fail")
+        return outcome("observed_failure", "Admitted requests exceeded the declared RPM allowance in the isolated window.", "fail",
+                       label=[rc.reason("policy_limit_exceeded", limit="rpm_allowance", admitted=admitted,
+                                        allowance=allowance)])
     first_rejection = min((record.completed_ms for record in recognized if record.completed_ms is not None), default=None)
     if first_rejection is None:
-        return outcome("unverified", "Attributed rejection timing is unavailable.")
+        return outcome("unverified", "Attributed rejection timing is unavailable.",
+                       label=[rc.reason("policy_timing_unavailable")])
     if settings.capability == "priority_rpm" and any(
         record.dispatch_ms is not None and record.dispatch_ms > first_rejection
         and record.completed_ms is not None and record.completed_ms <= observation.get("end_ms", 0)
         for record in affected_admissions
     ):
-        return outcome("observed_failure", "A request dispatched after strict priority pool exhaustion was admitted in the same window.", "fail")
+        return outcome("observed_failure", "A request dispatched after strict priority pool exhaustion was admitted in the same window.", "fail",
+                       label=[rc.reason("policy_limit_exceeded", limit="priority_pool")])
     borrowing_uncertain = False
     if settings.capability == "priority_rpm":
         # Each identity dispatches serially, so only admissions beyond its
         # reservation depend on whether the shared pool had reached saturation.
         for record in affected_admissions[declared.rpm:]:
             if _completed_before_dispatch(admissions, record) >= crossing:
-                return outcome("observed_failure", "A request exceeded its reserved RPM after completed admissions reached model saturation.", "fail")
+                return outcome("observed_failure", "A request exceeded its reserved RPM after completed admissions reached model saturation.", "fail",
+                               label=[rc.reason("policy_limit_exceeded", limit="reserved_rpm")])
             if record.completed_ms is None or sum(
                 other is not record and (other.dispatch_ms is None or other.dispatch_ms <= record.completed_ms)
                 for other in admissions
@@ -415,30 +480,50 @@ def summarize(settings, observation, records):
                               and (record.dispatch_ms is None or record.dispatch_ms < first_rejection)
                               for record in records)
         if len(prior_admissions) + uncertain_prior >= declared.rpm:
-            return outcome("unverified", "Prior requests with unknown admission could have consumed the declared RPM allowance.")
-        return outcome("observed_failure", "Attributed rejection occurred before the declared RPM allowance was served.", "fail")
+            return outcome("unverified", "Prior requests with unknown admission could have consumed the declared RPM allowance.",
+                           label=[rc.reason("prior_admissions_uncertain", prior_admissions=len(prior_admissions),
+                                            uncertain_prior=uncertain_prior)])
+        return outcome("observed_failure", "Attributed rejection occurred before the declared RPM allowance was served.", "fail",
+                       label=[rc.reason("rejected_before_allowance", prior_admissions=len(prior_admissions),
+                                        declared_rpm=declared.rpm)])
     if len(recognized) != len(affected_rejections):
-        return outcome("unverified", "Affected identity received 429 responses that do not identify the declared gateway policy.")
+        return outcome("unverified", "Affected identity received 429 responses that do not identify the declared gateway policy.",
+                       label=[rc.reason("rejection_not_attributed_to_policy",
+                                        unattributed=len(affected_rejections) - len(recognized), some_attributed=True)])
     if incomplete_window:
-        return outcome("unverified", cutoff_reason)
+        return outcome("unverified", cutoff_reason, label=[rc.reason(
+            "policy_timing_unavailable", records_outside_window=len(records) - len(window_records))])
     if not summary["complete"] or any(user["cancelled"] or user["other_failures"] for user in users):
-        return outcome("unverified", "Traffic was interrupted or non-policy failures left incomplete evidence.")
+        return outcome("unverified", "Traffic was interrupted or non-policy failures left incomplete evidence.",
+                       label=[rc.reason("traffic_interrupted_or_failed", cancelled=sum(user["cancelled"] for user in users),
+                                        other_failures=sum(user["other_failures"] for user in users),
+                                        complete=summary["complete"])])
     if settings.capability == "priority_rpm" and admitted > declared.rpm and not rpm_only_saturation:
-        return outcome("unverified", "Model TPM is configured or unknown, so request counts cannot establish borrowing below saturation.")
+        return outcome("unverified", "Model TPM is configured or unknown, so request counts cannot establish borrowing below saturation.",
+                       label=[rc.reason("model_tpm_confounds_rpm", context="borrowing")])
     if borrowing_uncertain:
-        return outcome("unverified", "Overlapping admissions leave saturation uncertain when a request exceeded its reserved RPM.")
+        return outcome("unverified", "Overlapping admissions leave saturation uncertain when a request exceeded its reserved RPM.",
+                       label=[rc.reason("saturation_not_established", cause="overlap",
+                                        saturation_threshold=settings.saturation_threshold)])
     if not summary["peer_continuation"]:
-        return outcome("unexercised", "Peer service after policy rejection was not observed within the same window.")
+        return outcome("unexercised", "Peer service after policy rejection was not observed within the same window.",
+                       label=[rc.reason("peer_continuation_not_observed")])
     if any(user["rejected"] for user in users if user["identity"] != settings.affected_identity):
-        return outcome("unverified", "Peer rejections prevent establishing continued service within declared limits.")
+        return outcome("unverified", "Peer rejections prevent establishing continued service within declared limits.",
+                       label=[rc.reason("peer_rejected", peers=[user["identity"] for user in users
+                                                               if user["identity"] != settings.affected_identity
+                                                               and user["rejected"]])])
     return outcome("observed", "Attributed policy rejection and continued peer service were observed.", "pass")
 
 
 def result(run, target):
     observation = run.observations[target.name].get("gateway_policy", {})
     records = [record for record in run.records if record.target == target.name and "gateway_policy" in record.check_ids]
-    summary = summarize(run.config.gateway_policy, observation, records)
+    why = []
+    summary = summarize(run.config.gateway_policy, observation, records, why,
+                        stop=run.gateway_policy_reasons.get(target.name, []),
+                        stopped_by=run.stop_cause.kind if run.stop_cause is not None else "none")
     return CheckResult(id="gateway_policy", title="Gateway quotas & priorities", target=target.name,
         status=summary["status"], summary=" ".join(summary["reasons"]), metrics={"gateway_policy": summary},
         required=summary["qualification"] != "unavailable" or run.config.checks == ["gateway_policy"],
-        evidence_ids=[record.id for record in records])
+        evidence_ids=[record.id for record in records], reasons=why)

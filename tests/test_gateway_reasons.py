@@ -269,3 +269,164 @@ def test_the_access_case_table_covers_every_unverified_case_reason():
     assert unverified <= literals
     assert set(rc.GATEWAY_ACCESS_CASE_REASONS) == unverified | {rc.IDENTITY_CHANGED, rc.IDENTITY_UNAVAILABLE}
     assert not set(rc.GATEWAY_ACCESS_CASE_REASONS) & rc.GATEWAY_ACCESS_EVIDENCE
+
+
+# --- gateway_policy ---------------------------------------------------------------------------------
+
+def _policy(monkeypatch, mode="key_rpm", **kwargs):
+    from tests.test_gateway_policy import exercise
+    found = []
+
+    async def scenario():
+        found.append(await exercise(monkeypatch, mode, **kwargs))
+
+    run_virtual(monkeypatch, scenario())
+    return found[0]
+
+
+_USERS = [dict(identity="limited", requests=5, rpm=2, priority="low"), dict(identity="peer", requests=8, rpm=8,
+                                                                            priority="high")]
+POLICY_CASES = [
+    ("key_rpm", {"behavior": "overadmit"}, "policy_limit_exceeded", {"limit": "rpm_allowance", "admitted": 3, "allowance": 2},
+     "Admitted requests exceeded the declared RPM allowance in the isolated window."),
+    ("priority_rpm", {"behavior": "overadmit"}, "policy_limit_exceeded", {"limit": "model_rpm", "admitted": 11,
+                                                                          "allowance": 10},
+     "Total admitted requests exceeded the declared model RPM in the isolated window."),
+    ("key_rpm", {"behavior": "early"}, "rejected_before_allowance", {"prior_admissions": 1, "declared_rpm": 2},
+     "Attributed rejection occurred before the declared RPM allowance was served."),
+    ("key_rpm", {"behavior": "unknown"}, "rejection_not_attributed_to_policy", {"unattributed": 3, "some_attributed": False},
+     "Rejection does not identify the declared gateway policy."),
+    ("priority_rpm", {"behavior": "mixed_rejections"}, "rejection_not_attributed_to_policy",
+     {"unattributed": 2, "some_attributed": True},
+     "Affected identity received 429 responses that do not identify the declared gateway policy."),
+    ("key_rpm", {"behavior": "short_bucket_reset"}, "policy_window_not_established", {},
+     "Cannot establish a single policy window from Retry-After and the observation duration."),
+    ("priority_rpm", {"window_state": "unknown"}, "policy_window_not_established",
+     {"window_state": "unknown", "gateway_version_missing": False},
+     "Gateway version or isolated fresh single-target policy window is unknown."),
+    ("key_rpm", {"gateway_version": None}, "policy_window_not_established",
+     {"window_state": "isolated_fresh_single_counter", "gateway_version_missing": True},
+     "Gateway version or isolated fresh single-target policy window is unknown."),
+    ("key_rpm", {"window_state": "isolated_fresh"}, "operator_confirmation_missing", {"confirmation": "limiter_counter"},
+     "Policy qualification requires an operator-confirmed authoritative limiter counter."),
+    ("priority_rpm", {"named_reservations_confirmed": False}, "operator_confirmation_missing",
+     {"confirmation": "named_reservations"},
+     "Operator confirmation of distinct configured named reservations is required."),
+    ("key_rpm", {"behavior": "duplicate_credentials"}, "credentials_not_distinct", {},
+     "Distinct authenticated test credentials could not be established locally."),
+    ("priority_rpm", {"saturation_cache_seconds": 5}, "saturation_cache_nonzero", {"saturation_cache_seconds": 5.0},
+     "Cached saturation can differ between gateway nodes; this check requires zero cache delay."),
+    ("priority_rpm", {"behavior": "missing_usage"}, "priority_evidence_incomplete", {"missing": "comparable_work"},
+     "Comparable actual token work and overlapping requests are required for priority observations."),
+    ("priority_rpm", {"behavior": "different_pool"}, "priority_evidence_incomplete", {"missing": "model_pool"},
+     "A common resolved model pool is not established by the priority evidence."),
+    ("priority_rpm", {"behavior": "conflicting_model_tpm"}, "declared_limits_contradicted", {"limit": "model_tpm"},
+     "Model TPM configuration differs between rejections in the isolated window."),
+    ("key_rpm", {"users": [{**_USERS[0], "rpm": 3}, _USERS[1]]}, "declared_limits_contradicted",
+     {"limit": "key_rpm", "declared_rpm": 3}, "Gateway key limit differs from the declared RPM."),
+    ("key_rpm", {"behavior": "cached_response"}, "gateway_cache_hit_reported", {"cached_requests": 10},
+     "Gateway reported a cached completion, so this policy probe could not verify fresh work."),
+    ("key_rpm", {"behavior": "ignore"}, "no_policy_rejection_observed", {},
+     "No attributed policy rejection was observed within offered work."),
+    ("key_rpm", {"behavior": "malformed_affected_admission"}, "traffic_interrupted_or_failed",
+     {"cancelled": 0, "other_failures": 1, "complete": True},
+     "Traffic was interrupted or non-policy failures left incomplete evidence."),
+    ("key_rpm", {"duration_seconds": .05}, "traffic_interrupted_or_failed",
+     {"cancelled": 2, "other_failures": 0, "complete": False},
+     "Traffic was interrupted or non-policy failures left incomplete evidence."),
+    ("priority_rpm", {"early_peer_admissions": 8}, "peer_continuation_not_observed", {},
+     "Peer service after policy rejection was not observed within the same window."),
+    ("tpm_rpm", {}, "gateway_capability_unsupported", {}, "Selected gateway capability is unsupported."),
+    ("priority_rpm", {"full": True, "users": [_USERS[0], {**_USERS[1], "priority": "default_pool"}]},
+     "priority_default_pool_declared", {},
+     "LiteLLM reserves default_pool for unreserved traffic. Use distinct named reservations."),
+    ("key_rpm", {"full": True, "restart": True}, "policy_run_not_isolated", {},
+     "Policy qualification requires one target and only policy traffic, with no restart readiness probes."),
+]
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize(("mode", "kwargs", "code", "params", "sentence"), POLICY_CASES)
+def test_policy_branch_leads_with_its_code(monkeypatch, mode, kwargs, code, params, sentence):
+    check, *_ = _policy(monkeypatch, mode, **kwargs)
+    assert_reasons(check, code, sentence=sentence, **params)
+    assert_reason_codes(check, [(code, params)])
+
+
+def test_unconfigured_policy_is_gateway_not_configured(monkeypatch):
+    from tests.test_gateway_policy import configuration
+    cfg = configuration()
+    cfg.gateway_policy = None
+    report = run_virtual(monkeypatch, run_suite(cfg))
+    check = next(check for check in report.checks if check.id == "gateway_policy")
+    assert_reasons(check, "gateway_not_configured",
+                   sentence="Gateway policy is not configured; declare identities, policy and offered work.")
+    assert_reason_codes(check, ["gateway_not_configured"])
+
+
+def test_deferred_policy_execution_error_is_internal_error(monkeypatch):
+    """The deferred phase (runner._deferred_policy) records the error; the probes are made to raise."""
+    from giraffe import gateway_policy, runner
+    from tests.test_gateway_policy import configuration
+
+    async def broken(run, target, client):
+        raise RuntimeError("probe failed")
+
+    monkeypatch.setattr(gateway_policy, "execute", broken)
+    monkeypatch.setenv("LIMITED", "limited-secret")
+    monkeypatch.setenv("PEER", "peer-secret")
+    cfg = configuration()
+    run = _Run(cfg, None, None)
+    run_virtual(monkeypatch, runner._deferred_policy(run, cfg.targets[0]))
+    check = gateway_policy.result(run, cfg.targets[0])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "internal_error", sentence="Gateway policy could not complete.")
+    assert_reason_codes(check, ["internal_error"])
+
+
+def test_missing_policy_credential_is_carried_from_execute(monkeypatch):
+    monkeypatch.delenv("PEER", raising=False)
+    from tests.test_gateway_policy import configuration
+    cfg = configuration()
+    _transport(monkeypatch, lambda request: httpx.Response(404))
+    from giraffe.gateway_policy import execute, result
+
+    async def scenario():
+        run = _Run(cfg, None, None)
+        async with LLMClient(cfg.targets[0], cfg, max_connections=2) as client:
+            await execute(run, cfg.targets[0], client)
+        return result(run, cfg.targets[0])
+
+    monkeypatch.setenv("LIMITED", "limited-secret")
+    check = run_virtual(monkeypatch, scenario())
+    assert_reasons(check, "identity_credentials_unavailable",
+                   sentence="Required policy identity credentials are unavailable.")
+    assert_reason_codes(check, ["identity_credentials_unavailable"])
+
+
+def test_peer_rejection_names_the_rejected_peer_alias(monkeypatch):
+    """Hand-built: the stand-in gateway never rejects the peer, so one peer record is turned into a 429."""
+    from giraffe.gateway_policy import result
+    _, run, _ = _policy(monkeypatch)
+    peer = [record for record in run.records if record.identity == "peer"][-1]
+    peer.status, peer.http_status, peer.valid, peer.gateway_evidence = "failed", 429, False, None
+    check = result(run, run.config.targets[0])
+    assert_reasons(check, "peer_rejected",
+                   sentence="Peer rejections prevent establishing continued service within declared limits.",
+                   peers=["peer"])
+    assert_reason_codes(check, [("peer_rejected", {"peers": ["peer"]})])
+
+
+@pytest.mark.parametrize("stopped_by", ["none", "user"])
+def test_policy_without_traffic_is_not_exercised(monkeypatch, stopped_by):
+    """Hand-built: summarize over a real observation with no records (a run stopped before the probes)."""
+    from giraffe.gateway_policy import summarize
+    _, run, _ = _policy(monkeypatch)
+    why = []
+    summary = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], [], why,
+                        stopped_by=stopped_by)
+    from giraffe.models import CheckResult
+    check = CheckResult(id="gateway_policy", title="t", target="proxy", status=summary["status"],
+                        summary=" ".join(summary["reasons"]), reasons=why)
+    assert_reasons(check, "gateway_not_exercised", sentence="No policy traffic was dispatched.", stopped_by=stopped_by)
+    assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": stopped_by})])

@@ -140,6 +140,7 @@ VERDICT_FUNCTIONS = [
     # A load condition's status: each comparison override labels what the check copies for "comparison".
     ("load_test.py", "assess_point", None, "carried"),
     ("gateway_access.py", "result", None, "why"),
+    ("gateway_policy.py", "result", None, "why"),
 ]
 # Non-literal status writes, keyed by function (``module:function`` where two modules share the
 # name) and the status expression's source text. Exempt only from the literal rule: each must
@@ -164,6 +165,8 @@ NON_LITERAL_STATUSES = {
     ("assess_point", "aggregate([g['status'] for g in point['groups']])"):
         "the groups' aggregate; the deciding group's label (score_group labels) is kept beside the code",
     ("gateway_access.py:result", "status"): "the access ladder's local, passed to CheckResult with why",
+    ("gateway_policy.py:result", "summary['status']"):
+        "summarize's verdict; summarize fills why beside each outcome sentence (policy label gate)",
 }
 # Status writes allowed without a fresh label, keyed by function and the statement's first source
 # line, each with why the label it keeps (or lacks) is right there.
@@ -178,6 +181,8 @@ PAIRING_ALLOWED = {
         "baseline_reasons is set on every branch of the ladder above; the lexically last one, [], is its pass branch",
     ("multi_user.py:result", "status = summary['status']"):
         "multi_user reads the summary verdict; SENTENCE_FUNCTIONS checks each of its branches writes why",
+    ("gateway_policy.py:result", "CheckResult(id='gateway_policy'"):
+        "why is filled by summarize beside each outcome sentence (policy label gate)",
     ("assess_point", "status, reason = ('inconclusive', local_failure)"):
         "the code becomes not_dispatched, mapped by LOAD_POINT_REASONS at the check; the kept label is None for it",
 }
@@ -868,6 +873,70 @@ def test_sentence_gate_fails_for_a_new_reasonless_multi_user_fail_sentence():
     assert len(problems) == 1 and "result writes a sentence without a reason in its body" in problems[0], problems
 
 
+# --- Gateway policy label gate --------------------------------------------------------------------
+# summarize labels through its nested ``outcome`` (each sentence with its ``label``), the stop
+# sentence through labels written where _execute or credential_issue writes it.
+
+def _blocks(function: ast.AST) -> list[list[ast.stmt]]:
+    return list({id(block): block for block in _suites(function).values()}.values())
+
+
+def _function(tree: ast.AST, name: str):
+    return next(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name)
+
+
+def policy_label_problems(source: str) -> list[str]:
+    tree = ast.parse(source)
+    problems = []
+    for call in ast.walk(_function(tree, "summarize")):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "outcome"):
+            continue
+        status = call.args[2] if len(call.args) > 2 else ast.Constant("inconclusive")
+        if isinstance(status, ast.Constant) and status.value == "pass":
+            continue
+        label = next((keyword.value for keyword in call.keywords if keyword.arg == "label"), None)
+        if label is None or _empty(label):
+            problems.append(f"{call.lineno}: outcome writes a sentence without its label")
+    for suite in _blocks(_function(tree, "credential_issue")):
+        for index, statement in enumerate(suite):
+            if isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant) \
+                    and isinstance(statement.value.value, str):
+                before = ast.unparse(suite[index - 1]) if index else ""
+                if not before.startswith("labels.append(rc.reason("):
+                    problems.append(f"{statement.lineno}: credential_issue returns a sentence without its label")
+    for suite in _blocks(_function(tree, "_execute")):
+        for index, statement in enumerate(suite):
+            text = ast.unparse(statement) if isinstance(statement, (ast.Expr, ast.Assign)) else ""
+            if "budget_limited=True" in text or "credential_issue=True" in text \
+                    or text.startswith("observation['budget_limited'] = True"):
+                if not any(ast.unparse(later).startswith("run.gateway_policy_reasons[target.name] = ")
+                           for later in suite[index + 1:index + 2]):
+                    problems.append(f"{statement.lineno}: _execute writes a stop without its label")
+    return problems
+
+
+def test_gateway_policy_sentences_carry_their_labels():
+    assert policy_label_problems((SRC / "gateway_policy.py").read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(("old", "new", "problem"), [
+    ('label=[rc.reason("no_policy_rejection_observed")]', "label=[]", "outcome writes a sentence without its label"),
+    (',\n                       label=[rc.reason("gateway_capability_unsupported")])', ")",
+     "outcome writes a sentence without its label"),
+    ('        labels.append(rc.reason("credentials_not_distinct"))\n', "",
+     "credential_issue returns a sentence without its label"),
+    ('        run.gateway_policy_reasons[target.name] = labels\n', "", "_execute writes a stop without its label"),
+    ('                run.gateway_policy_reasons[target.name] = [rc.reason("budget_limited")]\n', "",
+     "_execute writes a stop without its label"),
+])
+def test_gateway_policy_label_gate_bites(old, new, problem):
+    source = (SRC / "gateway_policy.py").read_text(encoding="utf-8")
+    mutated = source.replace(old, new, 1)
+    assert mutated != source
+    assert [item.split(": ", 1)[1] for item in policy_label_problems(mutated)] == [problem]
+
+
 # --- G3: static call gate -----------------------------------------------------------------------
 
 def _rc_call(node: ast.AST, name: str) -> bool:
@@ -1133,6 +1202,14 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "identity_credentials_unavailable", "identity_changed", "auth_header_unverified", "credentials_not_distinct",
         "gateway_profile_unsupported", "fallback_reported", "model_group_mismatch",
         "incomplete_or_unsupported_response",
+        # PR 7: gateway_policy.
+        "gateway_not_exercised", "gateway_capability_unsupported", "priority_default_pool_declared",
+        "gateway_cache_hit_reported", "policy_run_not_isolated", "policy_window_not_established",
+        "operator_confirmation_missing", "policy_timing_unavailable", "rejection_not_attributed_to_policy",
+        "no_policy_rejection_observed", "saturation_cache_nonzero", "declared_limits_contradicted",
+        "priority_evidence_incomplete", "saturation_not_established", "saturation_evidence_contradictory",
+        "model_tpm_confounds_rpm", "policy_limit_exceeded", "rejected_before_allowance", "prior_admissions_uncertain",
+        "traffic_interrupted_or_failed", "peer_continuation_not_observed", "peer_rejected",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
@@ -1176,7 +1253,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                             "correctness", "json", "cancellation", "recovery", "gpu",
                                             "prefix", "sessions", "consistency", "tools", "multi_user", "load",
-                                            "gateway_access"})
+                                            "gateway_access", "gateway_policy"})
     assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
     assert snapshot["interference_comparison"][0] == ["blocked", "inconclusive"]  # owner decision 2026-12-10, option a
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]

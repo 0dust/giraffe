@@ -455,6 +455,8 @@ class _Run:
         self.session_stop_codes = {}
         # The verdict reason of the branch that decided each load condition's code, by (target, condition id).
         self.load_point_reasons = {}
+        # The labels of the gateway policy stop sentence (credential issue or request limit), by target.
+        self.gateway_policy_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks

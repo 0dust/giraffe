@@ -10,6 +10,7 @@ from giraffe.gateway_policy import summarize
 from giraffe.gateway_response import response_evidence
 from giraffe.models import RunConfig
 from giraffe.runner import run_suite
+from tests.reasons import assert_reasons
 from tests.virtual_clock import run_virtual
 from tests.test_gateway_policy import CACHE_KEY, LIMITED_KEY_HASH, MODEL_POOL, configuration, exercise
 
@@ -27,6 +28,11 @@ def test_unknown_prior_admission_cannot_prove_early_exhaustion(monkeypatch, mode
         result = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], run.records)
         assert result["qualification"] == "unverified", result
         assert result["status"] == "inconclusive"
+        # Hand-built: the first limited record is rewritten above.
+        from giraffe.gateway_policy import result as policy_result
+        assert_reasons(policy_result(run, run.config.targets[0]), "prior_admissions_uncertain",
+                       sentence="Prior requests with unknown admission could have consumed the declared RPM allowance.",
+                       prior_admissions=1, uncertain_prior=1)
 
     run_virtual(monkeypatch, scenario())
 
@@ -316,6 +322,9 @@ def test_policy_admission_needs_completion_inside_observation(monkeypatch, late)
             assert check.status == "inconclusive" and policy["qualification"] == "unverified"
             assert not policy["complete"]
             assert "within the observation window" in check.summary
+            assert_reasons(check, "policy_timing_unavailable",
+                           sentence="Policy request timing could not be established within the observation window.")
+            assert len(check.reasons) == 1
         else:
             assert last.completed_ms <= policy["end_ms"]
             assert check.status == "fail" and policy["qualification"] == "observed_failure"
@@ -475,6 +484,12 @@ def test_priority_compares_reported_saturation_to_completed_admissions(monkeypat
                    for record in report.requests) == early_peers + 2
         assert check.status == expected, check.summary
         assert reason in check.summary
+        if reason == "Strict-mode evidence":
+            assert_reasons(check, "saturation_not_established", cause="strict_bounds", saturation_threshold=.55,
+                           sentence="Strict-mode evidence does not establish the declared saturation threshold.")
+        elif expected == "inconclusive":
+            assert_reasons(check, "saturation_evidence_contradictory", contradiction="admissions",
+                           sentence="Reported saturation contradicts completed admissions in the isolated window.")
 
     run_virtual(monkeypatch, scenario())
 
@@ -526,6 +541,8 @@ def test_priority_rejects_saturation_without_a_feasible_rpm_count(monkeypatch, r
         assert check.status == expected, check.summary
         if expected == "inconclusive":
             assert "cannot match any possible model RPM count" in check.summary
+            assert_reasons(check, "saturation_evidence_contradictory", contradiction="infeasible_count",
+                           sentence="Reported saturation cannot match any possible model RPM count in the isolated window.")
 
     run_virtual(monkeypatch, scenario())
 
@@ -642,6 +659,8 @@ async def test_priority_rejections_share_one_counter_history(monkeypatch, report
             reason = "cannot match any possible model RPM count"
         else:
             reason = "contradicts earlier limiter evidence"
+            assert_reasons(check, "saturation_evidence_contradictory", contradiction="earlier_evidence",
+                           sentence="Reported saturation contradicts earlier limiter evidence in the isolated window.")
         assert reason in check.summary
 
 
@@ -715,8 +734,12 @@ async def test_priority_borrowing_accounts_for_peer_admission_order(monkeypatch,
     if expected == "inconclusive":
         if model_tpm == "not configured":
             reason = "Overlapping admissions leave saturation uncertain"
+            assert_reasons(check, "saturation_not_established", cause="overlap", sentence=(
+                "Overlapping admissions leave saturation uncertain when a request exceeded its reserved RPM."))
         elif model_tpm == "60":
             reason = "observed RPM admissions do not establish strict mode"
+            assert_reasons(check, "model_tpm_confounds_rpm", context="saturation", sentence=(
+                "Reported saturation may reflect TPM, and observed RPM admissions do not establish strict mode."))
         else:
             reason = "does not identify"
         assert reason in check.summary
