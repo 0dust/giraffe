@@ -252,7 +252,7 @@ def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     assert "private thought" not in json.dumps(saved.performance)
     assert all(row["value"] is None or row["state"] in {"measured", "estimated"} for row in summary(saved)["metrics"].values())
     entry, = default_window_summaries(saved)
-    assert ("Request throughput", "1 req/s") in entry.rows
+    assert ("Completed request throughput", "1 req/s") in entry.rows
     assert entry.unavailable and all(group.state and group.metrics and group.reason for group in entry.unavailable)
     # The standalone report renders the same KPI as a card, with its unit in
     # separate markup, rather than the Phase A placeholder's CLI-style line.

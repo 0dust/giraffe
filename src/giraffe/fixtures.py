@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,7 @@ from jsonschema import SchemaError, ValidationError
 from pydantic import ValidationError as ModelValidationError
 from referencing.exceptions import Unresolvable
 
-from giraffe.models import (CHECK_NAMES, EvaluationEvidence, RequestRecord, RequestSpec, RunConfig,
+from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec, RunConfig,
                            ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
                            validated_json_schema)
 from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, bounded_json_tree,
@@ -300,23 +302,25 @@ def _normalized(text: str) -> str:
     return " ".join(text.split())
 
 
-def final_answer(output: str) -> tuple[str, bool, bool]:
-    """Return final text, whether reasoning was stripped, and whether it was unclosed.
+def _answer_spans(output: str) -> tuple[list[tuple[int, int]], bool, bool]:
+    """Spans of ``output`` that make up the final answer, whether reasoning was stripped, and
+    whether it was unclosed. ``final_answer`` joins these spans, so evidence offsets taken
+    from them point at exactly the text the scorer compared.
 
     Tags are matched by name and depth, so nested blocks strip completely. A closing tag at
     depth zero ends prompt-opened reasoning and discards everything before it.
     """
     tags = list(re.finditer(r"<(/?)(think|thinking|reasoning)>", output, re.IGNORECASE))
     if not tags:
-        return output, False, False
-    parts: list[str] = []
+        return [(0, len(output))], False, False
+    spans: list[tuple[int, int]] = []
     stack: list[str] = []
     cursor = 0
     for tag in tags:
         name = tag[2].lower()
         if not tag[1]:
             if not stack:
-                parts.append(output[cursor:tag.start()])
+                spans.append((cursor, tag.start()))
             stack.append(name)
         elif stack:
             # A mismatched closing tag stays inside the open block.
@@ -324,11 +328,26 @@ def final_answer(output: str) -> tuple[str, bool, bool]:
                 stack.pop()
                 cursor = cursor if stack else tag.end()
         else:
-            parts, cursor = [], tag.end()
+            spans, cursor = [], tag.end()
     if stack:
-        return "", True, True
-    before = "".join(parts)
-    return (before + output[cursor:]).lstrip() if not before.strip() else before + output[cursor:], True, False
+        return [], True, True
+    spans.append((cursor, len(output)))
+    if not "".join(output[start:end] for start, end in spans[:-1]).strip():
+        # Reasoning before the answer leaves only whitespace: drop it, as lstrip() would.
+        trimmed = []
+        for start, end in spans:
+            while not trimmed and start < end and output[start].isspace():
+                start += 1
+            if trimmed or start < end:
+                trimmed.append((start, end))
+        spans = trimmed
+    return [(start, end) for start, end in spans if start < end], True, False
+
+
+def final_answer(output: str) -> tuple[str, bool, bool]:
+    """Return final text, whether reasoning was stripped, and whether it was unclosed."""
+    spans, stripped, unclosed = _answer_spans(output)
+    return "".join(output[start:end] for start, end in spans), stripped, unclosed
 
 
 def lenient_exact(text: str, expected: str = "") -> str:
@@ -688,12 +707,212 @@ def _score_tool_response(expectation: ToolExpectation, record: RequestRecord) ->
     })
 
 
-def answer_difference(expected, received) -> str:
-    def excerpt(value):
-        text = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
-        text = _normalized(text)
-        return json.dumps(text if len(text) <= 80 else text[:79] + "…", ensure_ascii=False)
-    return f" Expected: {excerpt(expected)}; received: {excerpt(received)}."
+_DIFFERENCE_CONTEXT = 30
+_DIFFERENCE_WIDTH = 80
+_PREVIEW_WIDTH = 120
+
+
+def _ri_offsets(text: str) -> list[int]:
+    """Per character, its position within a run of regional indicators (0 outside one); one pass per string."""
+    offsets, run = [], 0
+    for char in text:
+        run = run + 1 if 0x1F1E6 <= ord(char) <= 0x1F1FF else 0
+        offsets.append(run - 1 if run else 0)
+    return offsets
+
+
+# Viramas that link conjuncts (UAX #29 InCB=Linker): Devanagari, Bengali, Gujarati, Oriya, Telugu, Malayalam.
+_INDIC_LINKERS = frozenset("\u094d\u09cd\u0acd\u0b4d\u0c4d\u0d4d")
+
+
+def _continues_cluster(text: str, index: int, ri: list[int] | None = None) -> bool:
+    """Whether ``text[index]`` extends the grapheme cluster before it (approximate UAX #29).
+
+    ``ri`` (from ``_ri_offsets(text)``) avoids walking back over a regional-indicator run on every call."""
+    if index <= 0 or index >= len(text):
+        return False
+    char, code = text[index], ord(text[index])
+    if char == "\u200d" or text[index - 1] == "\u200d" or unicodedata.category(char) in {"Mn", "Me", "Mc"}:
+        return True
+    if (0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF or 0x1F3FB <= code <= 0x1F3FF
+            or 0xE0020 <= code <= 0xE007F or 0x1160 <= code <= 0x11FF or 0xD7B0 <= code <= 0xD7FF):
+        return True
+    if text[index - 1] in _INDIC_LINKERS and unicodedata.category(char) == "Lo":
+        return True  # GB9c: a consonant after a virama joins the conjunct
+    if 0x1F1E6 <= code <= 0x1F1FF:  # regional indicators pair into flags
+        if ri is not None:
+            return ri[index] % 2 == 1
+        before = index
+        while before and 0x1F1E6 <= ord(text[before - 1]) <= 0x1F1FF:
+            before -= 1
+        return (index - before) % 2 == 1
+    return False
+
+
+def _cluster_start(text: str, index: int, ri: list[int] | None = None) -> int:
+    while _continues_cluster(text, index, ri):
+        index -= 1
+    return index
+
+
+def _difference_details(finish_reason: str | None, output_tokens: int | None) -> str:
+    parts = []
+    if output_tokens is not None:
+        parts.append(f"{output_tokens:,} {'token' if output_tokens == 1 else 'tokens'}")
+    if finish_reason:
+        # Server-supplied: shown only when it looks like a finish reason, so it can never
+        # imitate the excerpt sentence that retention removes.
+        parts.append(f"finish reason {finish_reason}" if _FINISH_REASON.fullmatch(finish_reason)
+                     else "unrecognized finish reason")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+_FINISH_REASON = re.compile(r"[A-Za-z0-9_.:-]{1,40}")
+# The excerpt sentence is JSON-encoded, so this pattern parses it exactly: answer text can never
+# contain an unescaped quote. Retention removes it with without_answer_excerpts, in its inline form
+# and in the two-line form of a check's detail layer (``excerpt_lines``).
+_QUOTED = r'"(?:[^"\\]|\\.)*"'
+_ANSWER_EXCERPTS = re.compile(rf' Expected: ({_QUOTED}); received: ({_QUOTED})\.|(?:^|\n)Expected: {_QUOTED}\nReceived: {_QUOTED}')
+
+
+def without_answer_excerpts(text: str) -> str:
+    """Remove the answer-text excerpt sentence written by ``_excerpt_sentence`` (or ``excerpt_lines``)."""
+    return _ANSWER_EXCERPTS.sub("", text)
+
+
+def excerpt_lines(text: str) -> str:
+    """The detail-layer form of a mismatch: the excerpt sentence as an Expected line and a Received line."""
+    return _ANSWER_EXCERPTS.sub(lambda m: f"\nExpected: {m[1]}\nReceived: {m[2]}" if m[1] else m[0], text).strip()
+
+
+def _excerpt(text: str, start: int) -> str:
+    part = text[start:]
+    if len(part) > _DIFFERENCE_WIDTH:
+        part = text[start:_cluster_start(text, start + _DIFFERENCE_WIDTH - 1)].rstrip() + "…"
+    # A lone surrogate (malformed model output) cannot be written as UTF-8; show U+FFFD.
+    part = _SURROGATE.sub("\ufffd", part)
+    return json.dumps(("…" if start else "") + part, ensure_ascii=False)
+
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _excerpt_sentence(want: str, got: str, start: int) -> str:
+    return f" Expected: {_excerpt(want, start)}; received: {_excerpt(got, start)}."
+
+
+def answer_difference(expected, received, *, scorer: str | None = None, finish_reason: str | None = None,
+                      output_tokens: int | None = None) -> str:
+    """Excerpt sentence for a non-exact mismatch: both answers from their start, no position claim."""
+    def text(value):
+        return _normalized(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+    want, got = text(expected), text(received)
+    if not got:
+        lead = f" The answer was empty{_difference_details(finish_reason, output_tokens)}."
+    elif scorer == "contains":
+        lead = " The expected text does not appear in the answer."
+    else:
+        lead = ""
+    return lead + _excerpt_sentence(want, got, 0)
+
+
+def _normalized_positions(text: str, spans: list[tuple[int, int]]) -> tuple[str, list[int]]:
+    """``_normalized`` of the spans' text, with each normalized character's index in ``text``."""
+    chars: list[str] = []
+    at: list[int] = []
+    pending = -1
+    for start, end in spans:
+        for index in range(start, end):
+            char = text[index]
+            if char.isspace():
+                if chars and pending < 0:
+                    pending = index
+            else:
+                if pending >= 0:
+                    chars.append(" ")
+                    at.append(pending)
+                    pending = -1
+                chars.append(char)
+                at.append(index)
+    return "".join(chars), at
+
+
+def exact_answer_difference(expected: str, output: str, *, finish_reason: str | None = None,
+                            output_tokens: int | None = None) -> tuple[str, AnswerDiff | None]:
+    """The mismatch sentence and the stored difference for an exact-answer check.
+
+    Compares exactly what the scorer compares: the final answer (reasoning blocks removed)
+    and the expected text, both whitespace-normalized. Both excerpts start at the same
+    character shortly before the first difference, so they never look identical. Offsets
+    in the returned ``AnswerDiff`` point into the raw ``expected`` and ``output`` strings in
+    UTF-16 units on grapheme boundaries, so every renderer marks the same text.
+    """
+    spans, _, _ = _answer_spans(output)
+    want, want_at = _normalized_positions(expected, [(0, len(expected))])
+    got, got_at = _normalized_positions(output, spans)
+    same = len(os.path.commonprefix([want, got]))
+    if same == len(want) == len(got):
+        return "", None
+    tail = 0
+    if same:
+        while tail < min(len(want), len(got)) - same and want[-1 - tail] == got[-1 - tail]:
+            tail += 1
+    want_ri, got_ri = _ri_offsets(want), _ri_offsets(got)
+    while same and (_continues_cluster(want, same, want_ri) or _continues_cluster(got, same, got_ri)):
+        same -= 1
+    while tail and (_continues_cluster(want, len(want) - tail, want_ri)
+                    or _continues_cluster(got, len(got) - tail, got_ri)):
+        tail -= 1
+    details = _difference_details(finish_reason, output_tokens)
+    if not got:
+        kind, summary = "empty", f"The answer was empty{details}."
+    elif same == len(got) < len(want):
+        kind = "stopped"
+        summary = (f"The answer stopped early: it matches the first {len(got):,} of {len(want):,}"
+                   f" expected characters, then ends{details}.")
+    elif same == len(want) < len(got):
+        kind = "continued"
+        # Words, as the check verdict counts them ("kept going past the expected answer (43 words, expected 32)").
+        summary = (f"Kept going past the expected answer: {len(got.split()):,} words, expected "
+                   f"{len(want.split()):,}{details}.")
+    else:
+        kind, summary = "changed", ""
+    context = 0
+    if same > _DIFFERENCE_CONTEXT and max(len(want), len(got)) > _DIFFERENCE_WIDTH:
+        context = same - _DIFFERENCE_CONTEXT
+        space = want.rfind(" ", max(0, context - 12), context)
+        context = _cluster_start(want, space + 1 if space >= 0 else context, want_ri)
+    if kind == "changed" and (context or same >= _DIFFERENCE_WIDTH):
+        # Only worth saying when the excerpts no longer start at the beginning of the answers.
+        summary = f"The answers first differ at character {same + 1:,}."
+
+    def side(raw: str, norm: str, at: list[int], end: int) -> AnswerDiffSide:
+        def utf16(index: int) -> int:
+            # surrogatepass: a lone surrogate is one UTF-16 unit, as in the browser's string.
+            return len(raw[:index].encode("utf-16-le", "surrogatepass")) // 2
+
+        def start_of(index: int) -> int:  # raw index of a normalized character, or the end of the text
+            return at[index] if index < len(norm) else (at[-1] + 1 if norm else 0)
+
+        def end_of(index: int) -> int:  # raw index just after normalized character index - 1
+            return at[index - 1] + 1 if index else start_of(0)
+        first = same + 1 if same < end and norm[same] == " " else same
+        shown = min(len(norm), context + _PREVIEW_WIDTH)
+        shown = _cluster_start(norm, shown) if shown < len(norm) else shown
+        return AnswerDiffSide(start=utf16(start_of(first)), end=utf16(end_of(end) if end > first else start_of(first)),
+                              context_start=utf16(start_of(context) if context < len(norm) else start_of(first)),
+                              context_end=utf16(max(end_of(shown), start_of(first))), length=utf16(len(raw)),
+                              more_before=context > 0, more_after=shown < len(norm))
+    # One forward pass over the span boundaries: encoding each prefix would be quadratic in the block count.
+    utf16_of, done, units = {}, 0, 0
+    for index in sorted({index for span in spans for index in span}):
+        units += len(output[done:index].encode("utf-16-le", "surrogatepass")) // 2
+        utf16_of[index], done = units, index
+    diff = AnswerDiff(kind=kind, position=same + 1, summary=summary,
+                      expected=side(expected, want, want_at, len(want) - tail),
+                      received=side(output, got, got_at, len(got) - tail),
+                      received_spans=[(utf16_of[start], utf16_of[end]) for start, end in spans])
+    return (f" {summary}" if summary else "") + _excerpt_sentence(want, got, context), diff
 
 
 _REFUSAL_OPENING = re.compile(
@@ -811,8 +1030,20 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if not score and incomplete and record.finish_reason == "length":
         return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
     if not score and (spec.expected_provided or spec.expected is not None):
-        message += answer_difference(spec.expected, answer)
+        difference, diff = record_answer_difference(record, spec.scorer, spec.expected)
+        message += difference
+        return record.model_copy(update={"score": score, "score_message": message, "answer_diff": diff})
     return record.model_copy(update={"score": score, "score_message": message})
+
+
+def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tuple[str, AnswerDiff | None]:
+    """The scorer's mismatch sentence for a record, and its stored difference for exact checks."""
+    tokens = record.completion_tokens if record.completion_tokens is not None else record.output_tokens
+    if scorer == "exact" and isinstance(expected, str):
+        return exact_answer_difference(expected, record.output, finish_reason=record.finish_reason,
+                                       output_tokens=tokens)
+    return answer_difference(expected, final_answer(record.output)[0], scorer=scorer,
+                             finish_reason=record.finish_reason, output_tokens=tokens), None
 
 
 def load_custom_fixtures(path: str) -> list[RequestSpec]:

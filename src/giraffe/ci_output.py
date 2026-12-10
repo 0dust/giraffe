@@ -8,7 +8,7 @@ from pathlib import Path
 from . import states
 from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
-from .summary_model import CheckLine, RunSummary, build_run_summary, check_name
+from .summary_model import CheckLine, RunSummary, build_run_summary, check_name, detail_lines
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
                            check_status_label, report_files, telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows, unselected_hint)
@@ -74,7 +74,7 @@ def write_junit(report: RunReport, path: Path) -> None:
                 ET.SubElement(case, "skipped").text = _text(row.finding)
             # The XSD allows one system-out per testcase: the title first, then any baseline verdict.
             ET.SubElement(case, "system-out").text = "\n".join(
-                _text(text) for text in ("Title: " + row.name, row.baseline_note) if text)
+                _text(text) for text in ("Title: " + row.name, row.detail, row.baseline_note, row.caveat) if text)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(root)
@@ -88,6 +88,19 @@ def _md(value: object, *, table_cell: bool = False) -> str:
     text = re.sub(r"^(\s*)([#*_~+\-\[!])", r"\1\\\2", text)
     text = re.sub(r"^(\s*\d{1,9})([.)])(?=\s)", r"\1\\\2", text)
     return text.replace("|", r"\|") if table_cell else text
+
+
+def _md_detail(detail: str) -> list[str]:
+    """A check's detail layer as Markdown: one paragraph per fact, list items as a list under their lead."""
+    lines: list[str] = []
+    for item, text in detail_lines(detail):
+        if item:
+            lines.append("- " + _md(text))
+        else:
+            if lines and lines[-1].startswith("- "):
+                lines.append("")
+            lines.extend([_md(text), ""])
+    return lines + ([""] if lines and lines[-1] else [])
 
 
 def _md_hint(hint: Hint) -> str:
@@ -158,20 +171,27 @@ def _bounded(lines: list[str], where: str) -> list[str]:
 def _md_lines(summary: RunSummary) -> list[str]:
     """Markdown for exactly the sections the terminal shows by default, in the same order."""
     lines = [f"## {_md(summary.status.upper())} · {_md(summary.headline)}", ""]
-    details = [identity(summary), *summary.request_lines[:1]]
-    if summary.abort_reason:
-        details.append(f"Stopped: {summary.abort_reason}")
-    if summary.note and summary.note != summary.headline:
-        details.append(summary.note)
-    for line in filter(None, details):
+    if summary.headline_detail:
+        lines.extend([_md(summary.headline_detail), ""])
+    if summary.headline_more:
+        # What the run page keeps behind Details under the headline, collapsed like each check's evidence.
+        lines.extend(["<details><summary>Details</summary>", "",
+                      *(part for more in summary.headline_more for part in (_md(more), "")), "</details>", ""])
+    for line in filter(None, [identity(summary), summary.request_line]):
         lines.extend([_md(line), ""])
     for target in summary.targets:
         selected = [check for check in summary.checks if check.target == target]
         if selected:
             lines.extend([f"### {_md(checks_title(summary, target))}", "", "| Check | Result | Finding |", "| --- | --- | --- |"])
             lines.extend(f"| {_md(check.name, table_cell=True)} | {_md(check_status_label(check.status), table_cell=True)} | "
-                         f"{_md(check.finding, table_cell=True)} |" for check in selected)
+                         f"{_md(check.finding, table_cell=True)}"
+                         f"{' ' + _md(check.caveat, table_cell=True) if check.caveat else ''} |" for check in selected)
             lines.append("")
+            # The evidence behind a short finding, collapsed as in the HTML report's Details.
+            for check in selected:
+                if check.detail:
+                    lines.extend([f"<details><summary>Evidence · {_md(check.name)}</summary>", "",
+                                  *_md_detail(check.detail), "</details>", ""])
     for target in summary.targets:
         found = [item for item in summary.optional if item.target == target]
         if found:

@@ -17,14 +17,16 @@ def test_partial_measured_traffic_omits_eta_but_keeps_connection_risk():
     assert plan["unknown_time_components"] == []
     risk, = plan["time_warnings"]
     assert risk["msg"] == (
-        "Endpoint response for service may wait up to 30 s if the server is slow to respond; "
-        "this allowance shares the time limit and is excluded from the estimated duration.")
+        "If the server is slow, some checks may not finish within Maximum duration (5 s): the request timeout is "
+        "longer than the whole run limit. Raise Maximum duration or lower the request timeout if that matters.")
+    assert risk["details"] == ["Endpoint response for service: the first request alone could use the whole 5 s limit "
+                               "if the server is slow to respond (its timeout is 30 s)."]
     assert risk["fields"] == ["max_duration_seconds", "test_options.access.request_timeout_seconds"]
     assert [item["id"] for item in risk["components"]] == ["initial"]
     browser_logic("const plan=" + json.dumps(plan) + r""";
 const markup=renderPlanTime(plan);
 assert.equal(plan.has_complete_time_estimate,false);assert.doesNotMatch(markup,/Estimated duration:|Confidence:/);
-assert.match(markup,/Endpoint response for service may wait up to 30 s/);
+assert.match(markup,/Endpoint response for service: the first request alone could use the whole 5 s limit/);
 assert.doesNotMatch(markup,/estimated traffic duration may exceed/);
 assert.match(markup,/data-setting-path="test_options.access.request_timeout_seconds"/);
 """)
@@ -41,9 +43,10 @@ def test_no_budget_risk_when_connection_and_traffic_allowances_fit():
 def test_unknown_risk_names_check_and_timeout_instead_of_claiming_estimate_exceeds():
     plan = request_plan(config(max_duration_seconds=5))
     risk, = plan["time_warnings"]
-    assert risk["msg"] == (
-        "service · Answer correctness has no comparable timing measurements; its requests may take up to "
-        "60 s in total if each reaches its 30 s timeout.")
+    assert risk["msg"].endswith("Giraffe has no timing measurements for some checks yet. "
+                                "Raise Maximum duration or lower the request timeout if that matters.")
+    assert risk["details"] == ["service · Answer correctness: no timing measurements yet; it could run past the 5 s limit "
+                               "only if its requests reach their 30 s timeout."]
     assert risk["fields"] == ["max_duration_seconds", "test_options.correctness"]
 
 
@@ -52,7 +55,8 @@ def test_headline_over_budget_is_explicit_without_fictitious_unknown_requests():
     plan = request_plan(configured, observations=observations(configured, p50=10, p90=10))
     assert plan["estimated_high_seconds"] > configured.max_duration_seconds
     risk = next(item for item in plan["time_warnings"] if item["kind"] == "estimate_risk")
-    assert risk["msg"] == "The estimated traffic duration may exceed the time limit, leaving checks unfinished."
+    assert risk["msg"] == ("The estimated traffic duration may exceed Maximum duration (0.001 s), leaving checks unfinished. "
+                           "Raise Maximum duration or select fewer checks.")
     assert risk["components"] == []
 
 

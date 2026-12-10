@@ -960,6 +960,9 @@ class LLMClient:
             model = data.get("model")
             if isinstance(model, str) and model:
                 record.observed_model = model
+            fingerprint = data.get("system_fingerprint")
+            if isinstance(fingerprint, str) and 0 < len(fingerprint) <= MAX_SERVER_ID_CHARS:
+                record._system_fingerprint = fingerprint
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend

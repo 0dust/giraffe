@@ -1099,7 +1099,7 @@
         "service",
         "serving",
         "pass",
-        "Valid non-empty responses and required stream termination observed.",
+        "5 of 5 responses valid and complete (connection, warm-up requests); error rate 0% (allowed 0%).",
         null,
         "null",
         null

@@ -201,7 +201,7 @@ def test_answer_stream_counts_usage_and_preserves_finish(monkeypatch):
         def handler(request):
             received.append(json.loads(request.content))
             return httpx.Response(200, text=(
-                'data: {"model":"actual","choices":[{"delta":{"content":"42"},"finish_reason":null}]}\n\n'
+                'data: {"model":"actual","system_fingerprint":"fp_ollama","choices":[{"delta":{"content":"42"},"finish_reason":null}]}\n\n'
                 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":1,"prompt_tokens":8}}\n\n'
                 'data: [DONE]\n\n'
             ))
@@ -217,6 +217,8 @@ def test_answer_stream_counts_usage_and_preserves_finish(monkeypatch):
         assert record.output == "42"
         assert record.output_tokens == 1 and record.input_tokens == 8
         assert record.observed_model == "actual"
+        assert record._system_fingerprint == "fp_ollama"
+        assert "fp_ollama" not in record.model_dump_json()
         assert record.finish_reason == "stop" and record.stream_terminated
         assert record.first_output_ms is not None
         assert received[0]["max_tokens"] == 7

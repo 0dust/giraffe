@@ -110,7 +110,12 @@ async def test_configured_concurrency_without_observed_overlap_is_inconclusive(c
         assert "not exercised concurrently" in result.summary
     else:
         assert result.status == "pass"
-        assert "server concurrency is unverified" in result.summary
+        # The concurrency limitation is a separate caveat, never part of the pass sentence.
+        assert "concurren" not in result.summary.lower()
+        assert result.caveat["label"] == "Concurrency not tested"
+        # No engine is declared, so no engine-specific setting is named.
+        assert "OLLAMA_NUM_PARALLEL" not in result.caveat["next_step"]
+        assert "no two streamed answers overlapped" in result.caveat["text"]
         assert result.metrics["concurrency_evidence"].startswith("not observed")
 
 
@@ -145,7 +150,7 @@ def test_end_only_parallel_responses_do_not_prove_serial_execution(unscored):
         assert result.metrics.get("reason_code") != "missing_concurrent_answers"
         assert "max_output_tokens" in result.summary and "OLLAMA_NUM_PARALLEL" not in result.summary
     else:
-        assert result.status == "pass" and "unverified" in result.summary
+        assert result.status == "pass" and result.caveat["label"] == "Concurrency not tested"
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
@@ -160,7 +165,10 @@ async def test_serial_wrong_scores_do_not_claim_concurrent_failure(client, monke
     report = await runner.run_suite(config(checks=[check_id]))
     result = check(report, check_id)
     assert result.metrics["accuracy"] == 0
-    assert result.status == "fail" and "scoring failed" in result.summary
+    assert result.status == "fail" and "answers correct (0%; required 100%)" in result.summary
+    # Never a concurrency claim; overlapping answers only earn a conditional rerun suggestion.
+    assert "concurrent correctness" not in result.summary.lower()
+    assert ("--simultaneous-limit 1 --default-concurrency 1" in result.summary) == (result.metrics["concurrency_role"] == "untested")
 
 
 @pytest.mark.parametrize(("level", "expected"), [(1, "One request at a time (repeat)"), (4, "Concurrent requests")])

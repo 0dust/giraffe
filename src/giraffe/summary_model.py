@@ -15,13 +15,27 @@ from typing import Any
 from . import states
 from .conditions import condition_labels
 from .deployment import placement_visible, redact_url
-from .models import CHECK_NAMES, CheckResult, RunReport
+from .check_verdicts import caveat_text
+from .models import CHECK_NAMES, CheckResult, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
-from .reporting import comparison_summary, request_count_lines
+from .reporting import comparison_summary, request_count_breakdown, request_count_summary
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
     states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE, states.CHECK_SKIPPED, states.CHECK_PASS))}
 OPTIONAL_SCENARIOS = frozenset({states.PREPARATION_RUNTIME_METRICS_DISCOVERY, states.SETUP_PROBE_PERFORMANCE_EVIDENCE})
+
+
+def detail_lines(text: str | None) -> list[tuple[bool, str]]:
+    """A check's detail layer as ``(is_list_item, text)`` lines: one fact per line, ``- `` marks a list item.
+
+    Every surface (terminal --verbose, CI Markdown, UI Details, exported HTML) renders this structure."""
+    rows = []
+    for line in (text or "").splitlines():
+        line = " ".join(line.split())
+        if line:
+            item = line.startswith("- ")
+            rows.append((item, line[2:] if item else line))
+    return rows
 
 
 @dataclass(frozen=True)
@@ -33,6 +47,8 @@ class CheckLine:
     finding: str
     position: int  # order in the report, for exports that keep it
     baseline_note: str = ""  # a baseline regression touching this check; never changes its status
+    caveat: str = ""  # a labelled limitation shown under the finding, never inside it
+    detail: str = ""  # evidence behind a short finding; terminal --verbose and the HTML Details only
 
 
 @dataclass(frozen=True)
@@ -62,11 +78,14 @@ class ExtraSection:
 class RunSummary:
     status: str
     headline: str
+    headline_detail: str  # the line under the headline, as the run page shows it
+    headline_more: list[str]  # what the run page keeps behind Details under it; terminal --verbose
     targets: list[str]
     model: str | None  # of a single target
     endpoint: str | None  # redacted
     duration_seconds: float | None
-    request_lines: list[str]
+    request_line: str  # the primary count
+    request_breakdown: list[str]  # the other counts, each explained
     abort_reason: str | None
     note: str
     checks: list[CheckLine] = field(default_factory=list)  # attention first within each target
@@ -133,8 +152,92 @@ def _count(value: Any) -> str:
     return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
 
 
+ISSUE_ORDER = (states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE)
+# Reason codes of an inconclusive check that a run stop cut short (the runner's interrupted checks).
+STOPPED_REASON_CODES = frozenset({"unfinished", "cancelled", "run_stopped", "budget_limited", "time_limited"})
+NOT_FINISHED = "not finished"
+# Why the run stopped, in a few words for "Not finished (…)" (``stopLabels`` in run-view.mjs).
+STOP_LABELS = {states.STOP_KIND_USER: "stopped by you", states.STOP_KIND_CANCELLED: "run cancelled",
+               states.STOP_KIND_DURATION: "time limit reached", states.STOP_KIND_REQUEST_BUDGET: "request limit reached",
+               states.STOP_KIND_ERROR_THRESHOLD: "error limit reached", states.STOP_KIND_RATE_LIMIT: "rate limit reached",
+               states.STOP_KIND_ENDPOINTS_UNRESPONSIVE: "endpoint stopped responding",
+               states.STOP_KIND_MEMORY: "memory limit reached"}
+
+
+def stop_label(report: RunReport) -> str:
+    """The stop in a few words; the full reason stays in the details."""
+    cause = report.observations.get("stop_cause")
+    kind = cause.get("kind") if isinstance(cause, dict) else None
+    return STOP_LABELS.get(kind or states.STOP_REASON_KIND.get(report.abort_reason or ""), "run stopped")
+
+
+def unfinished_by_stop(check: CheckResult, report: RunReport) -> bool:
+    """Inconclusive only because the run stopped before it finished (``unfinishedByStop`` in run-view.mjs)."""
+    return (bool(report.abort_reason) and check.status == states.CHECK_INCONCLUSIVE
+            and check.metrics.get("reason_code") in STOPPED_REASON_CODES)
+
+
+def _attention(report: RunReport) -> list[tuple[str, CheckResult]]:
+    """(group, check) for every check that keeps the run from passing, failed first; a check the stop left
+    unfinished is grouped apart from one that ran and could not conclude (``attention`` in run-view.mjs)."""
+    rows = []
+    for check in report.checks:
+        if check.id == states.CHECK_ID_BASELINE:
+            continue
+        if check.status == states.CHECK_FAIL:
+            rows.append((states.CHECK_FAIL, check))
+        elif check.required is not False and check.status in ISSUE_ORDER:
+            rows.append((NOT_FINISHED if unfinished_by_stop(check, report) else check.status, check))
+    order = (*ISSUE_ORDER, NOT_FINISHED)
+    return sorted(rows, key=lambda row: order.index(row[0]))
+
+
+def run_issues(report: RunReport) -> list[CheckResult]:
+    """Checks that ran and need attention, failed first; checks the stop left unfinished are not among them."""
+    return [check for group, check in _attention(report) if group != NOT_FINISHED]
+
+
+def _issue_counts(rows: list[tuple[str, CheckResult]]) -> str:
+    """"3 checks failed, 1 inconclusive, 1 not finished": every group that needs attention, worst first."""
+    parts = []
+    for group in (*ISSUE_ORDER, NOT_FINISHED):
+        count = sum(row[0] == group for row in rows)
+        if count:
+            word = "failed" if group == states.CHECK_FAIL else group
+            parts.append(f"{count} {'check' if count == 1 else 'checks'} {word}" if not parts else f"{count} {word}")
+    return ", ".join(parts)
+
+
+def _correct_count(check: CheckResult) -> str:
+    scored, correct = check.metrics.get("scored"), check.metrics.get("correct")
+    if scored and isinstance(correct, (int, float)) and correct < scored:
+        return f"{_count(correct)} of {_count(scored)} correct"
+    return ""
+
+
+def _multi_target(report: RunReport) -> bool:
+    return len(target_names(report)) > 1
+
+
+def _named(check: CheckResult, report: RunReport) -> str:
+    return (f"{check.target} · " if _multi_target(report) else "") + check_name(check)
+
+
+def _counted(report: RunReport) -> list[tuple[str, CheckResult]] | None:
+    """The rows a counted headline counts, or None when the headline names one check or says something else."""
+    rows = _attention(report)
+    if not any(row[0] != NOT_FINISHED for row in rows):
+        return None
+    if report.abort_reason and not any(row[0] == states.CHECK_FAIL for row in rows):
+        return None  # a stopped run without failures leads with the stop; the line under names what is left
+    return rows if len(rows) > 1 else None
+
+
 def run_headline(report: RunReport) -> str:
-    """The one-line finding the run-detail page leads with (``mainFinding`` in app.js)."""
+    """The one-line finding the run-detail page leads with (``mainFinding`` in run-view.mjs).
+
+    It speaks for the whole run: one check needing attention is named, several are counted and
+    ``headline_detail`` names them. Checks the run's stop left unfinished are counted apart."""
     if user_stopped(report):
         return "Stopped by you"
     if report.abort_reason == states.STOP_RUN_CANCELLED:
@@ -145,18 +248,17 @@ def run_headline(report: RunReport) -> str:
     checks = [check for check in report.checks if check.id != states.CHECK_ID_BASELINE]
     if not checks:
         return "No checks ran"
-    failed = next((check for check in checks if check.status == states.CHECK_FAIL), None)
-    if failed:
-        scored, correct = failed.metrics.get("scored"), failed.metrics.get("correct")
-        if scored and isinstance(correct, (int, float)) and correct < scored:
-            return f"{check_name(failed)}: {_count(correct)} of {_count(scored)} correct"
-        return f"{check_name(failed)} failed"
+    if (rows := _counted(report)) is not None:
+        return _issue_counts(rows)
+    issues = run_issues(report)
+    if issues and (issues[0].status == states.CHECK_FAIL or not report.abort_reason):
+        only = issues[0]
+        if only.status == states.CHECK_FAIL:
+            correct = _correct_count(only)
+            return f"{_named(only, report)}: {correct}" if correct else f"{_named(only, report)} failed"
+        return f"{_named(only, report)} is {only.status}"
     if report.abort_reason:
         return "Run stopped with partial results"
-    uncertain = next((check for check in checks if check.required is not False
-                      and check.status in {states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE}), None)
-    if uncertain:
-        return f"{check_name(uncertain)} is {uncertain.status}"
     baseline = (report.baseline or {}).get("status")
     if baseline == states.CHECK_FAIL:
         return "A material regression was detected"
@@ -169,6 +271,67 @@ def run_headline(report: RunReport) -> str:
     if acceptance == states.CHECK_PASS:
         return "Selected acceptance checks passed"
     return "Review the recorded acceptance results"
+
+
+def headline_detail(report: RunReport) -> str:
+    """Names the checks a counted or stopped-run headline is about (``headlineDetail`` in run-view.mjs); else empty.
+
+    The terminal, CI summary, run page and export all put this line directly under the headline."""
+    if user_stopped(report) or report.abort_reason == states.STOP_RUN_CANCELLED:
+        return ""
+    if re.search(r"could not connect|no checks could run", _summary_text(report), re.I):
+        return ""
+    rows = _counted(report)
+    if rows is None:
+        failed = any(check.status == states.CHECK_FAIL for check in run_issues(report))
+        rows = _attention(report) if report.abort_reason and not failed else []
+    groups = []
+    for group in (*ISSUE_ORDER, NOT_FINISHED):
+        names = [_named(check, report) + (f" ({correct})" if (correct := _correct_count(check)) else "")
+                 for row_group, check in rows if row_group == group]
+        if names:
+            label = ("Failed" if group == states.CHECK_FAIL else
+                     f"Not finished ({stop_label(report)})" if group == NOT_FINISHED else group.capitalize())
+            groups.append(f"{label}: {', '.join(names)}")
+    return " · ".join(groups)
+
+
+def result_guidance(report: RunReport) -> str:
+    """The next step after a clean pass (``resultGuidance`` in run-view.mjs)."""
+    checks = [check for check in report.checks if check.id != states.CHECK_ID_BASELINE]
+    if (not report.baseline and report.overall == states.CHECK_PASS and any(c.status == states.CHECK_PASS for c in checks)
+            and all(c.status == states.CHECK_PASS or unselected_check(c, report) for c in checks)):
+        return ("The recorded checks met their configured limits. Save a baseline to compare your next change. "
+                "This result applies to the endpoint and traffic tested here.")
+    return ""
+
+
+def under_headline(report: RunReport) -> tuple[str, list[str]]:
+    """The line under the headline and what stays behind Details (``renderGuidance`` in run-view.mjs).
+
+    The terminal and CI summary print the line under the headline and keep the details for --verbose."""
+    abort = report.abort_reason or ""
+    if user_stopped(report):
+        counts = known_request_counts(report.observations.get("request_counts"))
+        return ((f"{counts['budget_counted']:,} requests counted. " if counts else "") + "Partial results below."), []
+    named, summary = headline_detail(report), _summary_text(report)
+    issues = run_issues(report)
+    raw = named or summary or abort or (issues[0].summary if issues else "") or result_guidance(report)
+    line, rest = (named, "") if named else short_reason(raw)
+    if line == run_headline(report):
+        line = ""  # the headline already says it (a connection failure)
+    saved = summary if named else ""
+    cancelled = abort == states.STOP_RUN_CANCELLED  # the bare "Stopped" headline: the line under it says why
+    if cancelled and line.rstrip(".").lower() == abort:
+        line = ""  # only the reason itself (capitalized as a fallback); say it once below
+    if cancelled and abort not in line.lower():
+        line = f"Stopped: {abort}." + (f" {line}" if line else "")
+    details = [rest, saved, f"Run stopped: {abort}" if abort and not cancelled and abort not in raw and abort not in saved
+               else ""]
+    stops = report.observations.get("target_abort_reasons") or {}
+    details += [f"Target stopped: {target} — {item}" for target, item in stops.items()
+                if isinstance(item, str) and item and item != abort]
+    return line, [part for part in details if part]
 
 
 def target_names(report: RunReport) -> list[str]:
@@ -239,7 +402,8 @@ def checks_with_baseline_notes(report: RunReport) -> list[tuple[CheckResult, str
 
 def _check_lines(report: RunReport, targets: list[str]) -> list[CheckLine]:
     rows = [CheckLine(check.target, check.id, check_name(check), check.status, " ".join(check.summary.split()), position,
-                      " ".join(note.split()))
+                      " ".join(note.split()), caveat_text(check.caveat),
+                      "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail)))
             for position, (check, note) in enumerate(checks_with_baseline_notes(report))]
     return [row for target in targets for row in sorted(
         (row for row in rows if row.target == target), key=lambda row: ATTENTION_ORDER.get(row.status, 3))]
@@ -296,9 +460,9 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
     if not isinstance(selected, list):
         selected = list(dict.fromkeys(check.id for check in report.checks if check.id not in unselected))
     return RunSummary(
-        status=report.overall, headline=run_headline(report), targets=targets, model=target.get("model") or None,
+        status=report.overall, headline=run_headline(report), headline_detail=under_headline(report)[0], headline_more=under_headline(report)[1], targets=targets, model=target.get("model") or None,
         endpoint=redact_url(target["url"]) if target.get("url") else None, duration_seconds=_duration_seconds(report),
-        request_lines=request_count_lines(report), abort_reason=report.abort_reason,
+        request_line=request_count_summary(report), request_breakdown=request_count_breakdown(report), abort_reason=report.abort_reason,
         note=" ".join(_summary_text(report).split()), checks=_check_lines(report, targets),
         optional=[OptionalItem(target_name, name, reason) for target_name in targets
                   for name, reason in _optional_measurements(report, target_name)],
