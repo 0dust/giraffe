@@ -1380,18 +1380,20 @@ assert(!markup.includes('judge_count'));assert(markup.includes('Not needed'));as
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("server_status,answer_status", [
-    ("pass", "fail"), ("fail", "pass"), ("inconclusive", "pass"),
+@pytest.mark.parametrize("server_status,followup_status,label", [
+    ("pass", "pass", "Reply received, copy score failed"), ("fail", "pass", "Reply received, copy score passed"),
+    ("inconclusive", "fail", "Follow-up request failed"),
 ])
-def test_cancellation_ui_renders_independent_verdicts(server_status, answer_status):
+def test_cancellation_ui_renders_independent_verdicts(server_status, followup_status, label):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser rendering")
     outcomes = {
-        "server_stopped": {"title": "Cancellation — verify server stopped", "status": server_status,
+        "server_stopped": {"title": "Server stopped", "status": server_status,
                            "summary": "Native evidence only", "verified": 3, "attempted": 3},
-        "answer": {"title": "Cancellation — verify answer", "status": answer_status,
-                   "summary": "Completed answers only", "correct": 2, "scored": 3},
+        "followup": {"title": "Follow-up answer", "status": followup_status, "label": label,
+                     "summary": "Follow-up replies only", "replies_received": 3, "replies_attempted": 3,
+                     "copy_correct": 2, "copy_scored": 3},
     }
     script = rf"""
 import assert from 'node:assert/strict';
@@ -1409,11 +1411,18 @@ const sections=[...markup.matchAll(/<section class="check-detail-head"[\\s\\S]*?
 assert.equal(sections.length,2);
 assert.ok(sections[0].includes(outcomes.server_stopped.title));
 assert.ok(sections[0].includes('class="status '+outcomes.server_stopped.status+'"'));
-assert.ok(sections[1].includes(outcomes.answer.title));
-assert.ok(sections[1].includes('class="status '+outcomes.answer.status+'"'));
-assert.ok(keyMetric(check).includes('Server stopped:'));
-assert.ok(keyMetric(check).includes('Answer:'));
-assert.match(renderCancellationResults({{}}),/older report/);
+assert.ok(sections[1].includes(outcomes.followup.title));
+assert.ok(sections[1].includes('class="status '+outcomes.followup.status+'"'));
+// The follow-up badge carries its label, never the bare status word.
+assert.ok(sections[1].includes('</span>'+outcomes.followup.label+'</span>'));
+assert.ok(sections[1].includes('3 / 3 replies received · 2 / 3 answers correct'));
+assert.equal(keyMetric(check),'Server stopped: '+human(outcomes.server_stopped.status)+' · Follow-up answer: '+outcomes.followup.label);
+assert.match(renderCancellationResults({{}}),/older format/);
+// Reports from before the follow-up row: a notice, and the default key metric, never a TypeError.
+const old={{server_stopped:outcomes.server_stopped,answer:{{title:'Cancellation — verify answer',status:'pass',correct:3,scored:3}}}};
+assert.match(renderCancellationResults({{cancellation_results:old}}),/older format/);
+const oldCheck={{...check,metrics:{{cancellation_results:old}}}};
+assert.ok(!keyMetric(oldCheck).includes('Follow-up answer'));
 `);
 """
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)

@@ -220,6 +220,15 @@ def _group_text(group: str, rows: list[dict], by_fixture: dict, scope: str, cond
         _row_text(group, row, by_fixture.get(row["fixture_id"]), scope, condition) for row in rows)
 
 
+def followup_misses(failures: list[dict], records: list) -> str:
+    """Wrong cancellation follow-ups, each fixture named once with its evidenced cause, in the verdict's wording."""
+    by_fixture = {row["fixture_id"]: row for row in misses(records)}
+    groups = {}
+    for row in failures:
+        groups.setdefault(fixture_attribution(row), []).append(row)
+    return "; ".join(_group_text(group, rows, by_fixture, "", CONDITION["cancellation"]) for group, rows in groups.items())
+
+
 def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list, metrics: dict, limits,
                    mechanism: dict, problems: list[str]) -> tuple[str, list[str]]:
     """One head sentence naming the failure and its layer, plus detail sentences for the detail layer."""

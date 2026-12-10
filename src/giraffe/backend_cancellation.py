@@ -15,7 +15,7 @@ CHECK = "cancellation"
 def server_stop_result(backend: dict) -> dict:
     """Keep termination evidence independent of answers and follow-up health."""
     status = backend.get("status", "unverified")
-    result = {"title": "Cancellation — verify server stopped", "status": "inconclusive",
+    result = {"title": "Server stopped", "status": "inconclusive",
               "summary": "No sufficient per-request termination evidence was recorded.",
               "verified": 0, "attempted": backend.get("attempted", 0)}
     if status in {"unverified", "blocked"}:

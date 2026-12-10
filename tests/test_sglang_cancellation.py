@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 
 import httpx
@@ -227,7 +228,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
                           else str(spec.expected or "answer") if spec.scorer != "none" else "1 2")
                 if mode == "answer_mismatch" and spec.scenario == "cancellation_probe":
                     output = "Wrong follow-up answer"
-                return RequestRecord(id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                return RequestRecord(id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
                     check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
                     status=status, valid=status == "completed", output=output, output_tokens=1,
                     first_output_ms=1, elapsed_ms=2, client_cancelled_ms=2 if status == "cancelled" else None,
@@ -239,7 +240,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
             if spec.cancel_after_chunks:
                 if mode in {"generation_error", "generation_timeout"}:
                     return RequestRecord(
-                        id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                        id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
                         check_ids=spec.check_ids, target="local",
                         started_at=datetime.now(timezone.utc).isoformat(),
                         status="failed" if mode == "generation_error" else "timeout",
@@ -267,7 +268,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
                 status = "failed" if mode == "followup_error" else "completed"
                 output, timestamp = "Okay", None
             return RequestRecord(
-                id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
                 check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
                 status=status, valid=status == "completed", output=output, observed_model="tiny",
                 server_request_id="rid", client_cancelled_at_ns=timestamp, http_status=200,
@@ -292,18 +293,23 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert backend["probes"][0]["status"] == "fail"
         assert backend["probes"][0]["followup_valid"]
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
-        assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
+        assert check.metrics["cancellation_results"]["followup"]["status"] == "pass"
     if mode == "answer_mismatch":
         assert backend["status"] == "pass"
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
-        assert check.metrics["cancellation_results"]["answer"]["status"] == "fail"
+        # The only probe is short.code.v2, right in the baseline before cancellation: cancellation caused the miss.
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "fail" and followup["copy_cause"] == "condition"
+        assert followup["label"] == "Reply received, copy score failed"
         assert "protocol failures" not in check.summary
     if mode == "followup_error":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
-        assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed"
+        assert check.metrics["mechanism_cause"] == "backend_failed"
     if mode == "late":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
-        assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
+        assert check.metrics["cancellation_results"]["followup"]["status"] == "pass"
     if expected == "pass":
         assert backend["probes"][0]["trace"]["finish_reasons"] == ["abort"]
         assert backend["probes"][0]["followup_valid"]
