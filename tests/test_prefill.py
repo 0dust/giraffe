@@ -6,7 +6,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from giraffe import states
+from giraffe import reason_codes as rc, states
 from giraffe.cli import load_report, main
 from giraffe.conditions import condition_for
 from giraffe.display_format import number
@@ -170,7 +170,7 @@ def record(planned="unique", *, processed=1000, cached=0, duration=50., reported
     (record(status="cancelled", http_status=None), (None, "not_sent")),
     (record(intentional=True), (None, "not_sent")),
     (record(not_dispatched=True, http_status=None), (None, "not_sent")),
-    (record(status="failed", http_status=400, error="the request exceeds the available context size"), (None, "context_rejected")),
+    (record(status="failed", http_status=400, error_code=rc.CONTEXT_LENGTH_REJECTED), (None, "context_rejected")),
 ])
 def test_prefill_v1_classification(value, expected):
     assert classify(value, "llamacpp")[:2] == expected
