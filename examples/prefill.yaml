@@ -1,0 +1,15 @@
+config_version: 2
+# Prompt processing speed on llama.cpp: the engine's own prefill rate at each prompt length.
+# Edit the endpoint and served model ID before running. Start llama-server with --metrics
+# to also see its server-wide rate; that row is shown, never compared.
+targets:
+  - name: llamacpp
+    url: http://127.0.0.1:9931/v1
+    model: replace-with-served-model-id
+    metrics_profile: llamacpp
+    metrics_url: http://127.0.0.1:9931/metrics
+checks: [prefill]
+prefill:
+  input_tokens: [2048, 8192]
+  cold_repeats: 5
+  max_tokens: 8
