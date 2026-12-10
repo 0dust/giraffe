@@ -1,6 +1,7 @@
 """Load-test diagnosis when requested concurrency is not reached (verdict UX stream C)."""
 import asyncio
 import uuid
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -626,11 +627,15 @@ def test_refusals_count_only_in_the_conditions_the_cause_names():
     _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=10, wrong=6, refused=2,
            server_evidenced_concurrency=4)
     _wrong(by_id["short_long_constant_r2"], "case-a", scored=20, wrong=1, refused=1)
-    summary, _, _ = _summary(run, config, points)
-    # Every loaded condition with misses is named, deciding one first; refusals follow the tail.
-    assert ("answers were right at 1 concurrent (10 of 10) but wrong in 6 of 10 at 4 concurrent and 1 of 20 at "
-            "2 req/s (case-a), so concurrent load may be the cause; model refusals accounted for 3 of 7 wrong "
+    summary, _, detail = _summary(run, config, points)
+    # Every loaded condition with the same class is named; 1 of 20 at 2 req/s is its own open sentence,
+    # and refusals follow the conditions each sentence names.
+    assert ("leading cause (1 of 2): answers were right at 1 concurrent (10 of 10) but wrong in 6 of 10 at "
+            "4 concurrent (case-a), so concurrent load may be the cause; model refusals accounted for 2 of 6 wrong "
             "answers. ") in summary
+    assert ("Answers were right at 1 concurrent (10 of 10) and wrong in 1 of 20 at 2 req/s (case-a), too few "
+            "misses to tie them to load, so the cause is open; model refusals accounted for 1 of 1 wrong "
+            "answers:\n- Short input / long output · 2 req/s · Constant") in detail
     assert "refusal messages" in summary and "batching" not in summary
 
 
@@ -639,3 +644,136 @@ def test_load_label_handles_conditions_without_a_rate():
     assert load_test._load_label({"pattern": "constant", "rate": 2}) == "2 req/s"
     point = {"pattern": "bursts", "rate": None, "level": None}
     assert load_test._load_label(point) == load_test.point_traffic_label(point)
+
+
+SHORT_LONG_R2 = "- Short input / long output · 2 req/s · Constant"
+
+
+def test_queued_evidence_stays_with_its_condition():
+    # Issue 316: 4 concurrent ran one at a time, 2 req/s overlapped; each keeps its own delivery evidence.
+    run, config, points, by_id = _clean_points()
+    _right(by_id["short_long_concurrent_c1"], "case-a", scored=8)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=8, wrong=8, delivery_cause="serialised",
+           server_evidenced_concurrency=1)
+    _wrong(by_id["short_long_constant_r2"], "case-a", scored=8, wrong=4, server_evidenced_concurrency=2)
+    summary, _, detail = _summary(run, config, points)
+    assert summary == (
+        "2 of 12 load conditions fail; leading cause (1 of 2): answers were right at 1 concurrent (8 of 8) but "
+        "wrong in 8 of 8 at 4 concurrent (case-a), where the server queued the requests and ran them one at a "
+        "time, so the cause is open. " + SERIAL_REMEDY)
+    assert detail == (
+        "Answers were right at 1 concurrent (8 of 8) but wrong in 8 of 8 at 4 concurrent (case-a), where the server "
+        "queued the requests and ran them one at a time, so the cause is open:\n"
+        "- Short input / long output · 4 concurrent\n"
+        "The endpoint did not run requests in parallel, so 4 concurrent was never reached (Giraffe cannot tell "
+        "whether a gateway or the server limits it):\n"
+        "- Short input / long output · 4 concurrent\n"
+        "Answers were right at 1 concurrent (8 of 8) but wrong in 4 of 8 at 2 req/s (case-a), so concurrent load "
+        "may be the cause:\n" + SHORT_LONG_R2 + "\n"
+        "Other next steps: Raise the parallel request limit of the server (or of each replica behind a gateway) to "
+        "at least 4, then rerun; compare a failing request at 2 req/s with the same prompt at 1 concurrent, then "
+        "check the server's batching and parallel-request settings and rerun.")
+
+
+def test_small_loaded_sample_with_higher_miss_rate_leaves_cause_open():
+    # Issue 316: 1 of 8 wrong at 1 concurrent cannot rule out load when 2 of 4 were wrong at 4 concurrent.
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c1"], "case-a", scored=8, wrong=1)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=4, wrong=2, server_evidenced_concurrency=4)
+    summary, _, detail = _summary(run, config, points)
+    assert summary == ("2 of 12 load conditions fail: answers were wrong in 1 of 8 at 1 concurrent and 2 of 4 at "
+                       "4 concurrent (case-a), too few misses to tie them to load, so the cause is open. "
+                       + COMPARE_REMEDY)
+    assert "load is not the cause" not in summary + detail
+
+
+def test_many_fixtures_open_with_baseline_misses_is_not_called_right():
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c1"], "a", "b", "c", "d", scored=10, wrong=1)
+    _wrong(by_id["short_long_concurrent_c4"], "a", "b", "c", "d", scored=10, wrong=2, server_evidenced_concurrency=4)
+    summary, _, detail = _summary(run, config, points)
+    assert summary == ("2 of 12 load conditions fail: answers were wrong at 1 concurrent and at 4 concurrent "
+                       "(a, b, c and 1 more), too few misses to tie them to load, so the cause is open. "
+                       + COMPARE_REMEDY)
+    assert "right at 1 concurrent" not in summary + detail
+
+
+def test_load_is_not_ruled_out_while_another_loaded_condition_misses_twice_as_often():
+    # 4 concurrent missed less than 1 concurrent, but 2 req/s missed twice as often: the cause stays open.
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c1"], "case-a", scored=8, wrong=2)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=8, wrong=1, server_evidenced_concurrency=4)
+    _wrong(by_id["short_long_constant_r2"], "case-a", scored=8, wrong=4, server_evidenced_concurrency=2)
+    summary, _, detail = _summary(run, config, points)
+    assert summary == (
+        "3 of 12 load conditions fail: answers were wrong in 2 of 8 at 1 concurrent and 4 of 8 at 2 req/s and "
+        "1 of 8 at 4 concurrent (case-a), too few misses to tie them to load, so the cause is open. "
+        + COMPARE_REMEDY.replace("4 concurrent", "2 req/s", 1))
+    assert "load is not the cause" not in summary + detail
+
+
+def test_a_loaded_rate_below_twice_the_baseline_rate_is_not_blamed_on_load():
+    run, config, points, by_id = _clean_points()
+    _wrong(by_id["short_long_concurrent_c1"], "case-a", scored=5, wrong=4)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=20, wrong=20, server_evidenced_concurrency=4)
+    summary, _, _ = _summary(run, config, points)
+    assert summary == ("2 of 12 load conditions fail: the model answered wrong at 1 concurrent too (case-a, 4 of 5), "
+                       "so load is not the cause. " + REMEDY)
+
+
+def test_each_workload_names_its_own_loaded_counts():
+    run, config, points, by_id = _clean_points()
+    for workload in ("short_long", "long_short"):
+        _right(by_id[f"{workload}_concurrent_c1"], "case-a", scored=10)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=10, wrong=6, server_evidenced_concurrency=4)
+    _wrong(by_id["long_short_concurrent_c4"], "case-a", scored=10, wrong=9, server_evidenced_concurrency=4)
+    summary, _, _ = _summary(run, config, points)
+    assert "wrong in 6 of 10 at 4 concurrent" in summary and "wrong in 9 of 10 at 4 concurrent" in summary
+
+
+class _CountingList(list):
+    def __init__(self, rows, counter):
+        super().__init__(rows)
+        self.counter = counter
+
+    def __iter__(self):
+        self.counter["iterations"] += 1
+        return super().__iter__()
+
+
+class _CountingRow(dict):
+    def __init__(self, row, counter):
+        super().__init__(row)
+        self.counter = counter
+
+    def __getitem__(self, key):
+        self.counter["reads"] += 1
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self.counter["reads"] += 1
+        return super().get(key, default)
+
+
+def _counted_verdict(fixtures):
+    run, config, points, by_id = _clean_points()
+    names = [f"f{i}" for i in range(fixtures)]
+    _right(by_id["short_long_concurrent_c1"], *names, scored=4)
+    _wrong(by_id["short_long_concurrent_c4"], *names, scored=4, wrong=4, server_evidenced_concurrency=4)
+    _wrong(by_id["short_long_constant_r2"], *names, scored=4, wrong=3, server_evidenced_concurrency=2)
+    counter = Counter()
+    for point in points:
+        for group in point.get("groups", []):
+            group["fixtures"] = _CountingList([_CountingRow(r, counter) for r in group["fixtures"]], counter)
+    summary, _, detail = _summary(run, config, points)
+    return counter, summary, detail
+
+
+def test_correctness_attribution_reads_each_fixture_row_a_bounded_number_of_times():
+    small, _, _ = _counted_verdict(50)
+    large, summary, detail = _counted_verdict(400)
+    assert ("answers were wrong more often at 4 concurrent than at 1 concurrent (f0, f1, f2 and 397 more), so "
+            "concurrent load may be the cause") in summary
+    assert ("- Short input / long output · 4 concurrent\n" + SHORT_LONG_R2) in detail
+    assert large["iterations"] == small["iterations"] <= 10
+    assert large["reads"] <= 8 * small["reads"] + 50
