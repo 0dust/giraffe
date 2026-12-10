@@ -428,7 +428,14 @@ is inconclusive; an emitted marker or suffix fails. Output caps check reported t
 usage when available, including consistency with `finish_reason: length`; a length
 finish reason also provides cap evidence when usage is absent. Follow-up requests
 check continued inference. Client disconnect still does not prove backend work
-stopped; the optional log/trace verification supplies separate evidence.
+stopped, so server stop is always checked separately; see
+[Running](running.md#server-stop-evidence).
+
+Results report five parts, each pass, fail or inconclusive with a reason: client
+cancelled, output cap and stop sequence, follow-up, server stopped, and answer.
+The overall verdict fails when any part fails. Otherwise it is inconclusive when any part
+is, including server stopped alone; the next step names what would let server stop be
+confirmed.
 
 Built-in correctness and JSON with effective check concurrency above one require
 observed overlap of at least two scored requests; otherwise they are inconclusive
