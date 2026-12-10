@@ -102,13 +102,17 @@ def classify(record, engine: str | None) -> tuple[str | None, str | None, str | 
 
     if _context_rejection(record):
         return None, "context_rejected", None
-    if record.http_status != 200 or request_outcome(record) not in QUALIFYING_OUTCOMES:
+    outcome = request_outcome(record)
+    if outcome in states.REQUEST_OUTCOME_EXCLUDED - QUALIFYING_OUTCOMES:
+        # Stopped, cancelled or never dispatched by Giraffe: no server outcome to report.
+        return None, "not_sent", None
+    if record.http_status != 200 or outcome not in QUALIFYING_OUTCOMES:
         return None, "failed", None
-    if engine is not None and engine not in QUALIFIED_ENGINES:
-        return None, "unqualified_engine", None
     evidence = record.prefill
     if evidence is None:
         return None, "no_engine_timing", None
+    if engine is not None and engine not in QUALIFIED_ENGINES:
+        return None, "unqualified_engine", f"Response carried a timings field; engine identified as {engine}."
     processed, cached = evidence.processed_tokens, evidence.cached_tokens
     duration, reported = evidence.duration_ms, evidence.reported_tokens_per_second
     if None in (processed, cached, duration, reported) or processed <= 0 or duration <= 0:
@@ -359,7 +363,9 @@ def result(run, target):
             "aggregate": entry["aggregate"],
         })
     measured = bool(lengths) and all(entry["conditions"][COLD]["state"] == states.PREFILL_MEASURED for entry in lengths)
-    builds = sorted({r.prefill.build for r in records if r.prefill is not None and r.prefill.build})
+    # Builds only from qualified samples: an unqualified engine's response is not a llama.cpp build.
+    builds = sorted({r.prefill.build for r in records
+                     if r.workload.get("prefill_condition") and r.prefill is not None and r.prefill.build})
     metrics = {"prefill": {
         "definition": {"id": DEFINITION_ID, "thresholds": dict(THRESHOLDS)}, "engine": server_engine(run, target), "engine_version": _engine_version(run, target),
         "builds": builds, "source_reference": PREFILL_SOURCES["llamacpp.timings"]["reference"],
