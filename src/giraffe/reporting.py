@@ -813,7 +813,7 @@ def _compare_metric(
         result["reason"] = f"Needs at least {minimum} measured samples in each run."
         return result
     higher_is_better = name in {"correctness_rate", "valid_completion_rate", "output_tokens_per_second",
-                               "generation_tokens_per_second"}
+                               "generation_tokens_per_second", "prefill_tokens_per_second"}
     direction = -1 if higher_is_better else 1
     threshold = rate_threshold if is_rate and rate_threshold is not None else threshold
     # Rates use percentage points, avoiding undefined percentages for a zero baseline error rate.
@@ -1789,6 +1789,84 @@ def _compare_user_fairness(current, previous, current_records, old_records, *, d
             "reason": text, "evidence_ids": evidence}
 
 
+def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate_threshold):
+    """Compare cold prompt processing per length from the classifications stored at run time.
+
+    Cache-hit, server-wide and latest-request rows are shown in each run, never compared.
+    Error rate covers every planned unique prompt at a length, failed ones included.
+    """
+    from .prefill import COLD
+
+    checks = [next((check for check in run.checks if check.id == "prefill" and check.target == target), None)
+              for run in (report, baseline)]
+    if reasons or None in checks:
+        return []
+    summaries = [check.metrics.get("prefill") or {} for check in checks]
+
+    def cold_condition(summary, length):
+        return next((entry["conditions"][COLD] for entry in summary.get("lengths", [])
+                     if entry["requested_input_tokens"] == length), {})
+
+    def unique(run, length):
+        return [record for record in run.requests if record.target == target and "prefill" in record.check_ids
+                and record.workload.get("prefill_length") == length and record.workload.get("planned_cache") == "unique"]
+
+    def shapes(records):
+        counts = Counter((r.fixture_id, r.input_chars, r.requested_max_tokens, r.stream) for r in records)
+        return {shape: Fraction(count, len(records)) for shape, count in counts.items()}
+
+    def rate(record):
+        return record.prefill.processed_tokens / (record.prefill.duration_ms / 1000)
+
+    rows = []
+    lengths = sorted({entry["requested_input_tokens"] for summary in summaries for entry in summary.get("lengths", [])})
+    for length in lengths:
+        scenario, label = f"prefill_cold_{length}", f"Cold · {length:,} tokens"
+        cohorts = unique(report, length), unique(baseline, length)
+        if not all(cohorts) or shapes(cohorts[0]) != shapes(cohorts[1]):
+            rows.append({"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": "request_shapes",
+                         "status": "inconclusive", "reason": "Missing or different request shapes or proportions.",
+                         "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
+                         "evidence_ids": [record.id for record in cohorts[0]]})
+            continue
+        cold = [[r for r in cohort if r.workload.get("prefill_condition") == COLD
+                 and r.workload.get("prefill_definition") == summary.get("definition", {}).get("id")]
+                for cohort, summary in zip(cohorts, summaries)]
+        conditions = [cold_condition(summary, length) for summary in summaries]
+        definition_changed = (summaries[0].get("definition") != summaries[1].get("definition")
+                              or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
+        values = {
+            "prefill_tokens_per_second": [[rate(r) for r in records] for records in cold],
+            "first_output_ms": [[r.first_output_ms for r in records if r.first_output_ms is not None] for records in cold],
+            "error_rate": [_metric_values(records, check="prefill")["error_rate"] for records in cohorts],
+        }
+        for metric, (current, old) in values.items():
+            if not current and not old:
+                continue
+            row = _compare_metric(metric, current, old, minimum, threshold, rate_threshold=rate_threshold)
+            warnings = []
+            initial_uncertainty = row["reason"] if row["status"] == "inconclusive" else None
+            if metric != "error_rate":
+                if definition_changed:
+                    warnings.append({"code": "measurement_definition_changed", "message": (
+                        "The prefill definition, source, scope or cold-sample availability differs between the runs.")})
+                if _input_work_changed(*cold, threshold):
+                    warnings.append({"code": "input_work_changed",
+                                     "message": "Engine-reported input tokens differ; timing is not like-for-like."})
+                if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
+                    warnings.append({"code": "timing_version",
+                                     "message": "Client timing measurement boundaries differ; rerun the baseline."})
+            if warnings:
+                row["status"] = "inconclusive"
+                if initial_uncertainty:
+                    warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
+                row["reason"] = " ".join(warning["message"] for warning in warnings)
+            row.update(check="prefill", scenario=scenario, scenario_label=label, warnings=warnings,
+                       evidence_ids=[record.id for record in (cohorts[0] if metric == "error_rate" else cold[0])])
+            rows.append(row)
+    return rows
+
+
 def _compare_user_delivery(report, baseline, target, reasons, threshold, slot_changes, *, details=None):
     current, previous = _user_measurements(report, target), _user_measurements(baseline, target)
     rows, incomplete = [], []
@@ -2406,6 +2484,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         user_rows, user_reasons = _compare_user_delivery(
             report, baseline, name, target_reasons, threshold, slot_changes, details=user_details)
         rows.extend(user_rows)
+        rows.extend(_compare_prefill(report, baseline, name, target_reasons, minimum, threshold, rate_threshold))
         qualified_user_probes = {row["scenario"] for row in user_rows if row.get("timing_exposure_qualified")}
         # Optional observations and checks without inference/acceptance cohorts
         # do not participate in baseline verdicts or sample-collection guidance.
@@ -3318,7 +3397,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
               "max_stream_gap_p95_ms": "Longest pause per response · p95",
               "output_tokens_per_second": "Output rate, including initial wait",
               "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",
-              "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome"}
+              "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome",
+              "prefill_tokens_per_second": "Prefill rate"}
     core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
     rows = []
     # Checks that reuse one request sample record the same measurement; merge them like other scopes.
