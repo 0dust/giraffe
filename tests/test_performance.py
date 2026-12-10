@@ -626,13 +626,17 @@ def test_back_to_back_stages_each_end_at_their_own_drain():
 def test_stage_rates_do_not_depend_on_which_side_of_the_cutoff_a_request_finishes(late_finish):
     # Issue 195: 15 long requests, 4 or 5 of them finished before sending stopped.
     # Identical work must read the same throughput, and latency covers all 15 requests.
+    # A 16th request sent in the stage and cancelled at the drain deadline never
+    # completes: it is the stage's work (attempted) but adds no throughput.
     finishes = [2000, 3000, 4000, 5000, late_finish, *(11000 + index*500 for index in range(10))]
-    value = staged([record(f"r{index:02}", start=index*600, end=finish, output_tokens=512, input_tokens=64,
-                           completion_tokens=512) for index, finish in enumerate(finishes)], [
+    cancelled = record("r15", start=9600, end=20000).model_copy(update={"status": "cancelled", "valid": False, "completed_ms": None})
+    value = staged([*(record(f"r{index:02}", start=index*600, end=finish, output_tokens=512, input_tokens=64,
+                             completion_tokens=512) for index, finish in enumerate(finishes)), cancelled], [
         dict(stage_id="c2", kind="concurrency", label="C2", start_ms=0, end_ms=10000, intended_concurrency=2),
         dict(stage_id="c2.drain", kind="drain", start_ms=10000, end_ms=20000, intended_concurrency=0)])
     metrics = summary(value, window="stage:0:generation")["metrics"]
+    assert metrics["attempted"]["value"] == 16
     assert metrics["output_throughput"]["value"] == pytest.approx(15*512/20)
     assert metrics["request_throughput"]["value"] == pytest.approx(15/20)
-    assert metrics["dispatch_rate"]["value"] == pytest.approx(15/10)
+    assert metrics["dispatch_rate"]["value"] == pytest.approx(16/10)
     assert metrics["response_latency"]["sample_count"] == 15

@@ -1035,9 +1035,6 @@ def build_performance(report, *, target=None, window=None):
             entry["request_series"] = _request_series(records)
             _, entry["cohorts"], entry["default_cohort"], entry["windows"] = _window_catalog(
                 entry["target"], records, report.observations.get("targets", {}).get(entry["target"], {}))
-            if not any(item["id"] == entry["default_window"] for item in entry["windows"]):
-                raise ValueError(f"Saved performance window {entry['default_window']!r} is not in the window catalog of "
-                                 f"target {entry['target']!r}; rebuild the report with the current Giraffe.")
         return _display_performance_names(stored, report)
     requested_window = window
     config_targets = report.manifest.get("config", {}).get("targets", [])
