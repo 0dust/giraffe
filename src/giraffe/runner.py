@@ -3280,7 +3280,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
         check.remediation = {"action": "review_check", "check": check.id, "code": reason or check.status}
     if check.status == "blocked" and summary.startswith("Internal error in Giraffe ("):
         return summary
-    if check.id == "gateway_access":
+    if check.id in {"gateway_access", "prefill"}:
+        # Prompt processing speed states per-length facts; no remedy is inferred from them.
         return summary
     answer_failed = False
     reason = metrics.get("reason_code")
