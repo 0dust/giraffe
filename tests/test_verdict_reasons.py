@@ -774,6 +774,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "sessions_stopped_early", "session_concurrency_below_two", "strict_consistency_violated",
         "answer_variation_not_enforced", "repetition_coverage_insufficient", "cross_level_comparison_unavailable",
         "logprob_consistency_failed", "logprob_comparison_incomplete",
+        # PR 4: tools.
+        "tool_fixture_failed", "tool_evaluation_unverified", "tool_coverage_incomplete",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [

@@ -16,6 +16,9 @@ from giraffe.overlap import NEEDS_STREAM, evidenced_overlap, scheduling_delay_wi
 from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, CheckResult, RequestSpec, ToolExpectation
 from giraffe.tool_checks import default_tool_fixture, is_discovery_rejection, resolved_tool_fixtures, resolved_tool_modes
 
+# ToolEvaluation's checked components, in model order.
+TOOL_COMPONENTS = ("choice", "arguments", "task", "protocol", "calls", "content")
+
 # One settings block can drive multiple selectable workloads.
 WORKLOAD_CHECKS = {
     "prefix": {"prefix"},
@@ -620,6 +623,18 @@ def logprob_fail_causes(probability):
     return [cause for cause, hit in found.items() if hit]
 
 
+def tool_failed_components(records, conversations):
+    """The failed ToolEvaluation components, request errors and conversations behind a tools fail."""
+    found = {name for record in records if record.tool_evaluation for name in TOOL_COMPONENTS
+             if getattr(record.tool_evaluation, name) is not None
+             and getattr(record.tool_evaluation, name).status == "fail"}
+    if any(request_outcome(record) in REQUEST_OUTCOME_ERRORS for record in records):
+        found.add("request_error")
+    if conversations:
+        found.add("conversation")
+    return [name for name in (*TOOL_COMPONENTS, "request_error", "conversation") if name in found]
+
+
 def results(run, target, stats, violations, missing_timing, *, saturated=False):
     from .timing import configured_metrics, qualified_violations, run_quality
 
@@ -873,17 +888,32 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             if any(not is_discovery_rejection(r) and
                    (r.score is False or request_outcome(r) in REQUEST_OUTCOME_ERRORS) for r in auto) or any(
                        session["status"] == "fail" for session in conversations):
-                status, summary = (
+                failing = [r for r in auto if not is_discovery_rejection(r)
+                           and (r.score is False or request_outcome(r) in REQUEST_OUTCOME_ERRORS)]
+                failed_conversations = [session for session in conversations if session["status"] == "fail"]
+                status, summary, why = (
                     "fail",
                     "Required tool fixture failed; declared choice, text and calls must pass. "
                     "No tools were executed.",
+                    [rc.reason("tool_fixture_failed",
+                               failed_components=tool_failed_components(failing, failed_conversations),
+                               failed_cases=list(dict.fromkeys(
+                                   [f"{r.workload.get('tool_fixture_id')}/{r.workload.get('mode')}" for r in failing]
+                                   + [f"{session['fixture_id']}/{session['mode']}" for session in failed_conversations])),
+                               conversation_reasons=list(dict.fromkeys(
+                                   session["reason"] for session in failed_conversations)))],
                 )
             elif any(r.score is None for r in auto) or any(session["status"] == "inconclusive" for session in conversations):
-                status, summary = "inconclusive", "Tool fixture evaluation could not establish correctness. See component outcomes."
+                status, summary, why = (
+                    "inconclusive", "Tool fixture evaluation could not establish correctness. See component outcomes.",
+                    [rc.reason("tool_evaluation_unverified", conversation_reasons=list(dict.fromkeys(
+                        session["reason"] for session in conversations if session["status"] == "inconclusive")))])
             elif not complete_coverage:
-                status, summary = (
+                status, summary, why = (
                     "inconclusive",
                     "Tool fixture coverage unfinished. Legacy forced selection is separate diagnostic evidence.",
+                    [rc.reason("tool_coverage_incomplete", missing_cases=[
+                        f"{case['fixture_id']}/{case['mode']}" for case in metrics["missing_cases"]])],
                 )
         assessed = (
             records

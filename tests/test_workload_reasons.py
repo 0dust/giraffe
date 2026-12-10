@@ -333,3 +333,109 @@ def test_logprob_consistency_outcomes(change, options, code, params, monkeypatch
     assert check.status == ("fail" if code == "logprob_consistency_failed" else "inconclusive")
     assert_reasons(check, code, sentence="Token probability consistency or capability expectation is not satisfied",
                    **params)
+
+
+# --- tools ---------------------------------------------------------------------------------------
+
+class ToolClient:
+    """Answers each tool request with its declared calls unless ``change`` says otherwise."""
+
+    def __init__(self, change=None):
+        self.count, self.change = 0, change or (lambda spec: {})
+
+    async def execute(self, spec, first_output_event=None):
+        import json
+        self.count += 1
+        output = str(spec.expected or "K7P4")
+        if spec.workload.get("selection") == "conversation" and spec.workload.get("turn_id"):
+            output = spec.messages[-1]["content"]
+        calls = [{"id": f"call_{index}", "type": "function", "function": {
+            "name": call.name, "arguments": json.dumps(call.arguments)}}
+            for index, call in enumerate(spec.tool_expectation.expected_calls or [])] if spec.tool_expectation else []
+        fields = dict(id=f"r{self.count}", target="local", fixture_id=spec.fixture_id, scenario=spec.scenario,
+                      check_ids=spec.check_ids, started_at="now", status="completed", valid=True, output=output,
+                      requested_max_tokens=spec.max_tokens, first_output_ms=1, elapsed_ms=10, finish_reason="stop",
+                      completion_tokens=1, input_tokens=1, tool_calls=calls,
+                      assistant_message={"role": "assistant", "content": output, "tool_calls": calls})
+        return RequestRecord(**(fields | self.change(spec)))
+
+
+CONVERSATION = {
+    "fixture_id": "weather", "messages": [{"role": "user", "content": "Check weather."}],
+    "tools": [{"type": "function", "function": {"name": "weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
+    "steps": [{"expected_calls": [{"name": "weather", "arguments": {"city": "Warsaw"},
+                                    "result": {"weather": "sunny", "observation_id": "{{observation_id}}"}}]}],
+    "final_content": [{"mode": "contains", "value": "sunny"}, {"mode": "contains", "value": "{{observation_id}}"}]}
+FAILED = {"status": "failed", "valid": False, "error": "request failed", "error_code": "request_failed"}
+# Errors within the allowance leave the tools ladder's own verdict as the last one written.
+LENIENT = {"min_samples": 2, "max_error_rate": 1}
+
+
+def tool_check(monkeypatch, change=None, **values):
+    from giraffe import workloads
+    from giraffe.models import RunConfig
+    from tests.virtual_clock import run_virtual
+
+    configured = RunConfig.model_validate({
+        "targets": [TARGET], "checks": ["tools"], "samples": 2, "max_output_tokens": 96,
+        "request_timeout_seconds": .5, "context_limit": 8192, "limits": {"min_samples": 2}, **values})
+
+    async def body():
+        run = runner._Run(configured, None, None)
+        await workloads.tools(run, configured.targets[0], ToolClient(change))
+        return next(check for check in runner._checks(run, configured.targets[0]) if check.id == "tools")
+    return run_virtual(monkeypatch, body())
+
+
+def test_tool_components_match_the_evaluation_model():
+    from giraffe import reason_codes as rc, workloads
+    from giraffe.models import ToolEvaluation
+    assert set(workloads.TOOL_COMPONENTS) == {
+        name for name, field in ToolEvaluation.model_fields.items() if name != "support"}
+    assert rc.VERDICT_REASONS["tool_fixture_failed"].values["failed_components"] == frozenset(
+        {*workloads.TOOL_COMPONENTS, "request_error", "conversation"})
+
+
+def test_tool_fixture_failed_names_the_failed_components(monkeypatch):
+    check = tool_check(monkeypatch, lambda spec: FAILED, limits=LENIENT)
+    assert check.status == "fail"
+    assert_reasons(check, "tool_fixture_failed", sentence="Required tool fixture failed; declared choice, text and calls",
+                   failed_components=["protocol", "request_error"],
+                   failed_cases=["weather/complete", "weather/stream"], conversation_reasons=[])
+
+
+def test_tool_task_failure_is_rewritten_by_the_shared_limits(monkeypatch):
+    def wrong_function(spec):
+        return {"tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "other", "arguments": "{}"}}]}
+    check = tool_check(monkeypatch, wrong_function)
+    assert_reasons(check, "workload_limits_violated",
+                   sentence="Workload task checks or request errors violated configured limits",
+                   violated=["task_check"], failed_tasks=2)
+
+
+def test_tool_evaluation_unverified_names_the_conversation_reason(monkeypatch):
+    check = tool_check(monkeypatch, lambda spec: {"finish_reason": "length"} if (
+        spec.workload.get("selection") == "conversation") else {}, limits=LENIENT,
+        tool_checks={"conversations": [CONVERSATION], "modes": ["complete"]})
+    assert_reasons(check, "tool_evaluation_unverified",
+                   sentence="Tool fixture evaluation could not establish correctness. See component outcomes.",
+                   conversation_reasons=["truncated"])
+
+
+def test_tool_coverage_incomplete_names_the_missing_cases(monkeypatch):
+    check = tool_check(monkeypatch, max_requests=1)
+    assert_reasons(check, "tool_coverage_incomplete",
+                   sentence="Tool fixture coverage unfinished. Legacy forced selection is separate diagnostic evidence.",
+                   missing_cases=["weather/stream"])
+
+
+def test_tool_timing_violations_under_client_delay(monkeypatch):
+    # Stub: client-delay windows that cover every violation (no real scheduler lag here). The later
+    # delay branch skips tools, so the attributing sentence and its code stand.
+    monkeypatch.setattr(timing, "run_quality", lambda *args, **kwargs: {
+        "status": "client_delayed", "affected_metrics": {"latency_ms": ["r1", "r2"]}})
+    check = tool_check(monkeypatch, limits={"min_samples": 2, "latency_ms": 5})
+    assert_reasons(check, "client_delayed",
+                   sentence="Client scheduling delay prevents attributing timing violations to the endpoint.",
+                   request_ids=["r1", "r2"])

@@ -143,6 +143,14 @@ SESSION_STOPS = frozenset({"not_started", "run_limit", "measurement_window_close
                            "history_over_context", "reasoning_budget_exhausted", "turn_failed",
                            "context_budget_reached", "interrupted"})
 CONSISTENCY_SCOPES = frozenset({"within_level", "cross_level"})
+TOOL_FAILED_COMPONENTS = frozenset({"choice", "arguments", "task", "protocol", "calls", "content",
+                                    "request_error", "conversation"})
+# tool_conversations session reasons (a record status for an excluded, non-failed outcome).
+TOOL_CONVERSATION_REASONS = frozenset({
+    "not_started", "budget_exhausted", "history_limit", "unverified", "repeated_satisfied_call", "truncated",
+    "protocol_or_api_failure", "not_dispatched", "validation_limit", "invalid_call", "unexpected_call",
+    "expected_calls", "reasoning_without_answer", "completed", "final_answer_mismatch", "failed", "timeout",
+    "cancelled"})
 
 VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Cross-cutting overlays after the ladder (runner._checks, runner._run_suite).
@@ -330,6 +338,13 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "workload_limits_violated": ReasonSpec(frozenset({FAIL, INCONCLUSIVE}), required={
         "violated": "list[str]", "cap_violations": "int", "failed_tasks": "int", "max_error_rate": "float"},
         optional={"error_rate": "float"}, values={"violated": frozenset({"output_cap", "task_check", "error_rate"})}),
+    # Tools: the fixture components (ToolEvaluation, in model order) and conversation reasons.
+    "tool_fixture_failed": ReasonSpec(frozenset({FAIL}), required={
+        "failed_components": "list[str]", "failed_cases": "list[str]", "conversation_reasons": "list[str]"},
+        values={"failed_components": TOOL_FAILED_COMPONENTS, "conversation_reasons": TOOL_CONVERSATION_REASONS}),
+    "tool_evaluation_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"conversation_reasons": "list[str]"},
+                                             values={"conversation_reasons": TOOL_CONVERSATION_REASONS}),
+    "tool_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing_cases": "list[str]"}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
