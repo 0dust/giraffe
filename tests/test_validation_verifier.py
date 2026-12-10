@@ -910,7 +910,7 @@ def test_compact_working_set_bound_fails_closed_without_partial_counts(tmp_path,
     assert report["verdicts"]["overall_experiment_result"] == "inconclusive"
 
 
-def _refused_connection_control(tmp_path, *, injection=True, error="request failed (ConnectError)"):
+def _refused_connection_control(tmp_path, *, injection=True, error="request failed (ConnectError)", exception_class="ConnectError"):
     manifest = known_case(tmp_path)
     manifest["scenario"].update(fault="connection_refused", healthy_capacity=False)
     planned = rows(tmp_path, "planned")
@@ -919,7 +919,8 @@ def _refused_connection_control(tmp_path, *, injection=True, error="request fail
     write_rows(tmp_path / "planned.jsonl", planned)
     values = rows(tmp_path, "results")
     for row in values:
-        row.update(status="failed", valid=False, content="", raw={"error": error},
+        row.update(status="failed", valid=False, content="", raw={"error": error, "error_code": "request_failed",
+                                                         "exception_class": exception_class},
                    planned_identity_provenance="independent_control_id")
     write_rows(tmp_path / "results.jsonl", values)
     write_rows(tmp_path / "receiver-events.jsonl", [])
@@ -947,7 +948,8 @@ def test_confirmed_connect_error_has_expected_absent_receipt_and_preserved_deliv
 @pytest.mark.parametrize("unsupported", ["no_injection", "http_error", "healthy"])
 def test_refusal_waiver_cannot_hide_a_real_or_unsupported_missing_receipt(tmp_path, unsupported):
     manifest = _refused_connection_control(tmp_path, injection=unsupported != "no_injection",
-                                            error="request failed (HTTPStatusError)" if unsupported == "http_error" else "request failed (ConnectError)")
+                                            error="request failed (HTTPStatusError)" if unsupported == "http_error" else "request failed (ConnectError)",
+                                            exception_class="HTTPStatusError" if unsupported == "http_error" else "ConnectError")
     if unsupported == "healthy":
         manifest["scenario"].pop("fault")
     report = verifier.verify_case(tmp_path, manifest, write=False)

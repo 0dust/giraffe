@@ -113,10 +113,11 @@ def _compact_row(row: dict[str, Any], source: str) -> dict[str, Any] | None:
             common.pop(name, None)
         common.update({name: row[name] for name in ("id", "response_id", "fixture_id",
                       "status", "outcome", "valid", "score", "prompt_tokens", "input_tokens", "completion_tokens",
-                      "output_tokens", "timing", "error", "error_type", "exception_type") if name in row})
+                      "output_tokens", "timing", "error", "error_type", "exception_type", "exception_class") if name in row})
         raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
-        common["raw"] = {name: raw[name] for name in ("id", "scenario", "output_tokens_source", "error", "error_type") if name in raw
-                         and (name not in {"error", "error_type"} or raw[name] is not None)}
+        common["raw"] = {name: raw[name] for name in ("id", "scenario", "output_tokens_source", "error", "error_type",
+                                                      "exception_class") if name in raw
+                         and (name not in {"error", "error_type", "exception_class"} or raw[name] is not None)}
         if "timing" in common:
             common["timing"] = {name: value for name, value in common["timing"].items() if value is not None}
         return common
@@ -701,10 +702,11 @@ def _reference_health(directory: Path, rows: list[dict[str, Any]]) -> tuple[str,
 
 
 def _connect_error(result: dict[str, Any]) -> bool:
-    error_type = result.get("error_type", result.get("exception_type", (result.get("raw") or {}).get("error_type")))
-    error = result.get("error", (result.get("raw") or {}).get("error"))
-    return (isinstance(error_type, str) and error_type.rsplit(".", 1)[-1] == "ConnectError"
-            or isinstance(error, str) and error.endswith("(ConnectError)"))
+    raw = result.get("raw") or {}
+    error_type = result.get("error_type", result.get("exception_type", raw.get("error_type")))
+    exception_class = result.get("exception_class", raw.get("exception_class"))
+    return any(isinstance(name, str) and name.rsplit(".", 1)[-1] == "ConnectError"
+               for name in (error_type, exception_class))
 
 
 def _refusal_injected(scenario: dict[str, Any], client) -> bool:

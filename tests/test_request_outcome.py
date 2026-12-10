@@ -20,7 +20,7 @@ def record(**updates):
 
 
 BUDGET = {"valid": False, "finish_reason": "length", "reasoning": "thinking",
-          "error": "reasoning exhausted the output budget before an answer"}
+          "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"}
 
 
 @pytest.mark.parametrize("updates,expected", [
@@ -31,8 +31,8 @@ BUDGET = {"valid": False, "finish_reason": "length", "reasoning": "thinking",
     ({"status": "cancelled"}, "cancelled"),
     ({"status": "timeout"}, "timeout"),
     (BUDGET, "budget_exhausted"),
-    ({**BUDGET, "status": "failed", "error": "response contained no useful answer output"}, "budget_exhausted"),
-    ({"status": "failed", "valid": False, "error": "request failed (ConnectError)"}, "failed"),
+    ({**BUDGET, "status": "failed", "error": "response contained no useful answer output", "error_code": "no_answer_output"}, "budget_exhausted"),
+    ({"status": "failed", "valid": False, "error": "request failed (ConnectError)", "error_code": "request_failed", "exception_class": "ConnectError"}, "failed"),
     ({"valid": False}, "invalid"),
     ({}, "ok"),
     ({"score": False}, "ok"),
@@ -137,7 +137,8 @@ async def test_live_request_reconstruction_preserves_budget_outcome_without_cont
 
     class Client:
         async def execute(self, spec, **kwargs):
-            return record(status=status, valid=False, finish_reason="length", error=error,
+            error_code = "reasoning_budget_exhausted" if status == "completed" else "no_answer_output"
+            return record(status=status, valid=False, finish_reason="length", error=error, error_code=error_code,
                           output="<think>private output reasoning</think>", reasoning="private reasoning")
 
     value = await run.request(target, Client(), RequestSpec(
@@ -172,7 +173,7 @@ def test_runner_counting_and_deliberate_live_failure_rules():
     assert stats["completed"] == 1
     assert stats["intentional_stop"] == stats["not_dispatched"] == 1
     assert not runner._serving_failure(record(status="timeout"), "load_concurrent")
-    assert not runner._serving_failure(record(status="failed", http_status=400, error="maximum context length"), "context")
+    assert not runner._serving_failure(record(status="failed", http_status=400, error="maximum context length", error_code="context_length_rejected"), "context")
     assert runner._request_failed(record(score=False))
     assert not runner._request_failed(record(score=False, scenario="deadline_probe"))
     assert not runner._request_failed(record(**BUDGET))
@@ -226,7 +227,8 @@ def test_override_timeout_is_intentional_only_when_applied_deadline_expires(monk
             async def execute(self, spec, **kwargs):
                 if not early_timeout:
                     await asyncio.sleep(10)
-                return record(status="timeout", valid=False, error="request timeout (ReadTimeout)")
+                return record(status="timeout", valid=False, error="request timeout (ReadTimeout)",
+                              error_code="transport_timeout", exception_class="ReadTimeout")
 
         seconds = .01 if override.startswith("short") else 2
         arguments = ({"timeout_override": seconds} if override.endswith("timeout")
@@ -326,7 +328,7 @@ def test_designed_deadline_probe_at_or_above_request_timeout_stays_intentional(m
 
 @pytest.mark.parametrize("values,count", [
     ([], 0),
-    ([record(status="failed", error="request failed (ConnectError)")], 0),
+    ([record(status="failed", error="request failed (ConnectError)", error_code="request_failed", exception_class="ConnectError")], 0),
     ([record(not_dispatched=True, intentional=True)], 1),
     ([record(not_dispatched=True), record(), record(not_dispatched=True)], 2),
 ])
@@ -498,7 +500,7 @@ def test_only_local_preparation_failure_is_not_dispatched(monkeypatch, exit_poin
 OUTCOME_ROWS = {
     "ok": {},
     "invalid": {"valid": False},
-    "failed": {"status": "failed", "valid": False, "error": "request failed (ConnectError)"},
+    "failed": {"status": "failed", "valid": False, "error": "request failed (ConnectError)", "error_code": "request_failed", "exception_class": "ConnectError"},
     "timeout": {"status": "timeout", "valid": False},
     "cancelled": {"status": "cancelled", "valid": False},
     "intentional_stop": {"status": "cancelled", "valid": False, "intentional": True},
@@ -571,7 +573,7 @@ def test_serving_without_evaluated_requests_is_inconclusive(updates):
 # count, and no `reasoning_stripped` key; the completed diagnostic is the evidence.
 MAIN_NONE_BUDGET = {"status": "completed", "valid": False, "finish_reason": "length", "output": "",
                     "reasoning": "", "reasoning_tokens": None, "score": None,
-                    "error": "reasoning exhausted the output budget before an answer"}
+                    "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"}
 
 
 def _main_saved(updates):
@@ -615,3 +617,44 @@ def test_main_saved_retention_all_vs_none_baselines_are_not_comparable():
     assert compared.baseline["comparability"] == "not_comparable"
     assert not any(row["status"] == "fail" for row in compared.baseline["targets"][0]["comparisons"])
     assert compared.overall != "fail"
+
+
+@pytest.mark.parametrize("updates", [
+    {"status": "completed", "valid": False, "finish_reason": "length", "output": "", "reasoning": "thinking",
+     "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"},
+    {"status": "failed", "valid": False, "finish_reason": "length", "output": "", "reasoning": "thinking",
+     "error": "response contained no useful answer output", "error_code": "no_answer_output"},
+    {"status": "cancelled", "valid": False, "intentional": False, "output": "", "http_status": None,
+     "error": "intentional cancellation", "error_code": "intentional_cancellation"},
+    {"status": "failed", "valid": False, "output": "", "http_status": None, "answer_chunks": 0,
+     "error": "request failed (ConnectError)", "error_code": "request_failed", "exception_class": "ConnectError"},
+], ids=lambda updates: updates["error_code"])
+def test_editing_the_saved_error_sentence_changes_no_count(updates):
+    from giraffe.client import no_response_failure
+    from giraffe.reporting import connection_summary
+    from tests.test_reporting import make_report
+
+    report = make_report(count=4)
+    report.requests[0] = report.requests[0].model_copy(update=updates)
+    report.requests[1] = report.requests[1].model_copy(update=updates)
+    saved = json.loads(RunReport.model_validate_json(report.model_dump_json()).model_dump_json())
+    assert saved["requests"][0]["error_code"] == updates["error_code"]
+    edited = json.loads(json.dumps(saved))
+    for row in edited["requests"]:
+        if row.get("error") is not None:
+            row["error"] = "edited"
+
+    def facts(value):
+        loaded = RunReport.model_validate(value)
+        requests = loaded.requests
+        return ([request_outcome(item) for item in requests], count_outcomes(requests), loaded.performance,
+                [runner._request_failed(item) for item in requests],
+                [runner._serving_failure(item, item.scenario) for item in requests],
+                [no_response_failure(item) for item in requests],
+                connection_summary(requests[:2], "http://service"))
+
+    before, after = facts(saved), facts(edited)
+    assert RunReport.model_validate(edited).requests[0].error == "edited"
+    assert after == before
+    if updates["error_code"] == "reasoning_budget_exhausted":
+        assert before[0][:2] == ["budget_exhausted"] * 2 and before[1]["budget_exhausted"] == 2
