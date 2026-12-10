@@ -533,6 +533,12 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "not_selected", "unfinished", "no_applicable_requests_completed", "reasoning_budget_exhausted",
         "rate_limited", "error_rate_exceeded", "restart_command_missing", "restart_hook_failed",
         "restart_not_ready", "auth_or_transport_failed", "no_valid_access_response", "no_evaluated_requests",
+        "timing_limit_exceeded", "client_delayed", "missing_acceptance_limit", "too_few_samples", "missing_timing",
+        "unseparated_reasoning_tokens", "too_few_streamed_samples", "requests_failed", "missing_judgments",
+        "cancelled", "correctness_below_limit", "missing_concurrent_answers", "context_preparation_unavailable",
+        "context_rejected_below_limit", "near_limit_recall_missed", "context_rejection_unverified",
+        "scoring_disabled", "context_output_reservation", "reduced_position_coverage", "near_limit_unverified",
+        "pack_coverage_incomplete",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
@@ -542,7 +548,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["baseline_nothing_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"]}
     assert rc.VERDICT_REASON_MAPS == {}
-    assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving"})
+    assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
+                                            "correctness", "json"})
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES

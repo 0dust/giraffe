@@ -133,6 +133,8 @@ BLOCKERS = frozenset({"open_file_limit", "tokenizer_unavailable", "preflight_fai
 UNMAPPED_CAUSE = "unmapped_cause"
 # The ``phase`` of a recovery or scale-down window cause.
 WINDOW_PHASES = frozenset({"recovery", "continuity", "drain_window", "post_removal"})
+# Configured timing measurements a check can lack (runner._missing_timing).
+TIMING_METRICS = frozenset({"first_output_ms", "stream_gap_ms", "generation_tokens_per_second", "latency_ms"})
 
 VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Cross-cutting overlays after the ladder (runner._checks, runner._run_suite).
@@ -198,6 +200,55 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         values={"failed": frozenset({"auth_denied", "transport_failed"})}),
     "no_valid_access_response": ReasonSpec(frozenset({INCONCLUSIVE})),
     "no_evaluated_requests": ReasonSpec(frozenset({INCONCLUSIVE})),
+    # Timing: first_output, generation (and recovery).
+    "timing_limit_exceeded": ReasonSpec(frozenset({FAIL, INCONCLUSIVE}), optional={
+        "violations": "int", "qualified": "bool", "phase": "str"}, values={"phase": WINDOW_PHASES}),
+    "client_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"request_ids": "list[str]", "phase": "str"},
+                                 values={"phase": WINDOW_PHASES}),
+    "missing_acceptance_limit": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "too_few_samples": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "completed": "int", "required": "int", "mode": "str", "phase": "str", "stopped": "bool"},
+        values={"mode": frozenset({"fixed", "live"}), "phase": WINDOW_PHASES}),
+    "missing_timing": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"missing_metrics": "list[str]", "phase": "str"},
+                                 values={"missing_metrics": TIMING_METRICS, "phase": WINDOW_PHASES}),
+    "unseparated_reasoning_tokens": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing_metrics": "list[str]"},
+                                               values={"missing_metrics": TIMING_METRICS}),
+    "too_few_streamed_samples": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "measure": "str", "samples": "int", "min_samples": "int"},
+        values={"measure": frozenset({"generation_rate", "stream_gaps"})}),
+    # Answers: context, correctness, json (incl. request-pack overrides), cancellation, recovery.
+    "requests_failed": ReasonSpec(frozenset({FAIL}), required={"phase": "str"}, optional={
+        "failed": "int", "measured": "int", "strict": "bool"}, values={"phase": frozenset({
+            "context", "output_limit", "baseline", "recovery", "answers", "continuity", "drain_window", "post_removal"})}),
+    "missing_judgments": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "scored": "int", "unscored": "int", "attempted": "int", "completed": "int", "phase": "str"},
+        values={"phase": WINDOW_PHASES}),
+    "cancelled": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"cancelled": "int", "phase": "str"},
+                            values={"phase": WINDOW_PHASES}),
+    "correctness_below_limit": ReasonSpec(frozenset({FAIL}), optional={
+        "correct": "int", "scored": "int", "min_correctness": "float", "phase": "str", "attribution": "str",
+        "answer_kind": "str", "failed_cases": "list[str]"}, values={
+        "phase": frozenset({"pack_serial", "pack_repeat", "after_cancellation", "recovery"}),
+        "attribution": frozenset({"unchecked", "not_load", "open", "overlapped", "queued", "unknown"}),
+        "answer_kind": frozenset({"model", "condition", "baseline", "uncertain", "uncontrolled", "mixed", "mechanism"})}),
+    "missing_concurrent_answers": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stream": "bool"}, optional={
+        "configured_concurrency": "int", "evidenced_overlap": "int", "repeat_label": "str"}),
+    "context_preparation_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"calibration_code": "str"},
+                                                  values={"calibration_code": frozenset({
+                                                      "context_window_exceeded", "tokenizer_unavailable",
+                                                      "input_sizing_unavailable"})}),
+    "context_rejected_below_limit": ReasonSpec(frozenset({FAIL}), required={"rejected_tokens": "int", "context_limit": "int"}),
+    "near_limit_recall_missed": ReasonSpec(frozenset({FAIL}), required={"positions": "list[str]"}),
+    "context_rejection_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"rejected": "int"}),
+    "scoring_disabled": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "context_output_reservation": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "max_output_tokens": "int", "available_input_tokens": "int", "required_input_tokens": "int"}),
+    "reduced_position_coverage": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "near_limit_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"context_limit": "int"}, optional={
+        "positions": "list[str]", "observed_max_input_tokens": "int"}),
+    "pack_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"phase": "str"},
+                                           optional={"repeat_label": "str"},
+                                           values={"phase": frozenset({"serial", "repeat"})}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -205,7 +256,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
 VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {}
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
-LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving"})
+LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
+                                             "correctness", "json"})
 
 _logger = logging.getLogger(__name__)
 

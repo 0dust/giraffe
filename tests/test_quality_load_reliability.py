@@ -6,6 +6,7 @@ from pydantic import ValidationError
 
 from giraffe import runner
 from tests.test_runner import FakeClient, check, config, pack_config
+from tests.reasons import assert_reasons
 
 
 @pytest.fixture
@@ -108,6 +109,8 @@ async def test_configured_concurrency_without_observed_overlap_is_inconclusive(c
     if explicit:
         assert result.status == "inconclusive"
         assert "not exercised concurrently" in result.summary
+        assert_reasons(result, "missing_concurrent_answers", sentence="Known-answer checks were not exercised concurrently",
+                       configured_concurrency=2, evidenced_overlap=result.metrics["evidenced_overlap"])
     else:
         assert result.status == "pass"
         # The concurrency limitation is a separate caveat, never part of the pass sentence.
@@ -225,5 +228,6 @@ def test_pack_load_with_scored_answers_and_no_overlap_explains_missing_overlap(c
     result = check(report, "correctness")
     assert result.status == "inconclusive"
     assert "lack evidence of overlapping responses" in result.summary
+    assert_reasons(result, "missing_concurrent_answers", sentence="some scored cases lack evidence of overlapping responses.")
     assert "enable parallel serving" in result.summary
     assert "requests/second" in result.summary

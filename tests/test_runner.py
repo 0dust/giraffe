@@ -10,6 +10,7 @@ import pytest
 
 from giraffe import clock, runner, states
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
+from tests.reasons import assert_reasons
 from tests.virtual_clock import run_virtual
 
 
@@ -2182,6 +2183,8 @@ def test_quiet_wrong_answer_does_not_filter_pack_or_stop_load(client, monkeypatc
         monkeypatch.setattr(client, "execute", quiet_wrong)
         report = await runner.run_suite(_pack_config(stop_after_errors=1))
         assert check(report, "correctness").status == "fail"
+        assert_reasons(check(report, "correctness"), "correctness_below_limit", phase="pack_serial",
+                       sentence="One request at a time: request-pack answers failed.")
         assert load_group(report)["correct"] == load_group(report)["scored"] == 4
         assert check(report, "correctness").metrics["request_pack"]["control_status"] == "fail"
         assert report.abort_reason is None
@@ -2247,6 +2250,7 @@ def test_unscored_pack_explains_disabled_scoring_without_claiming_unfinished_inf
         assert len(report.requests) == 4 and all(record.valid for record in report.requests)
         assert result.status == "inconclusive" and result.metrics["reason_code"] == "scoring_disabled"
         assert "scoring disabled" in result.summary and "configure an answer scorer" in result.summary
+        assert_reasons(result, "scoring_disabled", sentence="Some request-pack cases have scoring disabled")
         assert "did not complete" not in result.summary and "raise max_requests" not in result.summary
 
     run_virtual(monkeypatch, scenario())
