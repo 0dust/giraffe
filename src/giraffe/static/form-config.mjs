@@ -570,9 +570,9 @@ export function parseToolFixtures(raw, limits={}) {
 // profile or filtering a check must not materialize defaults or erase JSON data.
 export function configureProfiles(source, values, defaults, {allowInvalid=false, limits={}}={}) {
   const config = structuredClone(source);
-  const arrayFields = new Set(['modes', 'shapes', 'levels']);
+  const arrayFields = new Set(['modes', 'shapes', 'levels', 'input_tokens']);
   const textFields = new Set(['mode', 'equality']);
-  for (const key of ['prefix', 'sessions', 'consistency', 'tools']) {
+  for (const key of ['prefix', 'prefill', 'sessions', 'consistency', 'tools']) {
     const edits = JSON.parse(values.get(`profile_edits_${key}`) || '[]');
     if (!edits.length) continue;
     if (key === 'tools') {
@@ -612,6 +612,7 @@ export function configureProfiles(source, values, defaults, {allowInvalid=false,
       } else if (arrayFields.has(name)) {
         profile[name] = String(raw || '').split(',').map(value => value.trim()).filter(Boolean);
         if (name === 'levels') profile[name] = profile[name].map(value => numeric(value, 'Concurrency levels', allowInvalid));
+        if (name === 'input_tokens') profile[name] = profile[name].map(value => numeric(value, 'Prompt lengths', allowInvalid));
       } else if (name === 'turns' || name === 'saved_answers') {
         profile[name] = String(raw || '').split('\n');
       } else if (name === 'strict') profile[name] = raw === 'true';

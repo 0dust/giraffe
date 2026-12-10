@@ -293,9 +293,11 @@ def _condition(rows, condition, planned, entry):
         "excluded": dict(excluded), "reason": None, "notes": [],
         "request_ids": [r.id for r in planned_rows],
     }
+    counts = "; ".join(f"{EXCLUSION_TEXT[code]} in {count} of {planned}" for code, count in excluded.items())
     if not qualified:
-        value["reason"] = (entry["reason"] if entry["exclusion"] and not planned_rows else
-                           "; ".join(f"{EXCLUSION_TEXT[code]} in {count} of {planned}" for code, count in excluded.items()))
+        value["reason"] = entry["reason"] if entry["exclusion"] and not planned_rows else counts
+    elif counts:
+        value["notes"].append(f"Excluded: {counts}.")
     if (median := value["input_tokens_median"]) is not None:
         requested = entry["requested_input_tokens"]
         if abs(median - requested) > requested * INPUT_TOKEN_TOLERANCE:
