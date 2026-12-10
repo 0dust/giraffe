@@ -2361,11 +2361,8 @@ class GatewayResponseEvidence(PersistedModel):
 
 
 class PrefillEvidence(PersistedModel):
-    """One response's engine-reported prompt processing, as reported; Giraffe derives nothing here.
-
-    llama.cpp ``timings``: prompt_n (newly processed), cache_n (reused from cache),
-    prompt_ms and prompt_per_second. Invalid fields are None, never coerced.
-    """
+    # One response's engine-reported prompt processing, as reported (llama.cpp timings: prompt_n newly
+    # processed, cache_n reused from cache, prompt_ms, prompt_per_second). Invalid fields are None, never coerced.
     source: Literal["llamacpp.timings"] = "llamacpp.timings"
     scope: Literal["per_request"] = "per_request"
     processed_tokens: int | None = Field(default=None, ge=0)

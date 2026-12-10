@@ -164,11 +164,11 @@ def test_workload_defaults_and_explicit_selection_preserve_disabled_configuratio
     assert not draft.tool_calling
     assert set(CHECK_NAMES) - set(CORE_CHECKS) == {
         "gateway_attribution", "gateway_policy", "gateway_access",
-        "prefix", "sessions", "consistency", "tools", "multi_user"}
+        "prefix", "prefill", "sessions", "consistency", "tools", "multi_user"}
 
 
 @pytest.mark.parametrize("check_id,field", [
-    ("load", "load_test"), ("prefix", "prefix"), ("sessions", "sessions"), ("consistency", "consistency"),
+    ("load", "load_test"), ("prefix", "prefix"), ("prefill", "prefill"), ("sessions", "sessions"), ("consistency", "consistency"),
     ("tools", "tool_calling"), ("multi_user", "multi_user"),
 ])
 def test_selected_extended_workloads_get_safe_defaults(check_id, field):

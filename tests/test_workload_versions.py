@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from giraffe import concurrent_load, load_test, logprob_workload, multi_user, runner, workloads
+from giraffe import concurrent_load, load_test, logprob_workload, multi_user, prefill, runner, workloads
 from giraffe.deployment import fixture_hash
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import SHAPES, LoadTestSettings, MultiUser, RunConfig, ScaleDownConfig
@@ -18,6 +18,7 @@ from giraffe.workload_versions import WORKLOAD_VERSIONS
 NONCE = "0" * 32
 PINNED = {
     "prefix": (1, "721d473c4755c1ffd6c23b4fd4606805923e034c79b5452f6108b1a6072d025a"),
+    "prefill": (1, "8f31e84cbc2770941e0c78b64df1b4ed40a9ba23b675193f89b444b402d6eae8"),
     "consistency": (1, "e370b46d376d786cb54035d025c6400a8c701f66431d352ba5f1602c98e0856f"),
     "tools": (1, "a6cea9e42a2277e0ed896442835f247ffe991b0c0e73cf5c2bdc59cf0ff7001d"),
     "fixed_sessions": (1, "84e2056aa1e6fb8068c2848480478dfdc4e39f41e1e66512d2d37a4a02815b1d"),
@@ -48,6 +49,11 @@ def _requests(specs):
 def _prefix():
     config = runner._check_config(_config(checks=["prefix"]), "prefix")
     return _requests(list(workloads.prefix_requests(config, nonce=lambda: NONCE)))
+
+
+def _prefill():
+    config = runner._check_config(_config(checks=["prefill"], prefill={"input_tokens": [1024, 4096]}), "prefill")
+    return _requests(prefill.prefill_requests(config, {1024: 3800, 4096: 16000}, nonce=lambda: NONCE))
 
 
 def _consistency():
@@ -188,7 +194,7 @@ def _logprob():
                      for request in logprob_workload.logprob_requests(config, templates, shape, level, phase, repeat))
 
 
-BUILDERS = {"prefix": _prefix, "consistency": _consistency, "tools": _tools,
+BUILDERS = {"prefix": _prefix, "prefill": _prefill, "consistency": _consistency, "tools": _tools,
             "fixed_sessions": _fixed_sessions, "session_plan": _session_plan, "multi_user": _multi_user,
             "scale_down": _scale_down, "load_test": _load_test, "logprob": _logprob}
 
@@ -243,6 +249,7 @@ def test_module_comments_do_not_affect_workload_fingerprint(monkeypatch):
 @pytest.mark.parametrize(("checks", "settings", "names"), [
     (["serving"], {}, set()),
     (["load"], {}, {"load_test"}),
+    (["prefill"], {}, {"prefill"}),
     (["multi_user"], {}, {"multi_user"}),
     (["sessions"], {}, {"fixed_sessions"}),
     (["sessions"], {"sessions": {"sampling": {}}}, {"fixed_sessions", "session_plan"}),

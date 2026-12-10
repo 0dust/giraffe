@@ -105,7 +105,7 @@ console.log(JSON.stringify(Object.fromEntries(bootstrap.checks.map(check=>[
 """)
     expected = {
         "access", "serving", "first_output", "generation", "load", "context",
-        "correctness", "json", "cancellation", "recovery", "prefix", "sessions",
+        "correctness", "json", "cancellation", "recovery", "prefix", "prefill", "sessions",
         "gateway_access", "consistency", "tools",
     }
     found = set()
