@@ -533,6 +533,58 @@ rate uses total output usage divided by total request time and remains separate.
 Older request records without boundary counts cannot establish the corrected
 generation pace, while their saved timing and total usage remain readable.
 
+## Prompt processing speed
+
+Select `prefill` to see how fast the engine reads prompts of each length. It is an
+optional observation and never changes the run verdict. See
+[examples/prefill.yaml](https://github.com/0dust/giraffe/blob/main/examples/prefill.yaml).
+
+```yaml
+checks: [prefill]
+prefill:
+  input_tokens: [2048, 8192]  # 1-8 increasing lengths, 1,024-262,144 tokens each
+  cold_repeats: 5             # prompts with a fresh opening line per length
+  max_tokens: 8               # output cap per request
+```
+
+For each length Giraffe sizes the prompt with the selected tokenizer, sends
+`cold_repeats` prompts that differ only in their first line, then one exact repeat
+of the last, one request at a time. The default sends 12 requests. A length whose
+prompt plus output cap exceeds the known context window is not sent. A context-length
+rejection stops that length and the longer ones; it is not counted as a serving error.
+
+The rate is the engine's own `timings.prompt_n / (timings.prompt_ms / 1000)` from
+llama.cpp responses. Giraffe never derives it from time to first answer, which is
+reported beside it. Each response is classified once when it arrives, under the
+definition `prefill-v1`:
+
+| Condition | Requirement |
+| --- | --- |
+| Cold sample | A unique prompt, HTTP 200, all four timing fields, a reported rate within 1% of `prompt_n / prompt_ms`, `usage.prompt_tokens` equal to `prompt_n + cache_n`, and at most 10% of the prompt cached. |
+| Cache-hit sample | The exact repeat, the same timing checks, and at least 50% of the prompt cached. |
+
+Every other response is excluded with a reason, listed in
+[states.md](states.md#prompt-processing-speed). The check passes when every length
+has at least one cold sample, and is otherwise inconclusive. Cache-hit rows show new
+and cached tokens; their rate is not a prefill speed and is only in the row's details.
+If unique prompts report more than 10% cached tokens, check whether llama-server
+runs with `--cache-reuse`, which can reuse matching chunks after a changed first line.
+
+When llama.cpp `/metrics` is available, a server-wide row per length shows the change
+in `llamacpp:prompt_tokens_total` over `llamacpp:prompt_seconds_total` across the cold
+requests. It includes any other traffic on the server. An MTPLX server shows its latest
+completed request's prefill rate. Both rows are shown separately and never compared.
+
+Other engines report Unavailable. Ollama and vLLM support is not available yet.
+
+Against a baseline, each length compares the cold rate (higher is better), cold time
+to first answer and the error rate across all unique prompts. A changed definition,
+source, scope or cold-sample availability, or different engine-reported input tokens,
+makes the row inconclusive. Cache-hit, server-wide and latest-request rows are never
+compared. Adding or changing the `prefill` block changes the run settings, so record a
+new baseline first. To compare a server flag such as llama-server `--batch-size` or
+`--ubatch-size`, keep the Giraffe configuration identical and change only the server.
+
 ## Workload settings and evidence
 
 | Setting | Behavior | Evidence and limitations |
@@ -548,7 +600,7 @@ generation pace, while their saved timing and total usage remain readable.
 
 Conversation fixtures, modes, generation options, schedules and seeds contribute
 to the workload fixture hash in the manifest, together with explicit versions in
-`src/giraffe/workload_versions.py`. The keys are `prefix`, `consistency`, `tools`,
+`src/giraffe/workload_versions.py`. The keys are `prefix`, `prefill`, `consistency`, `tools`,
 `fixed_sessions`, `session_plan`, `multi_user`, `gateway_access`, `gateway_policy`,
 `scale_down`, `load_test`, `logprob` and `tool_conversations`. Bump the relevant
 version when server-visible requests or schedules change; source formatting does
