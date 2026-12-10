@@ -302,6 +302,13 @@ def test_changed_classification_definition_makes_rate_rows_inconclusive(monkeypa
     rate = next(row for row in target["comparisons"] if row["metric"] == "prefill_tokens_per_second")
     assert rate["status"] == "inconclusive"
     assert "measurement_definition_changed" in {warning["code"] for warning in rate["warnings"]}
+    # Without a comparable rate, that length's errors and first answers do not count either.
+    others = [row for row in target["comparisons"] if row["check"] == "prefill" and row["metric"] != "prefill_tokens_per_second"
+              and row["scenario"] == rate["scenario"]]
+    assert {row["metric"] for row in others} == {"error_rate", "first_output_ms"}
+    assert all(row["status"] == "inconclusive" and "prefill_rate_not_comparable" in {w["code"] for w in row["warnings"]}
+               for row in others)
+    assert result.baseline["status"] != "pass"
 
 
 def terminal_lines(report):

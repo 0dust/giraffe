@@ -1847,9 +1847,7 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
             row = _compare_metric(metric, current, old, minimum, threshold, rate_threshold=rate_threshold)
             warnings = []
             initial_uncertainty = row["reason"] if row["status"] == "inconclusive" else None
-            if metric == "prefill_tokens_per_second":
-                rate_status = row["status"]
-            elif rate_status not in {"pass", "fail"}:
+            if metric != "prefill_tokens_per_second" and rate_status not in {"pass", "fail"}:
                 # Errors and first answers alone do not establish a prompt processing comparison.
                 warnings.append({"code": "prefill_rate_not_comparable",
                                  "message": "No comparable prefill rate at this length; this row does not count toward the comparison."})
@@ -1868,6 +1866,8 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 if initial_uncertainty:
                     warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
                 row["reason"] = " ".join(warning["message"] for warning in warnings)
+            if metric == "prefill_tokens_per_second":
+                rate_status = row["status"]  # final status, after definition and input-work warnings
             row.update(check="prefill", scenario=scenario, scenario_label=label, warnings=warnings,
                        evidence_ids=[record.id for record in (cohorts[0] if metric == "error_rate" else cold[0])])
             rows.append(row)
