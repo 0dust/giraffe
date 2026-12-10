@@ -2606,7 +2606,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 gpu_max_temperature_c=limits.gpu_max_temperature_c)
             window = observations.get("gpu_observation_window")
             metrics["observation_window"] = window
-            if window and not window["complete"] and status != "fail":
+            if window and not window["complete"] and status != "fail" and metrics["devices"]:
                 status, summary = "inconclusive", ("GPU end scrape did not return fresh device samples; the observation window is incomplete."
                     if window.get("end_scrape_fresh") is False else "GPU observation window shorter than exporter refresh.")
         elif not records and check_id == "context" and observations.get("context_calibration", {}).get("status") == "unavailable":

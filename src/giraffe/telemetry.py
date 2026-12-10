@@ -315,6 +315,8 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
                                          "cannot tell whether they continued; " + qualifier)
     if truncated:
         return metrics, "inconclusive", "GPU telemetry was truncated; retained devices cannot establish complete coverage; " + qualifier
+    if not rows and not any(snap.get("status") in states.TELEMETRY_USABLE_STATUSES for snap in snapshots):
+        return metrics, "inconclusive", "No GPU telemetry scrape succeeded; " + qualifier
     if not rows:
         return metrics, "inconclusive", ("No dcgm-exporter GPU series found (" + ", ".join(
             name for name, entry in GPU.items() if entry[0] in GPU_REQUIRED_FAMILIES) +

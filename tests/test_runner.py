@@ -1691,6 +1691,27 @@ async def test_metrics_never_inherits_inference_credentials(monkeypatch, same_or
     assert check(report, "gpu").status == "inconclusive"  # Three missing required families.
 
 
+def test_pre_4_9_exporter_names_reach_the_gpu_summary(monkeypatch):
+    async def scenario():
+        import httpx
+
+        actual_client = httpx.AsyncClient
+        text = "\n".join(f'{name}{{gpu="0",UUID="GPU-0"}} {value}' for name, value in (
+            ("DCGM_FI_DEV_FB_USED", 100), ("DCGM_FI_DEV_GPU_UTIL", 30), ("DCGM_FI_DEV_GPU_TEMP", 45),
+            ("DCGM_FI_DEV_CLOCK_THROTTLE_REASONS", 0), ("DCGM_FI_DEV_XID_ERRORS", 0)))
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+            **kwargs, transport=httpx.MockTransport(lambda req: httpx.Response(200, text=text))))
+        target = Target(name="service", model="local", url="http://localhost:1234",
+                        metrics_url="http://localhost:1234/metrics")
+        report = await runner.run_suite(config(targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=0))
+        result = check(report, "gpu")
+        assert result.status == "inconclusive"
+        assert [s["status"] for s in result.metrics["snapshots"]] and not result.metrics["devices"], result.summary
+        assert "4.9.0" in result.summary and "DCGM_FI_DEV_FB_USED_BYTES" in result.summary
+
+    run_virtual(monkeypatch, scenario(), exporter=True)
+
+
 def test_stale_gpu_samples_are_unavailable(monkeypatch):
     async def scenario():
         import httpx

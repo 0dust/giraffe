@@ -132,6 +132,17 @@ def test_gpu_pre_4_9_exporter_names_give_no_samples_and_name_the_minimum():
     assert "DCGM_FI_DEV_FB_USED_BYTES" in summary and "4.9.0 or newer" in summary
 
 
+@pytest.mark.parametrize("snaps", [[], [{"status": "connection_failure", "samples": [], "elapsed_seconds": 0}]])
+def test_gpu_no_successful_scrape_does_not_blame_exporter_names(snaps):
+    metrics, status, summary = telemetry.assess_gpu(snaps, 60)
+    assert status == "inconclusive" and summary.startswith("No GPU telemetry scrape succeeded; ")
+
+
+def test_gpu_successful_scrape_without_gpu_series_names_the_minimum():
+    snap = {"status": "absent_families", "samples": [], "elapsed_seconds": 0}
+    assert "4.9.0 or newer" in telemetry.assess_gpu([snap], 60)[2]
+
+
 def test_gpu_frozen_new_xid_fails():
     before = snapshot({"0": [80000, 0, 99, 0, 0]})
     metrics, status, summary = telemetry.assess_gpu([before, snapshot({"0": [80000, 0, 99, 0, 79]})], 60)
@@ -260,6 +271,31 @@ def test_gpu_zero_clock_series_within_window_is_covered():
     metrics, status, summary = clock_run(0, 0, gap=60, window=60000)
     assert status == "pass" and metrics["clock_events_covered"] is True
     assert "the exporter reported no new XID, repeated adverse clock events" in summary
+
+
+def test_gpu_clock_late_window_starts_at_first_fresh_scrape():
+    now = time.time() * 1000
+    stale = snapshot({"0": [100, 30, 45, 0, 0]}, timestamp=now - 600000)
+    fresh = [snapshot({"0": [100, 30, 45, (3, "hw_slowdown"), 0]}, timestamp=now, elapsed=t, window=60000)
+             for t in (30, 60)]
+    metrics, status, _ = telemetry.assess_gpu([stale, *fresh], 60)
+    assert status == "inconclusive" and not metrics["alerts"]
+
+
+def test_gpu_truncated_clock_snapshot_is_unknown():
+    snaps = [snapshot({"0": [100, 30, 45, value, 0]}, timestamp=time.time() * 1000, elapsed=i)
+             for i, value in enumerate([0, (3, "hw_slowdown")])]
+    snaps[1]["truncated_families"] = ["memory"]
+    metrics, status, _ = telemetry.assess_gpu(snaps, 600)
+    assert not metrics["alerts"] and status == "inconclusive"
+
+
+def test_gpu_clock_coverage_spans_only_the_devices_scrapes():
+    now = time.time() * 1000
+    snaps = [snapshot({"0": [100, 30, 45, 0, 0]}, timestamp=now),
+             snapshot({"0": [100, 30, 45, 0, 0], "1": [100, 30, 45, 0, 0]}, timestamp=now, elapsed=1)]
+    metrics, status, _ = telemetry.assess_gpu(snaps, 600)
+    assert metrics["clock_events_covered"] is True
 
 
 def test_gpu_stale_timestamps_cannot_be_revived_by_value_changes():
