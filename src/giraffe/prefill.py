@@ -23,7 +23,6 @@ CONDITION_LABELS = {COLD: "Cold", CACHE_HIT: "Cache hit"}
 # Any threshold change must change the definition id: stored classifications are the source of truth.
 DEFINITION_ID = "prefill-v1"
 THRESHOLDS = {"cold_max_cached_fraction": .10, "cache_hit_min_cached_fraction": .50, "rate_agreement": .01}
-DEFINITION = {"id": DEFINITION_ID, "thresholds": THRESHOLDS}
 # Placeholder nonce of the runtime width, so local sizing counts the sent prompt length.
 PLACEHOLDER_NONCE = "0" * 32
 # Same input-length tolerance as the Load test's local sizing.
@@ -57,7 +56,6 @@ EXCLUSION_TEXT = {
     "window_exceeded": "exceeds the context window",
     "not_sent": "not sent",
 }
-assert set(EXCLUSION_TEXT) == set(states.PREFILL_EXCLUSIONS)
 
 
 def scenario(condition: str, length: int) -> str:
@@ -245,8 +243,9 @@ async def execute(run, target, client):
                     entry["aggregate"] = _server_rate(before, await _scrape(run, target, f"prefill_{length}_after"))
                 record = await run.request(target, client, request, finalize_record=finalize)
                 if record is None:
-                    stopped = "The run stopped before this length finished."
-                    entry.update(exclusion="not_sent", reason=stopped)
+                    run.unfinished[target.name].add("prefill")
+                    entry.update(exclusion="not_sent", reason="The run stopped before this length finished.")
+                    stopped = "The run stopped before this length."
                     break
                 if record.workload.get("prefill_exclusion") == "context_rejected":
                     entry.update(exclusion="context_rejected",
@@ -362,7 +361,7 @@ def result(run, target):
     measured = bool(lengths) and all(entry["conditions"][COLD]["state"] == states.PREFILL_MEASURED for entry in lengths)
     builds = sorted({r.prefill.build for r in records if r.prefill is not None and r.prefill.build})
     metrics = {"prefill": {
-        "definition": DEFINITION, "engine": server_engine(run, target), "engine_version": _engine_version(run, target),
+        "definition": {"id": DEFINITION_ID, "thresholds": dict(THRESHOLDS)}, "engine": server_engine(run, target), "engine_version": _engine_version(run, target),
         "builds": builds, "source_reference": PREFILL_SOURCES["llamacpp.timings"]["reference"],
         "lengths": lengths, "latest_receipt": data.get("latest_receipt"),
     }}

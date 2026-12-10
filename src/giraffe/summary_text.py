@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import states
 from .conditions import condition_display_name, condition_for
-from .display_format import elapsed, memory_size
+from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
@@ -287,8 +287,6 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
 
 def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
     """Same rows as ``renderPrefillResults`` in static/run-view.mjs; its tooltips become indented lines."""
-    def number(value, digits=0):
-        return "unknown" if value is None else f"{value:,.{digits}f}"
 
     sources = {"llamacpp.timings": "llama.cpp response timings", "llamacpp.metrics": "llama.cpp /metrics",
                "mtplx.latest": "MTPLX latest request on the server"}
@@ -305,7 +303,7 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
                 lines.append((0, f"{scope}: {rate}{row['n']} of {row['planned']} samples · input "
                                  f"{number(row['input_tokens_median'])} tokens (new {number(row['processed_tokens_median'])}"
                                  f" / cached {number(row['cached_tokens_median'])}) · first answer "
-                                 f"{number(row['first_output_median_ms'])} ms · {sources[row['source']]}"))
+                                 f"{number(row['first_output_median_ms'], 1)} ms · {sources[row['source']]}"))
                 if condition == "cache_hit":
                     lines.append((1, f"Engine rate on the repeat: {number(row['median_tokens_per_second'])} tok/s; "
                                      f"prompt time {number(row['prompt_ms_median'], 1)} ms."))
