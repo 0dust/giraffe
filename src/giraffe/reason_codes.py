@@ -162,19 +162,21 @@ TOOL_CONVERSATION_REASONS = frozenset({
     "expected_calls", "reasoning_without_answer", "completed", "final_answer_mismatch", "failed", "timeout",
     "cancelled"})
 
+# Every code an inconclusive load condition can carry (LOAD_POINT_REASONS, run_stopped_by_user) also
+# allows blocked: a blocked load check leads with the cause group that explains the most conditions.
 VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Cross-cutting overlays after the ladder (runner._checks, runner._run_suite).
-    "run_stopped_by_user": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"sent": "int", "planned": "int"}),
+    "run_stopped_by_user": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"sent": "int", "planned": "int"}),
     "budget_limited": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}),
                                  optional={"minimum": "int", "observed": "int", "planned": "int"}),
-    "time_limited": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+    "time_limited": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={
         "max_duration_seconds": "float", "minimum_seconds": "int", "settle_seconds": "float",
         "observed": "int", "planned": "int"}),
     "error_threshold_reached": ReasonSpec(frozenset({INCONCLUSIVE}), required={"max_errors": "int"}),
     "endpoint_unavailable": ReasonSpec(frozenset({FAIL, INCONCLUSIVE, BLOCKED}),
                                        required={"error_classes": "list[str]"},
                                        values={"error_classes": frozenset(CONNECTION_ERROR_CLASSES)}),
-    "not_dispatched": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"count": "int"}),
+    "not_dispatched": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"count": "int"}),
     "client_setup_failed": ReasonSpec(frozenset({BLOCKED}), required={"setup_cause": "str"},
                                       values={"setup_cause": CLIENT_SETUP_CAUSES}),
     "internal_error": ReasonSpec(frozenset({BLOCKED, INCONCLUSIVE})),
@@ -229,13 +231,13 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Timing: first_output, generation (and recovery).
     "timing_limit_exceeded": ReasonSpec(frozenset({FAIL, INCONCLUSIVE}), optional={
         "violations": "int", "qualified": "bool", "phase": "str"}, values={"phase": WINDOW_PHASES}),
-    "client_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"request_ids": "list[str]", "phase": "str"},
+    "client_delayed": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"request_ids": "list[str]", "phase": "str"},
                                  values={"phase": WINDOW_PHASES}),
-    "missing_acceptance_limit": ReasonSpec(frozenset({INCONCLUSIVE})),
-    "too_few_samples": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+    "missing_acceptance_limit": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED})),
+    "too_few_samples": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={
         "completed": "int", "required": "int", "mode": "str", "phase": "str", "stopped": "bool"},
         values={"mode": frozenset({"fixed", "live"}), "phase": WINDOW_PHASES}),
-    "missing_timing": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"missing_metrics": "list[str]", "phase": "str"},
+    "missing_timing": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"missing_metrics": "list[str]", "phase": "str"},
                                  values={"missing_metrics": TIMING_METRICS, "phase": WINDOW_PHASES}),
     "unseparated_reasoning_tokens": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing_metrics": "list[str]"},
                                                values={"missing_metrics": TIMING_METRICS}),
@@ -246,10 +248,10 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "requests_failed": ReasonSpec(frozenset({FAIL}), required={"phase": "str"}, optional={
         "failed": "int", "measured": "int", "strict": "bool"}, values={"phase": frozenset({
             "context", "output_limit", "baseline", "recovery", "answers", "continuity", "drain_window", "post_removal"})}),
-    "missing_judgments": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+    "missing_judgments": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={
         "scored": "int", "unscored": "int", "attempted": "int", "completed": "int", "phase": "str"},
         values={"phase": WINDOW_PHASES}),
-    "cancelled": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"cancelled": "int", "phase": "str"},
+    "cancelled": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"cancelled": "int", "phase": "str"},
                             values={"phase": WINDOW_PHASES}),
     "correctness_below_limit": ReasonSpec(frozenset({FAIL}), optional={
         "correct": "int", "scored": "int", "min_correctness": "float", "phase": "str", "attribution": "str",
@@ -365,26 +367,26 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "user_ids": "list[str]", "slowdown": "float", "limit": "float"}),
     "multi_user_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE})),
     # Load (load_test._result_text): the leading cause group's code, table LOAD_POINT_REASONS.
-    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stop_kind": "str"},
+    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"stop_kind": "str"},
                               values={"stop_kind": STOP_KIND_VALUES}),
-    "load_not_delivered": ReasonSpec(frozenset({INCONCLUSIVE}), required={"delivery_cause": "str", "level": "int"},
+    "load_not_delivered": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"delivery_cause": "str", "level": "int"},
                                      optional={"peak": "int"}, values={"delivery_cause": LOAD_DELIVERY_CAUSES}),
     "context_exceeded": ReasonSpec(frozenset({BLOCKED}), required={"context": "int"}),
-    "incomplete_delivery": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+    "incomplete_delivery": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={
         "not_sent": "int", "local_drops": "int", "late_arrivals": "int", "not_offered": "int"}),
-    "input_not_calibrated": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"preparation_code": "str"}, values={
+    "input_not_calibrated": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"preparation_code": "str"}, values={
         "preparation_code": frozenset({"tokenizer_unavailable", "input_sizing_unavailable", "preparation_budget",
                                        "stop"})}),
-    "missing_case_coverage": ReasonSpec(frozenset({INCONCLUSIVE}), required={"case_ids": "list[str]"}),
-    "cached_input": ReasonSpec(frozenset({INCONCLUSIVE})),
-    "insufficient_coverage": ReasonSpec(frozenset({INCONCLUSIVE}), required={"coverage_cause": "str"}, optional={
+    "missing_case_coverage": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"case_ids": "list[str]"}),
+    "cached_input": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED})),
+    "insufficient_coverage": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"coverage_cause": "str"}, optional={
         "budget": "int", "floor": "int", "covered": "int", "valid": "int"},
         values={"coverage_cause": frozenset({"saved_budget", "answer_length"})}),
-    "input_not_verified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"input_cause": "str"}, optional={
+    "input_not_verified": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"input_cause": "str"}, optional={
         "size": "str", "actual_median": "float", "target": "int"}, values={
         "input_cause": frozenset({"tokens_not_reported", "out_of_class", "unverified_share"}),
         "size": frozenset({"short", "medium", "long"})}),
-    "interference_comparison": ReasonSpec(frozenset({INCONCLUSIVE}), required={"causes": "list[str]"}, optional={
+    "interference_comparison": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"causes": "list[str]"}, optional={
         "slowdown": "float", "max_slowdown": "float"}, values={"causes": INTERFERENCE_CAUSES}),
     "interference_slowdown_exceeded": ReasonSpec(frozenset({FAIL}), optional={"slowdown": "float",
                                                                                "max_slowdown": "float"}),

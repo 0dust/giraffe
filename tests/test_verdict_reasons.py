@@ -1161,7 +1161,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                             "correctness", "json", "cancellation", "recovery", "gpu",
                                             "prefix", "sessions", "consistency", "tools", "multi_user", "load"})
     assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
-    assert snapshot["interference_comparison"][0] == ["inconclusive"]
+    assert snapshot["interference_comparison"][0] == ["blocked", "inconclusive"]  # owner decision 2026-12-10, option a
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)

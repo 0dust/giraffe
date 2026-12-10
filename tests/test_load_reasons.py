@@ -174,3 +174,124 @@ def test_interference_slowdown_fails_and_untriggered_probe_is_a_comparison():
     assert check.status == "inconclusive"
     assert_reasons(check, "interference_comparison", sentence="unfinished: comparison workload not sufficiently exercised.", causes=["interference_not_exercised"])
 
+
+
+# --- Blocked load check led by an inconclusive cause group -------------------------------------
+# A condition over the known context window blocks the check (aggregate: fail > blocked >
+# inconclusive), while the sentence and reasons[0] name the cause group that explains the most
+# conditions (a server-limited not-delivered group leads at any size): owner decision 2026-12-10,
+# option a, lets those codes allow blocked.
+
+def _context_limited(config, limit=100):
+    """``long_short`` (128 + 8 tokens) exceeds a known context window of ``limit``; short inputs fit."""
+    target = config.targets[0]
+    target.deployment.serving["context_limit"] = limit
+    target.deployment.discovery = "none"
+    return config
+
+
+def test_blocked_check_led_by_missing_timing(monkeypatch):
+    class NoFirstAnswer(Client):
+        async def execute(self, spec, **kwargs):
+            record = await super().execute(spec, **kwargs)
+            record.first_output_ms = None
+            return record
+
+    check = _performed(monkeypatch, _context_limited(configuration(load={
+        "combinations": {"selected": ["short_short", "short_long", "long_short"]},
+        "pass_criteria": {"max_first_answer_ms": 10_000}})), NoFirstAnswer())
+    assert check.status == "blocked"
+    assert_reasons(check, "missing_timing", sentence="leading cause (2 of 3): required timing measurements missing.")
+
+
+def test_blocked_check_led_by_a_serialising_server(monkeypatch):
+    from tests.test_load_delivery_diagnosis import QueueServer
+    check = _performed(monkeypatch, _context_limited(configuration(load={
+        "schedule": {"levels": [1, 4]}, "combinations": {"selected": ["short_short", "long_short"]}})),
+        QueueServer(slots=1))
+    assert check.status == "blocked"
+    assert [p["status"] for p in check.metrics["points"]].count("blocked") == 2
+    assert_reasons(check, "load_not_delivered", sentence="the endpoint did not run requests in parallel",
+                   delivery_cause="serialised", level=4, peak=1)
+
+
+def test_blocked_check_led_by_a_user_stop(monkeypatch):
+    class Paused(Client):
+        def __init__(self):
+            super().__init__()
+            self.sent = asyncio.Event()
+
+        async def execute(self, spec, **kw):
+            if not spec.scenario.startswith("load_calibration_"):
+                self.sent.set()
+                await asyncio.Event().wait()
+            return await super().execute(spec, **kw)
+
+    async def body():
+        c = _context_limited(short_windows(configuration(load={
+            "combinations": {"selected": ["short_short", "short_long", "long_short"]}})))
+        run, client = _Run(c, None, None), Paused()
+        task = asyncio.create_task(load.execute(run, c.targets[0], client))
+        await asyncio.wait_for(client.sent.wait(), .5)
+        run.stop.set()
+        task.cancel()
+        await asyncio.wait_for(task, .5)
+        found.append(load.result(run, c.targets[0]))
+
+    found = []
+    run_load_virtual(monkeypatch, body())
+    assert found[0].status == "blocked"
+    assert_reasons(found[0], "run_stopped_by_user", sentence="leading cause (2 of 3): stopped by you.")
+
+
+def test_blocked_check_led_by_a_missing_acceptance_limit(monkeypatch):
+    check = _performed(monkeypatch, _context_limited(configuration(load={
+        "combinations": {"selected": ["short_short", "short_long", "long_short"]},
+        "pass_criteria": {"max_first_answer_ms": None, "max_completion_ms": None}})))
+    assert check.status == "blocked"
+    assert_reasons(check, "missing_acceptance_limit", sentence="leading cause (2 of 3): no latency acceptance limit configured.")
+
+
+def _inconclusive_condition_codes():
+    """Every point code an unfinished (inconclusive) load condition can carry, read from the source.
+
+    score_group's ``result("inconclusive", "<code>", ...)`` branches and its not_dispatched override,
+    window_cause's stop codes, and assess_point's ``comparison`` fallback (the interference verdict).
+    """
+    import ast
+    import inspect
+
+    from giraffe.concurrent_load import window_cause
+    codes = {"comparison"}
+    for node in ast.walk(ast.parse(inspect.getsource(load.score_group))):
+        values = (node.args if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "result"
+                  else node.value.elts if isinstance(node, ast.Assign) and isinstance(node.value, ast.Tuple) else [])
+        if (len(values) >= 2 and isinstance(values[0], ast.Constant) and values[0].value == "inconclusive"
+                and isinstance(values[1], ast.Constant)):
+            codes.add(values[1].value)
+    codes |= {node.value.value for node in ast.walk(ast.parse(inspect.getsource(window_cause)))
+              if isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)}
+    return codes
+
+
+def _blocked_load_leaders():
+    """Codes that can lead a blocked load check: an inconclusive condition's code, or the user stop."""
+    from giraffe import reason_codes as rc
+    unknown = _inconclusive_condition_codes() - set(rc.LOAD_POINT_REASONS)
+    assert not unknown, f"unmapped load condition codes {unknown}"
+    return {rc.LOAD_POINT_REASONS[code] for code in _inconclusive_condition_codes()} | {"run_stopped_by_user"}
+
+
+def test_blocked_load_leaders_are_the_owner_decided_set():
+    # Owner decision 2026-12-10, option a: these 18 gained blocked; budget_limited allowed it already.
+    assert _blocked_load_leaders() == {
+        "run_stopped", "run_stopped_by_user", "time_limited", "client_delayed", "incomplete_delivery", "cancelled",
+        "input_not_calibrated", "too_few_samples", "missing_judgments", "load_not_delivered", "not_dispatched",
+        "missing_case_coverage", "missing_timing", "cached_input", "insufficient_coverage", "input_not_verified",
+        "missing_acceptance_limit", "interference_comparison", "budget_limited"}
+
+
+@pytest.mark.parametrize("code", sorted(_blocked_load_leaders()))
+def test_every_blocked_load_leader_allows_blocked(code):
+    from giraffe import reason_codes as rc
+    assert rc.BLOCKED in rc.VERDICT_REASONS[code].statuses
