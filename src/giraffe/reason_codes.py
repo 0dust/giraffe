@@ -151,6 +151,9 @@ TOOL_CONVERSATION_REASONS = frozenset({
     "protocol_or_api_failure", "not_dispatched", "validation_limit", "invalid_call", "unexpected_call",
     "expected_calls", "reasoning_without_answer", "completed", "final_answer_mismatch", "failed", "timeout",
     "cancelled"})
+# states.STOP_KINDS, and none where no stop cause is latched.
+STOP_KIND_VALUES = frozenset({"user", "cancelled", "duration", "request_budget", "error_threshold", "rate_limit",
+                              "endpoints_unresponsive", "memory", "none"})
 
 VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Cross-cutting overlays after the ladder (runner._checks, runner._run_suite).
@@ -172,6 +175,9 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                                        required={"growth_mib": "int", "limit_mib": "int"}),
     "endpoint_unresponsive": ReasonSpec(frozenset({INCONCLUSIVE}),
                                         required={"silence_seconds": "float", "consecutive_failures": "int"}),
+    # A latched stop with no code of its own (runner._Run.stop_cause_reason: cancelled, rate_limit).
+    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stop_kind": "str"},
+                              values={"stop_kind": STOP_KIND_VALUES}),
     # Journal recovery (evidence._recovered_report).
     "giraffe_stopped_before_finish": ReasonSpec(frozenset({INCONCLUSIVE}), required={"requests_recorded": "int"}),
     # Baseline comparison check (reporting.compare_baseline).
@@ -189,7 +195,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                                              optional={"min_samples": "int"}),
     "baseline_load_acceptance_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "not_established_in_current": "int", "not_tested_in_current": "int", "work_changed": "int"}),
-    # Synthesised checks (cli._blocked_outputs, summary_model.checks_with_baseline_notes).
+    # Synthesised checks (cli._blocked_before_start, summary_model.checks_with_baseline_notes).
     "blocked_before_start": ReasonSpec(frozenset({BLOCKED}), required={"blocker": "str"},
                                        values={"blocker": BLOCKERS}),
     "run_blocked_before_check": ReasonSpec(frozenset({BLOCKED})),
