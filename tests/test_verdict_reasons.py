@@ -538,7 +538,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "cancelled", "correctness_below_limit", "missing_concurrent_answers", "context_preparation_unavailable",
         "context_rejected_below_limit", "near_limit_recall_missed", "context_rejection_unverified",
         "scoring_disabled", "context_output_reservation", "reduced_position_coverage", "near_limit_unverified",
-        "pack_coverage_incomplete",
+        "pack_coverage_incomplete", "output_cap_exceeded", "stop_ignored", "followup_failed",
+        "client_disconnect_not_exercised", "stop_unverified", "usage_missing", "followup_delayed",
+        "no_baseline_compare", "no_stream", "backend_failed", "backend_unverified", "server_stop_failed",
+        "sustained_not_fully_observed", "recovery_ratio_evidence_missing",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
@@ -547,9 +550,19 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                                               "tokenizer_unavailable"]}
     assert snapshot["baseline_nothing_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"]}
-    assert rc.VERDICT_REASON_MAPS == {}
+    assert rc.VERDICT_REASON_MAPS == {
+        "CANCELLATION_FACT_REASONS": {"output_cap": "output_cap_exceeded", "stop_ignored": "stop_ignored",
+                                      "limit_requests_failed": ("requests_failed", {"phase": "output_limit"}),
+                                      "followup_failed": "followup_failed"},
+        "RECOVERY_FACT_REASONS": {"baseline_errors": ("requests_failed", {"phase": "baseline"}),
+                                  "sustained_errors": ("error_rate_exceeded", {"phase": "sustained"}),
+                                  "probe_errors": ("requests_failed", {"phase": "recovery"}),
+                                  "probe_timing": ("timing_limit_exceeded", {"phase": "recovery"})},
+        "ANSWER_PROBLEM_REASONS": {"request_errors": ("requests_failed", {"phase": "answers"}),
+                                   "timing_exceeded": ("timing_limit_exceeded", {"phase": "recovery"})},
+    }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
-                                            "correctness", "json"})
+                                            "correctness", "json", "cancellation", "recovery"})
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES

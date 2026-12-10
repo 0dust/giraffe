@@ -296,6 +296,7 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
     class Run:
         config = cfg
         observations = {"local": {}}
+        backend_cancellation_reasons = {}
         deadline = time.monotonic() + 2
         stop = asyncio.Event()
 
@@ -316,7 +317,7 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
     backend = run.observations["local"]["backend_cancellation"]
     assert backend["status"] == "fail"
     assert backend["probes"][0]["server_stop"]["status"] == "fail"
-    assert server_stop_result(backend)["status"] == "fail"
+    assert server_stop_result(backend)[0]["status"] == "fail"
 
 
 def test_vllm_scheduler_records_native_completion_count(monkeypatch, tmp_path):

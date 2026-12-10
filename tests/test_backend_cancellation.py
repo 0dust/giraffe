@@ -45,9 +45,15 @@ def test_server_stop_verdict_requires_all_native_terminations_not_combined_backe
     evidence = {"runtime": runtime, "status": backend_status, "planned": 3,
                 "attempted": len(verdicts), "summary": "Evidence unavailable",
                 "probes": [{"server_stop": {"status": status}} for status in verdicts]}
-    result = server_stop_result(evidence)
+    result, reason = server_stop_result(evidence)
     assert result["status"] == expected
     assert result["verified"] == verdicts.count("pass")
+    cause = {"fail": "server_stop_failed", "pass": None, "unverified": None, "blocked": None}.get(
+        expected, "backend_unverified")
+    assert (reason and reason.code) == cause
+    if cause == "backend_unverified":
+        assert reason.params == {"backend_cause": "capacity_release_only" if runtime == "ollama"
+                                 else "termination_unconfirmed"}
 
 
 @pytest.mark.parametrize("rows,reference,expected", [
@@ -147,6 +153,7 @@ async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tm
 
     class Run:
         observations = {"local": {}}
+        backend_cancellation_reasons = {}
         calls = []
 
         def emit(self, *args, **kwargs):

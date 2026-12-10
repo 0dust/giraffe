@@ -15,6 +15,7 @@ from giraffe.fixtures import builtin_fixtures
 from giraffe.models import DEFAULT_CHECKS, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.backend_cancellation import evaluate
 from giraffe.sglang_traces import TraceTail, terminal_spans
+from tests.reasons import assert_reasons
 
 
 def trace(**changes):
@@ -303,6 +304,8 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
     if mode == "late":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
+        assert_reasons(check, "backend_unverified", backend_cause="probes_unverified",
+                       sentence="Backend cancellation is unverified for one or more probes; inspect runtime evidence.")
         assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
     if expected == "pass":
         assert backend["probes"][0]["trace"]["finish_reasons"] == ["abort"]

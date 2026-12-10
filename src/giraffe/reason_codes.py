@@ -249,15 +249,61 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "pack_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"phase": "str"},
                                            optional={"repeat_label": "str"},
                                            values={"phase": frozenset({"serial", "repeat"})}),
+    # cancellation.
+    "output_cap_exceeded": ReasonSpec(frozenset({FAIL}), optional={"violations": "int"}),
+    "stop_ignored": ReasonSpec(frozenset({FAIL})),
+    "followup_failed": ReasonSpec(frozenset({FAIL}), optional={"user_id": "str"}),
+    "client_disconnect_not_exercised": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "stop_unverified": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "usage_missing": ReasonSpec(frozenset({INCONCLUSIVE}), required={"request_ids": "list[str]"}),
+    "followup_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "baseline_ms": "float", "followup_ms": "float", "threshold_ms": "float"}),
+    "no_baseline_compare": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "no_stream": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "backend_failed": ReasonSpec(frozenset({FAIL})),
+    # Set where backend_cancellation decides it; B only for the two runtime/host causes.
+    "backend_unverified": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"backend_cause": "str"},
+                                     optional={"runtime": "str"}, values={
+        "backend_cause": frozenset({"trace_not_configured", "runtime_unsupported", "runtime_unconfirmed",
+                                    "target_not_same_host", "trace_unreadable", "probes_unverified",
+                                    "termination_unconfirmed", "capacity_release_only"}),
+        "runtime": frozenset({"sglang", "vllm", "ollama", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mlx-lm"})}),
+    "server_stop_failed": ReasonSpec(frozenset({FAIL})),
+    # recovery.
+    "sustained_not_fully_observed": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "sustained_completed": "int", "min_samples": "int", "recovery_completed": "int", "baseline_completed": "int"}),
+    "recovery_ratio_evidence_missing": ReasonSpec(frozenset({INCONCLUSIVE})),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
 # A value is a code, or ``(code, fixed params)``.
-VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {}
+# The cancellation and recovery ladders' ``facts`` codes (runner._checks), in sentence order.
+CANCELLATION_FACT_REASONS = {
+    "output_cap": "output_cap_exceeded",
+    "stop_ignored": "stop_ignored",
+    "limit_requests_failed": ("requests_failed", {"phase": "output_limit"}),
+    "followup_failed": "followup_failed",
+}
+RECOVERY_FACT_REASONS = {
+    "baseline_errors": ("requests_failed", {"phase": "baseline"}),
+    "sustained_errors": ("error_rate_exceeded", {"phase": "sustained"}),
+    "probe_errors": ("requests_failed", {"phase": "recovery"}),
+    "probe_timing": ("timing_limit_exceeded", {"phase": "recovery"}),
+}
+# check_verdicts.PROBLEMS: faults seen outside a passed mechanism, named before wrong answers.
+ANSWER_PROBLEM_REASONS = {
+    "request_errors": ("requests_failed", {"phase": "answers"}),
+    "timing_exceeded": ("timing_limit_exceeded", {"phase": "recovery"}),
+}
+VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {
+    "CANCELLATION_FACT_REASONS": CANCELLATION_FACT_REASONS,
+    "RECOVERY_FACT_REASONS": RECOVERY_FACT_REASONS,
+    "ANSWER_PROBLEM_REASONS": ANSWER_PROBLEM_REASONS,
+}
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
-                                             "correctness", "json"})
+                                             "correctness", "json", "cancellation", "recovery"})
 
 _logger = logging.getLogger(__name__)
 

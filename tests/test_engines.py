@@ -240,7 +240,7 @@ async def test_mlx_lm_profile_keeps_unmapped_metrics_and_cancellation_inconclusi
     evidence = run.observations["mlx-lm"]["backend_cancellation"]
     assert evidence["status"] == "inconclusive" and evidence["attempted"] == 0
     assert "unavailable" in evidence["summary"]
-    assert server_stop_result(evidence)["status"] == "inconclusive"
+    assert server_stop_result(evidence)[0]["status"] == "inconclusive"
 
 
 @pytest.mark.parametrize("engine", [item[0] for item in DISCOVERY])
@@ -257,4 +257,4 @@ async def test_native_cancellation_without_an_adapter_remains_inconclusive(engin
     evidence = run.observations[engine]["backend_cancellation"]
     assert evidence["status"] == "inconclusive" and evidence["attempted"] == 0
     assert "unavailable" in evidence["summary"]
-    assert server_stop_result(evidence)["status"] == "inconclusive"
+    assert server_stop_result(evidence)[0]["status"] == "inconclusive"

@@ -450,6 +450,7 @@ class _Run:
         self.client_error_reasons = {}
         # Verdict reasons the ladder copies: a blocked restart, a backend cancellation result.
         self.restart_reasons = {}
+        self.backend_cancellation_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks
@@ -2621,6 +2622,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         metrics = _stats(records, separate_rate_limits=check_id == "serving")
         # ``why``: the verdict reasons, written with every status (``reasons`` names other lists here).
         status, summary, why = "pass", "Observed requests met configured checks.", []
+        mechanism_why = []  # cancellation/recovery: the mechanism's reasons when wrong answers replace them
         caveat = detail = None
         timing_records = records
         if check_id == "recovery":
@@ -2978,6 +2980,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                     (probe_errors, "followup_failed", "follow-up requests failed after client cancellation")) if present]
                 cause = facts[0][0]
                 status, summary = "fail", "Cancellation failed: " + "; ".join(text for _, text in facts) + "."
+                why = [rc.mapped_reason(rc.CANCELLATION_FACT_REASONS, code) for code, _ in facts]
                 metrics["output_cap_violations"] = bad_caps
                 metrics["failed_limit_requests"] = failed_limits
             elif not cancelled or not all(r.status == "cancelled" and any(
@@ -2987,27 +2990,34 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                               and r.client_cancelled_at_ns is not None and r.finish_reason is None
                                               and (r.generation_chunks or r.answer_chunks) >= run.config.effective_check("cancellation")["cancel_after_chunks"] for r in cancelled) or not probes:
                 status, summary, cause = "inconclusive", "Client disconnect or follow-up inference could not be exercised.", "not_exercised"
+                why = [rc.reason("client_disconnect_not_exercised")]
             elif any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
                 status, summary, cause = "inconclusive", "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified.", "reasoning_budget"
+                why = [rc.reason("reasoning_budget_exhausted", fixture="followup")]
             elif not stop_observed:
                 spent = any(r.id in budget for r in [*stops, *controls])
                 status, summary = "inconclusive", ("Reasoning exhausted the stop fixture's output budget before an answer; stop enforcement is unverified."
                                                    if spent else
                                                    "Server stop enforcement lacks a matching full-output control or stop finish reason.")
                 cause = "reasoning_budget" if spent else "stop_unverified"
+                why = [rc.reason("reasoning_budget_exhausted", fixture="stop") if spent else rc.reason("stop_unverified")]
             elif unverified_caps:
                 status, summary, cause = "inconclusive", "Output token usage or a usable token bound is missing; output cap compliance is unverified.", "usage_missing"
+                why = [rc.reason("usage_missing", request_ids=unverified_caps)]
             elif delayed:
                 status, summary, cause = "inconclusive", "follow-up delayed after cancellation; server may still be generating cancelled requests.", "followup_delayed"
+                why = [rc.reason("followup_delayed", baseline_ms=before, followup_ms=after, threshold_ms=threshold)]
             elif threshold is None or after is None:
                 status, summary, cause = "inconclusive", "Follow-up first output could not be compared with a pre-cancellation baseline.", "no_baseline_compare"
+                why = [rc.reason("no_baseline_compare")]
             else:
                 summary = cancellation_pass(metrics, "unverified")
             if not config.stream:
                 status, summary, cause = "inconclusive", "client cancellation requires streaming", "no_stream"
+                why = [rc.reason("no_stream")]
             backend = metrics["backend_cancellation"]
             from giraffe.backend_cancellation import server_stop_result
-            server_stop = server_stop_result(backend)
+            server_stop, server_stop_reason = server_stop_result(backend)
             answers = [r for r in records
                        if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
                        and (r.scenario == "cancellation_probe" or r.score is not None)]
@@ -3023,18 +3033,24 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             }
             if backend["status"] == "fail":
                 status, summary, cause = "fail", "Backend cancellation or follow-up inference failed.", "backend_failed"
+                why = [rc.reason("backend_failed")]
             elif status == "pass" and backend["status"] in {"inconclusive", "blocked"}:
                 status, summary, cause = backend["status"], backend["summary"], "backend_unverified"
+                why = rc.lead(run.backend_cancellation_reasons.get(target.name), [])
             elif status == "pass" and backend["status"] == "pass":
                 summary = cancellation_pass(metrics, "pass")
                 if server_stop["status"] != "pass":
                     status, summary, cause = server_stop["status"], server_stop["summary"], "backend_unverified"
+                    why = rc.lead(server_stop_reason, [])
             if status == "pass" and answer_status == "inconclusive":
                 status, summary, cause = "inconclusive", "Some completed answer fixtures could not be scored.", "unscored_answers"
+                why = [rc.reason("missing_judgments", scored=len(scored), attempted=len(answers))]
             metrics["mechanism_cause"] = cause
             if answers_wrong and status != "fail" and config.stream:
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
-                status, summary = "fail", "Answers after client cancellation failed their fixtures."
+                mechanism_why = why
+                status, summary, why = ("fail", "Answers after client cancellation failed their fixtures.",
+                                        [rc.reason("correctness_below_limit", phase="after_cancellation")])
         elif check_id == "recovery":
             sustained = [r for r in records if r.scenario == "sustained"]
             probes = [r for r in records if r.scenario == "recovery"]
@@ -3092,33 +3108,45 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                      "recovery requests after sustained traffic exceeded a timing limit")) if present]
                 cause = facts[0][0]
                 status, summary = "fail", "Recovery after load failed: " + "; ".join(text for _, text in facts) + "."
+                why = [rc.mapped_reason(rc.RECOVERY_FACT_REASONS, code) for code, _ in facts]
             elif metrics["reasoning_budget_exhausted"]:
                 status, summary, cause = "inconclusive", "Reasoning exhausted the output budget before an answer; recovery is unverified.", "reasoning_budget"
+                why = [rc.reason("reasoning_budget_exhausted", count=metrics["reasoning_budget_exhausted"], phase="recovery")]
             elif metrics["cancelled"]:
                 status, summary, cause = "inconclusive", "Sustained or recovery requests were cancelled by the run deadline or a stop; recovery was not fully observed.", "unfinished"
                 metrics["reason_code"] = "cancelled"
+                why = [rc.reason("cancelled", cancelled=metrics["cancelled"], phase="recovery")]
             elif accuracy is None or metrics["unscored_completions"]:
                 status, summary, cause = "inconclusive", "Some baseline, sustained or recovery answers lack a local correctness score.", "unscored_answers"
+                why = [rc.reason("missing_judgments", scored=metrics["scored"], unscored=metrics["unscored_completions"])]
             elif saturated and any((limits.first_output_ms, limits.latency_ms, limits.stream_gap_ms,
                                         limits.min_output_tokens_per_second, limits.recovery_max_ratio)):
                 status, summary, cause = "inconclusive", "Client scheduling delay prevents attributing sustained and recovery timing to the endpoint.", "client_delayed"
                 metrics["reason_code"] = "client_delayed"
+                why = [rc.reason("client_delayed", phase="recovery")]
             elif _missing_timing(probes, limits):
                 metrics["missing_timing_metrics"] = _missing_timing(probes, limits)
                 status, summary, cause = "inconclusive", "Configured recovery limits cannot be checked with available timing or token measurements.", "missing_timing"
+                why = [rc.reason("missing_timing", missing_metrics=metrics["missing_timing_metrics"], phase="recovery")]
             elif (not observations.get("sustained_complete") or metrics["sustained"]["completed"] < limits.min_samples
                   or after["completed"] < config.samples
                   or before["completed"] < config.samples):
                 status, summary, cause = "inconclusive", "Sustained duration or light-load recovery was not fully observed.", "unfinished"
                 metrics["reason_code"] = "unfinished"
+                why = [rc.reason("sustained_not_fully_observed", sustained_completed=metrics["sustained"]["completed"],
+                                 min_samples=limits.min_samples, recovery_completed=after["completed"],
+                                 baseline_completed=before["completed"])]
             elif limits.recovery_max_ratio is not None and (latency_ratio is None or first_ratio is None):
                 status, summary, cause = "inconclusive", "Recovery ratio requires matching latency and first-output baseline evidence.", "ratio_evidence"
+                why = [rc.reason("recovery_ratio_evidence_missing")]
             else:
                 summary, cause = recovery_pass(metrics, limits, config), None
             metrics["mechanism_cause"] = cause
             if answers_wrong and status != "fail":
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
-                status, summary = "fail", "Repeated traffic or light-load recovery failed correctness or configured limits."
+                mechanism_why = why
+                status, summary, why = ("fail", "Repeated traffic or light-load recovery failed correctness or configured limits.",
+                                        [rc.reason("correctness_below_limit", phase="recovery")])
         if run.pack_specs and check_id == "correctness" and check_id in run.config.checks:
             pack = _pack_results(run, target)
             metrics["request_pack"] = pack
@@ -3147,6 +3175,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             answer_failures = _answer_failures(answered, control)
             if check_id == "recovery" and metrics["accuracy"] is not None and metrics["accuracy"] >= limits.min_correctness:
                 answer_failures = []
+            # A failed mechanism is the ladder's own verdict, so its reasons are the current ones.
+            mechanism_why = mechanism_why if "mechanism" in metrics else why
             mechanism = metrics.pop("mechanism", None) or {"status": "fail", "summary": summary,
                                                           "cause": metrics.get("mechanism_cause")}
             if answer_failures:
@@ -3163,6 +3193,13 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 summary, parts = answer_verdict(check_id, kind, answer_failures, answered, metrics, limits,
                                                 mechanism, problems)
                 detail = "\n".join(parts)
+                # Same status, new sentence (enum-verdict decision 3): the answer cause leads unless the
+                # mechanism itself failed; an unverified mechanism follows it; problems precede it.
+                answer = rc.reason("correctness_below_limit", answer_kind=kind,
+                                   phase="after_cancellation" if check_id == "cancellation" else "recovery")
+                why = ([answer] if kind != "mechanism" else [*mechanism_why, answer] if mechanism["status"] == "fail"
+                       else [answer, *mechanism_why] if mechanism["status"] != "pass"
+                       else [*(rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code) for code in problems), answer])
         if check_id == "cancellation" and "cancellation_results" in metrics and "answer_verdict" not in metrics:
             outcomes = metrics["cancellation_results"]
             summary = (f"Server stopped: {outcomes['server_stopped']['status']}; "

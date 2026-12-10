@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from giraffe import runner
-from giraffe.models import RequestRecord, Target
+from giraffe import reason_codes as rc, runner
+from giraffe.models import Limits, RequestRecord, Target
 from tests.reasons import assert_reasons
 from tests.test_runner import client as client, config
 
@@ -354,3 +354,250 @@ def test_pack_repeat_answers_failed(monkeypatch, client):
     check = _pack(monkeypatch, client, "pack_loaded", checks=["correctness"], concurrency=1)
     assert_reasons(check, "correctness_below_limit", phase="pack_repeat",
                    sentence="answers failed the per-case correctness limit.")
+
+
+# --- cancellation -------------------------------------------------------------------------------
+
+def suite(monkeypatch, client, check_id, change=None, **settings):
+    """``check_id`` from a full virtual-clock run against the fake client, each reply passed through ``change``."""
+    from tests.test_runner import check
+    from tests.virtual_clock import run_virtual
+    execute = getattr(client, "unchanged_execute", None) or client.execute
+    monkeypatch.setattr(client, "unchanged_execute", execute, raising=False)
+
+    async def changed(self, spec, **kwargs):
+        result = await execute(self, spec, **kwargs)
+        if change:
+            change(spec, result)
+        return result
+    monkeypatch.setattr(client, "execute", changed)
+    return check(run_virtual(monkeypatch, runner.run_suite(config(checks=[check_id], **settings))), check_id)
+
+
+def reply(match, **fields):
+    """A ``change`` setting ``fields`` on replies whose scenario or fixture id is ``match``."""
+    def change(spec, result):
+        if match in {spec.scenario, spec.fixture_id}:
+            for name, value in fields.items():
+                setattr(result, name, value)
+    return change
+
+
+def unscored(monkeypatch, scenario):
+    score = runner.score_response
+    monkeypatch.setattr(runner, "score_response", lambda spec, result: (
+        result.model_copy(update={"score": None}) if spec.scenario == scenario else score(spec, result)))
+
+
+FAILED = dict(status="failed", valid=False)
+SPENT = dict(valid=False, output="", finish_reason="length", error_code="reasoning_budget_exhausted",
+             reasoning="reasoning only")
+
+
+@pytest.mark.parametrize("change,code,params,sentence", [
+    (reply("limits.output_cap.v1", output_tokens=9), "output_cap_exceeded", {},
+     "Cancellation failed: the server exceeded the requested output cap."),
+    (reply("limits.stop.v1", output="blue [END] green"), "stop_ignored", {},
+     "Cancellation failed: the server did not stop at the configured stop sequence."),
+    (reply("limits.output_cap.v1", **FAILED), "requests_failed", {"phase": "output_limit"},
+     "Cancellation failed: output-limit requests failed."),
+    (reply("cancellation_probe", **FAILED), "followup_failed", {},
+     "Cancellation failed: follow-up requests failed after client cancellation."),
+    (reply("client_cancel", status="completed", valid=True), "client_disconnect_not_exercised", {},
+     "Client disconnect or follow-up inference could not be exercised."),
+    (reply("cancellation_probe", **SPENT), "reasoning_budget_exhausted", {"fixture": "followup"},
+     "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."),
+    (reply("limits.stop.v1", **SPENT), "reasoning_budget_exhausted", {"fixture": "stop"},
+     "Reasoning exhausted the stop fixture's output budget before an answer; stop enforcement is unverified."),
+    (reply("limits.stop.v1", finish_reason="length"), "stop_unverified", {},
+     "Server stop enforcement lacks a matching full-output control or stop finish reason."),
+    (reply("cancellation_probe", first_output_ms=5000.), "followup_delayed",
+     {"baseline_ms": 2., "followup_ms": 5000., "threshold_ms": 1002.},
+     "follow-up delayed after cancellation; server may still be generating cancelled requests."),
+    (reply("cancellation_baseline", first_output_ms=None), "no_baseline_compare", {},
+     "Follow-up first output could not be compared with a pre-cancellation baseline."),
+])
+def test_cancellation_mechanism_reasons(monkeypatch, client, change, code, params, sentence):
+    assert_reasons(suite(monkeypatch, client, "cancellation", change), code, sentence=sentence, **params)
+
+
+def test_cancellation_usage_missing_names_the_requests(monkeypatch, client):
+    check = suite(monkeypatch, client, "cancellation",
+                  reply("limits.output_cap.v1", completion_tokens=None, output_tokens=None))
+    named = check.reasons[0].params.get("request_ids", [])
+    assert len(named) == 1 and named[0] in check.evidence_ids
+    assert_reasons(check, "usage_missing", request_ids=named,
+                   sentence="Output token usage or a usable token bound is missing; output cap compliance is unverified.")
+
+
+def test_cancellation_without_streaming(monkeypatch, client):
+    assert_reasons(suite(monkeypatch, client, "cancellation", stream=False), "no_stream",
+                   sentence="client cancellation requires streaming")
+
+
+def test_cancellation_unscored_answers(monkeypatch, client):
+    unscored(monkeypatch, "cancellation_probe")
+    assert_reasons(suite(monkeypatch, client, "cancellation"), "missing_judgments", scored=1, attempted=3,
+                   sentence="Some completed answer fixtures could not be scored.")
+
+
+@pytest.mark.parametrize("target,options,status,params", [
+    ({"metrics_profile": "mlx-lm"}, {}, "inconclusive", {"backend_cause": "runtime_unsupported", "runtime": "mlx-lm"}),
+    ({}, {}, "blocked", {"backend_cause": "runtime_unconfirmed"}),
+    ({"metrics_profile": "sglang", "url": "http://remote:1234"}, {}, "blocked",
+     {"backend_cause": "target_not_same_host", "runtime": "sglang"}),
+    ({"metrics_profile": "sglang"}, {}, "inconclusive", {"backend_cause": "trace_not_configured"}),
+    ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, "inconclusive",
+     {"backend_cause": "trace_unreadable"}),
+])
+def test_backend_cancellation_unverified_causes(monkeypatch, client, target, options, status, params):
+    from giraffe.models import Target
+    service = Target(**{"name": "service", "model": "local", "url": "http://localhost:1234"} | target)
+    check = suite(monkeypatch, client, "cancellation", targets=[service], test_options={
+        "cancellation": {"backend_verification": "required"} | options})
+    assert check.status == status
+    assert_reasons(check, "backend_unverified", sentence=check.metrics["backend_cancellation"]["summary"], **params)
+
+
+@pytest.mark.parametrize("runtime,verdicts,code,params,sentence", [
+    ("sglang", ["fail"], "server_stop_failed", {},
+     "A matching backend request outlived the cleanup deadline or generated its full output budget"),
+    ("sglang", ["inconclusive"], "backend_unverified", {"backend_cause": "termination_unconfirmed"},
+     "No sufficient per-request termination evidence was recorded."),
+    ("ollama", ["inconclusive"], "backend_unverified", {"backend_cause": "capacity_release_only"},
+     "Ollama slot reuse is capacity-release evidence"),
+])
+def test_server_stop_reasons(monkeypatch, client, runtime, verdicts, code, params, sentence):
+    import giraffe.backend_cancellation
+
+    async def passed_backend(run, target, client, fixtures):
+        run.observations[target.name]["backend_cancellation"] = {
+            "status": "pass", "summary": "Backend evidence passed.", "runtime": runtime, "attempted": 1,
+            "planned": 1, "probes": [{"server_stop": {"status": verdict}} for verdict in verdicts]}
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", passed_backend)
+    check = suite(monkeypatch, client, "cancellation",
+                  test_options={"cancellation": {"backend_verification": "required"}})
+    assert_reasons(check, code, sentence=sentence, **params)
+
+
+def test_backend_failure(monkeypatch, client):
+    import giraffe.backend_cancellation
+
+    async def failed_backend(run, target, client, fixtures):
+        run.observations[target.name]["backend_cancellation"] = {
+            "status": "fail", "summary": "A follow-up failed.", "attempted": 1, "planned": 1, "probes": []}
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", failed_backend)
+    check = suite(monkeypatch, client, "cancellation",
+                  test_options={"cancellation": {"backend_verification": "required"}})
+    assert_reasons(check, "backend_failed", sentence="Backend cancellation or follow-up inference failed.")
+
+
+# --- recovery -----------------------------------------------------------------------------------
+
+def test_recovery_fact_reasons(monkeypatch, client):
+    assert_reasons(suite(monkeypatch, client, "recovery", reply("recovery_baseline", **FAILED)), "requests_failed",
+                   phase="baseline",
+                   sentence="Recovery after load failed: light-load baseline requests failed before sustained traffic.")
+    assert_reasons(suite(monkeypatch, client, "recovery", reply("recovery", **FAILED)), "requests_failed",
+                   phase="recovery", sentence="Recovery after load failed: recovery requests after sustained traffic failed.")
+    check = suite(monkeypatch, client, "recovery", limits=Limits(latency_ms=.001, min_samples=2))
+    assert_reasons(check, "timing_limit_exceeded", phase="recovery",
+                   sentence="Recovery after load failed: recovery requests after sustained traffic exceeded a timing limit.")
+
+
+def test_recovery_sustained_errors(monkeypatch, client):
+    check = suite(monkeypatch, client, "recovery", reply("sustained", **FAILED))
+    assert_reasons(check, "error_rate_exceeded", phase="sustained",
+                   sentence="sustained traffic had more request errors than allowed")
+
+
+def test_recovery_unverified_reasons(monkeypatch, client):
+    check = suite(monkeypatch, client, "recovery", reply("sustained", **SPENT))
+    assert_reasons(check, "reasoning_budget_exhausted", count=8, phase="recovery",
+                   sentence="Reasoning exhausted the output budget before an answer; recovery is unverified.")
+    check = suite(monkeypatch, client, "recovery", reply("sustained", status="cancelled", valid=False))
+    assert_reasons(check, "cancelled", cancelled=8, phase="recovery",
+                   sentence="Sustained or recovery requests were cancelled by the run deadline or a stop")
+    check = suite(monkeypatch, client, "recovery", reply("recovery", first_output_ms=None),
+                  limits=Limits(first_output_ms=1000, min_samples=2))
+    assert_reasons(check, "missing_timing", missing_metrics=["first_output_ms"], phase="recovery",
+                   sentence="Configured recovery limits cannot be checked with available timing or token measurements.")
+    check = suite(monkeypatch, client, "recovery", reply("recovery", first_output_ms=None),
+                  limits=Limits(recovery_max_ratio=2, min_samples=2))
+    assert_reasons(check, "recovery_ratio_evidence_missing",
+                   sentence="Recovery ratio requires matching latency and first-output baseline evidence.")
+    check = suite(monkeypatch, client, "recovery", limits=Limits(min_samples=50))
+    assert_reasons(check, "sustained_not_fully_observed", sustained_completed=8, min_samples=50,
+                   recovery_completed=2, baseline_completed=2,
+                   sentence="Sustained duration or light-load recovery was not fully observed.")
+
+
+def test_recovery_unscored_answers(monkeypatch, client):
+    unscored(monkeypatch, "sustained")
+    assert_reasons(suite(monkeypatch, client, "recovery"), "missing_judgments", scored=4, unscored=8,
+                   sentence="Some baseline, sustained or recovery answers lack a local correctness score.")
+
+
+def test_recovery_client_delay(monkeypatch, client):
+    monkeypatch.setattr(runner, "run_quality", lambda *args: {"status": "client_delayed", "affected_metrics": {}})
+    check = suite(monkeypatch, client, "recovery", limits=Limits(latency_ms=1000, min_samples=2))
+    assert_reasons(check, "client_delayed", phase="recovery",
+                   sentence="Client scheduling delay prevents attributing sustained and recovery timing to the endpoint.")
+
+
+# --- Wrong answers after cancellation or under load (enum-verdict decision 3) -------------------
+
+def wrong(match):
+    return reply(match, output="Wrong answer")
+
+
+def test_wrong_answers_name_their_cause(monkeypatch, client):
+    check = suite(monkeypatch, client, "recovery", wrong("sustained.copy.v3"))
+    assert_reasons(check, "correctness_below_limit", answer_kind="model", phase="recovery",
+                   sentence="Recovery worked; the model answered sustained.copy.v3 wrong")
+    check = suite(monkeypatch, client, "recovery", wrong("sustained"))
+    assert_reasons(check, "correctness_below_limit", answer_kind="uncontrolled", phase="recovery",
+                   sentence="so the cause (model or sustained traffic) is unknown")
+    check = suite(monkeypatch, client, "cancellation", wrong("cancellation_probe"))
+    assert_reasons(check, "correctness_below_limit", answer_kind="mixed", phase="after_cancellation",
+                   sentence="Cancellation checks passed; answers went wrong with cancellation")
+
+
+def test_failed_mechanism_leads_wrong_answers(monkeypatch, client):
+    def change(spec, result):
+        wrong("short.copy.v2")(spec, result)
+        reply("limits.output_cap.v1", **FAILED)(spec, result)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert_reasons(check, "requests_failed", phase="output_limit",
+                   sentence="Cancellation failed: output-limit requests failed; answers were also wrong")
+    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="after_cancellation")
+
+
+def test_unverified_mechanism_follows_wrong_answers(monkeypatch, client):
+    def change(spec, result):
+        wrong("cancellation_probe")(spec, result)
+        reply("cancellation_baseline", first_output_ms=None)(spec, result)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert_reasons(check, "correctness_below_limit", answer_kind="mechanism", phase="after_cancellation",
+                   sentence="Cancellation inconclusive: follow-up first output could not be compared")
+    assert check.reasons[1:] == [rc.reason("no_baseline_compare")]
+
+
+def test_wrong_answers_after_a_passed_mechanism_name_other_faults_first(monkeypatch, client):
+    seen = []
+
+    def change(spec, result):
+        if spec.scenario == "sustained":
+            seen.append(spec)
+            if len(seen) == 1:
+                result.status, result.valid = "failed", False
+            else:
+                result.output = "Wrong answer"
+    check = suite(monkeypatch, client, "recovery", change, limits=Limits(max_error_rate=.5, min_samples=2))
+    assert_reasons(check, "requests_failed", phase="answers",
+                   sentence="Request or protocol failures were observed; answers were also wrong")
+    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="recovery")
+    client.bad_sustained = True
+    check = suite(monkeypatch, client, "recovery", wrong("sustained.copy.v3"), limits=Limits(latency_ms=100, min_samples=2))
+    assert_reasons(check, "timing_limit_exceeded", phase="recovery",
+                   sentence="Configured timing limits were exceeded; answers were also wrong")
