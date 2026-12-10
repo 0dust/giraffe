@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from giraffe import __version__, states
+from giraffe import __version__, reason_codes as rc, states
 from giraffe.models import CHECK_NAMES, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
@@ -562,7 +562,7 @@ def discover_model(args: argparse.Namespace, values: dict | None = None, target:
         discovered = asyncio.run(discover_models(body, allow_manual=True))
     except PreflightError as error:
         message = str(error).rstrip(". ")
-        if "environment variable" in message and "is not set" in message:
+        if error.code == rc.API_KEY_ENV_NOT_SET:
             raise ModelSelectionError(message) from None
         raise ModelSelectionError(f"{message}. Provide --model to select the served model.") from None
     models = discovered["models"]

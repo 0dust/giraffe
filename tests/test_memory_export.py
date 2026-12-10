@@ -54,7 +54,7 @@ def reference_size(report):
     value["performance"] = {**value["performance"], "targets": [
         {key: field for key, field in target.items() if key != "request_series"}
         for target in value["performance"].get("targets", [])]}
-    value.update(schema_version="6", report_format=2, inputs={})
+    value.update(schema_version="7", report_format=2, inputs={})
     for row in value["requests"]:
         if row["evaluation"] and row["evaluation"]["messages"]:
             messages = row["evaluation"].pop("messages")
@@ -70,7 +70,7 @@ def reference_limited(report, limit, legacy):
     # Availability reads retained reasoning/tool evidence as well as token fields.
     # Rebuild the oracle summary after its independent retention transform.
     report.performance = build_performance(report)
-    report.schema_version = "6"
+    report.schema_version = "7"
     storage = {"limit_bytes": limit, "response_bodies_omitted": 0,
                "reason": "Per-run JSON storage limit on disk.", "limit_exceeded": False}
     report.manifest["storage"] = storage

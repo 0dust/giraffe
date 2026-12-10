@@ -56,23 +56,24 @@ def test_multi_user_per_record_error_rate_retains_wrong_answer_error():
     assert _metric_values([record], check="multi_user")["error_rate"] == [1.0]
 
 
-@pytest.mark.parametrize("status,error", [
-    ("completed", "reasoning exhausted the output budget before an answer"),
-    ("failed", "response contained no useful answer output"),
+@pytest.mark.parametrize("status,error,error_code", [
+    ("completed", "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"),
+    ("failed", "response contained no useful answer output", "no_answer_output"),
 ])
-def test_retention_none_preserves_reasoning_budget_outcome(status, error, tmp_path):
+def test_retention_none_preserves_reasoning_budget_outcome(status, error, error_code, tmp_path):
     from giraffe.cli import load_report
 
     report = make_report(count=1)
     report.manifest["config"]["retention"] = "none"
     record = report.requests[0]
-    record.status, record.error, record.valid = status, error, False
+    record.status, record.error, record.error_code, record.valid = status, error, error_code, False
     record.output, record.reasoning, record.reasoning_tokens = "", "private reasoning", None
     record.finish_reason = "length"
     json_path = write_report(report, tmp_path)
     raw = json.loads(json_path.read_text())["requests"][0]
     saved = load_report(json_path).requests[0]
     assert raw["outcome"] == saved.outcome == record.outcome == "budget_exhausted"
+    assert raw["error_code"] == saved.error_code == error_code
     assert saved.reasoning == "" and saved.reasoning_stripped
     assert record.reasoning_stripped is False
 
@@ -613,7 +614,8 @@ def dead_endpoint_report():
         metrics={"points": []})]
     for record in report.requests:
         record.status, record.valid, record.http_status = "failed", False, None
-        record.error, record.score = "request failed (ConnectError)", None
+        record.error, record.error_code, record.exception_class, record.score = (
+            "request failed (ConnectError)", "request_failed", "ConnectError", None)
         record.output, record.reasoning = "", ""
         record.evaluation = EvaluationEvidence(messages=[{"role": "user", "content": "context <notes> " * 2000}],
             scorer="exact", expected="42", expected_provided=True)

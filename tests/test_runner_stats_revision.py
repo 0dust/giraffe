@@ -112,8 +112,18 @@ async def test_unexpected_target_errors_are_logged_and_blocked(monkeypatch, capl
     assert "secret" not in result.summary
 
 
+def _header_setup_error(**target):
+    from giraffe.client import _headers
+    from giraffe.models import Target
+    try:
+        _headers(Target(name="t", url="http://t", model="m", **target))
+    except ValueError as error:
+        return error
+    raise AssertionError("expected a setup error")
+
+
 @pytest.mark.parametrize("error", [httpx.ConnectError("endpoint unavailable"),
-    ValueError("API key environment variable MISSING is not set")])
+    _header_setup_error(api_key_env="GIRAFFE_TEST_UNSET_KEY_ENV")])
 async def test_expected_setup_errors_remain_setup_failures(monkeypatch, caplog, error):
     class Broken:
         def __init__(self, *args, **kwargs):

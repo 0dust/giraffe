@@ -718,14 +718,14 @@ def test_truncated_conversation_is_partial_but_stateless_cap_is_valid(conversati
         assert user['status'] == 'pass'
 
 
-@pytest.mark.parametrize("status,error", [
-    ("completed", "reasoning exhausted the output budget before an answer"),
-    ("failed", "response contained no useful answer output"),
+@pytest.mark.parametrize("status,error,error_code", [
+    ("completed", "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"),
+    ("failed", "response contained no useful answer output", "no_answer_output"),
 ])
-def test_reasoning_budget_exhaustion_is_excluded_from_user_error_rate(status, error):
+def test_reasoning_budget_exhaustion_is_excluded_from_user_error_rate(status, error, error_code):
     records = [record("user-01", identity="ok"), record(
         "user-01", identity="budget", status=status, valid=False, output="",
-        reasoning="thinking", error=error)]
+        reasoning="thinking", error=error, error_code=error_code)]
     user = row(summarize(observation(records, users=("user-01",)), records))
     criterion = user["criteria"]["max_error_percent"]
     assert criterion["value"] == 0

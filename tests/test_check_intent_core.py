@@ -506,7 +506,7 @@ async def test_reasoning_budget_does_not_hide_real_serving_failure():
     run = runner._Run(config, None, None)
     base = dict(target="t", fixture_id="f", scenario="warm", check_ids=["serving"], started_at="now")
     run.records = [RequestRecord(id="good", status="completed", valid=True, **base),
-        RequestRecord(id="budget", status="completed", error=REASONING_BUDGET_ERROR,
+        RequestRecord(id="budget", status="completed", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted",
                       finish_reason="length", reasoning="thinking", **base),
         RequestRecord(id="failure", status="failed", **base)]
     stats = runner._stats(run.records)

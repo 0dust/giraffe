@@ -72,14 +72,14 @@ def test_older_counting_pair_with_different_retention_is_not_comparable():
             data.pop("reasoning_stripped", None)  # main never wrote this key
             data.pop("outcome", None)
             report.requests[index] = RequestRecord.model_validate(data)
-        # Load the file as main wrote it: schema 6 with no counting-version key.
+        # Load the file without its counting-version key, as main wrote it.
         data = json.loads(report.model_dump_json())
         data["manifest"].pop("outcome_counting_version", None)
         for item in data["requests"]:
             item.pop("outcome", None)
         return RunReport.model_validate(data)
 
-    assert saved("x", True).schema_version == "6"
+    assert saved("x", True).schema_version == "7"
     assert saved("x", True).manifest["outcome_counting_version"] == 1
     result = compare_baseline(saved("current", False), saved("baseline", True))
     target = result.baseline["targets"][0]

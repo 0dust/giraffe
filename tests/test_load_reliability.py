@@ -267,6 +267,7 @@ def test_runner_built_failure_records_leave_client_preparation_unrecorded(endpoi
         measured = [r for r in report.requests if r.client_preparation_ms is not None]
         # Runner-built failure records were never timed by the client: unrecorded, not 0 ms.
         assert failed and all(r.client_preparation_ms is None for r in failed)
+        assert {(r.error_code, r.exception_class) for r in failed} == {("client_failure", "OSError")}
         assert measured and all(r.client_preparation_ms == .5 for r in measured)
         window = 'full:sustained'
         sustained = [r for r in report.requests if r.scenario == 'sustained']

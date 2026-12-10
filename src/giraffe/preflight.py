@@ -12,11 +12,11 @@ from collections.abc import Callable
 import httpx
 from pydantic import Field, SecretStr, field_validator, model_validator
 
-from . import outbound, states
+from . import outbound, reason_codes as rc, states
 from .caps import (
     MAX_PREFLIGHT_BODY_BYTES, MAX_PREFLIGHT_HEADER_CHARS,
 )
-from giraffe.client import NO_ANSWER_ERROR, REASONING_BUDGET_ERROR, LLMClient, _headers, models_url
+from giraffe.client import LLMClient, _headers, models_url
 from giraffe.models import Deployment, Model, RequestSpec, RunConfig, Target
 
 
@@ -24,9 +24,12 @@ logger = logging.getLogger(__name__)
 
 
 class PreflightError(Exception):
-    def __init__(self, message: str, *, blocking: bool = True, no_answer: bool = False):
+    def __init__(self, message: str, *, blocking: bool = True, no_answer: bool = False,
+                 code: str | None = None):
         super().__init__(message)
         self.blocking = blocking
+        # Client-setup code of the wrapped error (reason_codes.CLIENT_SETUP_ERROR_CODES), if any.
+        self.code = code
         self.inference_requests_sent = 0
         # The server completed a well-formed response, but it carried no visible answer.
         self.no_answer = no_answer
@@ -125,7 +128,7 @@ async def discover_models(body: ModelDiscovery, *, allow_manual: bool = False,
     try:
         headers = _headers(target)
     except ValueError as error:
-        raise PreflightError(str(error)) from None
+        raise PreflightError(str(error), code=getattr(error, "code", None)) from None
     url = models_url(target.url)
     try:
         verify = ssl.create_default_context(cafile=body.ca_bundle) if body.ca_bundle else True
@@ -284,7 +287,7 @@ async def _check_target(target: Target, config: RunConfig, *,
             try:
                 _headers(target)
             except ValueError as error:
-                raise PreflightError(str(error)) from None
+                raise PreflightError(str(error), code=getattr(error, "code", None)) from None
             async with _PreflightClient(target, config) as client:
                 client.on_sent = on_sent
                 record = await client.execute(RequestSpec(
@@ -330,7 +333,7 @@ async def _check_target(target: Target, config: RunConfig, *,
                 raise PreflightError(message)
         blocking = record.http_status == 404 and not record.workload.get("model_not_served")
         if record.http_status is None:
-            error = record.error or ""
+            error = record.exception_class or ""
             timeout = "Timeout" in error
             blocking = not timeout and any(name in error for name in (
                 "ConnectError", "SSLError", "ConnectionError", "ConnectionRefusedError",
@@ -362,6 +365,6 @@ async def _check_target(target: Target, config: RunConfig, *,
                        "32-token test. Check the model's settings or continue with its name.")
         raise PreflightError(message, blocking=blocking,
                              no_answer=record.http_status is not None and 200 <= record.http_status < 300
-                             and record.error in {REASONING_BUDGET_ERROR, NO_ANSWER_ERROR})
+                             and record.error_code in {rc.REASONING_BUDGET_EXHAUSTED, rc.NO_ANSWER_OUTPUT})
     return {"status": states.CONNECTION_CONNECTED, "model": target.model, "latency_ms": round(record.elapsed_ms, 1),
             "message": "The model returned an answer. Your endpoint is ready for checks."}

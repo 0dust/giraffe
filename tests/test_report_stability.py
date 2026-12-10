@@ -47,15 +47,15 @@ def test_saved_default_derived_values_are_used_without_recomputation(chunks, mon
     assert build_performance(saved, target="local")["targets"][0]["summaries"][target["default_window"]]["metrics"]["response_latency"]["value"] != 987654
 
 
-@pytest.mark.parametrize("version", [6, "6"])
+@pytest.mark.parametrize("version", [7, "7"])
 def test_supported_saved_schema_forms_load_as_current_string(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
     assert is_supported_schema(version)
-    assert RunReport.model_validate(raw).schema_version == "6"
+    assert RunReport.model_validate(raw).schema_version == "7"
 
 
-@pytest.mark.parametrize("version", [2, 3, 4, 5, "5"])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, "5", 6, "6"])
 def test_older_saved_schemas_ask_for_a_rerun(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
@@ -82,7 +82,7 @@ def test_older_saved_schema_is_rejected_by_cli_and_listed_unsupported_by_web(tmp
     assert message in json.dumps(row)
 
 
-@pytest.mark.parametrize("version", [True, None, "unknown", "7", 7])
+@pytest.mark.parametrize("version", [True, None, "unknown", "8", 8])
 def test_unsupported_saved_schemas_are_rejected(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
@@ -148,7 +148,7 @@ def test_streamed_export_preserves_stored_default_summary(tmp_path):
     assert "derived_recomputed" not in exported["observations"]
 
 
-@pytest.mark.parametrize("source_schema", [6, None])
+@pytest.mark.parametrize("source_schema", [7, None])
 def test_baseline_save_canonicalizes_integer_and_unversioned_sources(tmp_path, source_schema):
     from giraffe.reporting import save_baseline_report
     raw = json.loads("".join(_report_json_chunks(make_report(count=5))))
@@ -160,7 +160,7 @@ def test_baseline_save_canonicalizes_integer_and_unversioned_sources(tmp_path, s
     source.write_text(json.dumps(raw))
     destination = tmp_path / "baseline.json"
     save_baseline_report(source, destination)
-    assert json.loads(destination.read_text())["schema_version"] == "6"
+    assert json.loads(destination.read_text())["schema_version"] == "7"
     assert destination.stat().st_ino != source.stat().st_ino
 
 
@@ -303,9 +303,9 @@ def test_empty_comparison_summary_separates_excluded_metrics_with_a_period():
 
 
 @pytest.mark.parametrize(("version", "older"), [
-    (5, True), ("5", True), (1, True), ("1", True), (6, None), ("6", None),
+    (5, True), ("5", True), (1, True), ("1", True), (6, True), ("6", True), (7, None), ("7", None),
     ("0", False), ("05", False), (" 5", False), ("5 ", False), pytest.param("9" * 5000, False, id="5000-digit-str"), pytest.param(10 ** 5000, False, id="5000-digit-int"),
-    ("²", False), ("٣", False), ("-1", False), (-1, False), ("7", False), (7, False), ("", False),
+    ("²", False), ("٣", False), ("-1", False), (-1, False), ("8", False), (8, False), ("", False),
     (True, False), (False, False), (None, False), (5.0, False), ("5.0", False), (["5"], False), ({}, False),
 ])
 def test_report_schema_error_is_total(version, older):

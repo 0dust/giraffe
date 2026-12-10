@@ -889,6 +889,8 @@ def test_httpx_timeouts_before_headers_have_transport_aware_status(monkeypatch, 
         assert result.status == status and result.http_status is None
         category = "request failed" if status == "failed" else "request timeout"
         assert result.error == f"{category} ({error_type.__name__})"
+        assert (result.error_code, result.exception_class) == (
+            "request_failed" if status == "failed" else "transport_timeout", error_type.__name__)
         assert "SECRET" not in result.error
 
     run_virtual(monkeypatch, scenario())
@@ -908,6 +910,7 @@ def test_connection_failure_remains_distinct_from_timeout_and_sanitized(monkeypa
             result = await client.execute(spec())
         assert result.status == "failed" and result.http_status is None
         assert result.error == "request failed (ConnectError)"
+        assert (result.error_code, result.exception_class) == ("request_failed", "ConnectError")
 
     run_virtual(monkeypatch, scenario())
 
@@ -918,6 +921,7 @@ def test_intentional_disconnect_differs_from_timeout(monkeypatch):
         async with client:
             result = await client.execute(spec(cancel_after_ms=30))
         assert result.status == "cancelled" and result.error == "intentional cancellation"
+        assert (result.error_code, result.exception_class) == ("intentional_cancellation", None)
         assert not result.valid and result.output == "42" and response.closed
 
     run_virtual(monkeypatch, scenario())
@@ -935,6 +939,7 @@ def test_run_cancellation_returns_partial_record_and_closes_connection(monkeypat
             task.cancel()
             result = await task
         assert result.status == "cancelled" and result.error == "run cancelled"
+        assert (result.error_code, result.exception_class) == ("external_cancellation", None)
         assert result.output == "42" and response.closed
 
     run_virtual(monkeypatch, scenario())

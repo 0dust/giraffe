@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from giraffe import clock
+from giraffe import reason_codes as rc
 from .models import MAX_PLANNED_ARRIVALS, Limits, RequestRecord, RequestSpec, TrafficConfig
 
 
@@ -310,9 +311,10 @@ async def run_stage(
         # Preserve transport cancellation provenance, including designed stops.
         if record.status == "cancelled" and record.load_point is not None:
             if record.termination_reason not in AUTHORITATIVE_TERMINATION_REASONS:
-                record.error = (
+                record.error, record.error_code, record.exception_class = (
                     "overall run deadline reached" if drain_expired
-                    else "; ".join(reasons) or "run stopped"
+                    else "; ".join(reasons) or "run stopped",
+                    rc.LOAD_STAGE_CANCELLED, None,
                 )
             record.load_point["cancellation_reason"] = record.error
 

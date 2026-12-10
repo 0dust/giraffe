@@ -31,7 +31,7 @@ from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnre
 COMPACT_REQUEST_FIELDS = frozenset({
     "id", "target", "fixture_id", "scenario", "condition_id", "check_ids", "status",
     "valid", "score", "elapsed_ms", "first_output_ms", "max_stream_gap_ms", "dispatch_ms", "completed_ms",
-    "started_at", "completed_at", "intentional", "http_status", "error", "score_message",
+    "started_at", "completed_at", "intentional", "http_status", "error", "error_code", "score_message",
     "output_chars", "stream", "finish_reason", "input_tokens", "output_tokens", "evaluation_error",
     "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
     "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms",
