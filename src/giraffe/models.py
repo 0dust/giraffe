@@ -2631,6 +2631,16 @@ class RequestRecord(PersistedModel):
         return (self.last_read_output_tokens - self.first_read_output_tokens) * 1000 / (self.last_output_ms - self.first_output_ms)
 
 
+class Reason(PersistedModel):
+    """One machine-readable cause of a check verdict (``reason_codes.VERDICT_REASONS``).
+
+    No validator on purpose: saved reports must load, and verdict overlays write
+    ``CheckResult.reasons`` in place. ``reason_codes.check_reasons`` checks it.
+    """
+    code: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class CheckResult(PersistedModel):
     id: str
     target: str
@@ -2647,6 +2657,8 @@ class CheckResult(PersistedModel):
     detail: str | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)
     evidence_ids: list[str] = Field(default_factory=list)
+    # reasons[0] is the cause the summary states; later entries are context. Pass checks carry none.
+    reasons: list[Reason] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
     def serialize_finding_metadata(self, handler):
@@ -2654,6 +2666,8 @@ class CheckResult(PersistedModel):
         for name in ("finding_summary", "remediation", "caveat", "detail"):
             if getattr(self, name) is None:
                 value.pop(name, None)
+        if not self.reasons:
+            value.pop("reasons", None)
         return value
 
     @model_validator(mode="before")

@@ -1,0 +1,756 @@
+"""Verdict reasons (``CheckResult.reasons``): model, helpers, gates G1-G4 and the PR 2 sites."""
+from __future__ import annotations
+
+import ast
+import json
+import logging
+import re
+from pathlib import Path
+
+import pytest
+
+import giraffe
+from giraffe import reason_codes as rc, states
+from giraffe.models import CheckResult, Reason, RequestRecord
+from tests.reasons import assert_reasons
+
+SRC = Path(giraffe.__file__).parent
+TESTS = Path(__file__).parent
+
+
+# --- Model and helpers --------------------------------------------------------------------------
+
+def test_reasons_are_dropped_from_the_dump_when_empty_and_kept_otherwise():
+    check = CheckResult(id="serving", target="t", title="Serving", status="pass", summary="ok")
+    assert "reasons" not in check.model_dump(mode="json")
+    assert "reasons" not in json.loads(check.model_dump_json())
+    keys = list(check.model_dump(mode="json"))
+    blocked = check.model_copy(update={"status": "blocked", "reasons": [rc.reason("internal_error")]})
+    dumped = blocked.model_dump(mode="json")
+    assert list(dumped)[:len(keys)] == keys and dumped["reasons"] == [{"code": "internal_error", "params": {}}]
+    assert CheckResult.model_validate(dumped).reasons == [Reason(code="internal_error")]
+
+
+def test_lead_puts_the_overlay_first_and_keeps_the_first_duplicate_in_a_new_list():
+    earlier = [rc.reason("not_dispatched"), rc.reason("internal_error")]
+    led = rc.lead(rc.reason("internal_error"), earlier)
+    assert [item.code for item in led] == ["internal_error", "not_dispatched"]
+    assert led is not earlier and [item.code for item in earlier] == ["not_dispatched", "internal_error"]
+    budget = rc.lead(rc.reason("budget_limited", minimum=3), [rc.reason("budget_limited", minimum=4)])
+    assert [item.params for item in budget] == [{"minimum": 3}, {"minimum": 4}]
+
+
+def test_mapped_reason_reads_its_table_and_falls_back_to_the_registered_code(monkeypatch, caplog):
+    table = {"budget": "budget_limited", "pinned": ("budget_limited", {"minimum": 2})}
+    assert rc.mapped_reason(table, "budget") == Reason(code="budget_limited")
+    assert rc.mapped_reason(table, "pinned", observed=1) == Reason(code="budget_limited",
+                                                                   params={"minimum": 2, "observed": 1})
+    with pytest.raises(AssertionError, match="Unmapped verdict cause 'other'"):
+        rc.mapped_reason(table, "other")
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    with caplog.at_level(logging.WARNING, logger="giraffe.reason_codes"):
+        fallback = rc.mapped_reason(table, "other")
+    assert "Unmapped verdict cause 'other'" in caplog.text
+    # The check keeps its branch's own status and sentence.
+    check = CheckResult(id="load", target="t", title="Load", status="inconclusive",
+                        summary="run stopped before sufficient evidence was collected", reasons=[fallback])
+    assert_reasons(check, "unmapped_cause", sentence="run stopped before sufficient evidence")
+
+
+def test_connection_classes_match_the_connection_summary_sentence():
+    from giraffe.reporting import connection_error_classes, connection_summary
+    records = [RequestRecord(id=str(index), target="t", fixture_id="f", scenario="warm", check_ids=["serving"],
+                             started_at="now", status="failed", valid=False, error=f"request failed ({name})",
+                             error_code="request_failed", exception_class=name)
+               for index, name in enumerate(["httpx.ConnectTimeout", "ConnectError", "httpx.ConnectTimeout"])]
+    assert connection_summary(records, "http://t") == "Could not connect to http://t (ConnectTimeout, ConnectError); no checks could run"
+    assert connection_error_classes(records) == ["ConnectTimeout", "ConnectError"]
+    assert rc.VERDICT_REASONS["endpoint_unavailable"].values["error_classes"] == frozenset(rc.CONNECTION_ERROR_CLASSES)
+
+
+# --- G1: runtime check --------------------------------------------------------------------------
+
+def _check(status, reasons=(), check_id="baseline"):
+    return CheckResult(id=check_id, target="t", title="T", status=status, summary="s", reasons=list(reasons))
+
+
+@pytest.mark.parametrize(("check", "problem"), [
+    (_check("inconclusive"), "a non-pass check has no reason"),
+    (_check("pass", [rc.reason("internal_error")]), "a pass check carries reasons"),
+    (_check("blocked", [Reason(code="made_up")]), "unregistered code 'made_up'"),
+    (_check("fail", [rc.reason("internal_error")]), "'internal_error' does not allow status 'fail'"),
+    (_check("inconclusive", [rc.reason("error_threshold_reached")]), "lacks required param 'max_errors'"),
+    (_check("inconclusive", [rc.reason("not_dispatched", url="http://x")]), "undeclared param 'url'"),
+    (_check("inconclusive", [rc.reason("not_dispatched", count=True)]), "param 'count' is not a finite int"),
+    (_check("inconclusive", [rc.reason("endpoint_unresponsive", silence_seconds=float("nan"),
+                                       consecutive_failures=1)]), "param 'silence_seconds' is not a finite float"),
+    (_check("blocked", [rc.reason("client_setup_failed", setup_cause="exception text")]),
+     "param 'setup_cause' has a value outside its vocabulary"),
+    (_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError", "KeyError"])]),
+     "param 'error_classes' has a value outside its vocabulary"),
+    (_check("inconclusive", [rc.reason("baseline_check_not_covered", missing_checks="serving")]),
+     "param 'missing_checks' is not a finite list[str]"),
+    (_check("inconclusive", [rc.reason("baseline_partially_comparable", reason_codes=["invented"], missing_checks=[])]),
+     "param 'reason_codes' has a value outside its vocabulary"),
+    # Later entries are context: registered and well-formed, status not checked.
+    (_check("blocked", [rc.reason("internal_error"), rc.reason("time_limited", planned=1.5)]),
+     "'time_limited' param 'planned' is not a finite int"),
+])
+def test_runtime_gate_rejects_each_rule(check, problem, monkeypatch, caplog):
+    with pytest.raises(AssertionError, match="Invalid verdict reasons: .*" + re.escape(problem)):
+        rc.check_reasons(check)
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    with caplog.at_level(logging.WARNING, logger="giraffe.reason_codes"):
+        rc.check_reasons(check)  # production warns: a labelling bug must not cost a finished run
+    assert problem in caplog.text
+
+
+def test_runtime_gate_requires_reasons_only_for_labelled_checks():
+    unlabelled = _check("fail", check_id="serving")
+    assert "serving" not in rc.LABELLED_CHECKS
+    rc.check_reasons(unlabelled)
+    with pytest.raises(AssertionError, match="no reason"):
+        rc.check_reasons(unlabelled, labelled=True)
+    # Reasons present on an unlabelled check are still checked.
+    with pytest.raises(AssertionError, match="does not allow status"):
+        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="serving"))
+    rc.check_reasons(_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError"]),
+                                     rc.reason("not_dispatched")], check_id="serving"))
+
+
+# --- G2: static pairing gate --------------------------------------------------------------------
+
+# Verdict functions whose status writes PR 2 labelled: (module, function, scope, reasons local).
+# ``scope`` limits a function to the statements inside ``for`` loops over that iterable (the
+# post-ladder overlays of ``_checks``; its ladder belongs to the next PR).
+VERDICT_FUNCTIONS = [
+    ("runner.py", "_checks", "result + workload_results", "reasons"),
+    ("runner.py", "_run_suite", None, "reasons"),
+    ("evidence.py", "_recovered_report", None, "reasons"),
+    ("reporting.py", "compare_baseline", None, "baseline_reasons"),
+    ("cli.py", "_blocked_outputs", None, "reasons"),
+    ("summary_model.py", "checks_with_baseline_notes", None, "reasons"),
+]
+# Non-literal status writes, keyed by function and the status expression's source text.
+# Exempt only from the literal rule: each must still pair reasons.
+NON_LITERAL_STATUSES = {
+    ("compare_baseline", "status"): "the baseline ladder's local; every branch sets baseline_reasons",
+    ("checks_with_baseline_notes", "states.CHECK_BLOCKED"): "the blocked constant",
+}
+# Statuses in a verdict function that are not check verdicts.
+NOT_VERDICTS = {
+    ("compare_baseline", "current_check.status if compatible and current_check.status in {'pass', 'fail'} else 'inconclusive'"):
+        "a metric comparison row's status",
+}
+_NON_PASS = {"fail", "inconclusive", "skipped", "blocked"}
+
+
+def _status_kind(node: ast.AST) -> str:
+    """``pass``, ``non_pass``, ``other`` (a string that is not a check status) or ``non_literal``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return "pass" if node.value == "pass" else "non_pass" if node.value in _NON_PASS else "other"
+    if isinstance(node, ast.IfExp):
+        arms = {_status_kind(node.body), _status_kind(node.orelse)}
+        return "non_literal" if "non_literal" in arms else "pass" if arms == {"pass"} else "non_pass"
+    return "non_literal"
+
+
+def _mentions_reasons(node: ast.AST, local: str) -> bool:
+    for part in ast.walk(node):
+        if isinstance(part, ast.Name) and part.id == local or isinstance(part, ast.Attribute) and part.attr == "reasons":
+            return True
+        if isinstance(part, ast.Attribute) and part.attr in {"reason", "mapped_reason", "lead"} \
+                and isinstance(part.value, ast.Name) and part.value.id == "rc":
+            return True
+    return False
+
+
+def _flat(target: ast.AST) -> list[ast.AST]:
+    return [item for elt in target.elts for item in _flat(elt)] if isinstance(target, (ast.Tuple, ast.List)) else [target]
+
+
+def _writes(statement: ast.stmt) -> list[ast.AST]:
+    return [item for target in getattr(statement, "targets", [getattr(statement, "target", None)])
+            if target is not None for item in _flat(target)] if isinstance(statement, (ast.Assign, ast.AnnAssign)) else []
+
+
+def _pairs(target: ast.AST, written: list[ast.AST], local: str) -> bool:
+    if isinstance(target, ast.Name):
+        return any(isinstance(item, ast.Name) and item.id == local for item in written)
+    receiver = ast.unparse(target.value)
+    return any(isinstance(item, ast.Attribute) and item.attr == "reasons" and ast.unparse(item.value) == receiver
+               for item in written)
+
+
+def _suites(function: ast.AST) -> dict[int, list[ast.stmt]]:
+    suites = {}
+    for node in ast.walk(function):
+        for name in ("body", "orelse", "finalbody"):
+            block = getattr(node, name, None)
+            if isinstance(block, list):
+                for statement in block:
+                    suites[id(statement)] = block
+    return suites
+
+
+def _scoped_nodes(function: ast.AST, scope: str | None) -> list[ast.AST]:
+    if scope is None:
+        return list(ast.walk(function))
+    return [node for loop in ast.walk(function) if isinstance(loop, ast.For) and ast.unparse(loop.iter) == scope
+            for node in ast.walk(loop)]
+
+
+def pairing_problems(module: str, source: str, functions, non_literal=None, not_verdicts=None) -> list[str]:
+    """G2: every non-pass status write in the listed verdict functions writes reasons with it."""
+    non_literal = NON_LITERAL_STATUSES if non_literal is None else non_literal
+    not_verdicts = NOT_VERDICTS if not_verdicts is None else not_verdicts
+    problems, used = [], set()
+    tree = ast.parse(source)
+    for name, scope, local in [(fn, scope, local) for mod, fn, scope, local in functions if mod == module]:
+        matches = [node for node in ast.walk(tree)
+                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name]
+        if not matches:
+            problems.append(f"{module}: verdict function {name} not found")
+            continue
+        function = matches[0]
+        suites = _suites(function)
+
+        def judge(node, value, paired):
+            kind = _status_kind(value)
+            key = (name, ast.unparse(value))
+            if key in not_verdicts:
+                used.add(key)
+                return
+            if kind == "non_literal":
+                if key not in non_literal:
+                    problems.append(f"{module}:{node.lineno}: {name} writes non-literal status {key[1]!r}; list it")
+                    return
+                used.add(key)
+            elif kind != "non_pass":
+                return
+            if not paired:
+                problems.append(f"{module}:{node.lineno}: {name} writes status {key[1]!r} without reasons")
+
+        for node in _scoped_nodes(function, scope):
+            if isinstance(node, ast.Assign):
+                written = _writes(node)
+                values = (_flat(node.value) if isinstance(node.value, ast.Tuple) else None)
+                targets = _writes(node)
+                for index, target in enumerate(targets):
+                    if not (isinstance(target, ast.Name) and target.id == "status"
+                            or isinstance(target, ast.Attribute) and target.attr == "status"):
+                        continue
+                    value = values[index] if values is not None and len(values) == len(targets) else node.value
+                    siblings = [item for statement in suites.get(id(node), [node]) for item in _writes(statement)]
+                    judge(node, value, _pairs(target, written, local) or _pairs(target, siblings, local))
+            elif isinstance(node, ast.Call):
+                keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+                if "status" in keywords:
+                    judge(node, keywords["status"], "reasons" in keywords)
+            elif isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
+                for element in node.value.elts:
+                    if _status_kind(element) in {"non_pass", "pass"}:
+                        judge(node, element, any(_mentions_reasons(other, local)
+                                                 for other in node.value.elts if other is not element))
+                        break
+    for key in set(non_literal) | set(not_verdicts):
+        if key[0] in {fn for mod, fn, _, _ in functions if mod == module} and key not in used:
+            problems.append(f"{module}: listed status {key} no longer exists")
+    return problems
+
+
+def test_every_non_pass_status_write_in_the_verdict_functions_writes_reasons():
+    problems = []
+    for module in sorted({module for module, *_ in VERDICT_FUNCTIONS}):
+        problems += pairing_problems(module, (SRC / module).read_text(encoding="utf-8"), VERDICT_FUNCTIONS)
+    assert problems == []
+
+
+_FN = [("m.py", "verdict", None, "reasons")]
+
+
+@pytest.mark.parametrize(("source", "problem"), [
+    ("def verdict():\n    status = 'fail'\n", "writes status \"'fail'\" without reasons"),
+    ("def verdict():\n    status, summary = 'blocked', 'x'\n", "without reasons"),
+    ("def verdict(check):\n    check.status = 'inconclusive'\n    other.reasons = []\n", "without reasons"),
+    ("def verdict(check):\n    check.status, check.summary = 'skipped', 'x'\n", "without reasons"),
+    ("def verdict():\n    return CheckResult(id='a', status='fail', summary='x')\n", "without reasons"),
+    ("def verdict():\n    return 'fail', 'summary'\n", "without reasons"),
+    ("def verdict():\n    outcome(status='inconclusive', text='x')\n", "without reasons"),
+    ("def verdict(row):\n    row.update(status='fail')\n", "without reasons"),
+    ("def verdict(x):\n    status = 'blocked' if x else 'fail'\n", "without reasons"),
+    ("def verdict(x):\n    status = 'pass' if x else 'inconclusive'\n", "without reasons"),
+    ("def verdict(x):\n    if x:\n        status = 'fail'\n    reasons = []\n", "without reasons"),
+    ("def verdict(x):\n    status = x.status\n    reasons = []\n", "non-literal status 'x.status'; list it"),
+    ("def verdict(x):\n    CheckResult(status=x, reasons=[])\n", "non-literal status 'x'; list it"),
+    ("def other():\n    pass\n", "verdict function verdict not found"),
+])
+def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
+    assert any(problem in found for found in pairing_problems("m.py", source, _FN, {}, {})), \
+        pairing_problems("m.py", source, _FN, {}, {})
+
+
+@pytest.mark.parametrize("source", [
+    "def verdict():\n    status, summary, reasons = 'fail', 'x', [rc.reason('internal_error')]\n",
+    "def verdict(x):\n    if x:\n        status = 'fail'\n        reasons = [rc.reason('internal_error')]\n",
+    "def verdict(check):\n    check.status = 'inconclusive'\n    check.reasons = rc.lead(rc.reason('not_dispatched'), check.reasons)\n",
+    "def verdict():\n    return CheckResult(id='a', status='fail', summary='x', reasons=[])\n",
+    "def verdict():\n    return 'fail', 'summary', [rc.reason('internal_error')]\n",
+    "def verdict(row):\n    row.update(status='fail', reasons=[])\n",
+    "def verdict(x):\n    status = 'pass' if x else 'pass'\n    check.status = 'pass'\n    record.status = 'completed'\n",
+    "def verdict(x):\n    status = x.status\n    reasons = []\n",  # listed below
+    "def unrelated():\n    status = 'fail'\n\ndef verdict():\n    pass\n",
+])
+def test_pairing_gate_accepts_paired_writes(source):
+    assert pairing_problems("m.py", source, _FN, {("verdict", "x.status"): "listed"}, {}) in (
+        [], ["m.py: listed status ('verdict', 'x.status') no longer exists"])
+
+
+def test_pairing_gate_scopes_a_function_to_its_overlay_loops_and_checks_listed_sites():
+    source = ("def verdict(result):\n    status = 'fail'\n    for check in result + more:\n"
+              "        check.status = 'inconclusive'\n")
+    scoped = [("m.py", "verdict", "result + more", "reasons")]
+    assert pairing_problems("m.py", source, scoped, {}, {}) == [
+        "m.py:4: verdict writes status \"'inconclusive'\" without reasons"]
+    # A listed non-literal site must still pair reasons; a listed non-verdict is skipped.
+    assert pairing_problems("m.py", "def verdict(x):\n    status = x.status\n", _FN,
+                            {("verdict", "x.status"): "listed"}, {}) == [
+        "m.py:2: verdict writes status 'x.status' without reasons"]
+    assert pairing_problems("m.py", "def verdict(x):\n    status = x.status\n", _FN,
+                            {}, {("verdict", "x.status"): "row"}) == []
+
+
+def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
+    source = (SRC / "runner.py").read_text(encoding="utf-8")
+    line = "            check.reasons = rc.lead(run.memory_limit_reason, check.reasons)\n"
+    assert line in source
+    problems = pairing_problems("runner.py", source.replace(line, ""), VERDICT_FUNCTIONS)
+    assert len(problems) == 1 and "_run_suite writes status \"'inconclusive'\" without reasons" in problems[0]
+
+
+# --- G3: static call gate -----------------------------------------------------------------------
+
+def _rc_call(node: ast.AST, name: str) -> bool:
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == name
+            and isinstance(node.func.value, ast.Name) and node.func.value.id in {"rc", "reason_codes"})
+
+
+def call_problems(module: str, source: str) -> list[str]:
+    """G3: every ``rc.reason`` call names a registered literal code with exactly its params."""
+    problems = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("reason_codes") \
+                and any(alias.name in {"reason", "mapped_reason"} for alias in node.names):
+            problems.append(f"{module}:{node.lineno}: call the helpers as rc.reason / rc.mapped_reason")
+        if _rc_call(node, "reason"):
+            code = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else None
+            spec = rc.VERDICT_REASONS.get(code)
+            if spec is None:
+                problems.append(f"{module}:{node.lineno}: reason code {ast.unparse(node.args[0]) if node.args else None} is not a registered literal")
+                continue
+            names = [keyword.arg for keyword in node.keywords]
+            if len(node.args) != 1 or None in names:
+                problems.append(f"{module}:{node.lineno}: {code} takes only keyword params")
+            elif missing := set(spec.required) - set(names):
+                problems.append(f"{module}:{node.lineno}: {code} lacks {sorted(missing)}")
+            elif extra := set(names) - set(spec.required) - set(spec.optional):
+                problems.append(f"{module}:{node.lineno}: {code} has undeclared {sorted(extra)}")
+        if _rc_call(node, "mapped_reason"):
+            table = node.args[0] if node.args else None
+            if not (isinstance(table, ast.Attribute) and isinstance(table.value, ast.Name)
+                    and table.value.id == "rc" and table.attr in rc.VERDICT_REASON_MAPS
+                    and getattr(rc, table.attr, None) is rc.VERDICT_REASON_MAPS[table.attr]):
+                problems.append(f"{module}:{node.lineno}: mapped_reason needs a table from VERDICT_REASON_MAPS")
+    return problems
+
+
+def test_every_reason_call_uses_a_registered_code_with_its_params():
+    problems = []
+    for path in sorted(SRC.rglob("*.py")):
+        if path.name != "reason_codes.py":
+            problems += call_problems(path.name, path.read_text(encoding="utf-8"))
+    assert problems == []
+
+
+def test_every_mapping_table_maps_to_registered_codes_with_declared_params():
+    for name, table in rc.VERDICT_REASON_MAPS.items():
+        assert getattr(rc, name) is table
+        for value in table.values():
+            code, fixed = (value, {}) if isinstance(value, str) else value
+            spec = rc.VERDICT_REASONS[code]
+            assert set(fixed) <= set(spec.required) | set(spec.optional)
+
+
+@pytest.mark.parametrize(("source", "problem"), [
+    ("rc.reason('made_up')", "'made_up' is not a registered literal"),
+    ("rc.reason(code)", "code is not a registered literal"),
+    ("rc.reason('error_threshold_reached')", "error_threshold_reached lacks ['max_errors']"),
+    ("rc.reason('not_dispatched', url='x')", "not_dispatched has undeclared ['url']"),
+    ("rc.reason('not_dispatched', **params)", "not_dispatched takes only keyword params"),
+    ("rc.reason('internal_error', 'extra')", "internal_error takes only keyword params"),
+    ("rc.mapped_reason(TABLE, key)", "mapped_reason needs a table from VERDICT_REASON_MAPS"),
+    ("rc.mapped_reason(rc.NOT_A_TABLE, key)", "mapped_reason needs a table from VERDICT_REASON_MAPS"),
+    ("from giraffe.reason_codes import reason", "call the helpers as rc.reason"),
+])
+def test_call_gate_fails_for_each_bad_call(source, problem):
+    problems = call_problems("m.py", source)
+    assert len(problems) == 1 and problem in problems[0], problems
+
+
+def test_call_gate_accepts_good_calls():
+    assert call_problems("m.py", "rc.reason('error_threshold_reached', max_errors=3)\n"
+                                 "rc.reason('budget_limited')\nrc.reason('time_limited', minimum_seconds=1)") == []
+
+
+# --- G4: coverage gate --------------------------------------------------------------------------
+
+def _parametrized_values(function: ast.AST, module_values: dict, name: str) -> list[ast.AST]:
+    values = []
+    for decorator in function.decorator_list:
+        if not (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
+                and decorator.func.attr == "parametrize" and len(decorator.args) >= 2):
+            continue
+        names, rows = decorator.args[:2]
+        names = ([part.strip() for part in names.value.split(",")] if isinstance(names, ast.Constant)
+                 else [part.value for part in getattr(names, "elts", []) if isinstance(part, ast.Constant)])
+        if name not in names:
+            continue
+        rows = module_values.get(rows.id, rows) if isinstance(rows, ast.Name) else rows
+        for row in getattr(rows, "elts", []):
+            if isinstance(row, ast.Call) and isinstance(row.func, ast.Attribute) and row.func.attr == "param":
+                row = ast.Tuple(elts=row.args) if len(names) > 1 else (row.args[0] if row.args else None)
+            if len(names) == 1:
+                values.append(row)
+            elif isinstance(row, ast.Tuple) and len(row.elts) == len(names):
+                values.append(row.elts[names.index(name)])
+    return values
+
+
+def asserted_codes(tree: ast.AST) -> set[str]:
+    """Codes given to ``assert_reasons`` as its code argument, literally or through ``parametrize``."""
+    codes = set()
+    module_values = {target.id: node.value for node in getattr(tree, "body", [])
+                     if isinstance(node, ast.Assign) for target in node.targets if isinstance(target, ast.Name)}
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        params = {arg.arg for arg in function.args.args}
+        for call in ast.walk(function):
+            if not (isinstance(call, ast.Call) and len(call.args) >= 2 and (
+                    isinstance(call.func, ast.Name) and call.func.id == "assert_reasons"
+                    or isinstance(call.func, ast.Attribute) and call.func.attr == "assert_reasons")):
+                continue
+            code = call.args[1]
+            if isinstance(code, ast.Constant) and code.value in rc.VERDICT_REASONS:
+                codes.add(code.value)
+            elif isinstance(code, ast.Name) and code.id in params:
+                codes |= {fed.value for fed in _parametrized_values(function, module_values, code.id)
+                          if isinstance(fed, ast.Constant) and fed.value in rc.VERDICT_REASONS}
+    return codes
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("def test_a():\n    assert_reasons(check, 'internal_error', sentence='x')", {"internal_error"}),
+    ("def test_a():\n    reasons.assert_reasons(check, 'internal_error', sentence='x')", {"internal_error"}),
+    ("@pytest.mark.parametrize(('x', 'code'), [(1, 'internal_error'), pytest.param(2, 'not_dispatched')])\n"
+     "def test_a(x, code):\n    assert_reasons(check, code, sentence='x')", {"internal_error", "not_dispatched"}),
+    ("CASES = [('internal_error', 1)]\n@pytest.mark.parametrize(('code', 'x'), CASES)\n"
+     "def test_a(code, x):\n    assert_reasons(check, code, sentence='x')", {"internal_error"}),
+    # Not counted: the code appears, but not as assert_reasons' code argument.
+    ("def test_a():\n    assert check.reasons[0].code == 'internal_error'", set()),
+    ("def test_a():\n    check = make(reasons=[rc.reason('internal_error')])\n    assert_reasons(check, other, sentence='x')",
+     set()),
+    ("def test_a():\n    assert_reasons(check, 'not_dispatched', sentence='internal_error')", {"not_dispatched"}),
+    ("@pytest.mark.parametrize(('code', 'other'), [('internal_error', 'not_dispatched')])\n"
+     "def test_a(code, other):\n    assert_reasons(check, code, sentence=other)", {"internal_error"}),
+])
+def test_coverage_gate_counts_only_the_code_argument_of_assert_reasons(source, expected):
+    assert asserted_codes(ast.parse(source)) == expected
+
+
+def test_every_verdict_reason_is_asserted_by_a_test():
+    asserted = set()
+    for path in TESTS.rglob("test_*.py"):
+        asserted |= asserted_codes(ast.parse(path.read_text(encoding="utf-8")))
+    assert sorted(set(rc.VERDICT_REASONS) - asserted) == []
+
+
+# --- Contract snapshot ---------------------------------------------------------------------------
+
+def test_verdict_reasons_are_a_closed_snapshot():
+    def values(spec):
+        return {name: sorted(value) if isinstance(value, frozenset) else value for name, value in spec.values.items()}
+    snapshot = {code: [sorted(spec.statuses), dict(spec.required), dict(spec.optional), values(spec)]
+                for code, spec in sorted(rc.VERDICT_REASONS.items())}
+    assert list(snapshot) == [
+        "baseline_check_not_covered", "baseline_load_acceptance_unverified", "baseline_nothing_comparable",
+        "baseline_partially_comparable", "baseline_regression", "blocked_before_start", "budget_limited",
+        "client_setup_failed", "endpoint_unavailable", "endpoint_unresponsive", "error_threshold_reached",
+        "giraffe_stopped_before_finish", "internal_error", "memory_limit_reached", "not_dispatched",
+        "run_blocked_before_check", "run_stopped_by_user", "time_limited", "unmapped_cause",
+    ]
+    assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
+    assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
+        "credential_env_missing", "http_client_error", "local_os_error", "tokenizer_unavailable"]}]
+    assert snapshot["blocked_before_start"][3] == {"blocker": ["open_file_limit", "preflight_failed",
+                                                              "tokenizer_unavailable"]}
+    assert snapshot["baseline_nothing_comparable"][3] == {
+        "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"]}
+    assert rc.VERDICT_REASON_MAPS == {}
+    assert rc.LABELLED_CHECKS == frozenset({"baseline"})
+    assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
+               and set(spec.values) <= set(spec.required) | set(spec.optional)
+               and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES
+               for spec in rc.VERDICT_REASONS.values())
+    for spec in rc.VERDICT_REASONS.values():
+        for value in spec.values.values():
+            assert isinstance(value, frozenset) or isinstance(getattr(states, value), (dict, frozenset, set))
+
+
+# --- PR 2 sites: overlays after the ladder (runner._checks) -------------------------------------
+
+def _stopped_serving(stop_reason, **settings):
+    """``_checks`` for a serving check the stop left unfinished with no requests."""
+    from giraffe import runner
+    from tests.test_runner import config
+    run = runner._Run(config(checks=["serving"], **settings), None, None)
+    run.unfinished["service"].add("serving")
+    run.reason = stop_reason
+    return run, next(check for check in runner._checks(run, run.config.targets[0]) if check.id == "serving")
+
+
+def test_user_stop_overlay_leads_with_its_code():
+    from giraffe.planning import request_plan
+    run, check = _stopped_serving(states.STOP_CANCELLED_BY_USER)
+    planned = request_plan(run.config)["planned_total"]
+    assert check.status == "inconclusive" and check.metrics["reason_code"] == "unfinished"
+    assert_reasons(check, "run_stopped_by_user", sentence=f"Stopped by you after 0 of {planned} planned requests.",
+                   sent=0, planned=planned)
+
+
+def test_budget_overlay_leads_with_its_code():
+    _, check = _stopped_serving(states.STOP_REQUEST_BUDGET)
+    assert_reasons(check, "budget_limited", sentence="Request budget reached before this check finished.",
+                   minimum=check.remediation["minimum"])
+
+
+def test_deadline_overlay_leads_with_its_code():
+    _, check = _stopped_serving(states.STOP_MAX_DURATION)
+    assert_reasons(check, "time_limited", sentence="Run deadline reached before this check finished.")
+
+
+def test_error_threshold_overlay_leads_with_its_code():
+    _, check = _stopped_serving(states.STOP_ERROR_THRESHOLD, stop_after_errors=7)
+    assert_reasons(check, "error_threshold_reached",
+                   sentence="Run stopped after the configured number of request errors", max_errors=7)
+
+
+def test_disconnected_overlay_names_the_transport_classes_and_keeps_the_status():
+    from giraffe import runner
+    from tests.test_runner import config
+    run = runner._Run(config(checks=["serving"]), None, None)
+    run.records = [RequestRecord(id=str(index), target="service", fixture_id="f", scenario="warm",
+                                 check_ids=["serving"], started_at="now", status="failed", valid=False,
+                                 error=f"request failed ({name})", error_code="request_failed", exception_class=name)
+                   for index, name in enumerate(["ConnectError", "httpx.ConnectTimeout", "ConnectError"])]
+    check = next(check for check in runner._checks(run, run.config.targets[0]) if check.id == "serving")
+    assert check.status in {"fail", "inconclusive", "blocked"}
+    assert check.remediation == {"action": "review_check", "check": "access", "code": "endpoint_unavailable"}
+    assert_reasons(check, "endpoint_unavailable",
+                   sentence="Could not connect to http://localhost:1234 (ConnectError, ConnectTimeout); no checks could run.",
+                   error_classes=["ConnectError", "ConnectTimeout"])
+
+
+def test_preparation_failure_overlay_turns_a_pass_inconclusive_with_its_code(monkeypatch):
+    from giraffe import load_test, runner
+    from giraffe.models import RunConfig, Target
+    target = Target(name="service", url="http://service", model="test")
+    run = runner._Run(RunConfig(targets=[target], checks=["load"]), None, None)
+    run.records = [RequestRecord(id="r", target="service", fixture_id="f", scenario="warm", check_ids=["load"],
+                                 started_at="now", status="failed", valid=False, not_dispatched=True)]
+    monkeypatch.setattr(load_test, "result", lambda *args: CheckResult(
+        id="load", target=target.name, title="Load", status="pass", summary="Load accepted."))
+    check = next(check for check in runner._checks(run, target) if check.id == "load")
+    assert check.metrics["reason_code"] == "not_dispatched"
+    assert_reasons(check, "not_dispatched", sentence="1 request(s) could not be prepared locally and were not sent")
+
+
+def test_ladder_reasons_stay_after_an_overlay_code(monkeypatch):
+    """An earlier reason stays second; the overlay assigns a new list (results are shallow-copied)."""
+    from giraffe import load_test, runner
+    from giraffe.models import RunConfig, Target
+    target = Target(name="service", url="http://service", model="test")
+    run = runner._Run(RunConfig(targets=[target], checks=["load"]), None, None)
+    run.records = [RequestRecord(id=str(index), target="service", fixture_id="f", scenario="warm",
+                                 check_ids=["load"], started_at="now", status="failed", valid=False,
+                                 error="request failed (ConnectError)", error_code="request_failed",
+                                 exception_class="ConnectError") for index in range(2)]
+    earlier = [rc.reason("internal_error")]
+    monkeypatch.setattr(load_test, "result", lambda *args: CheckResult(
+        id="load", target=target.name, title="Load", status="blocked", summary="1: x", reasons=earlier))
+    check = next(check for check in runner._checks(run, target) if check.id == "load")
+    assert [item.code for item in check.reasons] == ["endpoint_unavailable", "internal_error"]
+    assert check.reasons is not earlier and [item.code for item in earlier] == ["internal_error"]
+
+
+# --- PR 2 sites: journal recovery, baseline check, synthesised checks ----------------------------
+
+def test_journal_recovery_replaces_reasons_with_its_own(tmp_path):
+    from giraffe.evidence import EvidenceWriter, recover_evidence
+    writer = EvidenceWriter(tmp_path, {"config": {"retention": "all"}}, run_id="original")
+    for index in range(3):
+        writer.record_finished(RequestRecord(id=f"request-{index}", target="local", fixture_id="f",
+                                             scenario="warm", check_ids=["correctness"], started_at="now",
+                                             status="completed", valid=True))
+    journalled = CheckResult(id="serving", target="local", title="Serving", status="fail", summary="Errors.",
+                             reasons=[rc.reason("endpoint_unavailable", error_classes=["ConnectError"])])
+    writer.progress({"event": "check_finished", "check": journalled.model_dump(mode="json")})
+    writer.close()
+    report = recover_evidence(tmp_path, {})
+    assert {check.id for check in report.checks} == {"serving", "correctness"}
+    for check in report.checks:
+        assert_reasons(check, "giraffe_stopped_before_finish",
+                       sentence="Giraffe stopped before this run finished; 3 requests recorded.", requests_recorded=3)
+        assert len(check.reasons) == 1
+
+
+@pytest.fixture
+def baseline_reports():
+    from tests.test_reporting import make_report
+    return make_report(count=5), make_report("baseline", count=5)
+
+
+def test_baseline_regression_reason(baseline_reports):
+    from giraffe.reporting import compare_baseline
+    from tests.test_reporting import baseline_check, make_report
+    current, previous = make_report(count=5, latency=500), baseline_reports[1]
+    check = baseline_check(compare_baseline(current, previous))
+    assert_reasons(check, "baseline_regression", sentence="material metric regression(s) against baseline.",
+                   load_regressions=0, baseline_run_id="baseline", uncompared_reason_codes=[])
+    assert check.reasons[0].params["metric_regressions"] == check.metrics["regressions"] > 0
+
+
+def test_baseline_nothing_comparable_reason_lists_the_baseline_codes(baseline_reports):
+    from giraffe.reporting import compare_baseline
+    from tests.test_reporting import baseline_check
+    current, previous = baseline_reports
+    current.manifest["timing_measurement_version"] = 3
+    previous.manifest["timing_measurement_version"] = 2
+    check = baseline_check(compare_baseline(current, previous))
+    assert_reasons(check, "baseline_nothing_comparable", sentence="Nothing comparable between the runs. Client timing",
+                   reason_codes=["timing_method_differs"], missing_checks=["correctness"])
+
+
+def test_baseline_nothing_comparable_without_reasons(baseline_reports):
+    from giraffe.reporting import compare_baseline
+    from tests.test_reporting import baseline_check
+    current, previous = baseline_reports
+    for report in (current, previous):
+        report.checks[0].required = False
+        for record in report.requests:
+            record.check_ids = ["correctness"]
+    check = baseline_check(compare_baseline(current, previous))
+    assert check.summary == "Nothing comparable between the runs."
+    assert_reasons(check, "baseline_nothing_comparable", sentence="Nothing comparable between the runs.",
+                   reason_codes=[], missing_checks=[])
+
+
+def test_baseline_partially_comparable_reason(baseline_reports):
+    from giraffe.reporting import compare_baseline
+    from tests.test_reporting import baseline_check
+    current, previous = baseline_reports
+    for report in (current, previous):
+        report.manifest["config"]["checks"].append("scale_down")
+        report.checks.append(CheckResult(id="scale_down", target="local", title="Scale-down",
+                                         status="inconclusive", summary="Not observed."))
+    check = baseline_check(compare_baseline(current, previous))
+    assert_reasons(check, "baseline_partially_comparable", sentence="Baseline comparison is inconclusive: Automatic",
+                   reason_codes=["scale_down_unsupported"], missing_checks=[])
+
+
+def test_baseline_check_not_covered_reason(baseline_reports):
+    from giraffe.reporting import compare_baseline
+    from tests.test_reporting import baseline_check
+    current, previous = baseline_reports
+    for report in (current, previous):
+        for record in report.requests:
+            record.score = None
+    check = baseline_check(compare_baseline(current, previous))
+    assert_reasons(check, "baseline_check_not_covered",
+                   sentence="No comparable verdict metric for selected check(s): correctness.",
+                   missing_checks=["correctness"])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_baseline_load_acceptance_unverified_reason():
+    from giraffe.reporting import compare_baseline
+    from tests.test_load_test_baseline import arrival_report, lose_rate
+    from tests.test_reporting import baseline_check
+    previous = arrival_report()
+    current = previous.model_copy(deep=True)
+    point = lose_rate(current)
+    point["status"] = point["groups"][0]["status"] = "inconclusive"
+    check = baseline_check(compare_baseline(current, previous))
+    assert_reasons(check, "baseline_load_acceptance_unverified",
+                   sentence="1 not established in current. Preservation of previously accepted load is unverified.",
+                   not_established_in_current=1, not_tested_in_current=0, work_changed=0)
+
+
+@pytest.mark.parametrize(("blocker", "code", "expected"), [
+    ("open_files", "blocked_before_start", "open_file_limit"),
+    ("tokenizer", "blocked_before_start", "tokenizer_unavailable"),
+    ("preflight", "blocked_before_start", "preflight_failed"),
+])
+def test_ci_outputs_of_a_blocked_run_name_the_guard(blocker, code, expected, tmp_path, monkeypatch):
+    from giraffe import cli
+    from giraffe.local_tokenizer import TokenizerUnavailable
+    from giraffe.preflight import PreflightError
+    reason = f"{blocker} blocking reason"
+
+    async def prepare(*args):
+        if blocker == "tokenizer":
+            raise TokenizerUnavailable(reason)
+
+    async def preflight(*args, **kwargs):
+        raise PreflightError(reason, blocking=True)
+
+    monkeypatch.setattr("giraffe.local_tokenizer.ensure_tokenizers", prepare)
+    monkeypatch.setattr("giraffe.preflight.check_target", preflight)
+    if blocker == "open_files":
+        monkeypatch.setattr("giraffe.open_files.open_file_guard", lambda *a, **kw: {
+            "errors": [{"msg": reason}], "warnings": []})
+    monkeypatch.setattr("giraffe.cli._run", lambda *a, **kw: pytest.fail("blocked suite executed"))
+    written = []
+    monkeypatch.setattr(cli, "_ci_outputs", lambda report, *args: written.append(report))
+    assert cli.main(["run", "--url", "http://server/v1", "--model", "tiny", "--checks", "access,serving",
+                     "--output", str(tmp_path / "run"), "--junit", str(tmp_path / "blocked.xml")]) == states.EXIT_CODE_BLOCKED
+    [report] = written
+    assert [check.id for check in report.checks] == ["access", "serving"]
+    for check in report.checks:
+        assert check.status == "blocked"
+        assert_reasons(check, code, sentence=reason, blocker=expected)
+
+
+def test_blocked_report_fills_missing_selected_checks_with_their_code():
+    from giraffe.models import RunReport
+    from giraffe.summary_model import checks_with_baseline_notes
+    from tests.test_runner import config
+    report = RunReport(run_id="r", started_at="now", finished_at="now", overall="blocked",
+                       manifest={"config": config(checks=["access", "serving"]).model_dump(mode="json")})
+    checks = [check for check, _ in checks_with_baseline_notes(report)]
+    assert [check.id for check in checks] == ["access", "serving"]
+    for check in checks:
+        assert_reasons(check, "run_blocked_before_check", sentence="Run blocked before this check could execute.")
+
+
+def test_failure_summary_passes_reasons_through(tmp_path):
+    from giraffe.models import RunReport
+    from giraffe.reporting import save_failure_summary
+    report = RunReport(run_id="r", started_at="now", finished_at="now", overall="blocked", manifest={}, checks=[
+        CheckResult(id="serving", target="t", title="Serving", status="pass", summary="ok"),
+        CheckResult(id="access", target="t", title="Access", status="blocked", summary="Internal error.",
+                    reasons=[rc.reason("internal_error")])])
+    save_failure_summary(report, tmp_path, OSError(28, "disk full"))
+    saved = json.loads((tmp_path / "summary.json").read_text())
+    assert "reasons" not in saved["checks"][0]
+    assert saved["checks"][1]["reasons"] == [{"code": "internal_error", "params": {}}]
