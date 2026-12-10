@@ -619,42 +619,148 @@ def test_main_saved_retention_all_vs_none_baselines_are_not_comparable():
     assert compared.overall != "fail"
 
 
-@pytest.mark.parametrize("updates", [
-    {"status": "completed", "valid": False, "finish_reason": "length", "output": "", "reasoning": "thinking",
-     "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"},
-    {"status": "failed", "valid": False, "finish_reason": "length", "output": "", "reasoning": "thinking",
-     "error": "response contained no useful answer output", "error_code": "no_answer_output"},
-    {"status": "cancelled", "valid": False, "intentional": False, "output": "", "http_status": None,
-     "error": "intentional cancellation", "error_code": "intentional_cancellation"},
-    {"status": "failed", "valid": False, "output": "", "http_status": None, "answer_chunks": 0,
-     "error": "request failed (ConnectError)", "error_code": "request_failed", "exception_class": "ConnectError"},
-], ids=lambda updates: updates["error_code"])
-def test_editing_the_saved_error_sentence_changes_no_count(updates):
+_NO_BODY = {"output": "", "reasoning": "", "answer_chunks": 0, "chunks": 0, "response_body_bytes": 0,
+            "output_chars": 0, "first_output_ms": None, "http_status": None, "valid": False}
+_IDENTITY = {**_NO_BODY, "status": "failed", "not_dispatched": True, "sent": False}
+# One saved situation per reader code (enum-request section 7), the fact it must keep proving, and
+# optional changes for the second request.
+SENTENCE_CASES = {
+    "reasoning_budget_exhausted": ({
+        "status": "completed", "valid": False, "finish_reason": "length", "output": "", "reasoning": "thinking",
+        "http_status": 200, "error": "reasoning exhausted the output budget before an answer",
+        "error_code": "reasoning_budget_exhausted"}, {"outcome": "budget_exhausted", "observation": "allow"}, {}),
+    "no_answer_output": ({
+        "status": "failed", "valid": False, "finish_reason": "length", "output": "", "reasoning": "thinking",
+        "http_status": 200, "error": "response contained no useful answer output", "error_code": "no_answer_output"},
+        {"outcome": "budget_exhausted", "preflight_no_answer": True, "calibration_exempt": True},
+        # A calibration answer that stopped with no answer text and no reasoning.
+        {"finish_reason": "stop", "reasoning": "", "scenario": "load_calibration_v45_long_short_answer",
+         "input_tokens": 100}),
+    "intentional_cancellation": ({
+        **_NO_BODY, "status": "cancelled", "intentional": False, "error": "intentional cancellation",
+        "error_code": "intentional_cancellation"}, {"request_failed": False, "probe": True}, {}),
+    "request_failed": ({
+        **_NO_BODY, "status": "failed", "error": "request failed (ConnectError)", "error_code": "request_failed",
+        "exception_class": "ConnectError", "check_ids": ["serving", "access"]},
+        {"connection": True, "no_response": True, "preflight_blocking": True, "access": "blocked"}, {}),
+    "transport_timeout": ({
+        **_NO_BODY, "status": "timeout", "error": "request timeout (PoolTimeout)", "error_code": "transport_timeout",
+        "exception_class": "PoolTimeout"}, {"no_response": False}, {}),
+    "context_length_rejected": ({
+        **_NO_BODY, "status": "failed", "http_status": 400, "error": "HTTP 400: context length rejection",
+        "error_code": "context_length_rejected"}, {"context_rejection": True}, {}),
+    "http_error_status": ({
+        **_NO_BODY, "status": "failed", "http_status": 401, "error": "HTTP 401", "error_code": "http_error_status",
+        "gateway_evidence": {"error_kind": "authentication"}}, {"observation": "deny"}, {}),
+    "identity_unavailable": ({
+        **_IDENTITY, "error": "Test identity credentials are unavailable.", "error_code": "identity_unavailable"},
+        {"observation_reason": "identity_unavailable"}, {}),
+    "identity_changed": ({
+        **_IDENTITY, "error": "Test identity credentials changed after access preflight.",
+        "error_code": "identity_changed"}, {"observation_reason": "identity_changed"}, {}),
+}
+
+
+def _sentence_facts(value, monkeypatch):
+    """Every in-process reader of a saved request diagnostic, on a reloaded report."""
+    import subprocess
+    from pathlib import Path
+
+    from giraffe import gateway_access, preflight
     from giraffe.client import no_response_failure
+    from giraffe.fixtures import reasoning_budget
     from giraffe.reporting import connection_summary
+    from tests.virtual_clock import run_virtual
+
+    loaded = RunReport.model_validate(value)
+    requests = loaded.requests
+    for item in requests:
+        item._gateway_access_metered_reasoning = True  # in-memory flag the client sets beside the budget code
+    first = requests[0]
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def execute(self, spec, **kwargs):
+            return first.model_copy()
+
+    async def preflight_result():
+        if first.status == "cancelled":
+            return "cancelled before the preflight reads the record"
+        original, preflight._PreflightClient = preflight._PreflightClient, Client
+        try:
+            target = Target(name="local", url="http://localhost:8000", model="test")
+            return await preflight._check_target(target, RunConfig(targets=[target]))
+        except preflight.PreflightError as error:
+            return str(error), error.blocking, error.no_answer
+        finally:
+            preflight._PreflightClient = original
+
+    run = runner._Run(RunConfig(targets=[Target(name="local", url="http://localhost:8000", model="test")],
+                                checks=["access", "serving"]), None, None)
+    run.records = list(requests)
+    checks = [(check.id, check.status, check.summary) for check in runner._checks(run, run.config.targets[0])]
+    module = (Path(runner.__file__).parent / "static/run-view.mjs").as_uri()
+    from giraffe.run_wire import COMPACT_REQUEST_FIELDS
+    rows = [item.model_dump(mode="json", include=set(COMPACT_REQUEST_FIELDS)) for item in requests]
+    script = f"import {{isProbe}} from {json.dumps(module)}; console.log(JSON.stringify({json.dumps(rows)}.map(isProbe)))"
+    probes = json.loads(subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True,
+                                       text=True, check=True).stdout)
+    stress = "load_primary_stress_long_short_concurrent_c4"
+    return {
+        "outcome": [request_outcome(item) for item in requests], "counts": count_outcomes(requests),
+        "performance": loaded.performance,
+        "request_failed": [runner._request_failed(item) for item in requests],
+        "serving_failure": [(runner._serving_failure(item, item.scenario), runner._serving_failure(item, stress),
+                             runner._serving_failure(item, "load_calibration_v45_long_short_answer"))
+                            for item in requests],
+        "context_rejection": [runner._context_rejection(item) for item in requests],
+        "no_response": [no_response_failure(item) for item in requests],
+        "reasoning_budget": [reasoning_budget(item) for item in requests],
+        "observation": [gateway_access.observation(item) for item in requests],
+        "connection": connection_summary(requests[:2], "http://service"),
+        "preflight": run_virtual(monkeypatch, preflight_result()),
+        "checks": checks, "probe": probes,
+    }
+
+
+@pytest.mark.parametrize("code", sorted(SENTENCE_CASES))
+def test_editing_the_saved_error_sentence_changes_no_count(code, monkeypatch):
     from tests.test_reporting import make_report
 
+    updates, expected, second = SENTENCE_CASES[code]
     report = make_report(count=4)
-    report.requests[0] = report.requests[0].model_copy(update=updates)
-    report.requests[1] = report.requests[1].model_copy(update=updates)
+    for index, extra in ((0, {}), (1, second)):
+        report.requests[index] = RequestRecord.model_validate(
+            {**report.requests[index].model_dump(), **updates, **extra})
     saved = json.loads(RunReport.model_validate_json(report.model_dump_json()).model_dump_json())
-    assert saved["requests"][0]["error_code"] == updates["error_code"]
+    assert saved["requests"][0]["error_code"] == code
     edited = json.loads(json.dumps(saved))
     for row in edited["requests"]:
         if row.get("error") is not None:
             row["error"] = "edited"
-
-    def facts(value):
-        loaded = RunReport.model_validate(value)
-        requests = loaded.requests
-        return ([request_outcome(item) for item in requests], count_outcomes(requests), loaded.performance,
-                [runner._request_failed(item) for item in requests],
-                [runner._serving_failure(item, item.scenario) for item in requests],
-                [no_response_failure(item) for item in requests],
-                connection_summary(requests[:2], "http://service"))
-
-    before, after = facts(saved), facts(edited)
     assert RunReport.model_validate(edited).requests[0].error == "edited"
-    assert after == before
-    if updates["error_code"] == "reasoning_budget_exhausted":
-        assert before[0][:2] == ["budget_exhausted"] * 2 and before[1]["budget_exhausted"] == 2
+
+    before, after = _sentence_facts(saved, monkeypatch), _sentence_facts(edited, monkeypatch)
+    # The saved situation proves what it is meant to prove before the edit...
+    facts = {
+        "outcome": before["outcome"][0], "request_failed": before["request_failed"][0],
+        "probe": before["probe"][0], "connection": before["connection"] is not None,
+        "no_response": before["no_response"][0], "context_rejection": before["context_rejection"][0],
+        "observation": before["observation"][0][0], "observation_reason": before["observation"][0][1],
+        "preflight_no_answer": isinstance(before["preflight"], tuple) and before["preflight"][2],
+        "preflight_blocking": isinstance(before["preflight"], tuple) and before["preflight"][1],
+        "calibration_exempt": before["outcome"][1] == "failed" and before["serving_failure"][1][2] is False,
+        "access": next(status for check, status, _ in before["checks"] if check == "access"),
+    }
+    assert {key: facts[key] for key in expected} == expected
+    # ...and every reader gives the same answer after only the sentence changed.
+    for key in before:
+        assert after[key] == before[key], key

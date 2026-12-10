@@ -60,18 +60,20 @@ def _check_pair(module: str, where: str, code: ast.AST | None, cls: ast.AST | No
     if need_class and cls is None:
         problems.append(f"{module}:{lineno}: {where} writes error without exception_class")
     if isinstance(code, ast.IfExp):
-        return [*_check_pair(module, where, code.body, None, lineno, False),
-                *_check_pair(module, where, code.orelse, None, lineno, False), *problems]
+        return [*_check_pair(module, where, code.body, cls, lineno, False),
+                *_check_pair(module, where, code.orelse, cls, lineno, False), *problems]
     value = _code_value(code)
     if value is None:
         if (module, ast.unparse(code)) not in NON_LITERAL_CODES:
             problems.append(f"{module}:{lineno}: {where} uses unregistered code expression {ast.unparse(code)!r}")
         return problems
+    no_class = isinstance(cls, ast.Constant) and cls.value is None
     if value not in rc.REQUEST_ERROR_CODES:
         problems.append(f"{module}:{lineno}: {where} uses unknown code {value!r}")
-    elif (cls is not None and value not in CLASS_CODES
-          and not (isinstance(cls, ast.Constant) and cls.value is None)):
+    elif cls is not None and value not in CLASS_CODES and not no_class:
         problems.append(f"{module}:{lineno}: {where} sets exception_class with {value!r}")
+    elif no_class and value in CLASS_CODES:
+        problems.append(f"{module}:{lineno}: {where} writes {value!r} with exception_class=None")
     return problems
 
 
@@ -95,9 +97,12 @@ def _assignment(module: str, node: ast.Assign) -> list[str]:
             if isinstance(elt, ast.Attribute):
                 names.setdefault(ast.unparse(elt.value), {})[elt.attr] = index
         for receiver, fields in names.items():
-            if "error" not in fields or (module, receiver) in NOT_REQUEST_RECORDS:
+            if (module, receiver) in NOT_REQUEST_RECORDS or not {"error", "error_code"} & fields.keys():
                 continue
             where = f"{receiver}.error assignment"
+            if "error" not in fields:
+                problems.append(f"{module}:{node.lineno}: {receiver}.error_code assignment writes error_code without error")
+                continue
             if "error_code" not in fields:
                 problems.append(f"{module}:{node.lineno}: {where} writes error without error_code")
                 continue
@@ -122,6 +127,8 @@ def _call(module: str, node: ast.Call) -> list[str]:
         if len(node.args) != 2 or node.keywords:
             return [f"{module}:{node.lineno}: _ProtocolError needs (code, message)"]
         return _check_pair(module, "_ProtocolError", node.args[0], None, node.lineno, False)
+    if name in {"RequestRecord", "update"} and "error_code" in keywords and "error" not in keywords:
+        return [f"{module}:{node.lineno}: {name}(error_code=…) writes error_code without error"]
     if name == "RequestRecord" and "error" in keywords:
         return _check_pair(module, "RequestRecord(error=…)", keywords.get("error_code"),
                            keywords.get("exception_class"), node.lineno)
@@ -137,6 +144,8 @@ def _call(module: str, node: ast.Call) -> list[str]:
     if name == "model_copy" and isinstance(keywords.get("update"), ast.Dict):
         update = {_code_value(key): value for key, value in zip(keywords["update"].keys, keywords["update"].values)
                   if key is not None}
+        if "error_code" in update and "error" not in update:
+            return [f"{module}:{node.lineno}: model_copy(update={{'error_code': …}}) writes error_code without error"]
         if "error" in update:
             return _check_pair(module, "model_copy(update={'error': …})", update.get("error_code"),
                                update.get("exception_class"), node.lineno)
@@ -150,7 +159,7 @@ def pairing_violations(source: str, module: str) -> list[str]:
         if isinstance(node, ast.Assign):
             problems += _assignment(module, node)
         elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and isinstance(node.target, ast.Attribute) \
-                and node.target.attr == "error" and (module, ast.unparse(node.target.value)) not in NOT_REQUEST_RECORDS:
+                and node.target.attr in {"error", "error_code"} and (module, ast.unparse(node.target.value)) not in NOT_REQUEST_RECORDS:
             problems.append(f"{module}:{node.lineno}: annotated or augmented error write")
         elif isinstance(node, ast.Call):
             problems += _call(module, node)
@@ -185,6 +194,21 @@ def test_every_request_error_write_carries_a_registered_code_and_class():
     ("setattr(record, 'error', 'x')", "bypasses"),
     ("raise _ProtocolError('message only')", "needs (code, message)"),
     ("raise _ProtocolError('not_a_code', 'message')", "unknown code"),
+    # A code that names an exception class needs a class expression, not None.
+    *[(f"record.error, record.error_code, record.exception_class = 'x', rc.{name}, None", "exception_class=None")
+      for name in ("REQUEST_FAILED", "TRANSPORT_TIMEOUT", "NOT_PREPARED", "CLIENT_FAILURE")],
+    ("RequestRecord(id='a', error='x', error_code=rc.NOT_PREPARED, exception_class=None)", "exception_class=None"),
+    ("record.model_copy(update={'error': 'x', 'error_code': 'request_failed', 'exception_class': None})",
+     "exception_class=None"),
+    ("record.error, record.error_code, record.exception_class = 'x', rc.REQUEST_FAILED if a else rc.USER_STOP, None",
+     "exception_class=None"),
+    # A code written without its sentence in the same statement.
+    ("record.error_code = rc.USER_STOP", "error_code without error"),
+    ("record.status, record.error_code = 'failed', rc.USER_STOP", "error_code without error"),
+    ("RequestRecord(id='a', error_code=rc.USER_STOP)", "error_code without error"),
+    ("record.model_copy(update={'error_code': rc.USER_STOP})", "error_code without error"),
+    ("row.update(error_code=rc.USER_STOP)", "error_code without error"),
+    ("record.error_code += 'x'", "annotated or augmented"),
 ])
 def test_pairing_gate_rejects_unpaired_writes(source, problem):
     found = pairing_violations(source, "synthetic.py")
@@ -232,30 +256,92 @@ def test_request_error_codes_are_a_closed_snapshot():
     assert not rc.CLIENT_SETUP_ERROR_CODES & rc.REQUEST_ERROR_CODES
 
 
+def _reads_error_code(node: ast.AST) -> bool:
+    """``x.error_code``, ``x["error_code"]`` or ``x.get("error_code")``."""
+    return any(isinstance(part, ast.Attribute) and part.attr == "error_code"
+               or isinstance(part, ast.Subscript) and _code_value(part.slice) == "error_code"
+               or isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == "get"
+               and part.args and _code_value(part.args[0]) == "error_code"
+               for part in ast.walk(node))
+
+
+def _parametrized_values(function: ast.AST, module_values: dict, name: str) -> list[ast.AST]:
+    """The values ``pytest.mark.parametrize`` feeds to one argument, when written out literally."""
+    values = []
+    for decorator in function.decorator_list:
+        if not (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
+                and decorator.func.attr == "parametrize" and len(decorator.args) >= 2):
+            continue
+        names, rows = decorator.args[:2]
+        names = ([part.strip() for part in names.value.split(",")] if isinstance(names, ast.Constant)
+                 else [_code_value(part) for part in getattr(names, "elts", [])])
+        if name not in names:
+            continue
+        rows = module_values.get(rows.id, rows) if isinstance(rows, ast.Name) else rows
+        if isinstance(rows, ast.Starred):
+            rows = rows.value
+        for row in getattr(rows, "elts", []):
+            if isinstance(row, ast.Starred):
+                row = module_values.get(row.value.id, row.value) if isinstance(row.value, ast.Name) else row.value
+                values += [part for part in getattr(row, "elts", [])]
+                continue
+            if isinstance(row, ast.Call) and isinstance(row.func, ast.Attribute) and row.func.attr == "param":
+                row = ast.Tuple(elts=row.args) if len(names) > 1 else (row.args[0] if row.args else None)
+            if len(names) == 1:
+                values.append(row)
+            elif isinstance(row, ast.Tuple) and len(row.elts) == len(names):
+                values.append(row.elts[names.index(name)])
+    return values
+
+
 def _asserted_codes(tree: ast.AST) -> set[str]:
-    """Codes named in test functions that assert on ``error_code``."""
+    """Codes compared with an ``error_code`` value inside an assert, directly or through a parametrized argument."""
     codes = set()
     module_values = {target.id: node.value for node in getattr(tree, "body", [])
                      if isinstance(node, ast.Assign) for target in node.targets if isinstance(target, ast.Name)}
     for function in ast.walk(tree):
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        asserts_code = any(
-            isinstance(node, ast.Assert) and any(
-                isinstance(part, ast.Attribute) and part.attr == "error_code"
-                or isinstance(part, ast.Constant) and part.value == "error_code"
-                for part in ast.walk(node))
-            for node in ast.walk(function))
-        if not asserts_code:
-            continue
-        decorated = [n for d in function.decorator_list for n in ast.walk(d)]
-        decorated += [n for name in decorated if isinstance(name, ast.Name) and name.id in module_values
-                      for n in ast.walk(module_values[name.id])]
-        for node in [*ast.walk(function), *decorated]:
-            value = _code_value(node)
-            if value in rc.REQUEST_ERROR_CODES:
-                codes.add(value)
+        params = {arg.arg for arg in function.args.args}
+        for statement in ast.walk(function):
+            if not isinstance(statement, ast.Assert):
+                continue
+            for compare in ast.walk(statement.test):
+                if not (isinstance(compare, ast.Compare) and _reads_error_code(compare)):
+                    continue
+                for node in ast.walk(compare):
+                    value = _code_value(node)
+                    if value in rc.REQUEST_ERROR_CODES:
+                        codes.add(value)
+                    elif isinstance(node, ast.Name) and node.id in params:
+                        codes |= {value for fed in _parametrized_values(function, module_values, node.id)
+                                  for part in ast.walk(fed) if (value := _code_value(part)) in rc.REQUEST_ERROR_CODES}
     return codes
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    # Counted: compared with an error_code value in an assert.
+    ("def test_a():\n    assert record.error_code == 'user_stop'", {"user_stop"}),
+    ("def test_a():\n    assert (r.error_code, r.exception_class) == (rc.REQUEST_FAILED, 'OSError')",
+     {"request_failed"}),
+    ("def test_a():\n    assert row['error_code'] in {'user_stop', rc.MEMORY_LIMIT}", {"user_stop", "memory_limit"}),
+    ("def test_a():\n    assert row.get('error_code') == 'user_stop'", {"user_stop"}),
+    ("@pytest.mark.parametrize(('x', 'code'), [(1, rc.USER_STOP), pytest.param(2, 'memory_limit')])\n"
+     "def test_a(x, code):\n    assert record.error_code == code", {"user_stop", "memory_limit"}),
+    ("CASES = [(rc.USER_STOP, 1)]\n@pytest.mark.parametrize(('code', 'x'), CASES)\n"
+     "def test_a(code, x):\n    assert (record.error_code, 1) == (code, x)", {"user_stop"}),
+    # Not counted: the code is written or mentioned, but never compared with an error_code value.
+    ("def test_a():\n    record = RequestRecord(error='x', error_code='user_stop')\n"
+     "    assert record.error_code", set()),
+    ("def test_a():\n    record.error_code = 'user_stop'\n    assert record.error_code == record.error_code", set()),
+    ("def test_a():\n    assert record.status == 'user_stop'\n    assert record.error_code is None", set()),
+    ("@pytest.mark.parametrize(('code', 'other'), [('user_stop', 'memory_limit')])\n"
+     "def test_a(code, other):\n    assert record.error_code == code", {"user_stop"}),
+    ("@pytest.mark.parametrize('code', ['user_stop'])\ndef test_a(code):\n"
+     "    record = make(code)\n    assert record.status == code", set()),
+])
+def test_coverage_gate_counts_only_codes_compared_with_an_error_code(source, expected):
+    assert _asserted_codes(ast.parse(source)) == expected
 
 
 def test_every_request_error_code_is_asserted_by_a_test():
