@@ -1188,6 +1188,18 @@ def test_failed_cancellation_followup_requires_peer_overlap(peer_overlap, error_
     assert evidence["followup"]["status"] == "fail"
     if peer_overlap:
         assert check.summary == "Same-user cancellation follow-up failed for user-01."
+        assert_reasons(check, "followup_failed", sentence="Same-user cancellation follow-up failed for user-01.",
+                       user_id="user-01")
+        assert check.reasons[0].params == {"user_id": "user-01"}
+    elif error_limit:
+        assert_reasons(check, "multi_user_evidence_incomplete",
+                       sentence="Per-user acceptance is inconclusive because required evidence is incomplete.")
+    else:
+        # One reason per fail sentence, in sentence order: the user sentence leads, the follow-up follows.
+        assert_reasons(check, "user_criteria_failed", sentence="1 user measurements failed; user-01 at 2 users:",
+                       failed_user_windows=1, user_id="user-01", population=2)
+        assert "Same-user cancellation follow-up failed for user-01." in check.summary
+        assert [(item.code, item.params) for item in check.reasons][1:] == [("followup_failed", {"user_id": "user-01"})]
 
 
 def test_http_global_stop_cancels_all_users_and_retains_partial_once():

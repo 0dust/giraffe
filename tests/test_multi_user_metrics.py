@@ -809,3 +809,20 @@ def test_failed_user_measurement_leads_the_multi_user_verdict():
     assert check.status == "fail"
     assert_reasons(check, "user_criteria_failed", sentence="1 user measurements failed; user-02 at 2 users:",
                    failed_user_windows=1, user_id="user-02", population=2)
+
+
+def test_failed_fairness_in_a_window_without_a_role_has_no_role_param():
+    from giraffe import runner
+    from giraffe.models import RunConfig, Target
+    from giraffe.multi_user import result
+
+    target = Target(name="service", url="http://service", model="test")
+    state = runner._Run(RunConfig(targets=[target], checks=["serving"]), None, None)
+    state.records = fairness_records((4, 1))
+    state.observations[target.name]["multi_user"] = fairness_observation(state.records)
+    assert "role" not in state.observations[target.name]["multi_user"]["windows"][0]
+    check = result(state, target)
+    assert check.status == "fail"
+    assert_reasons(check, "delivery_fairness_failed", sentence="Observed delivery fairness failed.",
+                   ratio=2.5, limit=1.2)
+    assert check.reasons[0].params == {"ratio": 2.5, "limit": 1.2}

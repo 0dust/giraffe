@@ -340,9 +340,9 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         optional={"error_rate": "float"}, values={"violated": frozenset({"output_cap", "task_check", "error_rate"})}),
     # Tools: the fixture components (ToolEvaluation, in model order) and conversation reasons.
     "tool_fixture_failed": ReasonSpec(frozenset({FAIL}), required={
-        "failed_components": "list[str]", "failed_cases": "list[str]", "conversation_reasons": "list[str]"},
+        "failed_components": "list[str]", "failed_cases": "list[str]"}, optional={"conversation_reasons": "list[str]"},
         values={"failed_components": TOOL_FAILED_COMPONENTS, "conversation_reasons": TOOL_CONVERSATION_REASONS}),
-    "tool_evaluation_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"conversation_reasons": "list[str]"},
+    "tool_evaluation_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"conversation_reasons": "list[str]"},
                                              values={"conversation_reasons": TOOL_CONVERSATION_REASONS}),
     "tool_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing_cases": "list[str]"}),
     # Multi-user: one code per failed-criterion sentence; nested evidence families stay in metrics.

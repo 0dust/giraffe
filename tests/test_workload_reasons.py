@@ -52,11 +52,19 @@ def test_prefix_controls_that_report_reuse():
 def test_prefix_missing_control_or_repeat_evidence():
     check = prefix(prefix_records(REUSED, [None] * 3))
     assert_reasons(check, "cache_evidence_missing", sentence="missing independent-control cache evidence",
-                   side="controls", controls=0, required=2, misses=0, observed=2)
+                   side="controls", controls=0, required=3, misses=0, observed=2)
     check = prefix(prefix_records([1024, 1024, None], MISSED))
     assert_reasons(check, "cache_evidence_missing", sentence="missing repeated cache/token evidence; 0 of 1",
                    side="repeats", misses=0, observed=1)
     assert "controls" not in check.reasons[0].params
+
+
+def test_prefix_missing_one_planned_control_names_the_count_the_branch_demands():
+    # Five of six planned controls carry cache evidence: more than ``minimum`` but not every planned one.
+    check = workload("prefix", prefix_records([1024] * 6, [0] * 5 + [None]), prefix={"repeats": 6},
+                     context_limit=16384)
+    assert_reasons(check, "cache_evidence_missing", sentence="missing independent-control cache evidence; 0 of 5",
+                   side="controls", controls=5, required=6, misses=0, observed=5)
 
 
 def test_prefix_misses_below_a_cache_block_and_without_reuse_are_inconclusive_live():
@@ -110,6 +118,18 @@ def test_workload_limits_violated_names_each_limit(change, violated, params):
                    sentence="Workload task checks or request errors violated configured limits",
                    violated=violated, max_error_rate=0.0, **params)
     assert (check.reasons[0].params["error_rate"] > 0) is (violated == ["error_rate"])
+
+
+def test_workload_limits_violated_without_an_error_rate():
+    # Every request exhausted its reasoning budget (none is evaluated, so no error rate) and one overran its cap.
+    records = prefix_records(REUSED, MISSED, valid=False, finish_reason="length", output="",
+                             error_code="reasoning_budget_exhausted", completion_tokens=24, requested_max_tokens=24)
+    records[0] = records[0].model_copy(update={"completion_tokens": 40})
+    check = prefix(records)
+    assert_reasons(check, "workload_limits_violated",
+                   sentence="Workload task checks or request errors violated configured limits",
+                   violated=["output_cap"], cap_violations=1, failed_tasks=0, max_error_rate=0.0)
+    assert "error_rate" not in check.reasons[0].params
 
 
 def test_workload_timing_unmeasured():
@@ -222,6 +242,65 @@ def test_sessions_stopped_early_names_each_stop(change, values, stop, monkeypatc
                    session_stops=[stop], sessions_stopped=1)
 
 
+def test_sessions_stopped_when_live_history_outgrows_the_context(monkeypatch):
+    def long_first_answer(count, spec):
+        if spec.workload.get("turn_id") == 0 and spec.workload["session_id"].endswith(":2"):
+            return {"output": f"Session_0002_live{' ' * 400}"}
+        return {}
+    run, check = executed(monkeypatch, "sessions", long_first_answer, context_limit=500, sessions={"modes": ["live"]})
+    assert run.session_stop_codes == {"local:live:2": "history_over_context"}
+    assert_reasons(check, "sessions_stopped_early",
+                   sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
+                   session_stops=["history_over_context"], sessions_stopped=1)
+
+
+def test_sessions_stopped_when_the_workload_is_cancelled_mid_session(monkeypatch):
+    from giraffe import workloads
+    from giraffe.models import RunConfig
+    from tests.virtual_clock import run_virtual
+
+    configured = RunConfig.model_validate({
+        "targets": [TARGET], "checks": ["sessions"], "samples": 2, "max_output_tokens": 32,
+        "request_timeout_seconds": 1, "context_limit": 8192, "limits": {"min_samples": 2},
+        "sessions": {"sessions": 3, "concurrency": 2, "modes": ["fixed"], "delay_seconds": 10,
+                     "turns": ["Remember the name.", "Repeat the name."]}})
+
+    async def body():
+        run = runner._Run(configured, None, None)
+        target = configured.targets[0]
+        task = asyncio.ensure_future(workloads.sessions(run, target, Client()))
+        await asyncio.sleep(15)  # the third conversation is in its turn pause
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return run, next(check for check in runner._checks(run, target) if check.id == "sessions")
+    run, check = run_virtual(monkeypatch, body())
+    assert run.session_stop_codes == {"local:fixed:2": "interrupted"}
+    assert_reasons(check, "sessions_stopped_early",
+                   sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
+                   session_stops=["interrupted"], sessions_stopped=1)
+
+
+def test_sessions_stopped_when_a_sampled_input_cannot_be_prepared(monkeypatch):
+    from giraffe import session_sampling
+
+    async def prepare(run, target, prompt, tokens):
+        # Stub: the local tokenizer sizes 100-token inputs and cannot size 200-token ones.
+        if tokens == 200:
+            return {"status": "unavailable", "reason": "requested input length could not be prepared"}
+        return {"status": "calibrated", "messages": [{"role": "user", "content": prompt}], "input_tokens": tokens}
+    monkeypatch.setattr(session_sampling, "prepare_session_input", prepare)
+    run, check = executed(monkeypatch, "sessions", sessions={
+        "profile": "performance", "modes": ["live"], "sessions": 3, "concurrency": 3,
+        "workloads": [{"name": "chat", "turns": ["Say hello", "Say goodbye"]}],
+        # Seed 3 samples one 200-token input, in the third conversation only.
+        "sampling": {"seed": 3, "input_tokens": {"values": [100, 200], "weights": [5, 1]}}})
+    assert run.session_stop_codes == {"local:live:2": "input_not_prepared"}
+    assert_reasons(check, "sessions_stopped_early",
+                   sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
+                   session_stops=["input_not_prepared"], sessions_stopped=1)
+
+
 def test_sessions_with_too_few_completed_conversations_per_mode(monkeypatch):
     # Every conversation stops at its second turn: the per-mode count rewrites the stop sentence.
     run, check = executed(monkeypatch, "sessions", context_limit=230)
@@ -330,9 +409,52 @@ def logprobs(*, diverge=False, drift=False, missing=False):
 def test_logprob_consistency_outcomes(change, options, code, params, monkeypatch):
     _, check = executed(monkeypatch, "consistency", change, consistency={
         "logprobs": {"tolerance": .01, "top_logprobs": 0, "priming_rounds": 0, **options}})
+    # The two codes share one sentence: the status tells them apart.
     assert check.status == ("fail" if code == "logprob_consistency_failed" else "inconclusive")
     assert_reasons(check, code, sentence="Token probability consistency or capability expectation is not satisfied",
                    **params)
+    assert check.reasons[0].params == params
+
+
+def short_logprob_answers(count, spec):
+    import re
+    from giraffe.logprobs import collect_logprobs
+    output = "Short stable answer."
+    tokens = [{"token": text, "bytes": list(text.encode()), "logprob": -.05, "top_logprobs": []}
+              for text in re.findall(r"\S+\s*", output)]
+    return {"output": output, "logprob_evidence": collect_logprobs({"content": tokens}, output, 0)}
+
+
+def truncated_priming(count, spec):
+    fields = logprobs()(count, spec)
+    return fields | {"finish_reason": "length"} if spec.workload.get("phase") == "priming" else fields
+
+
+@pytest.mark.parametrize(("change", "priming", "gaps", "sentence"), [
+    (truncated_priming, 1, ["output_budget_exhausted"], "The output budget (32 tokens) was exhausted"),
+    (short_logprob_answers, 0, ["too_few_positions"], "Fewer than 32 token positions were compared."),
+])
+def test_logprob_comparison_incomplete_names_its_coverage_gaps(change, priming, gaps, sentence, monkeypatch):
+    _, check = executed(monkeypatch, "consistency", change, consistency={
+        "logprobs": {"tolerance": .01, "top_logprobs": 0, "priming_rounds": priming, "strict": False}})
+    assert check.status == "inconclusive" and sentence in check.summary
+    assert_reasons(check, "logprob_comparison_incomplete",
+                   sentence="Token probability consistency or capability expectation is not satisfied",
+                   coverage_gaps=gaps)
+
+
+@pytest.mark.parametrize(("stream", "gap", "sentence"), [
+    (False, "streaming_off", "Server-side concurrency needs streamed output timing."),
+    (True, "overlap_not_evidenced", "Requested concurrency was not evidenced by overlapping server output."),
+])
+def test_logprob_coverage_gaps_follow_the_sample_count_branch(stream, gap, sentence, monkeypatch):
+    # Here the repetition coverage code leads; the gap labels still follow the coverage sentence's branch.
+    from giraffe.workloads import logprob_coverage_gaps
+    run, check = executed(monkeypatch, "consistency", lambda count, spec: logprobs()(count, spec) | {"stream": stream},
+                          consistency={"levels": [1, 2], "logprobs": {"tolerance": .01, "top_logprobs": 0,
+                                                                     "priming_rounds": 0, "strict": False}})
+    assert sentence in check.summary and check.reasons[0].code == "repetition_coverage_insufficient"
+    assert logprob_coverage_gaps(check.metrics["logprobs"], run.records, 2) == [gap, "too_few_positions"]
 
 
 # --- tools ---------------------------------------------------------------------------------------
@@ -402,7 +524,55 @@ def test_tool_fixture_failed_names_the_failed_components(monkeypatch):
     assert check.status == "fail"
     assert_reasons(check, "tool_fixture_failed", sentence="Required tool fixture failed; declared choice, text and calls",
                    failed_components=["protocol", "request_error"],
-                   failed_cases=["weather/complete", "weather/stream"], conversation_reasons=[])
+                   failed_cases=["weather/complete", "weather/stream"])
+    assert "conversation_reasons" not in check.reasons[0].params
+
+
+def test_tool_fixture_failed_names_semantic_components_and_conversation_reasons(monkeypatch):
+    """Hand-built: a failed choice, arguments or conversation scores its request False, so on the live
+    path the shared limits rewrite the verdict. The reason is built here from a real run's evidence."""
+    import json
+    from giraffe import reason_codes as rc, workloads
+    from giraffe.models import CheckResult, RunConfig
+    from tests.virtual_clock import run_virtual
+
+    from tests.test_tool_choice import fixture
+
+    def change(spec):
+        if spec.workload.get("selection") == "conversation":
+            return {} if spec.workload.get("turn_id") else {"tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "other", "arguments": "{}"}}]}
+        if spec.workload.get("tool_fixture_id") == "required":  # no call where one is required: choice fails
+            return {"tool_calls": [], "assistant_message": {"role": "assistant", "content": "x"}}
+        return {"tool_calls": [{"id": "call_0", "type": "function", "function": {  # schema-invalid arguments
+            "name": "get_weather", "arguments": json.dumps({"town": 1})}}]}
+    configured = RunConfig.model_validate({
+        "targets": [TARGET], "checks": ["tools"], "samples": 2, "max_output_tokens": 96,
+        "request_timeout_seconds": .5, "context_limit": 8192, "limits": LENIENT,
+        "tool_checks": {"fixtures": [fixture("required").model_dump(mode="json"),
+                                     fixture("named", name="get_weather").model_dump(mode="json")],
+                        "conversations": [CONVERSATION], "modes": ["complete"]}})
+
+    async def body():
+        run = runner._Run(configured, None, None)
+        await workloads.tools(run, configured.targets[0], ToolClient(change))
+        return run, next(check for check in runner._checks(run, configured.targets[0]) if check.id == "tools")
+    run, live = run_virtual(monkeypatch, body())
+    assert live.reasons[0].code == "workload_limits_violated"
+    failing = [r for r in run.records if r.workload.get("selection") in {"automatic", "contract"} and r.score is False]
+    failed = [session for session in run.observations["local"]["tool_conversations"] if session["status"] == "fail"]
+    components = workloads.tool_failed_components(failing, failed)
+    assert {"choice", "arguments", "conversation"} <= set(components), components
+    reasons = list(dict.fromkeys(session["reason"] for session in failed))
+    check = CheckResult(id="tools", target="local", title="Tools", status="fail",
+                        summary="Required tool fixture failed; declared choice, text and calls must pass. "
+                                "No tools were executed.",
+                        reasons=[rc.reason("tool_fixture_failed", failed_components=components,
+                                           failed_cases=["required/complete", "named/complete", "weather/complete"],
+                                           conversation_reasons=reasons)])
+    assert reasons
+    assert_reasons(check, "tool_fixture_failed", sentence="Required tool fixture failed;",
+                   failed_components=components, conversation_reasons=reasons)
 
 
 def test_tool_task_failure_is_rewritten_by_the_shared_limits(monkeypatch):

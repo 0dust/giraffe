@@ -419,6 +419,7 @@ class CaptureRun:
         self.observations = {config.targets[0].name: {}}
         self.planned = []
         self.finished = []
+        self.session_stop_codes = {}  # as runner._Run: workloads.sessions labels each stop here
 
     def allowed(self, target):
         return True

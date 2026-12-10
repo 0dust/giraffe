@@ -623,6 +623,22 @@ def logprob_fail_causes(probability):
     return [cause for cause, hit in found.items() if hit]
 
 
+def logprob_coverage_gaps(probability, records, min_samples):
+    """The closed labels (A10) of summarize_logprobs' ``coverage_reasons`` branches, in branch order."""
+    from giraffe.logprob_workload import MIN_COMPARED_POSITIONS
+    streamed = {r.id for r in records if r.stream}
+    gaps = []
+    for row in probability["conditions"]:
+        # The output-budget, sample-count and compared-positions branches of summarize_logprobs.
+        if any(outcome["finish_reason"] == "length" for outcome in row["evidence_outcomes"]):
+            gaps.append("output_budget_exhausted")
+        if row["level"] > 1 and row["usable_samples"] < min_samples:
+            gaps.append("overlap_not_evidenced" if streamed & set(row["request_ids"]) else "streaming_off")
+        if row["compared_positions"] < MIN_COMPARED_POSITIONS:
+            gaps.append("too_few_positions")
+    return list(dict.fromkeys(gaps))
+
+
 def tool_failed_components(records, conversations):
     """The failed ToolEvaluation components, request errors and conversations behind a tools fail."""
     found = {name for record in records if record.tool_evaluation for name in TOOL_COMPONENTS
@@ -762,8 +778,9 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             elif len(controls) < minimum or len(controls) != config.prefix.repeats:
                 status, summary, why = (
                     "inconclusive", "cache reuse unverified: missing independent-control cache evidence; " + counts,
-                    [rc.reason("cache_evidence_missing", side="controls", controls=len(controls), required=minimum,
-                               misses=misses, observed=len(observed))])
+                    # ``required``: the controls the branch demands (every planned one, and at least ``minimum``).
+                    [rc.reason("cache_evidence_missing", side="controls", controls=len(controls),
+                               required=max(minimum, config.prefix.repeats), misses=misses, observed=len(observed))])
             elif misses > (config.prefix.repeats - 1) / 2:
                 prefix_tokens = [r.input_tokens * r.workload.get("shared_prefix_chars", 0) / max(1, r.input_chars)
                                  for r in observed]
@@ -891,23 +908,28 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 failing = [r for r in auto if not is_discovery_rejection(r)
                            and (r.score is False or request_outcome(r) in REQUEST_OUTCOME_ERRORS)]
                 failed_conversations = [session for session in conversations if session["status"] == "fail"]
+                failed_components = tool_failed_components(failing, failed_conversations)
+                failed_cases = list(dict.fromkeys(
+                    [f"{r.workload.get('tool_fixture_id')}/{r.workload.get('mode')}" for r in failing]
+                    + [f"{session['fixture_id']}/{session['mode']}" for session in failed_conversations]))
+                # ``conversation_reasons`` is optional (A11): given only when a conversation names one.
+                conversation_reasons = list(dict.fromkeys(session["reason"] for session in failed_conversations))
                 status, summary, why = (
                     "fail",
                     "Required tool fixture failed; declared choice, text and calls must pass. "
                     "No tools were executed.",
-                    [rc.reason("tool_fixture_failed",
-                               failed_components=tool_failed_components(failing, failed_conversations),
-                               failed_cases=list(dict.fromkeys(
-                                   [f"{r.workload.get('tool_fixture_id')}/{r.workload.get('mode')}" for r in failing]
-                                   + [f"{session['fixture_id']}/{session['mode']}" for session in failed_conversations])),
-                               conversation_reasons=list(dict.fromkeys(
-                                   session["reason"] for session in failed_conversations)))],
+                    [rc.reason("tool_fixture_failed", failed_components=failed_components, failed_cases=failed_cases,
+                               conversation_reasons=conversation_reasons)
+                     if conversation_reasons else
+                     rc.reason("tool_fixture_failed", failed_components=failed_components, failed_cases=failed_cases)],
                 )
             elif any(r.score is None for r in auto) or any(session["status"] == "inconclusive" for session in conversations):
+                conversation_reasons = list(dict.fromkeys(
+                    session["reason"] for session in conversations if session["status"] == "inconclusive"))
                 status, summary, why = (
                     "inconclusive", "Tool fixture evaluation could not establish correctness. See component outcomes.",
-                    [rc.reason("tool_evaluation_unverified", conversation_reasons=list(dict.fromkeys(
-                        session["reason"] for session in conversations if session["status"] == "inconclusive")))])
+                    [rc.reason("tool_evaluation_unverified", conversation_reasons=conversation_reasons)
+                     if conversation_reasons else rc.reason("tool_evaluation_unverified")])
             elif not complete_coverage:
                 status, summary, why = (
                     "inconclusive",
@@ -957,12 +979,15 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             metrics["logprobs"] = summarize_logprobs(records, config.consistency, min_samples=minimum)
             probability_status = metrics["logprobs"]["status"]
             reasons = list(dict.fromkeys(reason for row in metrics["logprobs"]["conditions"] for reason in row["coverage_reasons"]))
+            gaps = logprob_coverage_gaps(metrics["logprobs"], records, minimum)
             if probability_status == "fail" or (probability_status == "inconclusive" and status == "pass"):
                 status, summary, why = (
                     probability_status,
                     "Token probability consistency or capability expectation is not satisfied; see independent probability outcomes.",
                     [rc.reason("logprob_consistency_failed", fail_causes=logprob_fail_causes(metrics["logprobs"]))
-                     if probability_status == "fail" else rc.reason("logprob_comparison_incomplete")])
+                     if probability_status == "fail" else
+                     rc.reason("logprob_comparison_incomplete", coverage_gaps=gaps) if gaps else
+                     rc.reason("logprob_comparison_incomplete")])
             elif status == "pass":
                 summary = "Token probability comparison completed (" + probability_status + "); answer correctness is separate."
             if probability_status == "inconclusive" and status != "fail" and reasons:
