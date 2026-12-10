@@ -304,12 +304,12 @@ def journal_intact(directory: Path | str) -> bool:
     The one predicate for "an intact journal": derivation (it outranks summary.json),
     failure-summary wording and recovery eligibility use it. Cleanup protection does
     not: it keeps any unreleased ``evidence.jsonl`` bytes until ``set_kept(False)``.
-    It accepts exactly what ``evidence.recover_evidence`` can rebuild: some complete
-    line is a usable header or record (``evidence.journal_line_usable``), decoded and
-    split the same way, blank or unusable lines skipped. Bounded: at most
-    ``MAX_JOURNAL_PROBE_BYTES`` of any line is held; a longer line is judged by its
-    header/record prefix (the one approximation). A missing, symlinked, non-regular,
-    empty or truncated journal is not intact. Readability is checked by opening the
+    It accepts exactly what ``evidence.recover_evidence`` can rebuild: the first
+    complete line is a header of the current report schema
+    (``evidence.journal_header_usable``), decoded the same way. Bounded: at most
+    ``MAX_JOURNAL_PROBE_BYTES`` of the line is held; a longer one is judged by its
+    header prefix (the one approximation). A missing, symlinked, non-regular, empty,
+    truncated or older-schema journal is not intact. Readability is checked by opening the
     file on every call, never answered from the cache: one that cannot be read now
     raises ``JournalUnreadableError`` whether or not its probe is cached.
     """
@@ -406,33 +406,27 @@ _journal_probes = _RevisionCache()
 
 
 def _probe_journal(path: Path) -> bool:
-    """Whether some complete journal line is usable; OSError (transient) propagates."""
-    from .evidence import journal_line_usable, open_journal
+    """Whether the journal's first line is a usable header; OSError (transient) propagates."""
+    from .evidence import CURRENT_HEADER_PREFIXES, journal_header_usable, open_journal
 
     try:
         stream = open_journal(path)
     except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
         return False
     with stream:
-        # Decoded and split exactly as recover_evidence reads it; blank and
-        # unusable lines are skipped like recovery skips them.
-        while line := stream.readline(MAX_JOURNAL_PROBE_BYTES):
-            if not line.endswith("\n"):
-                if len(line) < MAX_JOURNAL_PROBE_BYTES:
-                    return False  # an interrupted final append
-                # A line longer than the probe: EvidenceWriter writes "type" first, so
-                # judge it by its prefix and skip (in bounded chunks) to its newline.
-                if line.startswith(('{"type":"header",', '{"type":"record",')):
-                    while chunk := stream.read(_JOURNAL_SCAN_CHUNK):
-                        if "\n" in chunk:
-                            return True
-                    return False
-                while (chunk := stream.readline(_JOURNAL_SCAN_CHUNK)) and not chunk.endswith("\n"):
-                    pass
-                continue
-            if journal_line_usable(line):
-                return True
-    return False
+        # Decoded exactly as recover_evidence reads it.
+        line = stream.readline(MAX_JOURNAL_PROBE_BYTES)
+        if not line.endswith("\n"):
+            if len(line) < MAX_JOURNAL_PROBE_BYTES:
+                return False  # empty, or an interrupted first append
+            # A line longer than the probe: EvidenceWriter writes "type" and the schema
+            # first, so judge it by its prefix and skip (in bounded chunks) to its newline.
+            if line.startswith(CURRENT_HEADER_PREFIXES):
+                while chunk := stream.read(_JOURNAL_SCAN_CHUNK):
+                    if "\n" in chunk:
+                        return True
+            return False
+        return journal_header_usable(line)
 
 
 def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | None", summary: dict | None,

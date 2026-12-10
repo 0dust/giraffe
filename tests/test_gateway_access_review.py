@@ -618,6 +618,8 @@ def test_malformed_evidence_cannot_verify_access(monkeypatch, role, finish, erro
         assert report.overall == check.status == "inconclusive"
         assert [row["observed"] for row in check.metrics["gateway_access"]["cases"]] == (
             ["allow", "unverified"] if error_code in (503, "503") else ["unverified", "deny"])
+        if role != "assistant" or finish != "stop":
+            assert report.requests[0].error_code == "gateway_probe_reply_unusable"
 
     run_virtual(monkeypatch, scenario())
 
@@ -1090,6 +1092,8 @@ def test_rotated_credential_does_not_observe_another_access_identity(monkeypatch
         assert denied["observed"] == "unverified" and denied["reason"] == reason
         assert denied["request_id"] == report.requests[1].id
         assert report.requests[1].outcome == "not_dispatched"
+        # The runner records the local preparation failure; the identity code fed the case reason.
+        assert (report.requests[1].error_code, report.requests[1].exception_class) == ("not_prepared", "Exception")
         assert sent == ["Bearer allow-secret"]
         assert check.evidence_ids == [allowed["request_id"], denied["request_id"]] == [record.id for record in report.requests]
         assert report.observations["request_counts"]["budget_counted"] == events[-1]["request_counts"]["budget_counted"] == 1

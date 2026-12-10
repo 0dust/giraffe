@@ -95,12 +95,12 @@ def test_cli_baseline_export_is_expanded_current_schema_with_previous_mode(tmp_p
     assert main(["baseline", "save", str(source), str(destination)]) == 0
     capsys.readouterr()
     value = json.loads(destination.read_text())
-    assert value["schema_version"] == "6"
+    assert value["schema_version"] == "7"
     assert "inputs" not in value and "report_format" not in value
     assert all("input_ref" not in row and "messages" in row["evaluation"] for row in value["requests"])
     assert destination.stat().st_mode & 0o777 == 0o644
     assert destination.stat().st_ino != (source / "report.json").stat().st_ino
-    assert json.loads((source / "report.json").read_text())["schema_version"] == "6"
+    assert json.loads((source / "report.json").read_text())["schema_version"] == "7"
 
 
 @pytest.mark.parametrize("fault", ["publish", "snapshot_write", "invalid_source", "validation_error"])

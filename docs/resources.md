@@ -139,14 +139,14 @@ saved baseline sources and directories containing unrelated files remain protect
 
 All newly serialized report, baseline, summary and web-state JSON is compact.
 Fields retain their default values. Native saved reports use
-`schema_version: "6"`, `report_format: 2` and an `inputs` table mapping SHA-256
+`schema_version: "7"`, `report_format: 2` and an `inputs` table mapping SHA-256
 references to exact message arrays. Nonempty `evaluation.messages` moves to that
 table; each request has `input_ref` instead. Empty messages stay empty. Table
 entries follow retention, so this cannot restore tool-conversation inputs stripped
 by `none` or `failures`. Readers verify each table entry's SHA-256 before
 rehydrating and reject mismatches rather than substituting altered input evidence.
 
-Schema 6 persists `conditions` and the default target/window `performance`
+Schema 7 persists `conditions` and the default target/window `performance`
 selection. The raw `request_series` is omitted from this snapshot because the
 requests already retain its measurements. Loading and downloads use the stored
 default metrics; explicit target/window selections are recomputed with the current
@@ -154,13 +154,13 @@ measurement code. Missing derived blocks are recomputed and marked with
 `observations.derived_recomputed: true`. Persisted evidence tolerates
 unknown fields, while user configuration validation remains strict.
 
-Native schema-6 reports require a reader that supports the current schema and
+Native schema-7 reports require a reader that supports the current schema and
 report-format-2 input table. Older pinned checkouts may not understand this
 representation. Inspect `schema_version`/`report_format` rather than relying on the
 package version alone. Reports saved with an older schema are not migrated: loading
 one reports "This run was saved by an older Giraffe (report schema N); rerun it."
 For portable exchange,
-`giraffe baseline save RUN_DIR file.json` streams expanded schema-6 JSON with input
+`giraffe baseline save RUN_DIR file.json` streams expanded schema-7 JSON with input
 messages in each request and no table/reference fields. Portable exports retain
 the stored derived snapshots and omit duplicate request series. CLI baseline
 exports retain their previous `0644` mode and have an independent inode; they
