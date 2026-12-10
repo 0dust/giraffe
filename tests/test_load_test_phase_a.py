@@ -1267,3 +1267,32 @@ def test_preparation_failure_preserves_blocked_load_group_and_point(field, code)
     assert p["status"] == "blocked"
     assert p["reason_code"] == code
     assert p["reason"] == "Original blocking explanation."
+
+
+def test_performance_stage_throughput_matches_the_load_table_group():
+    # Issue 195: both views measure a load point as the work dispatched while it
+    # was sending, over sending plus its own drain, on the same records.
+    from giraffe.models import RunReport
+    from giraffe.performance import build_performance
+
+    c = config()
+    p = load_points(c.load_test)[0]
+    timings = [(0, 400), (100, 700), (500, 1300), (900, 1800)]
+    records = [record().model_copy(update={
+        "id": f"r{index}", "scenario": p["id"], "condition_id": p["id"], "dispatch_ms": left, "completed_ms": right,
+        "elapsed_ms": right - left, "output_tokens": 10 + index, "completion_tokens": 10 + index,
+        "load_point": {"point_id": p["id"], "shape": "short_short", "pattern": "concurrent", "level": 1}})
+        for index, (left, right) in enumerate(timings)]
+    p.update(sending_start_ms=0, sending_end_ms=1000, delivered_window_seconds=1, observation_seconds=2,
+             cut_short=False, load_qualified=True)
+    group = measurements(SimpleNamespace(records=records, max_lag_ms=0), c.targets[0], c.load_test, p, records, "short_short")
+    report = RunReport(run_id="cross-view", started_at="2026-01-01T00:00:00Z", finished_at="2026-01-01T00:00:05Z",
+        overall="inconclusive", manifest={"config": c.model_dump(mode="json")}, requests=records,
+        observations={"targets": {"local": {"schedule_transitions": [
+            dict(stage_id=p["id"], check_id="load", kind="concurrency", start_ms=0, end_ms=1000, intended_concurrency=1),
+            dict(stage_id=p["id"] + ".drain", check_id="load", kind="drain", start_ms=1000, end_ms=2000, intended_concurrency=0)]}}})
+    stage, = [window for window in build_performance(report)["targets"][0]["windows"] if window["id"].startswith("stage:0:")]
+    metrics = build_performance(report, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
+    assert group["completed_during_finish"] == 2
+    assert metrics["output_throughput"]["value"] == pytest.approx(group["aggregate_output_tokens_per_second"])
+    assert metrics["request_throughput"]["value"] == pytest.approx(group["completed_requests_per_second"])

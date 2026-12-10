@@ -369,7 +369,9 @@ def test_scheduled_performance_sending_rate_uses_bounded_window_after_stall(
 
     performance = build_performance(report)["targets"][0]
     window, = [window for window in performance["windows"] if window.get("stage_id") == phase["id"]]
-    assert window["duration_s"]*1000 == pytest.approx(sending_ms)
+    # The stage runs through its own drain; dispatches still divide by sending seconds only.
+    assert window["sending_s"]*1000 == pytest.approx(sending_ms)
+    assert window["duration_s"]*1000 == pytest.approx(240)
     performance = build_performance(report, window=window["id"])["targets"][0]
     assert performance["summaries"][window["id"]]["metrics"]["dispatch_rate"]["value"] == pytest.approx(rate)
 
@@ -401,3 +403,33 @@ def test_delivery_envelope_counts_known_zero_rates_and_missing_usage(missing_use
     users = report.checks[0].metrics["multi_user"]["windows"][0]["users"]
     assert len(users) == 5
     assert {row["user_id"] for row in users if row["output_tokens_per_second"] is None} == missing
+
+
+def test_activation_steps_sharing_one_drain_are_one_stage():
+    # Issue 195: activation steps emit several sending rows with one stage id and
+    # one shared drain. They are one stage from the first step to the drain end;
+    # offers and dispatches count over the sending seconds only.
+    report = user_report()
+    user_window = report.checks[0].metrics["multi_user"]["windows"][0]
+    window_id = "multi_user_5_arrivals"
+    user_window.update(id=window_id, scenario="arrivals", role="arrivals",
+                       offers=[{"scheduled_ms": at, "offered": True, "outcome": "dispatched"} for at in range(0, 8000, 1000)]
+                       + [{"scheduled_ms": 8500, "offered": False, "outcome": "not_offered"}],
+                       offer_accounting={"planned": 9})
+    for request in report.requests:
+        request.scenario = window_id
+        request.workload.update(window_id=window_id, scenario="arrivals", role="arrivals", population=5)
+    report.observations["targets"]["local"]["schedule_transitions"] = [
+        {"stage_id": window_id, "check_id": "multi_user", "kind": "arrival_rate", "start_ms": 0, "end_ms": 4000, "intended_rate_rps": 5},
+        {"stage_id": window_id, "check_id": "multi_user", "kind": "arrival_rate", "start_ms": 4000, "end_ms": 8000, "intended_rate_rps": 10},
+        {"stage_id": window_id + ".drain", "check_id": "multi_user", "kind": "drain", "start_ms": 8000.4, "end_ms": 10000, "intended_rate_rps": 0}]
+    windows = build_performance(report)["targets"][0]["windows"]
+    stage, = [window for window in windows if window["kind"] == "stage"]
+    assert (stage["id"], stage["label"], stage["schedule_indices"]) == (f"stage:0:{window_id}", "5 requests/s → 10 requests/s", [0, 1, 2])
+    assert (stage["start_ms"], stage["sending_end_ms"], stage["end_ms"], stage["request_count"]) == (0, 8000, 10000, 40)
+    metrics = build_performance(report, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
+    assert metrics["dispatch_rate"]["value"] == pytest.approx(40/8)
+    assert metrics["request_throughput"]["value"] == pytest.approx(40/10)
+    assert metrics["drops"]["value"][0]["planned"] == 8
+    assert [row["intended_rate_rps"] for row in build_performance(report, window=stage["id"])["targets"][0]
+            ["summaries"][stage["id"]]["intended_arrival_rate"]] == [5, 10, 0]

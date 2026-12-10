@@ -403,9 +403,13 @@ def test_arrival_schedule_reports_steady_activation_stages_and_burst_offers(monk
         metrics = view["summaries"][view["default_window"]]["metrics"]
         assert metrics["offered_rate"]["value"] == [20, 40]
         assert metrics["offered_rate"]["label"] == "Scheduled steady arrival rate"
-        stage, *_ = [entry for entry in view["windows"] if entry["kind"] == "stage" and not entry["includes_drain"]]
+        # Both activation steps share one drain, so they are one stage: its offers
+        # ledger covers every offer scheduled while it was sending.
+        stage, = [entry for entry in view["windows"] if entry["kind"] == "stage"]
+        assert stage["label"] == "20 requests/s → 40 requests/s"
+        assert (stage["start_ms"], stage["sending_end_ms"], stage["end_ms"]) == (first["start_ms"], second["end_ms"], drain["end_ms"])
         stage_metrics = build_performance(report, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
-        assert stage_metrics["drops"]["value"][0]["planned"] == 5
+        assert stage_metrics["drops"]["value"][0]["planned"] == window["scheduled_offers"] == 9
 
     run_virtual(monkeypatch, run())
 
@@ -842,7 +846,7 @@ def test_transport_lane_wait_respects_actual_user_sending_end(monkeypatch, scena
                 manifest={"config": cfg.model_dump(mode="json")}, requests=state.records,
                 checks=[check], observations={"targets": {target.name: observation}})
             view = build_performance(report)["targets"][0]
-            stage, = [entry for entry in view["windows"] if entry["kind"] == "stage" and not entry["includes_drain"]]
+            stage, = [entry for entry in view["windows"] if entry["kind"] == "stage"]
             metrics = build_performance(report, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
             assert metrics["dispatch_rate"]["value"] == window["dispatched_requests_per_second"] == accepted / .04
         else:
