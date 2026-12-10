@@ -3173,8 +3173,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             check.summary = (f"Stopped by you after {len(run.records)} of {max(planned, len(run.records))} planned requests."
                              if planned is not None else
                              f"Stopped by you after {len(run.records)} requests. This duration-based workload has no fixed request count.")
-            check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=len(run.records), planned=max(planned, len(run.records)))
-                                    if planned is not None else rc.reason("run_stopped_by_user", sent=len(run.records)),
+            # The sentence counts retained records; the reason counts charged sends, the plan's unit.
+            sent = run.sent_total(charged=True)
+            check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=sent, planned=max(planned, sent))
+                                    if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
                                     check.reasons)
             continue
         if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:
