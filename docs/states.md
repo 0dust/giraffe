@@ -489,6 +489,30 @@ Where you see it: `report.json` `observations.targets.*.serving_telemetry.snapsh
 
 Discovery remembers runtime scrape outcomes except `run_stopped`, which returns before discovery is recorded. Host scrapes do not update runtime discovery. `available`, `stale_samples`, and `absent_families` are usable collection outcomes and do not count toward `serving_telemetry.failures`; this does not make stale or missing measurements fresh evidence. Same-origin discovery is retried only after `available` or `stale_samples`; other remembered outcomes are reused without another attempt.
 
+## Prompt processing speed
+
+| Value | Meaning |
+| --- | --- |
+| `measured` | At least one qualified sample supplied the value. |
+| `unavailable` | No qualified evidence; the reason states what the engine reported. |
+
+Where you see it: the Prompt processing speed check's `metrics.prefill.lengths[].conditions.cold.state` and `.cache_hit.state`, `.aggregate.state` and `metrics.prefill.latest_receipt.state`.
+
+A request that is not a cold or cache-hit sample records one exclusion in `workload.prefill_exclusion`:
+
+| Value | Meaning |
+| --- | --- |
+| `no_engine_timing` | The response had no engine prompt-processing timing. |
+| `unqualified_engine` | Giraffe identified a server engine whose timing fields are not qualified. |
+| `inconsistent_timing` | Timing fields were incomplete, their rate disagreed with the reported rate by more than 1%, or usage prompt tokens differed from new plus cached tokens. |
+| `partial_reuse` | Cached tokens were above 10% of a unique prompt or below 50% of an exact repeat. |
+| `failed` | The request did not complete with HTTP 200. |
+| `context_rejected` | The server rejected the prompt for context length. |
+| `window_exceeded` | The prepared prompt plus output cap exceeded the known context window, so it was not sent. |
+| `not_sent` | The request was not sent: preparation was unavailable, or a run limit or earlier rejection stopped the length. |
+
+Classification is recorded when each response arrives. Thresholds belong to the definition `prefill-v1`; changing one changes the definition.
+
 ## Gateway attribution state
 
 | Value | Meaning | Check status |

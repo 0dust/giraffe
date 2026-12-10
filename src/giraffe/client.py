@@ -27,7 +27,7 @@ from . import states
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
+from giraffe.models import PrefillEvidence, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup
 
@@ -247,6 +247,23 @@ def _has_post_finish_delta_payload(delta: dict[str, Any]) -> bool:
 
 def _token_count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _finite_number(value: Any) -> float | None:
+    return (float(value) if isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0 else None)
+
+
+def _prefill_evidence(timings: dict[str, Any], build: str | None) -> PrefillEvidence | None:
+    """Read llama.cpp response ``timings`` prompt fields; a field of the wrong type stays unknown."""
+    evidence = PrefillEvidence(
+        processed_tokens=_token_count(timings.get("prompt_n")),
+        cached_tokens=_token_count(timings.get("cache_n")),
+        duration_ms=_finite_number(timings.get("prompt_ms")),
+        reported_tokens_per_second=_finite_number(timings.get("prompt_per_second")),
+        build=build)
+    fields = ("processed_tokens", "cached_tokens", "duration_ms", "reported_tokens_per_second")
+    return evidence if any(getattr(evidence, field) is not None for field in fields) else None
 
 
 def _gateway_token_count(value: Any) -> int | None:
@@ -1016,6 +1033,10 @@ class LLMClient:
                         previous_reasoning, previous_output = reasoning_tokens, output_tokens
             elif usage is not None:
                 usage_consistent = False
+            # Engine prompt-processing timings arrive beside usage, often in a chunk without choices.
+            timings = data.get("timings")
+            if isinstance(timings, dict):
+                record.prefill = _prefill_evidence(timings, record._system_fingerprint)
             choices = data.get("choices")
             if not isinstance(choices, list) or (not choices and not streaming):
                 raise _ProtocolError("response is missing completion choices")

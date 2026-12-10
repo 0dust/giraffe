@@ -182,6 +182,7 @@ def test_describe():
         "restart_statuses": list(states.RESTART_STATUSES),
         "telemetry_snapshot_statuses": list(states.TELEMETRY_SNAPSHOT_STATUSES),
         "gateway_attribution_states": list(states.GATEWAY_ATTRIBUTION_STATES),
+        "prefill_states": list(states.PREFILL_STATES), "prefill_exclusions": list(states.PREFILL_EXCLUSIONS),
         "condition_aggregate_statuses": list(states.CONDITION_AGGREGATE_STATUSES),
         "connection_usable_statuses": sorted(states.CONNECTION_USABLE_STATUSES),
         "telemetry_discovery_statuses": list(states.TELEMETRY_DISCOVERY_STATUSES),
