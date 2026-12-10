@@ -3809,7 +3809,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         error = run.observations[check.target].get("client_error")
         if error and check.id in config.checks and check.status not in {"fail", "blocked"}:
             check.status, check.summary, check.reasons = (
-                "blocked", error, rc.lead(run.client_error_reasons[check.target], check.reasons))
+                "blocked", error, rc.lead(run.client_error_reasons.get(check.target), check.reasons))
     sampler.close()
     consume_samples()
     sampler.detach()
@@ -3824,7 +3824,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if check.target in target_abort_reasons and check.status == "pass":
             check.status = "inconclusive"
             check.summary = target_abort_reasons[check.target] + ". This check was interrupted."
-            check.reasons = rc.lead(run.endpoint_abort_reasons[check.target], check.reasons)
+            check.reasons = rc.lead(run.endpoint_abort_reasons.get(check.target), check.reasons)
     gateway_conditions = []
     for check in checks:
         if check.id in SHARED_BASELINE_EXCLUDED_WORKLOADS:

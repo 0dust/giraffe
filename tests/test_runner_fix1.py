@@ -87,11 +87,9 @@ async def test_target_setup_error_does_not_replace_existing_failure_or_specific_
         ("fail", "Observed invalid responses"), ("blocked", "Specific check setup unavailable")]
 
 
-@pytest.mark.parametrize("cause", ["memory", "endpoint"])
-def test_memory_limit_and_endpoint_abort_differ_only_by_reason(monkeypatch, cause):
-    """E7: both turn a passed check inconclusive with the same suffix; only the reason tells them apart."""
-    from giraffe import resources
-    from tests.reasons import assert_reasons
+def _interrupted_pass(monkeypatch, cause, *, record_reason=True):
+    """A passed serving check interrupted by the memory limit or an endpoint abort, through run_suite."""
+    from giraffe import resources, states
     from tests.virtual_clock import run_virtual
 
     async def target(run, target, fixtures):
@@ -103,6 +101,9 @@ def test_memory_limit_and_endpoint_abort_differ_only_by_reason(monkeypatch, caus
             await asyncio.sleep(2)  # the run's own watchdog stops the target after 1 s of silence
 
     def checks(run, target):
+        if not record_reason:  # the trigger stays set; the cause's reason is lost
+            run.memory_limit_reason = None
+            run.endpoint_abort_reasons.clear()
         return [CheckResult(id="serving", target=target.name, title="Serving", status="pass", summary="ok")]
     monkeypatch.setattr(resources, "current_rss_bytes", lambda: 1)
     monkeypatch.setattr(runner, "_target", target)
@@ -110,6 +111,14 @@ def test_memory_limit_and_endpoint_abort_differ_only_by_reason(monkeypatch, caus
     report = run_virtual(monkeypatch, runner.run_suite(config(
         checks=["serving"], max_memory_mb=1 if cause == "memory" else 0,
         unresponsive_after_failures=3, unresponsive_for_seconds=1)))
+    return report, states.EXIT_CODES[report.overall]
+
+
+@pytest.mark.parametrize("cause", ["memory", "endpoint"])
+def test_memory_limit_and_endpoint_abort_differ_only_by_reason(monkeypatch, cause):
+    """E7: both turn a passed check inconclusive with the same suffix; only the reason tells them apart."""
+    from tests.reasons import assert_reasons
+    report, _ = _interrupted_pass(monkeypatch, cause)
     [check] = report.checks
     assert check.status == "inconclusive" and check.summary.endswith(". This check was interrupted.")
     assert report.requests == []
@@ -121,6 +130,39 @@ def test_memory_limit_and_endpoint_abort_differ_only_by_reason(monkeypatch, caus
                        sentence="Endpoint service unresponsive: no response for 1s after 3 consecutive failed requests",
                        consecutive_failures=3)
         assert check.reasons[0].params["silence_seconds"] == pytest.approx(1)
+
+
+def test_memory_limit_and_endpoint_abort_are_otherwise_identical(monkeypatch):
+    """E7 (plan section 10): same status, overall, exit code and request counts; only reasons[0] differs.
+
+    run_suite does not return an exit code; the CLI derives it from ``overall`` via states.EXIT_CODES.
+    """
+    import json
+    outcomes, codes = [], []
+    for cause in ("memory", "endpoint"):
+        report, exit_code = _interrupted_pass(monkeypatch, cause)
+        [check] = report.checks
+        outcomes.append((check.status, report.overall, exit_code, len(report.requests),
+                         json.dumps(report.observations.get("request_counts"), sort_keys=True)))
+        codes.append(check.reasons[0].code)
+    assert outcomes[0] == outcomes[1]
+    assert codes == ["memory_limit_reached", "endpoint_unresponsive"]
+
+
+@pytest.mark.parametrize("cause", ["memory", "endpoint"])
+def test_override_without_a_recorded_reason_warns_and_keeps_the_verdict(monkeypatch, caplog, cause):
+    """A cause not recorded where it was decided must not cost the run: the verdict stands and G1 warns."""
+    import logging
+    from giraffe import states
+    labelled, _ = _interrupted_pass(monkeypatch, cause)
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    with caplog.at_level(logging.WARNING, logger="giraffe.reason_codes"):
+        report, _ = _interrupted_pass(monkeypatch, cause, record_reason=False)
+    [check], [expected] = report.checks, labelled.checks
+    assert (check.status, check.summary, report.overall) == (expected.status, expected.summary, labelled.overall)
+    assert check.reasons == []
+    assert [record.message for record in caplog.records if record.name == "giraffe.reason_codes"] == [
+        "Overlay reason missing; reasons left unchanged"]
 
 
 def test_first_output_verdict_uses_unrounded_p95():

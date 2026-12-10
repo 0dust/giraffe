@@ -169,17 +169,32 @@ def _flat(target: ast.AST) -> list[ast.AST]:
     return [item for elt in target.elts for item in _flat(elt)] if isinstance(target, (ast.Tuple, ast.List)) else [target]
 
 
-def _writes(statement: ast.stmt) -> list[ast.AST]:
-    return [item for target in getattr(statement, "targets", [getattr(statement, "target", None)])
-            if target is not None for item in _flat(target)] if isinstance(statement, (ast.Assign, ast.AnnAssign)) else []
+def _writes(statement: ast.stmt) -> list[tuple[ast.AST, ast.AST | None]]:
+    """``(target, value)`` for each name an assignment writes; value None when it cannot be split."""
+    if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or statement.value is None:
+        return []
+    pairs = []
+    for target in getattr(statement, "targets", [getattr(statement, "target", None)]):
+        targets = _flat(target)
+        values = statement.value.elts if isinstance(statement.value, ast.Tuple) else None
+        pairs += [(item, values[index] if values is not None and len(values) == len(targets)
+                   else statement.value if len(targets) == 1 else None) for index, item in enumerate(targets)]
+    return pairs
 
 
-def _pairs(target: ast.AST, written: list[ast.AST], local: str) -> bool:
+def _empty(value: ast.AST | None) -> bool:
+    """A literal empty list: pairing a non-pass status with it labels nothing."""
+    return (isinstance(value, (ast.List, ast.Tuple)) and not value.elts
+            or isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list"
+            and not value.args)
+
+
+def _pairs(target: ast.AST, written: list[tuple[ast.AST, ast.AST | None]], local: str) -> bool:
     if isinstance(target, ast.Name):
-        return any(isinstance(item, ast.Name) and item.id == local for item in written)
+        return any(isinstance(item, ast.Name) and item.id == local and not _empty(value) for item, value in written)
     receiver = ast.unparse(target.value)
     return any(isinstance(item, ast.Attribute) and item.attr == "reasons" and ast.unparse(item.value) == receiver
-               for item in written)
+               and not _empty(value) for item, value in written)
 
 
 def _suites(function: ast.AST) -> dict[int, list[ast.stmt]]:
@@ -234,23 +249,21 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
         for node in _scoped_nodes(function, scope):
             if isinstance(node, ast.Assign):
                 written = _writes(node)
-                values = (_flat(node.value) if isinstance(node.value, ast.Tuple) else None)
-                targets = _writes(node)
-                for index, target in enumerate(targets):
+                for target, value in written:
                     if not (isinstance(target, ast.Name) and target.id == "status"
                             or isinstance(target, ast.Attribute) and target.attr == "status"):
                         continue
-                    value = values[index] if values is not None and len(values) == len(targets) else node.value
+                    value = node.value if value is None else value
                     siblings = [item for statement in suites.get(id(node), [node]) for item in _writes(statement)]
                     judge(node, value, _pairs(target, written, local) or _pairs(target, siblings, local))
             elif isinstance(node, ast.Call):
                 keywords = {keyword.arg: keyword.value for keyword in node.keywords}
                 if "status" in keywords:
-                    judge(node, keywords["status"], "reasons" in keywords)
+                    judge(node, keywords["status"], "reasons" in keywords and not _empty(keywords["reasons"]))
             elif isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
                 for element in node.value.elts:
                     if _status_kind(element) in {"non_pass", "pass"}:
-                        judge(node, element, any(_mentions_reasons(other, local)
+                        judge(node, element, any(_mentions_reasons(other, local) and not _empty(other)
                                                  for other in node.value.elts if other is not element))
                         break
     for key in set(non_literal) | set(not_verdicts):
@@ -280,10 +293,16 @@ _FN = [("m.py", "verdict", None, "reasons")]
     ("def verdict(row):\n    row.update(status='fail')\n", "without reasons"),
     ("def verdict(x):\n    status = 'blocked' if x else 'fail'\n", "without reasons"),
     ("def verdict(x):\n    status = 'pass' if x else 'inconclusive'\n", "without reasons"),
-    ("def verdict(x):\n    if x:\n        status = 'fail'\n    reasons = []\n", "without reasons"),
+    ("def verdict(x):\n    if x:\n        status = 'fail'\n    reasons = [rc.reason('internal_error')]\n", "without reasons"),
     ("def verdict(x):\n    status = x.status\n    reasons = []\n", "non-literal status 'x.status'; list it"),
     ("def verdict(x):\n    CheckResult(status=x, reasons=[])\n", "non-literal status 'x'; list it"),
     ("def other():\n    pass\n", "verdict function verdict not found"),
+    # A literal empty list labels nothing.
+    ("def verdict():\n    status = 'fail'\n    reasons = []\n", "without reasons"),
+    ("def verdict():\n    status, summary, reasons = 'fail', 'x', []\n", "without reasons"),
+    ("def verdict(check):\n    check.status = 'blocked'\n    check.reasons = list()\n", "without reasons"),
+    ("def verdict():\n    return CheckResult(id='a', status='fail', summary='x', reasons=[])\n", "without reasons"),
+    ("def verdict(row):\n    row.update(status='inconclusive', reasons=[])\n", "without reasons"),
 ])
 def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
     assert any(problem in found for found in pairing_problems("m.py", source, _FN, {}, {})), \
@@ -294,11 +313,12 @@ def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
     "def verdict():\n    status, summary, reasons = 'fail', 'x', [rc.reason('internal_error')]\n",
     "def verdict(x):\n    if x:\n        status = 'fail'\n        reasons = [rc.reason('internal_error')]\n",
     "def verdict(check):\n    check.status = 'inconclusive'\n    check.reasons = rc.lead(rc.reason('not_dispatched'), check.reasons)\n",
-    "def verdict():\n    return CheckResult(id='a', status='fail', summary='x', reasons=[])\n",
+    "def verdict():\n    return CheckResult(id='a', status='fail', summary='x', reasons=[rc.reason('internal_error')])\n",
+    "def verdict():\n    return CheckResult(id='a', status='pass', summary='x', reasons=[])\n",
     "def verdict():\n    return 'fail', 'summary', [rc.reason('internal_error')]\n",
-    "def verdict(row):\n    row.update(status='fail', reasons=[])\n",
+    "def verdict(row):\n    row.update(status='fail', reasons=reasons)\n",
     "def verdict(x):\n    status = 'pass' if x else 'pass'\n    check.status = 'pass'\n    record.status = 'completed'\n",
-    "def verdict(x):\n    status = x.status\n    reasons = []\n",  # listed below
+    "def verdict(x):\n    status = x.status\n    reasons = x.reasons\n",  # listed below
     "def unrelated():\n    status = 'fail'\n\ndef verdict():\n    pass\n",
 ])
 def test_pairing_gate_accepts_paired_writes(source):
@@ -355,6 +375,15 @@ def call_problems(module: str, source: str) -> list[str]:
                 problems.append(f"{module}:{node.lineno}: {code} lacks {sorted(missing)}")
             elif extra := set(names) - set(spec.required) - set(spec.optional):
                 problems.append(f"{module}:{node.lineno}: {code} has undeclared {sorted(extra)}")
+            for keyword in node.keywords:
+                if keyword.arg in spec.values:
+                    # Literal arguments are checked here; non-literal ones only at runtime (G1).
+                    literals = [part for part in ([keyword.value] if isinstance(keyword.value, ast.Constant)
+                                                  else getattr(keyword.value, "elts", []) if isinstance(keyword.value, ast.List) else [])
+                                if isinstance(part, ast.Constant)]
+                    allowed = rc._allowed(spec.values[keyword.arg])
+                    if bad := [part.value for part in literals if part.value not in allowed]:
+                        problems.append(f"{module}:{node.lineno}: {code} {keyword.arg} {bad} is outside its vocabulary")
         if _rc_call(node, "mapped_reason"):
             table = node.args[0] if node.args else None
             if not (isinstance(table, ast.Attribute) and isinstance(table.value, ast.Name)
@@ -391,6 +420,14 @@ def test_every_mapping_table_maps_to_registered_codes_with_declared_params():
     ("rc.mapped_reason(TABLE, key)", "mapped_reason needs a table from VERDICT_REASON_MAPS"),
     ("rc.mapped_reason(rc.NOT_A_TABLE, key)", "mapped_reason needs a table from VERDICT_REASON_MAPS"),
     ("from giraffe.reason_codes import reason", "call the helpers as rc.reason"),
+    ("rc.reason('client_setup_failed', setup_cause='exception text')",
+     "client_setup_failed setup_cause ['exception text'] is outside its vocabulary"),
+    ("rc.reason('blocked_before_start', blocker='disk_full')", "blocked_before_start blocker ['disk_full'] is outside"),
+    ("rc.reason('endpoint_unavailable', error_classes=['ConnectError', 'KeyError'])",
+     "endpoint_unavailable error_classes ['KeyError'] is outside its vocabulary"),
+    ("rc.reason('baseline_check_not_covered', missing_checks=['x'])\n"
+     "rc.reason('baseline_partially_comparable', reason_codes=['invented'], missing_checks=[])",
+     "baseline_partially_comparable reason_codes ['invented'] is outside its vocabulary"),
 ])
 def test_call_gate_fails_for_each_bad_call(source, problem):
     problems = call_problems("m.py", source)
@@ -399,7 +436,10 @@ def test_call_gate_fails_for_each_bad_call(source, problem):
 
 def test_call_gate_accepts_good_calls():
     assert call_problems("m.py", "rc.reason('error_threshold_reached', max_errors=3)\n"
-                                 "rc.reason('budget_limited')\nrc.reason('time_limited', minimum_seconds=1)") == []
+                                 "rc.reason('budget_limited')\nrc.reason('time_limited', minimum_seconds=1)\n"
+                                 "rc.reason('client_setup_failed', setup_cause='local_os_error')\n"
+                                 "rc.reason('client_setup_failed', setup_cause=cause)\n"
+                                 "rc.reason('endpoint_unavailable', error_classes=['ConnectError', name])") == []
 
 
 # --- G4: coverage gate --------------------------------------------------------------------------
@@ -694,6 +734,25 @@ def test_baseline_load_acceptance_unverified_reason():
     assert_reasons(check, "baseline_load_acceptance_unverified",
                    sentence="1 not established in current. Preservation of previously accepted load is unverified.",
                    not_established_in_current=1, not_tested_in_current=0, work_changed=0)
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_baseline_nothing_comparable_names_a_load_without_an_accepted_baseline_level():
+    from giraffe.reporting import compare_baseline
+    from tests.test_load_test_baseline import arrival_report
+    from tests.test_reporting import baseline_check
+    previous = arrival_report()
+    current = previous.model_copy(deep=True)
+    for report in (current, previous):
+        for point in report.checks[0].metrics["points"]:
+            point["status"] = "fail"
+            for group in point.get("groups", []):
+                group["status"] = "fail"
+    compared = compare_baseline(current, previous)
+    assert compared.baseline["targets"][0]["load_test"]["reason_code"] == "no_accepted_baseline"
+    assert_reasons(baseline_check(compared), "baseline_nothing_comparable",
+                   sentence="Nothing comparable between the runs. No comparable verdict metric for selected check(s): load.",
+                   reason_codes=[], missing_checks=["load"], load_reason_code="no_accepted_baseline")
 
 
 @pytest.mark.parametrize(("blocker", "code", "expected"), [

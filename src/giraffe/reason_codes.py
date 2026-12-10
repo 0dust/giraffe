@@ -214,7 +214,15 @@ def mapped_reason(table: Mapping[str, Any], key: Any, **params: Any):
 
 
 def lead(first, reasons) -> list:
-    """An overlay's reason first, earlier reasons after it; a new list, first ``(code, params)`` kept."""
+    """An overlay's reason first, earlier reasons after it; a new list, first ``(code, params)`` kept.
+
+    ``first`` is None when the overlay's cause was not recorded where it was decided: the
+    reasons stay as they were and the labelling bug is reported (raised in tests, warned
+    in production) instead of costing the run.
+    """
+    if first is None:
+        _violation("Overlay reason missing; reasons left unchanged")
+        return list(reasons)
     result = []
     for item in [first, *reasons]:
         if not any(item.code == kept.code and item.params == kept.params for kept in result):
