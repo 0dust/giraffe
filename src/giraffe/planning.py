@@ -59,7 +59,7 @@ def recovery_later_reserves(config, *, runtime_counts_by_target=None):
              if (name not in CORE_CHECKS or name == "load") and name != "gateway_attribution"]
     if not later:
         return {target.name: (0, False) for target in config.targets}
-    plan = request_plan(config.model_copy(update={"checks": later, "restart_target": None}))
+    plan = count_plan(config.model_copy(update={"checks": later, "restart_target": None}))
     runtime_counts_by_target = runtime_counts_by_target or {}
     default_known = plan["known_per_target"]
     load_reserve = plan["minimum_reserved_per_target"] - default_known
@@ -1188,8 +1188,8 @@ def _context_window_article(value):
     return "an" if leading.startswith("8") or leading in {"11", "18"} else "a"
 
 
-def request_plan(config: RunConfig | ConfigDraft, *,
-                 pack_details: dict[str, Any] | None = None, observations=None,
+def _count_state(config: RunConfig | ConfigDraft, *,
+                 pack_details: dict[str, Any] | None = None,
                  context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
     """Count complete fixed work before hard caps; leave adaptive totals unknown.
 
@@ -1730,6 +1730,46 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         warnings = [item for item in warnings if item not in {notice["msg"] for notice in notices}]
         warnings.append(combined["msg"])
     request_warnings = grouped
+    return {"rows": rows, "warnings": warnings, "load_plan": load_plan, "load_warnings": load_warnings,
+            "concurrency_warnings": concurrency_warnings, "request_warnings": request_warnings,
+            "effective_windows": effective_windows, "kind": kind, "planned": planned,
+            "planned_total": planned_total, "planned_counts": planned_counts, "known_counts": known_counts,
+            "known": known, "known_total": known_total, "estimated_total": estimated_total,
+            "adaptive_estimates": adaptive_estimates, "exact_limit": exact_limit,
+            "attribution_limit": attribution_limit, "quotas": quotas, "evaluator": evaluator,
+            "request_count_label": request_count_label, "pack_selected": pack_selected,
+            "minimum_reserved": known + (minimum_reservation(config.load_test) if load_plan else 0)}
+
+
+def count_plan(config: RunConfig | ConfigDraft, *,
+               pack_details: dict[str, Any] | None = None,
+               context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
+    """Request counts and budget reserves, without the duration estimator."""
+    state = _count_state(config, pack_details=pack_details, context_windows=context_windows)
+    known_counts, attribution_limit = state["known_counts"], state["attribution_limit"]
+    return {"rows": state["rows"], "planned_total": state["planned_total"],
+            "known_per_target": state["known"], "known_total": state["known_total"],
+            **({"known_target_counts": known_counts} if len(set(known_counts.values())) > 1 else {}),
+            "minimum_reserved_per_target": state["minimum_reserved"],
+            "required_request_limit": state["exact_limit"],
+            "conservative_requests_per_target": state["estimated_total"],
+            "adaptive_estimates": state["adaptive_estimates"],
+            **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {})}
+
+
+def request_plan(config: RunConfig | ConfigDraft, *,
+                 pack_details: dict[str, Any] | None = None, observations=None,
+                 context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
+    """Full preview plan: request counts plus duration estimates, warnings and settings."""
+    state = _count_state(config, pack_details=pack_details, context_windows=context_windows)
+    (rows, warnings, load_plan, load_warnings, concurrency_warnings, request_warnings, effective_windows,
+     kind, planned, planned_total, planned_counts, known_counts, known, known_total, estimated_total,
+     adaptive_estimates, exact_limit, attribution_limit, quotas, evaluator, request_count_label,
+     pack_selected, minimum_reserved) = (state[key] for key in (
+        "rows", "warnings", "load_plan", "load_warnings", "concurrency_warnings", "request_warnings",
+        "effective_windows", "kind", "planned", "planned_total", "planned_counts", "known_counts", "known",
+        "known_total", "estimated_total", "adaptive_estimates", "exact_limit", "attribution_limit", "quotas",
+        "evaluator", "request_count_label", "pack_selected", "minimum_reserved"))
     timing = _time_plan(config, rows, observations)
     predicted_extensions = timing.pop("load_sending_extensions")
     allowance_kind = timing.pop("load_upper_allowance_kind")
@@ -1790,7 +1830,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             "configured_load_seconds": load_plan.get("configured_load_seconds", 0),
             "load_warnings": load_warnings, "concurrency_warnings": concurrency_warnings,
             "required_concurrency": required_concurrency(config),
-            "minimum_reserved_per_target": known + (minimum_reservation(config.load_test) if load_plan else 0),
+            "minimum_reserved_per_target": minimum_reserved,
             "known_per_target": known, "known_total": known_total,
             "request_warnings": request_warnings, "request_limit": config.max_requests, "memory_limit_bytes": config.max_memory_mb * 1024**2,
             "memory_limit_label": "Maximum memory (RAM growth during this run)",

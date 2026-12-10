@@ -117,9 +117,9 @@ def inflight(records, start, end):
 
 
 def later_reservation(config):
-    from giraffe.planning import request_plan
+    from giraffe.planning import count_plan
     later = [c for c in config.checks if c in {"sessions", "consistency", "tools"}]
-    plan = request_plan(config.model_copy(update={"checks": later, "restart_target": None}))
+    plan = count_plan(config.model_copy(update={"checks": later, "restart_target": None}))
     probes = 0
     if "sessions" in later and config.sessions:
         probes += sum(r["id"] == "sessions" and r["requests_per_target"] is None for r in plan["rows"])

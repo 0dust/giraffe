@@ -472,8 +472,8 @@ class _Run:
         self.conditions = {}
         from .conditions import planned_conditions
         self.planned_condition_ids = {(row["target"], row["condition_id"]) for row in planned_conditions(config)}
-        from .planning import request_plan
-        self.request_plan_rows = request_plan(config)["rows"]
+        from .planning import count_plan
+        self.request_plan_rows = count_plan(config)["rows"]
         self.endpoint_health = {t.name: {"first_attempt_seconds": None, "last_response_seconds": None,
             "consecutive_failures": 0, "failure_request_ids": [], "abort_reason": None} for t in config.targets}
         self._retired_endpoint_watchdogs: set[str] = set()
@@ -3108,8 +3108,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         stopped_short_of_samples = (check.id in run.unfinished[target.name] and check.status == "inconclusive"
                                     and check.metrics.get("reason_code") == "insufficient_timing_samples")
         if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_USER:
-            from .planning import request_plan
-            plan = request_plan(run.config)
+            from .planning import count_plan
+            plan = count_plan(run.config)
             planned = plan["planned_total"]
             if planned is None:
                 planned = run.config.max_requests
@@ -3176,8 +3176,8 @@ def _deadline_remediation(config):
 def _budget_remediation(config, check_id):
     if check_id == "load":
         return {"action": "set_limit", "limit": "max_duration", "clear": "max_requests"}
-    from .planning import request_plan
-    plan = request_plan(config)
+    from .planning import count_plan
+    plan = count_plan(config)
     planned = plan["required_request_limit"] or max(
         plan["known_total"], (plan["conservative_requests_per_target"]
                               - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
@@ -3198,8 +3198,8 @@ def _deadline_guidance(config):
 def _budget_guidance(config, check_id=None):
     if config.max_requests is None:
         return ""
-    from .planning import request_plan
-    plan = request_plan(config)
+    from .planning import count_plan
+    plan = count_plan(config)
     if check_id == "load":
         return ("Allow the configured Load test sending windows, local preparation, and outstanding request timeouts; "
                 "set the request limit (Maximum requests) using observed throughput. Duration-based requests have no fixed count.")

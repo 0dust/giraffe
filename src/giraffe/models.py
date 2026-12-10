@@ -1980,10 +1980,6 @@ class RunConfig(Model):
         if "load" in self.checks:
             from giraffe.load_test import validate_config
             validate_config(self)
-            from giraffe.planning import request_plan
-            errors = request_plan(self)["errors"]
-            if errors:
-                load_validation_error(errors[0]["fields"], errors[0]["msg"])
         from giraffe.deployment import sanitize
         if self.request_source != "request_pack":
             self.request_options = sanitize(self.request_options)
