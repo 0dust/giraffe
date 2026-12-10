@@ -54,7 +54,7 @@ def generate(rng):
         values["sessions"] = {"delay_seconds": rng.choice([0, 1, 5])}
     if "cancellation" in checks:
         values["test_options"] = {"cancellation": {
-            "samples": rng.randint(1, 3), "backend_verification": rng.choice(["off", "required"]),
+            "samples": rng.randint(1, 3), "trace_file": rng.choice([None, "traces.jsonl"]),
             "trace_wait_seconds": rng.choice([.5, 5]), "cleanup_seconds": rng.choice([.5, 5])}}
     if "recovery" in checks:
         values.setdefault("test_options", {})["recovery"] = {"sustained_seconds": rng.choice([0, .5, 10])}

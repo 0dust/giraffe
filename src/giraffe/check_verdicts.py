@@ -144,13 +144,19 @@ def fixture_attribution(row: dict) -> str:
     return "model" if row["control_failed"] and control >= condition / 2 else "condition"
 
 
+def server_stop_only(mechanism: dict) -> bool:
+    """Cancellation inconclusive only because server stop was not confirmed; everything else passed."""
+    return mechanism.get("status") == "inconclusive" and (mechanism.get("cause") or "").startswith("server_")
+
+
 def answer_attribution(failures: list[dict], mechanism: dict, problems: list[str]) -> str:
     """Who to blame for wrong cancellation/recovery answers, from evidence only.
 
     ``mechanism`` when the mechanism failed or was inconclusive, or other faults occurred (it leads);
     otherwise the shared per-fixture class (``model``, ``condition``, ``uncontrolled``) or ``mixed``.
+    An unconfirmed server stop alone does not lead: the answers are judged as for a passing mechanism.
     """
-    if mechanism["status"] != "pass" or problems:
+    if (mechanism["status"] != "pass" and not server_stop_only(mechanism)) or problems:
         return "mechanism"
     kinds = {fixture_attribution(row) for row in failures}
     return kinds.pop() if len(kinds) == 1 else "mixed"
@@ -160,16 +166,16 @@ def mechanism_sentence(check_id: str, mechanism: dict, metrics: dict) -> str:
     """The mechanism's own result; says what was verified and what was not, one fact per detail line."""
     status, summary = mechanism["status"], mechanism["summary"].rstrip(".")
     name = MECHANISM[check_id]
-    if status != "pass":
-        return f"{name} itself is {status}: {_low(summary)}."
-    if check_id == "cancellation":
+    verified = "client disconnect, output cap, stop sequence and follow-up requests passed"
+    if check_id == "cancellation" and server_stop_only(mechanism):
         stopped = (metrics.get("cancellation_results") or {}).get("server_stopped") or {}
-        verified = "client disconnect, output cap, stop sequence and follow-up requests passed"
-        if stopped.get("status") == "pass":
-            return f"Cancellation worked:\n- {verified}\n- the server stopped the cancelled requests"
         reason = (stopped.get("summary") or "").rstrip(".")
         return (f"Cancellation verified: {verified}.\nNot verified: server-side stop"
                 + (f" ({_low(reason)})" if reason else "") + ".")
+    if status != "pass":
+        return f"{name} itself is {status}: {_low(summary)}."
+    if check_id == "cancellation":
+        return f"Cancellation worked:\n- {verified}\n- the server stopped the cancelled requests"
     errors, ratio = metrics.get("sustained_error_rate"), metrics.get("latency_ratio")
     parts = []
     if errors is not None:
@@ -339,6 +345,23 @@ def answer_remedy(check_id: str, kind: str, rows: list[dict], failures: list[dic
     return step if group == "uncontrolled" else step + ", then rerun"
 
 
+_AT_CAP = "raise test_options.cancellation.max_output_tokens so the reply is still streaming after the cancellation trigger"
+_UNSTREAMED = "disable response buffering or event coalescing between Giraffe and the server so output streams as it is generated"
+_OLLAMA_CAPACITY = ("accept server stop as unconfirmed on Ollama, which reports only capacity release, not a native abort; "
+                    "only SGLang or vLLM traces can confirm it")
+# What to configure so a same-host engine's trace reaches Giraffe.
+_TRACE_SETUP = {
+    "vllm": ("start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler, with Giraffe installed in "
+             "the vLLM server's Python environment, GIRAFFE_TRACE_FILE (an existing file) and GIRAFFE_TRACE_MODEL "
+             "(the served model name), then set test_options.cancellation.trace_file to that file"),
+    "sglang": ("run `giraffe sglang-traces --output FILE` (sglang-tracing extra) with SGLang exporting OTLP traces to "
+               "127.0.0.1:4318, then set test_options.cancellation.trace_file to FILE"),
+    "ollama": _OLLAMA_CAPACITY,
+}
+
+# Steps that are not "change something, then rerun": the engine cannot show a native abort, or the step is the rerun.
+_NO_RERUN = {"server_runtime_unsupported", "server_capacity_only", "server_natural_completion_race"}
+
 _CAUSE_STEPS = {
     "cancellation": {
         "output_cap": "check that the server enforces max_tokens on every request",
@@ -346,14 +369,34 @@ _CAUSE_STEPS = {
         "limit_requests_failed": "inspect the failed output-limit requests' HTTP or protocol errors and fix their cause",
         "followup_failed": "inspect the follow-up requests that failed after cancellation and fix the server error",
         "not_exercised": "make sure the server streams output before the client disconnects (stream: true) and that follow-up requests complete",
+        "reply_finished_at_cap": _AT_CAP,
+        "reply_finished_unstreamed": _UNSTREAMED,
         "reasoning_budget": "raise the output cap or configure the model to answer without long reasoning",
         "stop_unverified": "check that the server returns finish_reason stop and honours the stop parameter",
         "usage_missing": "enable completion token usage reporting (stream_options.include_usage)",
         "followup_delayed": "check whether the server keeps generating cancelled requests (cancellation support, slot release)",
         "no_baseline_compare": "let both the pre-cancellation baseline and the follow-up request complete",
         "no_stream": "enable streaming (stream: true, omit --no-stream) so the client can interrupt a request",
-        "backend_failed": "check that the server aborts cancelled requests and releases their capacity",
-        "backend_unverified": "enable backend verification for a supported engine, or accept server-side stop as unverified",
+        "server_failed": "check that the server aborts cancelled requests and releases their capacity",
+        # Server stop not confirmed: one step per reason (see backend_cancellation.server_stop_result).
+        "server_no_stream": "enable streaming (stream: true, omit --no-stream) so the client can interrupt a request",
+        "server_runtime_unsupported": ("accept server stop as unconfirmed: this engine writes no per-request termination trace "
+                                       "Giraffe can read (only SGLang and vLLM can confirm it)"),
+        "server_runtime_undeclared": "declare the engine (metrics_profile or deployment runtime) and run Giraffe on the server's machine with a SGLang or vLLM trace",
+        "server_remote_target": "run Giraffe on the server's machine against a localhost URL; server traces need a shared clock",
+        "server_no_trace_configured": "set test_options.cancellation.trace_file to the server's SGLang or vLLM trace",
+        "server_trace_unavailable": "check that the trace or log path exists and Giraffe can read it",
+        "server_trace_prerequisite": "fix the reported prerequisite: {prerequisite}",
+        "server_reply_finished_at_cap": _AT_CAP,
+        "server_reply_finished_unstreamed": _UNSTREAMED,
+        "server_natural_completion_race": "rerun, and if it repeats, check that the server aborts a request when its client disconnects",
+        "server_exporter_delay": "raise cleanup_seconds or reduce the trace exporter's batching delay",
+        "server_trace_timing_unavailable": "collect SGLang traces through `giraffe sglang-traces --output FILE`",
+        "server_no_matching_trace": ("check the trace file is the one this server writes now, GIRAFFE_TRACE_MODEL equals the served model, "
+                                     "and raise trace_wait_seconds if the exporter is slow"),
+        "server_capacity_only": _OLLAMA_CAPACITY,
+        "server_incomplete": "give the run enough request budget and time for every server-stop probe",
+        "server_not_run": "give the run enough request budget and time for every server-stop probe",
         "unscored_answers": "check the unscored answers (truncated or reasoning-only)",
     },
     "recovery": {
@@ -371,15 +414,24 @@ _CAUSE_STEPS = {
 }
 
 
-def mechanism_remedy(check_id: str, cause: str | None, problems: list[str]) -> str:
-    """The next step for the cancellation/recovery mechanism, chosen by its recorded cause code."""
+def mechanism_remedy(check_id: str, cause: str | None, problems: list[str], server_stopped: dict | None = None) -> str:
+    """The next step for the cancellation/recovery mechanism, chosen by its recorded cause code.
+
+    ``server_stopped`` (the cancellation server-stop result) names the engine whose trace setup
+    is missing and the unmet evidence prerequisite.
+    """
+    server_stopped = server_stopped or {}
     if cause is None and "request_errors" in problems:
         step = "inspect the failed requests' HTTP or protocol errors and fix the server or timeout cause"
     elif cause is None and problems:
         step = "inspect the slow requests and server load during sustained traffic"
+    elif cause == "server_no_trace_configured" and server_stopped.get("runtime") in _TRACE_SETUP:
+        step = _TRACE_SETUP[server_stopped["runtime"]]
     else:
         step = _CAUSE_STEPS[check_id].get(cause or "", "inspect the failed requests and fix their cause")
-    return step + ", then rerun"
+        if cause == "server_trace_prerequisite":
+            step = step.format(prerequisite=(server_stopped.get("prerequisite") or "see the server-stop result").rstrip("."))
+    return step if cause in _NO_RERUN or step == _OLLAMA_CAPACITY else step + ", then rerun"
 
 
 # Server parallelism: one evidence phrase, one engine identification and one remedy wording, shared by
@@ -541,7 +593,8 @@ def recovery_pass(metrics: dict, limits, config) -> str:
     return text + "."
 
 
-def cancellation_pass(metrics: dict, backend_status: str) -> str:
+def cancellation_pass(metrics: dict, server_stopped: dict) -> str:
+    """What the cancellation check measured; the last clause is the server-stop result and its reason."""
     caps = metrics.get("output_cap_token_evidence") or []
     # Reported usage is a count; without it only a lower bound (tokens seen in the stream) is known.
     used = [row["usage"] for row in caps if row.get("usage") is not None]
@@ -563,7 +616,8 @@ def cancellation_pass(metrics: dict, backend_status: str) -> str:
         parts.append(f"follow-up first answer {_plain(delay['followup_first_output_ms'])} ms vs "
                      f"{_plain(delay['baseline_first_output_ms'])} ms before cancellation "
                      f"(limit {_plain(delay['threshold_ms'])} ms)")
-    parts.append("server released capacity" if backend_status == "pass" else "server-side stop not verified")
+    parts.append("server released capacity" if server_stopped["status"] == "pass" else
+                 f"server-side stop {server_stopped['status']} ({_low(server_stopped['summary'].rstrip('.'))})")
     return _cap("; ".join(parts)) + "."
 
 

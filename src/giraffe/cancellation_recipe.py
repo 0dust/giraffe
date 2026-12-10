@@ -15,6 +15,15 @@ from typing import Any, Literal
 BACKEND_STEP = "backend_cancellation"
 
 
+def server_evidence_configured(options: Mapping[str, Any]) -> bool:
+    """Whether a server trace or log is configured, so server-stop probes can send requests.
+
+    Server stop is always checked; without an evidence source the check sends nothing
+    and records why server stop stayed inconclusive.
+    """
+    return bool(options["trace_file"] or options["server_log"])
+
+
 @dataclass(frozen=True)
 class RecipeStep:
     scenario: str
@@ -28,8 +37,8 @@ def cancellation_recipe(options: Mapping[str, Any], limits_fixtures: Sequence[An
     ``options`` is ``config.effective_check("cancellation")`` and
     ``limits_fixtures`` is the caller's built-in ``limits`` fixture list. Every
     step except ``BACKEND_STEP`` is an executor scenario with an exact count per
-    target. ``BACKEND_STEP`` is present only when backend verification is
-    required and is identified by its plan row id, not by an executor scenario; its count is an upper bound for the whole stage, because
+    target. ``BACKEND_STEP`` is present only when a server trace or log is
+    configured and is identified by its plan row id, not by an executor scenario; its count is an upper bound for the whole stage, because
     ``backend_cancellation.py`` runs its own loop and decides at run time which
     requests it sends.
     """
@@ -45,6 +54,6 @@ def cancellation_recipe(options: Mapping[str, Any], limits_fixtures: Sequence[An
     steps.append(RecipeStep("cancellation_probe", samples, "exact"))
     if cancelled:
         steps.append(RecipeStep("client_deadline", 1, "exact"))
-    if options["backend_verification"] == "required":
+    if server_evidence_configured(options):
         steps.append(RecipeStep(BACKEND_STEP, 3 * samples, "upper_bound"))
     return tuple(steps)

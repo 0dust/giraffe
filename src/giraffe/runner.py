@@ -34,8 +34,8 @@ from .deployment import fixture_hash
 from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
-from .check_verdicts import (CONTROL_SCENARIOS, answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
-                             correctness_sentence, remedy_engine, load_pass, mechanism_remedy, miss_kind, misses, misses_text, parallel_remedy,
+from .check_verdicts import (CONTROL_SCENARIOS, answer_attribution, answer_remedy, answer_verdict, concurrency_caveat,
+                             correctness_sentence, remedy_engine, load_pass, mechanism_remedy, server_stop_only, _CAUSE_STEPS, miss_kind, misses, misses_text, parallel_remedy,
                              recovery_pass, serving_pass, timing_pass)
 from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows, solo_flags
 from .pack_results import (CACHE_NOTE, LOAD_PASS, describe_pack_passes, observed_pack_traffic,
@@ -2116,7 +2116,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 effective = _check_config(config, "cancellation")
                 options = config.effective_check("cancellation")
                 cancellation_fixtures = builtin_fixtures(effective)
-                from .cancellation_recipe import BACKEND_STEP, cancellation_recipe
+                from .cancellation_recipe import cancellation_recipe
                 planned = {step.scenario: step.count for step in cancellation_recipe(options, cancellation_fixtures["limits"])}
                 normal = [spec.model_copy(update={"scorer": "none", "options": deterministic_options(config, spec.options)})
                                  if spec.fixture_id.startswith("limits.stop.") else spec
@@ -2145,9 +2145,9 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                     probe_timeout = min(options["deadline_probe_ms"] / 1000, effective.request_timeout_seconds)
                     run.observations[target.name]["deadline_probe_ms"] = probe_timeout * 1000
                     await run.request(target, client, deadline_spec, timeout_override=probe_timeout)
-                if BACKEND_STEP in planned:
-                    from giraffe.backend_cancellation import exercise
-                    await exercise(run, target, client, cancellation_fixtures)
+                # Server stop is always checked; without a trace or log this records why and sends nothing.
+                from giraffe.backend_cancellation import exercise
+                await exercise(run, target, client, cancellation_fixtures)
             run.finish_checks(target.name, {"cancellation"})
             if "recovery" in enabled:
                 effective = _check_config(config, "recovery")
@@ -2844,7 +2844,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             # Raw transport statuses verify the designed disconnect/timer self-tests.
             metrics.update({"intentional_cancellations": len(cancelled),
                             "client_disconnect_observed": sum(r.status == "cancelled" for r in cancelled),
-                            "backend_cancellation": observations.get("backend_cancellation", {"status": "unverified", "summary": "Backend verification was not enabled."}), "probes": _stats(probes),
+                            "backend_cancellation": observations.get("backend_cancellation", {
+                                "status": "inconclusive", "reason": "not_run", "attempted": 0, "probes": [],
+                                "summary": "Server stop verification did not run before the run stopped."}),
+                            "probes": _stats(probes),
                             "reasoning_budget_request_ids": sorted(budget),
                             "client_deadline_self_test": {
                                 "deadline_ms": observations.get("deadline_probe_ms"), "requests": _stats(deadlines),
@@ -2882,70 +2885,28 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             metrics["followup_delay"] = {"baseline_first_output_ms": before, "followup_first_output_ms": after,
                                          "threshold_ms": threshold, "delayed": delayed}
             # Judge the cancellation mechanism without the answers; wrong answers are attributed separately.
-            answers_wrong = any(r.score is False for r in records if r.scenario != "client_deadline" and r.id not in budget)
-            probe_errors = any(request_outcome(r) in states.REQUEST_OUTCOME_ERRORS for r in probes)
-            cause = None  # The mechanism's own result, as a code its next step is chosen from.
-            if bad_caps or failed_limits or stop_failed or probe_errors:
-                facts = [(code, text) for present, code, text in (
-                    (bad_caps, "output_cap", "the server exceeded the requested output cap"),
-                    (stop_failed, "stop_ignored", "the server did not stop at the configured stop sequence"),
-                    (failed_limits, "limit_requests_failed", "output-limit requests failed"),
-                    (probe_errors, "followup_failed", "follow-up requests failed after client cancellation")) if present]
-                cause = facts[0][0]
-                status, summary = "fail", "Cancellation failed: " + "; ".join(text for _, text in facts) + "."
+            # Every verdict reads the five sections, so no section contradicts it.
+            from . import cancellation_results as sections_of
+            from giraffe.backend_cancellation import server_stop_result
+            sections = {
+                "client_cancelled": sections_of.client_cancelled(
+                    cancelled, run.config.effective_check("cancellation")["cancel_after_chunks"], config.stream),
+                "output_limits": sections_of.output_limits(
+                    bad_caps=bad_caps, unverified_caps=unverified_caps, failed_limits=failed_limits,
+                    stop_status=metrics["stop_enforcement"]["status"],
+                    stop_spent=any(r.id in budget for r in [*stops, *controls])),
+                "followup": sections_of.followup(probes=probes, budget=budget, baseline=baseline, delayed=delayed,
+                                                 compared=threshold is not None and after is not None,
+                                                 backend=metrics["backend_cancellation"]),
+                "server_stopped": server_stop_result(metrics["backend_cancellation"]),
+                "answer": sections_of.answer(records, budget),
+            }
+            metrics["cancellation_results"] = sections
+            if sections["output_limits"]["status"] == "fail" or sections["followup"]["status"] == "fail":
                 metrics["output_cap_violations"] = bad_caps
                 metrics["failed_limit_requests"] = failed_limits
-            elif not cancelled or not all(r.status == "cancelled" and any(
-                                              value is not None and 0 <= value <= (
-                                                  r.client_cancelled_ms if r.client_cancelled_ms is not None else r.elapsed_ms)
-                                              for value in (r.first_output_ms, r.first_reasoning_ms))
-                                              and r.client_cancelled_at_ns is not None and r.finish_reason is None
-                                              and (r.generation_chunks or r.answer_chunks) >= run.config.effective_check("cancellation")["cancel_after_chunks"] for r in cancelled) or not probes:
-                status, summary, cause = "inconclusive", "Client disconnect or follow-up inference could not be exercised.", "not_exercised"
-            elif any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
-                status, summary, cause = "inconclusive", "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified.", "reasoning_budget"
-            elif not stop_observed:
-                spent = any(r.id in budget for r in [*stops, *controls])
-                status, summary = "inconclusive", ("Reasoning exhausted the stop fixture's output budget before an answer; stop enforcement is unverified."
-                                                   if spent else
-                                                   "Server stop enforcement lacks a matching full-output control or stop finish reason.")
-                cause = "reasoning_budget" if spent else "stop_unverified"
-            elif unverified_caps:
-                status, summary, cause = "inconclusive", "Output token usage or a usable token bound is missing; output cap compliance is unverified.", "usage_missing"
-            elif delayed:
-                status, summary, cause = "inconclusive", "follow-up delayed after cancellation; server may still be generating cancelled requests.", "followup_delayed"
-            elif threshold is None or after is None:
-                status, summary, cause = "inconclusive", "Follow-up first output could not be compared with a pre-cancellation baseline.", "no_baseline_compare"
-            else:
-                summary = cancellation_pass(metrics, "unverified")
-            if not config.stream:
-                status, summary, cause = "inconclusive", "client cancellation requires streaming", "no_stream"
-            backend = metrics["backend_cancellation"]
-            from giraffe.backend_cancellation import server_stop_result
-            server_stop = server_stop_result(backend)
-            answers = [r for r in records
-                       if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
-                       and (r.scenario == "cancellation_probe" or r.score is not None)]
-            scored = [r for r in answers if r.score is not None]
-            answer_status = "fail" if any(r.score is False for r in scored) else (
-                "pass" if scored and len(scored) == len(answers) else "inconclusive")
-            metrics["cancellation_results"] = {
-                "server_stopped": server_stop,
-                "answer": {"title": "Cancellation — verify answer", "status": answer_status,
-                    "summary": "Completed stop/follow-up answers are scored separately; interrupted partial outputs are not graded.",
-                    "correct": sum(r.score is True for r in scored), "scored": len(scored),
-                    "attempted": len(answers), "evidence_ids": [r.id for r in answers]},
-            }
-            if backend["status"] == "fail":
-                status, summary, cause = "fail", "Backend cancellation or follow-up inference failed.", "backend_failed"
-            elif status == "pass" and backend["status"] in {"inconclusive", "blocked"}:
-                status, summary, cause = backend["status"], backend["summary"], "backend_unverified"
-            elif status == "pass" and backend["status"] == "pass":
-                summary = cancellation_pass(metrics, "pass")
-                if server_stop["status"] != "pass":
-                    status, summary, cause = server_stop["status"], server_stop["summary"], "backend_unverified"
-            if status == "pass" and answer_status == "inconclusive":
-                status, summary, cause = "inconclusive", "Some completed answer fixtures could not be scored.", "unscored_answers"
+            status, summary, cause = sections_of.cancellation_verdict(sections, metrics, config.stream)
+            answers_wrong = sections["answer"]["status"] == "fail"
             metrics["mechanism_cause"] = cause
             if answers_wrong and status != "fail" and config.stream:
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
@@ -3074,9 +3035,15 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 detail = "\n".join(parts)
         if check_id == "cancellation" and "cancellation_results" in metrics and "answer_verdict" not in metrics:
             outcomes = metrics["cancellation_results"]
-            summary = (f"Server stopped: {outcomes['server_stopped']['status']}; "
+            summary = (f"Client cancelled: {outcomes['client_cancelled']['status']}; "
+                       f"follow-up: {outcomes['followup']['status']}; "
+                       f"output limits: {outcomes['output_limits']['status']}; "
+                       f"server stopped: {outcomes['server_stopped']['status']}; "
                        f"answer check: {outcomes['answer']['status']}. {summary}")
-        if status == "pass" and check_id in run.unfinished[target.name]:
+        # A cut-short check says so, also when only cancellation's server stop was unconfirmed:
+        # the unrun requests, not the server evidence, are what to fix first.
+        if check_id in run.unfinished[target.name] and (status == "pass" or (
+                check_id == "cancellation" and server_stop_only({"status": status, "cause": metrics.get("mechanism_cause")}))):
             status, summary = "inconclusive", "This check was unfinished when a run budget or stop condition was reached."
             metrics["reason_code"] = "unfinished"
         if metrics.get("completed", 0) < limits.min_samples and status not in {"skipped", "blocked"}:
@@ -3443,6 +3410,10 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = _deadline_guidance(config).rstrip(".")
     elif check.id == "gateway_attribution" and reason == "budget_limited":
         remedy = f"raise max_requests (or --max-requests) to at least {check.remediation['minimum']} and rerun the configured attribution probes"
+    elif (check.id == "cancellation" and check.status == "inconclusive" and reason != "unfinished"
+          and metrics.get("mechanism_cause") in _CAUSE_STEPS["cancellation"]):
+        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [],
+                                  (metrics.get("cancellation_results") or {}).get("server_stopped"))
     elif any(word in text for word in ("run budget", "run deadline", "no applicable")):
         remedy = budget + (" Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic"
                           if config.max_duration_seconds is not None else "")

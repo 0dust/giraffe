@@ -1042,7 +1042,6 @@ class CheckOptions(Model):
     metrics_max_age_seconds: float | None = Field(default=None, gt=0)
     cancel_after_ms: float | None = Field(default=None, gt=0)
     deadline_probe_ms: float | None = Field(default=None, gt=0)
-    backend_verification: Literal["off", "required"] | None = None
     server_log: str | None = Field(default=None, max_length=4096)
     trace_file: str | None = Field(default=None, max_length=4096)
     cancel_after_chunks: int | None = Field(default=None, ge=1, le=128)
@@ -1061,7 +1060,7 @@ CHECK_OPTION_FIELDS = {
     "context": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "correctness": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
     "json": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
-    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms", "backend_verification",
+    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms",
                      "trace_file", "server_log", "cancel_after_chunks", "cleanup_seconds", "trace_wait_seconds"},
     "recovery": {"samples", "concurrency", "sustained_seconds", "max_output_tokens", "request_timeout_seconds"},
     "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
@@ -2011,7 +2010,7 @@ class RunConfig(Model):
         if check_id == "load":
             return self.load_test.model_dump(mode="json")
         options = self.test_options.get(check_id, CheckOptions())
-        special_defaults = {"backend_verification": "off", "cancel_after_ms": 100, "deadline_probe_ms": 50,
+        special_defaults = {"cancel_after_ms": 100, "deadline_probe_ms": 50,
                             "cancel_after_chunks": 5, "cleanup_seconds": 5,
                             "trace_wait_seconds": 10}
         resolved = {}

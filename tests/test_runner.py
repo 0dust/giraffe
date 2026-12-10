@@ -117,6 +117,23 @@ def client(monkeypatch, local_tokenizer):
     return FakeClient
 
 
+def stopped_evidence():
+    """Server-stop evidence of one probe whose native abort was verified."""
+    return {"status": "pass", "attempted": 1, "completed": 1, "planned": 1, "runtime": "vllm",
+            "probes": [{"status": "pass", "followup_id": None, "followup_valid": False,
+                        "server_stop": {"status": "pass", "reason": "stopped", "summary": "Aborted."}}]}
+
+
+def stop_verified(monkeypatch):
+    """Server stop passes, so a test judges the rest of the cancellation check (no trace setup needed)."""
+    import giraffe.backend_cancellation
+
+    async def verified(run, target, client, fixtures):
+        run.observations[target.name]["backend_cancellation"] = stopped_evidence()
+
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", verified)
+
+
 def config(**kwargs):
     values = dict(targets=[Target(name="service", model="local", url="http://localhost:1234")],
                   checks=["serving"], samples=2, concurrency=2, max_requests=100,
@@ -995,8 +1012,12 @@ def test_deliberate_deadline_and_cancellation_not_serving_failures(monkeypatch):
         deadline = next(r for r in report.requests if r.scenario == "client_deadline")
         assert deadline.status == "timeout"
         result = check(report, "cancellation")
-        assert result.status == "pass"
-        assert result.metrics["backend_cancellation"]["status"] == "unverified"
+        # Every part passed except server stop, which this undeclared engine cannot show (issue #222).
+        assert result.status == "inconclusive"
+        assert result.metrics["mechanism_cause"] == "server_runtime_undeclared"
+        assert {key: section["status"] for key, section in result.metrics["cancellation_results"].items()} == {
+            "client_cancelled": "pass", "output_limits": "pass", "followup": "pass",
+            "server_stopped": "inconclusive", "answer": "pass"}
         assert deadline.id in result.evidence_ids
 
     run_virtual(monkeypatch, scenario())
@@ -1528,18 +1549,21 @@ def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
         async def failed_backend(run, target, client, fixtures):
             run.observations[target.name]["backend_cancellation"] = {
                 "status": "fail", "summary": "A cancelled request kept generating.", "attempted": 1,
-                "planned": 1, "probes": [{"server_stop": {"status": "fail"}}]}
+                "planned": 1, "probes": [{"status": "fail", "followup_id": "f", "followup_valid": True, "server_stop": {
+                    "status": "fail", "reason": "kept_running", "summary": "Kept running."}}]}
 
         import giraffe.backend_cancellation
         monkeypatch.setattr(giraffe.backend_cancellation, "exercise", failed_backend)
         monkeypatch.setattr(client, "execute", wrong_copy)
-        report = await runner.run_suite(config(
-            checks=["cancellation"], test_options={"cancellation": {"backend_verification": "required"}}))
+        report = await runner.run_suite(config(checks=["cancellation"]))
         result = check(report, "cancellation")
         assert result.status == "fail"
         assert result.metrics["cancellation_results"]["server_stopped"]["status"] == "fail"
+        assert result.metrics["cancellation_results"]["followup"]["status"] == "pass"
         assert result.metrics["answer_verdict"]["kind"] == "mechanism"
-        assert result.summary.startswith("Backend cancellation or follow-up inference failed; answers were also wrong:")
+        assert result.metrics["answer_verdict"]["mechanism"]["cause"] == "server_failed"
+        assert result.summary.startswith("Cancellation failed: the server kept generating a cancelled request; "
+                                         "answers were also wrong:")
         assert "aborts cancelled requests" in result.summary
         assert "model" not in result.summary.lower()
 
@@ -1633,6 +1657,8 @@ def test_failed_limit_response_cannot_pass_cancellation(client, monkeypatch):
 
 
 def test_one_sample_still_exercises_both_output_and_stop_limits(monkeypatch):
+    stop_verified(monkeypatch)
+
     async def scenario():
         report = await runner.run_suite(config(checks=["cancellation"], samples=1))
         assert {r.fixture_id for r in report.requests if r.scenario in {"limits", "stop_control"}} == {

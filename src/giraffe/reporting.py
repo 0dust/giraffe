@@ -455,13 +455,14 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                 # The runner schedules every client disconnect by useful chunks;
                 # the legacy millisecond option never reaches an executed request.
                 inactive = {"cancel_after_ms"}
-                if cancellation.get("backend_verification", "off") == "off":
-                    inactive.update({"backend_verification", "trace_file", "server_log", "trace_wait_seconds"})
+                # Without a trace or log no server-stop probe runs, so these settings send nothing.
+                if not (cancellation.get("trace_file") or cancellation.get("server_log")):
+                    inactive.update({"trace_file", "server_log", "trace_wait_seconds"})
                     if "recovery" not in manifest.get("config", {}).get("checks", []):
                         inactive.add("cleanup_seconds")
                     elif isinstance(cancellation.get("cleanup_seconds"), (int, float)):
-                        # Recovery waits at most five seconds. Backend verification,
-                        # when enabled, also uses the unbounded value as a verdict limit.
+                        # Recovery waits at most five seconds. Server-stop probes, when a
+                        # trace or log is configured, also use the unbounded value as a verdict limit.
                         cancellation = {**cancellation, "cleanup_seconds": min(5, cancellation["cleanup_seconds"])}
                 value = {**value, "cancellation": {
                     name: setting for name, setting in cancellation.items() if name not in inactive
@@ -515,13 +516,6 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         if current != old:
             setting_reason(f"Run setting {key} differs.", "setting_differs", key,
                            current, old)
-    if any(config.get("test_options", {}).get("cancellation", {}).get("backend_verification") == "required"
-           for config in (current_config, old_config)):
-        cancellation_grading = [{check.target: "cancellation_results" in check.metrics
-                                 for check in item.checks if check.id == "cancellation"}
-                                for item in (report, baseline)]
-        if cancellation_grading[0] != cancellation_grading[1]:
-            setting_reason("Cancellation verdict definitions differ; rerun the baseline with separate server-stop and answer grading.", "cancellation_grading_differs")
     key = "test_options"
     # Saved drafts and explicit defaults do not change executed work.
     if not ("effective_checks" in current_manifest and "effective_checks" in old_manifest) and (

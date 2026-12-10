@@ -14,8 +14,8 @@ from tests.sim_endpoint import SimEndpoint
 from tests.virtual_clock import run_virtual
 
 
-def sim_config(endpoint, *, samples=None, max_requests=200, backend="off"):
-    options = {"backend_verification": backend, "cancel_after_chunks": 5, "cleanup_seconds": .03}
+def sim_config(endpoint, *, samples=None, max_requests=200, evidence=None):
+    options = {"cancel_after_chunks": 5, "cleanup_seconds": .03} | (evidence or {})
     if samples is not None:
         options["samples"] = samples
     return RunConfig(targets=[dict(name="fixture", url=endpoint.url, model="fake-model")],
@@ -73,8 +73,10 @@ def test_recipe_literal():
 
     assert recipe() == steps(6, 6)
     assert recipe(samples=1) == steps(1, 2)
-    assert recipe(samples=4, backend_verification="required") == steps(4, 4) + (
-        RecipeStep("backend_cancellation", 12, "upper_bound"),)
+    # Server-stop probes are planned only when a trace or log can show the server stopped.
+    for evidence in ({"trace_file": "traces.jsonl"}, {"server_log": "server.log"}):
+        assert recipe(samples=4, **evidence) == steps(4, 4) + (
+            RecipeStep("backend_cancellation", 12, "upper_bound"),)
 
 
 def test_tight_budget_cuts_cancellation_at_the_same_request(monkeypatch):
@@ -104,7 +106,7 @@ def backend_config(**changes):
     target = Target(name="local", url="http://127.0.0.1:11435/v1", model="tiny", metrics_profile="ollama",
                     deployment={"serving": {"parallelism": 1, "exclusive": True}})
     return RunConfig(targets=[target], checks=["cancellation"],
-                     test_options={"cancellation": {"backend_verification": "required", "samples": 2} | changes})
+                     test_options={"cancellation": {"samples": 2} | changes})
 
 
 async def test_backend_stage_sends_at_most_its_recipe_count(tmp_path):
@@ -137,34 +139,37 @@ async def test_backend_stage_sends_at_most_its_recipe_count(tmp_path):
     assert 0 < len(run.calls) <= step.count
 
 
-@pytest.mark.parametrize("backend", ["required", "off"])
-def test_backend_stage_follows_the_recipe(monkeypatch, backend):
-    configuration, report, _ = run_cancellation(monkeypatch, samples=4, backend=backend)
+@pytest.mark.parametrize("evidence", [{"trace_file": "traces.jsonl"}, {"server_log": "server.log"}, {}])
+def test_backend_stage_follows_the_recipe(monkeypatch, evidence):
+    configuration, report, _ = run_cancellation(monkeypatch, samples=4, evidence=evidence)
     recipe = recipe_for(configuration)
-    assert (recipe[-1].scenario == BACKEND_STEP) == (backend == "required")
+    assert (recipe[-1].scenario == BACKEND_STEP) == bool(evidence)
     rows = {row["id"]: row for row in planning.count_plan(configuration)["rows"]}
-    if backend == "required":
+    if evidence:
         assert (rows[BACKEND_STEP]["requests_per_target"], rows[BACKEND_STEP]["kind"]) == (None, "bounded")
         assert f"up to {recipe[-1].count} additional verification requests" in rows[BACKEND_STEP]["summary"]
     else:
         assert BACKEND_STEP not in rows
-    assert ("backend_cancellation" in report.observations["targets"]["fixture"]) == (backend == "required")
+    # Server stop is always checked; this fake target declares no engine, so nothing is sent for it.
+    backend = report.observations["targets"]["fixture"]["backend_cancellation"]
+    assert (backend["reason"], backend["attempted"]) == ("runtime_undeclared", 0)
+    assert not any(record.scenario.startswith("backend_cancel") for record in report.requests)
 
 
 def test_backend_stage_has_no_planned_condition():
-    def condition_ids(backend):
+    def condition_ids(evidence):
         configuration = RunConfig(targets=[Target(name="local", model="test", url="http://localhost:11434/v1")],
                                   checks=["cancellation"],
-                                  test_options={"cancellation": {"samples": 4, "backend_verification": backend}})
+                                  test_options={"cancellation": {"samples": 4} | evidence})
         return [entry["condition"]["id"] for entry in planned_conditions(configuration)]
 
-    required = condition_ids("required")
-    assert not any(identifier.startswith("backend_") for identifier in required)
-    assert required == condition_ids("off")
+    configured = condition_ids({"trace_file": "traces.jsonl"})
+    assert not any(identifier.startswith("backend_") for identifier in configured)
+    assert configured == condition_ids({})
 
 
 @pytest.mark.parametrize("options", [{}, {"samples": 1}, {"samples": 4},
-                                     {"samples": 4, "backend_verification": "required"}])
+                                     {"samples": 4, "trace_file": "traces.jsonl"}])
 def test_estimator_cancellation_components_follow_the_recipe(options):
     configuration = RunConfig(targets=[Target(name="local", model="test", url="http://localhost:11434/v1")],
                               checks=["cancellation"], test_options={"cancellation": options})

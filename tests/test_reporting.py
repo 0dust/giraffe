@@ -719,18 +719,21 @@ def test_legacy_rate_reports_are_incomparable_with_new_generation_metrics():
     assert "Report schema versions differ." in result.baseline["targets"][0]["reasons"]
 
 
-@pytest.mark.parametrize("verification,expected", [("required", "inconclusive"), ("off", "pass")])
-def test_legacy_cancellation_grading_cannot_claim_a_server_stop_regression(verification, expected):
+def test_baseline_recorded_before_server_stop_was_always_checked_is_not_comparable():
+    # A pre-#222 baseline recorded backend_verification; its cancellation verdict could pass without
+    # server-stop evidence, so it must not be compared with a run where server stop is always checked.
     current, previous = make_report(), make_report("baseline")
     for report in (current, previous):
-        report.manifest["config"]["test_options"] = {"cancellation": {"backend_verification": verification}}
-        report.checks.append(CheckResult(id="cancellation", target="local",
-            title="Limits and cancellation", status="pass", summary="Recorded evidence"))
-    current.checks[-1].metrics["cancellation_results"] = {"server_stopped": {"status": "inconclusive"}}
-    result = compare_baseline(current, previous)
-    assert baseline_check(result).status == expected
-    reasons = result.baseline["targets"][0]["reasons"]
-    assert any("Cancellation verdict definitions differ" in reason for reason in reasons) == (verification == "required")
+        report.manifest["config"]["checks"] = ["cancellation"]
+        config = RunConfig.model_validate(report.manifest["config"])
+        report.manifest["effective_checks"] = {"cancellation": config.effective_check("cancellation")}
+    assert "backend_verification" not in current.manifest["effective_checks"]["cancellation"]
+    previous.manifest["effective_checks"]["cancellation"]["backend_verification"] = "off"
+    for report in (current, previous):
+        result = compare_baseline(report, previous if report is current else current)
+        assert baseline_check(result).status == "inconclusive"
+        assert "Recorded effective_checks differs." in result.baseline["targets"][0]["reasons"]
+    assert baseline_check(compare_baseline(current, current.model_copy(deep=True))).status == "pass"
 
 
 @pytest.mark.parametrize("change,expected", [
@@ -759,9 +762,10 @@ def test_cancellation_baselines_ignore_only_inactive_backend_settings(change, ex
         }
     elif change == "explicit_defaults":
         previous.manifest["config"]["test_options"] = {
-            "cancellation": {"cancel_after_chunks": 5, "cleanup_seconds": 5, "backend_verification": "off"}}
+            "cancellation": {"cancel_after_chunks": 5, "cleanup_seconds": 5}}
     elif change == "inactive":
-        settings.update(trace_file="/another/trace", server_log="/another/log", trace_wait_seconds=2)
+        # Without a trace or log no server-stop probe runs, so the wait cannot change executed work.
+        settings.update(trace_wait_seconds=2)
     elif change == "legacy_timer":
         settings["cancel_after_ms"] += 1
     elif change == "chunks":
@@ -778,10 +782,10 @@ def test_cancellation_baselines_ignore_only_inactive_backend_settings(change, ex
     elif change == "samples":
         settings["samples"] += 1
     elif change == "enabled":
-        settings["backend_verification"] = "required"
+        settings["trace_file"] = "/server/traces.jsonl"
     else:
         for report in (current, previous):
-            report.manifest["effective_checks"]["cancellation"]["backend_verification"] = "required"
+            report.manifest["effective_checks"]["cancellation"]["server_log"] = "/server/ollama.log"
         settings["cleanup_seconds"] += 1
     if reverse:
         current, previous = previous, current

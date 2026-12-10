@@ -29,25 +29,52 @@ def test_cancellation_catalog_has_one_runtime_independent_check():
     assert not any("sglang" in key or "ollama" in key or "vllm" in key for key in CHECK_NAMES)
 
 
-@pytest.mark.parametrize("runtime,backend_status,verdicts,expected", [
-    ("sglang", "pass", ["pass", "pass", "pass"], "pass"),
-    ("vllm", "fail", ["pass", "pass", "pass"], "pass"),
-    ("sglang", "fail", ["pass", "fail", "pass"], "fail"),
-    ("sglang", "inconclusive", ["pass"], "inconclusive"),
-    ("sglang", "inconclusive", ["pass", "inconclusive", "pass"], "inconclusive"),
-    ("ollama", "pass", ["inconclusive"] * 3, "inconclusive"),
-    ("sglang", "unverified", [], "unverified"),
-    (None, "blocked", [], "blocked"),
+@pytest.mark.parametrize("runtime,verdicts,expected,reason", [
+    ("sglang", [("pass", "stopped")] * 3, "pass", "stopped"),
+    ("sglang", [("pass", "stopped"), ("fail", "kept_running"), ("inconclusive", "no_matching_trace")], "fail", "kept_running"),
+    ("sglang", [("pass", "stopped")], "inconclusive", "incomplete"),
+    ("vllm", [("pass", "stopped"), ("inconclusive", "no_matching_trace"), ("inconclusive", "reply_finished_at_cap")],
+     "inconclusive", "reply_finished_at_cap"),
+    ("vllm", [("inconclusive", "natural_completion_race"), ("inconclusive", "reply_finished_unstreamed"), ("pass", "stopped")],
+     "inconclusive", "reply_finished_unstreamed"),
+    ("sglang", [("inconclusive", "trace_timing_unavailable"), ("inconclusive", "exporter_delay"), ("pass", "stopped")],
+     "inconclusive", "exporter_delay"),
+    ("vllm", [("inconclusive", "no_matching_trace"), ("inconclusive", "natural_completion_race"), ("pass", "stopped")],
+     "inconclusive", "natural_completion_race"),
+    ("ollama", [("inconclusive", "capacity_only")] * 3, "inconclusive", "capacity_only"),
+    ("ollama", [("inconclusive", "capacity_only"), ("inconclusive", "no_matching_trace"), ("pass", "stopped")],
+     "inconclusive", "no_matching_trace"),
 ])
-def test_server_stop_verdict_requires_all_native_terminations_not_combined_backend_status(
-    runtime, backend_status, verdicts, expected,
-):
-    evidence = {"runtime": runtime, "status": backend_status, "planned": 3,
-                "attempted": len(verdicts), "summary": "Evidence unavailable",
-                "probes": [{"server_stop": {"status": status}} for status in verdicts]}
+def test_server_stop_is_pass_fail_or_inconclusive_with_the_most_specific_probe_reason(runtime, verdicts, expected, reason):
+    evidence = {"runtime": runtime, "status": "inconclusive", "planned": 3, "attempted": len(verdicts),
+                "trace_wait_seconds": 10,
+                "probes": [{"server_stop": {"status": status, "reason": code, "summary": "probe"}} for status, code in verdicts]}
     result = server_stop_result(evidence)
-    assert result["status"] == expected
-    assert result["verified"] == verdicts.count("pass")
+    assert (result["status"], result["reason"]) == (expected, reason)
+    assert result["verified"] == sum(status == "pass" for status, _ in verdicts)
+    assert result["summary"].endswith(".")
+    if reason.startswith("reply_finished_"):
+        assert result["summary"] == "Reply finished before cancellation could be exercised."
+
+
+@pytest.mark.parametrize("reason,runtime,text", [
+    ("no_stream", None, "streaming"),
+    ("runtime_undeclared", None, "not declared"),
+    ("runtime_unsupported", "llamacpp", "llamacpp"),
+    ("remote_target", "vllm", "not on this machine"),
+    ("no_trace_configured", "vllm", "vLLM trace_file"),
+    ("no_trace_configured", "sglang", "SGLang trace_file"),
+    ("no_trace_configured", "ollama", "capacity-release evidence only"),
+    ("trace_unavailable", "vllm", "could not be read"),
+    ("trace_prerequisite", "ollama", "Parallel must be 1"),
+    ("not_run", None, "did not run"),
+])
+def test_server_stop_never_probed_is_inconclusive_with_its_reason(reason, runtime, text):
+    evidence = {"runtime": runtime, "status": "inconclusive", "reason": reason, "attempted": 0, "probes": [],
+                "prerequisite": "Parallel must be 1"}
+    result = server_stop_result(evidence)
+    assert (result["status"], result["reason"], result["attempted"]) == ("inconclusive", reason, 0)
+    assert text in result["summary"]
 
 
 @pytest.mark.parametrize("rows,reference,expected", [
@@ -143,7 +170,7 @@ async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tm
     target = Target(name="local", url="http://127.0.0.1:11435/v1", model="tiny",
                     metrics_profile="ollama", deployment={"serving": {"parallelism": 1, "exclusive": True}})
     config = RunConfig(targets=[target], checks=["cancellation"], test_options={"cancellation": {
-        "backend_verification": "required", "server_log": str(path), "samples": 1}})
+        "server_log": str(path), "samples": 1}})
 
     class Run:
         observations = {"local": {}}
@@ -162,3 +189,5 @@ async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tm
     assert len(run.calls) == 1 and run.calls[0].cancel_after_chunks is None
     evidence = run.observations["local"]["backend_cancellation"]
     assert evidence["status"] == "fail" and evidence["probes"][0]["stage"] == "reference"
+    assert evidence["probes"][0]["failure"] == "reference"
+    assert server_stop_result(evidence)["status"] == "inconclusive"
