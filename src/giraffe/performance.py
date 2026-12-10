@@ -1018,21 +1018,26 @@ def build_performance(report, *, target=None, window=None):
     """Use saved default metrics, or derive an explicitly selected target/window.
 
     Only the default selection is persisted, without the raw request series.
-    Alternate selections intentionally use the current measurement code.
-    The window catalog is cheap; only the selected summary is aggregated. Raw
+    Alternate selections and every window catalog use the current measurement
+    code. The window catalog is cheap; only the selected summary is aggregated. Raw
     dispatch-ordered series occurs once per target. Summaries reference its row
     indices instead of copying rows. Missing selectors choose the first target
     and the performance workload with most valid completions (earliest on ties). Unknown explicit selectors are errors.
     """
     if target is None and window is None and getattr(report, "_stored_derived", False):
-        # Persist the default headline; alternate target/window selections remain
-        # computed from retained request evidence. Raw rows are never duplicated on disk.
+        # Persist the default headline; the window catalog and alternate selections
+        # are derived from retained request evidence. Raw rows are never duplicated on disk.
         from copy import deepcopy
         stored = deepcopy(report.performance)
         for entry in stored.get("targets", []):
             records = sorted((r for r in report.requests if r.target == entry["target"] and r.identity is None),
                              key=lambda r: (r.dispatch_ms is None, r.dispatch_ms or 0, r.started_at, r.id))
             entry["request_series"] = _request_series(records)
+            _, entry["cohorts"], entry["default_cohort"], entry["windows"] = _window_catalog(
+                entry["target"], records, report.observations.get("targets", {}).get(entry["target"], {}))
+            if not any(item["id"] == entry["default_window"] for item in entry["windows"]):
+                raise ValueError(f"Saved performance window {entry['default_window']!r} is not in the window catalog of "
+                                 f"target {entry['target']!r}; rebuild the report with the current Giraffe.")
         return _display_performance_names(stored, report)
     requested_window = window
     config_targets = report.manifest.get("config", {}).get("targets", [])

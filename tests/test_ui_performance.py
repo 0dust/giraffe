@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from giraffe.models import RequestRecord, RunReport
-from giraffe.performance import build_performance
+from giraffe.performance import _display_performance_names, build_performance
 from tests.performance_fixture import synthetic_report_1000
 from tests.test_performance import report
 from tests.test_performance_scope import archived_performance_names
@@ -36,7 +36,7 @@ const kpiHeadline=card=>card.childNodes.find(node=>node.tagName==='STRONG');
 
 def test_archived_measurement_selector_uses_current_names_and_keeps_saved_values():
     source = archived_performance_names()
-    displayed = build_performance(report([], performance=source))
+    displayed = _display_performance_names(copy.deepcopy(source), report([]))
     assert source['targets'][0]['cohorts'][0]['label'] == 'Generation speed'
     run_render_checks('const fixture=' + json.dumps(displayed) + r''';
 const target=fixture.targets[0],before=JSON.stringify(fixture);
