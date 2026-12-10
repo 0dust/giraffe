@@ -87,6 +87,42 @@ async def test_target_setup_error_does_not_replace_existing_failure_or_specific_
         ("fail", "Observed invalid responses"), ("blocked", "Specific check setup unavailable")]
 
 
+@pytest.mark.parametrize("cause", ["memory", "endpoint"])
+def test_memory_limit_and_endpoint_abort_differ_only_by_reason(monkeypatch, cause):
+    """E7: both turn a passed check inconclusive with the same suffix; only the reason tells them apart."""
+    from giraffe import resources
+    from tests.reasons import assert_reasons
+    from tests.virtual_clock import run_virtual
+
+    async def target(run, target, fixtures):
+        if cause == "memory":
+            run.memory_sample(run.rss_at_start_bytes + 3 * 1024**2, {(target.name, "serving")})
+        else:
+            health = run.endpoint_health[target.name]
+            health.update(consecutive_failures=3, first_attempt_seconds=0)
+            await asyncio.sleep(2)  # the run's own watchdog stops the target after 1 s of silence
+
+    def checks(run, target):
+        return [CheckResult(id="serving", target=target.name, title="Serving", status="pass", summary="ok")]
+    monkeypatch.setattr(resources, "current_rss_bytes", lambda: 1)
+    monkeypatch.setattr(runner, "_target", target)
+    monkeypatch.setattr(runner, "_checks", checks)
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        checks=["serving"], max_memory_mb=1 if cause == "memory" else 0,
+        unresponsive_after_failures=3, unresponsive_for_seconds=1)))
+    [check] = report.checks
+    assert check.status == "inconclusive" and check.summary.endswith(". This check was interrupted.")
+    assert report.requests == []
+    if cause == "memory":
+        assert_reasons(check, "memory_limit_reached", sentence="memory limit reached: RAM grew by 3 MiB",
+                       growth_mib=3, limit_mib=1)
+    else:
+        assert_reasons(check, "endpoint_unresponsive",
+                       sentence="Endpoint service unresponsive: no response for 1s after 3 consecutive failed requests",
+                       consecutive_failures=3)
+        assert check.reasons[0].params["silence_seconds"] == pytest.approx(1)
+
+
 def test_first_output_verdict_uses_unrounded_p95():
     state = runner._Run(config(checks=["first_output"], limits=Limits(first_output_ms=500, min_samples=2)), None, None)
     state.records = [RequestRecord(id=str(i), target="service", fixture_id="short", scenario="warm",
