@@ -191,6 +191,10 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                                        required={"growth_mib": "int", "limit_mib": "int"}),
     "endpoint_unresponsive": ReasonSpec(frozenset({INCONCLUSIVE}),
                                         required={"silence_seconds": "float", "consecutive_failures": "int"}),
+    # A latched stop with no code of its own (runner._Run.stop_cause_reason: cancelled, rate_limit), and the
+    # load check's run-stop cause group (LOAD_POINT_REASONS), which can lead a blocked load check.
+    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"stop_kind": "str"},
+                              values={"stop_kind": STOP_KIND_VALUES}),
     # Journal recovery (evidence._recovered_report).
     "giraffe_stopped_before_finish": ReasonSpec(frozenset({INCONCLUSIVE}), required={"requests_recorded": "int"}),
     # Baseline comparison check (reporting.compare_baseline).
@@ -208,7 +212,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                                              optional={"min_samples": "int"}),
     "baseline_load_acceptance_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "not_established_in_current": "int", "not_tested_in_current": "int", "work_changed": "int"}),
-    # Synthesised checks (cli._blocked_outputs, summary_model.checks_with_baseline_notes).
+    # Synthesised checks (cli._blocked_before_start, summary_model.checks_with_baseline_notes).
     "blocked_before_start": ReasonSpec(frozenset({BLOCKED}), required={"blocker": "str"},
                                        values={"blocker": BLOCKERS}),
     "run_blocked_before_check": ReasonSpec(frozenset({BLOCKED})),
@@ -374,8 +378,6 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "user_ids": "list[str]", "slowdown": "float", "limit": "float"}),
     "multi_user_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE})),
     # Load (load_test._result_text): the leading cause group's code, table LOAD_POINT_REASONS.
-    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"stop_kind": "str"},
-                              values={"stop_kind": STOP_KIND_VALUES}),
     "load_not_delivered": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"delivery_cause": "str", "level": "int"},
                                      optional={"peak": "int"}, values={"delivery_cause": LOAD_DELIVERY_CAUSES}),
     "context_exceeded": ReasonSpec(frozenset({BLOCKED}), required={"context": "int"}),
