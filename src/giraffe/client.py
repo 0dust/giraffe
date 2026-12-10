@@ -1034,8 +1034,9 @@ class LLMClient:
             elif usage is not None:
                 usage_consistent = False
             # Engine prompt-processing timings arrive beside usage, often in a chunk without choices.
+            # Only Prompt processing speed requests keep them; other checks' records stay unchanged.
             timings = data.get("timings")
-            if isinstance(timings, dict):
+            if isinstance(timings, dict) and "prefill" in spec.check_ids:
                 record.prefill = _prefill_evidence(timings, record._system_fingerprint)
             choices = data.get("choices")
             if not isinstance(choices, list) or (not choices and not streaming):

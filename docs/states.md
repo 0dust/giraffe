@@ -503,13 +503,13 @@ A request that is not a cold or cache-hit sample records one exclusion in `workl
 | Value | Meaning |
 | --- | --- |
 | `no_engine_timing` | The response had no engine prompt-processing timing. |
-| `unqualified_engine` | Giraffe identified a server engine whose timing fields are not qualified. |
+| `unqualified_engine` | The response carried timings, but Giraffe identified a server engine whose timing fields are not qualified. |
 | `inconsistent_timing` | Timing fields were incomplete, their rate disagreed with the reported rate by more than 1%, or usage prompt tokens differed from new plus cached tokens. |
 | `partial_reuse` | Cached tokens were above 10% of a unique prompt or below 50% of an exact repeat. |
 | `failed` | The request did not complete with HTTP 200. |
 | `context_rejected` | The server rejected the prompt for context length. |
 | `window_exceeded` | The prepared prompt plus output cap exceeded the known context window, so it was not sent. |
-| `not_sent` | The request was not sent: preparation was unavailable, or a run limit or earlier rejection stopped the length. |
+| `not_sent` | The request was not sent or did not finish: preparation was unavailable, Giraffe cancelled or stopped it, or a run limit or earlier rejection stopped the length. |
 
 Classification is recorded when each response arrives. Thresholds belong to the definition `prefill-v1`; changing one changes the definition.
 
