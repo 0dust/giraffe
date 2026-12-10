@@ -451,3 +451,10 @@ def test_stop_token_drop_needs_a_stop_finish(monkeypatch):
     record = streamed(monkeypatch, [answer(.1, "A", ["A"]),
         answer(.3, "B", ["B", "<|im_end|>"], finish="length"), *finish(.4, 3)[1:]])
     assert record.output_events[-1]["token_count"] is None
+
+
+def test_stop_token_rule_ignores_deltas_with_reasoning(monkeypatch):
+    record = streamed(monkeypatch, [answer(.1, "A", ["A"]),
+        (.3, sse({"reasoning_content": "think", "content": "B"}, finish="stop", tokens=["B", "<|im_end|>"])),
+        *finish(.4, 3)[1:]])
+    assert [event for event in record.output_events if event["kind"] == "answer"][-1]["token_count"] is None

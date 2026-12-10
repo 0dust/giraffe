@@ -409,7 +409,7 @@ def _window_summary(report, target, window, records, series, observation):
     event_records = [r for r in population if getattr(r, "timing_schema", 0) >= 1]
     gaps = [gap for r in event_records for gap in (getattr(r, "read_gaps_ms", None) or [])]
     reasoning_gaps = [gap for r in event_records for gap in (getattr(r, "reasoning_read_gaps_ms", None) or [])]
-    dist("answer_read_gap", gaps, "Answer read gaps", source="Gaps between separate answer network reads; not token ITL")
+    dist("answer_read_gap", gaps, "Answer read gaps", source="Gaps between separate answer network reads on every reply; ITL uses the same gaps only on replies whose token counts are proven")
     dist("reasoning_read_gap", reasoning_gaps, "Reasoning read gaps", source="Gaps between separate reasoning network reads; not token ITL")
     maximum_gaps = gaps + [r.max_stream_gap_ms for r in good if r.max_stream_gap_ms is not None]
     put("longest_stream_pause", max(maximum_gaps, default=None), "Longest stream pause", "ms",
@@ -418,7 +418,7 @@ def _window_summary(report, target, window, records, series, observation):
     # Direct/token-event metrics additionally require the newer timing schema.
     generation_rates = [r.generation_tokens_per_second for r in good]
     estimates = [1000 / rate if rate else None for rate in generation_rates]
-    direct = [getattr(r, "tpot_direct_ms", None) for r in modern]
+    direct = [r.tpot_direct_ms for r in modern]
     dist("tpot_estimate", estimates, "TPOT estimate", "ms/token", "1000 / generation_tokens_per_second", state="estimated")
     dist("tpot_direct", direct, "Direct TPOT", "ms/token", "(last answer receipt − first answer receipt) / (answer tokens − tokens in the first answer read); token counts proven by streamed logprobs and usage")
     selected_tpot = metrics["tpot_direct"] if metrics["tpot_direct"]["value"] is not None else metrics["tpot_estimate"]
