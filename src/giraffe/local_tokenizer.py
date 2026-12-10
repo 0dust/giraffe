@@ -53,7 +53,7 @@ def needs_tokenizer(config):
     session_sizing = ("sessions" in config.checks and config.sessions is not None
                      and config.sessions.sampling is not None
                      and config.sessions.sampling.input_tokens is not None)
-    return session_sizing or "context" in config.checks or (
+    return session_sizing or "context" in config.checks or "prefill" in config.checks or (
         "load" in config.checks and not config.custom_fixtures
         and not (config.request_source == "request_pack" and config.request_pack)
     )

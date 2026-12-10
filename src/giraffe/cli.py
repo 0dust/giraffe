@@ -1048,7 +1048,7 @@ def _main(argv: list[str] | None = None) -> int:
                 if json_output:
                     emit("blocked", states.EXIT_CODE_BLOCKED, target=target, message=message)
                 return states.EXIT_CODE_BLOCKED
-        if args.command == "run" and not args.skip_preflight and "load" in config.checks:
+        if args.command == "run" and not args.skip_preflight and {"load", "prefill"} & set(config.checks):
             from giraffe.deployment import probe_context_windows
             windows = asyncio.run(probe_context_windows(config))
             config._preflight_context_windows = windows

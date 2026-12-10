@@ -19,6 +19,7 @@ from giraffe.tool_checks import default_tool_fixture, is_discovery_rejection, re
 # One settings block can drive multiple selectable workloads.
 WORKLOAD_CHECKS = {
     "prefix": {"prefix"},
+    "prefill": {"prefill"},
     "sessions": {"sessions"},
     "multi_user": {"multi_user"},
     "gateway_access": {"gateway_access"},
@@ -566,8 +567,10 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
     from giraffe.gateway_access import execute as gateway_access
     from giraffe.gateway_policy import execute as gateway_policy
     from giraffe.gateway_attribution import execute as gateway_attribution
+    from giraffe.prefill import execute as prefill
     for field, callback in (
         ("prefix", prefixes),
+        ("prefill", prefill),
         ("load_test", load_test),
         ("multi_user", multi_user),
         ("sessions", sessions),
@@ -614,6 +617,10 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
             if check in selected or config.gateway_attribution is not None or target.gateway is not None:
                 from giraffe.gateway_attribution import result as gateway_result
                 result.append(gateway_result(run, target))
+            continue
+        if check == "prefill" and check in selected:
+            from giraffe.prefill import result as prefill_result
+            result.append(prefill_result(run, target))
             continue
         if check == "multi_user" and check in selected:
             from giraffe.multi_user import result as user_result

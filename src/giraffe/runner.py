@@ -89,6 +89,8 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
     versions = {}
     if "prefix" in config.checks and config.prefix:
         versions["prefix"] = WORKLOAD_VERSIONS["prefix"]
+    if "prefill" in config.checks and config.prefill:
+        versions["prefill"] = WORKLOAD_VERSIONS["prefill"]
     if "consistency" in config.checks and config.consistency and config.consistency.logprobs is None:
         versions["consistency"] = WORKLOAD_VERSIONS["consistency"]
     workload_identity = {"workload_versions": versions, "settings": workload_settings}
@@ -1513,7 +1515,7 @@ class _Run:
                         if self.endpoint_health[target.name]["abort_reason"]:
                             record.error = self.endpoint_health[target.name]["abort_reason"]
                         self.mark_unfinished(target.name, _scenario_checks(spec))
-                budget_only = bool(set(spec.check_ids) & {"prefix", "sessions", "tools"}) and reasoning_budget(record)
+                budget_only = bool(set(spec.check_ids) & {"prefix", "prefill", "sessions", "tools"}) and reasoning_budget(record)
                 if rate_limit_control and not observes_headers and record.http_status is not None:
                     observe_http_status(record.http_status, record.retry_after_seconds)
                 if request_outcome(record) == "not_dispatched" and not readiness:
