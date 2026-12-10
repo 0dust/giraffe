@@ -2632,11 +2632,10 @@ class RequestRecord(PersistedModel):
 
 
 class Reason(PersistedModel):
-    """One machine-readable cause of a check verdict (``reason_codes.VERDICT_REASONS``).
-
-    No validator on purpose: saved reports must load, and verdict overlays write
-    ``CheckResult.reasons`` in place. ``reason_codes.check_reasons`` checks it.
-    """
+    # One machine-readable cause of a check verdict (reason_codes.VERDICT_REASONS). A comment,
+    # not a docstring: a docstring becomes this model's description in the public report schema.
+    # No validator on purpose: saved reports must load, and verdict overlays write
+    # CheckResult.reasons in place; reason_codes.check_reasons checks it.
     code: str
     params: dict[str, Any] = Field(default_factory=dict)
 
