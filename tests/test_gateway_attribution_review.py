@@ -21,6 +21,7 @@ from giraffe.models import CheckResult, GatewayEvidence, RequestSpec, RunConfig,
 from giraffe.planning import request_plan
 from giraffe.reporting import _settings_reasons, compare_baseline, write_report
 from giraffe.runner import _Run, _checks, run_suite
+from tests.reasons import assert_reason_codes, assert_reasons
 from tests.virtual_clock import run_virtual
 from tests.test_gateway_attribution import config, immediate_spend_polls, spend_page
 
@@ -236,6 +237,9 @@ def test_row_limit_is_checked_before_marked_requests(monkeypatch, row_limit):
         if row_limit == 1:
             assert check.status == "inconclusive" and check.metrics["reason_code"] == "spend_log_row_limit"
             assert "require at least 2 spend-log rows" in check.summary and "at most 1" in check.summary
+            assert_reasons(check, "spend_log_row_limit", sentence="require at least 2 spend-log rows",
+                           planned=2, row_limit=1)
+            assert_reason_codes(check, [("spend_log_row_limit", {"planned": 2, "row_limit": 1})])
             assert not keys and not reads and not run.records
             assert check.metrics["collection_attempts"] == 0
         else:
@@ -337,6 +341,14 @@ def test_observer_denial_keeps_attempted_identity_coverage(monkeypatch, status, 
         assert check.metrics["unverified_requests"] == 2
         assert {r["identity"] for r in check.metrics["identities"]} == {"alice", "bob"}
         assert {i for r in check.metrics["identities"] for i in r["request_ids"]} == {r.id for r in run.records}
+        # Table B5: the collection read's state picks the code; no status is carried there.
+        if state == "unavailable":
+            assert_reasons(check, "spend_logs_unavailable",
+                           sentence="Read-only gateway spend logs are unavailable or unsupported.")
+        else:
+            assert_reasons(check, "spend_logs_unsupported",
+                           sentence="Read-only gateway spend logs are unavailable or unsupported.")
+        assert len(check.reasons) == 1 and not check.reasons[0].params
 
     run_virtual(monkeypatch, scenario())
 
@@ -361,6 +373,9 @@ def test_mixed_run_distinguishes_unsupported_reader_from_denied_reader(monkeypat
         assert reads and attribution.metrics["observed_requests"] == (0 if status == 404 else 2)
         assert attribution.metrics["state"] == state and attribution.status == "inconclusive"
         assert attribution.required is required and report.overall == overall
+        if status == 404:
+            assert_reasons(attribution, "spend_logs_unsupported", http_status=404,
+                           sentence="Read-only gateway spend logs are unsupported.")
 
     run_virtual(monkeypatch, scenario())
 
@@ -400,6 +415,7 @@ def test_invalid_gateway_reader_url_does_not_block_shared_access(monkeypatch, lo
         assert attribution.metrics["state"] == "unavailable"
         assert attribution.metrics["planned_requests"] == 2 and attribution.metrics["observed_requests"] == marked
         assert "reader URL is invalid" in attribution.finding_summary and ":bad" not in attribution.finding_summary
+        assert_reasons(attribution, "reader_url_invalid", sentence="Read-only gateway spend-log reader URL is invalid.")
         assert attribution.remediation["action"] == "review_check"
         assert not reads and [record.identity for record in report.requests] == [None, *["alice", "bob"][:marked]]
 
@@ -503,6 +519,9 @@ def test_manual_stop_during_attribution_preflight_preserves_configured_probes(
         assert check.metrics["planned_requests"] == 2 and check.metrics["observed_requests"] == 0
         assert check.metrics["collection_attempts"] == 0 and len(reads) == 1
         assert "reader preflight" in check.finding_summary and "user" in check.finding_summary
+        assert_reasons(check, "run_stopped_by_user",
+                       sentence="The user stopped the run during the gateway spend-log reader preflight.")
+        assert_reason_codes(check, ["run_stopped_by_user"])
         assert "reason_code" not in check.metrics and check.remediation["action"] == "review_check"
         assert len(report.requests) == 1 and report.requests[0].identity is None
 
@@ -912,6 +931,8 @@ def test_deferred_attribution_obeys_restart_readiness(monkeypatch, local_tokeniz
             assert checks["proxy", "access"].status == "blocked"
             assert proxy_attribution.metrics["state"] == "unverified"
             assert "readiness" in proxy_attribution.summary
+            assert_reasons(proxy_attribution, "restart_not_ready", sentence=(
+                "Gateway attribution did not run because restart readiness was not established."))
             assert {request.url.host for request in reads} == {"second"}
             assert {record.target for record in report.requests} == {"second"}
 
@@ -1268,6 +1289,8 @@ def test_final_read_timeout_does_not_reuse_early_complete_evidence(monkeypatch):
         assert check.metrics["state"] == "unverified"
         assert check.metrics["matched_requests"] == 0 and check.metrics["unverified_requests"] == 2
         assert "bounded window" in check.metrics["reason"] and "reason_code" not in check.metrics
+        assert_reasons(check, "spend_log_collection_incomplete", attempts=3, sentence=(
+            "Gateway evidence collection did not complete within its bounded window."))
 
     run_virtual(monkeypatch, scenario())
 
@@ -1345,6 +1368,7 @@ def test_duration_plan_and_remedy_cover_spend_log_settle(monkeypatch, local_toke
         assert check.status == "inconclusive"
         assert check.metrics["reason_code"] == "time_limited"
         assert "spend-log settle window" in check.metrics["reason"]
+        assert_reasons(check, "time_limited", sentence="spend-log settle window")
         assert check.remediation == {"action": "set_limit", "limit": "max_duration", "minimum": 2}
         assert "--max-duration" in check.summary
         assert "max_requests" not in check.summary
@@ -1398,6 +1422,7 @@ async def test_interrupted_attribution_probes_retain_partial_evidence(monkeypatc
         assert check.metrics["reason_code"] == "time_limited"
         assert check.metrics["collection_attempts"] == 0
         assert "interrupted the configured attribution probes" in check.finding_summary
+        assert_reasons(check, "time_limited", sentence="interrupted the configured attribution probes")
         assert check.remediation == {"action": "set_limit", "limit": "max_duration", "minimum": 5}
         assert "--max-duration" in check.summary and "max_requests" not in check.summary
 

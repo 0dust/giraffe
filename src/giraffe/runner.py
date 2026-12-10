@@ -455,8 +455,10 @@ class _Run:
         self.session_stop_codes = {}
         # The verdict reason of the branch that decided each load condition's code, by (target, condition id).
         self.load_point_reasons = {}
-        # The labels of the gateway policy stop sentence (credential issue or request limit), by target.
+        # The labels of the gateway policy stop sentence (credential issue or request limit), by target,
+        # and of the gateway attribution sentence last written, by target.
         self.gateway_policy_reasons = {}
+        self.gateway_attribution_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks
@@ -2419,6 +2421,7 @@ async def _deferred_attribution(run, target, *, deferred=True):
     restart = observations["restart"]
     if run.config.restart_target == target.name and (not restart or restart["status"] != states.RESTART_READY):
         observations[CHECK] = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution did not run because restart readiness was not established.")
+        run.gateway_attribution_reasons[target.name] = [rc.reason("restart_not_ready")]
         run.finish_checks(target.name, {CHECK})
         return
     run.emit("scenario_started", target.name, CHECK)
@@ -2432,6 +2435,7 @@ async def _deferred_attribution(run, target, *, deferred=True):
         # Identity transport failures must not replace completed shared checks.
         logger.error("Internal gateway attribution error (%s)", type(exc).__name__)
         observations[CHECK] = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution could not complete.")
+        run.gateway_attribution_reasons[target.name] = [rc.reason("internal_error")]
     finally:
         run.finish_checks(target.name, {CHECK})
         run.emit("scenario_finished", target.name, CHECK)

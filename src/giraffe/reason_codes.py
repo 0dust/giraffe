@@ -454,6 +454,15 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "cancelled": "int", "other_failures": "int", "complete": "bool"}),
     "peer_continuation_not_observed": ReasonSpec(frozenset({INCONCLUSIVE})),
     "peer_rejected": ReasonSpec(frozenset({INCONCLUSIVE}), required={"peers": "list[str]"}),
+    # Gateway attribution (gateway_attribution._execute / _assess): the label of the sentence last written.
+    "attribution_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "unverified_requests": "int", "observed": "int", "planned": "int"}),
+    "attribution_mismatch": ReasonSpec(frozenset({FAIL}), required={"mismatched_requests": "int"}),
+    "spend_log_row_limit": ReasonSpec(frozenset({INCONCLUSIVE}), required={"planned": "int", "row_limit": "int"}),
+    "reader_url_invalid": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "spend_logs_unsupported": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"http_status": "int"}),
+    "spend_logs_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"http_status": "int"}),
+    "spend_log_collection_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"attempts": "int"}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -522,19 +531,23 @@ GATEWAY_ACCESS_CASE_REASONS = {
     "request_budget_exhausted": "budget_limited",
     "request_not_dispatched": "not_dispatched",
 }
+# Table B5: the reader state _pages returns (states.GATEWAY_ATTRIBUTION_*) → the attribution code.
+ATTRIBUTION_READER_STATES = {"unsupported": "spend_logs_unsupported", "unavailable": "spend_logs_unavailable"}
 VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {
     "CANCELLATION_FACT_REASONS": CANCELLATION_FACT_REASONS,
     "RECOVERY_FACT_REASONS": RECOVERY_FACT_REASONS,
     "ANSWER_PROBLEM_REASONS": ANSWER_PROBLEM_REASONS,
     "LOAD_POINT_REASONS": LOAD_POINT_REASONS,
     "GATEWAY_ACCESS_CASE_REASONS": GATEWAY_ACCESS_CASE_REASONS,
+    "ATTRIBUTION_READER_STATES": ATTRIBUTION_READER_STATES,
 }
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                              "correctness", "json", "cancellation", "recovery", "gpu", "prefix",
                                              "sessions", "consistency", "tools", "multi_user", "load",
-                                             "gateway_access", "gateway_policy"})
+                                             "gateway_access", "gateway_policy",
+                                             "gateway_attribution"})
 
 _logger = logging.getLogger(__name__)
 

@@ -430,3 +430,34 @@ def test_policy_without_traffic_is_not_exercised(monkeypatch, stopped_by):
                         summary=" ".join(summary["reasons"]), reasons=why)
     assert_reasons(check, "gateway_not_exercised", sentence="No policy traffic was dispatched.", stopped_by=stopped_by)
     assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": stopped_by})])
+
+
+# --- gateway_attribution ----------------------------------------------------------------------------
+
+def test_deferred_attribution_error_is_internal_error(monkeypatch):
+    """The deferred phase (runner._deferred_attribution) records the error; the probes are made to raise."""
+    from giraffe import gateway_attribution, runner
+    from tests.test_gateway_attribution import config as attribution_config
+
+    async def broken(run, target, client, *, deferred=False):
+        raise RuntimeError("probe failed")
+
+    monkeypatch.setattr(gateway_attribution, "execute", broken)
+    for name in ("ALICE", "BOB", "OBSERVER"):
+        monkeypatch.setenv(name, "secret-" + name)
+    cfg = attribution_config()
+    run = _Run(cfg, None, None)
+    run_virtual(monkeypatch, runner._deferred_attribution(run, cfg.targets[0]))
+    check = gateway_attribution.result(run, cfg.targets[0])
+    assert_reasons(check, "internal_error", sentence="Gateway attribution could not complete.")
+    assert_reason_codes(check, ["internal_error"])
+
+
+def test_attribution_without_an_observation_is_not_exercised():
+    """A selected check whose phase never ran (a run stopped before it) has no observation."""
+    from giraffe.gateway_attribution import result
+    from tests.test_gateway_attribution import config as attribution_config
+    cfg = attribution_config()
+    check = result(_Run(cfg, None, None), cfg.targets[0])
+    assert_reasons(check, "gateway_not_exercised", sentence="Gateway attribution was not exercised.", stopped_by="none")
+    assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": "none"})])
