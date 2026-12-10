@@ -288,8 +288,8 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
 def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
     """Same rows as ``renderPrefillResults`` in static/run-view.mjs; its tooltips become indented lines."""
 
-    sources = {"llamacpp.timings": "llama.cpp response timings", "llamacpp.metrics": "llama.cpp /metrics",
-               "mtplx.latest": "MTPLX latest request on the server"}
+    sources = {"llamacpp.timings": "llama.cpp timings · per request", "llamacpp.metrics": "llama.cpp /metrics · server-wide",
+               "mtplx.latest": "MTPLX latest request"}
     lines: list[SectionLine] = []
     for entry in data.get("lengths", []):
         length = entry["requested_input_tokens"]
@@ -311,16 +311,16 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
         if aggregate := entry.get("aggregate"):
             value = (f"{number(aggregate['tokens_per_second'])} tok/s" if aggregate["state"] == states.PREFILL_MEASURED
                      else f"Unavailable · {aggregate['reason']}")
-            lines.append((0, f"Server-wide · {length:,} tokens: {value} · {sources[aggregate['source']]}, "
+            lines.append((0, f"Server-wide · {length:,} tokens: {value} · {sources[aggregate['source']]}; "
                              "includes other traffic; never compared"))
     if receipt := data.get("latest_receipt"):
         value = (f"{number(receipt['tokens_per_second'])} tok/s" if receipt["state"] == states.PREFILL_MEASURED
                  else f"Unavailable · {receipt['reason']}")
-        lines.append((0, f"Latest request on the server: {value} · {sources[receipt['source']]}, "
+        lines.append((0, f"Latest request on the server: {value} · {sources[receipt['source']]}; "
                          "not linked to these requests; never compared"))
-    builds = ", ".join(data.get("builds") or []) or "not reported"
+    builds = f" · build {', '.join(data['builds'])}" if data.get("builds") else ""
     lines.append((0, f"Definition {data['definition']['id']} · engine {data.get('engine') or 'not identified'} "
-                     f"· version {data.get('engine_version')} · build {builds}"))
+                     f"· version {data.get('engine_version')}{builds}"))
     return titled("Prompt processing speed", target), lines
 
 
