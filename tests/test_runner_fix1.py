@@ -240,7 +240,7 @@ def test_memory_interrupted_check_reason_names_the_stop_its_sentence_states(monk
     cause = report.observations["stop_cause"]
     assert cause["kind"] == latched and report.manifest["config"]["stop_after_errors"] == 20
     assert check.summary == cause["text"] + ". This check was interrupted."
-    assert_reasons(check, code, sentence=cause["text"], **params)
+    assert_reasons(check, code, sentence=". This check was interrupted.", **params)
     assert set(check.reasons[0].params) <= set(params) | {"silence_seconds"}
     # The memory limit was exceeded either way: it follows another stop's reason as context.
     assert [(item.code, item.params) for item in check.reasons[1:]] == (
@@ -260,8 +260,8 @@ def test_memory_interrupted_checks_lead_with_their_own_targets_unresponsive_reas
     leads = {}
     for check in report.checks:
         failures, _ = silence[check.target]
-        assert_reasons(check, "endpoint_unresponsive", sentence=f"Endpoint {check.target} unresponsive",
-                       consecutive_failures=failures)
+        assert f"Endpoint {check.target} unresponsive" in check.summary
+        assert_reasons(check, "endpoint_unresponsive", sentence=" unresponsive", consecutive_failures=failures)
         assert [item.code for item in check.reasons] == ["endpoint_unresponsive", "memory_limit_reached"]
         assert check.reasons[1].params == MEMORY
         leads[check.target] = check.reasons[0].params

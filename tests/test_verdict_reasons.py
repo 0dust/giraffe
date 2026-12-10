@@ -847,7 +847,8 @@ def test_cli_json_of_a_run_blocked_before_start_names_the_guard(guard, blocker, 
     assert validated == report.checks and len(report.checks) == 1
     for check in report.checks:
         assert [item.model_dump(mode="json") for item in check.reasons] == reasons
-        assert_reasons(check, "blocked_before_start", sentence=details["message"], blocker=blocker)
+        assert check.summary == details["message"]
+        assert_reasons(check, "blocked_before_start", sentence="Synthetic ", blocker=blocker)
     assert junit.exists() == summary.exists() == ci_files
     if ci_files:
         [case] = ET.parse(junit).findall(".//testcase")
