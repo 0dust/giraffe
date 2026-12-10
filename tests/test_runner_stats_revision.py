@@ -168,9 +168,9 @@ def test_setup_failure_and_internal_error_differ_only_by_reason(monkeypatch, err
     assert {check.id: check.status for check in report.checks if check.id in {"serving", "prefix"}} == {
         "serving": "blocked", "prefix": "blocked"}
     # The ladder head labels serving; the override labels the rest (prefix).
-    sentence = ("Internal error in Giraffe (KeyError)" if code == "internal_error" else "Client setup failed (")
     for check in (check for check in report.checks if check.id in {"serving", "prefix"}):
-        assert_reasons(check, code, sentence=sentence, **params)
+        assert_reasons(check, code, sentence="Internal error in Giraffe (KeyError)" if code == "internal_error"
+                       else "Client setup failed (", **params)
         assert check.reasons[0].params == params
 
 

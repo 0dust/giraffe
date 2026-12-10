@@ -2634,8 +2634,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         if check_id not in config.checks:
             status, summary, why = "skipped", "Not selected for this run.", [rc.reason("not_selected")]
         elif observations["restart"] and observations["restart"]["status"] == states.RESTART_BLOCKED:
-            status, summary, why = "blocked", observations["restart"].get("reason", "Restart readiness unavailable"), [
-                run.restart_reasons.get(target.name, rc.reason("restart_not_ready"))]
+            # No reason sentence: _restart was interrupted before any branch, so readiness is unavailable.
+            unavailable = "reason" not in observations["restart"]
+            status, summary, why = "blocked", observations["restart"].get("reason", "Restart readiness unavailable"), rc.lead(
+                rc.reason("restart_not_ready") if unavailable else run.restart_reasons.get(target.name), [])
         elif observations.get("client_error"):
             status, summary, why = "blocked", observations["client_error"], rc.lead(
                 run.client_error_reasons.get(target.name), [])
@@ -2649,11 +2651,16 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             if window and not window["complete"] and status != "fail":
                 status, summary = "inconclusive", ("GPU end scrape did not return fresh device samples; the observation window is incomplete."
                     if window.get("end_scrape_fresh") is False else "GPU observation window shorter than exporter refresh.")
-                why = [rc.reason("gpu_observation_window_incomplete", end_scrape_fresh=False)
-                       if window.get("end_scrape_fresh") is False else rc.reason("gpu_observation_window_incomplete")]
+                why = [rc.reason("gpu_observation_window_incomplete", end_scrape_fresh=False,
+                                 window_seconds=float(window["elapsed_seconds"]))
+                       if window.get("end_scrape_fresh") is False else
+                       rc.reason("gpu_observation_window_incomplete", window_seconds=float(window["elapsed_seconds"]))]
         elif not records and check_id == "context" and observations.get("context_calibration", {}).get("status") == "unavailable":
+            # The last preparation's code (local_tokenizer / _context_fixtures), when it recorded one.
+            code = (observations["context_calibration"].get("preparations") or [{}])[-1].get("reason_code")
             status, summary, why = ("inconclusive", "Context preparation unavailable: " + observations["context_calibration"]["reason"],
-                                    [rc.reason("context_preparation_unavailable")])
+                                    [rc.reason("context_preparation_unavailable", calibration_code=code) if code
+                                     else rc.reason("context_preparation_unavailable")])
             metrics.update(calibration=observations["context_calibration"], declared_context_limit=config.context_limit,
                            near_limit_coverage=False, observed_max_input_tokens=None)
         elif not records:
@@ -2845,9 +2852,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 metrics["evidenced_overlap"] = max_evidenced_overlap((r for r in records if r.score is not None), all_records, delays)
                 metrics["evidenced_overlap_capped_at"] = 2
             if check_id == "context" and not records and observations.get("context_calibration", {}).get("status") == "unavailable":
-                # Unreachable (the ladder head takes every record-less check); labelled as its twin above.
-                status, summary, why = ("inconclusive", "Context preparation unavailable: " + observations["context_calibration"]["reason"],
-                                        [rc.reason("context_preparation_unavailable")])
+                # Unreachable (the ladder head takes every record-less check): not coded (enum A-x R#21).
+                status, summary = ("inconclusive", "Context preparation unavailable: " + observations["context_calibration"]["reason"])
             elif check_id == "context" and any(_serving_failure(r, r.scenario) for r in records):
                 status, summary, why = ("fail", "Context prompts encountered HTTP or protocol failures.",
                                         [rc.reason("requests_failed", phase="context")])
@@ -2907,10 +2913,17 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                         [rc.reason("reduced_position_coverage")])
             elif check_id == "context" and not metrics["near_limit_coverage"]:
                 status, summary, why = ("inconclusive", "Recall fixtures passed at observed lengths; near-limit token context was not verified.",
-                                        [rc.reason("near_limit_unverified", context_limit=config.context_limit)])
+                                        [rc.reason("near_limit_unverified", context_limit=config.context_limit,
+                                                   observed_max_input_tokens=metrics["observed_max_input_tokens"])
+                                         if metrics["observed_max_input_tokens"] is not None else
+                                         rc.reason("near_limit_unverified", context_limit=config.context_limit)])
             elif check_id == "context" and near_unverified:
                 status, summary, why = ("inconclusive", f"Near-limit recall was not verified at position(s): {', '.join(near_unverified)}.",
-                                        [rc.reason("near_limit_unverified", positions=near_unverified, context_limit=config.context_limit)])
+                                        [rc.reason("near_limit_unverified", positions=near_unverified, context_limit=config.context_limit,
+                                                   observed_max_input_tokens=metrics["observed_max_input_tokens"])
+                                         if metrics["observed_max_input_tokens"] is not None else
+                                         rc.reason("near_limit_unverified", positions=near_unverified,
+                                                   context_limit=config.context_limit)])
             else:
                 summary = correctness_sentence(metrics["correct"], metrics["scored"], limits.min_correctness,
                                                "recall answers" if check_id == "context" else "answers") + "."

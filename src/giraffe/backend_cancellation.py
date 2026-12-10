@@ -22,7 +22,6 @@ def server_stop_result(backend: dict) -> tuple[dict, Reason | None]:
     result = {"title": "Cancellation — verify server stopped", "status": "inconclusive",
               "summary": "No sufficient per-request termination evidence was recorded.",
               "verified": 0, "attempted": backend.get("attempted", 0)}
-    reason = rc.reason("backend_unverified", backend_cause="termination_unconfirmed")
     if status in {"unverified", "blocked"}:
         return result | {"status": status, "summary": backend["summary"]}, None
     probes = backend.get("probes", [])
@@ -37,6 +36,8 @@ def server_stop_result(backend: dict) -> tuple[dict, Reason | None]:
     elif backend.get("runtime") == "ollama":
         result["summary"] = "Ollama slot reuse is capacity-release evidence; a native abort reason is unavailable, so server cancellation is unconfirmed."
         reason = rc.reason("backend_unverified", backend_cause="capacity_release_only")
+    else:  # The initial inconclusive result stands.
+        reason = rc.reason("backend_unverified", backend_cause="termination_unconfirmed")
     return result, reason
 
 
@@ -104,9 +105,13 @@ def evaluate(record: RequestRecord, trace: dict, started_at_ns: int, cleanup_sec
 
 async def exercise(run, target, client, fixtures) -> None:
     options = run.config.effective_check(CHECK)
+    # The verdict reason of each non-pass evidence status, copied by the cancellation ladder.
+    labels = run.backend_cancellation_reasons
     evidence = {"status": "inconclusive", "attempted": 0, "completed": 0, "planned": options["samples"],
                 "cleanup_seconds": options["cleanup_seconds"], "probes": [],
                 "summary": "Runtime evidence is required; client close alone is insufficient."}
+    # Enum row B4/A4: the initial evidence's cause; it stands if this task is cancelled before a later branch.
+    labels[target.name] = rc.reason("backend_unverified", backend_cause="trace_not_configured")
     run.observations[target.name]["backend_cancellation"] = evidence
     values = (target.metrics_profile, target.deployment.discovery,
               target.deployment.runtime.get("engine"))
@@ -122,8 +127,6 @@ async def exercise(run, target, client, fixtures) -> None:
             declarations.add({"vllm-v1": "vllm", "vllm-legacy": "vllm"}.get(value, value))
     runtime = next(iter(declarations)) if len(declarations) == 1 else None
     evidence["runtime"] = runtime
-    # The verdict reason of each unverified or blocked branch, copied by the cancellation ladder.
-    labels = run.backend_cancellation_reasons
     if runtime in {"llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mlx-lm"}:
         evidence.update(summary=f"Native per-request termination verification is unavailable for {runtime}; client close and follow-up health do not prove server termination.")
         labels[target.name] = rc.reason("backend_unverified", backend_cause="runtime_unsupported", runtime=runtime)
@@ -239,6 +242,7 @@ async def exercise(run, target, client, fixtures) -> None:
     statuses = [probe["status"] for probe in evidence["probes"]]
     if "fail" in statuses:
         evidence.update(status="fail", summary="Backend cancellation or follow-up inference failed; inspect probe evidence.")
+        labels[target.name] = rc.reason("backend_failed")
     elif len(statuses) == options["samples"] and all(status == "pass" for status in statuses):
         summary = ("Every probe reused the exclusive Ollama runner slot within the deadline with less cache growth than its capped reference; native abort reason is unavailable."
                    if runtime == "ollama" else

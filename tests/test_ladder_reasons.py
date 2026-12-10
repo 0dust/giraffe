@@ -45,11 +45,11 @@ def test_unselected_checks_are_labelled():
     assert check.status == "inconclusive"
 
 
-def _restart_blocked(monkeypatch, *, status=0, spend=False, start_error=None):
+def _restart_blocked(monkeypatch, *, status=0, spend=False, start_error=None, seconds=0):
     """``_restart`` with its hook on the test's clock, then the access check ``_checks`` returns."""
     from tests.test_gateway_attribution_review import restart_hook
     from tests.virtual_clock import run_virtual
-    command = restart_hook(monkeypatch, status=status)
+    command = restart_hook(monkeypatch, seconds=seconds, status=status)
     if start_error:
         async def cannot_start(*command, **kwargs):
             raise start_error
@@ -83,6 +83,22 @@ def test_restart_hook_that_cannot_start_is_a_hook_failure_without_status(monkeyp
     check = _restart_blocked(monkeypatch, start_error=FileNotFoundError("missing-hook"))
     assert_reasons(check, "restart_hook_failed", sentence="Restart hook did not complete (FileNotFoundError)")
     assert check.reasons[0].params == {}
+
+
+def test_restart_hook_that_outlives_its_timeout_is_a_hook_failure(monkeypatch):
+    check = _restart_blocked(monkeypatch, seconds=60)
+    assert_reasons(check, "restart_hook_failed", sentence="Restart hook did not complete (TimeoutError)")
+    assert check.reasons[0].params == {}
+
+
+def test_blocked_restart_with_a_cause_but_no_label_is_reported(monkeypatch):
+    """A restart sentence without its label surfaces as a labelling gap, not a default code."""
+    from giraffe import states
+    def setup(run):
+        run.observations["service"]["restart"] = {"status": "blocked", "reason": "Some new restart cause"}
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
+    with pytest.raises(AssertionError, match="reason missing"):
+        ladder("serving", run_setup=setup)
 
 
 def test_blocked_restart_without_a_recorded_cause_is_not_ready():
@@ -182,7 +198,25 @@ def test_timing_without_an_acceptance_limit(timing):
     answer, assess = timing
     check = assess("first_output", [answer(str(index), "first_output") for index in range(2)], first_output_ms=None)
     assert check.metrics["reason_code"] == "missing_acceptance_limit"
-    assert_reasons(check, "missing_acceptance_limit", sentence=check.finding_summary)
+    assert_reasons(check, "missing_acceptance_limit", sentence="no acceptance limit configured.")
+
+
+def test_timing_violations_without_valid_replies_are_unqualified():
+    """Invalid replies still time out the first answer; the violations are not qualified by valid ones."""
+    from giraffe.models import Limits, RunConfig
+    from giraffe.timing import TimingHealth
+    from tests.test_check_intent_round2_core import record as timed
+    configured = RunConfig(targets=[dict(name="t", url="http://local", model="m")], checks=["first_output"],
+                           limits=Limits(first_output_ms=1000))
+    run = runner._Run(configured, None, None)
+    run.timing_health = TimingHealth(0)
+    run.records = [timed(str(index), check_ids=["first_output"], valid=False, timing_start_ms=index * 30000,
+                         completed_ms=index * 30000 + 3000, elapsed_ms=3000, first_output_ms=2000,
+                         last_output_ms=2001, stream_end_ms=3000) for index in range(3)]
+    check = next(check for check in runner._checks(run, configured.targets[0]) if check.id == "first_output")
+    assert check.status == "fail"
+    assert_reasons(check, "timing_limit_exceeded", sentence="Observed request timing exceeded a configured limit.",
+                   violations=3, qualified=False)
 
 
 def test_timing_with_too_few_samples_or_client_delay(timing, monkeypatch):
@@ -268,11 +302,20 @@ def context(*, limit=1000, tokens=900, wrong=(), reject=(), fail=(), drop=(), **
     return next(check for check in runner._checks(run, configured.targets[0]) if check.id == "context")
 
 
-def test_context_preparation_unavailable():
+@pytest.mark.parametrize("preparations,params", [
+    (None, {}),
+    ([{"status": "unavailable", "reason_code": "tokenizer_unavailable"}], {"calibration_code": "tokenizer_unavailable"}),
+    ([{"status": "calibrated", "reason_code": None},
+      {"status": "unavailable", "reason_code": "context_window_exceeded"}], {"calibration_code": "context_window_exceeded"}),
+])
+def test_context_preparation_unavailable(preparations, params):
     def setup(run):
-        run.observations["service"]["context_calibration"] = {"status": "unavailable", "reason": "no tokenizer"}
-    assert_reasons(ladder("context", run_setup=setup), "context_preparation_unavailable",
-                   sentence="Context preparation unavailable: no tokenizer")
+        run.observations["service"]["context_calibration"] = {"status": "unavailable", "reason": "no tokenizer"} | (
+            {"preparations": preparations} if preparations is not None else {})
+    check = ladder("context", run_setup=setup)
+    assert_reasons(check, "context_preparation_unavailable", sentence="Context preparation unavailable: no tokenizer",
+                   **params)
+    assert check.reasons[0].params == params
 
 
 def test_context_request_failures():
@@ -302,11 +345,24 @@ def test_context_coverage_limits():
                    max_output_tokens=300, available_input_tokens=700, required_input_tokens=800)
     assert_reasons(context(limit=128, tokens=120), "reduced_position_coverage",
                    sentence="reduced fact-position coverage (context_limit too small)")
-    assert_reasons(context(tokens=100), "near_limit_unverified", context_limit=1000,
+    assert_reasons(context(tokens=100), "near_limit_unverified", context_limit=1000, observed_max_input_tokens=100,
                    sentence="Recall fixtures passed at observed lengths; near-limit token context was not verified.")
     check = context(drop=(5,))
     assert_reasons(check, "near_limit_unverified", positions=["long/0 chars/end"], context_limit=1000,
+                   observed_max_input_tokens=900,
                    sentence="Near-limit recall was not verified at position(s): long/0 chars/end.")
+
+
+@pytest.mark.parametrize("check_id", ["correctness", "json"])
+def test_wrong_answers_below_the_correctness_limit(check_id):
+    records = [record(1, check_id, scenario=check_id, score=False), record(2, check_id, scenario=check_id, score=True)]
+    assert_reasons(ladder(check_id, records), "correctness_below_limit", sentence="1 of 2 answers correct",
+                   correct=1, scored=2, min_correctness=1.0)
+
+
+def test_repeat_labels_are_the_request_pack_names():
+    from giraffe.pack_results import repeat_pass_label
+    assert rc.REPEAT_LABELS == {repeat_pass_label(concurrency) for concurrency in (None, 1, 2)}
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
@@ -441,22 +497,27 @@ def test_cancellation_unscored_answers(monkeypatch, client):
                    sentence="Some completed answer fixtures could not be scored.")
 
 
-@pytest.mark.parametrize("target,options,status,params", [
-    ({"metrics_profile": "mlx-lm"}, {}, "inconclusive", {"backend_cause": "runtime_unsupported", "runtime": "mlx-lm"}),
-    ({}, {}, "blocked", {"backend_cause": "runtime_unconfirmed"}),
+@pytest.mark.parametrize("target,options,status,params,sentence", [
+    ({"metrics_profile": "mlx-lm"}, {}, "inconclusive", {"backend_cause": "runtime_unsupported", "runtime": "mlx-lm"},
+     "Native per-request termination verification is unavailable for mlx-lm"),
+    ({}, {}, "blocked", {"backend_cause": "runtime_unconfirmed"},
+     "Requires unambiguous runtime metadata and a same-host target (shared clock)."),
     ({"metrics_profile": "sglang", "url": "http://remote:1234"}, {}, "blocked",
-     {"backend_cause": "target_not_same_host", "runtime": "sglang"}),
-    ({"metrics_profile": "sglang"}, {}, "inconclusive", {"backend_cause": "trace_not_configured"}),
+     {"backend_cause": "target_not_same_host", "runtime": "sglang"},
+     "Requires unambiguous runtime metadata and a same-host target (shared clock)."),
+    ({"metrics_profile": "sglang"}, {}, "inconclusive", {"backend_cause": "trace_not_configured"},
+     "Runtime evidence is required; client close alone is insufficient."),
     ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, "inconclusive",
-     {"backend_cause": "trace_unreadable"}),
+     {"backend_cause": "trace_unreadable"}, "Backend evidence is unavailable or its runtime prerequisites were not met."),
 ])
-def test_backend_cancellation_unverified_causes(monkeypatch, client, target, options, status, params):
+def test_backend_cancellation_unverified_causes(monkeypatch, client, target, options, status, params, sentence):
     from giraffe.models import Target
     service = Target(**{"name": "service", "model": "local", "url": "http://localhost:1234"} | target)
     check = suite(monkeypatch, client, "cancellation", targets=[service], test_options={
         "cancellation": {"backend_verification": "required"} | options})
     assert check.status == status
-    assert_reasons(check, "backend_unverified", sentence=check.metrics["backend_cancellation"]["summary"], **params)
+    assert check.metrics["backend_cancellation"]["summary"].startswith(sentence)
+    assert_reasons(check, "backend_unverified", sentence=sentence, **params)
 
 
 @pytest.mark.parametrize("runtime,verdicts,code,params,sentence", [
@@ -478,6 +539,29 @@ def test_server_stop_reasons(monkeypatch, client, runtime, verdicts, code, param
     check = suite(monkeypatch, client, "cancellation",
                   test_options={"cancellation": {"backend_verification": "required"}})
     assert_reasons(check, code, sentence=sentence, **params)
+
+
+def test_backend_verification_interrupted_before_any_branch(monkeypatch, client):
+    """The task cancelled while exercise() awaits: the initial evidence keeps its row-B4 label."""
+    import asyncio
+    import giraffe.backend_cancellation
+    exercise = giraffe.backend_cancellation.exercise
+
+    def cancelled(url):
+        raise asyncio.CancelledError  # as if the run's monitor cancelled the task right after the evidence init
+
+    async def interrupted(run, target, client, fixtures):
+        monkeypatch.setattr(giraffe.backend_cancellation, "urlsplit", cancelled)
+        with pytest.raises(asyncio.CancelledError):
+            await exercise(run, target, client, fixtures)
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", interrupted)
+    service = Target(name="service", model="local", url="http://localhost:1234", metrics_profile="sglang")
+    check = suite(monkeypatch, client, "cancellation", targets=[service],
+                  test_options={"cancellation": {"backend_verification": "required", "trace_file": "/tmp/x"}})
+    assert check.metrics["backend_cancellation"]["summary"] == (
+        "Runtime evidence is required; client close alone is insufficient.")
+    assert_reasons(check, "backend_unverified", backend_cause="trace_not_configured",
+                   sentence="Runtime evidence is required; client close alone is insufficient.")
 
 
 def test_backend_failure(monkeypatch, client):
@@ -658,9 +742,10 @@ def test_gpu_unverified_coverage():
 
 
 def test_gpu_observation_window_incomplete():
-    check = gpu([fresh()], window={"complete": False, "end_scrape_fresh": False})
-    assert_reasons(check, "gpu_observation_window_incomplete", end_scrape_fresh=False,
+    check = gpu([fresh()], window={"complete": False, "end_scrape_fresh": False, "elapsed_seconds": 2})
+    assert_reasons(check, "gpu_observation_window_incomplete", end_scrape_fresh=False, window_seconds=2.,
                    sentence="GPU end scrape did not return fresh device samples; the observation window is incomplete.")
-    check = gpu([fresh()], window={"complete": False})
-    assert_reasons(check, "gpu_observation_window_incomplete",
+    check = gpu([fresh()], window={"complete": False, "end_scrape_fresh": True, "elapsed_seconds": 4.5})
+    assert_reasons(check, "gpu_observation_window_incomplete", window_seconds=4.5,
                    sentence="GPU observation window shorter than exporter refresh.")
+    assert check.reasons[0].params == {"window_seconds": 4.5}

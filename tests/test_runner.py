@@ -1254,6 +1254,8 @@ def test_misses_confined_to_the_baseline_never_blame_the_model_regardless_of_the
         result = check(report, check_id)
         assert result.status == "fail"
         assert result.metrics["answer_verdict"]["kind"] == "baseline"
+        assert_reasons(result, "correctness_below_limit", sentence="only before any", answer_kind="baseline",
+                       phase="after_cancellation" if check_id == "cancellation" else "recovery")
         assert "regardless" not in result.summary and "about as often" not in result.summary
         assert "only before any" in result.summary
 
@@ -1405,6 +1407,8 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
         row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
         assert row["control_scored"] and not row["control_failed"]
         assert result.metrics["answer_verdict"]["kind"] == "condition"
+        assert_reasons(result, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
+                       sentence="Cancellation checks passed; answers went wrong only with cancellation")
         assert result.summary.startswith("Cancellation checks passed; answers went wrong only with cancellation: "
                                          "short.code.v2 wrong in")
         assert "but right before it" in result.summary

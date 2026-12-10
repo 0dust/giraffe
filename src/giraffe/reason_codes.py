@@ -134,6 +134,8 @@ UNMAPPED_CAUSE = "unmapped_cause"
 # The ``phase`` of a recovery or scale-down window cause.
 WINDOW_PHASES = frozenset({"recovery", "continuity", "drain_window", "post_removal"})
 # Configured timing measurements a check can lack (runner._missing_timing).
+# pack_results.repeat_pass_label: the request pack's repeat-pass names.
+REPEAT_LABELS = frozenset({"Repeat requests", "One request at a time (repeat)", "Concurrent requests"})
 TIMING_METRICS = frozenset({"first_output_ms", "stream_gap_ms", "generation_tokens_per_second", "latency_ms"})
 
 VERDICT_REASONS: dict[str, ReasonSpec] = {
@@ -232,7 +234,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "attribution": frozenset({"unchecked", "not_load", "open", "overlapped", "queued", "unknown"}),
         "answer_kind": frozenset({"model", "condition", "baseline", "uncertain", "uncontrolled", "mixed", "mechanism"})}),
     "missing_concurrent_answers": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stream": "bool"}, optional={
-        "configured_concurrency": "int", "evidenced_overlap": "int", "repeat_label": "str"}),
+        "configured_concurrency": "int", "evidenced_overlap": "int", "repeat_label": "str"},
+        values={"repeat_label": REPEAT_LABELS}),
     "context_preparation_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"calibration_code": "str"},
                                                   values={"calibration_code": frozenset({
                                                       "context_window_exceeded", "tokenizer_unavailable",
@@ -248,7 +251,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "positions": "list[str]", "observed_max_input_tokens": "int"}),
     "pack_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"phase": "str"},
                                            optional={"repeat_label": "str"},
-                                           values={"phase": frozenset({"serial", "repeat"})}),
+                                           values={"phase": frozenset({"serial", "repeat"}), "repeat_label": REPEAT_LABELS}),
     # cancellation.
     "output_cap_exceeded": ReasonSpec(frozenset({FAIL}), optional={"violations": "int"}),
     "stop_ignored": ReasonSpec(frozenset({FAIL})),
@@ -282,7 +285,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "gpu_coverage_short": ReasonSpec(frozenset({INCONCLUSIVE}), required={"observed": "int", "declared": "int"}),
     "gpu_samples_stale": ReasonSpec(frozenset({INCONCLUSIVE})),
     "gpu_coverage_unverified": ReasonSpec(frozenset({INCONCLUSIVE})),
-    "gpu_observation_window_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"end_scrape_fresh": "bool"}),
+    "gpu_observation_window_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "end_scrape_fresh": "bool", "window_seconds": "float"}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.

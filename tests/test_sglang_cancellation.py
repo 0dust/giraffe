@@ -299,6 +299,8 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
         assert check.metrics["cancellation_results"]["answer"]["status"] == "fail"
         assert "protocol failures" not in check.summary
+        assert_reasons(check, "correctness_below_limit", answer_kind="uncertain", phase="after_cancellation",
+                       sentence="no answers with cancellation were scored, so the cause is unknown.")
     if mode == "followup_error":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
         assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"

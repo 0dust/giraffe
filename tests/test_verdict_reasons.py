@@ -126,6 +126,9 @@ def test_runtime_gate_requires_reasons_only_for_labelled_checks():
 VERDICT_FUNCTIONS = [
     ("runner.py", "_checks", None, "why"),
     ("telemetry.py", "assess_gpu", None, "reasons"),
+    # Evidence dicts: each non-pass status or summary written into ``evidence`` / ``result`` pairs a label.
+    ("backend_cancellation.py", "exercise", None, "evidence:labels[]"),
+    ("backend_cancellation.py", "server_stop_result", None, "result:reason"),
     ("runner.py", "_run_suite", None, "reasons"),
     ("evidence.py", "_recovered_report", None, "reasons"),
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
@@ -143,6 +146,18 @@ NON_LITERAL_STATUSES = {
                 "gpu_max_temperature_c=limits.gpu_max_temperature_c)"): "assess_gpu returns its reasons as why",
     ("_checks", "backend['status']"): "backend_cancellation.exercise's verdict; why copies its reason",
     ("_checks", "server_stop['status']"): "server_stop_result's verdict; why copies the reason it returns",
+}
+# Status writes allowed without a fresh label, keyed by function and the statement's first source
+# line, each with why the label it keeps (or lacks) is right there.
+PAIRING_ALLOWED = {
+    ("_checks", "status, summary = ('inconclusive', 'Context preparation unavailable: '"):
+        "unreachable: enum A-x R#21",
+    ("exercise", "evidence['summary'] = 'Ollama runner evidence became invalid.'"):
+        "the loop breaks to the roll-up, which rewrites the summary and writes the fail or probes_unverified label",
+    ("server_stop_result", "result = {'title': 'Cancellation — verify server stopped', 'status': 'inconclusive'"):
+        "the initial result: every branch below sets reason (one without it fails at return)",
+    ("compare_baseline", "CheckResult(id='baseline', target=name"):
+        "baseline_reasons is set on every branch of the ladder above; the lexically last one, [], is its pass branch",
 }
 # Statuses in a verdict function that are not check verdicts.
 NOT_VERDICTS = {
@@ -196,12 +211,60 @@ def _empty(value: ast.AST | None) -> bool:
             and not value.args)
 
 
-def _pairs(target: ast.AST, written: list[tuple[ast.AST, ast.AST | None]], local: str) -> bool:
+def _carried(value: ast.AST | None) -> str | None:
+    """The name a pairing value passes on unchanged: ``name`` or ``list(name)``."""
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list" \
+            and len(value.args) == 1 and not value.keywords:
+        value = value.args[0]
+    return ast.unparse(value) if isinstance(value, (ast.Name, ast.Attribute)) else None
+
+
+class _Context:
+    """One verdict function: its suites, assignments and allowed unpaired or carried-over sites."""
+
+    def __init__(self, function, name, local, allowed, used):
+        self.suites, self.name, self.allowed, self.used = _suites(function), name, allowed, used
+        self.local = local.split(":")[-1]
+        self.assigned = [(node.lineno, ast.unparse(target), value) for node in ast.walk(function)
+                         for target, value in _writes(node)]
+
+    def allows(self, statement) -> bool:
+        """An allowed site: its key is the function and the start of the statement's source."""
+        source = ast.unparse(statement)
+        for key in self.allowed:
+            if key[0] == self.name and source.startswith(key[1]):
+                self.used.add(key)
+                return True
+        return False
+
+    def labels(self, value, statement, carry_over_rejected) -> bool:
+        """``value`` labels the status written by ``statement``: not empty, not empty by name, not carried over."""
+        if value is not None and _empty(value):
+            return False
+        name = _carried(value) if value is not None else None
+        if name is None:
+            return True
+        if carry_over_rejected and self.carries(name, statement):
+            return self.allows(statement)
+        earlier = [(line, item) for line, written, item in self.assigned
+                   if written == name and line < statement.lineno and item is not None]
+        return not earlier or not _empty(max(earlier, key=lambda pair: pair[0])[1])
+
+    def carries(self, name, statement) -> bool:
+        """``name`` is the reasons already held: the local itself, or an object's ``reasons``."""
+        return name == self.local or name.endswith(".reasons")
+
+
+def _pairs(target, written, local, statement, context, literal) -> bool:
     if isinstance(target, ast.Name):
-        return any(isinstance(item, ast.Name) and item.id == local and not _empty(value) for item, value in written)
-    receiver = ast.unparse(target.value)
-    return any(isinstance(item, ast.Attribute) and item.attr == "reasons" and ast.unparse(item.value) == receiver
-               and not _empty(value) for item, value in written)
+        found = [value for item, value in written if isinstance(item, ast.Name) and item.id == local]
+    else:
+        receiver = ast.unparse(target.value)
+        found = [value for item, value in written if isinstance(item, ast.Attribute) and item.attr == "reasons"
+                 and ast.unparse(item.value) == receiver]
+    if literal is None:  # Only ask whether a label is written.
+        return True if found else None
+    return any(context.labels(value, statement, literal) for value in found)
 
 
 def _suites(function: ast.AST) -> dict[int, list[ast.stmt]]:
@@ -222,11 +285,51 @@ def _scoped_nodes(function: ast.AST, scope: str | None) -> list[ast.AST]:
             for node in ast.walk(loop)]
 
 
-def pairing_problems(module: str, source: str, functions, non_literal=None, not_verdicts=None) -> list[str]:
-    """G2: every non-pass status write in the listed verdict functions writes reasons with it."""
+def _evidence_writes(statement: ast.stmt, receiver: str) -> list[ast.AST]:
+    """The status or summary values ``statement`` writes into the evidence dict ``receiver``.
+
+    A summary write without a status keeps the earlier status under a new sentence, so it labels too.
+    """
+    def keyed(pairs):
+        pairs = dict(pairs)
+        if "status" in pairs:
+            return [pairs["status"]]
+        return [ast.Constant("inconclusive")] if "summary" in pairs else []
+    if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+        target, value = statement.targets[0], statement.value
+        if isinstance(target, ast.Name) and target.id == receiver and isinstance(value, ast.Dict):
+            return keyed((key.value, item) for key, item in zip(value.keys, value.values)
+                         if isinstance(key, ast.Constant))
+        if isinstance(target, ast.Subscript) and ast.unparse(target.value) == receiver \
+                and isinstance(target.slice, ast.Constant):
+            return keyed([(target.slice.value, value)])
+    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call) \
+            and ast.unparse(statement.value.func) == receiver + ".update":
+        return keyed((keyword.arg, keyword.value) for keyword in statement.value.keywords)
+    return []
+
+
+def _label_written(statement: ast.stmt, label: str) -> ast.AST | None:
+    """The value ``statement`` assigns to ``label``, or to ``name[...]`` for a ``label`` spelled ``name[]``."""
+    for target, value in _writes(statement):
+        if (isinstance(target, ast.Name) and target.id == label
+                or isinstance(target, ast.Subscript) and ast.unparse(target.value) + "[]" == label):
+            return value if value is not None else statement.value
+    return None
+
+
+def pairing_problems(module: str, source: str, functions, non_literal=None, not_verdicts=None,
+                     allowed=None) -> list[str]:
+    """G2: every non-pass status write in the listed verdict functions writes reasons with it.
+
+    A ``local`` of the form ``receiver:label`` gates the evidence dict ``receiver`` instead: each
+    non-pass status or summary written into it is paired with a write of ``label`` (``label[...]``
+    when spelled ``label[]``) in the same suite.
+    """
     non_literal = NON_LITERAL_STATUSES if non_literal is None else non_literal
     not_verdicts = NOT_VERDICTS if not_verdicts is None else not_verdicts
-    problems, used = [], set()
+    allowed = PAIRING_ALLOWED if allowed is None else allowed
+    problems, used, allowed_used = [], set(), set()
     tree = ast.parse(source)
     for name, scope, local in [(fn, scope, local) for mod, fn, scope, local in functions if mod == module]:
         matches = [node for node in ast.walk(tree)
@@ -235,7 +338,8 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
             problems.append(f"{module}: verdict function {name} not found")
             continue
         function = matches[0]
-        suites = _suites(function)
+        context = _Context(function, name, local, allowed, allowed_used)
+        suites = context.suites
 
         def judge(node, value, paired):
             kind = _status_kind(value)
@@ -250,9 +354,19 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                 used.add(key)
             elif kind != "non_pass":
                 return
-            if not paired:
+            if not paired(kind == "non_pass") and not context.allows(node):
                 problems.append(f"{module}:{node.lineno}: {name} writes status {key[1]!r} without reasons")
 
+        if ":" in local:
+            receiver, label = local.split(":")
+            for node in _scoped_nodes(function, scope):
+                if not isinstance(node, ast.stmt):
+                    continue
+                for value in _evidence_writes(node, receiver):
+                    siblings = [_label_written(statement, label) for statement in suites.get(id(node), [node])]
+                    judge(node, value, lambda literal: any(
+                        item is not None and context.labels(item, node, literal) for item in siblings))
+            continue
         for node in _scoped_nodes(function, scope):
             if isinstance(node, ast.Assign):
                 written = _writes(node)
@@ -262,20 +376,29 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                         continue
                     value = node.value if value is None else value
                     siblings = [item for statement in suites.get(id(node), [node]) for item in _writes(statement)]
-                    judge(node, value, _pairs(target, written, local) or _pairs(target, siblings, local))
+                    # The statement's own label write decides; otherwise a sibling in its suite.
+                    own = _pairs(target, written, local, node, context, None)
+                    judge(node, value, lambda literal: _pairs(target, written, local, node, context, literal)
+                          if own is not None else _pairs(target, siblings, local, node, context, literal))
             elif isinstance(node, ast.Call):
                 keywords = {keyword.arg: keyword.value for keyword in node.keywords}
                 if "status" in keywords:
-                    judge(node, keywords["status"], "reasons" in keywords and not _empty(keywords["reasons"]))
+                    judge(node, keywords["status"], lambda literal: "reasons" in keywords
+                          and context.labels(keywords["reasons"], node, literal))
             elif isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
                 for element in node.value.elts:
                     if _status_kind(element) in {"non_pass", "pass"}:
-                        judge(node, element, any(_mentions_reasons(other, local) and not _empty(other)
-                                                 for other in node.value.elts if other is not element))
+                        judge(node, element, lambda literal: any(
+                            _mentions_reasons(other, local) and context.labels(other, node, literal)
+                            for other in node.value.elts if other is not element))
                         break
+    names = {fn for mod, fn, _, _ in functions if mod == module}
     for key in set(non_literal) | set(not_verdicts):
-        if key[0] in {fn for mod, fn, _, _ in functions if mod == module} and key not in used:
+        if key[0] in names and key not in used:
             problems.append(f"{module}: listed status {key} no longer exists")
+    for key in allowed:
+        if key[0] in names and key not in allowed_used:
+            problems.append(f"{module}: allowed site {key} no longer exists")
     return problems
 
 
@@ -310,6 +433,17 @@ _FN = [("m.py", "verdict", None, "reasons")]
     ("def verdict(check):\n    check.status = 'blocked'\n    check.reasons = list()\n", "without reasons"),
     ("def verdict():\n    return CheckResult(id='a', status='fail', summary='x', reasons=[])\n", "without reasons"),
     ("def verdict(row):\n    row.update(status='inconclusive', reasons=[])\n", "without reasons"),
+    # A name whose nearest earlier assignment is empty labels nothing (mutant M6b).
+    ("def verdict():\n    why = []\n    status, reasons = 'fail', why\n", "without reasons"),
+    ("def verdict():\n    why = ()\n    status = 'fail'\n    reasons = list(why)\n", "without reasons"),
+    ("def verdict(check):\n    why = list()\n    check.status, check.reasons = 'blocked', why\n", "without reasons"),
+    ("def verdict():\n    why = []\n    CheckResult(status='fail', reasons=why)\n", "without reasons"),
+    # A carried-over label for a new literal status is the earlier status's reason (mutant M7b).
+    ("def verdict():\n    reasons = [rc.reason('internal_error')]\n    status, summary, reasons = 'inconclusive', 'x', reasons\n",
+     "without reasons"),
+    ("def verdict():\n    status = 'fail'\n    reasons = list(reasons)\n", "without reasons"),
+    ("def verdict(check):\n    check.status, check.reasons = 'skipped', check.reasons\n", "without reasons"),
+    ("def verdict(row):\n    row.update(status='fail', reasons=reasons)\n", "without reasons"),
 ])
 def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
     assert any(problem in found for found in pairing_problems("m.py", source, _FN, {}, {})), \
@@ -323,7 +457,12 @@ def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
     "def verdict():\n    return CheckResult(id='a', status='fail', summary='x', reasons=[rc.reason('internal_error')])\n",
     "def verdict():\n    return CheckResult(id='a', status='pass', summary='x', reasons=[])\n",
     "def verdict():\n    return 'fail', 'summary', [rc.reason('internal_error')]\n",
-    "def verdict(row):\n    row.update(status='fail', reasons=reasons)\n",
+    "def verdict(row):\n    row.update(status='fail', reasons=[rc.reason('internal_error')])\n",
+    # A name labels when its nearest earlier assignment is not empty.
+    "def verdict():\n    why = [rc.reason('internal_error')]\n    status, reasons = 'fail', why\n",
+    "def verdict(x):\n    why = []\n    why = [rc.reason('internal_error')]\n    status, reasons = 'fail', list(why)\n",
+    # A carried-over label is fine for a non-literal status.
+    "def verdict(x):\n    status, reasons = x.status, reasons\n",
     "def verdict(x):\n    status = 'pass' if x else 'pass'\n    check.status = 'pass'\n    record.status = 'completed'\n",
     "def verdict(x):\n    status = x.status\n    reasons = x.reasons\n",  # listed below
     "def unrelated():\n    status = 'fail'\n\ndef verdict():\n    pass\n",
@@ -331,6 +470,35 @@ def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
 def test_pairing_gate_accepts_paired_writes(source):
     assert pairing_problems("m.py", source, _FN, {("verdict", "x.status"): "listed"}, {}) in (
         [], ["m.py: listed status ('verdict', 'x.status') no longer exists"])
+
+
+def test_pairing_gate_allows_listed_sites_and_reports_stale_ones():
+    source = "def verdict():\n    status, summary, reasons = 'fail', 'x', reasons\n"
+    allowed = {("verdict", "status, summary, reasons = ('fail'"): "why"}
+    assert pairing_problems("m.py", source, _FN, {}, {}, allowed) == []
+    assert pairing_problems("m.py", "def verdict():\n    pass\n", _FN, {}, {}, allowed) == [
+        "m.py: allowed site ('verdict', \"status, summary, reasons = ('fail'\") no longer exists"]
+
+
+_EVIDENCE = [("m.py", "verdict", None, "evidence:labels[]")]
+
+
+@pytest.mark.parametrize(("source", "problems"), [
+    # Each non-pass status or summary written into the evidence dict pairs a label in its suite.
+    ("def verdict():\n    evidence = {'status': 'inconclusive', 'summary': 'x'}\n"
+     "    labels[t] = rc.reason('internal_error')\n", []),
+    ("def verdict():\n    evidence = {'status': 'inconclusive', 'summary': 'x'}\n", [2]),
+    ("def verdict(x):\n    if x:\n        evidence.update(status='blocked', summary='y')\n        return\n"
+     "    labels[t] = rc.reason('internal_error')\n", [3]),
+    ("def verdict(x):\n    if x:\n        evidence['summary'] = 'y'\n        labels[t] = rc.reason('internal_error')\n", []),
+    ("def verdict(x):\n    if x:\n        evidence['summary'] = 'y'\n", [3]),
+    ("def verdict(x):\n    evidence.update(status='pass', summary='z')\n    evidence['runtime'] = x\n", []),
+    ("def verdict(x):\n    evidence.update(status='fail')\n    labels[t] = []\n", [2]),
+    # Binding the label dict itself labels nothing.
+    ("def verdict(run):\n    labels = run.labels\n    evidence = {'status': 'inconclusive'}\n", [3]),
+])
+def test_pairing_gate_pairs_evidence_writes_with_a_label(source, problems):
+    assert [int(problem.split(":")[1]) for problem in pairing_problems("m.py", source, _EVIDENCE, {}, {})] == problems
 
 
 def test_pairing_gate_scopes_a_function_to_its_overlay_loops_and_checks_listed_sites():
@@ -473,6 +641,54 @@ def _parametrized_values(function: ast.AST, module_values: dict, name: str) -> l
     return values
 
 
+def _literal_sentence(value: ast.AST | None, function, module_values) -> bool:
+    """A string literal, a choice between literals, or a parameter fed only literals."""
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return True
+    if isinstance(value, ast.IfExp):
+        return all(_literal_sentence(arm, function, module_values) for arm in (value.body, value.orelse))
+    if isinstance(value, ast.Name) and value.id in {arg.arg for arg in function.args.args}:
+        fed = _parametrized_values(function, module_values, value.id)
+        return bool(fed) and all(_literal_sentence(item, function, module_values) for item in fed)
+    return False
+
+
+def sentence_problems(path, tree: ast.AST) -> list[str]:
+    """G4: ``sentence=`` names the expected text itself, never the check's own output."""
+    module_values = {target.id: node.value for node in getattr(tree, "body", [])
+                     if isinstance(node, ast.Assign) for target in node.targets if isinstance(target, ast.Name)}
+    problems = []
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for call in ast.walk(function):
+            if isinstance(call, ast.Call) and getattr(call.func, "id", getattr(call.func, "attr", None)) == "assert_reasons":
+                sentence = next((keyword.value for keyword in call.keywords if keyword.arg == "sentence"), None)
+                if not _literal_sentence(sentence, function, module_values):
+                    problems.append(f"{path.name}:{call.lineno}: sentence= is not a string literal")
+    return problems
+
+
+def test_every_asserted_sentence_is_a_literal():
+    problems = []
+    for path in sorted(TESTS.rglob("test_*.py")):
+        problems += sentence_problems(path, ast.parse(path.read_text(encoding="utf-8")))
+    assert problems == []
+
+
+@pytest.mark.parametrize(("source", "ok"), [
+    ("def test_a(check):\n    assert_reasons(check, 'x', sentence='Words.')\n", True),
+    ("def test_a(check, y):\n    assert_reasons(check, 'x', sentence='A.' if y else 'B.')\n", True),
+    ("@pytest.mark.parametrize('s', ['A.', 'B.'])\ndef test_a(check, s):\n    assert_reasons(check, 'x', sentence=s)\n", True),
+    ("def test_a(check):\n    assert_reasons(check, 'x', sentence=check.summary)\n", False),
+    ("def test_a(check, n):\n    assert_reasons(check, 'x', sentence=f'{n} left.')\n", False),
+    ("def test_a(check, s):\n    assert_reasons(check, 'x', sentence=s)\n", False),
+])
+def test_sentence_gate_takes_only_literals(source, ok):
+    from pathlib import Path
+    assert (sentence_problems(Path("t.py"), ast.parse(source)) == []) is ok
+
+
 def asserted_codes(tree: ast.AST) -> set[str]:
     """Codes given to ``assert_reasons`` as its code argument, literally or through ``parametrize``."""
     codes = set()
@@ -598,7 +814,7 @@ def test_user_stop_overlay_leads_with_its_code():
     run, check = _stopped_serving(states.STOP_CANCELLED_BY_USER)
     planned = request_plan(run.config)["planned_total"]
     assert check.status == "inconclusive" and check.metrics["reason_code"] == "unfinished"
-    assert_reasons(check, "run_stopped_by_user", sentence=f"Stopped by you after 0 of {planned} planned requests.",
+    assert_reasons(check, "run_stopped_by_user", sentence="Stopped by you after 0 of",
                    sent=0, planned=planned)
 
 
@@ -821,7 +1037,8 @@ def test_ci_outputs_of_a_blocked_run_name_the_guard(blocker, code, expected, tmp
     assert [check.id for check in report.checks] == ["access", "serving"]
     for check in report.checks:
         assert check.status == "blocked"
-        assert_reasons(check, code, sentence=reason, blocker=expected)
+        assert reason in check.summary
+        assert_reasons(check, code, sentence=" blocking reason", blocker=expected)
 
 
 def test_blocked_report_fills_missing_selected_checks_with_their_code():
