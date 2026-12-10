@@ -561,16 +561,16 @@ def group_fixture(c, records, arrival=False):
     return p, g
 
 
-@pytest.mark.parametrize("budget_status,budget_error", [
-    ("completed", "reasoning exhausted the output budget before an answer"),
-    ("failed", "response contained no useful answer output"),
+@pytest.mark.parametrize("budget_status,budget_error,budget_code", [
+    ("completed", "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"),
+    ("failed", "response contained no useful answer output", "no_answer_output"),
 ])
-def test_outcome_denominator_excludes_budget_and_client_stops(budget_status, budget_error):
+def test_outcome_denominator_excludes_budget_and_client_stops(budget_status, budget_error, budget_code):
     c = config()
     exhausted = record().model_copy(update={
         "id": "budget", "valid": False, "score": None, "finish_reason": "length",
         "reasoning": "still thinking", "output": "",
-        "status": budget_status, "error": budget_error,
+        "status": budget_status, "error": budget_error, "error_code": budget_code,
     })
     invalid = record().model_copy(update={"id": "invalid", "valid": False, "score": None})
     intentional = record().model_copy(update={"id": "intentional", "status": "timeout", "intentional": True})

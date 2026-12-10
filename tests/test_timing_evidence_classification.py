@@ -32,7 +32,7 @@ def assess(check_id, records, **limits):
 def test_answer_budget_exhaustion_remains_inconclusive_with_enough_completed_answers(check_id):
     records = [answer(str(index), check_id) for index in range(2)]
     records.append(answer("no-answer", check_id, valid=False, output="", output_chars=0,
-        answer_chars=0, reasoning="reasoning only", finish_reason="length", error=REASONING_BUDGET_ERROR))
+        answer_chars=0, reasoning="reasoning only", finish_reason="length", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted"))
 
     result = assess(check_id, records, first_output_ms=100, latency_ms=100)
 

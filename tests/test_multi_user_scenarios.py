@@ -40,7 +40,7 @@ def test_preparation_failure_is_reported_once_per_user_without_dispatch(
                 raise ValueError("secret-sk-123")
             return RequestRecord(id=str(len(calls)), target=self.target.name, fixture_id=spec.fixture_id,
                 scenario=spec.scenario, check_ids=spec.check_ids, started_at=runner._now(),
-                status="failed", error="request failed (ValueError)")
+                status="failed", error="request failed (ValueError)", error_code="request_failed", exception_class="ValueError")
 
     async def scenario():
         cfg = settings(levels=[2], duration_seconds=.3, profile=PROFILE,
@@ -60,6 +60,7 @@ def test_preparation_failure_is_reported_once_per_user_without_dispatch(
             assert item.status == "failed" and not item.valid
             assert item.outcome == "not_dispatched"
             assert item.error == "request could not be prepared (ValueError)"
+            assert (item.error_code, item.exception_class) == ("not_prepared", "ValueError")
             assert item.dispatch_ms is item.timing_start_ms is item.request_body_sent_ms is None
             assert item.input_tokens is item.output_tokens is None
             assert item.check_ids == ["multi_user"]

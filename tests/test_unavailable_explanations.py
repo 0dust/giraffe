@@ -568,7 +568,9 @@ def test_total_usage_names_every_missing_field(key):
 
 def test_failed_reply_summary_reuses_safe_connection_class():
     value = report([record(str(i), valid=False, status='failed',
-                           error='ConnectError: https://user:secret@example.test' if i < 2 else 'private response body')
+                           error='ConnectError: https://user:secret@example.test' if i < 2 else 'private response body',
+                           error_code='request_failed' if i < 2 else None,
+                           exception_class='ConnectError' if i < 2 else None)
                     for i in range(3)])
     row = summary(value)['metrics']['response_latency']
     assert row['cause'] == 'data_missing'

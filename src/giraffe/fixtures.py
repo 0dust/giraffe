@@ -20,6 +20,7 @@ from jsonschema import SchemaError, ValidationError
 from pydantic import ValidationError as ModelValidationError
 from referencing.exceptions import Unresolvable
 
+from giraffe import reason_codes as rc
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec, RunConfig,
                            ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
                            validated_json_schema)
@@ -491,17 +492,16 @@ def _parsed_tool_arguments(arguments: Any, schema: dict) -> dict:
 
 
 def reasoning_budget(record: RequestRecord) -> bool:
-    from giraffe.client import NO_ANSWER_ERROR, REASONING_BUDGET_ERROR
     if record.valid or record.finish_reason != "length":
         return False
     answer, stripped, _ = final_answer(record.output)
     if answer.strip():
         return False
-    if record.status == "completed" and record.error == REASONING_BUDGET_ERROR:
+    if record.status == "completed" and record.error_code == rc.REASONING_BUDGET_EXHAUSTED:
         # The client writes this diagnostic only after observing reasoning, so it
         # is itself the evidence; retention may since have cleared the reasoning.
         return True
-    return (record.status == "failed" and record.error == NO_ANSWER_ERROR
+    return (record.status == "failed" and record.error_code == rc.NO_ANSWER_OUTPUT
         and (bool(record.reasoning.strip()) or stripped or record.reasoning_stripped or (record.reasoning_tokens or 0) > 0))
 
 

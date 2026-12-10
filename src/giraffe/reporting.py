@@ -3023,9 +3023,7 @@ def connection_summary(records: list[RequestRecord], url: str) -> str | None:
                "ConnectionRefusedError", "ProxyError", "UnsupportedProtocol")
     errors = []
     for record in attempted:
-        error = next((name for name in classes if name in (record.error or "")), None)
-        if error is None and "connection refused" in (record.error or "").lower():
-            error = "ConnectionRefusedError"
+        error = next((name for name in classes if name in (record.exception_class or "")), None)
         if record.http_status is not None or record.status != "failed" or error is None:
             return None
         errors.append(error)
