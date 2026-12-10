@@ -1021,24 +1021,43 @@ values can describe an earlier scheduler interval even when a scrape succeeds.
 Zero or absent gauges do not prove speculation is disabled, and a positive gauge
 does not establish activity during this run, request attribution or speedup.
 
-Published DCGM memory, utilization, temperature, throttle and device-error families
-remain available alongside serving series. GPU checks identify each device by
-`UUID` or `uuid` when available; otherwise they use the `gpu` index together with
-any exporter `Hostname` and `instance` labels. Every identified device must have
-every required family. A recent scrape alone has unknown source freshness: evidence requires values changing across at
+GPU checks read dcgm-exporter 4.9.0 or newer default series: `DCGM_FI_DEV_FB_USED_BYTES`
+(memory, bytes), `DCGM_FI_DEV_GPU_UTIL_RATIO` (utilization, 0 to 1 ratio),
+`DCGM_FI_DEV_GPU_TEMP_CELSIUS` (temperature, celsius) and `DCGM_FI_DEV_XID_ERROR`
+(last XID code). Values are kept as the exporter reports them. Older exporters, or
+custom CSVs that still list the pre-4.9 names, give no GPU samples and the check is
+inconclusive. These families remain available alongside serving series. GPU checks
+identify each device by `UUID` or `uuid` when available; otherwise they use the
+`gpu` index together with any exporter `hostname` and `instance` labels. Every
+identified device must have memory, utilization, temperature and XID series. The
+exporter emits no sample timestamps, so freshness needs values changing across at
 least two scrapes for that device, or explicit source timestamps within
-`metrics_max_age_seconds`. Missing families, missing both UUID and GPU-index labels,
-or unknown freshness are inconclusive. `gpu_min_observation_seconds` is an optional run setting
+`metrics_max_age_seconds`; an idle GPU with constant values stays inconclusive.
+Missing families, missing both UUID and GPU-index labels, or unknown freshness are
+inconclusive. `gpu_min_observation_seconds` is an optional run setting
 (default 30, minimum 0), independent of `metrics_interval_seconds`. Match it to your
 exporter's refresh period, for example `gpu_min_observation_seconds: 1` for a
 one-second exporter. GPU runs wait only for the remaining time between their first
 GPU sample and the final `end` scrape, bounded by the run deadline; a shorter window
 is inconclusive. No extra GPU `after` scrape is added: start, periodic and end
 scrapes all share `metrics_max_samples`, with a slot reserved for `end`. Constant pre-existing XID values are historical warnings;
-a new nonzero XID during observation fails. Hardware slowdown (0x8), software
-thermal (0x20), hardware thermal (0x40) and hardware power brake (0x80) fail only
-when observed in at least two snapshots. Idle, application clocks, software power
-cap (0x4) and sync boost are informational. If `targets[].deployment.hardware.gpu_count`
+a new nonzero XID during observation fails.
+
+Clock events are optional. To check them, uncomment `DCGM_EXP_CLOCK_EVENTS_COUNT` in
+the exporter's counters CSV. Each value counts DCGM samples with that `clock_event`
+in the trailing `window_size_in_ms` window (default 5 minutes), so it can include
+samples from before the run. Giraffe counts only evidence from inside the
+observation, per device and `clock_event`: rises between scrapes with the same
+window, and counts read at least one window after the device's first GPU scrape.
+Two or more such samples of `hw_slowdown`, `sw_thermal`, `hw_thermal` or
+`hw_power_brake` fail; one warns. A positive count at the first scrape, or after a
+window change, cannot be attributed and is inconclusive, even if it later drops to
+zero. Inside the observation means from about one exporter collect interval before
+the first GPU scrape. On runs longer than the window, two single samples about one
+window apart can read as one. Other `clock_event` values are informational. Without
+the series, or when clock-event scrapes miss a device or are further apart than the
+window, the check can still pass and says slowdown is unknown
+(`clock_events_covered: false`). If `targets[].deployment.hardware.gpu_count`
 declares more devices than observed, coverage is inconclusive.
 `limits.gpu_max_temperature_c` optionally fails a device above the limit in at
 least two snapshots (not twice within one snapshot); stale/invalid samples do not
