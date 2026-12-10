@@ -534,7 +534,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "credential_env_missing", "http_client_error", "local_os_error", "tokenizer_unavailable"]}]
     assert snapshot["blocked_before_start"][3] == {"blocker": ["open_file_limit", "preflight_failed",
                                                               "tokenizer_unavailable"]}
-    assert snapshot["run_stopped"] == [["blocked", "inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
+    assert snapshot["run_stopped"] == [["inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
         "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
         "request_budget", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
@@ -863,15 +863,19 @@ def pre_start_block_problems(source: str) -> list[str]:
     if "_blocked_before_start" not in functions or "_main" not in functions:
         return ["cli.py: _blocked_before_start or _main not found"]
     owner = {id(node) for node in ast.walk(functions["_blocked_before_start"])}
+
+    def blocked_code(node):  # states.EXIT_CODE_BLOCKED by name, or the expression is its integer value as a literal
+        return "EXIT_CODE_BLOCKED" in ast.unparse(node) or (
+            type(node) is ast.Constant and type(node.value) is int and node.value == states.EXIT_CODE_BLOCKED)
     problems = []
     for node in ast.walk(tree):
         if id(node) in owner:
             continue
-        if isinstance(node, ast.Return) and node.value is not None and "EXIT_CODE_BLOCKED" in ast.unparse(node.value):
+        if isinstance(node, ast.Return) and node.value is not None and blocked_code(node.value):
             problems.append(f"cli.py:{node.lineno}: returns EXIT_CODE_BLOCKED outside _blocked_before_start")
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "emit" and (
                 node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "blocked"
-                or any("EXIT_CODE_BLOCKED" in ast.unparse(arg) for arg in node.args)):
+                or any(blocked_code(arg) for arg in node.args)):
             problems.append(f"cli.py:{node.lineno}: emits a blocked outcome outside _blocked_before_start")
         if _rc_call(node, "reason") and node.args and ast.unparse(node.args[0]) == "'blocked_before_start'":
             problems.append(f"cli.py:{node.lineno}: builds blocked_before_start outside _blocked_before_start")
@@ -903,6 +907,12 @@ def test_every_pre_start_block_goes_through_one_function():
     ("        except TokenizerUnavailable as error:\n",
      "        except TokenizerUnavailable as error:\n            return states.EXIT_CODE_BLOCKED\n",
      "returns EXIT_CODE_BLOCKED outside"),
+    ("        except TokenizerUnavailable as error:\n",
+     "        except TokenizerUnavailable as error:\n            return 3\n",
+     "returns EXIT_CODE_BLOCKED outside"),
+    ("            if guard[\"errors\"]:\n",
+     "            if guard[\"errors\"]:\n                emit(\"error\", 3, message='x')\n",
+     "emits a blocked outcome outside"),
     ("\"tokenizer_unavailable\", str(error))", "\"open_file_limit\", str(error))", "not one call per BLOCKERS value"),
 ])
 def test_pre_start_block_gate_fails_when_a_site_drifts(old, new, problem):
@@ -910,6 +920,60 @@ def test_pre_start_block_gate_fails_when_a_site_drifts(old, new, problem):
     assert source.count(old) == 1
     problems = pre_start_block_problems(source.replace(old, new))
     assert len(problems) == 1 and problem in problems[0], problems
+
+
+def stop_kind_code_problems(source: str) -> list[str]:
+    """The stop overlays in ``runner._checks`` and ``_Run.stop_cause_reason`` give each stop kind one code.
+
+    Each ``stop_kind == states.STOP_KIND_*`` branch of ``_checks`` that writes its own ``rc.reason`` code must
+    write the code ``stop_cause_reason`` returns for that kind on a run with only that kind latched.
+    """
+    from giraffe import runner
+    from tests.test_runner import config
+    tree = ast.parse(source)
+    [checks] = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_checks"]
+    written = {}
+    for branch in ast.walk(checks):
+        if not isinstance(branch, ast.If):
+            continue
+        kinds = [compare.comparators[0].attr for compare in ast.walk(branch.test)
+                 if isinstance(compare, ast.Compare) and ast.unparse(compare.left) == "stop_kind"
+                 and isinstance(compare.ops[0], ast.Eq) and ast.unparse(compare.comparators[0]).startswith(
+                     "states.STOP_KIND_")]
+        for kind in kinds:
+            for node in branch.body:
+                if (isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "check.reasons"
+                        and _rc_call(node.value, "lead")):
+                    codes = {ast.literal_eval(call.args[0]) for call in ast.walk(node.value.args[0])
+                             if _rc_call(call, "reason")}
+                    if codes:
+                        written.setdefault(getattr(states, kind), set()).update(codes)
+    # The overlays that carry their own params; reading none of them would make this gate vacuous.
+    missing = {states.STOP_KIND_USER, states.STOP_KIND_REQUEST_BUDGET, states.STOP_KIND_DURATION} - set(written)
+    problems = [f"runner._checks: no overlay code read for stop kind {kind}" for kind in sorted(missing)]
+    for kind, codes in sorted(written.items()):
+        run = runner._Run(config(), None, None)
+        run._latch_stop(kind)
+        assert run.stop_cause.kind == kind
+        mapped = run.stop_cause_reason("service")
+        if codes != {getattr(mapped, "code", None)}:
+            problems.append(f"stop kind {kind}: _checks writes {sorted(codes)}, stop_cause_reason gives "
+                            f"{getattr(mapped, 'code', None)}")
+    return problems
+
+
+def test_checks_stop_overlays_and_stop_cause_reason_agree_on_each_kinds_code():
+    source = (SRC / "runner.py").read_text(encoding="utf-8")
+    assert stop_kind_code_problems(source) == []
+
+
+def test_stop_kind_code_gate_fails_when_an_overlay_drifts():
+    source = (SRC / "runner.py").read_text(encoding="utf-8")
+    old = 'check.reasons = rc.lead(rc.reason("budget_limited", minimum=check.remediation["minimum"]), check.reasons)'
+    assert source.count(old) == 1
+    problems = stop_kind_code_problems(source.replace(old, old.replace('"budget_limited"', '"time_limited"')))
+    assert problems == ["stop kind request_budget: _checks writes ['time_limited'], "
+                        "stop_cause_reason gives budget_limited"], problems
 
 
 def test_blocked_report_fills_missing_selected_checks_with_their_code():

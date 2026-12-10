@@ -88,19 +88,21 @@ async def test_target_setup_error_does_not_replace_existing_failure_or_specific_
         ("fail", "Observed invalid responses"), ("blocked", "Specific check setup unavailable")]
 
 
-def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None):
-    """A passed serving check interrupted by the memory limit or an endpoint abort, through run_suite.
+def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None, targets=("service",)):
+    """A passed serving check per target interrupted by the memory limit or an endpoint abort, through run_suite.
 
-    ``stop_first(run, target)`` latches another stop before the memory sample reports 3 MiB over a 1 MiB limit.
+    ``stop_first(run, target)`` latches another stop before the memory sample reports 3 MiB over a 1 MiB limit,
+    which interrupts every target's check.
     """
     from giraffe import resources, states
+    from giraffe.models import Target
     from tests.virtual_clock import run_virtual
 
     async def target(run, target, fixtures):
         if cause == "memory":
             if stop_first is not None:
                 await stop_first(run, target)
-            run.memory_sample(run.rss_at_start_bytes + 3 * 1024**2, {(target.name, "serving")})
+            run.memory_sample(run.rss_at_start_bytes + 3 * 1024**2, {(name, "serving") for name in targets})
         else:
             health = run.endpoint_health[target.name]
             health.update(consecutive_failures=3, first_attempt_seconds=0)
@@ -115,6 +117,7 @@ def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None
     monkeypatch.setattr(runner, "_target", target)
     monkeypatch.setattr(runner, "_checks", checks)
     report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[Target(name=name, model="local", url="http://localhost:1234") for name in targets],
         checks=["serving"], max_memory_mb=1 if cause == "memory" else 0,
         unresponsive_after_failures=3, unresponsive_for_seconds=1)))
     return report, states.EXIT_CODES[report.overall]
@@ -242,6 +245,28 @@ def test_memory_interrupted_check_reason_names_the_stop_its_sentence_states(monk
     # The memory limit was exceeded either way: it follows another stop's reason as context.
     assert [(item.code, item.params) for item in check.reasons[1:]] == (
         [] if latched == "memory" else [("memory_limit_reached", MEMORY)])
+
+
+def test_memory_interrupted_checks_lead_with_their_own_targets_unresponsive_reason(monkeypatch):
+    """Both endpoints went silent, each with its own params, before the memory limit: each check leads with its own."""
+    from tests.reasons import assert_reasons
+    silence = {"a": (3, -10), "b": (5, -20)}
+
+    async def both_unresponsive(run, target):
+        for name, (failures, since) in silence.items():
+            run.endpoint_health[name].update(consecutive_failures=failures, first_attempt_seconds=since)
+    report, _ = _interrupted_pass(monkeypatch, "memory", stop_first=both_unresponsive, targets=tuple(silence))
+    assert report.observations["stop_cause"]["kind"] == "endpoints_unresponsive"
+    leads = {}
+    for check in report.checks:
+        failures, _ = silence[check.target]
+        assert_reasons(check, "endpoint_unresponsive", sentence=f"Endpoint {check.target} unresponsive",
+                       consecutive_failures=failures)
+        assert [item.code for item in check.reasons] == ["endpoint_unresponsive", "memory_limit_reached"]
+        assert check.reasons[1].params == MEMORY
+        leads[check.target] = check.reasons[0].params
+    assert sorted(leads) == ["a", "b"]
+    assert leads["b"]["silence_seconds"] - leads["a"]["silence_seconds"] == pytest.approx(10)
 
 
 def test_first_output_verdict_uses_unrounded_p95():

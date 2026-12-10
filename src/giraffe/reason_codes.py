@@ -156,7 +156,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "endpoint_unresponsive": ReasonSpec(frozenset({INCONCLUSIVE}),
                                         required={"silence_seconds": "float", "consecutive_failures": "int"}),
     # A latched stop with no code of its own (runner._Run.stop_cause_reason: cancelled, rate_limit).
-    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"stop_kind": "str"},
+    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stop_kind": "str"},
                               values={"stop_kind": STOP_KIND_VALUES}),
     # Journal recovery (evidence._recovered_report).
     "giraffe_stopped_before_finish": ReasonSpec(frozenset({INCONCLUSIVE}), required={"requests_recorded": "int"}),
