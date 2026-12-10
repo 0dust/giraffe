@@ -1,6 +1,8 @@
 """Verdict reasons of the workload checks (``workloads.results``) through the production ladder."""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from giraffe import runner, timing
@@ -144,3 +146,190 @@ def test_workload_coverage_unfinished():
     check = prefix(prefix_records(REUSED, MISSED), run_setup=lambda run: run.unfinished["service"].add("prefix"))
     assert_reasons(check, "unfinished", sentence="Requested workload coverage unfinished within shared budgets.",
                    no_records=False)
+
+
+# --- sessions and consistency: the workload runs against a scripted client ----------------------
+
+TARGET = {"name": "local", "url": "http://unused.test/v1", "model": "test"}
+
+
+class Client:
+    """Answers each request correctly (with overlapping streamed output) unless ``change`` says otherwise."""
+
+    def __init__(self, change=None, *, delay=0):
+        self.count, self.change, self.delay = 0, change or (lambda count, spec: {}), delay
+
+    async def execute(self, spec, first_output_event=None):
+        import hashlib
+        import re
+        self.count += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        named = re.search(r"Session_\d+_\w+", "\n".join(str(message["content"]) for message in spec.messages))
+        fields = dict(id=f"r{self.count}", target="local", fixture_id=spec.fixture_id, scenario=spec.scenario,
+                      check_ids=spec.check_ids, started_at="now", status="completed", valid=True,
+                      output=named[0] if named else str(spec.expected or "K7P4"), requested_max_tokens=spec.max_tokens,
+                      finish_reason="stop", completion_tokens=1, output_tokens=1, input_tokens=1, stream=True,
+                      first_output_ms=10, last_output_ms=20, stream_end_ms=20, elapsed_ms=20, answer_chunks=2)
+        fields.update(self.change(self.count, spec))
+        # As LLMClient does for a valid completed answer.
+        fields["answer_hash"] = hashlib.sha256(fields["output"].encode()).hexdigest()
+        return RequestRecord(**fields)
+
+
+def executed(monkeypatch, check_id, change=None, *, delay=0, sessions=None, consistency=None, **values):
+    """The check ``_checks`` returns after the workload itself ran against ``Client(change)`` (virtual clock)."""
+    from giraffe import workloads
+    from giraffe.fixtures import builtin_fixtures
+    from giraffe.models import RunConfig
+    from tests.virtual_clock import run_virtual
+
+    configured = RunConfig.model_validate({
+        "targets": [TARGET], "checks": [check_id], "samples": 2, "max_output_tokens": 32,
+        "request_timeout_seconds": 1, "context_limit": 8192, "limits": {"min_samples": 2},
+        "sessions": {"sessions": 3, "concurrency": 3, "modes": ["fixed"], "delay_seconds": 0,
+                     "turns": ["Remember the name.", "Repeat the name."], **(sessions or {})},
+        "consistency": {"levels": [1], "repetitions": 2, "shapes": ["short"], **(consistency or {})}, **values})
+
+    async def body():
+        run = runner._Run(configured, None, None)
+        target, client = configured.targets[0], Client(change, delay=delay)
+        if check_id == "sessions":
+            await workloads.sessions(run, target, client)
+        else:
+            await workloads.consistency(run, target, client, builtin_fixtures(configured))
+        return run, next(check for check in runner._checks(run, target) if check.id == check_id)
+    return run_virtual(monkeypatch, body())
+
+
+def third_session_second_turn(**fields):
+    return lambda count, spec: fields if (spec.workload.get("turn_id") == 1
+                                          and spec.workload["session_id"].endswith(":2")) else {}
+
+
+@pytest.mark.parametrize(("change", "values", "stop"), [
+    (third_session_second_turn(valid=False, finish_reason="length", output="",
+                               error_code="reasoning_budget_exhausted"), {}, "reasoning_budget_exhausted"),
+    (third_session_second_turn(finish_reason="length"), {}, "turn_failed"),
+    (third_session_second_turn(input_tokens=9000), {}, "context_budget_reached"),
+    (None, {"max_requests": 5}, "run_limit"),
+])
+def test_sessions_stopped_early_names_each_stop(change, values, stop, monkeypatch):
+    run, check = executed(monkeypatch, "sessions", change, **values)
+    assert run.session_stop_codes == {"local:fixed:2": stop}
+    assert_reasons(check, "sessions_stopped_early",
+                   sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
+                   session_stops=[stop], sessions_stopped=1)
+
+
+def test_sessions_with_too_few_completed_conversations_per_mode(monkeypatch):
+    # Every conversation stops at its second turn: the per-mode count rewrites the stop sentence.
+    run, check = executed(monkeypatch, "sessions", context_limit=230)
+    assert set(run.session_stop_codes.values()) == {"history_over_context"}
+    assert_reasons(check, "too_few_samples", sentence="Insufficient completed independent sessions per mode.",
+                   mode="fixed", completed=0, required=2)
+    _, check = executed(monkeypatch, "sessions", lambda count, spec: {"finish_reason": "length"} if (
+        spec.workload["mode"] == "live" and spec.workload["turn_id"] == 1) else {}, sessions={"modes": ["fixed", "live"]})
+    assert_reasons(check, "too_few_samples", sentence="Insufficient completed independent sessions per mode.",
+                   mode="live", completed=0, required=2)
+
+
+def test_sessions_not_observed_concurrently(monkeypatch):
+    _, check = executed(monkeypatch, "sessions", sessions={"concurrency": 1})
+    assert_reasons(check, "session_concurrency_below_two",
+                   sentence="Conversations were not observed concurrently: session concurrency is below two.",
+                   concurrency=1)
+    _, check = executed(monkeypatch, "sessions", lambda count, spec: {"stream": False})
+    assert_reasons(check, "missing_concurrent_answers",
+                   sentence="Conversations were not observed concurrently: no session turn's output overlapped",
+                   stream=False, configured_concurrency=3, evidenced_overlap=0)
+    _, check = executed(monkeypatch, "sessions", lambda count, spec: {
+        "first_output_ms": 100 * count, "last_output_ms": 100 * count + 10, "stream_end_ms": 100 * count + 10,
+        "elapsed_ms": 100 * count + 10})
+    assert_reasons(check, "missing_concurrent_answers",
+                   sentence="client overlap alone does not show server concurrency.",
+                   stream=True, configured_concurrency=3, evidenced_overlap=1)
+
+
+def test_sessions_task_failure_fails_the_shared_limits(monkeypatch):
+    _, check = executed(monkeypatch, "sessions", third_session_second_turn(output="nope"))
+    assert check.status == "fail"
+    assert_reasons(check, "workload_limits_violated",
+                   sentence="Workload task checks or request errors violated configured limits",
+                   violated=["task_check"], cap_violations=0, failed_tasks=1, error_rate=0.0, max_error_rate=0.0)
+
+
+def odd_answers_vary(count, spec):
+    return {"output": "A different answer."} if count % 2 else {}
+
+
+def test_consistency_within_a_level(monkeypatch):
+    _, check = executed(monkeypatch, "consistency", odd_answers_vary, consistency={"strict": True})
+    assert_reasons(check, "strict_consistency_violated",
+                   sentence="Configured strict consistency violated; correctness is reported independently.",
+                   scope="within_level", distinct_answers=2, level=1, agreement_rate=0.5,
+                   scenario="consistency_c1_short_p2")
+    _, check = executed(monkeypatch, "consistency", odd_answers_vary)
+    assert_reasons(check, "answer_variation_not_enforced", sentence="Answer variation observed; enable strict to enforce.",
+                   scope="within_level", distinct_answers=2, level=1, agreement_rate=0.5)
+
+
+def level_two(**fields):
+    return lambda count, spec: fields if spec.workload.get("level") == 2 else {}
+
+
+def test_consistency_across_levels(monkeypatch):
+    _, check = executed(monkeypatch, "consistency", level_two(output="other"), consistency={"levels": [1, 2], "strict": True})
+    assert_reasons(check, "strict_consistency_violated",
+                   sentence="Strict cross-level answer consistency violated against level-1 modal answer.",
+                   scope="cross_level", level=2, agreement_rate=0.0, scenario="consistency_c2_short_p2")
+    # Level-2 answers that overlap on the server qualify, so only the variation is left.
+    _, check = executed(monkeypatch, "consistency", level_two(output="other"), delay=.02, consistency={"levels": [1, 2]})
+    assert_reasons(check, "answer_variation_not_enforced",
+                   sentence="Cross-level answer variation observed; enable strict to enforce.",
+                   scope="cross_level", level=2, agreement_rate=0.0)
+    _, check = executed(monkeypatch, "consistency", level_two(output=""), consistency={"levels": [1, 2]})
+    assert_reasons(check, "cross_level_comparison_unavailable", sentence="Missing comparable level-1 answer baseline.",
+                   level=2, scenario="consistency_c2_short_p2", baseline_found=True)
+
+
+def test_consistency_repetition_coverage(monkeypatch):
+    # Level-2 answers with no server-evidenced overlap do not qualify.
+    _, check = executed(monkeypatch, "consistency", consistency={"levels": [1, 2]})
+    assert_reasons(check, "repetition_coverage_insufficient",
+                   sentence="Repetition/load coverage lacks sufficient samples or server-evidenced overlap",
+                   issued=2, expected=2, answers=2, qualified=0, required=2)
+
+
+# --- consistency token probabilities ------------------------------------------------------------
+
+def logprobs(*, diverge=False, drift=False, missing=False):
+    """Answers that carry token probabilities; every second one diverges, drifts or carries none."""
+    import re
+    from giraffe.logprobs import collect_logprobs
+
+    def change(count, spec):
+        output = str(spec.expected)
+        if diverge and count % 2:
+            output = "Diverged" + output[output.index(" "):]
+        tokens = [{"token": text, "bytes": list(text.encode()), "logprob": -.5 if drift and count % 2 else -.05,
+                   "top_logprobs": []} for text in re.findall(r"\S+\s*", output)]
+        raw = None if missing and count % 2 else {"content": tokens}
+        return {"output": output, "logprob_evidence": collect_logprobs(raw, output, 0)}
+    return change
+
+
+@pytest.mark.parametrize(("change", "options", "code", "params"), [
+    (logprobs(diverge=True), {"strict": True}, "logprob_consistency_failed", {"fail_causes": ["token_divergence"]}),
+    (logprobs(drift=True), {"strict": True}, "logprob_consistency_failed",
+     {"fail_causes": ["delta_exceeds_tolerance"]}),
+    (logprobs(missing=True), {"strict": True, "support": "required"}, "logprob_consistency_failed",
+     {"fail_causes": ["logprobs_missing"]}),
+    (logprobs(drift=True), {"strict": False}, "logprob_comparison_incomplete", {}),
+])
+def test_logprob_consistency_outcomes(change, options, code, params, monkeypatch):
+    _, check = executed(monkeypatch, "consistency", change, consistency={
+        "logprobs": {"tolerance": .01, "top_logprobs": 0, "priming_rounds": 0, **options}})
+    assert check.status == ("fail" if code == "logprob_consistency_failed" else "inconclusive")
+    assert_reasons(check, code, sentence="Token probability consistency or capability expectation is not satisfied",
+                   **params)

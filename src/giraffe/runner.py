@@ -451,6 +451,8 @@ class _Run:
         # Verdict reasons the ladder copies: a blocked restart, a backend cancellation result.
         self.restart_reasons = {}
         self.backend_cancellation_reasons = {}
+        # The closed stop code of each stopped conversation, by session id (workloads.sessions_stopped_early).
+        self.session_stop_codes = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks

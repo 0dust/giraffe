@@ -770,6 +770,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
         # PR 4: workloads (prefix, shared tail).
         "cache_reporting_not_discriminative", "cache_evidence_missing", "prefix_below_cache_block",
         "prefix_reuse_not_observed", "insufficient_cache_reuse", "context_length_rejected", "workload_limits_violated",
+        # PR 4: sessions, consistency.
+        "sessions_stopped_early", "session_concurrency_below_two", "strict_consistency_violated",
+        "answer_variation_not_enforced", "repetition_coverage_insufficient", "cross_level_comparison_unavailable",
+        "logprob_consistency_failed", "logprob_comparison_incomplete",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
