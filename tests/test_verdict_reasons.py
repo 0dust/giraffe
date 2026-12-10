@@ -342,7 +342,7 @@ def test_pairing_gate_scopes_a_function_to_its_overlay_loops_and_checks_listed_s
 
 def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
     source = (SRC / "runner.py").read_text(encoding="utf-8")
-    line = "            check.reasons = rc.lead(run.memory_limit_reason, check.reasons)\n"
+    line = "            check.reasons = rc.lead(run.stop_cause_reason(check.target), context)\n"
     assert line in source
     problems = pairing_problems("runner.py", source.replace(line, ""), VERDICT_FUNCTIONS)
     assert len(problems) == 1 and "_run_suite writes status \"'inconclusive'\" without reasons" in problems[0]
@@ -527,13 +527,17 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "baseline_partially_comparable", "baseline_regression", "blocked_before_start", "budget_limited",
         "client_setup_failed", "endpoint_unavailable", "endpoint_unresponsive", "error_threshold_reached",
         "giraffe_stopped_before_finish", "internal_error", "memory_limit_reached", "not_dispatched",
-        "run_blocked_before_check", "run_stopped_by_user", "time_limited", "unmapped_cause",
+        "run_blocked_before_check", "run_stopped", "run_stopped_by_user", "time_limited", "unmapped_cause",
     ]
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
         "credential_env_missing", "http_client_error", "local_os_error", "tokenizer_unavailable"]}]
     assert snapshot["blocked_before_start"][3] == {"blocker": ["open_file_limit", "preflight_failed",
                                                               "tokenizer_unavailable"]}
+    assert snapshot["run_stopped"] == [["blocked", "inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
+        "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
+        "request_budget", "user"]}]
+    assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
     assert snapshot["baseline_nothing_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"]}
     assert rc.VERDICT_REASON_MAPS == {}

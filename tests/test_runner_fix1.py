@@ -1,5 +1,6 @@
 """FIX1 lifecycle boundaries: preserve terminal evidence and cancellation semantics."""
 import asyncio
+import functools
 import socket
 
 import pytest
@@ -87,13 +88,18 @@ async def test_target_setup_error_does_not_replace_existing_failure_or_specific_
         ("fail", "Observed invalid responses"), ("blocked", "Specific check setup unavailable")]
 
 
-def _interrupted_pass(monkeypatch, cause, *, record_reason=True):
-    """A passed serving check interrupted by the memory limit or an endpoint abort, through run_suite."""
+def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None):
+    """A passed serving check interrupted by the memory limit or an endpoint abort, through run_suite.
+
+    ``stop_first(run, target)`` latches another stop before the memory sample reports 3 MiB over a 1 MiB limit.
+    """
     from giraffe import resources, states
     from tests.virtual_clock import run_virtual
 
     async def target(run, target, fixtures):
         if cause == "memory":
+            if stop_first is not None:
+                await stop_first(run, target)
             run.memory_sample(run.rss_at_start_bytes + 3 * 1024**2, {(target.name, "serving")})
         else:
             health = run.endpoint_health[target.name]
@@ -163,6 +169,79 @@ def test_override_without_a_recorded_reason_warns_and_keeps_the_verdict(monkeypa
     assert check.reasons == []
     assert [record.message for record in caplog.records if record.name == "giraffe.reason_codes"] == [
         "Overlay reason missing; reasons left unchanged"]
+
+
+def test_memory_interrupted_check_leads_with_the_user_stop_its_sentence_states(monkeypatch):
+    """A user stop latched before the memory sample: the sentence states it, so reasons[0] names it too."""
+    from tests.reasons import assert_reasons
+
+    async def user_stop(run, target):
+        run.stop.set()
+    report, _ = _interrupted_pass(monkeypatch, "memory", stop_first=user_stop)
+    [check] = report.checks
+    assert report.abort_reason == "cancelled by user"
+    assert (check.status, check.summary) == ("inconclusive", "cancelled by user. This check was interrupted.")
+    assert_reasons(check, "run_stopped_by_user", sentence="cancelled by user. This check was interrupted.")
+    assert [(item.code, item.params) for item in check.reasons] == [
+        ("run_stopped_by_user", {}), ("memory_limit_reached", {"growth_mib": 3, "limit_mib": 1})]
+
+
+async def _latch(kind, run, target):
+    run._latch_stop(kind)
+
+
+async def _user(run, target):
+    run.stop.set()
+
+
+async def _errors(run, target):
+    run.errors = run.config.stop_after_errors
+
+
+async def _rate_limited(run, target):
+    run.rate_limit_threshold_reached = True
+
+
+async def _unresponsive(run, target):
+    # Silent for 10 s already: the memory sample's own stop check trips the watchdog before the target is stopped.
+    run.endpoint_health[target.name].update(consecutive_failures=3, first_attempt_seconds=-10)
+
+
+MEMORY = {"growth_mib": 3, "limit_mib": 1}
+# (stop latched before the memory sample, how, the stop kind that stays latched, code and params of its cause).
+STOPS_BEFORE_MEMORY = [
+    ("user", _user, "user", "run_stopped_by_user", {}),
+    ("cancelled", functools.partial(_latch, "cancelled"), "cancelled", "run_stopped", {"stop_kind": "cancelled"}),
+    ("duration", functools.partial(_latch, "duration"), "duration", "time_limited", {}),
+    # A soft budget gives way to the memory limit.
+    ("request_budget", functools.partial(_latch, "request_budget"), "memory", "memory_limit_reached", MEMORY),
+    ("error_threshold", _errors, "error_threshold", "error_threshold_reached", {"max_errors": 20}),
+    ("rate_limit", _rate_limited, "rate_limit", "run_stopped", {"stop_kind": "rate_limit"}),
+    ("endpoints_unresponsive", _unresponsive, "endpoints_unresponsive", "endpoint_unresponsive",
+     {"consecutive_failures": 3}),
+    ("memory", None, "memory", "memory_limit_reached", MEMORY),
+]
+
+
+def test_every_stop_kind_has_a_case():
+    from giraffe import states
+    assert [row[0] for row in STOPS_BEFORE_MEMORY] == list(states.STOP_KINDS)
+
+
+@pytest.mark.parametrize(("stop", "latch", "latched", "code", "params"), STOPS_BEFORE_MEMORY)
+def test_memory_interrupted_check_reason_names_the_stop_its_sentence_states(monkeypatch, stop, latch, latched,
+                                                                           code, params):
+    from tests.reasons import assert_reasons
+    report, _ = _interrupted_pass(monkeypatch, "memory", stop_first=latch)
+    [check] = report.checks
+    cause = report.observations["stop_cause"]
+    assert cause["kind"] == latched and report.manifest["config"]["stop_after_errors"] == 20
+    assert check.summary == cause["text"] + ". This check was interrupted."
+    assert_reasons(check, code, sentence=cause["text"], **params)
+    assert set(check.reasons[0].params) <= set(params) | {"silence_seconds"}
+    # The memory limit was exceeded either way: it follows another stop's reason as context.
+    assert [(item.code, item.params) for item in check.reasons[1:]] == (
+        [] if latched == "memory" else [("memory_limit_reached", MEMORY)])
 
 
 def test_first_output_verdict_uses_unrounded_p95():
