@@ -601,3 +601,66 @@ def test_wrong_answers_after_a_passed_mechanism_name_other_faults_first(monkeypa
     check = suite(monkeypatch, client, "recovery", wrong("sustained.copy.v3"), limits=Limits(latency_ms=100, min_samples=2))
     assert_reasons(check, "timing_limit_exceeded", phase="recovery",
                    sentence="Configured timing limits were exceeded; answers were also wrong")
+
+
+# --- gpu ----------------------------------------------------------------------------------------
+
+def gpu(snapshots, *, window=None, gpu_count=None, **settings):
+    """The runner's GPU check over these DCGM scrapes (tests.test_gpu_reliability.snapshot)."""
+    import asyncio
+    from giraffe.models import RunConfig
+    target = Target(name="test", model="model", url="http://localhost:1234",
+                    deployment={"hardware": {"gpu_count": gpu_count}} if gpu_count else {})
+    configured = RunConfig(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0, **settings)
+    run = runner._Run(configured, None, asyncio.Event())
+    run.observations[target.name]["metrics"] = [runner._gpu_snapshot(snap) for snap in snapshots]
+    if window is not None:
+        run.observations[target.name]["gpu_observation_window"] = window
+    return next(check for check in runner._checks(run, target) if check.id == "gpu")
+
+
+def fresh(devices=None, elapsed=0, age=0):
+    import time
+    from tests.test_gpu_reliability import snapshot
+    return snapshot(devices, timestamp=(time.time() - age) * 1000, elapsed=elapsed)
+
+
+HEALTHY = [100, 30, 45, 0, 0]
+
+
+def test_gpu_failures():
+    check = gpu([fresh({"0": HEALTHY, "1": HEALTHY}), fresh({"0": HEALTHY, "1": HEALTHY}, 1), fresh({"0": HEALTHY}, 2)])
+    assert_reasons(check, "gpu_device_disappeared", sentence="GPU device disappeared during the run")
+    check = gpu([fresh(), fresh({"0": [100, 30, 45, 0, 79]}, 1)])
+    assert_reasons(check, "gpu_device_errors", alerts=["device_errors"],
+                   sentence="GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation")
+    hot = {"0": [100, 30, 95, 0, 0]}
+    check = gpu([fresh(hot), fresh(hot, 1), fresh({"0": [100, 30, 95, 0, 79]}, 2)],
+                limits={"gpu_max_temperature_c": 90})
+    assert_reasons(check, "gpu_device_errors", alerts=["device_errors", "temperature"],
+                   sentence="GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation")
+
+
+def test_gpu_unverified_coverage():
+    from tests.test_gpu_reliability import combined_snapshot, snapshot
+    xid = {"0": [100, 30, 45, 0, 31]}
+    assert_reasons(gpu([fresh(xid, age=600), fresh(xid, 1)]), "gpu_xid_history_unknown",
+                   sentence="Initial XID history is unknown; cannot distinguish a historical XID from a new error")
+    snap, _ = combined_snapshot(engines=1, devices=1, limit=1)
+    assert_reasons(gpu([snap]), "gpu_telemetry_truncated",
+                   sentence="GPU telemetry was truncated; retained devices cannot establish complete coverage")
+    assert_reasons(gpu([fresh()], gpu_count=2), "gpu_coverage_short", observed=1, declared=2,
+                   sentence="GPU telemetry covers 1 devices, fewer than the declared 2")
+    assert_reasons(gpu([fresh(age=600)]), "gpu_samples_stale",
+                   sentence="GPU device samples are stale or missing in the first or last successful scrape")
+    assert_reasons(gpu([snapshot(), snapshot(elapsed=1)]), "gpu_coverage_unverified",
+                   sentence="GPU observations lack per-device coverage or freshness evidence")
+
+
+def test_gpu_observation_window_incomplete():
+    check = gpu([fresh()], window={"complete": False, "end_scrape_fresh": False})
+    assert_reasons(check, "gpu_observation_window_incomplete", end_scrape_fresh=False,
+                   sentence="GPU end scrape did not return fresh device samples; the observation window is incomplete.")
+    check = gpu([fresh()], window={"complete": False})
+    assert_reasons(check, "gpu_observation_window_incomplete",
+                   sentence="GPU observation window shorter than exporter refresh.")

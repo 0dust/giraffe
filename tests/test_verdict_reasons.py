@@ -124,7 +124,8 @@ def test_runtime_gate_requires_reasons_only_for_labelled_checks():
 # ``scope`` limits a function to the statements inside ``for`` loops over that iterable (the
 # post-ladder overlays of ``_checks``; its ladder belongs to the next PR).
 VERDICT_FUNCTIONS = [
-    ("runner.py", "_checks", "result + workload_results", "reasons"),
+    ("runner.py", "_checks", None, "why"),
+    ("telemetry.py", "assess_gpu", None, "reasons"),
     ("runner.py", "_run_suite", None, "reasons"),
     ("evidence.py", "_recovered_report", None, "reasons"),
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
@@ -136,6 +137,12 @@ VERDICT_FUNCTIONS = [
 NON_LITERAL_STATUSES = {
     ("compare_baseline", "status"): "the baseline ladder's local; every branch sets baseline_reasons",
     ("checks_with_baseline_notes", "states.CHECK_BLOCKED"): "the blocked constant",
+    ("_checks", "status"): "the ladder's local, passed to CheckResult with why",
+    ("_checks", "assess_gpu(observations['metrics'], config.metrics_max_age_seconds, "
+                "gpu_count=target.deployment.hardware.get('gpu_count'), "
+                "gpu_max_temperature_c=limits.gpu_max_temperature_c)"): "assess_gpu returns its reasons as why",
+    ("_checks", "backend['status']"): "backend_cancellation.exercise's verdict; why copies its reason",
+    ("_checks", "server_stop['status']"): "server_stop_result's verdict; why copies the reason it returns",
 }
 # Statuses in a verdict function that are not check verdicts.
 NOT_VERDICTS = {
@@ -541,7 +548,9 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "pack_coverage_incomplete", "output_cap_exceeded", "stop_ignored", "followup_failed",
         "client_disconnect_not_exercised", "stop_unverified", "usage_missing", "followup_delayed",
         "no_baseline_compare", "no_stream", "backend_failed", "backend_unverified", "server_stop_failed",
-        "sustained_not_fully_observed", "recovery_ratio_evidence_missing",
+        "sustained_not_fully_observed", "recovery_ratio_evidence_missing", "gpu_device_disappeared",
+        "gpu_device_errors", "gpu_xid_history_unknown", "gpu_telemetry_truncated", "gpu_coverage_short",
+        "gpu_samples_stale", "gpu_coverage_unverified", "gpu_observation_window_incomplete",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
@@ -562,7 +571,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                    "timing_exceeded": ("timing_limit_exceeded", {"phase": "recovery"})},
     }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
-                                            "correctness", "json", "cancellation", "recovery"})
+                                            "correctness", "json", "cancellation", "recovery", "gpu"})
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES

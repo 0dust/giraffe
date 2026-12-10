@@ -273,6 +273,16 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "sustained_not_fully_observed": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "sustained_completed": "int", "min_samples": "int", "recovery_completed": "int", "baseline_completed": "int"}),
     "recovery_ratio_evidence_missing": ReasonSpec(frozenset({INCONCLUSIVE})),
+    # gpu: telemetry.assess_gpu, then the runner's observation-window override.
+    "gpu_device_disappeared": ReasonSpec(frozenset({FAIL})),
+    "gpu_device_errors": ReasonSpec(frozenset({FAIL}), required={"alerts": "list[str]"},
+                                    values={"alerts": frozenset({"device_errors", "throttling", "temperature"})}),
+    "gpu_xid_history_unknown": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "gpu_telemetry_truncated": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "gpu_coverage_short": ReasonSpec(frozenset({INCONCLUSIVE}), required={"observed": "int", "declared": "int"}),
+    "gpu_samples_stale": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "gpu_coverage_unverified": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "gpu_observation_window_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"end_scrape_fresh": "bool"}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -303,7 +313,7 @@ VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
-                                             "correctness", "json", "cancellation", "recovery"})
+                                             "correctness", "json", "cancellation", "recovery", "gpu"})
 
 _logger = logging.getLogger(__name__)
 

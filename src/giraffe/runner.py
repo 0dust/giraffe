@@ -2641,7 +2641,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 run.client_error_reasons.get(target.name), [])
         elif check_id == "gpu":
             from .telemetry import assess_gpu
-            metrics, status, summary = assess_gpu(observations["metrics"], config.metrics_max_age_seconds,
+            metrics, status, summary, why = assess_gpu(observations["metrics"], config.metrics_max_age_seconds,
                 gpu_count=target.deployment.hardware.get("gpu_count"),
                 gpu_max_temperature_c=limits.gpu_max_temperature_c)
             window = observations.get("gpu_observation_window")
@@ -2649,6 +2649,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             if window and not window["complete"] and status != "fail":
                 status, summary = "inconclusive", ("GPU end scrape did not return fresh device samples; the observation window is incomplete."
                     if window.get("end_scrape_fresh") is False else "GPU observation window shorter than exporter refresh.")
+                why = [rc.reason("gpu_observation_window_incomplete", end_scrape_fresh=False)
+                       if window.get("end_scrape_fresh") is False else rc.reason("gpu_observation_window_incomplete")]
         elif not records and check_id == "context" and observations.get("context_calibration", {}).get("status") == "unavailable":
             status, summary, why = ("inconclusive", "Context preparation unavailable: " + observations["context_calibration"]["reason"],
                                     [rc.reason("context_preparation_unavailable")])
