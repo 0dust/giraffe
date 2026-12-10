@@ -139,7 +139,7 @@ saved baseline sources and directories containing unrelated files remain protect
 
 All newly serialized report, baseline, summary and web-state JSON is compact.
 Fields retain their default values. Native saved reports use
-`schema_version: "6"`, `report_format: 2` and an `inputs` table mapping SHA-256
+`schema_version: "7"`, `report_format: 2` and an `inputs` table mapping SHA-256
 references to exact message arrays. Nonempty `evaluation.messages` moves to that
 table; each request has `input_ref` instead. Empty messages stay empty. Table
 entries follow retention, so this cannot restore tool-conversation inputs stripped
