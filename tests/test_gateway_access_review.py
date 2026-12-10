@@ -546,6 +546,7 @@ def test_access_probes_leave_shared_token_evidence_budget(monkeypatch, local_tok
                 "budget_limited"])
         elif availability == "partial_env":
             # The second case's own identity, not the first configured one.
+            # undecided: owner's list
             assert_reason_codes(checks["gateway_access"], [("identity_credentials_unavailable", {"identity": "denied"})])
 
     run_virtual(monkeypatch, scenario())
@@ -1018,6 +1019,7 @@ def test_shared_deadline_classifies_only_eligible_access_cases(monkeypatch):
         cases = check.metrics["gateway_access"]["cases"]
         assert [(case["reason"], case["request_id"]) for case in cases] == [
             ("run_deadline", None), ("identity_unavailable", None)]
+        # undecided: owner's list
         assert_reason_codes(check, ["time_limited", ("identity_credentials_unavailable", {"identity": "denied"})])
         condition = next(row for row in report.conditions if row["condition_id"] == "gateway_access")
         assert condition["status"] == "inconclusive"

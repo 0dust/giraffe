@@ -150,6 +150,7 @@ def test_a_one_sided_matrix_leads_and_lists_its_unverified_cases(monkeypatch):
 def test_missing_identities_name_the_first_unavailable_one(monkeypatch):
     _keys(monkeypatch, allow=None, deny=None)
     check = _executed_access(monkeypatch, access_config())
+    # undecided: owner's list
     assert_reasons(check, "identity_credentials_unavailable", sentence="Access policy unverified: configure a supported profile", identity="allowed")
     assert_reason_codes(check, [("identity_credentials_unavailable", {"identity": "allowed"})])
 
@@ -468,6 +469,157 @@ def test_a_failed_first_limited_request_leaves_prior_admissions_uncertain(monkey
     assert_reason_codes(check, [("prior_admissions_uncertain", {"prior_admissions": 1, "uncertain_prior": 1})])
 
 
+def _unprepared_nth_post(monkeypatch, nth):
+    """The ``nth`` policy request (counted from 1) cannot be prepared locally and is never sent."""
+    build_request, built = httpx.AsyncClient.build_request, []
+
+    def unprepared(self, method, url, *args, **kwargs):
+        if method == "POST":
+            built.append(url)
+            if len(built) == nth:
+                raise ValueError("invalid request inputs")
+        return build_request(self, method, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "build_request", unprepared)
+
+
+def _with_header(name, value=None):
+    """A ``replace`` that drops header ``name`` from the reply, or sets it to ``value``."""
+    def replace(reply):
+        headers = {key: item for key, item in reply.headers.items() if key.lower() not in {"content-length", name}}
+        if value is not None:
+            headers[name] = value
+        return httpx.Response(reply.status_code, headers=headers, content=reply.content)
+    return replace
+
+
+def _priority_admission(priority, reservation):
+    """A ``replace``: the gateway admits the request with complete v3 priority evidence."""
+    def replace(reply):
+        from tests.test_gateway_policy import MODEL_POOL
+        return httpx.Response(200, headers={
+            "x-litellm-priority": priority, "x-litellm-rate-limiter-version": "v3",
+            "x-ratelimit-priority_model-limit-requests": str(reservation), "x-litellm-model-group": MODEL_POOL,
+        }, json={"model": "test", "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10}})
+    return replace
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_timing_outside_the_window_without_a_recognised_rejection(monkeypatch):
+    """The early timing branch: the gateway never rejects, and one request is never sent (no timing)."""
+    _unprepared_nth_post(monkeypatch, 4)
+    check, run, _ = _policy(monkeypatch, behavior="ignore")
+    assert not any(record.http_status == 429 for record in run.records)
+    assert sum(record.not_dispatched for record in run.records) == 1
+    assert check.status == "inconclusive"
+    assert check.summary.endswith("Policy request timing could not be established within the observation window.")
+    assert_reasons(check, "not_dispatched", sentence="1 request(s) could not be prepared locally and were not sent")
+    assert_reason_codes(check, ["not_dispatched", ("policy_timing_unavailable", {"records_outside_window": 1})])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_configured_model_tpm_leaves_borrowing_unproven(monkeypatch):
+    """Model TPM is configured; the limited identity is admitted once beyond its reservation (2), below
+    the saturation crossing (3), so request counts alone cannot prove borrowing."""
+    check, run, _ = _policy(monkeypatch, "priority_rpm", model_tpm="80", saturation_threshold=.3,
+                            rejection_saturation=30.0, saturation_header="30.00%", peer_delay=.2, admitted_affected=3,
+                            users=[dict(identity="limited", requests=4, rpm=2, priority="low"),
+                                   dict(identity="peer", requests=5, rpm=8, priority="high")])
+    assert [record.http_status for record in run.records if record.identity == "limited"] == [200, 200, 200, 429]
+    assert check.status == "inconclusive"
+    assert_reasons(check, "model_tpm_confounds_rpm", context="borrowing",
+                   sentence="Model TPM is configured or unknown, so request counts cannot establish borrowing below saturation.")
+    assert_reason_codes(check, [("model_tpm_confounds_rpm", {"context": "borrowing"})])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_admission_after_the_priority_pool_rejection_fails(monkeypatch):
+    """The gateway admits the limited identity's next request after its first recognised 429, while its
+    admissions (3) are still within the allowance (the saturation crossing, 3)."""
+    _edit_replies(monkeypatch, _nth_post("limited", 4, _priority_admission("low", 2)))
+    check, run, _ = _policy(monkeypatch, "priority_rpm", saturation_threshold=.3,
+                            users=[dict(identity="limited", requests=4, rpm=2, priority="low"),
+                                   dict(identity="peer", requests=5, rpm=8, priority="high")])
+    assert [record.http_status for record in run.records if record.identity == "limited"] == [200, 200, 429, 200]
+    assert check.status == "fail"
+    assert_reasons(check, "policy_limit_exceeded", limit="priority_pool",
+                   sentence="A request dispatched after strict priority pool exhaustion was admitted in the same window.")
+    assert_reason_codes(check, [("policy_limit_exceeded", {"limit": "priority_pool"})])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_a_scoped_priority_limit_that_differs_from_the_reservation(monkeypatch):
+    """The first peer admission reports a v3 priority limit of 5 against its declared reservation of 8."""
+    _edit_replies(monkeypatch, _nth_post("peer", 1, _with_header("x-ratelimit-priority_model-limit-requests", "5")))
+    check, _, _ = _policy(monkeypatch, "priority_rpm")
+    assert check.status == "inconclusive"
+    assert_reasons(check, "declared_limits_contradicted", limit="priority_limits_v3",
+                   sentence="Scoped v3 priority RPM limits are missing or differ from the declared reservations.")
+    assert_reason_codes(check, [("declared_limits_contradicted", {"limit": "priority_limits_v3"})])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_an_admission_without_the_v3_limiter_header_has_no_resolved_pool(monkeypatch):
+    """Without the v3 header an admission carries no resolved model pool, so the model-pool branch,
+    earlier than the v3 one, names it."""
+    _edit_replies(monkeypatch, _nth_post("peer", 1, _with_header("x-litellm-rate-limiter-version")))
+    check, _, _ = _policy(monkeypatch, "priority_rpm")
+    assert_reasons(check, "priority_evidence_incomplete", missing="model_pool",
+                   sentence="A common resolved model pool is not established by the priority evidence.")
+    assert_reason_codes(check, [("priority_evidence_incomplete", {"missing": "model_pool"})])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("priority", [None, "high"])
+def test_an_admission_that_does_not_confirm_its_priority_tier(monkeypatch, priority):
+    """The first limited admission omits x-litellm-priority, or reports another tier than its declared one."""
+    _edit_replies(monkeypatch, _nth_post("limited", 1, _with_header("x-litellm-priority", priority)))
+    check, run, _ = _policy(monkeypatch, "priority_rpm")
+    assert [record.http_status for record in run.records if record.identity == "limited"][0] == 200
+    assert check.status == "inconclusive"
+    assert_reasons(check, "priority_evidence_incomplete", missing="tier_confirmation",
+                   sentence="Successful responses do not confirm each declared priority tier.")
+    assert_reason_codes(check, [("priority_evidence_incomplete", {"missing": "tier_confirmation"})])
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("stop", ["duration", "endpoints_unresponsive"])
+def test_a_run_stopped_before_the_deferred_policy_phase(monkeypatch, stop):
+    """Two targets defer policy after shared traffic. The run stops during shared traffic (deadline, or
+    both endpoints silent), so runner._deferred_policy marks each policy check unfinished, unsent."""
+    from tests.test_gateway_policy import configuration
+    raw = configuration(duration_seconds=.8).model_dump(mode="json")
+    raw.update(checks=["serving", "gateway_policy"], stream=False, samples=2, max_memory_mb=0, max_duration_seconds=2,
+               retention="all", max_requests=None, limits={"min_samples": 2})
+    if stop == "endpoints_unresponsive":
+        raw.update(unresponsive_after_failures=1, unresponsive_for_seconds=.3, request_timeout_seconds=.4)
+    raw["targets"][0]["api_key_env"] = "SHARED"
+    raw["targets"].append(dict(raw["targets"][0], name="second", url="http://second"))
+    for name in ("SHARED", "LIMITED", "PEER"):
+        monkeypatch.setenv(name, name.lower() + "-secret")
+    sent = []
+
+    async def handler(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        sent.append(request.headers["authorization"])
+        # Shared requests outlast the run deadline, or the request timeout (no response at all).
+        await asyncio.sleep(.9 if stop == "duration" else 5)
+        return httpx.Response(200, json=OK)
+
+    _transport(monkeypatch, handler)
+    report = run_virtual(monkeypatch, run_suite(RunConfig.model_validate(raw)))
+    assert report.observations["stop_cause"]["kind"] == stop
+    assert set(sent) == {"Bearer shared-secret"}
+    policies = [check for check in report.checks if check.id == "gateway_policy"]
+    assert [check.target for check in policies] == ["proxy", "second"]
+    for check in policies:
+        assert check.status == "inconclusive" and not check.evidence_ids
+        assert_reasons(check, "gateway_not_exercised", sentence="No policy traffic was dispatched.", stopped_by=stop)
+        assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": stop})])
+
+
 def test_unconfigured_policy_is_gateway_not_configured(monkeypatch):
     from tests.test_gateway_policy import configuration
     cfg = configuration()
@@ -546,5 +698,6 @@ def test_attribution_without_an_observation_is_not_exercised():
     from tests.test_gateway_attribution import config as attribution_config
     cfg = attribution_config()
     check = result(_Run(cfg, None, None), cfg.targets[0])
+    # undecided: owner's list
     assert_reasons(check, "gateway_not_exercised", sentence="Gateway attribution was not exercised.", stopped_by="none")
     assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": "none"})])

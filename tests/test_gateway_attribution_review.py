@@ -484,6 +484,10 @@ def test_mixed_attribution_retains_known_reader_state_at_exhausted_quota(
         if state == "unverified":
             assert attribution.metrics["reason_code"] == "budget_limited"
             assert attribution.remediation == {"action": "set_limit", "limit": "max_requests", "minimum": 3}
+            # No identified request was admitted: the budget sentence replaces the not-exercised one, and its label.
+            assert_reasons(attribution, "budget_limited",
+                           sentence="The request limit left too few slots for the configured attribution probes.")
+            assert_reason_codes(attribution, ["budget_limited"])
         elif state != "verified":
             assert "reason_code" not in attribution.metrics
             assert attribution.remediation["action"] == "review_check"

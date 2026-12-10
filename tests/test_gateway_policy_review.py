@@ -132,6 +132,7 @@ def test_policy_rejects_unbounded_usage_before_reporting(monkeypatch, mode, coun
         assert str(10**309) not in report.model_dump_json()
         if mode == "priority_rpm":
             # No peer admission is proven, so neither operand holds; the first one names the param.
+            # undecided: owner's list
             assert_reasons(check, "priority_evidence_incomplete", missing="overlap", sentence=(
                 "Comparable actual token work and overlapping requests are required for priority observations."))
 
@@ -280,6 +281,7 @@ async def test_policy_admits_only_at_prepared_transport(monkeypatch, shared, sta
         assert observation["complete"] and len(policy_wire) == 13
     if not policy_wire:
         # No policy request reached the wire and the run ended normally.
+        # undecided: owner's list
         check = next(check for check in report.checks if check.id == "gateway_policy")
         assert_reasons(check, "gateway_not_exercised", sentence="No policy traffic was dispatched.", stopped_by="none")
         assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": "none"})])
