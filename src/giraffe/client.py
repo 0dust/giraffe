@@ -1091,6 +1091,11 @@ class LLMClient:
                     # matches; observed tokens do not establish final usage.
                     if answer and not reasoning and token_text == answer:
                         tokens = len(token_parts)
+                    # Speculative decoding can accept the stop token in the answer's last step: vLLM
+                    # lists its logprob (e.g. "<|im_end|>") but omits its text, and usage counts it.
+                    elif (answer and not reasoning and choice.get("finish_reason") == "stop"
+                          and "".join(part["token"] for part in token_parts[:-1]) == answer):
+                        tokens = len(token_parts) - 1
                     elif reasoning and not answer and token_text == reasoning:
                         reasoning_token_count = len(token_parts)
                 content_event = output_event("answer", _REASONING_TAG.sub("", answer), now, tokens=tokens)

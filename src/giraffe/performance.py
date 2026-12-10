@@ -420,17 +420,18 @@ def _window_summary(report, target, window, records, series, observation):
     estimates = [1000 / rate if rate else None for rate in generation_rates]
     direct = [getattr(r, "tpot_direct_ms", None) for r in modern]
     dist("tpot_estimate", estimates, "TPOT estimate", "ms/token", "1000 / generation_tokens_per_second", state="estimated")
-    dist("tpot_direct", direct, "Direct TPOT", "ms/token", "(last answer receipt − first answer receipt) / (answer tokens − 1); proven first event token boundary")
+    dist("tpot_direct", direct, "Direct TPOT", "ms/token", "(last answer receipt − first answer receipt) / (answer tokens − tokens in the first answer read); token counts proven by streamed logprobs and usage")
     selected_tpot = metrics["tpot_direct"] if metrics["tpot_direct"]["value"] is not None else metrics["tpot_estimate"]
     metrics["tpot"] = {**selected_tpot, "id": "tpot", "label": "Time per output token (TPOT)"}
-    metrics["tpot_direct"]["exclusion_reasons"] = dict(Counter(r.tpot_direct_reason for r in good if r.tpot_direct_reason))
+    timing_exclusions = Counter(reason[1] for r in good if (reason := r.token_timing_reason))
+    metrics["tpot_direct"]["exclusion_reasons"] = dict(timing_exclusions)
     dist("generation_pace", generation_rates, "Generation pace (per request)", "tok/s",
          "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads", state="estimated")
-    itl = [gap for r in modern for gap in (getattr(r, "itl_ms", None) or [])]
+    itl = [gap for r in modern for gap in (r.itl_ms or [])]
     evidence_states = Counter(r.workload.get("token_evidence", {}).get("logprobs", "not_recorded") for r in good)
-    dist("itl", itl, "Inter-token latency (ITL)", "ms/token", "Proven single-token events in separate reads; usage reconciled")
+    dist("itl", itl, "Inter-token latency (ITL)", "ms", "Gaps between answer arrivals (network reads) whose token counts are proven by streamed logprobs and usage; tokens that arrive together form one arrival")
     metrics["itl"]["capability_evidence"] = dict(evidence_states)
-    metrics["itl"]["exclusion_reasons"] = dict(Counter(getattr(r, "itl_reason", "Missing timing evidence") for r in good if getattr(r, "itl_reason", None)))
+    metrics["itl"]["exclusion_reasons"] = dict(timing_exclusions)
     for key, prop in (("answer_read_gap", "read_gaps_ms"), ("reasoning_read_gap", "reasoning_read_gaps_ms"), ("itl", "itl_ms")):
         eligible_records = modern if key == "itl" else event_records
         eligible_count = len(good) if key == "itl" else n
@@ -438,6 +439,14 @@ def _window_summary(report, target, window, records, series, observation):
         for row in (metrics[key], distributions[key]):
             row["request_coverage"] = {"sample": covered, "eligible": eligible_count, "missing": eligible_count-covered}
             row["sample_unit"] = "gaps"
+    metrics["itl"]["sample_unit"] = distributions["itl"]["sample_unit"] = "arrival gaps"
+    if metrics["itl"]["value"] is not None:
+        arrivals = [tokens for r in modern for _, tokens in (r.answer_arrivals or [])]
+        multi, mean = sum(tokens > 1 for tokens in arrivals), sum(arrivals) / len(arrivals)
+        metrics["itl"]["grouping"] = {"arrivals": len(arrivals), "multi_token_arrivals": multi, "tokens_per_arrival_mean": mean}
+        if multi:
+            metrics["itl"]["detail"] = (f"Tokens arrived together: about {mean:.1f} tokens per arrival ({multi}/{len(arrivals)} "
+                                        "arrivals held more than one token). ITL is the gap between arrivals.")
     outcome_records = [
         r for r in population
         if not (r.http_status == 429 and not r.intentional and not r.load_point and r.traffic_rate_rps is None
@@ -1117,6 +1126,8 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
                 note = ["estimate"] if row["state"] == "estimated" else []
                 if (same := same_value_as(summary["metrics"], key)) is not None:
                     note.append(f"same as {same}: no reasoning in this window")
+                if (grouping := row.get("grouping")) and grouping["multi_token_arrivals"]:
+                    note.append(f"about {grouping['tokens_per_arrival_mean']:.1f} tokens/arrival")
                 rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (f" ({'; '.join(note)})" if note else "")))
             elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
                 shared.append(row)

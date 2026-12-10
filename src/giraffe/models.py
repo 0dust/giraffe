@@ -2518,60 +2518,62 @@ class RequestRecord(PersistedModel):
         return None
 
     @property
-    def tpot_direct_reason(self) -> str | None:
+    def token_timing_reason(self) -> tuple[str, str] | None:
+        """Why streamed logprobs cannot time this reply's answer arrivals (ITL and direct TPOT)."""
         if not self.timing_schema:
-            return "Timing schema predates client content-event collection."
+            return "no_timing", "Timing schema predates client content-event collection."
         if not self.stream:
-            return "Non-streamed replies do not provide token arrival timing."
+            return "not_streamed", "Reply was not streamed."
         if not self.valid or self.status != "completed":
-            return "A valid completed answer and matching usage are required."
+            return "not_complete", "A valid completed reply is required."
         if self.output_tokens is None:
-            return "Answer-token usage is missing or includes unseparated reasoning."
+            if self.completion_tokens is None:
+                return "no_usage", "Reply carried no token counts."
+            return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1 or self.streamed_answer_tokens == 1:
-            return "Single-token answers have no subsequent-token interval."
+            return "short_answer", "Single-token answers have no subsequent-token interval."
         if self.output_events_truncated or self.read_timestamps_truncated:
-            return "Receipt-event evidence was truncated; collect a shorter response."
+            return "truncated", "Receipt-event evidence was truncated; collect a shorter response."
         if self.reasoning_stripped:
-            return "Inline reasoning lacks an independently aligned answer-token population."
-        events = [event for event in self.output_events if event["kind"] == "answer"]
-        if not events or events[0].get("token_count") != 1:
-            return "The first answer event is not proven to contain exactly one token; collect aligned streamed logprobs."
+            return "reasoning_inline", "Inline reasoning lacks an independently aligned answer-token population."
         if self.streamed_answer_tokens is None:
-            return "Streamed token-boundary evidence does not match answer usage."
-        if (len(events) < 2 or len({event["read_id"] for event in events}) != len(events)
-                or events[-1]["at_ms"] <= events[0]["at_ms"]):
-            return "Buffered answer events do not supply independent token arrival times."
+            return "unproven_tokens", "Streamed logprobs do not account for every answer token or do not match usage."
+        reads = {event["read_id"] for event in self.output_events if event["kind"] == "answer"}
+        if len(reads) < 2:
+            return "single_arrival", "Every answer token arrived in one network read."
         return None
+
+    @property
+    def answer_arrivals(self) -> list[tuple[float, int]] | None:
+        """(receipt ms, proven tokens) per answer-bearing network read."""
+        if self.token_timing_reason is not None:
+            return None
+        arrivals = {}
+        for event in self.output_events:
+            if event["kind"] == "answer":
+                at, tokens = arrivals.get(event["read_id"], (event["at_ms"], 0))
+                arrivals[event["read_id"]] = at, tokens + event["token_count"]
+        return list(arrivals.values())
 
     @property
     def tpot_direct_ms(self) -> float | None:
-        """Mean answer-token interval, excluding one proven first-event token.
+        """Mean answer-token interval after the first answer read.
 
-        Later multi-token events retain their actual shared receipt timestamp;
-        this mean is not an observed individual-token latency distribution.
+        Tokens in the first read all arrived at its receipt time, so none of them
+        has an interval; later reads keep their actual shared receipt time.
         """
-        if self.tpot_direct_reason is not None:
+        arrivals = self.answer_arrivals
+        if arrivals is None:
             return None
-        events = [event for event in self.output_events if event["kind"] == "answer"]
-        return (events[-1]["at_ms"] - events[0]["at_ms"]) / (self.streamed_answer_tokens - 1)
-
-    @property
-    def itl_reason(self) -> str | None:
-        reason = self.tpot_direct_reason
-        if reason is not None:
-            return reason
-        if any(event.get("token_count") != 1 for event in self.output_events
-               if event["kind"] == "answer"):
-            return "Multi-token answer events lack individual token arrival timestamps."
-        return None
+        return (arrivals[-1][0] - arrivals[0][0]) / (self.streamed_answer_tokens - arrivals[0][1])
 
     @property
     def itl_ms(self) -> list[float] | None:
-        """Only proven one-token, independent-read events yield token ITL."""
-        if self.itl_reason is not None:
+        """Gaps between answer arrivals; tokens sharing a network read form one arrival."""
+        arrivals = self.answer_arrivals
+        if arrivals is None:
             return None
-        times = [event["at_ms"] for event in self.output_events if event["kind"] == "answer"]
-        return [right - left for left, right in zip(times, times[1:])]
+        return [right[0] - left[0] for left, right in zip(arrivals, arrivals[1:])]
 
     @property
     def stream_gap_applicable(self) -> bool:

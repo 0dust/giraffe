@@ -9,6 +9,7 @@ from giraffe.client import LLMClient
 from giraffe.concurrent_load import OutputProgress
 from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
 from tests.clock_helpers import patch_clock
+from tests.virtual_clock import VirtualLoop
 
 
 def sse(delta=None, *, finish=None, usage=None, tokens=None):
@@ -62,6 +63,12 @@ async def execute(monkeypatch, events, *, stream=True, body=None, progress=None,
     return record, source
 
 
+def streamed(monkeypatch, events, **options):
+    """Run execute() on a virtual loop, so the client's request timeout is not a real timer."""
+    with asyncio.Runner(loop_factory=VirtualLoop) as runner:
+        return runner.run(execute(monkeypatch, events, **options))[0]
+
+
 async def test_ttft_ignores_metadata_and_keeps_reasoning_separate(monkeypatch):
     record, source = await execute(monkeypatch, [
         (.1, sse({"role": "assistant"})), (.2, sse({"content": ""})),
@@ -85,8 +92,8 @@ async def test_ttft_ignores_metadata_and_keeps_reasoning_separate(monkeypatch):
 
 
 @pytest.mark.parametrize("continuous_usage", [True, False])
-async def test_multitoken_chunk_is_read_gap_but_not_itl_or_direct_tpot(monkeypatch, continuous_usage):
-    record, _ = await execute(monkeypatch, [
+def test_multitoken_first_chunk_is_excluded_from_direct_tpot(monkeypatch, continuous_usage):
+    record = streamed(monkeypatch, [
         (.1, sse({"content": "AB"}, tokens=["A", "B"],
             usage={"completion_tokens": 2} if continuous_usage else None)),
         (.4, sse({"content": "CD"}, tokens=["C", "D"],
@@ -95,8 +102,9 @@ async def test_multitoken_chunk_is_read_gap_but_not_itl_or_direct_tpot(monkeypat
     assert record.read_gaps_ms == pytest.approx([300])
     assert record.tpot_estimate_ms == pytest.approx(150)
     assert record.read_output_tokens_source == ("usage" if continuous_usage else "logprobs")
-    assert record.tpot_direct_ms is None and "first" in record.tpot_direct_reason.lower()
-    assert record.itl_ms is None and "token" in record.itl_reason.lower()
+    assert record.answer_arrivals == [(100, 2), (400, 2)]
+    assert record.tpot_direct_ms == pytest.approx(300 / (4 - 2))
+    assert record.itl_ms == pytest.approx([300])
 
 
 async def test_buffered_single_token_events_do_not_supply_individual_arrivals(monkeypatch):
@@ -106,6 +114,7 @@ async def test_buffered_single_token_events_do_not_supply_individual_arrivals(mo
     assert record.first_token_ms == 100
     assert len(record.output_events) == 2
     assert len({event["read_id"] for event in record.output_events}) == 1
+    assert record.token_timing_reason[0] == "single_arrival"
     assert record.itl_ms is None and record.tpot_direct_ms is None
     assert record.read_gaps_ms == []
 
@@ -288,12 +297,12 @@ async def test_explicit_reasoning_preserves_only_known_zero_completion_usage(mon
     assert record.output_tokens == expected
 
 
-async def test_later_multitoken_event_supports_mean_tpot_but_not_itl(monkeypatch):
-    record, _ = await execute(monkeypatch, [(.1, sse({"content": "A"}, tokens=["A"])),
+def test_later_multitoken_event_is_one_arrival(monkeypatch):
+    record = streamed(monkeypatch, [(.1, sse({"content": "A"}, tokens=["A"])),
         (.5, sse({"content": "BC"}, tokens=["B", "C"])),
         (.6, sse(finish="stop", usage={"completion_tokens": 3})), (.7, b"data: [DONE]\n\n")])
     assert record.tpot_direct_ms == pytest.approx(200)
-    assert record.itl_ms is None and "Multi-token" in record.itl_reason
+    assert record.itl_ms == pytest.approx([400])
 
 
 @pytest.mark.parametrize("finish,count", [("length", 3), ("stop", 4), ("stop", 1)])
@@ -303,8 +312,7 @@ async def test_usage_must_match_proven_token_events(monkeypatch, finish, count):
         (.6, sse(finish=finish, usage={"completion_tokens": count})), (.7, b"data: [DONE]\n\n")])
     assert record.streamed_answer_tokens is None
     assert record.tpot_direct_ms is None
-    if count > 1:
-        assert record.tpot_direct_reason == "Streamed token-boundary evidence does not match answer usage."
+    assert record.token_timing_reason[0] == ("unproven_tokens" if count > 1 else "short_answer")
     assert record.itl_ms is None
 
 
@@ -325,7 +333,7 @@ async def test_one_streamed_token_and_unstreamed_stop_have_no_interval(monkeypat
     record, _ = await execute(monkeypatch, [(.1, sse({"content": "A"}, tokens=["A"])),
         (.2, sse(finish="stop", usage={"completion_tokens": 2})), (.3, b"data: [DONE]\n\n")])
     assert record.streamed_answer_tokens == 1
-    assert record.tpot_direct_reason == "Single-token answers have no subsequent-token interval."
+    assert record.token_timing_reason[0] == "short_answer"
     assert record.tpot_direct_ms is None and record.itl_ms is None
 
 
@@ -354,3 +362,92 @@ async def test_saved_record_roundtrip_keeps_token_arrival_evidence(monkeypatch):
     assert saved.itl_ms == [400] and saved.tpot_direct_ms == 400
     assert saved.read_output_tokens_source == "logprobs"
     assert saved.output_events[0]["token_count_source"] == "choice.logprobs.content"
+
+
+def answer(at, text, tokens, **options):
+    return at, sse({"content": text}, tokens=tokens, **options)
+
+
+def finish(at, completion_tokens, **usage):
+    return [(at, sse(finish="stop", usage={"completion_tokens": completion_tokens, **usage})), (at + .1, b"data: [DONE]\n\n")]
+
+
+def test_speculative_multitoken_events_are_timed_per_arrival(monkeypatch):
+    # Built from vLLM's streamed shape when speculative decoding accepts several tokens in one step:
+    # one delta whose logprobs.content lists each token. Not a live capture.
+    record = streamed(monkeypatch, [answer(.1, "A", ["A"]), answer(.3, "BCD", ["B", "C", "D"]),
+        answer(.5, "EF", ["E", "F"]), *finish(.6, 6)])
+    assert [event["token_count"] for event in record.output_events] == [1, 3, 2]
+    assert record.token_timing_reason is None
+    assert record.answer_arrivals == [(100, 1), (300, 3), (500, 2)]
+    assert record.tpot_direct_ms == pytest.approx(400 / 5)
+    assert record.itl_ms == pytest.approx([200, 200])
+    # No whitespace-only answer read at either end, so both TPOT routes agree.
+    assert record.tpot_estimate_ms == pytest.approx(record.tpot_direct_ms)
+
+
+def test_multitoken_first_event_excludes_its_tokens(monkeypatch):
+    record = streamed(monkeypatch, [answer(.1, "ABC", ["A", "B", "C"]), answer(.2, "D", ["D"]),
+        answer(.4, "EF", ["E", "F"]), *finish(.5, 6)])
+    assert record.tpot_direct_ms == pytest.approx(300 / 3)
+    assert record.itl_ms == pytest.approx([100, 200])
+
+
+def test_single_token_events_sharing_reads_form_arrivals_without_zero_gaps(monkeypatch):
+    letters = iter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX")
+    reads = [(.1 * (read + 1), b"".join(sse({"content": letter}, tokens=[letter])
+              for letter in (next(letters) for _ in range(10)))) for read in range(5)]
+    record = streamed(monkeypatch, [*reads, *finish(.6, 50)])
+    assert len(record.output_events) == 50
+    assert record.answer_arrivals == [(pytest.approx(100 * read), 10) for read in range(1, 6)]
+    assert record.itl_ms == pytest.approx([100] * 4)
+    assert record.tpot_direct_ms == pytest.approx(400 / (50 - 10))
+
+
+def test_shared_first_read_excludes_every_token_in_it(monkeypatch):
+    record = streamed(monkeypatch, [(.1, sse({"content": "A"}, tokens=["A"]) + sse({"content": "B"}, tokens=["B"])),
+        answer(.3, "C", ["C"]), *finish(.4, 3)])
+    assert record.tpot_direct_ms == pytest.approx(200 / (3 - 2))
+    assert record.itl_ms == pytest.approx([200])
+
+
+def test_answer_event_without_logprobs_leaves_tokens_unproven(monkeypatch):
+    record = streamed(monkeypatch, [answer(.1, "A", ["A"]), (.3, sse({"content": "B"})), *finish(.4, 2)])
+    assert record.token_timing_reason == ("unproven_tokens",
+        "Streamed logprobs do not account for every answer token or do not match usage.")
+    assert record.tpot_direct_ms is None and record.itl_ms is None
+
+
+@pytest.mark.parametrize(("usage", "code"), [({}, "reasoning_unseparated"), (None, "no_usage")])
+def test_missing_answer_usage_names_its_cause(monkeypatch, usage, code):
+    record = streamed(monkeypatch, [(.1, sse({"reasoning_content": "think"})), answer(.2, "A", ["A"]),
+        answer(.4, "B", ["B"]), (.5, sse(finish="stop", usage=None if usage is None else {"completion_tokens": 3})),
+        (.6, b"data: [DONE]\n\n")])
+    assert record.output_tokens is None
+    assert record.token_timing_reason[0] == code
+    assert record.tpot_direct_ms is None and record.itl_ms is None
+
+
+@pytest.mark.parametrize(("stop_token", "finish_on_delta", "tpot"), [
+    ("", True, 200 / 3), ("<|im_end|>", True, 200 / 2), ("<|im_end|>", False, None)])
+def test_stop_token_accepted_in_the_last_speculative_step(monkeypatch, stop_token, finish_on_delta, tpot):
+    # vLLM decodes the stop token's logprob entry but leaves its text out of the delta.
+    # Not a live capture.
+    last = answer(.3, " sky blue", [" sky", " blue", stop_token], finish="stop" if finish_on_delta else None,
+                  usage={"completion_tokens": 4} if finish_on_delta else None)
+    tail = ([(.4, b"data: [DONE]\n\n")] if finish_on_delta else finish(.4, 4))
+    record = streamed(monkeypatch, [answer(.1, " The", [" The"]), last, *tail])
+    assert record.valid and record.output == " The sky blue"
+    if tpot is None:
+        assert record.output_events[-1]["token_count"] is None
+        assert record.token_timing_reason[0] == "unproven_tokens" and record.itl_ms is None
+    else:
+        assert record.output_events[-1]["token_count"] == (3 if stop_token == "" else 2)
+        assert record.tpot_direct_ms == pytest.approx(tpot)
+        assert record.itl_ms == pytest.approx([200])
+
+
+def test_stop_token_drop_needs_a_stop_finish(monkeypatch):
+    record = streamed(monkeypatch, [answer(.1, "A", ["A"]),
+        answer(.3, "B", ["B", "<|im_end|>"], finish="length"), *finish(.4, 3)[1:]])
+    assert record.output_events[-1]["token_count"] is None
