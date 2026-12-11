@@ -137,6 +137,20 @@ WINDOW_PHASES = frozenset({"recovery", "continuity", "drain_window", "post_remov
 # pack_results.repeat_pass_label: the request pack's repeat-pass names.
 REPEAT_LABELS = frozenset({"Repeat requests", "One request at a time (repeat)", "Concurrent requests"})
 TIMING_METRICS = frozenset({"first_output_ms", "stream_gap_ms", "generation_tokens_per_second", "latency_ms"})
+# workloads.execute_conversation: why a conversation stopped (one per stop_reason branch), and
+# not_started when the sessions workload left no observation.
+SESSION_STOPS = frozenset({"not_started", "run_limit", "measurement_window_closed", "input_not_prepared",
+                           "history_over_context", "reasoning_budget_exhausted", "turn_failed",
+                           "context_budget_reached", "interrupted"})
+CONSISTENCY_SCOPES = frozenset({"within_level", "cross_level"})
+TOOL_FAILED_COMPONENTS = frozenset({"choice", "arguments", "task", "protocol", "calls", "content",
+                                    "request_error", "conversation"})
+# tool_conversations session reasons (a record status for an excluded, non-failed outcome).
+TOOL_CONVERSATION_REASONS = frozenset({
+    "not_started", "budget_exhausted", "history_limit", "unverified", "repeated_satisfied_call", "truncated",
+    "protocol_or_api_failure", "not_dispatched", "validation_limit", "invalid_call", "unexpected_call",
+    "expected_calls", "reasoning_without_answer", "completed", "final_answer_mismatch", "failed", "timeout",
+    "cancelled"})
 # states.STOP_KINDS, and none where no stop cause is latched.
 STOP_KIND_VALUES = frozenset({"user", "cancelled", "duration", "request_budget", "error_threshold", "rate_limit",
                               "endpoints_unresponsive", "memory", "none"})
@@ -297,6 +311,59 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "gpu_coverage_unverified": ReasonSpec(frozenset({INCONCLUSIVE})),
     "gpu_observation_window_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
         "end_scrape_fresh": "bool", "window_seconds": "float"}),
+    # Workloads (workloads.results). The prefix check is built without ``required``, so
+    # CheckResult.observation_defaults turns its every fail into inconclusive: a code a prefix
+    # check can lead with after a ladder fail lists inconclusive.
+    "cache_reporting_not_discriminative": ReasonSpec(frozenset({INCONCLUSIVE}),
+                                                     required={"misses": "int", "observed": "int"}),
+    "cache_evidence_missing": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "side": "str", "misses": "int", "observed": "int"}, optional={"controls": "int", "required": "int"},
+        values={"side": frozenset({"controls", "repeats"})}),
+    "prefix_below_cache_block": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "max_prefix_tokens": "float", "misses": "int", "observed": "int"}),
+    "prefix_reuse_not_observed": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "misses": "int", "observed": "int", "planned": "int"}),
+    "insufficient_cache_reuse": ReasonSpec(frozenset({INCONCLUSIVE}), required={"verified": "int", "required": "int"}),
+    "context_length_rejected": ReasonSpec(frozenset({INCONCLUSIVE}), required={"rejected": "int"}),
+    # sessions.
+    "sessions_stopped_early": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "session_stops": "list[str]", "sessions_stopped": "int"}, values={"session_stops": SESSION_STOPS}),
+    "session_concurrency_below_two": ReasonSpec(frozenset({INCONCLUSIVE}), required={"concurrency": "int"}),
+    # consistency.
+    "strict_consistency_violated": ReasonSpec(frozenset({FAIL}), required={"scope": "str", "scenario": "str"}, optional={
+        "distinct_answers": "int", "level": "int", "agreement_rate": "float"}, values={"scope": CONSISTENCY_SCOPES}),
+    "answer_variation_not_enforced": ReasonSpec(frozenset({INCONCLUSIVE}), required={"scope": "str"}, optional={
+        "distinct_answers": "int", "level": "int", "agreement_rate": "float"}, values={"scope": CONSISTENCY_SCOPES}),
+    "repetition_coverage_insufficient": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "issued": "int", "expected": "int", "answers": "int", "qualified": "int", "required": "int"}),
+    "cross_level_comparison_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "level": "int", "scenario": "str", "baseline_found": "bool"}),
+    "logprob_consistency_failed": ReasonSpec(frozenset({FAIL}), required={"fail_causes": "list[str]"}, values={
+        "fail_causes": frozenset({"token_divergence", "delta_exceeds_tolerance", "logprobs_missing"})}),
+    "logprob_comparison_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"coverage_gaps": "list[str]"},
+                                                values={"coverage_gaps": frozenset({
+                                                    "output_budget_exhausted", "streaming_off",
+                                                    "overlap_not_evidenced", "too_few_positions"})}),
+    # The shared tail of every workload check.
+    "workload_limits_violated": ReasonSpec(frozenset({FAIL, INCONCLUSIVE}), required={
+        "violated": "list[str]", "cap_violations": "int", "failed_tasks": "int", "max_error_rate": "float"},
+        optional={"error_rate": "float"}, values={"violated": frozenset({"output_cap", "task_check", "error_rate"})}),
+    # Tools: the fixture components (ToolEvaluation, in model order) and conversation reasons.
+    "tool_fixture_failed": ReasonSpec(frozenset({FAIL}), required={
+        "failed_components": "list[str]", "failed_cases": "list[str]"}, optional={"conversation_reasons": "list[str]"},
+        values={"failed_components": TOOL_FAILED_COMPONENTS, "conversation_reasons": TOOL_CONVERSATION_REASONS}),
+    "tool_evaluation_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"conversation_reasons": "list[str]"},
+                                             values={"conversation_reasons": TOOL_CONVERSATION_REASONS}),
+    "tool_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing_cases": "list[str]"}),
+    # Multi-user: one code per failed-criterion sentence; nested evidence families stay in metrics.
+    "user_criteria_failed": ReasonSpec(frozenset({FAIL}), required={
+        "failed_user_windows": "int", "user_id": "str", "population": "int"}),
+    "delivery_fairness_failed": ReasonSpec(frozenset({FAIL}), required={"ratio": "float", "limit": "float"},
+                                           optional={"role": "str"},
+                                           values={"role": frozenset({"arrivals", "control", "sustained", "lighter"})}),
+    "noisy_neighbor_interference_failed": ReasonSpec(frozenset({FAIL}), required={
+        "user_ids": "list[str]", "slowdown": "float", "limit": "float"}),
+    "multi_user_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE})),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -327,7 +394,8 @@ VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
-                                             "correctness", "json", "cancellation", "recovery", "gpu"})
+                                             "correctness", "json", "cancellation", "recovery", "gpu", "prefix",
+                                             "sessions", "consistency", "tools", "multi_user"})
 
 _logger = logging.getLogger(__name__)
 

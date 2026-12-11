@@ -6,6 +6,7 @@ import pytest
 
 from giraffe.multi_user import _planned_observation
 from giraffe.multi_user_metrics import summarize
+from tests.reasons import assert_reasons
 from tests.test_multi_user import settings
 from tests.test_multi_user_metrics import record
 from tests.test_multi_user_scenarios import PROFILE
@@ -151,6 +152,8 @@ def test_recovery_applies_selected_fairness_only_with_qualified_work(
             assert all(user["status"] == "pass" for user in windows["sustained"]["users"])
             assert fairness["ratio"] == 2.5
             assert "Observed delivery fairness failed. Recovery sustained phase." in check.summary
+            assert_reasons(check, "delivery_fairness_failed", sentence="Recovery sustained phase.",
+                           ratio=2.5, limit=1.5, role="sustained")
         elif case == "unequal":
             assert any("assigned profiles differ" in reason for reason in fairness["reasons"])
         elif case.startswith("late_"):
@@ -316,6 +319,10 @@ def test_recovery_baseline_qualifies_tokens_by_matched_work(monkeypatch, local_t
         assert len(users) == 2
         assert {user["status"] for user in users} == {status}
         assert [user["slowdown"] for user in users] == pytest.approx([slowdown, slowdown])
+        if status == "fail":
+            # The recovery slowdown also fails each user, so the user sentence and its code lead (D21).
+            assert_reasons(check, "user_criteria_failed", sentence="Observed per-user recovery failed.",
+                           failed_user_windows=2, user_id="user-01", population=2)
         assert all(phase["output_tokens"] == 8 for user in users for phase in user["phases"].values())
 
     comparison = compare_baseline(current, baseline).baseline

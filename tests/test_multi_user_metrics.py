@@ -5,6 +5,7 @@ import pytest
 
 from giraffe.models import MultiUserCriteria, RequestRecord
 from giraffe.multi_user_metrics import summarize
+from tests.reasons import assert_reasons
 
 
 def record(user, *, identity=None, dispatch=0, end=1000, tokens=100, **changes):
@@ -790,3 +791,38 @@ def test_measured_multi_user_result_keeps_measurement_and_preparation_warning():
     assert summary["windows"][0]["users"][0]["status"] == "measured"
     assert check.summary.startswith("Per-user delivery measured; no acceptance criteria selected.")
     assert "1 request(s) could not be prepared locally" in check.summary
+    assert_reasons(check, "missing_acceptance_limit", sentence="Per-user delivery measured; no acceptance criteria selected.")
+    assert [reason.code for reason in check.reasons] == ["missing_acceptance_limit", "not_dispatched"]
+
+
+def test_failed_user_measurement_leads_the_multi_user_verdict():
+    from giraffe import runner
+    from giraffe.models import RunConfig, Target
+    from giraffe.multi_user import result
+
+    target = Target(name="service", url="http://service", model="test")
+    state = runner._Run(RunConfig(targets=[target], checks=["serving"]), None, None)
+    state.records = [record("user-01", identity=f"ok-{i}", dispatch=i*80, end=i*80+50) for i in range(99)]
+    state.records.append(record("user-02", dispatch=9900, end=10500, status="failed", valid=False))
+    state.observations[target.name]["multi_user"] = observation(state.records)
+    check = result(state, target)
+    assert check.status == "fail"
+    assert_reasons(check, "user_criteria_failed", sentence="1 user measurements failed; user-02 at 2 users:",
+                   failed_user_windows=1, user_id="user-02", population=2)
+
+
+def test_failed_fairness_in_a_window_without_a_role_has_no_role_param():
+    from giraffe import runner
+    from giraffe.models import RunConfig, Target
+    from giraffe.multi_user import result
+
+    target = Target(name="service", url="http://service", model="test")
+    state = runner._Run(RunConfig(targets=[target], checks=["serving"]), None, None)
+    state.records = fairness_records((4, 1))
+    state.observations[target.name]["multi_user"] = fairness_observation(state.records)
+    assert "role" not in state.observations[target.name]["multi_user"]["windows"][0]
+    check = result(state, target)
+    assert check.status == "fail"
+    assert_reasons(check, "delivery_fairness_failed", sentence="Observed delivery fairness failed.",
+                   ratio=2.5, limit=1.2)
+    assert check.reasons[0].params == {"ratio": 2.5, "limit": 1.2}
