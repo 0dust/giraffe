@@ -133,10 +133,17 @@ def test_vllm_scheduler_observer_only_writes_after_native_cache_release(monkeypa
     monkeypatch.delitem(sys.modules, "giraffe.vllm_cancellation_hooks", raising=False)
 
 
-async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tmp_path):
+@pytest.mark.parametrize("changes,outcome,expected", [
+    ({"valid": False, "status": "failed"}, None, "fail"),
+    ({"status": "completed", "valid": False, "output": "", "finish_reason": "length",
+      "error_code": "reasoning_budget_exhausted"}, "budget_exhausted", "inconclusive"),
+    ({"status": "cancelled", "valid": False}, "cancelled", "inconclusive"),
+], ids=["failed", "budget_exhausted", "cancelled"])
+async def test_unfinished_ollama_reference_stops_without_dispatching_cancellation(tmp_path, changes, outcome, expected):
     from giraffe.backend_cancellation import exercise
     from giraffe.fixtures import builtin_fixtures
     from giraffe.models import RunConfig
+    from giraffe.request_outcome import request_outcome
 
     path = tmp_path / "server.log"
     path.write_text('Listening on 127.0.0.1:11435\nmsg=load request="{Operation:commit Parallel:1 KvSize:1024}"\n')
@@ -144,6 +151,9 @@ async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tm
                     metrics_profile="ollama", deployment={"serving": {"parallelism": 1, "exclusive": True}})
     config = RunConfig(targets=[target], checks=["cancellation"], test_options={"cancellation": {
         "backend_verification": "required", "server_log": str(path), "samples": 1}})
+    record = control(**changes)
+    if outcome:
+        assert request_outcome(record) == outcome
 
     class Run:
         observations = {"local": {}}
@@ -154,11 +164,73 @@ async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tm
 
         async def request(self, target, client, spec):
             self.calls.append(spec)
-            return control(valid=False, status="failed")
+            return record
 
     run = Run()
     run.config = config
     await exercise(run, target, None, builtin_fixtures(config))
     assert len(run.calls) == 1 and run.calls[0].cancel_after_chunks is None
     evidence = run.observations["local"]["backend_cancellation"]
-    assert evidence["status"] == "fail" and evidence["probes"][0]["stage"] == "reference"
+    probe = evidence["probes"][0]
+    assert evidence["status"] == expected and probe["status"] == expected and probe["stage"] == "reference"
+
+
+@pytest.mark.parametrize("mode,expected,cause", [
+    ("budget", "inconclusive", "reasoning_budget"), ("http_500", "fail", "backend_failed")])
+def test_runner_reports_unfinished_ollama_reference(monkeypatch, tmp_path, mode, expected, cause):
+    import uuid
+
+    from giraffe import runner
+    from giraffe.models import RunConfig
+    from giraffe.request_outcome import request_outcome
+    from tests.virtual_clock import run_virtual
+
+    path = tmp_path / "server.log"
+    path.write_text('Listening on 127.0.0.1:11435\nmsg=load request="{Operation:commit Parallel:1 KvSize:1024}"\n')
+
+    class Client:
+        def __init__(self, *args, max_connections=None):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def execute(self, spec, **kwargs):
+            base = dict(id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                        check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
+                        requested_max_tokens=spec.max_tokens, observed_model="tiny")
+            if spec.scenario == "backend_cancel_control":
+                if mode == "budget":
+                    record = RequestRecord(**base, status="completed", valid=False, output="", finish_reason="length",
+                                           error_code="reasoning_budget_exhausted", http_status=200)
+                    assert request_outcome(record) == "budget_exhausted"
+                    return record
+                return RequestRecord(**base, status="failed", http_status=500, error="HTTP 500")
+            status = "cancelled" if spec.scenario == "client_cancel" else "timeout" if spec.scenario == "client_deadline" else "completed"
+            output = ("blue [END] green" if spec.fixture_id.startswith("limits.stop_control")
+                      else "blue" if spec.fixture_id == "limits.stop.v1"
+                      else str(spec.expected or "answer") if spec.scorer != "none" else "1 2")
+            return RequestRecord(**base, status=status, valid=status == "completed", output=output, output_tokens=1,
+                                 first_output_ms=1, elapsed_ms=2, client_cancelled_ms=2 if status == "cancelled" else None,
+                                 answer_chunks=spec.cancel_after_chunks or 1, http_status=200,
+                                 finish_reason=None if status == "cancelled" else "stop",
+                                 client_cancelled_at_ns=1 if spec.scenario == "client_cancel" else None)
+
+    monkeypatch.setattr(runner, "LLMClient", Client)
+    config = RunConfig(targets=[Target(name="local", url="http://127.0.0.1:11435/v1", model="tiny", metrics_profile="ollama",
+                                       deployment={"serving": {"parallelism": 1, "exclusive": True}})],
+                       checks=["cancellation"], max_requests=20, max_duration_seconds=2,
+                       test_options={"cancellation": {"backend_verification": "required", "samples": 1,
+                                                      "server_log": str(path)}})
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    check = next(c for c in report.checks if c.id == "cancellation")
+    assert check.status == expected and check.metrics["mechanism_cause"] == cause
+    assert check.metrics["backend_cancellation"]["probes"][0]["stage"] == "reference"
+    if mode == "budget":
+        assert runner._REFERENCE_BUDGET in check.summary
+        for text in ("follow-up output budget", "inspect runtime evidence", "0 tokens"):
+            assert text not in check.summary
+        assert "max_output_tokens" in check.summary

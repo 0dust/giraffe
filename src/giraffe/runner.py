@@ -2515,6 +2515,7 @@ def _answered_failures(records: list[RequestRecord], warm: list[RequestRecord]) 
 
 
 _FOLLOWUP_BUDGET = "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."
+_REFERENCE_BUDGET = "Reasoning exhausted the reference output budget before an answer; backend cancellation is unverified."
 
 
 def _followup_result(records: list[RequestRecord], failures: list[dict]) -> dict:
@@ -3038,9 +3039,11 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                                "followup": _followup_result(records, answer_failures)}
             if backend["status"] == "fail":
                 status, summary, cause = "fail", "Backend cancellation or follow-up inference failed.", "backend_failed"
-            elif status == "pass" and backend["status"] == "inconclusive" and any(
-                    r.scenario == "backend_cancel_followup" and request_outcome(r) == "budget_exhausted" for r in records):
-                status, summary, cause = "inconclusive", _FOLLOWUP_BUDGET, "reasoning_budget"
+            elif status == "pass" and backend["status"] == "inconclusive" and (exhausted := {
+                    r.scenario for r in records if r.scenario in {"backend_cancel_followup", "backend_cancel_control"}
+                    and request_outcome(r) == "budget_exhausted"}):
+                status, summary, cause = ("inconclusive", _FOLLOWUP_BUDGET if "backend_cancel_followup" in exhausted
+                                          else _REFERENCE_BUDGET, "reasoning_budget")
             elif status == "pass" and backend["status"] in {"inconclusive", "blocked"}:
                 status, summary, cause = backend["status"], backend["summary"], "backend_unverified"
             elif status == "pass" and backend["status"] == "pass":
