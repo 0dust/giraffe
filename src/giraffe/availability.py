@@ -442,31 +442,38 @@ def client_ttft(key, row, f):
 
 
 def token_timing(key, row, f):
-    """ITL and direct TPOT share one per-reply eligibility rule, so they share its explanation."""
+    """ITL and direct TPOT share one per-reply eligibility rule, so they share its explanation.
+
+    An observed exclusion reason explains the gap first; only unproven token counts
+    look to the logprobs probe evidence for why the tokens could not be proven.
+    """
     from . import states
     evidence = f.token_evidence["logprobs"]
+    code, count = f.dominant(f.token_timing_reasons)
+    m = f.n_good
+    if code == "no_timing":
+        return LEGACY_TIMING
+    if code == "not_streamed":
+        return nonstreamed(f)
+    if code == "no_usage":
+        return usage(key, row, f)
+    if code in {"reasoning_unseparated", "short_answer"}:
+        return pace_reason(key, f, code, count)
+    if code == "truncated":
+        return Explanation("data_missing", f"Receipt-event evidence was truncated on {count}/{m} valid replies.", "Collect a shorter response.")
+    if code == "reasoning_inline":
+        return Explanation("data_missing", f"Reasoning appeared inline in the answer on {count}/{m} replies, so answer tokens have no separate arrival times.",
+                           "Use a server reasoning parser that returns reasoning as a separate field.")
+    if code == "single_arrival":
+        return Explanation("data_missing", f"Every answer token arrived in one network read on {count}/{m} replies, so there is no interval to time.",
+                           "Raise the output length; if answers are long and still arrive at once, something is buffering the stream before Giraffe reads it.")
+    if code not in (None, "unproven_tokens"):
+        return Explanation("data_missing", "No answer-arrival interval with proven token counts was recorded.",
+                           "Open the streamed content-event evidence for these requests.")
     if evidence.get(states.TOKEN_EVIDENCE_SUPPORTED):
-        code, count = f.dominant(f.token_timing_reasons)
-        m = f.n_good
-        if code == "no_timing":
-            return LEGACY_TIMING
-        if code == "not_streamed":
-            return nonstreamed(f)
-        if code == "no_usage":
-            return usage(key, row, f)
-        if code in {"reasoning_unseparated", "short_answer"}:
-            return pace_reason(key, f, code, count)
-        if code == "truncated":
-            return Explanation("data_missing", f"Receipt-event evidence was truncated on {count}/{m} valid replies.", "Collect a shorter response.")
-        if code == "reasoning_inline":
-            return Explanation("data_missing", f"Reasoning appeared inline in the answer on {count}/{m} replies, so answer tokens have no separate arrival times.",
-                               "Use a server reasoning parser that returns reasoning as a separate field.")
         if code == "unproven_tokens":
             return Explanation("data_missing", f"Streamed logprobs did not account for every answer token or did not match usage on {count}/{m} valid replies.",
                                "Check that every streamed answer chunk carries logprobs.content and that usage counts match the streamed tokens.")
-        if code == "single_arrival":
-            return Explanation("data_missing", f"Every answer token arrived in one network read on {count}/{m} replies, so there is no interval to time.",
-                               "Raise the output length; if answers are long and still arrive at once, something is buffering the stream before Giraffe reads it.")
         return Explanation("data_missing", "No answer-arrival interval with proven token counts was recorded.",
                            "Open the streamed content-event evidence for these requests.")
     if evidence.get(states.TOKEN_EVIDENCE_REJECTED):

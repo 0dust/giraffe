@@ -21,7 +21,8 @@ from .availability import action_commands, window_check_ids
 from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
 
-PERFORMANCE_SCHEMA = 1
+# Bump whenever a derived metric definition changes: stored summaries of another version are recomputed.
+PERFORMANCE_SCHEMA = 2
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),

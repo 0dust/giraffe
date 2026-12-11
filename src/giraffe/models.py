@@ -2755,7 +2755,11 @@ class RunReport(PersistedModel):
 
     @model_validator(mode="after")
     def aggregate_performance(self, info: ValidationInfo):
-        self._stored_derived = "performance" in self.model_fields_set
+        from .performance import PERFORMANCE_SCHEMA
+
+        # A stored summary is a cache: trust it only when this code derived it the same way.
+        self._stored_derived = ("performance" in self.model_fields_set
+                                and self.performance.get("performance_schema") == PERFORMANCE_SCHEMA)
         if not (info.context or {}).get("metadata_only"):
             from .performance import build_performance
             from .conditions import aggregate_conditions, scheduled_multi_user_window
@@ -2764,8 +2768,8 @@ class RunReport(PersistedModel):
 
             refresh_saved_pack_labels(self)
             missing = {"performance", "conditions"} - self.model_fields_set
-            if "performance" in missing or self._stored_derived:
-                self.performance = build_performance(self)
+            # Reuses a current stored summary; derives a missing or stale one from request evidence.
+            self.performance = build_performance(self)
             if "conditions" in missing or any(
                     row.get("planned_kind") != "exact" and scheduled_multi_user_window(row.get("condition_id"))
                     for row in self.conditions):

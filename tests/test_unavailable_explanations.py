@@ -356,6 +356,19 @@ def test_goodput_not_pooled_has_a_matching_next_step():
     assert row['action'] == 'Choose a single load point in the Measurement menu.'
 
 
+def test_observed_missing_usage_explains_token_timing_without_a_recorded_probe():
+    events = [{"kind": "answer", "at_ms": 10, "read_id": 1, "token_count": 1},
+              {"kind": "answer", "at_ms": 100, "read_id": 2, "token_count": 2}]
+    value = issue_report(**{**PACE_BASE, "output_tokens": None, "completion_tokens": None, "output_events": events})
+    assert all(r.workload.get("token_evidence") is None and r.token_timing_reason[0] == "no_usage" for r in value.requests)
+    rows = summary(value)["metrics"]
+    for key in ("itl", "tpot_direct"):
+        row = rows[key]
+        assert row["value"] is None and row["cause"] == "data_missing"
+        assert row["reason"] == f"The endpoint returned no token counts (usage.completion_tokens) on 5/5 valid replies for {row['label'].lower()}."
+        assert "probe" not in row["reason"]
+
+
 def test_held_concurrency_and_itl_probe_guidance_use_window_facts():
     value = report([record(**PACE_BASE, check_ids=['load'], load_point={'pattern': 'concurrent'})],
                    config={'targets': [{'name': 't'}], 'checks': ['load'], 'stream': True,

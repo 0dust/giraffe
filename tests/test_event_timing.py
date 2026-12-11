@@ -429,7 +429,7 @@ def test_missing_answer_usage_names_its_cause(monkeypatch, usage, code):
 
 
 @pytest.mark.parametrize(("stop_token", "finish_on_delta", "tpot"), [
-    ("", True, 200 / 3), ("<|im_end|>", True, 200 / 2), ("<|im_end|>", False, None)])
+    ("", True, 200 / 2), ("<|im_end|>", True, 200 / 2), ("<|im_end|>", False, None)])
 def test_stop_token_accepted_in_the_last_speculative_step(monkeypatch, stop_token, finish_on_delta, tpot):
     # vLLM decodes the stop token's logprob entry but leaves its text out of the delta.
     # Not a live capture.
@@ -442,9 +442,26 @@ def test_stop_token_accepted_in_the_last_speculative_step(monkeypatch, stop_toke
         assert record.output_events[-1]["token_count"] is None
         assert record.token_timing_reason[0] == "unproven_tokens" and record.itl_ms is None
     else:
-        assert record.output_events[-1]["token_count"] == (3 if stop_token == "" else 2)
+        assert record.output_events[-1]["token_count"] == 2
         assert record.tpot_direct_ms == pytest.approx(tpot)
         assert record.itl_ms == pytest.approx([200])
+
+
+@pytest.mark.parametrize("stop_token", ["", "<|im_end|>"])
+def test_grouped_reads_exclude_the_stop_entry_however_it_renders(monkeypatch, stop_token):
+    def run(stop_tokens, usage):
+        return streamed(monkeypatch, [answer(.1, "AB", ["A", "B"]),
+            (.3, sse({"content": "CD"}, finish="stop", usage={"completion_tokens": usage}, tokens=["C", "D", *stop_tokens])),
+            (.4, b"data: [DONE]\n\n")])
+
+    record = run([stop_token], 5)
+    assert record.output_events[-1]["token_count"] == 2
+    assert record.tpot_direct_ms == pytest.approx(100)
+    assert record.tpot_direct_ms == pytest.approx(run(["<|im_end|>"], 5).tpot_direct_ms)
+    # A stop chunk without a stop entry still counts every part.
+    plain = run([], 4)
+    assert plain.output_events[-1]["token_count"] == 2
+    assert plain.tpot_direct_ms == pytest.approx(100)
 
 
 def test_stop_token_drop_needs_a_stop_finish(monkeypatch):

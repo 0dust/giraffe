@@ -5,7 +5,7 @@ import json
 import pytest
 
 from giraffe.models import RequestRecord, RunReport
-from giraffe.performance import build_performance, completion_buckets, concurrency_series
+from giraffe.performance import PERFORMANCE_SCHEMA, build_performance, completion_buckets, concurrency_series
 from tests.performance_fixture import synthetic_report_1000
 
 
@@ -28,7 +28,7 @@ def summary(value, target=0, window=None):
 
 def test_new_and_legacy_reports_expose_versioned_contract():
     value = report([record()])
-    assert value.performance["performance_schema"] == 1
+    assert value.performance["performance_schema"] == PERFORMANCE_SCHEMA
     old = value.model_dump()
     old.pop("performance")
     hydrated = RunReport.model_validate(old)
@@ -313,6 +313,24 @@ def test_multitoken_arrivals_keep_direct_tpot_and_itl_with_grouping_detail():
                              "ITL is the gap between arrivals.")
     assert data["distributions"]["itl"]["detail"] is None
     assert data["distributions"]["answer_read_gap"]["value"]["median"] == 300
+
+
+@pytest.mark.parametrize("schema", [PERFORMANCE_SCHEMA - 1, PERFORMANCE_SCHEMA])
+def test_stored_performance_is_reused_only_at_the_current_schema(schema):
+    r=record(timing_schema=1, output_tokens=4, completion_tokens=4,
+        output_events=answer_events((100,1,1),(400,2,3)))
+    raw=report([r]).model_dump(mode="json")
+    target=raw["performance"]["targets"][0]
+    window=target["default_window"]
+    raw["performance"]["performance_schema"]=schema
+    target["summaries"][window]["metrics"]["itl"]["value"]=987
+    loaded=RunReport.model_validate(raw)
+    default=build_performance(loaded)["targets"][0]["summaries"][window]["metrics"]["itl"]["value"]
+    explicit=build_performance(loaded, target="t", window=window)["targets"][0]["summaries"][window]["metrics"]["itl"]["value"]
+    assert explicit == 300
+    assert loaded._stored_derived is (schema == PERFORMANCE_SCHEMA)
+    assert default == (987 if schema == PERFORMANCE_SCHEMA else explicit)
+    assert loaded.performance["performance_schema"] == PERFORMANCE_SCHEMA
 
 
 def test_single_token_arrivals_have_no_grouping_detail_and_exclusions_name_reasons():
