@@ -256,6 +256,20 @@ def _identities(records):
             (row.scenario, row.condition_id, (row.load_point or {}).get("point_id")) if value}
 
 
+def _stage_population(group, window):
+    """Requests the scheduler admitted to one stage, dispatched or not.
+
+    Transport dispatch follows local preparation, so a request the stage admitted
+    while sending can reach transport at or after its sending end. Stage ids are
+    unique within a run, so ownership is the record's identity. Only a legacy
+    stage id that no record names falls back to dispatch while sending.
+    """
+    if window.get("ownership") == "scheduler":
+        return [r for r in group if str(window["stage_id"]) in _identities([r])]
+    left, right = window["start_ms"], window["sending_end_ms"]
+    return [r for r in group if r.dispatch_ms is not None and left <= r.dispatch_ms < right]
+
+
 def _cohort_schedule(group, all_records, observation):
     """Only this workload's sending stages and their recorded drain intervals.
 
@@ -361,10 +375,10 @@ def _window_summary(report, target, window, records, series, observation):
     start, end = window["start_ms"], window["end_ms"]
     duration = (end-start) / 1000 if start is not None and end is not None and end > start else None
     stage = window["kind"] == "stage"
-    # A stage is the work dispatched while it was sending, followed through its
-    # own drain, so rates divide that work by sending + drain seconds.
+    # A stage is the work its scheduler admitted while sending, followed through
+    # its own drain, so rates divide that work by sending + drain seconds.
     if stage:
-        population = [r for r in records if r.dispatch_ms is not None and start <= r.dispatch_ms < window["sending_end_ms"]]
+        population = _stage_population(records, window)
         finished = [r for r in population if r.completed_ms is not None]
     else:
         population = records
@@ -479,7 +493,7 @@ def _window_summary(report, target, window, records, series, observation):
     put("latency_attainment", judgements or None, "Latency-limit attainment", "responses",
         "Existing per-response load criteria; no new acceptance decision", samples=len(judgements))
     def rate_source(what, full):
-        return (f"{what} of requests dispatched in this stage / sending + drain seconds; the drain tail runs with fewer "
+        return (f"{what} of requests this stage admitted / sending + drain seconds; the drain tail runs with fewer "
                 "requests in flight, as in the Load table. The Load table counts every completed response, including "
                 "invalid ones, and needs every token count known; this counts valid completions and totals the known subset."
                 if stage else full)
@@ -522,16 +536,26 @@ def _window_summary(report, target, window, records, series, observation):
     metrics["completion_throughput"]["semantically_identical_to_answer"] = identical
     dist("output_rate", [r.output_tokens*1000/r.elapsed_ms for r in good if r.output_tokens is not None and r.elapsed_ms > 0],
          "Output rate per request", "tok/s", "Answer tokens / whole request latency; distinct from streaming generation pace")
-    occupancy = concurrency_series(records, start, end) if start is not None and end is not None else dict(points=[], peak=None, average=None, sample_count=0)
+    empty = dict(points=[], peak=None, average=None, sample_count=0)
+    occupancy = concurrency_series(records, start, end) if start is not None and end is not None else empty
+    # The workload-wide chart, peak and average are context: other stages'
+    # requests can still be in flight. Per-in-flight ratios divide this stage's
+    # throughput by this stage's own occupancy.
+    own_occupancy = (concurrency_series(population, start, end) if start is not None and end is not None else empty) if stage else occupancy
     for key, label in (("peak", "Peak concurrency"), ("average", "Average concurrency")):
-        put(key+"_concurrency", occupancy[key], label, "requests", "Request lifetimes clipped to window; time weighted average", samples=occupancy["sample_count"])
+        put(key+"_concurrency", occupancy[key], label, "requests",
+            "This workload's request lifetimes clipped to the stage window, including other stages' requests still in flight; time weighted average"
+            if stage else "Request lifetimes clipped to window; time weighted average", samples=occupancy["sample_count"])
     config = report.manifest.get("config", {})
     put("configured_ceiling", config.get("concurrency"), "Configured ceiling", "requests", "Configuration; never used as intended concurrency",
         reason=None if config.get("concurrency") is not None else "Not set.", action=None if config.get("concurrency") is not None else "Optionally set Simultaneous limit.")
     for prefix in ("output", "total"):
         rate = metrics[prefix+"_throughput"]["value"]
-        put(prefix+"_per_in_flight", rate/occupancy["average"] if rate is not None and occupancy["average"] else None,
-            prefix.capitalize()+" throughput per in-flight request", "tok/s/request", "Window token throughput / time-weighted average concurrency; not individual generation speed")
+        put(prefix+"_per_in_flight", rate/own_occupancy["average"] if rate is not None and own_occupancy["average"] else None,
+            prefix.capitalize()+" throughput per in-flight request", "tok/s/request",
+            "Stage token throughput / time-weighted average of this stage's own requests in flight; not individual generation speed"
+            if stage else "Window token throughput / time-weighted average concurrency; not individual generation speed",
+            samples=own_occupancy["sample_count"])
     health = report.observations.get("client_timing_health", {})
     quality = qualify(population, health, threshold(population), legacy_max_lag_ms=report.observations.get("generator_max_lag_ms", 0))
     put("timing_quality", quality, "Latency samples affected", "requests", "Existing overlapping client timing qualification")
@@ -540,10 +564,10 @@ def _window_summary(report, target, window, records, series, observation):
     put("max_event_loop_delay", max((w["lag_ms"] for w in pauses), default=None), "Maximum event-loop delay", "ms", "Client scheduling health; cause not established", samples=len(pauses),
         state="measured" if pauses else "not_observed", reason=None if pauses else "No delays above recording threshold in this window.")
     put("delayed_intervals", len(pauses) if health else None, "Delayed sampling intervals", "intervals", "Client scheduling health")
-    dispatched = population if stage else [r for r in records if start is not None and r.dispatch_ms is not None and start <= r.dispatch_ms <= end]
+    dispatched = [r for r in population if r.dispatch_ms is not None] if stage else [r for r in records if start is not None and r.dispatch_ms is not None and start <= r.dispatch_ms <= end]
     sending = window["sending_s"] if stage else duration
     put("dispatch_rate", len(dispatched)/sending if sending else None, "Observed dispatch rate", "req/s",
-        "Dispatches while this stage was sending / sending seconds" if stage else "Dispatches within selected window / window seconds", samples=len(dispatched))
+        "Dispatched requests this stage admitted / sending seconds" if stage else "Dispatches within selected window / window seconds", samples=len(dispatched))
     for key, field, label in (("client_preparation", "client_preparation_ms", "Client preparation"), ("client_wait", "client_wait_ms", "Client wait"),
                              ("dispatch_delay", "dispatch_lag_ms", "Dispatch delay"), ("arrival_first_output", "arrival_first_output_ms", "Arrival-to-output latency"),
                              ("arrival_completion", "arrival_elapsed_ms", "Arrival-to-completion latency")):
@@ -921,10 +945,11 @@ def _baseline_rows(report, target, window, records, put):
 def _window_catalog(name, records, observation):
     """Cohorts, the default cohort and every selectable window of one target.
 
-    A stage is the work dispatched while it was sending, measured through its
-    own drain. Consecutive sending rows sharing one stage id (multi-user
+    A stage is the work its scheduler admitted while sending, measured through
+    its own drain. Consecutive sending rows sharing one stage id (multi-user
     activation steps) share one drain and form one stage.
     """
+    known = _identities(records)
     groups = defaultdict(list)
     for record in records:
         groups[_cohort(record)].append(record)
@@ -984,9 +1009,12 @@ def _window_catalog(name, records, observation):
                 position += 1
             left = first["start_ms"]
             right = last.get("end_ms") if last.get("end_ms") is not None else end
-            if start is None or end is None or right < start or left > end:
+            if right is None:
                 continue
-            population = [row for row in group if row.dispatch_ms is not None and left <= row.dispatch_ms < right]
+            # Owned requests count even when every one reached transport after sending ended.
+            ownership = "scheduler" if str(first["stage_id"]) in known else "dispatch_time"
+            population = _stage_population(group, dict(stage_id=str(first["stage_id"]), ownership=ownership,
+                                                       start_ms=left, sending_end_ms=right))
             if not population:
                 continue
             finish = (drain["end_ms"] if drain is not None and drain.get("end_ms") is not None else
@@ -994,13 +1022,14 @@ def _window_catalog(name, records, observation):
             item = dict(id=f"stage:{rows[0]}:{cohort}", target=name, kind="stage",
                 label=" → ".join(dict.fromkeys(_stage_label(stages[index]) for index in rows if stages[index].get("kind") != "drain")),
                 workload_label=descriptor["label"], cohort_id=cohort, stage_id=first["stage_id"],
-                cohort_check=descriptor["check"], check_ids=sorted(window_check_ids({}, group)),
+                cohort_check=descriptor["check"], check_ids=sorted(window_check_ids({}, group)), ownership=ownership,
                 schedule_indices=rows, start_ms=left, sending_end_ms=right, end_ms=finish,
                 duration_s=(finish-left)/1000, sending_s=(right-left)/1000, drain_s=(finish-right)/1000,
-                request_count=len(population), dispatch_count=len(population),
+                request_count=len(population), dispatch_count=sum(row.dispatch_ms is not None for row in population),
                 completion_count=sum(row.completed_ms is not None for row in population), includes_startup=False,
                 includes_drain=True,
-                population="Requests dispatched while this stage was sending, followed to completion through its own drain; occupancy counts this workload's requests in flight over the window.")
+                population="Requests this stage's scheduler admitted while sending, followed to completion through its own drain; "
+                           "per-in-flight ratios use this stage's own occupancy, the concurrency chart counts this workload's requests in flight.")
             _window_labels(item, start)
             windows.append(item)
     if not windows:

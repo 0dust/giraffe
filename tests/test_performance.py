@@ -640,3 +640,61 @@ def test_stage_rates_do_not_depend_on_which_side_of_the_cutoff_a_request_finishe
     assert metrics["request_throughput"]["value"] == pytest.approx(15/20)
     assert metrics["dispatch_rate"]["value"] == pytest.approx(16/10)
     assert metrics["response_latency"]["sample_count"] == 15
+
+
+def test_stage_keeps_requests_it_admitted_that_reached_transport_at_or_after_its_cutoff():
+    # Issue 195 review: transport dispatch follows local preparation, so a request
+    # the scheduler admitted while sending can be dispatched at or after the
+    # sending end. It is still the stage's work; one never sent stays counted as
+    # attempted but not dispatched, as in the Load table group.
+    unsent = record("e", start=0, end=0, condition_id="c1").model_copy(update={
+        "dispatch_ms": None, "completed_ms": None, "status": "failed", "valid": False, "not_dispatched": True})
+    value = staged([record("a", start=0, end=400, condition_id="c1", output_tokens=32),
+                    record("b", start=400, end=900, condition_id="c1", output_tokens=32),
+                    record("c", start=1000, end=1500, condition_id="c1", output_tokens=32),
+                    record("d", start=1200, end=2000, condition_id="c1", output_tokens=32), unsent], [
+        dict(stage_id="c1", kind="concurrency", label="C1", start_ms=0, end_ms=1000, intended_concurrency=1),
+        dict(stage_id="c1.drain", kind="drain", start_ms=1000, end_ms=3000, intended_concurrency=0)])
+    stage, = [w for w in value.performance["targets"][0]["windows"] if w["kind"] == "stage"]
+    result = summary(value, window=stage["id"])
+    metrics = result["metrics"]
+    assert {value.requests[index].id for index in result["request_row_indices"]} == {"a", "b", "c", "d", "e"}
+    assert (metrics["attempted"]["value"], metrics["completed"]["value"], metrics["not_dispatched"]["value"]) == (5, 4, 1)
+    assert metrics["answer_tokens"]["value"] == 128
+    assert metrics["output_throughput"]["value"] == pytest.approx(128/3)
+    assert metrics["dispatch_rate"]["value"] == pytest.approx(4/1)
+    assert (stage["request_count"], stage["dispatch_count"], stage["completion_count"]) == (
+        metrics["attempted"]["value"], metrics["dispatch_rate"]["sample_count"], metrics["request_throughput"]["sample_count"])
+
+
+def test_stage_whose_requests_all_reached_transport_during_drain_stays_selectable():
+    # A burst offered before the cutoff can reach transport only during drain.
+    value = staged([record("a", start=1100, end=1600, condition_id="burst", output_tokens=8),
+                    record("b", start=1200, end=1800, condition_id="burst", output_tokens=8)], [
+        dict(stage_id="burst", kind="arrival_rate", pattern="bursts", start_ms=0, end_ms=1000),
+        dict(stage_id="burst.drain", kind="drain", start_ms=1000, end_ms=2000)])
+    stage, = [w for w in value.performance["targets"][0]["windows"] if w["kind"] == "stage"]
+    assert (stage["request_count"], stage["dispatch_count"], stage["completion_count"]) == (2, 2, 2)
+    metrics = summary(value, window=stage["id"])["metrics"]
+    assert (metrics["attempted"]["value"], metrics["completed"]["value"]) == (2, 2)
+    assert metrics["request_throughput"]["value"] == pytest.approx(2/2)
+
+
+def test_overlapping_stage_throughput_per_in_flight_uses_its_own_occupancy():
+    # Issue 195 review: C16 follows C32, whose requests are still in flight. The
+    # numerator is C16's own throughput, so the ratio divides by C16's own
+    # occupancy; the workload-wide concurrency remains context.
+    value = synthetic_report_1000()
+    windows = build_performance(value)["targets"][0]["windows"]
+    stage = [w for w in windows if w["kind"] == "stage" and w["stage_id"] == "synthetic_stage_2"][0]
+    result = build_performance(value, window=stage["id"])["targets"][0]["summaries"][stage["id"]]
+    metrics = result["metrics"]
+    own = [r for r in value.requests if r.scenario == "synthetic_stage_2"]
+    workload = concurrency_series(value.requests, stage["start_ms"], stage["end_ms"])["average"]
+    stage_average = concurrency_series(own, stage["start_ms"], stage["end_ms"])["average"]
+    assert workload > stage_average
+    assert metrics["average_concurrency"]["value"] == pytest.approx(workload)
+    assert result["actual_concurrency"]["average"] == pytest.approx(workload)
+    for prefix in ("output", "total"):
+        assert metrics[prefix+"_per_in_flight"]["value"] == pytest.approx(metrics[prefix+"_throughput"]["value"] / stage_average)
+    assert metrics["output_per_in_flight"]["value"] == pytest.approx(30.37, abs=0.01)
