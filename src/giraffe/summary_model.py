@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import states
+from . import reason_codes as rc, states
 from .conditions import condition_labels
 from .deployment import placement_visible, redact_url
 from .check_verdicts import caveat_text
@@ -379,7 +379,9 @@ def checks_with_baseline_notes(report: RunReport) -> list[tuple[CheckResult, str
                 if (target["name"], check_id) not in present:
                     checks.append(CheckResult(id=check_id, target=target["name"],
                         title=CHECK_NAMES.get(check_id, check_id), status=states.CHECK_BLOCKED,
-                        summary=report.abort_reason or "Run blocked before this check could execute."))
+                        summary=report.abort_reason or "Run blocked before this check could execute.",
+                        reasons=[rc.reason("run_blocked_before_check")]))
+                    rc.check_reasons(checks[-1], labelled=True)
     notes: dict[tuple[str, str], str] = {}
     baseline = report.baseline or {}
     for comparison in report.checks:

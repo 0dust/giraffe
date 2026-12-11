@@ -23,6 +23,12 @@ Where you see it: `report.json` `overall` and `checks[].status`, CLI JSON `outco
 
 - A `skipped` overall verdict exits 2.
 - Exit 3 wins over the verdict when a required check is blocked or a target had a client error, so `outcome` can be `fail` with exit code 3.
+- A guard can block a valid configuration before the suite starts; no run report is written. The CLI JSON
+  object then has `outcome` `blocked`, the guard's `message` and `reasons`, one entry in the shape of
+  `checks[].reasons`: `{"code": "blocked_before_start", "params": {"blocker": ...}}`. `blocker` is
+  `preflight_failed` (the object also names the `target`), `tokenizer_unavailable` or `open_file_limit`
+  (the object also lists the guard's `errors`). `--junit` and `--summary-md` show each selected check as
+  blocked with the same message.
 - `--fail-on` never changes exit 3 or 130.
 
 | Check status | JUnit mapping |

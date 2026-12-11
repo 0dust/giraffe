@@ -6,6 +6,12 @@ branch; the English sentence written beside it is never parsed.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+import logging
+import math
+from typing import Any
+
 # Request-level diagnostics: ``RequestRecord.error_code``.
 # Codes the readers use.
 REASONING_BUDGET_EXHAUSTED = "reasoning_budget_exhausted"
@@ -93,3 +99,207 @@ REQUEST_ERROR_CODES: frozenset[str] = frozenset(
 API_KEY_ENV_NOT_SET = "api_key_env_not_set"
 HEADER_ENV_NOT_SET = "header_env_not_set"
 CLIENT_SETUP_ERROR_CODES: frozenset[str] = frozenset({API_KEY_ENV_NOT_SET, HEADER_ENV_NOT_SET})
+
+
+# --- Verdict reasons: ``CheckResult.reasons`` -------------------------------------------------
+# ``reasons[0]`` is the cause the check's final summary states; later entries are context.
+# Each code labels existing branches; params are counts, limits, durations, booleans,
+# closed-vocabulary strings and Giraffe- or config-defined identifiers (never URLs,
+# paths, exception text, server text or model output).
+
+PASS, FAIL, INCONCLUSIVE, SKIPPED, BLOCKED = "pass", "fail", "inconclusive", "skipped", "blocked"
+NON_PASS = frozenset({FAIL, INCONCLUSIVE, SKIPPED, BLOCKED})
+# Param types: "int", "float", "bool", "str", "list[str]".
+PARAM_TYPES = frozenset({"int", "float", "bool", "str", "list[str]"})
+
+
+@dataclass(frozen=True)
+class ReasonSpec:
+    """Statuses a code allows when it leads, and its declared params."""
+    statuses: frozenset[str]
+    required: Mapping[str, str] = field(default_factory=dict)
+    optional: Mapping[str, str] = field(default_factory=dict)
+    # Closed vocabularies of ``str`` / ``list[str]`` params: a frozenset, or the name
+    # of a ``giraffe.states`` set read when checking (this module imports nothing).
+    values: Mapping[str, frozenset[str] | str] = field(default_factory=dict)
+
+
+# reporting.connection_summary's transport classes (a test keeps the two equal).
+CONNECTION_ERROR_CLASSES = ("ConnectError", "ConnectTimeout", "SSLError", "ConnectionError",
+                            "ConnectionRefusedError", "ProxyError", "UnsupportedProtocol")
+CLIENT_SETUP_CAUSES = frozenset({"credential_env_missing", "http_client_error", "local_os_error",
+                                 "tokenizer_unavailable"})
+BLOCKERS = frozenset({"open_file_limit", "tokenizer_unavailable", "preflight_failed"})
+UNMAPPED_CAUSE = "unmapped_cause"
+# states.STOP_KINDS, and none where no stop cause is latched.
+STOP_KIND_VALUES = frozenset({"user", "cancelled", "duration", "request_budget", "error_threshold", "rate_limit",
+                              "endpoints_unresponsive", "memory", "none"})
+
+VERDICT_REASONS: dict[str, ReasonSpec] = {
+    # Cross-cutting overlays after the ladder (runner._checks, runner._run_suite).
+    # run_stopped_by_user: sent = the run's own test requests that were sent, run-wide: the published request_counts
+    # sent minus budget_exempt (preflight and restart-readiness probes), not the published sent itself, so it is in
+    # the unit of planned = the planned charged total (else max_requests), raised to sent. The sentence counts
+    # retained records instead, so it can differ from both.
+    "run_stopped_by_user": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"sent": "int", "planned": "int"}),
+    "budget_limited": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}),
+                                 optional={"minimum": "int", "observed": "int", "planned": "int"}),
+    "time_limited": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "max_duration_seconds": "float", "minimum_seconds": "int", "settle_seconds": "float",
+        "observed": "int", "planned": "int"}),
+    "error_threshold_reached": ReasonSpec(frozenset({INCONCLUSIVE}), required={"max_errors": "int"}),
+    "endpoint_unavailable": ReasonSpec(frozenset({FAIL, INCONCLUSIVE, BLOCKED}),
+                                       required={"error_classes": "list[str]"},
+                                       values={"error_classes": frozenset(CONNECTION_ERROR_CLASSES)}),
+    "not_dispatched": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"count": "int"}),
+    "client_setup_failed": ReasonSpec(frozenset({BLOCKED}), required={"setup_cause": "str"},
+                                      values={"setup_cause": CLIENT_SETUP_CAUSES}),
+    "internal_error": ReasonSpec(frozenset({BLOCKED, INCONCLUSIVE})),
+    "memory_limit_reached": ReasonSpec(frozenset({INCONCLUSIVE}),
+                                       required={"growth_mib": "int", "limit_mib": "int"}),
+    "endpoint_unresponsive": ReasonSpec(frozenset({INCONCLUSIVE}),
+                                        required={"silence_seconds": "float", "consecutive_failures": "int"}),
+    # A latched stop with no code of its own (runner._Run.stop_cause_reason: cancelled, rate_limit).
+    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stop_kind": "str"},
+                              values={"stop_kind": STOP_KIND_VALUES}),
+    # Journal recovery (evidence._recovered_report).
+    "giraffe_stopped_before_finish": ReasonSpec(frozenset({INCONCLUSIVE}), required={"requests_recorded": "int"}),
+    # Baseline comparison check (reporting.compare_baseline).
+    "baseline_regression": ReasonSpec(frozenset({FAIL}), required={
+        "metric_regressions": "int", "load_regressions": "int", "baseline_run_id": "str",
+        "uncompared_reason_codes": "list[str]"}, values={"uncompared_reason_codes": "BASELINE_REASON_CODES"}),
+    "baseline_nothing_comparable": ReasonSpec(
+        frozenset({INCONCLUSIVE}), required={"reason_codes": "list[str]", "missing_checks": "list[str]"},
+        optional={"load_reason_code": "str", "min_samples": "int"},
+        values={"reason_codes": "BASELINE_REASON_CODES", "load_reason_code": frozenset({"no_accepted_baseline"})}),
+    "baseline_partially_comparable": ReasonSpec(
+        frozenset({INCONCLUSIVE}), required={"reason_codes": "list[str]", "missing_checks": "list[str]"},
+        optional={"min_samples": "int"}, values={"reason_codes": "BASELINE_REASON_CODES"}),
+    "baseline_check_not_covered": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing_checks": "list[str]"},
+                                             optional={"min_samples": "int"}),
+    "baseline_load_acceptance_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "not_established_in_current": "int", "not_tested_in_current": "int", "work_changed": "int"}),
+    # Synthesised checks (cli._blocked_before_start, summary_model.checks_with_baseline_notes).
+    "blocked_before_start": ReasonSpec(frozenset({BLOCKED}), required={"blocker": "str"},
+                                       values={"blocker": BLOCKERS}),
+    "run_blocked_before_check": ReasonSpec(frozenset({BLOCKED})),
+    # mapped_reason's production fallback: the check keeps its branch's status and sentence.
+    UNMAPPED_CAUSE: ReasonSpec(NON_PASS),
+}
+
+# Named ``source literal -> code`` tables for codes that come from a runtime value.
+# A value is a code, or ``(code, fixed params)``.
+VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {}
+
+# Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
+LABELLED_CHECKS: frozenset[str] = frozenset({"baseline"})
+
+_logger = logging.getLogger(__name__)
+
+
+def _violation(message: str) -> None:
+    # The states.check_* pattern: raise in tests, warn in production (a labelling
+    # bug must not cost a user a finished run). Imported here, not at module level,
+    # so this module stays a leaf.
+    from . import states
+    if states.STRICT_TRANSITIONS:
+        raise AssertionError(message)
+    _logger.warning(message)
+
+
+def reason(code: str, **params: Any):
+    """A verdict reason; ``code`` and ``params`` are checked statically (G3) and at runtime (G1)."""
+    from .models import Reason
+    return Reason(code=code, params=params)
+
+
+def mapped_reason(table: Mapping[str, Any], key: Any, **params: Any):
+    """The reason a ``VERDICT_REASON_MAPS`` table gives ``key``; ``unmapped_cause`` when it has none."""
+    value = table.get(key)
+    if value is None:
+        _violation(f"Unmapped verdict cause {key!r}")
+        return reason(UNMAPPED_CAUSE)
+    code, fixed = (value, {}) if isinstance(value, str) else value
+    return reason(code, **fixed, **params)
+
+
+def lead(first, reasons) -> list:
+    """An overlay's reason first, earlier reasons after it; a new list, first ``(code, params)`` kept.
+
+    ``first`` is None when the overlay's cause was not recorded where it was decided: the
+    reasons stay as they were and the labelling bug is reported (raised in tests, warned
+    in production) instead of costing the run.
+    """
+    if first is None:
+        _violation("Overlay reason missing; reasons left unchanged")
+        return list(reasons)
+    result = []
+    for item in [first, *reasons]:
+        if not any(item.code == kept.code and item.params == kept.params for kept in result):
+            result.append(item)
+    return result
+
+
+def _allowed(values: frozenset[str] | str) -> frozenset[str]:
+    if isinstance(values, str):
+        from . import states
+        return frozenset(getattr(states, values))
+    return values
+
+
+def _type_ok(kind: str, value: Any) -> bool:
+    if kind == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "float":
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if kind == "bool":
+        return isinstance(value, bool)
+    if kind == "str":
+        return isinstance(value, str)
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def reason_problems(check, *, labelled: bool | None = None) -> list[str]:
+    """Every way ``check.reasons`` breaks the verdict-reason rules (empty when it follows them)."""
+    if labelled is None:
+        labelled = check.id in LABELLED_CHECKS
+    where = f"{check.target}/{check.id} ({check.status})"
+    reasons = check.reasons
+    if check.status == PASS:
+        return [f"{where}: a pass check carries reasons"] if reasons else []
+    if not reasons:
+        return [f"{where}: a non-pass check has no reason"] if labelled else []
+    problems = []
+    for index, item in enumerate(reasons):
+        spec = VERDICT_REASONS.get(item.code)
+        if spec is None:
+            problems.append(f"{where}: unregistered code {item.code!r}")
+            continue
+        if index == 0 and check.status not in spec.statuses:
+            problems.append(f"{where}: {item.code!r} does not allow status {check.status!r}")
+        params = item.params if isinstance(item.params, dict) else {}
+        for name in spec.required:
+            if name not in params:
+                problems.append(f"{where}: {item.code!r} lacks required param {name!r}")
+        for name, value in params.items():
+            kind = spec.required.get(name) or spec.optional.get(name)
+            if kind is None:
+                problems.append(f"{where}: {item.code!r} has undeclared param {name!r}")
+            elif not _type_ok(kind, value):
+                problems.append(f"{where}: {item.code!r} param {name!r} is not a finite {kind}")
+            elif name in spec.values:
+                allowed = _allowed(spec.values[name])
+                if any(part not in allowed for part in (value if isinstance(value, list) else [value])):
+                    problems.append(f"{where}: {item.code!r} param {name!r} has a value outside its vocabulary")
+    return problems
+
+
+def check_reasons(check, *, labelled: bool | None = None) -> None:
+    """G1: warn in production, raise in tests, when ``check.reasons`` breaks the rules.
+
+    Reasons that are present are always checked; a missing reason only for ids in
+    ``LABELLED_CHECKS`` or when the caller says every branch of its site is labelled.
+    """
+    problems = reason_problems(check, labelled=labelled)
+    if problems:
+        _violation("Invalid verdict reasons: " + "; ".join(problems))
