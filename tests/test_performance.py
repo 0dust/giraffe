@@ -195,11 +195,11 @@ def test_no_intended_history_invented_from_ceiling_and_zero_window():
 
 
 def test_scope_separates_target_warmup_control_probe_and_stages():
-    records = [record("warm", start=-1000,end=-500),record("a"),record("probe",start=1000,end=2000),record("other")]
+    records = [record("warm", start=-1000,end=-500),record("a",end=800),record("probe",start=1000,end=2000),record("other")]
     records[0].scenario="warm"
     records[2].scenario="probe"
     records[3].target="other"
-    value=report(records,observations={"targets":{"t":{"schedule_transitions":[dict(stage_id="send",label="C1",kind="concurrency",start_ms=0,end_ms=500,intended_concurrency=1),dict(stage_id="drain",kind="drain",start_ms=500,end_ms=1000,intended_concurrency=0)]}}})
+    value=report(records,observations={"targets":{"t":{"schedule_transitions":[dict(stage_id="send",label="C1",kind="concurrency",start_ms=0,end_ms=500,intended_concurrency=1),dict(stage_id="send.drain",kind="drain",start_ms=500,end_ms=1000,intended_concurrency=0)]}}})
     target=value.performance["targets"][0]
     assert target["default_cohort"] == "generation"
     assert len(value.performance["targets"]) == 1
@@ -210,6 +210,11 @@ def test_scope_separates_target_warmup_control_probe_and_stages():
     assert result["metrics"]["attempted"]["value"] == 1
     assert [s["intended_concurrency"] for s in result["intended_concurrency"]] == [1,0]
     assert any(w["includes_drain"] and w["kind"]=="stage" for w in target["windows"])
+    # The stage ends with its recorded drain, not its last completion (800 ms),
+    # so every stage rate divides by the full 1 s of sending + drain.
+    stage = next(w for w in target["windows"] if w["kind"] == "stage")
+    assert (stage["sending_end_ms"], stage["end_ms"], stage["duration_s"]) == (500, 1000, 1.0)
+    assert summary(value, window=stage["id"])["metrics"]["dispatch_rate"]["value"] == 2.0
 
 
 def test_synthetic_thousand_preserves_full_dataset_and_reconciles():
