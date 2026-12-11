@@ -161,6 +161,13 @@ TOOL_CONVERSATION_REASONS = frozenset({
     "protocol_or_api_failure", "not_dispatched", "validation_limit", "invalid_call", "unexpected_call",
     "expected_calls", "reasoning_without_answer", "completed", "final_answer_mismatch", "failed", "timeout",
     "cancelled"})
+# gateway_access.observation: the evidence a case row that observed allow or deny names.
+GATEWAY_ACCESS_EVIDENCE = frozenset({"valid_completion", "assistant_refusal", "metered_reasoning_completion",
+                                     "gateway_authentication", "gateway_model_access"})
+# models.GatewayAccessCase.expected.
+GATEWAY_ACCESS_EXPECTED = frozenset({"allow", "deny"})
+# models.GatewayPolicy.window_state.
+POLICY_WINDOW_STATES = frozenset({"unknown", "isolated_fresh", "isolated_fresh_single_counter"})
 
 # Every code an inconclusive load condition can carry (LOAD_POINT_REASONS, run_stopped_by_user) also
 # allows blocked: a blocked load check leads with the cause group that explains the most conditions.
@@ -396,6 +403,72 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "slowdown": "float", "max_slowdown": "float"}, values={"causes": INTERFERENCE_CAUSES}),
     "interference_slowdown_exceeded": ReasonSpec(frozenset({FAIL}), optional={"slowdown": "float",
                                                                                "max_slowdown": "float"}),
+    # Gateway access (gateway_access.result): the case rows' causes, table GATEWAY_ACCESS_CASE_REASONS.
+    "access_policy_mismatch": ReasonSpec(frozenset({FAIL}), required={"failed_cases": "list[str]", "evidence": "list[str]"},
+                                         values={"evidence": GATEWAY_ACCESS_EVIDENCE}),
+    "gateway_not_configured": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "access_matrix_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"expected_values": "list[str]"},
+                                           values={"expected_values": GATEWAY_ACCESS_EXPECTED}),
+    "identity_credentials_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"identity": "str", "reader": "bool"}),
+    "identity_changed": ReasonSpec(frozenset({INCONCLUSIVE}), required={"identity": "str"}),
+    # header_names (row A16) is not declared: header names are never params.
+    "auth_header_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"identity": "str"}),
+    "credentials_not_distinct": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "gateway_profile_unsupported": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "fallback_reported": ReasonSpec(frozenset({INCONCLUSIVE}), required={"request_id": "str"}),
+    "model_group_mismatch": ReasonSpec(frozenset({INCONCLUSIVE}), required={"request_id": "str"}),
+    "incomplete_or_unsupported_response": ReasonSpec(frozenset({INCONCLUSIVE}), required={"request_id": "str"},
+                                                     optional={"http_status": "int"}),
+    # Gateway policy (gateway_policy.summarize): one label per outcome sentence, in summary["reasons"] order.
+    "gateway_not_exercised": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stopped_by": "str"},
+                                        optional={"planned": "int"}, values={"stopped_by": STOP_KIND_VALUES}),
+    "gateway_capability_unsupported": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "priority_default_pool_declared": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "gateway_cache_hit_reported": ReasonSpec(frozenset({INCONCLUSIVE}), required={"cached_requests": "int"}),
+    "policy_run_not_isolated": ReasonSpec(frozenset({INCONCLUSIVE})),
+    # retry_after_seconds (row A17, list[float]) is not declared: no list[float] param type exists.
+    "policy_window_not_established": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "window_state": "str", "gateway_version_missing": "bool"}, values={"window_state": POLICY_WINDOW_STATES}),
+    "operator_confirmation_missing": ReasonSpec(frozenset({INCONCLUSIVE}), required={"confirmation": "str"},
+                                                values={"confirmation": frozenset({"limiter_counter",
+                                                                                   "named_reservations"})}),
+    "policy_timing_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"records_outside_window": "int"}),
+    "rejection_not_attributed_to_policy": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "unattributed": "int", "some_attributed": "bool"}),
+    "no_policy_rejection_observed": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "saturation_cache_nonzero": ReasonSpec(frozenset({INCONCLUSIVE}), required={"saturation_cache_seconds": "float"}),
+    "declared_limits_contradicted": ReasonSpec(frozenset({INCONCLUSIVE}), required={"limit": "str"},
+                                               optional={"declared_rpm": "int"}, values={"limit": frozenset({
+                                                   "priority_tier_rpm", "model_tpm", "scoped_model_limits",
+                                                   "scoped_priority_rpm", "priority_limits_v3", "key_rpm"})}),
+    "priority_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing": "str"}, values={
+        "missing": frozenset({"comparable_work", "overlap", "tier_confirmation", "model_pool"})}),
+    "saturation_not_established": ReasonSpec(frozenset({INCONCLUSIVE}), required={"cause": "str"},
+                                             optional={"saturation_threshold": "float"},
+                                             values={"cause": frozenset({"strict_bounds", "below_crossing", "overlap"})}),
+    "saturation_evidence_contradictory": ReasonSpec(frozenset({INCONCLUSIVE}), required={"contradiction": "str"}, values={
+        "contradiction": frozenset({"admissions", "earlier_evidence", "infeasible_count"})}),
+    "model_tpm_confounds_rpm": ReasonSpec(frozenset({INCONCLUSIVE}), required={"context": "str"},
+                                          values={"context": frozenset({"saturation", "borrowing"})}),
+    "policy_limit_exceeded": ReasonSpec(frozenset({FAIL}), required={"limit": "str"}, optional={
+        "admitted": "int", "allowance": "int"}, values={"limit": frozenset({
+            "model_rpm", "rpm_allowance", "priority_pool", "reserved_rpm"})}),
+    "rejected_before_allowance": ReasonSpec(frozenset({FAIL}), required={"prior_admissions": "int", "declared_rpm": "int"}),
+    "prior_admissions_uncertain": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "prior_admissions": "int", "uncertain_prior": "int"}),
+    "traffic_interrupted_or_failed": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "cancelled": "int", "other_failures": "int", "complete": "bool"}),
+    "peer_continuation_not_observed": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "peer_rejected": ReasonSpec(frozenset({INCONCLUSIVE}), required={"peers": "list[str]"}),
+    # Gateway attribution (gateway_attribution._execute / _assess): the label of the sentence last written.
+    "attribution_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "unverified_requests": "int", "observed": "int", "planned": "int"}),
+    "attribution_mismatch": ReasonSpec(frozenset({FAIL}), required={"mismatched_requests": "int"}),
+    "spend_log_row_limit": ReasonSpec(frozenset({INCONCLUSIVE}), required={"planned": "int", "row_limit": "int"}),
+    "reader_url_invalid": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "spend_logs_unsupported": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"http_status": "int"}),
+    "spend_logs_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"http_status": "int"}),
+    "spend_log_collection_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"attempts": "int"}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -446,17 +519,41 @@ LOAD_POINT_REASONS = {
     "correctness": "correctness_below_limit",
     "timing": "timing_limit_exceeded",
 }
+# gateway_access case ``reason`` of an unverified row (gateway_access.result); the five evidence
+# literals of allow / deny rows never reach it.
+GATEWAY_ACCESS_CASE_REASONS = {
+    "not_run": "unfinished",
+    "request_cancelled": "cancelled",
+    "identity_changed": "identity_changed",
+    "identity_unavailable": "identity_credentials_unavailable",
+    "fallback_reported": "fallback_reported",
+    "model_group_mismatch": "model_group_mismatch",
+    "incomplete_or_unsupported_response": "incomplete_or_unsupported_response",
+    "auth_header_unverified": "auth_header_unverified",
+    "identity_conflict": "credentials_not_distinct",
+    "unsupported_profile": "gateway_profile_unsupported",
+    "run_deadline": "time_limited",
+    "run_stopped": "run_stopped",
+    "request_budget_exhausted": "budget_limited",
+    "request_not_dispatched": "not_dispatched",
+}
+# Table B5: the reader state _pages returns (states.GATEWAY_ATTRIBUTION_*) → the attribution code.
+ATTRIBUTION_READER_STATES = {"unsupported": "spend_logs_unsupported", "unavailable": "spend_logs_unavailable"}
 VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {
     "CANCELLATION_FACT_REASONS": CANCELLATION_FACT_REASONS,
     "RECOVERY_FACT_REASONS": RECOVERY_FACT_REASONS,
     "ANSWER_PROBLEM_REASONS": ANSWER_PROBLEM_REASONS,
     "LOAD_POINT_REASONS": LOAD_POINT_REASONS,
+    "GATEWAY_ACCESS_CASE_REASONS": GATEWAY_ACCESS_CASE_REASONS,
+    "ATTRIBUTION_READER_STATES": ATTRIBUTION_READER_STATES,
 }
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                              "correctness", "json", "cancellation", "recovery", "gpu", "prefix",
-                                             "sessions", "consistency", "tools", "multi_user", "load"})
+                                             "sessions", "consistency", "tools", "multi_user", "load",
+                                             "gateway_access", "gateway_policy",
+                                             "gateway_attribution"})
 
 _logger = logging.getLogger(__name__)
 

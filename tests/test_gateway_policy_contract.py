@@ -1,8 +1,9 @@
 """LiteLLM qualification requires the effective window and reserved RPM evidence."""
 import pytest
 
-from giraffe.gateway_policy import summarize
+from giraffe.gateway_policy import result, summarize
 from giraffe.gateway_response import response_evidence
+from tests.reasons import assert_reason_codes, assert_reasons
 from tests.test_gateway_policy import LIMITED_KEY_HASH, MODEL_POOL, exercise
 
 
@@ -57,6 +58,16 @@ async def test_priority_pool_requires_matching_scoped_v3_limit(monkeypatch, limi
             record.gateway_evidence = response_evidence(200, headers=headers,
                 declared_priority="low" if record.identity == "limited" else "high")
     assert observed(run)["qualification"] == "unverified"
+    check = result(run, run.config.targets[0])
+    if limit is not None and version == "v3":
+        assert_reasons(check, "declared_limits_contradicted", limit="priority_limits_v3",
+                       sentence="Scoped v3 priority RPM limits are missing or differ from the declared reservations.")
+        assert_reason_codes(check, [("declared_limits_contradicted", {"limit": "priority_limits_v3"})])
+    else:
+        # An admission without a v3 priority limit resolves no model pool; that earlier branch names it.
+        assert_reasons(check, "priority_evidence_incomplete", missing="model_pool",
+                       sentence="A common resolved model pool is not established by the priority evidence.")
+        assert_reason_codes(check, [("priority_evidence_incomplete", {"missing": "model_pool"})])
 
 
 def test_allowlisted_priority_limit_has_version_provenance():

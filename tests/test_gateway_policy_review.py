@@ -10,6 +10,7 @@ from giraffe.gateway_policy import summarize
 from giraffe.gateway_response import response_evidence
 from giraffe.models import RunConfig
 from giraffe.runner import run_suite
+from tests.reasons import assert_reason_codes, assert_reasons
 from tests.virtual_clock import run_virtual
 from tests.test_gateway_policy import CACHE_KEY, LIMITED_KEY_HASH, MODEL_POOL, configuration, exercise
 
@@ -27,6 +28,11 @@ def test_unknown_prior_admission_cannot_prove_early_exhaustion(monkeypatch, mode
         result = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], run.records)
         assert result["qualification"] == "unverified", result
         assert result["status"] == "inconclusive"
+        # Hand-built: the first limited record is rewritten above.
+        from giraffe.gateway_policy import result as policy_result
+        assert_reasons(policy_result(run, run.config.targets[0]), "prior_admissions_uncertain",
+                       sentence="Prior requests with unknown admission could have consumed the declared RPM allowance.",
+                       prior_admissions=1, uncertain_prior=1)
 
     run_virtual(monkeypatch, scenario())
 
@@ -124,6 +130,11 @@ def test_policy_rejects_unbounded_usage_before_reporting(monkeypatch, mode, coun
             assert record.reasoning_tokens is None
             assert record.cached_prompt_tokens is None
         assert str(10**309) not in report.model_dump_json()
+        if mode == "priority_rpm":
+            # No peer admission is proven, so neither operand holds; the first one names the param.
+            # undecided: owner's list
+            assert_reasons(check, "priority_evidence_incomplete", missing="overlap", sentence=(
+                "Comparable actual token work and overlapping requests are required for priority observations."))
 
     run_virtual(monkeypatch, scenario())
 
@@ -268,6 +279,12 @@ async def test_policy_admits_only_at_prepared_transport(monkeypatch, shared, sta
         assert stalled and not policy_wire
     else:
         assert observation["complete"] and len(policy_wire) == 13
+    if not policy_wire:
+        # No policy request reached the wire and the run ended normally.
+        # undecided: owner's list
+        check = next(check for check in report.checks if check.id == "gateway_policy")
+        assert_reasons(check, "gateway_not_exercised", sentence="No policy traffic was dispatched.", stopped_by="none")
+        assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": "none"})])
 
 
 @pytest.mark.parametrize("late", [True, False])
@@ -316,6 +333,9 @@ def test_policy_admission_needs_completion_inside_observation(monkeypatch, late)
             assert check.status == "inconclusive" and policy["qualification"] == "unverified"
             assert not policy["complete"]
             assert "within the observation window" in check.summary
+            assert_reasons(check, "policy_timing_unavailable",
+                           sentence="Policy request timing could not be established within the observation window.")
+            assert len(check.reasons) == 1
         else:
             assert last.completed_ms <= policy["end_ms"]
             assert check.status == "fail" and policy["qualification"] == "observed_failure"
@@ -475,6 +495,12 @@ def test_priority_compares_reported_saturation_to_completed_admissions(monkeypat
                    for record in report.requests) == early_peers + 2
         assert check.status == expected, check.summary
         assert reason in check.summary
+        if reason == "Strict-mode evidence":
+            assert_reasons(check, "saturation_not_established", cause="strict_bounds", saturation_threshold=.55,
+                           sentence="Strict-mode evidence does not establish the declared saturation threshold.")
+        elif expected == "inconclusive":
+            assert_reasons(check, "saturation_evidence_contradictory", contradiction="admissions",
+                           sentence="Reported saturation contradicts completed admissions in the isolated window.")
 
     run_virtual(monkeypatch, scenario())
 
@@ -508,6 +534,9 @@ def test_priority_checks_rounded_saturation_at_an_rpm_boundary(monkeypatch, head
         assert check.status == expected, check.summary
         if expected == "inconclusive":
             assert "saturation" in check.summary
+        if threshold == .61539:
+            assert_reasons(check, "saturation_not_established", cause="below_crossing", saturation_threshold=.61539,
+                           sentence="Strict-mode evidence does not establish the declared saturation threshold.")
 
     run_virtual(monkeypatch, scenario())
 
@@ -526,6 +555,8 @@ def test_priority_rejects_saturation_without_a_feasible_rpm_count(monkeypatch, r
         assert check.status == expected, check.summary
         if expected == "inconclusive":
             assert "cannot match any possible model RPM count" in check.summary
+            assert_reasons(check, "saturation_evidence_contradictory", contradiction="infeasible_count",
+                           sentence="Reported saturation cannot match any possible model RPM count in the isolated window.")
 
     run_virtual(monkeypatch, scenario())
 
@@ -642,6 +673,8 @@ async def test_priority_rejections_share_one_counter_history(monkeypatch, report
             reason = "cannot match any possible model RPM count"
         else:
             reason = "contradicts earlier limiter evidence"
+            assert_reasons(check, "saturation_evidence_contradictory", contradiction="earlier_evidence",
+                           sentence="Reported saturation contradicts earlier limiter evidence in the isolated window.")
         assert reason in check.summary
 
 
@@ -712,11 +745,18 @@ async def test_priority_borrowing_accounts_for_peer_admission_order(monkeypatch,
     assert check.status == expected, check.summary
     if expected == "fail":
         assert "completed admissions reached model saturation" in check.summary
+        assert_reasons(check, "policy_limit_exceeded", limit="reserved_rpm", sentence=(
+            "A request exceeded its reserved RPM after completed admissions reached model saturation."))
+        assert_reason_codes(check, [("policy_limit_exceeded", {"limit": "reserved_rpm"})])
     if expected == "inconclusive":
         if model_tpm == "not configured":
             reason = "Overlapping admissions leave saturation uncertain"
+            assert_reasons(check, "saturation_not_established", cause="overlap", sentence=(
+                "Overlapping admissions leave saturation uncertain when a request exceeded its reserved RPM."))
         elif model_tpm == "60":
             reason = "observed RPM admissions do not establish strict mode"
+            assert_reasons(check, "model_tpm_confounds_rpm", context="saturation", sentence=(
+                "Reported saturation may reflect TPM, and observed RPM admissions do not establish strict mode."))
         else:
             reason = "does not identify"
         assert reason in check.summary
@@ -829,6 +869,17 @@ def test_gateway_policy_requires_consistent_scoped_limits(
         check, _, _ = await exercise(monkeypatch, mode, full=True, model_tpm=model_tpm)
         assert check.metrics["gateway_policy"]["peer_continuation"]
         assert check.status == expected, check.summary
+        if expected == "inconclusive":
+            if mode == "key_rpm":
+                assert_reasons(check, "declared_limits_contradicted", limit="key_rpm", declared_rpm=2,
+                               sentence="Gateway key limit differs from the declared RPM.")
+            elif scope.startswith("priority_model"):
+                assert_reasons(check, "declared_limits_contradicted", limit="scoped_priority_rpm", declared_rpm=2,
+                               sentence="Scoped priority RPM headers contradict the declared reservation.")
+            else:
+                assert_reasons(check, "declared_limits_contradicted", limit="scoped_model_limits",
+                               sentence="Scoped model RPM or TPM headers contradict the policy rejection evidence.")
+            assert len(check.reasons) == 1
 
     run_virtual(monkeypatch, scenario())
 
@@ -857,6 +908,8 @@ def test_present_priority_rejection_header_must_agree_with_body(monkeypatch, pri
         if expected == "inconclusive":
             assert priority not in report.model_dump_json()
             assert "Priority tier" in check.summary
+            assert_reasons(check, "declared_limits_contradicted", limit="priority_tier_rpm",
+                           sentence="Priority tier or model RPM evidence does not match the declaration.")
 
     run_virtual(monkeypatch, scenario())
 

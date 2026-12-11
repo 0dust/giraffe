@@ -7,6 +7,7 @@ import pytest
 from giraffe.client import LLMClient
 from giraffe.models import RunConfig, Target
 from giraffe.runner import _Run
+from tests.reasons import assert_reasons
 
 
 def config(**changes):
@@ -310,7 +311,10 @@ async def test_expected_allow_but_recognized_denial_fails(monkeypatch):
     state = _Run(cfg, None, None)
     async with LLMClient(cfg.targets[0], cfg) as client:
         await execute(state, cfg.targets[0], client)
-    assert result(state, cfg.targets[0]).status == "fail"
+    check = result(state, cfg.targets[0])
+    assert check.status == "fail"
+    assert_reasons(check, "access_policy_mismatch", sentence="Observed access differs from the declared policy.",
+                   failed_cases=["valid"], evidence=["gateway_authentication"])
     assert observation(state.records[0].model_copy(update={"status": "timeout"}))[0] == "unverified"
 
 

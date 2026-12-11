@@ -282,21 +282,58 @@ async def execute(run, target, client):
         run.finish_condition(target.name, "gateway_access")
 
 
+# Params of an unverified case's code, from its row (the code comes from GATEWAY_ACCESS_CASE_REASONS).
+_CASE_PARAMS = {
+    "identity_unavailable": lambda run, row: {"identity": row["identity"]},
+    "identity_changed": lambda run, row: {"identity": row["identity"]},
+    "auth_header_unverified": lambda run, row: {"identity": row["identity"]},
+    "fallback_reported": lambda run, row: {"request_id": row["request_id"]},
+    "model_group_mismatch": lambda run, row: {"request_id": row["request_id"]},
+    "incomplete_or_unsupported_response": lambda run, row: {
+        "request_id": row["request_id"],
+        **({"http_status": row["http_status"]} if row["http_status"] is not None else {})},
+    "run_stopped": lambda run, row: {
+        "stop_kind": run.stop_cause.kind if run.stop_cause is not None else "none"},
+}
+
+
+def _unverified_reasons(run, rows):
+    """The distinct case reason of every unverified row, in case order (the first row's params)."""
+    first = {}
+    for row in rows:
+        if row["observed"] == "unverified":
+            first.setdefault(row["reason"], row)
+    return [rc.mapped_reason(rc.GATEWAY_ACCESS_CASE_REASONS, reason,
+                             **_CASE_PARAMS.get(reason, lambda run, row: {})(run, row))
+            for reason, row in first.items()]
+
+
 def result(run, target):
     settings = run.config.gateway_access
     data = run.observations[target.name].get("gateway_access", {})
     rows = data.get("cases", [])
     matrix = {row["expected"] for row in rows} == {"allow", "deny"}
     complete = bool(rows) and matrix and all(row["observed"] != "unverified" for row in rows)
-    status = ("fail" if any(row["status"] == "fail" for row in rows) else
-              "pass" if complete else "inconclusive")
-    summary = ("Observed access differs from the declared policy." if status == "fail" else
-               "Declared allow and deny cases matched the observed responses." if status == "pass" else
-               "Access policy unverified: configure a supported profile and complete allow/deny cases with available test identities.")
+    if any(row["status"] == "fail" for row in rows):
+        failed = [row for row in rows if row["status"] == "fail"]
+        status, summary = "fail", "Observed access differs from the declared policy."
+        why = [rc.reason("access_policy_mismatch", failed_cases=[row["name"] for row in failed],
+                         evidence=list(dict.fromkeys(row["reason"] for row in failed)))]
+    elif complete:
+        status, summary, why = "pass", "Declared allow and deny cases matched the observed responses.", []
+    else:
+        status = "inconclusive"
+        summary = ("Access policy unverified: configure a supported profile and complete allow/deny cases "
+                   "with available test identities.")
+        # Decision 13: no rows means no block or no cases; a one-sided matrix leads; else the case causes.
+        why = ([rc.reason("gateway_not_configured")] if not rows else
+               [rc.reason("access_matrix_incomplete",
+                          expected_values=sorted({row["expected"] for row in rows})), *_unverified_reasons(run, rows)]
+               if not matrix else _unverified_reasons(run, rows))
     records = [record for record in run.records if record.target == target.name
                and "gateway_access" in record.check_ids]
     if (reason := preparation_failure_reason(records)) and status == "pass":
-        status, summary = "inconclusive", reason
+        status, summary, why = "inconclusive", reason, [rc.reason("not_dispatched")]
     metrics = {"evidence_version": EVIDENCE_VERSION,
                "profile": settings.profile if settings else "unknown", "cases": rows,
                "coverage_complete": complete, "has_allow_and_deny": matrix,
@@ -305,4 +342,4 @@ def result(run, target):
                        status=status, summary=summary, metrics={"gateway_access": metrics},
                        required=bool(settings and settings.profile == "litellm" and settings.cases)
                                 or any(row["request_id"] for row in rows) or run.config.checks == ["gateway_access"],
-                       evidence_ids=[row["request_id"] for row in rows if row["request_id"]])
+                       evidence_ids=[row["request_id"] for row in rows if row["request_id"]], reasons=why)
