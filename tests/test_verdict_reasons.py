@@ -777,6 +777,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
         "request_budget", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
+    assert snapshot["backend_unverified"][3]["backend_cause"] == [
+        "capacity_release_only", "probes_unverified", "runtime_unconfirmed", "runtime_unsupported",
+        "target_not_same_host", "termination_unconfirmed", "trace_not_configured", "trace_unreadable",
+        "verification_interrupted"]
     assert snapshot["baseline_nothing_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"]}
     assert rc.VERDICT_REASON_MAPS == {
