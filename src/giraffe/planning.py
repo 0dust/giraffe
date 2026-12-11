@@ -12,7 +12,7 @@ import heapq
 import random
 from typing import Any
 
-from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe
+from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe, server_probes
 from giraffe.caps import MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
 from giraffe.fixtures import builtin_fixtures
 from giraffe.gateway_access import (configured_probe_count as configured_access_probe_count,
@@ -1331,7 +1331,9 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         add("json", count, f"{count} generated structured-answer requests.")
 
     if "cancellation" in selected:
-        recipe = {step.scenario: step for step in cancellation_recipe(config.effective_check("cancellation"), fixtures["limits"])}
+        recipe = {step.scenario: step for step in cancellation_recipe(
+            config.effective_check("cancellation"), fixtures["limits"],
+            probes_server=any(server_probes(config, target) for target in config.targets))}
         add("limits.stop_control", recipe["stop_control"].count, "One full-output control for stop-sequence enforcement.")
         count = sum(step.count for step in recipe.values()
                     if step.kind == "exact" and step.scenario != "stop_control")
@@ -1340,6 +1342,10 @@ def _count_state(config: RunConfig | ConfigDraft, *,
             add("backend_cancellation", None,
                 f"Runtime and local evidence availability determine whether up to {recipe[BACKEND_STEP].count} additional verification requests run.",
                 kind="bounded", title="Backend cancellation verification")
+            # Per target, the run's own eligibility: an ineligible target is sent no server-stop probe.
+            ineligible = {target.name: 0 for target in config.targets if not server_probes(config, target)}
+            if ineligible:
+                rows[-1]["target_request_counts"] = ineligible
     if "recovery" in selected:
         options = config.effective_check("recovery")
         later_reserves = recovery_later_reserves(config)
@@ -1570,7 +1576,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     if config.overlap_models and target_count > 1:
         warnings.append("Models run at the same time and share Max concurrency. Their actual overlap depends on when request slots become free.")
     known_counts, planned_counts, counted = {}, {}, {}
-    unknown = any(row["requests_per_target"] is None and not row.get("target_request_counts") for row in rows)
+    unknown = any(_target_count(row, target) is None for row in rows for target in quotas)
     for target in quotas:
         counts = [_target_count(row, target) for row in rows]
         known_counts[target] = sum(row.get("known_scheduled_requests", count or 0
@@ -1702,7 +1708,10 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 "actions": [{"label": f"Use {required:,} total requests", "field": "max_requests", "value": required},
                             *edits]})
             warnings.append(message)
-        if (unknown or kind != "exact") and config.max_requests < 20 * estimated_total:
+        # Only rows this target sends requests for make its budget open-ended.
+        target_open = any(_target_count(row, target) != 0 and (_target_count(row, target) is None or row["kind"] != "exact")
+                          for row in rows)
+        if target_open and config.max_requests < 20 * estimated_total:
             message = f"{target}: duration-based or adaptive traffic can exhaust the request budget and leave checks unfinished."
             request_warnings.append({"kind": "adaptive_risk", "fields": ["max_requests"], "msg": message})
             warnings.append(message)

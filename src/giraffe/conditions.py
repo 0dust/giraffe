@@ -341,7 +341,9 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
         add("scale_down_long", config.scale_down.long_cohort_size, "upper_bound")
         add("scale_down_followup")
     if "cancellation" in selected:
-        for step in cancellation_recipe(config.effective_check("cancellation"), builtin_fixtures(config)["limits"]):
+        # The backend step is never a planned condition, so target eligibility does not matter here.
+        for step in cancellation_recipe(config.effective_check("cancellation"), builtin_fixtures(config)["limits"],
+                                        probes_server=False):
             # Backend verification conditions are created at run time (planned=None):
             # runtime evidence decides which of its requests exist.
             if step.scenario != BACKEND_STEP:

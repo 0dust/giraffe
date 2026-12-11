@@ -8,7 +8,7 @@ from giraffe import runner
 from giraffe.backend_cancellation import exercise
 from giraffe.check_verdicts import _CAUSE_STEPS, mechanism_remedy
 from giraffe.models import CheckOptions, CheckResult, RunConfig, Target
-from tests.test_runner import FakeClient, check, config, stopped_evidence
+from tests.test_runner import FakeClient, after_parts, check, config, stopped_evidence
 from tests.virtual_clock import run_virtual
 
 SECTIONS = ("client_cancelled", "output_limits", "followup", "server_stopped", "answer")
@@ -71,6 +71,9 @@ def _client(kind):
         if spec.scenario == "client_cancel" and kind != "ok":
             record.status, record.valid, record.client_cancelled_at_ns = "completed", True, None
             record.finish_reason = "length" if kind == "reply_finished_at_cap" else "stop"
+            # Coalescing evidence: every chunk arrived in one read, past the trigger, before the client could cut.
+            record.answer_chunks = record.generation_chunks = 100 if kind == "reply_finished_unstreamed" else 3
+            record.completion_tokens = 100 if kind == "reply_finished_unstreamed" else 3
     return change
 
 
@@ -90,12 +93,13 @@ def _wrong(spec, record):
 
 SERVER = {
     "pass": stopped_evidence(),
-    "fail": {"status": "fail", "attempted": 1, "planned": 1, "probes": [{"status": "fail", "server_stop": {
+    "fail": {"status": "fail", "attempted": 1, "planned": 1, "probes": [{"status": "fail", "followup_id": "f", "server_stop": {
         "status": "fail", "reason": "kept_running", "summary": "Kept running."}}]},
     "no_trace_configured": {"status": "inconclusive", "reason": "no_trace_configured", "runtime": "sglang",
                             "attempted": 0, "probes": []},
     "reply_finished_at_cap": {"status": "inconclusive", "attempted": 1, "planned": 1, "probes": [
-        {"status": "inconclusive", "server_stop": {"status": "inconclusive", "reason": "reply_finished_at_cap",
+        {"status": "inconclusive", "followup_id": "f", "followup_valid": True,
+         "server_stop": {"status": "inconclusive", "reason": "reply_finished_at_cap",
                                                     "summary": "Reply finished."}}]},
 }
 
@@ -110,7 +114,8 @@ def expected(client, followup, server, wrong):
 
 
 @pytest.mark.parametrize("client_kind,followup,server,wrong", list(itertools.product(
-    ["ok", "reply_finished_at_cap", "reply_finished_unstreamed"], ["ok", "fail", "delayed"], list(SERVER), [False, True])))
+    ["ok", "reply_finished_at_cap", "reply_finished_unstreamed", "reply_finished_early"], ["ok", "fail", "delayed"],
+    list(SERVER), [False, True])))
 def test_verdict_matrix_never_contradicts_its_sections(monkeypatch, client_kind, followup, server, wrong):
     changes = [_client(client_kind), _followup(followup)] + ([_wrong] if wrong else [])
 
@@ -156,7 +161,12 @@ def test_wrong_answers_without_a_trace_keep_their_own_attribution(monkeypatch):
     assert verdict["mechanism"]["cause"] == "server_runtime_undeclared"
     # An unconfirmed server stop alone does not take the blame from the answers.
     assert verdict["kind"] == "model"
-    assert result.summary.startswith("Cancellation checks passed; the model refused short.code.v2")
+    # Issue #222 review: the five statuses lead, and nothing claims the checks passed while server stop is open.
+    assert result.summary.startswith("Client cancelled: pass; follow-up: pass; output limits: pass; "
+                                     "server stopped: inconclusive; answer check: fail. ")
+    assert after_parts(result.summary).startswith(
+        "Cancellation not fully verified (server stop inconclusive); the model refused short.code.v2")
+    assert "checks passed" not in result.summary
     assert "Not verified: server-side stop (the serving engine is not declared" in result.detail
     assert "worked" not in result.detail
     assert "To conclude, check the model's chat template and system prompt for short.code.v2" in result.summary
@@ -175,7 +185,10 @@ REMEDIES = {
     "server_natural_completion_race": "rerun, and if it repeats, check that the server aborts a request",
     "server_exporter_delay": "raise cleanup_seconds or reduce the trace exporter's batching delay",
     "server_trace_timing_unavailable": "collect SGLang traces through `giraffe sglang-traces --output FILE`",
-    "server_no_matching_trace": "check the trace file is the one this server writes now, GIRAFFE_TRACE_MODEL",
+    "server_no_matching_trace": "check the trace file is the one this server writes now, and raise trace_wait_seconds",
+    "server_request_id_missing": "check that the server's streamed responses carry a request id",
+    "server_reply_finished_early": "lower test_options.cancellation.cancel_after_chunks",
+    "reply_finished_early": "lower test_options.cancellation.cancel_after_chunks",
     "server_capacity_only": "accept server stop as unconfirmed on Ollama, which reports only capacity release",
     "server_incomplete": "give the run enough request budget and time for every server-stop probe",
     "server_not_run": "give the run enough request budget and time for every server-stop probe",
@@ -208,6 +221,23 @@ def test_inconclusive_cancellation_names_the_step_for_its_reason(cause):
     assert "To conclude, " + REMEDIES[cause] in summary
     rerun = cause not in {"server_runtime_unsupported", "server_capacity_only", "server_natural_completion_race"}
     assert summary.endswith(", then rerun.") == rerun
+
+
+@pytest.mark.parametrize("cause", sorted(REMEDIES))
+def test_only_buffering_evidence_gets_buffering_advice(cause):
+    assert ("buffering" in _concluded(cause)) == cause.endswith("reply_finished_unstreamed")
+
+
+@pytest.mark.parametrize("runtime,step", [
+    ("vllm", "GIRAFFE_TRACE_MODEL equals the served model"),
+    ("sglang", "`giraffe sglang-traces --output FILE` writes for this server now, that SGLang exports OTLP traces"),
+    ("ollama", "check server_log is the log this Ollama server writes now"),
+])
+def test_unmatched_trace_step_is_engine_specific(runtime, step):
+    summary = _concluded("server_no_matching_trace", runtime)
+    assert "To conclude, check" in summary and step in summary
+    # vLLM's scheduler hook is the only reader of GIRAFFE_TRACE_MODEL.
+    assert ("GIRAFFE_TRACE_MODEL" in summary) == (runtime == "vllm")
 
 
 @pytest.mark.parametrize("runtime", sorted(TRACE_SETUP))
@@ -373,3 +403,105 @@ def test_reasoning_budget_answers_cannot_fail_the_answer_part():
     right = _record(id="right", scenario="cancellation_probe", status="completed", score=True)
     assert answer([spent, right], {"spent"})["status"] != "fail"
     assert answer([spent, right], set())["status"] == "fail"
+
+
+# Issue #222 review (PR 332): no section passes without positive evidence.
+def test_follow_up_is_unverified_when_a_server_stop_probe_follow_up_never_ran(monkeypatch):
+    evidence = stopped_evidence()
+    evidence["probes"][0].update(followup_id=None, followup_valid=False,
+                                 status="inconclusive", reason="Follow-up did not fit within the run budget.")
+    _, result = run_cancellation(monkeypatch, evidence=evidence)
+    followup = result.metrics["cancellation_results"]["followup"]
+    assert (followup["status"], followup["reason"], followup["not_run"]) == ("inconclusive", "followup_not_run", 1)
+    assert result.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+    assert (result.status, result.metrics["mechanism_cause"]) == ("inconclusive", "followup_not_run")
+    assert "follow-up: inconclusive" in result.summary
+
+
+def test_output_cap_never_passes_without_a_cap_request():
+    from giraffe.cancellation_results import output_limits
+    section = output_limits(caps=[], bad_caps=[], unverified_caps=[], failed_limits=[], stop_status="pass",
+                            stop_spent=False)
+    assert (section["output_cap"], section["status"], section["reason"]) == ("inconclusive", "inconclusive", "cap_not_run")
+    held = output_limits(caps=["cap"], bad_caps=[], unverified_caps=[], failed_limits=[], stop_status="pass",
+                         stop_spent=False)
+    assert (held["output_cap"], held["status"]) == ("pass", "pass")
+
+
+def test_one_request_budget_leaves_output_limits_unverified(monkeypatch):
+    _, result = run_cancellation(monkeypatch, settings=config(checks=["cancellation"], max_requests=1))
+    limits = result.metrics["cancellation_results"]["output_limits"]
+    assert limits["output_cap"] == "inconclusive" and limits["status"] != "pass"
+
+
+# Issue #222 review: buffering advice only with evidence of coalescing.
+@pytest.mark.parametrize("finish,tokens,chunks,reason", [
+    ("length", 3, 3, "reply_finished_at_cap"),
+    ("stop", 40, 1, "reply_finished_unstreamed"),   # Server counted 40 tokens, Giraffe saw one chunk.
+    ("stop", 100, 100, "reply_finished_unstreamed"),  # A buffering proxy delivered every chunk in one read.
+    ("stop", None, 5, "reply_finished_unstreamed"),   # The trigger count arrived, yet the reply had already ended.
+    ("stop", 4, 4, "reply_finished_early"),         # A short reply streamed in four chunks.
+    ("stop", None, 4, "reply_finished_early"),      # No usage: no evidence of buffering.
+])
+def test_reply_finished_before_the_trigger_names_buffering_only_with_coalescing(finish, tokens, chunks, reason):
+    from giraffe.backend_cancellation import REPLY_FINISHED, _probe_stop
+    from giraffe.cancellation_results import client_cancelled
+    finished = _record(status="completed", finish_reason=finish, completion_tokens=tokens, answer_chunks=chunks,
+                       client_cancelled_at_ns=None)
+    section = client_cancelled([finished], 5, True)
+    assert (section["status"], section["reason"], section["summary"]) == ("inconclusive", reason, REPLY_FINISHED)
+    assert _probe_stop(finished, 5)["reason"] == reason
+    assert ("buffering" in mechanism_remedy("cancellation", reason, [])) == (reason == "reply_finished_unstreamed")
+
+
+# Issue #222 review: a response without a request ID cannot be matched, and nothing is waited for.
+def test_missing_request_id_is_its_own_reason():
+    from giraffe.backend_cancellation import _probe_stop, server_stop_result
+    stop = _probe_stop(_record(scenario="backend_cancel", server_request_id=None), 5)
+    assert stop["reason"] == "request_id_missing"
+    result = server_stop_result({"runtime": "sglang", "planned": 1, "attempted": 1, "trace_wait_seconds": 10,
+                                 "probes": [{"server_stop": stop}]})
+    assert result["reason"] == "request_id_missing" and "arrived within" not in result["summary"]
+    assert "GIRAFFE_TRACE_MODEL" not in mechanism_remedy("cancellation", "server_request_id_missing", [], result)
+
+
+# Issue #222 review: the plan uses the run's own server-stop eligibility, per target.
+@pytest.mark.parametrize("url,engine,evidence,probed", [
+    ("http://localhost:8000/v1", "vllm-v1", {"trace_file": "t.jsonl"}, True),
+    ("http://gpu-box:8000/v1", "vllm-v1", {"trace_file": "t.jsonl"}, False),    # Remote: runtime sends nothing.
+    ("http://localhost:8000/v1", "unknown", {"trace_file": "t.jsonl"}, False),   # Engine undeclared.
+    ("http://localhost:8000/v1", "tgi", {"trace_file": "t.jsonl"}, False),       # Unsupported engine.
+    ("http://localhost:8000/v1", "ollama", {"trace_file": "t.jsonl"}, False),    # Ollama reads server_log.
+    ("http://localhost:11434/v1", "ollama", {"server_log": "o.log"}, True),
+    ("http://localhost:8000/v1", "vllm-v1", {}, False),
+])
+def test_plan_sends_server_stop_probes_only_where_the_run_would(url, engine, evidence, probed):
+    from giraffe import planning
+    from giraffe.backend_cancellation import server_stop_blocker
+    settings = RunConfig(targets=[Target(name="local", model="m", url=url, metrics_profile=engine)],
+                         checks=["cancellation"], max_requests=100,
+                         test_options={"cancellation": {"samples": 2} | evidence})
+    assert (server_stop_blocker(settings, settings.targets[0])[0] is None) == probed
+    plan = planning.request_plan(settings)
+    components = {item["id"] for item in plan["time_components"] + plan["unknown_time_components"]}
+    assert ("backend_cancellation" in {row["id"] for row in plan["rows"]}) == probed
+    assert ("backend_cancellation" in components) == probed
+    assert ("cancellation_wait" in components) == probed
+    if not probed:
+        assert plan["count_kind"] == "exact" and not plan["warnings"]
+
+
+def test_plan_probes_only_the_eligible_target():
+    from giraffe import planning
+    settings = RunConfig(targets=[Target(name="here", model="m", url="http://localhost:8000/v1", metrics_profile="vllm-v1"),
+                                  Target(name="there", model="m", url="http://gpu-box:8000/v1", metrics_profile="vllm-v1")],
+                         checks=["cancellation"], max_requests=100,
+                         test_options={"cancellation": {"samples": 2, "trace_file": "t.jsonl"}})
+    plan = planning.request_plan(settings)
+    probed = {(item["id"], item.get("target")) for item in plan["time_components"] + plan["unknown_time_components"]
+              if item["id"] in {"backend_cancellation", "cancellation_wait"}}
+    assert probed == {("backend_cancellation", "here"), ("cancellation_wait", "here")}
+    # Only the eligible target's budget is open-ended, so only it gets the adaptive-budget warning.
+    tight = planning.request_plan(settings.model_copy(update={"max_requests": 30}))
+    assert any(warning.startswith("here: duration-based") for warning in tight["warnings"])
+    assert not any("there:" in warning for warning in tight["warnings"]), tight["warnings"]

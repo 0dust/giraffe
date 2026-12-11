@@ -14,17 +14,19 @@ SUPPORTED_RUNTIMES = {"sglang", "vllm", "ollama"}
 REPLY_FINISHED = "Reply finished before cancellation could be exercised."
 # Why server stop stayed inconclusive, most specific first: the first code any probe
 # carries names the server-stop result.
-PROBE_PRECEDENCE = ("reply_finished_at_cap", "reply_finished_unstreamed", "natural_completion_race",
-                    "exporter_delay", "trace_timing_unavailable", "no_matching_trace", "trace_unavailable",
-                    "capacity_only", "incomplete")
+PROBE_PRECEDENCE = ("reply_finished_at_cap", "reply_finished_unstreamed", "reply_finished_early",
+                    "natural_completion_race", "exporter_delay", "trace_timing_unavailable", "request_id_missing",
+                    "no_matching_trace", "trace_unavailable", "capacity_only", "incomplete")
 SUMMARIES = {
     "reply_finished_at_cap": REPLY_FINISHED,
     "reply_finished_unstreamed": REPLY_FINISHED,
+    "reply_finished_early": REPLY_FINISHED,
     "natural_completion_race": "The server finished the reply naturally after Giraffe cancelled, so its trace cannot show "
                                "whether the cancellation reached it.",
     "exporter_delay": "The server's abort reached the trace after the cleanup deadline, so when the server stopped cannot be determined.",
     "trace_timing_unavailable": "The SGLang trace has no local receipt timing, so when the server stopped cannot be determined.",
     "trace_unavailable": "The configured server trace or log could not be read.",
+    "request_id_missing": "The server's response carried no request ID, so no server trace could be matched to the cancelled request.",
     "capacity_only": "Ollama slot reuse is capacity-release evidence; a native abort reason is unavailable, so server cancellation is unconfirmed.",
     "incomplete": "Fewer server-stop probes ran than planned.",
     "not_run": "Server stop verification did not run before the run stopped.",
@@ -32,6 +34,22 @@ SUMMARIES = {
     "runtime_undeclared": "The serving engine is not declared (metrics_profile or deployment runtime), so server traces cannot be matched.",
     "remote_target": "The target is not on this machine, so server traces cannot share Giraffe's clock.",
 }
+
+
+def reply_finished(record, chunks: int) -> str:
+    """Why a reply ended on its own before the cancellation trigger.
+
+    At the output cap; unstreamed only with evidence of coalescing: the trigger count arrived but
+    the reply ended in the same read, before the client could cut it (a buffering proxy), or the
+    server counted at least ``chunks`` tokens while Giraffe saw fewer chunks. Otherwise the reply
+    was simply short.
+    """
+    if record.finish_reason == "length":
+        return "reply_finished_at_cap"
+    seen = record.generation_chunks or record.answer_chunks or 0
+    if seen >= chunks or (record.completion_tokens is not None and record.completion_tokens >= chunks):
+        return "reply_finished_unstreamed"
+    return "reply_finished_early"
 
 
 def _summary(reason: str, evidence: dict) -> str:
@@ -151,14 +169,16 @@ def _declared_runtime(target) -> str | None:
     return next(iter(declarations)) if len(declarations) == 1 else None
 
 
-def _early_exit(run, target, options) -> tuple[str | None, str | None]:
-    """(reason, runtime): a reason when server stop cannot be probed; no request is sent for any reason.
+def server_stop_blocker(config, target) -> tuple[str | None, str | None]:
+    """(reason, runtime): a reason when server stop cannot be probed on ``target``; no request is sent for any reason.
 
-    A declared engine outside SGLang, vLLM and Ollama has no per-request termination evidence
-    Giraffe can read, so it is unsupported rather than undeclared.
+    The one eligibility rule for both the run and its plan. A declared engine outside SGLang,
+    vLLM and Ollama has no per-request termination evidence Giraffe can read, so it is
+    unsupported rather than undeclared.
     """
+    options = config.effective_check(CHECK)
     runtime = _declared_runtime(target)
-    if not run.config.stream:
+    if not config.stream:
         return "no_stream", runtime
     if runtime is not None and runtime not in SUPPORTED_RUNTIMES:
         return "runtime_unsupported", runtime
@@ -172,13 +192,14 @@ def _early_exit(run, target, options) -> tuple[str | None, str | None]:
     return None, runtime
 
 
-def _probe_stop(record: RequestRecord) -> dict:
+def _probe_stop(record: RequestRecord, chunks: int) -> dict:
     """Server stop of a probe that never reached a matching trace, from how its stream ended."""
     if record.status in {"failed", "timeout"}:
         return {"status": "inconclusive", "reason": "incomplete", "summary": "Generation failed before cancellation could be verified."}
     if record.status == "completed" and record.finish_reason:
-        code = "reply_finished_at_cap" if record.finish_reason == "length" else "reply_finished_unstreamed"
-        return {"status": "inconclusive", "reason": code, "summary": REPLY_FINISHED}
+        return {"status": "inconclusive", "reason": reply_finished(record, chunks), "summary": REPLY_FINISHED}
+    if record.status == "cancelled" and record.client_cancelled_at_ns and not record.server_request_id:
+        return {"status": "inconclusive", "reason": "request_id_missing", "summary": SUMMARIES["request_id_missing"]}
     if record.status == "cancelled" and record.client_cancelled_at_ns:
         return {"status": "inconclusive", "reason": "no_matching_trace",
                 "summary": "No sufficient matching runtime evidence arrived within the observation window."}
@@ -196,7 +217,7 @@ async def exercise(run, target, client, fixtures) -> None:
                 "cleanup_seconds": options["cleanup_seconds"], "trace_wait_seconds": options["trace_wait_seconds"],
                 "probes": []}
     run.observations[target.name]["backend_cancellation"] = evidence
-    reason, runtime = _early_exit(run, target, options)
+    reason, runtime = server_stop_blocker(run.config, target)
     evidence["runtime"] = runtime
     if reason is None:
         evidence["verification_scope"] = "capacity_release" if runtime == "ollama" else "terminal_abort"
@@ -241,7 +262,7 @@ async def exercise(run, target, client, fixtures) -> None:
         if record is None:
             break
         evidence["attempted"] += 1
-        stop = _probe_stop(record)
+        stop = _probe_stop(record, options["cancel_after_chunks"])
         probe = {"request_id": record.id, "server_request_id": record.server_request_id,
                  "status": "inconclusive", "reason": stop["summary"], "server_stop": stop}
         if record.status in {"failed", "timeout"}:
@@ -257,8 +278,9 @@ async def exercise(run, target, client, fixtures) -> None:
         if record.status == "cancelled" and record.client_cancelled_at_ns and record.server_request_id:
             probe["client_cancelled_at_ns"] = record.client_cancelled_at_ns
             deadline = min(run.deadline, clock.monotonic() + options["trace_wait_seconds"])
-            native_rows = []
+            native_rows, polled = [], False
             while clock.monotonic() < deadline and not run.stop.is_set():
+                polled = True
                 try:
                     rows = tail.read()
                 except (OSError, ValueError):
@@ -298,6 +320,9 @@ async def exercise(run, target, client, fixtures) -> None:
                     evidence["completed"] += 1
                     break
                 await asyncio.sleep(min(.1, max(0, deadline - clock.monotonic())))
+            if not polled:  # The run stopped before any read: no trace wait to report.
+                probe["reason"] = "The run stopped before the server trace could be read."
+                probe["server_stop"] = {"status": "inconclusive", "reason": "incomplete", "summary": probe["reason"]}
         if runtime != "ollama":
             followup = await run.request(target, client, followup_spec)
         probe["followup_id"] = followup.id if followup else None

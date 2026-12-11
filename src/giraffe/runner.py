@@ -2127,8 +2127,9 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 effective = _check_config(config, "cancellation")
                 options = config.effective_check("cancellation")
                 cancellation_fixtures = builtin_fixtures(effective)
-                from .cancellation_recipe import cancellation_recipe
-                planned = {step.scenario: step.count for step in cancellation_recipe(options, cancellation_fixtures["limits"])}
+                from .cancellation_recipe import cancellation_recipe, server_probes
+                planned = {step.scenario: step.count for step in cancellation_recipe(
+                    options, cancellation_fixtures["limits"], probes_server=server_probes(run.config, target))}
                 normal = [spec.model_copy(update={"scorer": "none", "options": deterministic_options(config, spec.options)})
                                  if spec.fixture_id.startswith("limits.stop.") else spec
                                  for spec in cancellation_fixtures["limits"] if spec.cancel_after_ms is None
@@ -2903,7 +2904,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 "client_cancelled": sections_of.client_cancelled(
                     cancelled, run.config.effective_check("cancellation")["cancel_after_chunks"], config.stream),
                 "output_limits": sections_of.output_limits(
-                    bad_caps=bad_caps, unverified_caps=unverified_caps, failed_limits=failed_limits,
+                    caps=[r.id for r in caps], bad_caps=bad_caps, unverified_caps=unverified_caps, failed_limits=failed_limits,
                     stop_status=metrics["stop_enforcement"]["status"],
                     stop_spent=any(r.id in budget for r in [*stops, *controls])),
                 "followup": sections_of.followup(probes=probes, budget=budget, baseline=baseline, delayed=delayed,
@@ -3045,7 +3046,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                                 mechanism, problems)
                 detail = "\n".join(parts)
         prefix = ""  # Every cancellation part, in front of whatever sentence the verdict ends with.
-        if check_id == "cancellation" and "cancellation_results" in metrics and "answer_verdict" not in metrics:
+        if check_id == "cancellation" and "cancellation_results" in metrics:
             outcomes = metrics["cancellation_results"]
             prefix = (f"Client cancelled: {outcomes['client_cancelled']['status']}; "
                       f"follow-up: {outcomes['followup']['status']}; "
@@ -3356,11 +3357,13 @@ def _verdict_summary(check, config, records, budget, engine=None):
                   "inspect reported device errors before rerunning")
     elif check.status == "fail" and metrics.get("answer_verdict"):
         verdict = metrics["answer_verdict"]
-        remedy = (mechanism_remedy(check.id, verdict["mechanism"].get("cause"), verdict["problems"])
+        remedy = (mechanism_remedy(check.id, verdict["mechanism"].get("cause"), verdict["problems"],
+                                   (metrics.get("cancellation_results") or {}).get("server_stopped"))
                   if verdict["kind"] == "mechanism"
                   else answer_remedy(check.id, verdict["kind"], metrics["answer_misses"], metrics["answer_failures"]))
     elif check.status == "fail" and check.id in {"cancellation", "recovery"} and metrics.get("mechanism_cause"):
-        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [])
+        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [],
+                                  (metrics.get("cancellation_results") or {}).get("server_stopped"))
     # The cancellation cause names the step, ahead of generic output-budget advice: a reasoning-budget
     # record elsewhere in the check must not replace, say, the missing-trace step. Its own
     # reasoning_budget cause keeps the generic, figure-specific budget advice below.

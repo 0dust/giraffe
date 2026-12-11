@@ -200,20 +200,8 @@ async def test_real_client_closes_after_answer_chunks_and_keeps_exact_server_id(
     assert not result.stream_terminated
 
 
-@pytest.mark.parametrize("mode,expected", [
-    ("abort", "pass"), ("late", "inconclusive"), ("missing", "inconclusive"),
-    ("natural", "inconclusive"), ("followup_error", "fail"),
-    ("wrong_id", "inconclusive"), ("budget", "inconclusive"), ("late_budget", "inconclusive"),
-    ("answer_mismatch", "fail"), ("clock_skew", "pass"),
-    ("generation_error", "fail"), ("generation_timeout", "fail"),
-])
-async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
-    server = {"late": "exporter_delay", "late_budget": "exporter_delay", "missing": "no_matching_trace",
-              "wrong_id": "no_matching_trace", "natural": "natural_completion_race",
-              "generation_error": "incomplete", "generation_timeout": "incomplete"}.get(mode, "stopped")
-    path = tmp_path / "traces.jsonl"
-    path.touch()
-
+def trace_client(path, mode):
+    """A fake SGLang endpoint whose backend-cancel probes write ``mode``'s trace rows to ``path``."""
     class Client:
         def __init__(self, *args, max_connections=None):
             pass
@@ -275,10 +263,28 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
                 id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
                 check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
                 status=status, valid=status == "completed", output=output, observed_model="tiny",
-                server_request_id="rid", client_cancelled_at_ns=timestamp, http_status=200,
+                server_request_id=None if mode == "no_id" and spec.cancel_after_chunks else "rid",
+                client_cancelled_at_ns=timestamp, http_status=200,
                 client_cancelled_monotonic_ns=cancel_mono,
             )
+    return Client
 
+
+@pytest.mark.parametrize("mode,expected", [
+    ("abort", "pass"), ("late", "inconclusive"), ("missing", "inconclusive"),
+    ("natural", "inconclusive"), ("followup_error", "fail"),
+    ("wrong_id", "inconclusive"), ("budget", "inconclusive"), ("late_budget", "inconclusive"),
+    ("answer_mismatch", "fail"), ("clock_skew", "pass"),
+    ("generation_error", "fail"), ("generation_timeout", "fail"),
+])
+async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
+    server = {"late": "exporter_delay", "late_budget": "exporter_delay", "missing": "no_matching_trace",
+              "wrong_id": "no_matching_trace", "natural": "natural_completion_race",
+              "generation_error": "incomplete", "generation_timeout": "incomplete"}.get(mode, "stopped")
+    path = tmp_path / "traces.jsonl"
+    path.touch()
+
+    Client = trace_client(path, mode)
     monkeypatch.setattr(runner, "LLMClient", Client)
     config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny",
                                      metrics_profile="sglang")], checks=["cancellation"],
@@ -289,7 +295,12 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
     check = next(c for c in report.checks if c.id == "cancellation")
     assert check.status == expected and check.required
     assert check.metrics["cancellation_results"]["server_stopped"]["reason"] == server
-    if expected == "inconclusive" and server != "stopped":
+    if mode in {"budget", "late_budget"}:
+        # The budget ran out before the probe's follow-up: follow-up is unverified, never a pass (issue #222 review).
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert (followup["status"], followup["reason"]) == ("inconclusive", "followup_not_run")
+        assert check.metrics["mechanism_cause"] == "followup_not_run"
+    elif expected == "inconclusive" and server != "stopped":
         assert check.metrics["mechanism_cause"] == "server_" + server
     backend = check.metrics["backend_cancellation"]
     assert backend["probes"][0]["server_request_id"] == (
@@ -319,6 +330,38 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
     if expected == "pass":
         assert backend["probes"][0]["trace"]["finish_reasons"] == ["abort"]
         assert backend["probes"][0]["followup_valid"]
+
+
+def _virtual_trace_run(monkeypatch, tmp_path, mode, max_requests):
+    from tests.virtual_clock import run_virtual
+    path = tmp_path / "traces.jsonl"
+    path.touch()
+    monkeypatch.setattr(runner, "LLMClient", trace_client(path, mode))
+    config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny", metrics_profile="sglang")],
+                       checks=["cancellation"], max_requests=max_requests, max_duration_seconds=2,
+                       test_options={"cancellation": {"samples": 1, "trace_file": str(path), "trace_wait_seconds": .02}})
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    return next(c for c in report.checks if c.id == "cancellation")
+
+
+@pytest.mark.parametrize("max_requests", range(1, 11))
+def test_a_budget_cut_never_leaves_every_section_passing(monkeypatch, tmp_path, max_requests):
+    # Issue #222 review: no section passes without positive evidence, so an overall verdict that is
+    # not a pass always has a section that says why, wherever the request budget cuts the check.
+    check = _virtual_trace_run(monkeypatch, tmp_path, "abort", max_requests)
+    statuses = {key: section["status"] for key, section in check.metrics["cancellation_results"].items()}
+    assert (check.status != "pass") == any(status != "pass" for status in statuses.values()), (check.summary, statuses)
+    assert (check.status == "fail") == ("fail" in statuses.values()), statuses
+    assert (check.status == "pass") == (max_requests >= 9)  # 7 check requests, one probe, its follow-up.
+
+
+def test_response_without_a_request_id_names_that_and_claims_no_trace_wait(monkeypatch, tmp_path):
+    check = _virtual_trace_run(monkeypatch, tmp_path, "no_id", 20)
+    stopped = check.metrics["cancellation_results"]["server_stopped"]
+    assert (stopped["status"], stopped["reason"]) == ("inconclusive", "request_id_missing")
+    assert check.metrics["mechanism_cause"] == "server_request_id_missing"
+    assert "request ID" in check.summary and "arrived within" not in check.summary
+    assert "GIRAFFE_TRACE_MODEL" not in check.summary
 
 
 @pytest.mark.parametrize("target,options,stream,expected", [

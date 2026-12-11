@@ -13,6 +13,9 @@ from .fixtures import final_answer, is_refusal
 # What each check exercises, as "the miss does not depend on <condition>".
 CONDITION = {"cancellation": "cancellation", "recovery": "sustained traffic"}
 MECHANISM = {"cancellation": "Cancellation", "recovery": "Recovery after load"}
+# The cancellation sections that make up the mechanism (the answer section is judged on its own).
+MECHANISM_SECTIONS = (("client_cancelled", "client cancelled"), ("output_limits", "output limits"),
+                      ("followup", "follow-up"), ("server_stopped", "server stop"))
 
 
 def _plain(value: float) -> str:
@@ -249,9 +252,13 @@ def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list
         groups.setdefault(fixture_attribution(row), []).append(row)
     # Only answers failed and the mechanism itself passed: say so first, then name each fixture once.
     worked = f"{name.split()[0]} worked; "
-    stopped = ((metrics.get("cancellation_results") or {}).get("server_stopped") or {}).get("status")
-    if check_id == "cancellation" and stopped != "pass":
-        worked = "Cancellation checks passed; "
+    if check_id == "cancellation":
+        # "Worked" only when every mechanism section passed; otherwise name the ones that did not.
+        sections = metrics.get("cancellation_results") or {}
+        open_parts = [f"{label} {sections[key]['status']}" if key in sections else f"{label} not checked"
+                      for key, label in MECHANISM_SECTIONS if (sections.get(key) or {}).get("status") != "pass"]
+        if open_parts:
+            worked = f"Cancellation not fully verified ({', '.join(open_parts)}); "
 
     def text(group, rows=failures):
         return _group_text(group, rows, by_fixture, scope, condition)
@@ -347,6 +354,7 @@ def answer_remedy(check_id: str, kind: str, rows: list[dict], failures: list[dic
 
 _AT_CAP = "raise test_options.cancellation.max_output_tokens so the reply is still streaming after the cancellation trigger"
 _UNSTREAMED = "disable response buffering or event coalescing between Giraffe and the server so output streams as it is generated"
+_EARLY = "lower test_options.cancellation.cancel_after_chunks so the reply is still streaming when the client cancels"
 _OLLAMA_CAPACITY = ("accept server stop as unconfirmed on Ollama, which reports only capacity release, not a native abort; "
                     "only SGLang or vLLM traces can confirm it")
 # What to configure so a same-host engine's trace reaches Giraffe.
@@ -357,6 +365,14 @@ _TRACE_SETUP = {
     "sglang": ("run `giraffe sglang-traces --output FILE` (sglang-tracing extra) with SGLang exporting OTLP traces to "
                "127.0.0.1:4318, then set test_options.cancellation.trace_file to FILE"),
     "ollama": _OLLAMA_CAPACITY,
+}
+# Why no trace matched a cancelled request, per engine: only vLLM's scheduler hook reads GIRAFFE_TRACE_MODEL.
+_NO_MATCH = {
+    "vllm": ("check the trace file is the one this server writes now, GIRAFFE_TRACE_MODEL equals the served model, "
+             "and raise trace_wait_seconds if the exporter is slow"),
+    "sglang": ("check the trace file is the one `giraffe sglang-traces --output FILE` writes for this server now, "
+               "that SGLang exports OTLP traces to 127.0.0.1:4318, and raise trace_wait_seconds if the exporter is slow"),
+    "ollama": "check server_log is the log this Ollama server writes now and that no other client uses the server during the run",
 }
 
 # Steps that are not "change something, then rerun": the engine cannot show a native abort, or the step is the rerun.
@@ -371,9 +387,12 @@ _CAUSE_STEPS = {
         "not_exercised": "make sure the server streams output before the client disconnects (stream: true) and that follow-up requests complete",
         "reply_finished_at_cap": _AT_CAP,
         "reply_finished_unstreamed": _UNSTREAMED,
+        "reply_finished_early": _EARLY,
         "reasoning_budget": "raise the output cap or configure the model to answer without long reasoning",
         "stop_unverified": "check that the server returns finish_reason stop and honours the stop parameter",
         "usage_missing": "enable completion token usage reporting (stream_options.include_usage)",
+        "followup_not_run": "give the run enough request budget and time for each server-stop probe's follow-up request",
+        "cap_not_run": "give the run enough request budget for the output-cap request",
         "followup_delayed": "check whether the server keeps generating cancelled requests (cancellation support, slot release)",
         "no_baseline_compare": "let both the pre-cancellation baseline and the follow-up request complete",
         "no_stream": "enable streaming (stream: true, omit --no-stream) so the client can interrupt a request",
@@ -389,11 +408,13 @@ _CAUSE_STEPS = {
         "server_trace_prerequisite": "fix the reported prerequisite: {prerequisite}",
         "server_reply_finished_at_cap": _AT_CAP,
         "server_reply_finished_unstreamed": _UNSTREAMED,
+        "server_reply_finished_early": _EARLY,
         "server_natural_completion_race": "rerun, and if it repeats, check that the server aborts a request when its client disconnects",
         "server_exporter_delay": "raise cleanup_seconds or reduce the trace exporter's batching delay",
         "server_trace_timing_unavailable": "collect SGLang traces through `giraffe sglang-traces --output FILE`",
-        "server_no_matching_trace": ("check the trace file is the one this server writes now, GIRAFFE_TRACE_MODEL equals the served model, "
-                                     "and raise trace_wait_seconds if the exporter is slow"),
+        "server_no_matching_trace": "check the trace file is the one this server writes now, and raise trace_wait_seconds if the exporter is slow",
+        "server_request_id_missing": ("check that the server's streamed responses carry a request id (the OpenAI-compatible id field) "
+                                      "and that no proxy between Giraffe and the server removes it"),
         "server_capacity_only": _OLLAMA_CAPACITY,
         "server_incomplete": "give the run enough request budget and time for every server-stop probe",
         "server_not_run": "give the run enough request budget and time for every server-stop probe",
@@ -427,6 +448,8 @@ def mechanism_remedy(check_id: str, cause: str | None, problems: list[str], serv
         step = "inspect the slow requests and server load during sustained traffic"
     elif cause == "server_no_trace_configured" and server_stopped.get("runtime") in _TRACE_SETUP:
         step = _TRACE_SETUP[server_stopped["runtime"]]
+    elif cause == "server_no_matching_trace" and server_stopped.get("runtime") in _NO_MATCH:
+        step = _NO_MATCH[server_stopped["runtime"]]
     else:
         step = _CAUSE_STEPS[check_id].get(cause or "", "inspect the failed requests and fix their cause")
         if cause == "server_trace_prerequisite":

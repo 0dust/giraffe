@@ -58,6 +58,13 @@ def row(fixture, control_failed, control_scored, condition_failed, condition_sco
 PASSED = {"status": "pass", "summary": "ok"}
 
 
+def sections(server="inconclusive", summary="Server stop was not confirmed."):
+    """Cancellation results where every mechanism section passed except, unless ``server`` is pass, server stop."""
+    results = {key: {"status": "pass"} for key in ("client_cancelled", "output_limits", "followup", "answer")}
+    return {"cancellation_results": results | {"server_stopped": {"status": server, "summary": summary,
+                                                                   "reason": "no_trace_configured"}}}
+
+
 def test_model_blame_needs_a_comparable_miss_rate_without_the_condition():
     assert answer_attribution([row("f", 3, 3, 3, 3)], PASSED, []) == "model"
     assert answer_attribution([row("f", 2, 4, 4, 4)], PASSED, []) == "model"  # half the rate: comparable
@@ -87,8 +94,8 @@ def test_misses_confined_to_the_baseline_say_so():
 def test_misses_with_no_scored_answers_under_the_condition_keep_the_cause_open():
     records = [record("b", "f", "Mip", expected="B", scenario="cancellation_baseline")]
     failures = [row("f", 1, 1, 0, 0)]
-    head, _ = answer_verdict("cancellation", "uncertain", failures, records, {}, Limits(), PASSED, [])
-    assert head == ("Cancellation checks passed; f wrong 1 of 1 before any cancellation; no answers with cancellation "
+    head, _ = answer_verdict("cancellation", "uncertain", failures, records, sections(), Limits(), PASSED, [])
+    assert head == ("Cancellation not fully verified (server stop inconclusive); f wrong 1 of 1 before any cancellation; no answers with cancellation "
                     "were scored, so the cause is unknown.")
     assert answer_remedy("cancellation", "uncertain", misses(records), failures).startswith(
         "get scored f answers with cancellation to compare with those before it")
@@ -107,8 +114,8 @@ def test_mixed_fixtures_report_each_fixture_with_its_own_evidence():
     records = [*(record(f"a{i}", "a", "I can't fulfill this request.", scenario="cancellation_probe") for i in range(3)),
                *(record(f"b{i}", "b", "Mip", expected="B", scenario="cancellation_probe") for i in range(2))]
     failures = [row("a", 3, 3, 3, 3), row("b", 0, 0, 2, 2)]
-    head, _ = answer_verdict("cancellation", "mixed", failures, records, {}, Limits(), PASSED, [])
-    assert head == ("Cancellation checks passed; answers went wrong with cancellation: the model answered a wrong in 3 of 3 "
+    head, _ = answer_verdict("cancellation", "mixed", failures, records, sections(), Limits(), PASSED, [])
+    assert head == ("Cancellation not fully verified (server stop inconclusive); answers went wrong with cancellation: the model answered a wrong in 3 of 3 "
                     "(refused ×3), and also before any cancellation (3 of 3); b wrong in 2 of 2, never ran without "
                     "cancellation.")
     remedy = answer_remedy("cancellation", "mixed", misses(records), failures)
@@ -135,14 +142,13 @@ def test_controlled_model_miss_names_the_model_and_keeps_mechanism_in_detail():
     records = [record(str(i), "short.copy.v2", "I can't fulfill this request.", scenario="cancellation_probe",
                       expected="The blue box holds seven red cards.") for i in range(3)]
     failures = [{**row("short.copy.v2", 3, 3, 3, 3), "control_refused": 3}]
-    metrics = {"cancellation_results": {"server_stopped": {
-        "status": "inconclusive", "reason": "no_trace_configured",
-        "summary": "No vLLM trace_file is configured, so server stop was not checked."}}}
+    metrics = sections(summary="No vLLM trace_file is configured, so server stop was not checked.")
     # Everything but server stop passed: the answers keep their own attribution (issue #222).
     mechanism = {"status": "inconclusive", "summary": "Server stop not confirmed.", "cause": "server_no_trace_configured"}
     assert answer_attribution(failures, mechanism, []) == "model"
     head, detail = answer_verdict("cancellation", "model", failures, records, metrics, Limits(), mechanism, [])
-    assert head == "Cancellation checks passed; the model refused short.copy.v2 in 3 of 3, and also before any cancellation (3 of 3)."
+    assert head == ("Cancellation not fully verified (server stop inconclusive); the model refused short.copy.v2 in 3 of 3, "
+                    "and also before any cancellation (3 of 3).")
     # Unverified server stop is never called "worked" in the detail; the head's "worked" covers the passed mechanism.
     # Verified and not verified are separate detail lines.
     assert ("Cancellation verified: client disconnect, output cap, stop sequence and follow-up requests passed.\n"
@@ -447,8 +453,14 @@ def test_cancellation_worked_only_when_server_stop_verified():
     records = [record(str(i), "short.copy.v2", "I can't fulfill this request.", scenario="cancellation_probe",
                       expected="The blue box holds seven red cards.") for i in range(3)]
     failures = [{**row("short.copy.v2", 3, 3, 3, 3), "control_refused": 3}]
-    verified = {"cancellation_results": {"server_stopped": {"status": "pass", "summary": "Stopped."}}}
-    head, _ = answer_verdict("cancellation", "model", failures, records, verified, Limits(), PASSED, [])
+    head, _ = answer_verdict("cancellation", "model", failures, records, sections("pass"), Limits(), PASSED, [])
     assert head.startswith("Cancellation worked; the model refused short.copy.v2")
-    head, _ = answer_verdict("cancellation", "model", failures, records, {}, Limits(), PASSED, [])
-    assert head.startswith("Cancellation checks passed; the model refused short.copy.v2")
+    # Issue #222 review: never "worked" or "passed" unless every mechanism section passed.
+    for metrics, opened in ((sections(), "server stop inconclusive"), ({}, "client cancelled not checked")):
+        head, _ = answer_verdict("cancellation", "model", failures, records, metrics, Limits(), PASSED, [])
+        assert head.startswith("Cancellation not fully verified (") and opened in head
+        assert "passed" not in head and "worked" not in head
+    followup_open = sections("pass")
+    followup_open["cancellation_results"]["followup"] = {"status": "inconclusive"}
+    head, _ = answer_verdict("cancellation", "model", failures, records, followup_open, Limits(), PASSED, [])
+    assert head.startswith("Cancellation not fully verified (follow-up inconclusive); ")

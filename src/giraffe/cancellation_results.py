@@ -6,7 +6,7 @@ section can never contradict the overall verdict.
 """
 from __future__ import annotations
 
-from .backend_cancellation import REPLY_FINISHED, followup_failures
+from .backend_cancellation import PROBE_PRECEDENCE, REPLY_FINISHED, followup_failures, reply_finished
 from .check_verdicts import cancellation_pass
 from .request_outcome import request_outcome
 from . import states
@@ -38,19 +38,23 @@ def client_cancelled(cancelled: list, chunks: int, stream: bool) -> dict:
     if done == len(cancelled):
         return result | {"status": "pass", "reason": "cancelled",
                          "summary": f"The client cancelled every stream after {chunks} generated chunks."}
-    # A reply that ended on its own before the trigger: at the cap, or delivered faster than it streamed.
-    finished = {r.finish_reason for r in cancelled if not cut(r) and r.status == "completed" and r.finish_reason}
+    # A reply that ended on its own before the trigger: at the cap, coalesced by buffering, or short.
+    finished = {reply_finished(r, chunks) for r in cancelled if not cut(r) and r.status == "completed" and r.finish_reason}
     if finished:
-        reason = "reply_finished_at_cap" if "length" in finished else "reply_finished_unstreamed"
+        reason = next(code for code in PROBE_PRECEDENCE if code in finished)
         return result | {"status": "inconclusive", "reason": reason, "summary": REPLY_FINISHED}
     return result | {"status": "inconclusive", "reason": "not_exercised",
                      "summary": "A client cancellation request ended before output was cut after the trigger."}
 
 
-def output_limits(*, bad_caps: list, unverified_caps: list, failed_limits: list, stop_status: str,
+def output_limits(*, caps: list, bad_caps: list, unverified_caps: list, failed_limits: list, stop_status: str,
                   stop_spent: bool) -> dict:
-    """Output cap and stop sequence held; ``stop_status`` is the stop_enforcement status."""
-    cap = "fail" if bad_caps else "inconclusive" if unverified_caps else "pass"
+    """Output cap and stop sequence held; ``stop_status`` is the stop_enforcement status.
+
+    ``caps`` are the output-cap requests that ran: the cap passes only when at least one was
+    checked and every one held.
+    """
+    cap = "fail" if bad_caps else "inconclusive" if unverified_caps or not caps else "pass"
     result = {"title": "Cancellation — verify output cap and stop sequence", "output_cap": cap,
               "stop_sequence": stop_status, "failed_requests": len(failed_limits)}
     facts = [(code, text) for present, code, text in (
@@ -69,6 +73,9 @@ def output_limits(*, bad_caps: list, unverified_caps: list, failed_limits: list,
     if unverified_caps:
         return result | {"status": "inconclusive", "reason": "usage_missing",
                          "summary": "Output token usage or a usable token bound is missing; output cap compliance is unverified."}
+    if not caps:
+        return result | {"status": "inconclusive", "reason": "cap_not_run",
+                         "summary": "No output-cap request ran, so output cap compliance is unverified."}
     return result | {"status": "pass", "reason": "held", "summary": "The server honoured the output cap and the stop sequence."}
 
 
@@ -76,14 +83,16 @@ def followup(*, probes: list, budget: set, baseline, delayed: bool, compared: bo
     """Requests after cancellation completed, on time against the pre-cancellation baseline.
 
     Server-stop probes count here too: their uncancelled reference, their own generation and
-    their follow-up are inference health, not server stop.
+    their follow-up are inference health, not server stop. A probe whose follow-up never ran
+    leaves follow-up inference after it unverified.
     """
     probe_errors = [r for r in probes if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
     backend_failed = followup_failures(backend)
     backend_followups = [probe for probe in backend.get("probes", []) if probe.get("followup_id")]
+    unfollowed = [probe for probe in backend.get("probes", []) if not probe.get("followup_id") and not probe.get("failure")]
     result = {"title": "Cancellation — verify follow-up",
               "completed": sum(request_outcome(r) == "ok" for r in probes) + sum(bool(p.get("followup_valid")) for p in backend_followups),
-              "attempted": len(probes) + len(backend_followups)}
+              "attempted": len(probes) + len(backend_followups), "not_run": len(unfollowed)}
     if probe_errors or backend_failed:
         text = ("follow-up requests failed after client cancellation" if probe_errors else
                 "a server-stop probe, its reference or its follow-up request failed")
@@ -91,6 +100,9 @@ def followup(*, probes: list, budget: set, baseline, delayed: bool, compared: bo
                          "summary": _cap(text) + "."}
     if not probes:
         return result | {"status": "inconclusive", "reason": "not_run", "summary": "No follow-up request ran after cancellation."}
+    if unfollowed:
+        return result | {"status": "inconclusive", "reason": "followup_not_run",
+                         "summary": "A server-stop probe's follow-up request did not run, so inference after that cancellation is unverified."}
     if any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
         return result | {"status": "inconclusive", "reason": "reasoning_budget",
                          "summary": "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."}

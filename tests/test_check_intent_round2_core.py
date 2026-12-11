@@ -142,6 +142,8 @@ def cancellation_records(cancel=None):
                 first_reasoning_ms=1, first_output_ms=None, client_cancelled_ms=3),
         record("control", scenario="stop_control", check_ids=["cancellation"], fixture_id="limits.stop_control.v1", output="blue [END] green"),
         record("stop", scenario="limits", check_ids=["cancellation"], fixture_id="limits.stop.v1", output="blue"),
+        record("held_cap", scenario="limits", check_ids=["cancellation"], fixture_id="limits.output_cap.v1", score=None,
+               requested_max_tokens=8, completion_tokens=3),
         record("baseline", scenario="cancellation_baseline", check_ids=["cancellation"]),
         record("probe", scenario="cancellation_probe", check_ids=["cancellation"])]
 

@@ -5,7 +5,7 @@ from collections import Counter
 import pytest
 
 from giraffe import planning
-from giraffe.cancellation_recipe import BACKEND_STEP, RecipeStep, cancellation_recipe
+from giraffe.cancellation_recipe import BACKEND_STEP, RecipeStep, cancellation_recipe, server_probes
 from giraffe.conditions import planned_conditions
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
@@ -36,7 +36,8 @@ def run_cancellation(monkeypatch, **settings):
 
 def recipe_for(configuration):
     return cancellation_recipe(configuration.effective_check("cancellation"),
-                               builtin_fixtures(configuration)["limits"])
+                               builtin_fixtures(configuration)["limits"],
+                               probes_server=server_probes(configuration, configuration.targets[0]))
 
 
 def cancellation_conditions(configuration):
@@ -61,8 +62,8 @@ def test_preview_counts_equal_requests_sent_on_fake_endpoint(monkeypatch, sample
 
 
 def test_recipe_literal():
-    def recipe(**options):
-        configuration = RunConfig(targets=[Target(name="local", model="test", url="http://localhost:11434/v1")],
+    def recipe(engine="unknown", url="http://localhost:11434/v1", **options):
+        configuration = RunConfig(targets=[Target(name="local", model="test", url=url, metrics_profile=engine)],
                                   checks=["cancellation"], test_options={"cancellation": options})
         return recipe_for(configuration)
 
@@ -73,10 +74,14 @@ def test_recipe_literal():
 
     assert recipe() == steps(6, 6)
     assert recipe(samples=1) == steps(1, 2)
-    # Server-stop probes are planned only when a trace or log can show the server stopped.
-    for evidence in ({"trace_file": "traces.jsonl"}, {"server_log": "server.log"}):
-        assert recipe(samples=4, **evidence) == steps(4, 4) + (
+    # Server-stop probes are planned only when the run would send them: a same-host declared
+    # engine with its own trace or log.
+    for engine, evidence in (("vllm-v1", {"trace_file": "traces.jsonl"}), ("ollama", {"server_log": "server.log"})):
+        assert recipe(engine, samples=4, **evidence) == steps(4, 4) + (
             RecipeStep("backend_cancellation", 12, "upper_bound"),)
+        assert recipe(samples=4, **evidence) == steps(4, 4)  # Engine undeclared.
+        assert recipe(engine, url="http://gpu-box:8000/v1", samples=4, **evidence) == steps(4, 4)  # Remote.
+    assert recipe("ollama", samples=4, trace_file="traces.jsonl") == steps(4, 4)  # Ollama reads server_log.
 
 
 def test_tight_budget_cuts_cancellation_at_the_same_request(monkeypatch):
@@ -142,15 +147,10 @@ async def test_backend_stage_sends_at_most_its_recipe_count(tmp_path):
 @pytest.mark.parametrize("evidence", [{"trace_file": "traces.jsonl"}, {"server_log": "server.log"}, {}])
 def test_backend_stage_follows_the_recipe(monkeypatch, evidence):
     configuration, report, _ = run_cancellation(monkeypatch, samples=4, evidence=evidence)
-    recipe = recipe_for(configuration)
-    assert (recipe[-1].scenario == BACKEND_STEP) == bool(evidence)
-    rows = {row["id"]: row for row in planning.count_plan(configuration)["rows"]}
-    if evidence:
-        assert (rows[BACKEND_STEP]["requests_per_target"], rows[BACKEND_STEP]["kind"]) == (None, "bounded")
-        assert f"up to {recipe[-1].count} additional verification requests" in rows[BACKEND_STEP]["summary"]
-    else:
-        assert BACKEND_STEP not in rows
-    # Server stop is always checked; this fake target declares no engine, so nothing is sent for it.
+    # Server stop is always checked; this fake target declares no engine, so nothing is sent for it,
+    # and the plan, using the run's own eligibility, plans nothing for it either.
+    assert BACKEND_STEP not in {step.scenario for step in recipe_for(configuration)}
+    assert BACKEND_STEP not in {row["id"] for row in planning.count_plan(configuration)["rows"]}
     backend = report.observations["targets"]["fixture"]["backend_cancellation"]
     assert (backend["reason"], backend["attempted"]) == ("runtime_undeclared", 0)
     assert not any(record.scenario.startswith("backend_cancel") for record in report.requests)

@@ -117,10 +117,16 @@ def client(monkeypatch, local_tokenizer):
     return FakeClient
 
 
+def after_parts(summary):
+    """The verdict sentence after the five cancellation statuses every cancellation summary starts with."""
+    assert summary.startswith("Client cancelled: "), summary
+    return summary.split("answer check: ", 1)[1].split(". ", 1)[1]
+
+
 def stopped_evidence():
     """Server-stop evidence of one probe whose native abort was verified."""
     return {"status": "pass", "attempted": 1, "completed": 1, "planned": 1, "runtime": "vllm",
-            "probes": [{"status": "pass", "followup_id": None, "followup_valid": False,
+            "probes": [{"status": "pass", "followup_id": "followup", "followup_valid": True,
                         "server_stop": {"status": "pass", "reason": "stopped", "summary": "Aborted."}}]}
 
 
@@ -1330,7 +1336,7 @@ def test_answer_failure_details_preserve_other_cancellation_failures(client, mon
         report = await runner.run_suite(config(checks=["cancellation"]))
         result = check(report, "cancellation")
         assert result.status == "fail"
-        assert result.summary.startswith(message)
+        assert after_parts(result.summary).startswith(message)
         assert "short.copy.v2" in result.summary and "model" not in result.summary.lower()
 
     run_virtual(monkeypatch, scenario())
@@ -1425,8 +1431,10 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
         row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
         assert row["control_scored"] and not row["control_failed"]
         assert result.metrics["answer_verdict"]["kind"] == "condition"
-        assert result.summary.startswith("Cancellation checks passed; answers went wrong only with cancellation: "
-                                         "short.code.v2 wrong in")
+        assert after_parts(result.summary).startswith(
+            "Cancellation not fully verified (server stop inconclusive); answers went wrong only with cancellation: "
+            "short.code.v2 wrong in")
+        assert "checks passed" not in result.summary
         assert "but right before it" in result.summary
         assert "reuses state from cancelled requests" in result.summary
         assert "model" not in result.summary.lower()
@@ -1528,7 +1536,7 @@ def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch)
         assert result.status == "fail"
         verdict = result.metrics["answer_verdict"]
         assert verdict["kind"] == "mechanism" and verdict["mechanism"]["status"] == "inconclusive"
-        assert result.summary.startswith("Cancellation inconclusive: server stop enforcement")
+        assert after_parts(result.summary).startswith("Cancellation inconclusive: server stop enforcement")
         assert "answers were also wrong: short.copy.v2" in result.summary
         assert "honours the stop parameter" in result.summary
         assert "worked" not in result.summary + result.detail
@@ -1562,8 +1570,8 @@ def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
         assert result.metrics["cancellation_results"]["followup"]["status"] == "pass"
         assert result.metrics["answer_verdict"]["kind"] == "mechanism"
         assert result.metrics["answer_verdict"]["mechanism"]["cause"] == "server_failed"
-        assert result.summary.startswith("Cancellation failed: the server kept generating a cancelled request; "
-                                         "answers were also wrong:")
+        assert after_parts(result.summary).startswith(
+            "Cancellation failed: the server kept generating a cancelled request; answers were also wrong:")
         assert "aborts cancelled requests" in result.summary
         assert "model" not in result.summary.lower()
 
