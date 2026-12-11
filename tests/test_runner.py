@@ -1675,7 +1675,7 @@ async def test_metrics_never_inherits_inference_credentials(monkeypatch, same_or
 
     def respond(request):
         seen.append(request)
-        return httpx.Response(200, text="DCGM_FI_DEV_GPU_UTIL 10\n")
+        return httpx.Response(200, text="DCGM_FI_DEV_GPU_UTIL_RATIO 0.1\n")
 
     def mock_client(**kwargs):
         return actual_client(**kwargs, transport=httpx.MockTransport(respond))
@@ -1688,7 +1688,132 @@ async def test_metrics_never_inherits_inference_credentials(monkeypatch, same_or
     assert 2 <= len(seen) <= 256
     assert all("Authorization" not in request.headers for request in seen)
     assert "local-test-key" not in report.model_dump_json()
-    assert check(report, "gpu").status == "inconclusive"  # Four missing observation families.
+    assert check(report, "gpu").status == "inconclusive"  # Three missing required families.
+
+
+def test_pre_4_9_exporter_names_reach_the_gpu_summary(monkeypatch):
+    async def scenario():
+        import httpx
+
+        actual_client = httpx.AsyncClient
+        text = "\n".join(f'{name}{{gpu="0",UUID="GPU-0"}} {value}' for name, value in (
+            ("DCGM_FI_DEV_FB_USED", 100), ("DCGM_FI_DEV_GPU_UTIL", 30), ("DCGM_FI_DEV_GPU_TEMP", 45),
+            ("DCGM_FI_DEV_CLOCK_THROTTLE_REASONS", 0), ("DCGM_FI_DEV_XID_ERRORS", 0)))
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+            **kwargs, transport=httpx.MockTransport(lambda req: httpx.Response(200, text=text))))
+        target = Target(name="service", model="local", url="http://localhost:1234",
+                        metrics_url="http://localhost:1234/metrics")
+        report = await runner.run_suite(config(targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=0))
+        result = check(report, "gpu")
+        assert result.status == "inconclusive"
+        assert [s["status"] for s in result.metrics["snapshots"]] and not result.metrics["devices"], result.summary
+        assert "4.9.0" in result.summary and "DCGM_FI_DEV_FB_USED_BYTES" in result.summary
+
+    run_virtual(monkeypatch, scenario(), exporter=True)
+
+
+def _gpu_clock_run(monkeypatch, clock_rows):
+    """A 30 s GPU observation whose nth exporter response carries clock_rows[min(n, last)]."""
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    labels = 'gpu="0",UUID="GPU-0",hostname="h"'
+    served = []
+
+    def respond(request):
+        rows = clock_rows[min(len(served), len(clock_rows) - 1)]
+        served.append(rows)
+        stamp = int(time.time() * 1000)
+        text = "\n".join([f"{name}{{{labels}}} {value} {stamp}" for name, value in (
+            ("DCGM_FI_DEV_FB_USED_BYTES", 100), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+            ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))] + [
+            f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="{window}"{extra}}} {value} {stamp}'
+            for window, extra, value in rows])
+        return httpx.Response(200, text=text)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=30,
+        max_duration_seconds=60)), exporter=True)
+    window = report.observations["targets"]["service"]["gpu_observation_window"]
+    assert len(served) == 2 and window["complete"] and window["elapsed_seconds"] < 60
+    return check(report, "gpu")
+
+
+def test_gpu_unlabeled_zero_clock_rows_are_not_coverage(monkeypatch):
+    # dcgm-exporter emits this one row both for no clock events and for no usable samples.
+    result = _gpu_clock_run(monkeypatch, [[("300000", "", 0)]])
+    assert result.status == "pass", result.summary
+    assert result.metrics["clock_events_covered"] is False and "slowdown is unknown" in result.summary
+
+
+def test_gpu_unlabeled_zero_is_not_a_baseline_for_later_clock_events(monkeypatch):
+    result = _gpu_clock_run(monkeypatch, [[("60000", "", 0)], [("60000", ',clock_event="hw_slowdown"', 3)]])
+    assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
+    assert result.summary.startswith("Adverse clock events predate observation")
+    assert [w["clock_event"] for w in result.metrics["warnings"] if w.get("clock_history_unknown")] == ["hw_slowdown"]
+
+
+PLACEHOLDER = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h"} 0'
+
+
+def _gpu_paced_run(monkeypatch, scrapes):
+    """Untimestamped GPU scrapes at 0 s (start and sampler), 15 s and 30 s (sampler) and 33 s (end).
+
+    Each entry is (normal GPU series?, extra exposition lines). Three 11 s requests keep
+    the 15 s sampler running, and the end scrape follows them.
+    """
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    labels = 'gpu="0",UUID="GPU-0",hostname="h"'
+    served = []
+
+    def respond(request):
+        normal, extra = scrapes[len(served)]
+        served.append(clock.monotonic())
+        # An unmapped DCGM row keeps every body a recognized exposition, with or without the placeholder.
+        text = "\n".join([f"DCGM_FI_DEV_SM_CLOCK{{{labels}}} 1410"] + ([
+            f"{name}{{{labels}}} {value}" for name, value in (
+                ("DCGM_FI_DEV_FB_USED_BYTES", 100 + len(served)), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+                ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))] if normal else []) + extra)
+        return httpx.Response(200, text=text)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(FakeClient, "delay", 11)
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu", "serving"], metrics=True, gpu_min_observation_seconds=15,
+        metrics_interval_seconds=15, concurrency=1, max_duration_seconds=120, request_timeout_seconds=60)),
+        exporter=True)
+    assert [round(at - served[0]) for at in served] == [0, 0, 15, 30, 33]
+    return report.observations["targets"]["service"]["gpu_observation_window"], check(report, "gpu")
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_gpu_placeholder_only_end_scrape_is_not_fresh(monkeypatch, placeholder):
+    # dcgm-exporter 4.10 emits the unlabeled zero whenever its clock-event counts are empty.
+    window, result = _gpu_paced_run(monkeypatch, [(True, [])] * 4 + [(False, [PLACEHOLDER] if placeholder else [])])
+    assert result.status == "inconclusive", result.summary
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.metrics["unavailable_families"] == ["throttling"]
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_gpu_placeholder_does_not_start_the_clock_event_window(monkeypatch, placeholder):
+    slowdown = ['DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h",'
+                'window_size_in_ms="30000",clock_event="hw_slowdown"} 3']
+    start = (False, [PLACEHOLDER] if placeholder else [])
+    window, result = _gpu_paced_run(monkeypatch, [start, start, (True, slowdown), (True, slowdown), (True, slowdown)])
+    # Only 18 s separate the usable scrapes, so the 30 s count may predate the observation.
+    assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
+    assert window["complete"] and window["elapsed_seconds"] == 18
+    assert result.summary.startswith("Adverse clock events predate observation")
 
 
 def test_stale_gpu_samples_are_unavailable(monkeypatch):
@@ -1698,8 +1823,8 @@ def test_stale_gpu_samples_are_unavailable(monkeypatch):
         actual_client = httpx.AsyncClient
         timestamp = int((time.time()-300)*1000)
         text = "\n".join(f"{name} 1 {timestamp}" for name in [
-            "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_TEMP",
-            "DCGM_FI_DEV_CLOCKS_EVENT_REASONS", "DCGM_FI_DEV_XID_ERRORS"])
+            "DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+            "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_FI_DEV_XID_ERROR"])
 
         def mock_client(**kwargs):
             return actual_client(**kwargs, transport=httpx.MockTransport(lambda req: httpx.Response(200, text=text)))
@@ -2043,7 +2168,7 @@ def test_metrics_trickle_has_a_total_deadline(monkeypatch):
                 for index in range(1000):
                     await asyncio.sleep(.003)
                     chunks.append(index)
-                    yield b"DCGM_FI_DEV_GPU_UTIL 1\n"
+                    yield b"DCGM_FI_DEV_GPU_UTIL_RATIO 1\n"
 
         def mock_client(**kwargs):
             return actual_client(**kwargs, transport=httpx.MockTransport(
@@ -2090,8 +2215,8 @@ def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch
     # samples stay 30 s old under the virtual run, which spends no real seconds.
     timestamp = int((time.time() - 30) * 1000)
     metrics = "\n".join(f"{name} 1 {timestamp}" for name in [
-        "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_TEMP",
-        "DCGM_FI_DEV_CLOCKS_EVENT_REASONS", "DCGM_FI_DEV_XID_ERRORS",
+        "DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+        "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_FI_DEV_XID_ERROR",
     ])
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
         **kwargs, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=metrics))))

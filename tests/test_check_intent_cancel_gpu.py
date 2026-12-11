@@ -238,7 +238,7 @@ def test_gpu_identity_does_not_merge_hosts_or_borrow_freshness(uuid):
         other = snapshot()["samples"]
         for samples, instance in ((snap["samples"], "nodeA"), (other, "nodeB")):
             for sample in samples:
-                sample["labels"].update(instance="shared" if uuid else instance, Hostname="shared")
+                sample["labels"].update(instance="shared" if uuid else instance, hostname="shared")
                 if uuid:
                     sample["labels"]["UUID"] = "GPU-" + instance
         snap["samples"].extend(other)

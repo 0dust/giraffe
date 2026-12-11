@@ -106,7 +106,7 @@ detail(value);
 assert.match($('#failing-requests').textContent,/GPU 7: XID changed during observation \(value 79.0\)/);
 runViewState.selectedCheck='test:gpu';renderDetail();
 const gpuDetails=$('.check-detail');
-assert.match(gpuDetails.textContent,/DCGM_FI_DEV_XID_ERRORS/);
+assert.match(gpuDetails.textContent,/DCGM_FI_DEV_XID_ERROR/);
 assert.match(gpuDetails.textContent,/79/);
 chooseReportTab('performance');
 const server=$('#performance-server');

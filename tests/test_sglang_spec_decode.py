@@ -93,7 +93,7 @@ def test_zero_absent_and_unsupported_are_distinct_without_an_enabled_claim():
 def test_optional_gauges_autodetect_without_displacing_serving_or_gpu_series():
     assert scrape(profile='unknown')['profile'] == 'sglang'
     body = ('sglang:spec_accept_length 2.5\nsglang:spec_accept_rate .75\n'
-            'sglang:num_running_reqs 1\nDCGM_FI_DEV_XID_ERRORS{gpu="7"} 79\n')
+            'sglang:num_running_reqs 1\nDCGM_FI_DEV_XID_ERROR{gpu="7"} 79\n')
     parsed = scrape(body=body, cap=2)
     assert {s['family'] for s in parsed['samples']} == {'running', 'device_errors'}
     assert parsed['series_limit_reached']
