@@ -4,8 +4,8 @@ import hashlib
 import json
 import re
 
-from giraffe import states
-from giraffe.client import REASONING_BUDGET_ERROR, _ProtocolError, _text, _token_count
+from giraffe import reason_codes as rc, states
+from giraffe.client import _ProtocolError, _text, _token_count
 from giraffe.identities import LITELLM_NATIVE_KEY_HEADERS, gateway_identities_only, identity_headers, litellm_key_fingerprint
 from giraffe.models import CheckResult, RequestSpec
 from giraffe.request_outcome import preparation_failure_reason, request_outcome
@@ -14,10 +14,8 @@ from giraffe.request_outcome import preparation_failure_reason, request_outcome
 # Version 4 also requires the client-side bounds on gateway response usage.
 EVIDENCE_VERSION = 4
 IDENTITY_CHANGED = "Test identity credentials changed after access preflight."
-_IDENTITY_FAILURE_REASONS = {
-    IDENTITY_CHANGED: states.GATEWAY_ACCESS_REASON_IDENTITY_CHANGED,
-    "Test identity credentials are unavailable.": states.GATEWAY_ACCESS_REASON_IDENTITY_UNAVAILABLE,
-}
+# The request codes double as the case reasons; the gateway_access row literals stay byte-identical.
+_IDENTITY_FAILURE_REASONS = frozenset({rc.IDENTITY_CHANGED, rc.IDENTITY_UNAVAILABLE})
 QUALIFICATION = ("Only the declared identities and endpoint/model were exercised. "
                  "These fixtures do not certify tenant isolation or comprehensive gateway security.")
 
@@ -42,9 +40,9 @@ def credential_digest(headers: dict[str, str]) -> bytes:
 def assistant_reply(message, finish_reason, usage, record):
     """Validate the fields used to qualify a plain assistant completion."""
     if message.get("role") != "assistant" or finish_reason not in ("stop", "length"):
-        raise _ProtocolError("gateway access probe requires a completed assistant answer")
+        raise _ProtocolError(rc.GATEWAY_PROBE_REPLY_UNUSABLE, "gateway access probe requires a completed assistant answer")
     if message.get("tool_calls") not in (None, []) or message.get("function_call") is not None:
-        raise _ProtocolError("gateway access probe received an unexpected tool call")
+        raise _ProtocolError(rc.GATEWAY_PROBE_REPLY_UNUSABLE, "gateway access probe received an unexpected tool call")
     answer = _text(message.get("content"))
     reasoning = _text(message.get("reasoning_content"))
     alternate_reasoning = _text(message.get("reasoning"))
@@ -134,8 +132,8 @@ def observation(record):
         return states.GATEWAY_ACCESS_UNVERIFIED, states.GATEWAY_ACCESS_REASON_NOT_RUN
     if record.status == "cancelled":
         return states.GATEWAY_ACCESS_UNVERIFIED, states.GATEWAY_ACCESS_REASON_REQUEST_CANCELLED
-    if reason := _IDENTITY_FAILURE_REASONS.get(record.error):
-        return states.GATEWAY_ACCESS_UNVERIFIED, reason
+    if record.error_code in _IDENTITY_FAILURE_REASONS:
+        return states.GATEWAY_ACCESS_UNVERIFIED, record.error_code
     if record._gateway_access_routing_issue:
         return states.GATEWAY_ACCESS_UNVERIFIED, record._gateway_access_routing_issue
     if record.status == "completed" and record.http_status == 200:
@@ -143,10 +141,10 @@ def observation(record):
             return states.GATEWAY_ACCESS_ALLOW, states.GATEWAY_ACCESS_REASON_VALID_COMPLETION
         if record._gateway_access_refusal:
             return states.GATEWAY_ACCESS_ALLOW, states.GATEWAY_ACCESS_REASON_ASSISTANT_REFUSAL
-        if record.error == REASONING_BUDGET_ERROR and record._gateway_access_metered_reasoning:
+        if record.error_code == rc.REASONING_BUDGET_EXHAUSTED and record._gateway_access_metered_reasoning:
             return states.GATEWAY_ACCESS_ALLOW, states.GATEWAY_ACCESS_REASON_METERED_REASONING_COMPLETION
     evidence = record.gateway_evidence
-    if (record.status == "failed" and record.error == f"HTTP {record.http_status}" and evidence
+    if (record.status == "failed" and record.error_code == rc.HTTP_ERROR_STATUS and evidence
             and ((record.http_status == 401 and evidence.error_kind == states.GATEWAY_ACCESS_DENIAL_AUTHENTICATION)
                  or (record.http_status == 403 and evidence.error_kind == states.GATEWAY_ACCESS_DENIAL_MODEL_ACCESS))):
         return states.GATEWAY_ACCESS_DENY, (states.GATEWAY_ACCESS_REASON_GATEWAY_AUTHENTICATION
@@ -164,7 +162,7 @@ def _row(case):
 
 def _record_case(row, record):
     if request_outcome(record) == "not_dispatched":
-        reason = (row["reason"] if row["reason"] in _IDENTITY_FAILURE_REASONS.values()
+        reason = (row["reason"] if row["reason"] in _IDENTITY_FAILURE_REASONS
                   else states.GATEWAY_ACCESS_REASON_REQUEST_NOT_DISPATCHED)
         states.check_gateway_access_observation(states.GATEWAY_ACCESS_UNVERIFIED, reason)
         row.update(status=states.gateway_access_case_status(row["expected"], states.GATEWAY_ACCESS_UNVERIFIED),
@@ -279,8 +277,9 @@ async def execute(run, target, client):
             spec._gateway_access_credential_digest = digests.pop(case.name)
             record = await run.request(target, client, spec, admission_deadline=run.deadline,
                 prepared_admission=True, finalize_record=lambda record: _record_case(row, record),
-                on_preparation_failure=lambda record: row.update(reason=_IDENTITY_FAILURE_REASONS.get(
-                    record.error, states.GATEWAY_ACCESS_REASON_REQUEST_NOT_DISPATCHED)))
+                on_preparation_failure=lambda record: row.update(
+                    reason=record.error_code if record.error_code in _IDENTITY_FAILURE_REASONS
+                    else states.GATEWAY_ACCESS_REASON_REQUEST_NOT_DISPATCHED))
             if record is None and row["reason"] == states.GATEWAY_ACCESS_REASON_NOT_RUN:
                 if not run.allowed(target.name, gateway_probe=True):
                     break

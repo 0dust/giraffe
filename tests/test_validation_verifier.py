@@ -910,7 +910,7 @@ def test_compact_working_set_bound_fails_closed_without_partial_counts(tmp_path,
     assert report["verdicts"]["overall_experiment_result"] == "inconclusive"
 
 
-def _refused_connection_control(tmp_path, *, injection=True, error="request failed (ConnectError)"):
+def _refused_connection_control(tmp_path, *, injection=True, error="request failed (ConnectError)", exception_class="ConnectError"):
     manifest = known_case(tmp_path)
     manifest["scenario"].update(fault="connection_refused", healthy_capacity=False)
     planned = rows(tmp_path, "planned")
@@ -919,7 +919,8 @@ def _refused_connection_control(tmp_path, *, injection=True, error="request fail
     write_rows(tmp_path / "planned.jsonl", planned)
     values = rows(tmp_path, "results")
     for row in values:
-        row.update(status="failed", valid=False, content="", raw={"error": error},
+        row.update(status="failed", valid=False, content="", raw={"error": error, "error_code": "request_failed",
+                                                         "exception_class": exception_class},
                    planned_identity_provenance="independent_control_id")
     write_rows(tmp_path / "results.jsonl", values)
     write_rows(tmp_path / "receiver-events.jsonl", [])
@@ -944,10 +945,37 @@ def test_confirmed_connect_error_has_expected_absent_receipt_and_preserved_deliv
     assert get_metric(report, "Dispatched requests with receipt unconfirmed")["value"] == {"unexpected": 0, "expected_connection_refused": 2}
 
 
+@pytest.mark.parametrize("disk_backed", [True, False])
+def test_results_from_before_request_codes_are_refused_without_writing(tmp_path, disk_backed):
+    manifest = _refused_connection_control(tmp_path)
+    values = rows(tmp_path, "results")
+    for row in values:
+        del row["raw"]["error_code"], row["raw"]["exception_class"]
+    write_rows(tmp_path / "results.jsonl", values)
+    before = sorted(path.name for path in tmp_path.iterdir())
+    with pytest.raises(ValueError, match=r"older Giraffe \(before request diagnostic codes; report schema 6\); "
+                                         r"rerun the case with the current Giraffe"):
+        verifier.verify_case(tmp_path, manifest, disk_backed=disk_backed)
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize("disk_backed", [True, False])
+def test_successful_rows_without_request_codes_are_current(tmp_path, disk_backed):
+    known_case(tmp_path)
+    values = rows(tmp_path, "results")
+    for row in values:
+        row.update(raw={"error": None}, planned_identity_provenance="independent_control_id")
+    write_rows(tmp_path / "results.jsonl", values)
+    report = verifier.verify_case(tmp_path, write=False, disk_backed=disk_backed)
+    assert report["verdicts"]["response_accounting_correctness"] == "pass"
+    assert report["verdicts"]["overall_experiment_result"] == "pass"
+
+
 @pytest.mark.parametrize("unsupported", ["no_injection", "http_error", "healthy"])
 def test_refusal_waiver_cannot_hide_a_real_or_unsupported_missing_receipt(tmp_path, unsupported):
     manifest = _refused_connection_control(tmp_path, injection=unsupported != "no_injection",
-                                            error="request failed (HTTPStatusError)" if unsupported == "http_error" else "request failed (ConnectError)")
+                                            error="request failed (HTTPStatusError)" if unsupported == "http_error" else "request failed (ConnectError)",
+                                            exception_class="HTTPStatusError" if unsupported == "http_error" else "ConnectError")
     if unsupported == "healthy":
         manifest["scenario"].pop("fault")
     report = verifier.verify_case(tmp_path, manifest, write=False)

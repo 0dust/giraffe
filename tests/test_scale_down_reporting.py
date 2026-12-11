@@ -111,7 +111,7 @@ def test_recovery_with_retention_none_preserves_output_budget_uncertainty(tmp_pa
     from tests.test_scale_down import statuses
     report = report_fixture()
     report.requests[2] = report.requests[2].model_copy(update=dict(
-        status='completed', valid=False, error=REASONING_BUDGET_ERROR, finish_reason='length',
+        status='completed', valid=False, error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted", finish_reason='length',
         output='', reasoning='thinking...', reasoning_tokens=None, score=None, answer_chars=0))
     assert reasoning_budget(report.requests[2]) is True
     assert report.requests[2].outcome == 'budget_exhausted'

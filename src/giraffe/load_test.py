@@ -12,6 +12,7 @@ from decimal import Decimal
 import math
 import random
 from giraffe import clock
+from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.stats import median, percentile
 
@@ -988,7 +989,8 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
     for record in records:
         if record.status == "cancelled":
             if record.termination_reason not in AUTHORITATIVE_TERMINATION_REASONS:
-                record.error = reason or "overall run deadline reached"
+                record.error, record.error_code, record.exception_class = (
+                    reason or "overall run deadline reached", rc.LOAD_STAGE_CANCELLED, None)
             record.load_point["cancellation_reason"] = record.error
     if extended and sending_end > end:
         point["window_extension"] = {
@@ -1994,11 +1996,11 @@ async def execute(run, target, client):
 
 
 def _minimum_request_budget(run):
-    from .planning import request_plan
+    from .planning import count_plan
     selected = test_points(run.config.load_test)
     if any(point["pattern"] in {"concurrent", "interference"} for point in selected):
         return None, "duration_based"
-    plan = request_plan(run.config.model_copy(update={"max_requests": None}))
+    plan = count_plan(run.config.model_copy(update={"max_requests": None}))
     fixed = [row for row in plan["rows"] if not row["id"].startswith("load_")]
     if any(row["requests_per_target"] is None for row in fixed):
         return None, "unknown_request_count"

@@ -69,10 +69,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "6"
+CURRENT_SCHEMA = "7"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -1980,10 +1980,6 @@ class RunConfig(Model):
         if "load" in self.checks:
             from giraffe.load_test import validate_config
             validate_config(self)
-            from giraffe.planning import request_plan
-            errors = request_plan(self)["errors"]
-            if errors:
-                load_validation_error(errors[0]["fields"], errors[0]["msg"])
         from giraffe.deployment import sanitize
         if self.request_source != "request_pack":
             self.request_options = sanitize(self.request_options)
@@ -2349,7 +2345,8 @@ class RequestRecord(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
-        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff"):
+        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
+                     "error_code", "exception_class"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2387,6 +2384,11 @@ class RequestRecord(PersistedModel):
     )
     response_body_bytes: int = Field(default=0, ge=0)
     error: str | None = None
+    # Machine-readable label of ``error`` (reason_codes.REQUEST_ERROR_CODES); readers
+    # use it, never the sentence. ``exception_class`` names the exception where the
+    # sentence states one.
+    error_code: str | None = None
+    exception_class: str | None = None
     request_timeout_seconds: float | None = None
     deadline_source: Literal["run", "check", "load"] = "run"
     timeout_check: str | None = None
@@ -2625,6 +2627,15 @@ class RequestRecord(PersistedModel):
         return (self.last_read_output_tokens - self.first_read_output_tokens) * 1000 / (self.last_output_ms - self.first_output_ms)
 
 
+class Reason(PersistedModel):
+    # One machine-readable cause of a check verdict (reason_codes.VERDICT_REASONS). A comment,
+    # not a docstring: a docstring becomes this model's description in the public report schema.
+    # No validator on purpose: saved reports must load, and verdict overlays write
+    # CheckResult.reasons in place; reason_codes.check_reasons checks it.
+    code: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class CheckResult(PersistedModel):
     id: str
     target: str
@@ -2641,6 +2652,8 @@ class CheckResult(PersistedModel):
     detail: str | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)
     evidence_ids: list[str] = Field(default_factory=list)
+    # reasons[0] is the cause the summary states; later entries are context. Pass checks carry none.
+    reasons: list[Reason] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
     def serialize_finding_metadata(self, handler):
@@ -2648,6 +2661,8 @@ class CheckResult(PersistedModel):
         for name in ("finding_summary", "remediation", "caveat", "detail"):
             if getattr(self, name) is None:
                 value.pop(name, None)
+        if not self.reasons:
+            value.pop("reasons", None)
         return value
 
     @model_validator(mode="before")
