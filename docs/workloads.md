@@ -1054,8 +1054,11 @@ Two or more such samples of `hw_slowdown`, `sw_thermal`, `hw_thermal` or
 window change, cannot be attributed and is inconclusive, even if it later drops to
 zero. Inside the observation means from about one exporter collect interval before
 the first GPU scrape. On runs longer than the window, two single samples about one
-window apart can read as one. Other `clock_event` values are informational. Without
-the series, or when clock-event scrapes miss a device or are further apart than the
+window apart can read as one. Other `clock_event` values are informational. The
+exporter writes one unlabeled zero row both when no clock events occurred and when
+it had no usable samples, so Giraffe treats that row as unknown. Without
+the series, with only that row (as on a healthy GPU with no clock events in the
+window), or when clock-event scrapes miss a device or are further apart than the
 window, the check can still pass and says slowdown is unknown
 (`clock_events_covered: false`). If `targets[].deployment.hardware.gpu_count`
 declares more devices than observed, coverage is inconclusive.

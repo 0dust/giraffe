@@ -17,8 +17,9 @@ FIXTURE = Path(__file__).parent / "fixtures" / "dcgm_exporter_4.10.0_default.pro
 
 
 def gpu_lines(labels, values, *, timestamp=None, window=WINDOW_MS):
-    """Values are memory, utilization, temperature, clock events, XID; clock events are a zero-series
-    count, a (count, clock_event) pair, a list of pairs, or None to omit DCGM_EXP_CLOCK_EVENTS_COUNT."""
+    """Values are memory, utilization, temperature, clock events, XID; clock events are a gpu_idle
+    count, a (count, clock_event) pair (event None for the exporter's unlabeled row), a list of pairs,
+    or None to omit DCGM_EXP_CLOCK_EVENTS_COUNT."""
     suffix = f" {timestamp}" if timestamp is not None else ""
     lines = []
     for name, value in zip(NAMES, values):
@@ -26,7 +27,7 @@ def gpu_lines(labels, values, *, timestamp=None, window=WINDOW_MS):
             lines.append(f"{name}{{{labels}}} {value}{suffix}")
             continue
         events = [] if value is None else value if isinstance(value, list) else [
-            value if isinstance(value, tuple) else (value, None)]
+            value if isinstance(value, tuple) else (value, "gpu_idle")]
         extra = f',window_size_in_ms="{window}"' if window is not None else ""
         lines += [f'{name}{{{labels}{extra}' + (f',clock_event="{event}"' if event else "") + f"}} {count}{suffix}"
                   for count, event in events]

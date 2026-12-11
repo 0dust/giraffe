@@ -1712,6 +1712,51 @@ def test_pre_4_9_exporter_names_reach_the_gpu_summary(monkeypatch):
     run_virtual(monkeypatch, scenario(), exporter=True)
 
 
+def _gpu_clock_run(monkeypatch, clock_rows):
+    """A 30 s GPU observation whose nth exporter response carries clock_rows[min(n, last)]."""
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    labels = 'gpu="0",UUID="GPU-0",hostname="h"'
+    served = []
+
+    def respond(request):
+        rows = clock_rows[min(len(served), len(clock_rows) - 1)]
+        served.append(rows)
+        stamp = int(time.time() * 1000)
+        text = "\n".join([f"{name}{{{labels}}} {value} {stamp}" for name, value in (
+            ("DCGM_FI_DEV_FB_USED_BYTES", 100), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+            ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))] + [
+            f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="{window}"{extra}}} {value} {stamp}'
+            for window, extra, value in rows])
+        return httpx.Response(200, text=text)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=30,
+        max_duration_seconds=60)), exporter=True)
+    window = report.observations["targets"]["service"]["gpu_observation_window"]
+    assert len(served) == 2 and window["complete"] and window["elapsed_seconds"] < 60
+    return check(report, "gpu")
+
+
+def test_gpu_unlabeled_zero_clock_rows_are_not_coverage(monkeypatch):
+    # dcgm-exporter emits this one row both for no clock events and for no usable samples.
+    result = _gpu_clock_run(monkeypatch, [[("300000", "", 0)]])
+    assert result.status == "pass", result.summary
+    assert result.metrics["clock_events_covered"] is False and "slowdown is unknown" in result.summary
+
+
+def test_gpu_unlabeled_zero_is_not_a_baseline_for_later_clock_events(monkeypatch):
+    result = _gpu_clock_run(monkeypatch, [[("60000", "", 0)], [("60000", ',clock_event="hw_slowdown"', 3)]])
+    assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
+    assert result.summary.startswith("Adverse clock events predate observation")
+    assert [w["clock_event"] for w in result.metrics["warnings"] if w.get("clock_history_unknown")] == ["hw_slowdown"]
+
+
 def test_stale_gpu_samples_are_unavailable(monkeypatch):
     async def scenario():
         import httpx

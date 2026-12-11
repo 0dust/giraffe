@@ -349,6 +349,7 @@ def _clock_events(devices, counts, presence, successful, truncated, snapshots):
 
     A count covers DCGM samples in the trailing window W, so only rises between known snapshots
     with one W, or counts read at least W after the device's first scrape, are in-run evidence.
+    An unlabeled row is unknown: the exporter emits it both for no events and for no usable samples.
     """
     alerts, warnings, informational, covered = [], [], {}, bool(devices)
     for key, device in devices.items():
@@ -360,7 +361,7 @@ def _clock_events(devices, counts, presence, successful, truncated, snapshots):
         elapsed = {i: snapshots[i].get("elapsed_seconds", 0) for i in span}
         known = {}
         for i in span:
-            samples = counts[key].get(i, [])
+            samples = [sample for sample in counts[key].get(i, []) if sample[0] is not None]
             windows = {_clock_window(window) for _, _, window in samples}
             adverse = [event for event, _, _ in samples if event in GPU_CLOCK_EVENTS]
             if samples and i not in truncated and len(windows) == 1 and None not in windows \
