@@ -542,7 +542,7 @@ def test_server_stop_reasons(monkeypatch, client, runtime, verdicts, code, param
 
 
 def test_backend_verification_interrupted_before_any_branch(monkeypatch, client):
-    """The task cancelled while exercise() awaits: the initial evidence keeps its row-B4 label."""
+    """The task cancelled while exercise() awaits: the initial evidence keeps its interrupted label."""
     import asyncio
     import giraffe.backend_cancellation
     exercise = giraffe.backend_cancellation.exercise
@@ -560,7 +560,7 @@ def test_backend_verification_interrupted_before_any_branch(monkeypatch, client)
                   test_options={"cancellation": {"backend_verification": "required", "trace_file": "/tmp/x"}})
     assert check.metrics["backend_cancellation"]["summary"] == (
         "Runtime evidence is required; client close alone is insufficient.")
-    assert_reasons(check, "backend_unverified", backend_cause="trace_not_configured",
+    assert_reasons(check, "backend_unverified", backend_cause="verification_interrupted",
                    sentence="Runtime evidence is required; client close alone is insufficient.")
 
 
