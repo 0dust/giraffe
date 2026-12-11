@@ -114,9 +114,11 @@ def test_nonpassing_final_summary_names_only_deciding_points_and_limits_them(sta
     run = _Run(configured, None, None)
     points = [{"id": f"point-{i}", "source": "primary", "type": "combinations", "workload": "short_short",
                "shape": "short_short", "pattern": "concurrent", "level": i + 1, "rate": None,
-               "bursts": None, "status": status if i < 5 else "pass", "reason": f"Deciding reason {i}"}
+               "bursts": None, "status": status if i < 5 else "pass", "reason": f"Deciding reason {i}",
+               "reason_code": {"fail": "timing", "inconclusive": "budget_limited", "blocked": "context_exceeded",
+                               "pass": "criteria_met"}[status if i < 5 else "pass"]}
               for i in range(6)]
-    run.observations['local']['load_test'] = {'points': points}
+    run.observations['local']['load_test'] = {'points': points, 'context_windows': {'local': 8}}
     monkeypatch.setattr(load_test, 'assess_point', lambda *_: None)
     monkeypatch.setattr(load_test, 'publish_point', lambda *_: None)
     summary = result(run, configured.targets[0]).summary

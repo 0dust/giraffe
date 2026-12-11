@@ -106,16 +106,16 @@ def test_runtime_gate_rejects_each_rule(check, problem, monkeypatch, caplog):
 
 
 def test_runtime_gate_requires_reasons_only_for_labelled_checks():
-    unlabelled = _check("fail", check_id="load")
-    assert "load" not in rc.LABELLED_CHECKS
+    unlabelled = _check("fail", check_id="scale_down")
+    assert "scale_down" not in rc.LABELLED_CHECKS
     rc.check_reasons(unlabelled)
     with pytest.raises(AssertionError, match="no reason"):
         rc.check_reasons(unlabelled, labelled=True)
     # Reasons present on an unlabelled check are still checked.
     with pytest.raises(AssertionError, match="does not allow status"):
-        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="load"))
+        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="scale_down"))
     rc.check_reasons(_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError"]),
-                                     rc.reason("not_dispatched")], check_id="load"))
+                                     rc.reason("not_dispatched")], check_id="scale_down"))
 
 
 # --- G2: static pairing gate --------------------------------------------------------------------
@@ -136,9 +136,13 @@ VERDICT_FUNCTIONS = [
     ("summary_model.py", "checks_with_baseline_notes", None, "reasons"),
     ("workloads.py", "results", None, "why"),
     ("multi_user.py", "result", None, "why"),
+    ("load_test.py", "result", None, "why"),
+    # A load condition's status: each comparison override labels what the check copies for "comparison".
+    ("load_test.py", "assess_point", None, "carried"),
 ]
-# Non-literal status writes, keyed by function and the status expression's source text.
-# Exempt only from the literal rule: each must still pair reasons.
+# Non-literal status writes, keyed by function (``module:function`` where two modules share the
+# name) and the status expression's source text. Exempt only from the literal rule: each must
+# still pair reasons.
 NON_LITERAL_STATUSES = {
     ("compare_baseline", "status"): "the baseline ladder's local; every branch sets baseline_reasons",
     ("checks_with_baseline_notes", "states.CHECK_BLOCKED"): "the blocked constant",
@@ -150,8 +154,14 @@ NON_LITERAL_STATUSES = {
     ("_checks", "server_stop['status']"): "server_stop_result's verdict; why copies the reason it returns",
     ("results", "probability_status"): "the logprob comparison verdict (fail or inconclusive); why set in the same statement",
     ("results", "status"): "the workload ladder's local, passed to CheckResult with why",
-    ("result", "summary['status']"): "the multi_user summary verdict; each branch below sets why",
-    ("result", "'inconclusive' if status == 'measured' else status"): "the summary verdict, passed with why",
+    ("multi_user.py:result", "summary['status']"): "the multi_user summary verdict; each branch below sets why",
+    ("multi_user.py:result", "'inconclusive' if status == 'measured' else status"):
+        "the summary verdict, passed with why",
+    ("load_test.py:result", "aggregate([p['status'] for p in observation['points']])"):
+        "the conditions' aggregate; _result_text returns the leading cause's why for it",
+    ("load_test.py:result", "status"): "the aggregate above, passed to CheckResult with why",
+    ("assess_point", "aggregate([g['status'] for g in point['groups']])"):
+        "the groups' aggregate; the deciding group's label (score_group labels) is kept beside the code",
 }
 # Status writes allowed without a fresh label, keyed by function and the statement's first source
 # line, each with why the label it keeps (or lacks) is right there.
@@ -164,11 +174,14 @@ PAIRING_ALLOWED = {
         "the initial result: every branch below sets reason (one without it fails at return)",
     ("compare_baseline", "CheckResult(id='baseline', target=name"):
         "baseline_reasons is set on every branch of the ladder above; the lexically last one, [], is its pass branch",
-    ("result", "status = summary['status']"):
+    ("multi_user.py:result", "status = summary['status']"):
         "multi_user reads the summary verdict; SENTENCE_FUNCTIONS checks each of its branches writes why",
+    ("assess_point", "status, reason = ('inconclusive', local_failure)"):
+        "the code becomes not_dispatched, mapped by LOAD_POINT_REASONS at the check; the kept label is None for it",
 }
 # Statuses in a verdict function that are not check verdicts.
 NOT_VERDICTS = {
+    ("assess_point", "status"): "the load condition's own status in metrics; its deciding branch's label is kept above",
     ("compare_baseline", "current_check.status if compatible and current_check.status in {'pass', 'fail'} else 'inconclusive'"):
         "a metric comparison row's status",
 }
@@ -227,11 +240,17 @@ def _carried(value: ast.AST | None) -> str | None:
     return ast.unparse(value) if isinstance(value, (ast.Name, ast.Attribute)) else None
 
 
+def _applies(owner: str, module: str, name: str) -> bool:
+    """A listed key's owner names this function: ``function``, or ``module:function``."""
+    return owner in {name, f"{module}:{name}"}
+
+
 class _Context:
     """One verdict function: its suites, assignments and allowed unpaired or carried-over sites."""
 
-    def __init__(self, function, name, local, allowed, used):
+    def __init__(self, function, name, local, allowed, used, module=""):
         self.suites, self.name, self.allowed, self.used = _suites(function), name, allowed, used
+        self.module = module
         self.local = local.split(":")[-1]
         self.assigned = [(node.lineno, ast.unparse(target), value) for node in ast.walk(function)
                          for target, value in _writes(node)]
@@ -240,7 +259,7 @@ class _Context:
         """An allowed site: its key is the function and the start of the statement's source."""
         source = ast.unparse(statement)
         for key in self.allowed:
-            if key[0] == self.name and source.startswith(key[1]):
+            if _applies(key[0], self.module, self.name) and source.startswith(key[1]):
                 self.used.add(key)
                 return True
         return False
@@ -350,12 +369,14 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
             problems.append(f"{module}: verdict function {name} not found")
             continue
         function = matches[0]
-        context = _Context(function, name, local, allowed, allowed_used)
+        context = _Context(function, name, local, allowed, allowed_used, module)
         suites = context.suites
 
         def judge(node, value, paired):
             kind = _status_kind(value)
             key = (name, ast.unparse(value))
+            qualified = (f"{module}:{name}", key[1])
+            key = qualified if qualified in non_literal or qualified in not_verdicts else key
             if key in not_verdicts:
                 used.add(key)
                 return
@@ -406,10 +427,10 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                         break
     names = {fn for mod, fn, _, _ in functions if mod == module}
     for key in set(non_literal) | set(not_verdicts):
-        if key[0] in names and key not in used:
+        if any(_applies(key[0], module, fn) for fn in names) and key not in used:
             problems.append(f"{module}: listed status {key} no longer exists")
     for key in allowed:
-        if key[0] in names and key not in allowed_used:
+        if any(_applies(key[0], module, fn) for fn in names) and key not in allowed_used:
             problems.append(f"{module}: allowed site {key} no longer exists")
     return problems
 
@@ -549,25 +570,39 @@ def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
 # Verdict functions that build the summary from sentences under one status read from elsewhere
 # (G2 sees only ``status = summary['status']`` and ``reasons=why``): (module, function, sentence
 # names, reasons local).
-SENTENCE_FUNCTIONS = [("multi_user.py", "result", ("message", "messages"), "why")]
+SENTENCE_FUNCTIONS = [
+    ("multi_user.py", "result", ("message", "messages"), "why"),
+    # Load: each cause group's sentence (``cause``, or a returned tuple) with its reason.
+    ("load_test.py", "_cause_remedy", ("cause", "return"), "why"),
+    ("load_test.py", "_result_text", ("cause",), "why"),
+]
+# Sentence functions without a status chain: they build one cause's sentence for a status decided elsewhere.
+WITHOUT_STATUS_CHAIN = {("load_test.py", "_cause_remedy")}
 # Sentence writes allowed without a reason in their body, keyed by function and the statement's
 # first source text, each with why.
 SENTENCES_ALLOWED = {
-    ("result", "message = 'Every measured user met the selected criteria"):
+    ("multi_user.py:result", "message = 'Every measured user met the selected criteria"):
         "the pass arm: a pass check carries no reasons (G1)",
-    ("result", "message = ' '.join(messages)"):
+    ("multi_user.py:result", "message = ' '.join(messages)"):
         "joins the fail sentences appended above; each append writes its reason in its own body",
-    ("result", "messages.append('Observed per-user recovery failed. '"):
+    ("_result_text", "cause, remedy, why = _cause_remedy("):
+        "_cause_remedy returns each cause sentence with its reason (gated above)",
+    ("_result_text", "cause = group['cause']"):
+        "restates a group's sentence in the detail; the same loop collects that group's reasons",
+    ("multi_user.py:result", "messages.append('Observed per-user recovery failed. '"):
         "per_user_recovery_failed is held (unregistered): a failed recovery comparison also fails the user, "
         "so user_criteria_failed leads (D21)",
 }
 
 
 def _sentence_write(statement: ast.stmt, names) -> bool:
-    """``statement`` writes a sentence: assigns, extends or appends to one of ``names`` (not ``= []``)."""
+    """``statement`` writes a sentence: assigns, extends or appends to one of ``names`` (not ``= []``),
+    or, when ``names`` holds ``return``, returns a tuple (the sentence with its remedy and reasons)."""
+    if isinstance(statement, ast.Return):
+        return "return" in names and isinstance(statement.value, ast.Tuple)
     if isinstance(statement, ast.Assign):
-        return any(isinstance(target, ast.Name) and target.id in names for target in statement.targets) \
-            and not _empty(statement.value)
+        return any(isinstance(item, ast.Name) and item.id in names
+                   for target in statement.targets for item in _flat(target)) and not _empty(statement.value)
     if isinstance(statement, ast.AugAssign):
         return isinstance(statement.target, ast.Name) and statement.target.id in names
     call = statement.value if isinstance(statement, ast.Expr) else None
@@ -589,6 +624,8 @@ def _reason_write(statement: ast.stmt, local: str) -> bool:
     if isinstance(statement, ast.AugAssign) and isinstance(statement.target, ast.Name) \
             and statement.target.id == local:
         return _non_empty_literal(statement.value)
+    if isinstance(statement, ast.Return) and isinstance(statement.value, ast.Tuple):
+        return any(_non_empty_literal(item) or _rc_call(item, "lead") for item in statement.value.elts)
     call = statement.value if isinstance(statement, ast.Expr) else None
     if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
             and isinstance(call.func.value, ast.Name) and call.func.value.id == local):
@@ -618,10 +655,11 @@ def _status_chain(function: ast.AST) -> list[tuple[str | None, list[ast.stmt]]] 
         return arms
 
 
-def sentence_problems_in(module: str, source: str, functions, allowed=None) -> list[str]:
+def sentence_problems_in(module: str, source: str, functions, allowed=None, without_chain=None) -> list[str]:
     """(a) every suite that writes a sentence also writes a reason in that suite;
     (b) every non-pass arm of the status chain writes a reason, and the pass arm writes none."""
     allowed = SENTENCES_ALLOWED if allowed is None else allowed
+    without_chain = WITHOUT_STATUS_CHAIN if without_chain is None else without_chain
     problems, used = [], set()
     tree = ast.parse(source)
     for name, names, local in [(fn, names, local) for mod, fn, names, local in functions if mod == module]:
@@ -633,7 +671,7 @@ def sentence_problems_in(module: str, source: str, functions, allowed=None) -> l
 
         def exempt(statement):
             text = ast.unparse(statement)
-            keys = [key for key in allowed if key[0] == name and text.startswith(key[1])]
+            keys = [key for key in allowed if _applies(key[0], module, name) and text.startswith(key[1])]
             used.update(keys)
             return bool(keys)
         suites = [block for node in ast.walk(function) for field in ("body", "orelse", "finalbody")
@@ -645,6 +683,8 @@ def sentence_problems_in(module: str, source: str, functions, allowed=None) -> l
             for statement in suite:
                 if _sentence_write(statement, names) and not exempt(statement):
                     problems.append(f"{module}:{statement.lineno}: {name} writes a sentence without a reason in its body")
+        if (module, name) in without_chain:
+            continue
         arms = _status_chain(function)
         if arms is None:
             problems.append(f"{module}: {name} has no status chain")
@@ -658,7 +698,7 @@ def sentence_problems_in(module: str, source: str, functions, allowed=None) -> l
                 problems.append(f"{module}:{body[0].lineno}: {name} pass arm writes a reason")
     names = {fn for mod, fn, _, _ in functions if mod == module}
     for key in allowed:
-        if key[0] in names and key not in used:
+        if any(_applies(key[0], module, fn) for fn in names) and key not in used:
             problems.append(f"{module}: allowed sentence {key} no longer exists")
     return problems
 
@@ -668,6 +708,84 @@ def test_every_sentence_in_a_sentence_built_verdict_writes_its_reason():
     for module in sorted({module for module, *_ in SENTENCE_FUNCTIONS}):
         problems += sentence_problems_in(module, (SRC / module).read_text(encoding="utf-8"), SENTENCE_FUNCTIONS)
     assert problems == []
+
+
+# --- Load: codes whose params score_group decides travel out with the label ---------------------
+
+def load_label_problems(source: str) -> list[str]:
+    """Each ``result(...)`` in score_group whose code _GROUP_REASONS carries passes ``rc.reason`` of
+    that code's LOAD_POINT_REASONS row; every other ``result(...)`` passes none (mapped at the check)."""
+    from giraffe import load_test
+    carried = {code for code, build in load_test._GROUP_REASONS.items() if build is load_test._carried_reason}
+    function = next(node for node in ast.walk(ast.parse(source))
+                    if isinstance(node, ast.FunctionDef) and node.name == "score_group")
+    problems = []
+    for call in ast.walk(function):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "result"
+                and len(call.args) >= 2 and isinstance(call.args[1], ast.Constant)):
+            continue
+        code, label = call.args[1].value, (call.args[3] if len(call.args) > 3 else None)
+        if code not in carried:
+            if label is not None:
+                problems.append(f"{call.lineno}: {code} is mapped at the check; its label here is dropped")
+        elif not (label is not None and _rc_call(label, "reason") and isinstance(label.args[0], ast.Constant)
+                  and label.args[0].value == rc.LOAD_POINT_REASONS[code]):
+            problems.append(f"{call.lineno}: {code} is carried; pass rc.reason({rc.LOAD_POINT_REASONS[code]!r}, ...)")
+    return problems
+
+
+def test_load_conditions_carry_the_label_of_the_branch_that_decided_their_params():
+    assert load_label_problems((SRC / "load_test.py").read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(("label", "code"), [
+    ('rc.reason("incomplete_delivery", ', "incomplete_delivery"),
+    ('rc.reason("missing_case_coverage",\n', "missing_case_coverage"),
+    ('rc.reason("input_not_verified", input_cause="unverified_share")', "input_not_verified"),
+])
+def test_load_label_gate_bites(label, code):
+    source = (SRC / "load_test.py").read_text(encoding="utf-8")
+    mutated = source.replace(label, label.replace("rc.reason(", "dict(", 1).replace('"' + code + '",', "", 1), 1)
+    assert mutated != source
+    assert [problem.split(": ", 1)[1] for problem in load_label_problems(mutated)] == [
+        f"{code} is carried; pass rc.reason({code!r}, ...)"]
+
+
+@pytest.mark.parametrize(("label", "replacement", "problem"), [
+    # A comparison override in assess_point (G2: status without its carried label).
+    ('                carried = rc.reason("interference_comparison", causes=["work_mismatch"])\n', "",
+     "assess_point writes status \"'inconclusive'\" without reasons"),
+    # A returned cause sentence in _cause_remedy (sentence gate: return tuple without a reason).
+    ('None, [rc.reason("internal_error")]', "None, []", "_cause_remedy writes a sentence without a reason in its body"),
+    # A cause sentence assigned in _result_text's suite (sentence gate).
+    ('            why = [rc.reason("load_not_delivered", ', '            _ = ([rc.reason("load_not_delivered", ',
+     "_result_text writes a sentence without a reason in its body"),
+])
+def test_load_reason_gates_bite(label, replacement, problem):
+    source = (SRC / "load_test.py").read_text(encoding="utf-8")
+    mutated = source.replace(label, replacement, 1)
+    if replacement.endswith("([rc.reason(\"load_not_delivered\", "):
+        mutated = mutated.replace("for p in members))]\n", "for p in members))])\n", 1)
+    assert mutated != source
+    problems = pairing_problems("load_test.py", mutated, VERDICT_FUNCTIONS) \
+        + sentence_problems_in("load_test.py", mutated, SENTENCE_FUNCTIONS)
+    assert [item.split(": ", 1)[1] for item in problems] == [problem]
+
+
+def test_every_load_condition_code_has_a_reason():
+    """Every code score_group or assess_point gives a condition is mapped (B1); calibration_failed is unreachable."""
+    from giraffe import load_test
+    from giraffe.concurrent_load import window_cause
+    tree = ast.parse((SRC / "load_test.py").read_text(encoding="utf-8"))
+    score_group = next(node for node in ast.walk(tree)
+                       if isinstance(node, ast.FunctionDef) and node.name == "score_group")
+    codes = {call.args[1].value for call in ast.walk(score_group) if isinstance(call, ast.Call)
+             and isinstance(call.func, ast.Name) and call.func.id == "result" and isinstance(call.args[1], ast.Constant)}
+    codes |= {window_cause(text) for text in (states.STOP_MAX_DURATION, states.STOP_REQUEST_BUDGET,
+                                               states.STOP_ERROR_THRESHOLD, "point request allowance used")}
+    codes |= {"not_dispatched", "comparison"}
+    assert sorted(codes - set(rc.LOAD_POINT_REASONS)) == ["calibration_failed", "criteria_met"]
+    assert set(load_test._GROUP_REASONS) <= set(rc.LOAD_POINT_REASONS)
 
 
 _SENTENCE_FN = [("m.py", "verdict", ("message", "messages"), "why")]
@@ -1004,13 +1122,17 @@ def test_verdict_reasons_are_a_closed_snapshot():
         # PR 4: multi_user.
         "user_criteria_failed", "delivery_fairness_failed", "noisy_neighbor_interference_failed",
         "multi_user_evidence_incomplete",
+        # PR 5: load.
+        "load_not_delivered", "context_exceeded", "incomplete_delivery", "input_not_calibrated",
+        "missing_case_coverage", "cached_input", "insufficient_coverage", "input_not_verified",
+        "interference_comparison", "interference_slowdown_exceeded",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
         "credential_env_missing", "http_client_error", "local_os_error", "tokenizer_unavailable"]}]
     assert snapshot["blocked_before_start"][3] == {"blocker": ["open_file_limit", "preflight_failed",
                                                               "tokenizer_unavailable"]}
-    assert snapshot["run_stopped"] == [["inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
+    assert snapshot["run_stopped"] == [["blocked", "inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
         "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
         "request_budget", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
@@ -1026,10 +1148,25 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                   "probe_timing": ("timing_limit_exceeded", {"phase": "recovery"})},
         "ANSWER_PROBLEM_REASONS": {"request_errors": ("requests_failed", {"phase": "answers"}),
                                    "timing_exceeded": ("timing_limit_exceeded", {"phase": "recovery"})},
+        "LOAD_POINT_REASONS": {
+            "budget_limited": "budget_limited", "time_limited": "time_limited", "run_stopped": "run_stopped",
+            "client_delay": "client_delayed", "incomplete_delivery": "incomplete_delivery", "cancelled": "cancelled",
+            "input_not_calibrated": "input_not_calibrated", "insufficient_responses": "too_few_samples",
+            "missing_judgments": "missing_judgments", "load_not_delivered": "load_not_delivered",
+            "not_dispatched": "not_dispatched", "internal_error": "internal_error",
+            "missing_case_coverage": "missing_case_coverage", "missing_timing": "missing_timing",
+            "cached_input": "cached_input", "insufficient_coverage": "insufficient_coverage",
+            "input_not_verified": "input_not_verified", "measure_only": "missing_acceptance_limit",
+            "comparison": "interference_comparison", "context_exceeded": "context_exceeded",
+            "error_rate": "error_rate_exceeded", "output_cap": "output_cap_exceeded",
+            "correctness": "correctness_below_limit", "timing": "timing_limit_exceeded"},
     }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                             "correctness", "json", "cancellation", "recovery", "gpu",
-                                            "prefix", "sessions", "consistency", "tools", "multi_user"})
+                                            "prefix", "sessions", "consistency", "tools", "multi_user", "load"})
+    assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
+    assert snapshot["interference_comparison"][0] == ["blocked", "inconclusive"]  # owner decision 2026-12-10, option a
+    assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES

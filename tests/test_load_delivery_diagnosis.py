@@ -256,7 +256,7 @@ def _mixed_points():
 def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
     # Before (live): "2 of 12 load conditions fail: response timing limit exceeded."
     run, config, points = _mixed_points()
-    summary, finding, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, finding, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
     assert summary == (
         "3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (1 of 3): response timing limit "
         "exceeded. Reduce the offered load or adjust load_test.pass_criteria to the required service target.")
@@ -287,7 +287,7 @@ def test_failed_criterion_leads_over_queueing_it_did_not_cause():
     for point in points:
         if not point["id"].endswith("short_long_concurrent_c4"):
             point.update(status="pass", reason_code="criteria_met")
-    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
     assert summary == ("1 of 12 load conditions fail; leading cause (1 of 1): the model answered wrong under load; it "
                        "was not checked at 1 concurrent. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail.split("\n", 2)[2]
@@ -298,7 +298,7 @@ def test_visible_card_text_is_the_two_sentence_verdict():
     import subprocess
     from pathlib import Path
     run, config, points = _mixed_points()
-    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
     module = (Path(__file__).parents[1] / "src/giraffe/static/run-view.mjs").as_uri()
     script = f"import {{shortReason}} from {json.dumps(module)}; console.log(JSON.stringify(shortReason({json.dumps(summary)})))"
     shown = json.loads(subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True,
@@ -311,7 +311,7 @@ def test_terminal_shows_detail_only_with_verbose():
     from giraffe.summary_model import CheckLine
     from giraffe import terminal_summary
     run, config, points = _mixed_points()
-    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
     line = CheckLine("local", "load", "Load test", "fail", summary, 0, detail=detail)
     import io
     term = terminal_summary.Terminal(io.StringIO(), {"NO_COLOR": "1"})
@@ -350,7 +350,7 @@ def test_failed_criteria_lead_over_queueing_of_unfinished_conditions():
     run, config, points = _mixed_points()
     by_id = {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
     by_id["long_short_constant_r2"].update(status="fail", reason_code="correctness")
-    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
     assert summary == ("3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): the model "
                        "answered wrong under load; it was not checked at 1 concurrent. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail and "Raise the parallel request limit" in detail
@@ -397,7 +397,7 @@ def _clean_points():
 
 
 def _summary(run, config, points):
-    return load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    return load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
 
 
 COMPARE_REMEDY = "Compare a failing request at 4 concurrent with the same prompt at 1 concurrent, then rerun."
