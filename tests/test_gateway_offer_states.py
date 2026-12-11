@@ -8,7 +8,7 @@ from typing import get_args, get_type_hints
 
 import pytest
 
-from giraffe import gateway_access, gateway_policy, multi_user, states, traffic
+from giraffe import gateway_access, gateway_policy, multi_user, reason_codes as rc, states, traffic
 from giraffe.models import GatewayAccessCase
 from tests.clock_helpers import seam_time
 from tests.test_gateway_policy import configuration, exercise
@@ -106,9 +106,9 @@ def _vocabulary_writes(module):
             if isinstance(node, ast.FunctionDef) and node.name in {"observation", "denial_kind", "routing_issue"}:
                 expressions.extend(child.value for child in ast.walk(node) if isinstance(child, ast.Return)
                                    and child.value is not None)
-        identity_map = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+        identity_reasons = next(node.value for node in tree.body if isinstance(node, ast.Assign)
                             and any(isinstance(t, ast.Name) and t.id == "_IDENTITY_FAILURE_REASONS" for t in node.targets))
-        expressions.extend(identity_map.values)
+        expressions.append(identity_reasons)
     if module is traffic:
         blocked = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "blocked_offer")
         expressions.extend(node.value for node in ast.walk(blocked) if isinstance(node, ast.Return))
@@ -129,6 +129,11 @@ def test_vocabulary_writes_use_declared_constants(module):
                   if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                   and node.value.id == "states" and node.attr.startswith(prefixes)}
     assert referenced == declared
+
+
+def test_identity_case_reasons_are_the_request_error_codes():
+    # observation() returns record.error_code as the case reason for identity failures.
+    assert gateway_access._IDENTITY_FAILURE_REASONS == {rc.IDENTITY_CHANGED, rc.IDENTITY_UNAVAILABLE}
 
 
 @pytest.mark.parametrize("guard,args", [

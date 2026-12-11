@@ -15,7 +15,8 @@ from giraffe.request_outcome import preparation_failure_reason, request_outcome
 EVIDENCE_VERSION = 4
 IDENTITY_CHANGED = "Test identity credentials changed after access preflight."
 # The request codes double as the case reasons; the gateway_access row literals stay byte-identical.
-_IDENTITY_FAILURE_REASONS = frozenset({rc.IDENTITY_CHANGED, rc.IDENTITY_UNAVAILABLE})
+_IDENTITY_FAILURE_REASONS = frozenset({states.GATEWAY_ACCESS_REASON_IDENTITY_CHANGED,
+                                       states.GATEWAY_ACCESS_REASON_IDENTITY_UNAVAILABLE})
 QUALIFICATION = ("Only the declared identities and endpoint/model were exercised. "
                  "These fixtures do not certify tenant isolation or comprehensive gateway security.")
 
