@@ -110,8 +110,8 @@ async def exercise(run, target, client, fixtures) -> None:
     evidence = {"status": "inconclusive", "attempted": 0, "completed": 0, "planned": options["samples"],
                 "cleanup_seconds": options["cleanup_seconds"], "probes": [],
                 "summary": "Runtime evidence is required; client close alone is insufficient."}
-    # Enum row B4/A4: the initial evidence's cause; it stands if this task is cancelled before a later branch.
-    labels[target.name] = rc.reason("backend_unverified", backend_cause="trace_not_configured")
+    # The initial evidence's cause, true only while nothing below has run: it stands if this task is interrupted.
+    labels[target.name] = rc.reason("backend_unverified", backend_cause="verification_interrupted")
     run.observations[target.name]["backend_cancellation"] = evidence
     values = (target.metrics_profile, target.deployment.discovery,
               target.deployment.runtime.get("engine"))
