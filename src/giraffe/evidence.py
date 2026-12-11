@@ -18,7 +18,7 @@ import time
 
 from pydantic import ValidationError
 
-from . import states
+from . import reason_codes as rc, states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import (CURRENT_SCHEMA, MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport,
                      known_request_counts)
@@ -477,19 +477,21 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
     fallback = meta.get("manifest", {})
     manifest = header.get("manifest", fallback if isinstance(fallback, dict) else {})
     config = manifest.get("config", {})
+    # Recovery replaces each check's sentence, so it replaces its reasons too.
+    recovered = rc.reason("giraffe_stopped_before_finish", requests_recorded=len(records))
     for target in config.get("targets", []):
         for check_id in config.get("checks", []):
             if check_id == "scale_down" and target["name"] != (config.get("scale_down") or {}).get("target"):
                 continue
             checks.setdefault((target["name"], check_id), CheckResult(id=check_id, target=target["name"],
-                title=CHECK_NAMES.get(check_id, check_id), status="inconclusive", summary=""))
+                title=CHECK_NAMES.get(check_id, check_id), status="inconclusive", summary="", reasons=[recovered]))
     for record in records.values():
         for check_id in record.check_ids:
             checks.setdefault((record.target, check_id), CheckResult(id=check_id, target=record.target,
-                title=CHECK_NAMES.get(check_id, check_id), status="inconclusive", summary=""))
+                title=CHECK_NAMES.get(check_id, check_id), status="inconclusive", summary="", reasons=[recovered]))
     reason = f"Giraffe stopped before this run finished; {len(records)} requests recorded."
     for check in checks.values():
-        check.status, check.summary = "inconclusive", reason
+        check.status, check.summary, check.reasons = "inconclusive", reason, [recovered]
     targets = {}
     for (target, condition_id), condition in conditions.items():
         # Journal rows describe executor lifecycle, not persisted verdicts.
@@ -509,6 +511,8 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
     for target, warnings in timeout_warnings.items():
         targets.setdefault(target, {})["timeout_warnings"] = list(warnings.values())
         warning_messages.extend(format_timeout_warning(warning) for warning in warnings.values())
+    for check in checks.values():
+        rc.check_reasons(check)
     from .models import overall_status
     request_counts = _recovered_request_counts(records.values(), preflight, snapshot)
     return RunReport(run_id=header.get("run_id", meta.get("run_id", directory.name)),
