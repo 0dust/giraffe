@@ -606,7 +606,7 @@ def identity_report(check='load', pattern='concurrent', completion='late'):
     transitions = [dict(stage_id='send', kind='arrival_rate' if pattern == 'constant' else 'concurrency',
                         start_ms=0, end_ms=1000, check_id=check,
                         **({'intended_rate_rps': 1} if pattern == 'constant' else {'intended_concurrency': 1})),
-                   dict(stage_id='drain', kind='drain', start_ms=1000, end_ms=2000, check_id=check)]
+                   dict(stage_id='send.drain', kind='drain', start_ms=1000, end_ms=2000, check_id=check)]
     value = report([r], config={'targets': [{'name': 't'}], 'checks': list(CHECK_NAMES)},
                    observations={'targets': {'t': {'schedule_transitions': transitions}}})
     value.manifest['effective_checks'] = {name: {} for name in CHECK_NAMES}
@@ -619,20 +619,17 @@ def test_stage_dispatch_identity_survives_completion_in_drain():
     windows = value.performance['targets'][0]['windows']
     assert all(w['check_ids'] == ['load'] and w['cohort_check'] == 'load' for w in windows)
     stage = next(w for w in windows if w['id'].startswith('stage:0:'))
-    assert (stage['dispatch_count'], stage['completion_count']) == (1, 0)
+    # The stage runs through its own drain, so the reply finishing there is the stage's.
+    assert (stage['dispatch_count'], stage['completion_count'], stage['end_ms']) == (1, 1, 2000)
     full = next(w for w in windows if w['kind'] == 'full')
     assert (full['dispatch_count'], full['completion_count']) == (1, 1)
     rows = summary(value, window=stage['id'])['metrics']
+    assert rows['response_latency']['value'] == 1500
     for key in ('goodput', 'latency_attainment', 'offered_rate', 'drops', 'highest_acceptable_rate'):
         row = rows[key]
         assert row['cause'] != 'not_applicable' or 'fixed concurrency' in row['reason']
         assert 'not a' not in row['reason']
-    row = rows['goodput']
-    assert row['cause'] == 'too_few_samples'
-    assert 'dispatched 1 request' in row['reason']
-    assert 'finished after it ended (during drain)' in row['reason']
-    assert 'load_test.schedule.duration_seconds' in row['action']
-    assert len(row['reason']) <= 200 and len(row['action']) <= 170
+        assert 'during drain' not in (row['reason'] or '')
 
 
 @pytest.mark.parametrize('check,pattern', [('load', 'concurrent'), ('load', 'constant'),
@@ -643,10 +640,8 @@ def test_window_identity_is_cohort_scoped_and_never_vacuous(check, pattern, comp
     for window in value.performance['targets'][0]['windows']:
         records = value.requests
         population = (records if window['kind'] == 'full' else
-                      [r for r in records if window['start_ms'] <= r.completed_ms <= window['end_ms']
-                       and (window.get('end_inclusive') or r.completed_ms < window['end_ms'])])
-        dispatched = [r for r in records if window['kind'] == 'full'
-                      or window['start_ms'] <= r.dispatch_ms < window['end_ms']]
+                      [r for r in records if window['start_ms'] <= r.dispatch_ms < window['sending_end_ms']])
+        dispatched = population
         facts = WindowFacts(value, window, population, population, population, [], window['duration_s'],
                             population, cohort=records, dispatched=dispatched)
         assert facts.owned_checks == frozenset({check})
@@ -683,8 +678,8 @@ def test_g1_explanations_never_contradict_window_identity(check, pattern, comple
     value = identity_report(check, pattern, completion)
     target = value.performance['targets'][0]
     windows = list(target['windows'])
-    empty = dict(windows[0], id='send-empty', kind='stage', start_ms=3000, end_ms=4000,
-                 includes_drain=False, dispatch_count=0, completion_count=0, request_count=0)
+    empty = dict(windows[0], id='send-empty', kind='stage', start_ms=3000, sending_end_ms=4000, end_ms=4000,
+                 sending_s=1, drain_s=0, dispatch_count=0, completion_count=0, request_count=0)
     windows.append(empty)
     selected = value.manifest['effective_checks']
     owner_explanations = {}
@@ -706,10 +701,6 @@ def test_g1_explanations_never_contradict_window_identity(check, pattern, comple
             for applies, forbidden in IDENTITY_CONTRADICTIONS:
                 if applies(owner_check, window, selected):
                     assert not re.search(forbidden, row['reason'] or ''), (window['id'], key, row)
-    # Also cover a drain-only selected interval without any dispatch in it.
-    if completion == 'late':
-        drain = next(w for w in windows if w.get('includes_drain') and w['kind'] == 'stage')
-        assert drain['dispatch_count'] == 0 and drain['completion_count'] == 1
 
 
 

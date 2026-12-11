@@ -6,7 +6,7 @@ import pytest
 
 from giraffe.conditions import condition_for
 from giraffe.models import CHECK_NAMES
-from giraffe.performance import _cohort_label, build_performance
+from giraffe.performance import _cohort_label, _display_performance_names, build_performance
 from tests.performance_fixture import synthetic_report_1000
 from tests.test_performance import record, report
 
@@ -26,8 +26,8 @@ def test_synthetic_full_workload_default_and_own_stage_windows():
     assert len(data['request_row_indices']) == 1000
     assert sum(bucket['count'] for bucket in data['completion_buckets']['buckets']) == 1000
     stages = [window for window in target['windows'] if window['kind'] == 'stage']
-    assert [window['label'] for window in stages] == ['C4', 'C8', 'C16', 'C32', 'C16', 'C8', 'Drain']
-    assert [window['request_count'] for window in stages[:-1]] == [80, 140, 200, 300, 180, 100]
+    assert [window['label'] for window in stages] == ['C4', 'C8', 'C16', 'C32', 'C16', 'C8']
+    assert [window['request_count'] for window in stages] == [80, 140, 200, 300, 180, 100]
     assert [row['intended_concurrency'] for row in data['intended_concurrency']] == [4, 8, 16, 32, 16, 8, 0]
     assert data['window']['stage_count'] == 6
     assert 'six changing concurrency stages' in data['window']['description']
@@ -161,8 +161,9 @@ def archived_performance_names():
 def test_archived_performance_names_change_only_display_copies():
     source = archived_performance_names()
     before = deepcopy(source)
-    value = report([], performance=source)
-    displayed = build_performance(value)
+    # Saved reports rebuild their window catalog from the requests; saved names
+    # (the stored default summary, saved condition labels) are refreshed for display only.
+    displayed = _display_performance_names(deepcopy(source), report([]))
     target = displayed['targets'][0]
     labels = {row['id']: row['label'] for row in target['cohorts']}
     assert labels == {
@@ -188,7 +189,6 @@ def test_archived_performance_names_change_only_display_copies():
         return [without_names(value) for value in item] if isinstance(item, list) else item
     assert without_names(displayed) == without_names(before)
     assert source == before
-    assert build_performance(value) == displayed
 
 
 def test_shape_source_phase_and_role_stay_separate_when_levels_merge():

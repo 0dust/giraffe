@@ -178,3 +178,33 @@ def test_compact_request_rows_preserve_false_and_zero_measurements():
     assert row['output_chars'] == 0
     assert row['evaluation_error'] == 'Evaluator unavailable'
     assert 'output_events' not in row
+
+
+@pytest.mark.asyncio
+async def test_saved_report_window_catalog_is_rebuilt_from_its_requests(tmp_path):
+    # Issue 195: reports saved before stages ran through their own drain listed
+    # separate Drain windows. The catalog is derived, so it is rebuilt on load.
+    from giraffe.cli import load_report
+    from giraffe.report_export import performance_selections
+    from tests.test_performance import record, staged
+
+    report = staged([record('a', start=0, end=500), record('b', start=250, end=1000)], [
+        dict(stage_id='send', kind='concurrency', label='C2', start_ms=0, end_ms=500, intended_concurrency=2),
+        dict(stage_id='send.drain', kind='drain', start_ms=500, end_ms=1000, intended_concurrency=0)])
+    path = write_report(report, tmp_path / 'saved')
+    raw = json.loads(path.read_text())
+    windows = raw['performance']['targets'][0]['windows']
+    stage = next(window for window in windows if window['kind'] == 'stage')
+    windows[:] = [window for window in windows if window['kind'] == 'full'] + [
+        dict(stage, end_ms=500, label='C2'), dict(stage, id='stage:1:generation', label='Drain', start_ms=500, end_ms=1000)]
+    path.write_text(json.dumps(raw))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url='http://localhost') as client:
+        target = (await client.get('/api/runs/saved')).json()['report']['performance']['targets'][0]
+        assert [(window['id'], window['end_ms']) for window in target['windows'] if window['kind'] == 'stage'] == [('stage:0:generation', 1000)]
+        selected = await client.get('/api/runs/saved/performance', params={'window': 'stage:0:generation'})
+        assert selected.status_code == 200
+        assert selected.json()['targets'][0]['summaries']['stage:0:generation']['metrics']['attempted']['value'] == 2
+    selections = performance_selections(load_report(path))
+    default = selections['values'][selections['keys']['|']]['targets'][0]
+    assert [window['id'] for window in default['windows']] == ['full:generation', 'stage:0:generation']
+    assert 't|stage:0:generation' in selections['keys'] and not selections['errors']

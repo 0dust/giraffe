@@ -82,9 +82,6 @@ class WindowFacts:
         self.owned_checks = self.identity.owned_checks
         self.d = len(self.dispatched)
         self.c_in = len(self.population)
-        end = self.window.get("end_ms")
-        self.late = [r for r in self.dispatched if r.completed_ms is not None and end is not None
-                     and (r.completed_ms > end if self.window.get("end_inclusive") else r.completed_ms >= end)]
         self.in_flight = [r for r in self.dispatched if r.completed_ms is None]
         self.config = self.report.manifest.get("config", {})
         target = self.window.get("target") or (self.cohort[0].target if self.cohort else None)
@@ -93,7 +90,7 @@ class WindowFacts:
         self.judging_stop = self.evidence.judging_stop
         # A cohort identifies workload ownership, never interruption of a stage.
         # Only this window's dispatches/completions can establish that it stopped.
-        own = [*self.dispatched, *self.late, *self.in_flight, *self.population]
+        own = [*self.dispatched, *self.in_flight, *self.population]
         interrupted = any(cancelled_by_stop(r) or (r.completed_ms is None and not r.intentional
                           and r.status != states.REQUEST_COMPLETED and r.dispatch_ms is not None) for r in own)
         start = self.window.get("start_ms")
@@ -285,19 +282,6 @@ def failed_reply_summary(f):
         failures[label] += 1
     label, count = f.dominant(failures)
     return f"; most common: {label}, {count} of {f.n_failed}" if label else ""
-
-
-def window_gap(rule, f):
-    if "replies" not in rule.dependencies or f.c_in or not f.d or f.window.get("kind") != "stage":
-        return None
-    duration = f"{f.duration:g} s " if f.duration else ""
-    outcome = (f"{len(f.late)} finished after it ended (during drain)." if f.late else
-               f"{len(f.in_flight)} had not finished when the run ended.")
-    reason = f"This {duration}stage dispatched {f.d} request(s), but none completed inside its measurement interval; {outcome}"
-    action = ("Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
-              if f.ran("load") else
-              "Choose the Drain window or the full run in the Measurement menu to see these replies.")
-    return Explanation("too_few_samples", reason, action)
 
 
 def precondition(rule, f):
@@ -711,7 +695,7 @@ def with_stop(explanation, rule, f):
 def explain_window(metrics, distributions, facts):
     """Apply shared preconditions, then specific causes; never alter measured rows."""
     common_rule = Rule(None, frozenset({"replies", "timing", "streaming"}), stop_sensitive=True)
-    common = applicability(common_rule, facts) or window_gap(common_rule, facts) or precondition(common_rule, facts)
+    common = applicability(common_rule, facts) or precondition(common_rule, facts)
     common = with_stop(common, common_rule, facts)
     availability = ({name: getattr(common, name) for name in ("cause", "reason", "action")}
                     if common else None)
@@ -727,7 +711,7 @@ def explain_window(metrics, distributions, facts):
         if rule is None:
             rule = next((rule for prefix, rule in FAMILY_RULES if key.startswith(prefix)), Rule(unknown_rule))
         if row.get("cause") is None:
-            explanation = applicability(rule, facts) or window_gap(rule, facts) or precondition(rule, facts) or rule.explain(key, row, facts)
+            explanation = applicability(rule, facts) or precondition(rule, facts) or rule.explain(key, row, facts)
             explanation = with_stop(explanation, rule, facts)
             state = explanation.state or {
                 "not_applicable": "not_applicable", "endpoint_unsupported": "not_supported",
