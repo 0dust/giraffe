@@ -81,7 +81,7 @@ async def test_output_remedy_names_the_check_override_that_reached_its_cap(monke
             return record.model_copy(update={"output": "", "reasoning": "still thinking",
                 "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
                 "valid": False, "finish_reason": "length",
-                "error": "reasoning exhausted the output budget before an answer"})
+                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
 
     monkeypatch.setattr(runner, "LLMClient", ReasoningClient)
     report = await runner.run_suite(config(checks=[check_id], max_output_tokens=32,
