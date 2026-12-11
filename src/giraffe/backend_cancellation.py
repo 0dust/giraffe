@@ -145,10 +145,16 @@ async def exercise(run, target, client, fixtures) -> None:
             if control is None:
                 break
             if not control.valid:
+                outcome = request_outcome(control)
+                if outcome in REQUEST_OUTCOME_ERRORS:
+                    status, reason = "fail", "Uncancelled reference inference failed before the cancellation probe."
+                elif outcome == "budget_exhausted":
+                    status, reason = "inconclusive", "Reasoning exhausted the reference output budget before an answer."
+                else:
+                    status, reason = "inconclusive", "Uncancelled reference did not complete."
                 evidence["attempted"] += 1
                 evidence["probes"].append({"request_id": control.id, "control_id": control.id,
-                    "stage": "reference", "status": "fail",
-                    "reason": "Uncancelled reference inference failed before the cancellation probe."})
+                    "stage": "reference", "status": status, "reason": reason})
                 break
             try:
                 tail.read()  # Discard completed reference admissions before this probe.
