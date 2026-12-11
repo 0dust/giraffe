@@ -232,6 +232,7 @@ async def test_out_of_range_gateway_usage_never_reaches_request_counters(monkeyp
     assert len(run.records) == 2
     for record in run.records:
         assert record.status == "failed" and "gateway evidence limit" in record.error
+        assert record.error_code == "invalid_gateway_usage"
         assert record.cached_prompt_tokens is None and record.reasoning_tokens is None
         assert (record.input_tokens, record.completion_tokens) == ((3, 2) if stream else (None, None))
 
