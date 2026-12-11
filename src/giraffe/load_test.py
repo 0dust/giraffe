@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter, namedtuple
 from decimal import Decimal
+from fractions import Fraction
 import math
 import random
 from giraffe import clock
@@ -2284,14 +2285,15 @@ def _fixture_counts(points):
     return counts
 
 
-def _overlap_kind(point, points):
-    """"queued", "overlapped" or "unknown": whether this condition's requests actually overlapped."""
-    peak = point.get("server_evidenced_concurrency") or 0
-    if point.get("delivery_cause") == "serialised" or (
-            point.get("pattern") == "constant" and peak <= 1
-            and any(p.get("pattern") == "concurrent" and p.get("delivery_cause") == "serialised" for p in points)):
+def _overlap_kind(point):
+    """"queued", "overlapped" or "unknown": whether this condition's own requests overlapped.
+
+    Only the condition's own evidence counts: "queued" when it was serialised, "overlapped" when the server
+    ran at least 2 of its requests at once, otherwise "unknown" (never borrowed from another condition).
+    """
+    if point.get("delivery_cause") == "serialised":
         return "queued"
-    return "overlapped" if peak >= 2 else "unknown"
+    return "overlapped" if (point.get("server_evidenced_concurrency") or 0) >= 2 else "unknown"
 
 
 # One fixture's correctness evidence in one condition: its class, the fixture's counts at 1 concurrent
@@ -2304,7 +2306,8 @@ def _fixture_classes(base, missed, overlap):
 
     ``missed`` is [(loaded condition, counts)] for the loaded conditions that answered the fixture wrong. A
     loaded condition shows a load signal at twice the baseline miss rate or more, and is clearly worse with at
-    least 3 misses, at least twice the baseline rate and at least 3 misses above it. With no baseline every
+    least 3 misses, at least twice the baseline rate and at least 3 misses above it; all compared exactly in
+    integers, so a rate of exactly twice the baseline counts. With no baseline every
     class is "unchecked"; with no signal anywhere in the workload every class is "not_load". Otherwise no
     condition is "not_load": a clearly-worse condition is classed by its own overlap evidence, any other
     "open". The baseline takes the class of the clearly-worse condition with the largest excess (deciding),
@@ -2312,16 +2315,20 @@ def _fixture_classes(base, missed, overlap):
     """
     if not base or not base["scored"]:
         return "unchecked", None, {id(p): "unchecked" for p, _ in missed}
-    rate = base["wrong"] / base["scored"]
-    if not any(c["wrong"] >= 2 * rate * c["scored"] for _, c in missed):
+    bw, bs = base["wrong"], base["scored"]
+
+    def excess(counts):  # misses above the baseline rate
+        return Fraction(counts["wrong"] * bs - counts["scored"] * bw, bs)
+
+    signal = [(p, c) for p, c in missed if c["wrong"] * bs >= 2 * bw * c["scored"]]
+    if not signal:
         return "not_load", None, {id(p): "not_load" for p, _ in missed}
-    worse = [(p, c) for p, c in missed if c["wrong"] >= 3 and c["wrong"] >= 2 * rate * c["scored"]
-             and c["wrong"] - c["scored"] * rate >= 3]
+    worse = [(p, c) for p, c in signal if c["wrong"] >= 3 and excess(c) >= 3]
     kinds = {id(p): "open" for p, _ in missed} | {id(p): overlap[id(p)] for p, _ in worse}
     if worse:
-        deciding = max(worse, key=lambda pc: pc[1]["wrong"] - pc[1]["scored"] * rate)[0]
+        deciding = max(worse, key=lambda pc: excess(pc[1]))[0]
         return overlap[id(deciding)], deciding, kinds
-    return "open", max(missed, key=lambda pc: pc[1]["wrong"] / pc[1]["scored"])[0], kinds
+    return "open", max(missed, key=lambda pc: Fraction(pc[1]["wrong"], pc[1]["scored"]))[0], kinds
 
 
 def _correctness_attribution(points):
@@ -2335,7 +2342,7 @@ def _correctness_attribution(points):
     rows is attributed under fixture None, which has no rows at 1 concurrent either ("unchecked").
     """
     own = {id(p): _fixture_counts([p]) for p in points}
-    overlap = {id(p): _overlap_kind(p, points) for p in points}
+    overlap = {id(p): _overlap_kind(p) for p in points}
     workloads = {}
     for p in points:
         workloads.setdefault((p.get("type"), p.get("workload")), []).append(p)
@@ -2362,7 +2369,7 @@ _CORRECTNESS_TAILS = {
     "overlapped": ", so concurrent load may be the cause",
     "unknown": ", so load may be the cause",
     "queued": ", where the server queued the requests and ran them one at a time, so the cause is open",
-    "open": ", too few misses to tie them to load, so the cause is open",
+    "open": ", not enough to tie the misses to load, so the cause is open",
 }
 
 
