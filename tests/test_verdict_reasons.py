@@ -826,10 +826,15 @@ def test_user_stop_overlay_leads_with_its_code():
                    sent=0, planned=planned)
 
 
-def _user_stopped_run(monkeypatch, *, prepare_fails=False, preflight_counts=None, stop_after=1, **settings):
+def _user_stopped_run(monkeypatch, *, prepare_fails=False, preflight_counts=None, stop_after=1, send_order=None,
+                      **settings):
     """A real ``run_suite`` the user stops when its ``stop_after``-th request completes: (report, last published counts).
 
     With ``prepare_fails`` every inference request fails local preparation, so it is retained but never sent.
+    ``send_order`` (target names) runs the first requests one at a time in that order; later requests are
+    released only once it is used up. Overlapping targets otherwise race: each sets up its HTTP client on a
+    real thread (``LLMClient.__aenter__``), so a target whose setup finishes first can send all its requests
+    before the other sends one.
     """
     import asyncio
 
@@ -853,6 +858,24 @@ def _user_stopped_run(monkeypatch, *, prepare_fails=False, preflight_counts=None
                                          "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}})
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client(**kwargs, transport=httpx.MockTransport(respond)))
+    if send_order is not None:
+        order, busy, turn, unscripted = list(send_order), [False], asyncio.Condition(), runner._Run.request
+
+        async def scripted(self, target, *args, **kwargs):
+            async with turn:
+                await turn.wait_for(lambda: not order or (order[0] == target.name and not busy[0]))
+                scripted_turn = bool(order)
+                busy[0] = scripted_turn
+            try:
+                return await unscripted(self, target, *args, **kwargs)
+            finally:
+                if scripted_turn:
+                    async with turn:
+                        order.pop(0)
+                        busy[0] = False
+                        turn.notify_all()
+
+        monkeypatch.setattr(runner._Run, "request", scripted)
     stop, counts, completed = asyncio.Event(), [], []
 
     def progress(event):
@@ -923,11 +946,12 @@ def test_user_stop_reason_counts_run_wide_sends_on_every_target(monkeypatch):
     settings = dict(checks=["serving"], overlap_models=True,
                     targets=[Target(name=name, model="local", url=f"http://localhost:{port}")
                              for name, port in [("a", 1234), ("b", 1235)]])
-    report, counts = _user_stopped_run(monkeypatch, stop_after=3, **settings)
+    # The send order is fixed so both targets have sent and neither target's own count equals the run's.
+    report, counts = _user_stopped_run(monkeypatch, stop_after=3, send_order=["a", "b", "b"], **settings)
     planned = count_plan(config(stream=False, **settings))["planned_total"]
     per_target = {name: row["sent"] for name, row in counts["targets"].items()}
-    # No budget-exempt sends, so charged sends and all dispatches agree. The overlapping targets may split either way.
-    assert (counts["sent"], counts["budget_exempt"], sorted(per_target.values()), planned) == (3, 0, [1, 2], 6)
+    # No budget-exempt sends, so charged sends and all dispatches agree.
+    assert (counts["sent"], counts["budget_exempt"], per_target, planned) == (3, 0, {"a": 1, "b": 2}, 6)
     stopped = [check for check in report.checks
                if check.reasons and check.reasons[0].code == "run_stopped_by_user" and check.reasons[0].params]
     assert {check.target for check in stopped} == {"a", "b"}
