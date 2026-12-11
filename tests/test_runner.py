@@ -1634,7 +1634,7 @@ def test_reasoning_budget_followup_is_a_reply_without_a_scored_answer(client, mo
             return record.model_copy(update={"output": "", "reasoning": "still thinking",
                 "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
                 "valid": False, "finish_reason": "length",
-                "error": "reasoning exhausted the output budget before an answer"})
+                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
 
         monkeypatch.setattr(client, "execute", reasoning_only_probe)
         report = await runner.run_suite(config(checks=["cancellation"]))
@@ -1643,6 +1643,36 @@ def test_reasoning_budget_followup_is_a_reply_without_a_scored_answer(client, mo
         assert result.status == "inconclusive"
         assert followup["label"] == "Reply received, no scored answer" and followup["status"] == "inconclusive"
         assert followup["replies_received"] == followup["replies_attempted"] > 0 and followup["copy_scored"] == 0
+        attempted = followup["replies_attempted"]
+        assert followup["summary"] == f"{attempted} of {attempted} follow-ups ran out of output budget before an answer."
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_budget_exhausted_followup_never_hides_a_cancellation_caused_miss(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def wrong_code_and_reasoning_only_copy(self, spec, **kwargs):
+            record = await original(self, spec, **kwargs)
+            if spec.scenario != "cancellation_probe":
+                return record
+            if spec.fixture_id == "short.code.v2":  # Right in the baseline before cancellation.
+                record.output = "Wrong answer"
+                return record
+            return record.model_copy(update={"output": "", "reasoning": "still thinking",
+                "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
+                "valid": False, "finish_reason": "length",
+                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
+
+        monkeypatch.setattr(client, "execute", wrong_code_and_reasoning_only_copy)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        followup = result.metrics["cancellation_results"]["followup"]
+        assert any(r.scenario == "cancellation_probe" and r.outcome == "budget_exhausted" for r in report.requests)
+        assert result.status == "fail"
+        assert followup["label"] == "Reply received, copy score failed" and followup["status"] == "fail"
+        assert followup["copy_cause"] == "condition"
 
     run_virtual(monkeypatch, scenario())
 

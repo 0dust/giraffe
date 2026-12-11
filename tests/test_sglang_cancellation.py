@@ -15,6 +15,7 @@ from giraffe.client import LLMClient
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import DEFAULT_CHECKS, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.backend_cancellation import evaluate
+from giraffe.request_outcome import request_outcome
 from giraffe.sglang_traces import TraceTail, terminal_spans
 
 
@@ -205,6 +206,8 @@ async def test_real_client_closes_after_answer_chunks_and_keeps_exact_server_id(
     ("wrong_id", "inconclusive"), ("budget", "inconclusive"), ("late_budget", "inconclusive"),
     ("answer_mismatch", "fail"), ("clock_skew", "pass"),
     ("generation_error", "fail"), ("generation_timeout", "fail"),
+    pytest.param("followup_budget", "inconclusive",
+                 marks=pytest.mark.realtime(reason="tails a real SGLang trace file, like the baselined modes")),
 ])
 async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
     path = tmp_path / "traces.jsonl"
@@ -267,6 +270,14 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
             else:
                 status = "failed" if mode == "followup_error" else "completed"
                 output, timestamp = "Okay", None
+                if mode == "followup_budget":  # A reasoning model spent the follow-up's whole output budget.
+                    record = RequestRecord(
+                        id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                        check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
+                        status="completed", valid=False, output="", finish_reason="length", observed_model="tiny",
+                        error_code="reasoning_budget_exhausted", http_status=200)
+                    assert request_outcome(record) == "budget_exhausted"
+                    return record
             return RequestRecord(
                 id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
                 check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
@@ -307,6 +318,12 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         followup = check.metrics["cancellation_results"]["followup"]
         assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed"
         assert check.metrics["mechanism_cause"] == "backend_failed"
+    if mode == "followup_budget":
+        assert backend["status"] == "inconclusive" and check.metrics["mechanism_cause"] == "reasoning_budget"
+        assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "inconclusive" and followup["label"] == "Reply received, no scored answer"
+        assert followup["summary"] == "1 of 2 follow-ups ran out of output budget before an answer."
     if mode == "late":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
         assert check.metrics["cancellation_results"]["followup"]["status"] == "pass"

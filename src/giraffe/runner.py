@@ -2514,6 +2514,9 @@ def _answered_failures(records: list[RequestRecord], warm: list[RequestRecord]) 
     return answered, _answer_failures(answered, [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS])
 
 
+_FOLLOWUP_BUDGET = "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."
+
+
 def _followup_result(records: list[RequestRecord], failures: list[dict]) -> dict:
     """Whether each post-cancellation follow-up got a reply, and whether the copy probes answered right.
 
@@ -2525,6 +2528,7 @@ def _followup_result(records: list[RequestRecord], failures: list[dict]) -> dict
     outcomes = [request_outcome(r) for r in followups]
     errors = sum(outcome in states.REQUEST_OUTCOME_ERRORS for outcome in outcomes)
     received = sum(outcome in {"ok", "budget_exhausted"} for outcome in outcomes)
+    budget = outcomes.count("budget_exhausted")
     wrong = {r.fixture_id for r in scored if r.score is False}
     rows = [row for row in failures if row["fixture_id"] in wrong]
     kinds = {fixture_attribution(row) for row in rows}
@@ -2538,13 +2542,16 @@ def _followup_result(records: list[RequestRecord], failures: list[dict]) -> dict
                           f"{len(followups) - received} of {len(followups)} follow-up requests did not complete.")
     elif rows:
         label, summary = "Reply received, copy score failed", f"Follow-up replies received; {followup_misses(rows, probes)}."
+    elif budget:
+        label, summary = ("Reply received, no scored answer",
+                          f"{budget} of {len(followups)} follow-ups ran out of output budget before an answer.")
     elif unscored:
         label, summary = ("Reply received, no scored answer",
                           f"Follow-up replies received; {len(probes) - len(scored)} of {len(probes)} answers could not be scored.")
     else:
         label, summary = "Reply received, copy score passed", f"Follow-up replies received; {len(scored)} of {len(scored)} answers correct."
     status = ("fail" if errors or "condition" in kinds else
-              "pass" if followups and received == len(followups) and not unscored else "inconclusive")
+              "pass" if followups and received == len(followups) and not unscored and not budget else "inconclusive")
     return {"title": "Follow-up answer", "status": status, "label": label, "summary": summary,
             "replies_received": received, "replies_attempted": len(followups),
             "copy_correct": sum(r.score is True for r in scored), "copy_scored": len(scored),
@@ -3002,7 +3009,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                               and (r.generation_chunks or r.answer_chunks) >= run.config.effective_check("cancellation")["cancel_after_chunks"] for r in cancelled) or not probes:
                 status, summary, cause = "inconclusive", "Client disconnect or follow-up inference could not be exercised.", "not_exercised"
             elif any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
-                status, summary, cause = "inconclusive", "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified.", "reasoning_budget"
+                status, summary, cause = "inconclusive", _FOLLOWUP_BUDGET, "reasoning_budget"
             elif not stop_observed:
                 spent = any(r.id in budget for r in [*stops, *controls])
                 status, summary = "inconclusive", ("Reasoning exhausted the stop fixture's output budget before an answer; stop enforcement is unverified."
@@ -3031,6 +3038,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                                "followup": _followup_result(records, answer_failures)}
             if backend["status"] == "fail":
                 status, summary, cause = "fail", "Backend cancellation or follow-up inference failed.", "backend_failed"
+            elif status == "pass" and backend["status"] == "inconclusive" and any(
+                    r.scenario == "backend_cancel_followup" and request_outcome(r) == "budget_exhausted" for r in records):
+                status, summary, cause = "inconclusive", _FOLLOWUP_BUDGET, "reasoning_budget"
             elif status == "pass" and backend["status"] in {"inconclusive", "blocked"}:
                 status, summary, cause = backend["status"], backend["summary"], "backend_unverified"
             elif status == "pass" and backend["status"] == "pass":
