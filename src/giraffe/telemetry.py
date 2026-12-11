@@ -129,11 +129,12 @@ ENGINE_METRIC_REFERENCES = {
     "tensorrt-llm": "Native /metrics iteration JSON is not a Prometheus contract; use a separate Prometheus exporter for GPU observations.",
     "mlx-lm": "mlx_lm.server does not expose a Prometheus /metrics endpoint; use a separate host/GPU exporter for system observations.",
 }
+CLOCK_EVENTS_METRIC = "DCGM_EXP_CLOCK_EVENTS_COUNT"
 GPU = {
     "DCGM_FI_DEV_FB_USED_BYTES": ("memory", "gauge", "bytes"),
     "DCGM_FI_DEV_GPU_UTIL_RATIO": ("utilization", "gauge", "ratio"),
     "DCGM_FI_DEV_GPU_TEMP_CELSIUS": ("temperature", "gauge", "celsius"),
-    "DCGM_EXP_CLOCK_EVENTS_COUNT": ("throttling", "gauge", "count"),
+    CLOCK_EVENTS_METRIC: ("throttling", "gauge", "count"),
     "DCGM_FI_DEV_XID_ERROR": ("device_errors", "gauge", "code"),
 }
 HOST = {
@@ -349,7 +350,6 @@ def _clock_events(devices, counts, presence, successful, truncated, snapshots):
 
     A count covers DCGM samples in the trailing window W, so only rises between known snapshots
     with one W, or counts read at least W after the device's first scrape, are in-run evidence.
-    An unlabeled row is unknown: the exporter emits it both for no events and for no usable samples.
     """
     alerts, warnings, informational, covered = [], [], {}, bool(devices)
     for key, device in devices.items():
@@ -361,7 +361,7 @@ def _clock_events(devices, counts, presence, successful, truncated, snapshots):
         elapsed = {i: snapshots[i].get("elapsed_seconds", 0) for i in span}
         known = {}
         for i in span:
-            samples = [sample for sample in counts[key].get(i, []) if sample[0] is not None]
+            samples = counts[key].get(i, [])
             windows = {_clock_window(window) for _, _, window in samples}
             adverse = [event for event, _, _ in samples if event in GPU_CLOCK_EVENTS]
             if samples and i not in truncated and len(windows) == 1 and None not in windows \
@@ -593,6 +593,10 @@ def parse(body, target, config, *, host=False):
             if not math.isfinite(float(raw_value)):
                 if name in OPTIONAL_SPEC_DECODE:
                     invalid_families.add(family)
+                continue
+            # dcgm-exporter emits one unlabeled clock-event zero both for no events and for no
+            # usable samples; it is a placeholder, not a measurement.
+            if name == CLOCK_EVENTS_METRIC and "clock_event" not in dict(LABEL.findall(raw_labels or "")):
                 continue
             if len(samples) >= config.metrics_max_series:
                 truncated_families.add(family)

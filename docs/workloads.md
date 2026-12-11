@@ -1056,7 +1056,7 @@ zero. Inside the observation means from about one exporter collect interval befo
 the first GPU scrape. On runs longer than the window, two single samples about one
 window apart can read as one. Other `clock_event` values are informational. The
 exporter writes one unlabeled zero row both when no clock events occurred and when
-it had no usable samples, so Giraffe treats that row as unknown. Without
+it had no usable samples, so Giraffe ignores that row, as if it were absent. Without
 the series, with only that row (as on a healthy GPU with no clock events in the
 window), or when clock-event scrapes miss a device or are further apart than the
 window, the check can still pass and says slowdown is unknown

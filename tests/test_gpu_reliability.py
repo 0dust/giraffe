@@ -121,6 +121,19 @@ def test_gpu_dcgm_exporter_4_10_default_series_pass():
     assert units["memory"] == "bytes" and units["utilization"] == "ratio"
 
 
+def test_gpu_unlabeled_clock_event_placeholder_is_not_a_sample():
+    # dcgm-exporter 4.10 emits it whenever its clock-event counts are empty, measured or not.
+    placeholder = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",window_size_in_ms="30000"} 0'
+    labeled = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",clock_event="gpu_idle"} 2'
+    target = Target(name="test", model="model", url="http://localhost:1234")
+    config = RunConfig(targets=[target], checks=["gpu"], metrics_max_series=1)
+    snap = telemetry.parse(placeholder + "\n" + labeled, target, config)
+    assert [s["labels"].get("clock_event") for s in snap["samples"]] == ["gpu_idle"]
+    assert not snap["series_limit_reached"]
+    alone = telemetry.parse(placeholder, target, config)
+    assert not alone["samples"] and alone["status"] == "absent_families"
+
+
 def test_gpu_pre_4_9_exporter_names_give_no_samples_and_name_the_minimum():
     body = "\n".join(f'{name}{{gpu="0",UUID="GPU-0",hostname="h"}} {value}' for name, value in (
         ("DCGM_FI_DEV_FB_USED", 100), ("DCGM_FI_DEV_GPU_UTIL", 30), ("DCGM_FI_DEV_GPU_TEMP", 45),

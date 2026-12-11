@@ -1757,6 +1757,65 @@ def test_gpu_unlabeled_zero_is_not_a_baseline_for_later_clock_events(monkeypatch
     assert [w["clock_event"] for w in result.metrics["warnings"] if w.get("clock_history_unknown")] == ["hw_slowdown"]
 
 
+PLACEHOLDER = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h"} 0'
+
+
+def _gpu_paced_run(monkeypatch, scrapes):
+    """Untimestamped GPU scrapes at 0 s (start and sampler), 15 s and 30 s (sampler) and 33 s (end).
+
+    Each entry is (normal GPU series?, extra exposition lines). Three 11 s requests keep
+    the 15 s sampler running, and the end scrape follows them.
+    """
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    labels = 'gpu="0",UUID="GPU-0",hostname="h"'
+    served = []
+
+    def respond(request):
+        normal, extra = scrapes[len(served)]
+        served.append(clock.monotonic())
+        # An unmapped DCGM row keeps every body a recognized exposition, with or without the placeholder.
+        text = "\n".join([f"DCGM_FI_DEV_SM_CLOCK{{{labels}}} 1410"] + ([
+            f"{name}{{{labels}}} {value}" for name, value in (
+                ("DCGM_FI_DEV_FB_USED_BYTES", 100 + len(served)), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+                ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))] if normal else []) + extra)
+        return httpx.Response(200, text=text)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(FakeClient, "delay", 11)
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu", "serving"], metrics=True, gpu_min_observation_seconds=15,
+        metrics_interval_seconds=15, concurrency=1, max_duration_seconds=120, request_timeout_seconds=60)),
+        exporter=True)
+    assert [round(at - served[0]) for at in served] == [0, 0, 15, 30, 33]
+    return report.observations["targets"]["service"]["gpu_observation_window"], check(report, "gpu")
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_gpu_placeholder_only_end_scrape_is_not_fresh(monkeypatch, placeholder):
+    # dcgm-exporter 4.10 emits the unlabeled zero whenever its clock-event counts are empty.
+    window, result = _gpu_paced_run(monkeypatch, [(True, [])] * 4 + [(False, [PLACEHOLDER] if placeholder else [])])
+    assert result.status == "inconclusive", result.summary
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.metrics["unavailable_families"] == ["throttling"]
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_gpu_placeholder_does_not_start_the_clock_event_window(monkeypatch, placeholder):
+    slowdown = ['DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h",'
+                'window_size_in_ms="30000",clock_event="hw_slowdown"} 3']
+    start = (False, [PLACEHOLDER] if placeholder else [])
+    window, result = _gpu_paced_run(monkeypatch, [start, start, (True, slowdown), (True, slowdown), (True, slowdown)])
+    # Only 18 s separate the usable scrapes, so the 30 s count may predate the observation.
+    assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
+    assert window["complete"] and window["elapsed_seconds"] == 18
+    assert result.summary.startswith("Adverse clock events predate observation")
+
+
 def test_stale_gpu_samples_are_unavailable(monkeypatch):
     async def scenario():
         import httpx
