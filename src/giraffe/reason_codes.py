@@ -310,7 +310,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                                      optional={"runtime": "str"}, values={
         "backend_cause": frozenset({"trace_not_configured", "runtime_unsupported", "runtime_unconfirmed",
                                     "target_not_same_host", "trace_unreadable", "probes_unverified",
-                                    "termination_unconfirmed", "capacity_release_only"}),
+                                    "termination_unconfirmed", "capacity_release_only", "verification_interrupted"}),
         "runtime": frozenset({"sglang", "vllm", "ollama", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mlx-lm"})}),
     "server_stop_failed": ReasonSpec(frozenset({FAIL})),
     # recovery.
