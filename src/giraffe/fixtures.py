@@ -29,6 +29,7 @@ from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, 
 
 FIXTURE_VERSION = "0.3.0"
 CONTEXT_SIZING_VERSION = "full-window-v1"
+CONTEXT_LABEL_LENGTH = 6
 SUITE_VERSION = "0.3.0"
 _RESERVED_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n"}
 _CONTEXT_POSITION_SEPARATION = 32
@@ -82,6 +83,10 @@ def _request(
     )
 
 
+def is_context_recall(record: RequestRecord) -> bool:
+    return record.fixture_id.startswith("context.") and record.scenario in {"context", "context_calibration"}
+
+
 def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec:
     """Reserve output/template space and bound ASCII input conservatively.
 
@@ -91,7 +96,7 @@ def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec
     output_budget = config.max_output_tokens
     character_budget = config.context_limit - output_budget - 32
     # Keep the expected labels stable across prompt wording revisions.
-    label = hashlib.sha256(f"context-v1-{size}-{position}".encode()).hexdigest()[:6].upper()
+    label = hashlib.sha256(f"context-v1-{size}-{position}".encode()).hexdigest()[:CONTEXT_LABEL_LENGTH].upper()
     prefix, suffix = "Notes:\n", "\nReply with the box label only."
     fact = f"The box label is {label}."
     minimum = len(prefix + fact + suffix)
@@ -838,7 +843,7 @@ def _normalized_positions(text: str, spans: list[tuple[int, int]]) -> tuple[str,
 
 
 def exact_answer_difference(expected: str, output: str, *, finish_reason: str | None = None,
-                            output_tokens: int | None = None) -> tuple[str, AnswerDiff | None]:
+                            output_tokens: int | None = None, describe_prefix: bool = True) -> tuple[str, AnswerDiff | None]:
     """The mismatch sentence and the stored difference for an exact-answer check.
 
     Compares exactly what the scorer compares: the final answer (reasoning blocks removed)
@@ -877,6 +882,8 @@ def exact_answer_difference(expected: str, output: str, *, finish_reason: str | 
                    f"{len(want.split()):,}{details}.")
     else:
         kind, summary = "changed", ""
+    if not describe_prefix and kind in {"stopped", "continued"}:
+        summary = ""
     context = 0
     if same > _DIFFERENCE_CONTEXT and max(len(want), len(got)) > _DIFFERENCE_WIDTH:
         context = same - _DIFFERENCE_CONTEXT
@@ -1040,8 +1047,9 @@ def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tu
     """The scorer's mismatch sentence for a record, and its stored difference for exact checks."""
     tokens = record.completion_tokens if record.completion_tokens is not None else record.output_tokens
     if scorer == "exact" and isinstance(expected, str):
+        # Recall verdicts treat labels as whole values. A shared character prefix is only diff evidence.
         return exact_answer_difference(expected, record.output, finish_reason=record.finish_reason,
-                                       output_tokens=tokens)
+                                       output_tokens=tokens, describe_prefix=not is_context_recall(record))
     return answer_difference(expected, final_answer(record.output)[0], scorer=scorer,
                              finish_reason=record.finish_reason, output_tokens=tokens), None
 

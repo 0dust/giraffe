@@ -6,9 +6,10 @@ here once.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 
-from .fixtures import final_answer, is_refusal
+from .fixtures import CONTEXT_LABEL_LENGTH, final_answer, is_context_recall, is_refusal
 
 # What each check exercises, as "the miss does not depend on <condition>".
 CONDITION = {"cancellation": "cancellation", "recovery": "sustained traffic"}
@@ -21,6 +22,23 @@ def _plain(value: float) -> str:
 
 def _percent(value: float) -> str:
     return f"{value:.1%}".replace(".0%", "%")
+
+
+RECALL_FORMAT = "format failure: right value with extra text"
+RECALL_WRONG_VALUE = "wrong value"
+_LABEL_CANDIDATE = re.compile(rf"[0-9a-f]{{{CONTEXT_LABEL_LENGTH},}}")
+
+
+def _recall_kind(answer: str, expected: str) -> str:
+    # Keep overlong hex tokens whole so they cannot get credit for the label at their start.
+    expected = expected.lower()
+    tokens = re.findall(r"[^\W_]+", answer.lower())
+    candidates = {token for token in tokens if token == expected or _LABEL_CANDIDATE.fullmatch(token)}
+    if candidates == {expected}:
+        return RECALL_FORMAT
+    if candidates or (len(tokens) == 1 and any(char.isdigit() for char in tokens[0])):
+        return RECALL_WRONG_VALUE
+    return "wrong answer"
 
 
 def miss_kind(record) -> str:
@@ -38,6 +56,9 @@ def miss_kind(record) -> str:
             return "wrong JSON values"
         return "schema violation" if "schema violation" in message.lower() else "invalid JSON"
     expected = evaluation.expected if evaluation is not None else None
+    if (is_context_recall(record)
+            and evaluation is not None and evaluation.scorer == "exact" and isinstance(expected, str)):
+        return _recall_kind(answer, expected.strip())
     if isinstance(expected, str) and normalized and record.finish_reason in {"stop", None}:
         expected = " ".join(expected.split())
         if len(normalized) < len(expected) and expected.startswith(normalized):

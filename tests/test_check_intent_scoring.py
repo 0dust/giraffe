@@ -9,9 +9,9 @@ import pytest
 
 from giraffe import runner
 from giraffe.client import LLMClient
-from giraffe.fixtures import final_answer, score_response
+from giraffe.fixtures import _context_request, final_answer, score_response
 from giraffe.judging import _vote
-from giraffe.models import JudgeEndpoint, RequestRecord, RequestSpec, RunConfig, ToolExpectation
+from giraffe.models import EvaluationEvidence, JudgeEndpoint, RequestRecord, RequestSpec, RunConfig, ToolExpectation
 from tests.test_tool_contract import call, evaluate_fixture, fixture as tool_fixture
 from tests.test_tool_conversations import fixture as conversation_fixture
 from tests.test_workload_reliability import MemoryEndpoint
@@ -284,10 +284,10 @@ def context_run():
     return runner._Run(settings, None, None)
 
 
-def context_record(position, *, size="long", chars=12000, tokens=3400, score=True, scenario="context", **changes):
+def context_record(position, *, size="long", chars=12000, tokens=3400, score=True, scenario="context", output="K7P4", **changes):
     spec = answer_spec().model_copy(update={"fixture_id": f"context.{size}.{position}.v2", "scenario": scenario,
         "check_ids": ["context"], "input_chars": chars})
-    return record(spec, "K7P4", input_tokens=tokens, score=score,
+    return record(spec, output, input_tokens=tokens, score=score,
         workload={"position_coverage": {"positions": ["beginning", "middle", "end"], "reduced": False}}, **changes)
 
 
@@ -388,3 +388,38 @@ async def test_p3_prefix_plan_matches_token_admission_and_nonce_boundary(
         assert any("prefix" in warning.lower() for warning in planned["warnings"])
     for item in report.requests:
         assert item.input_tokens + item.requested_max_tokens + 32 <= context_limit
+
+
+def test_near_limit_recall_miss_names_format_failure_or_wrong_value():
+    run = context_run()
+    run.records = [context_record(p, chars=4000, tokens=1000) for p in ("beginning", "middle", "end")] * 4
+    def miss(position, output):
+        evaluation = EvaluationEvidence(messages=[], scorer="exact", expected="K7P4", expected_provided=True)
+        return context_record(position, score=False, output=output, evaluation=evaluation)
+    run.records += [miss("beginning", "The box label is K7P4."), miss("middle", "9Q2Z"), context_record("end")]
+    expected = run.records[-2].evaluation.expected
+    result = next(r for r in runner._checks(run, run.config.targets[0]) if r.id == "context")
+    assert expected == "K7P4" and result.status == "fail", result.summary
+    assert 'Expected: "K7P4"; received: "The box label is K7P4."' in result.summary
+    assert result.summary.startswith("Near-limit recall missed the fact at position(s): long/12000 chars/beginning "
+                              "(format failure: right value with extra text), long/12000 chars/middle (wrong value).")
+
+
+@pytest.mark.parametrize("minimum", [.8, 1.0], ids=["near-limit", "pooled"])
+def test_context_recall_does_not_describe_a_longer_label_as_continued_output(minimum):
+    run = context_run()
+    run.config.limits.min_correctness = minimum
+    spec = _context_request(run.config, "long", "beginning")
+    output = f"{spec.expected}0"
+    miss = score_response(spec, record(spec, output, input_tokens=3400, workload=spec.workload))
+    run.records = [context_record(p, chars=4000, tokens=1000) for p in ("beginning", "middle", "end")] * 4
+    run.records += [miss, *(context_record(p, chars=spec.input_chars) for p in ("middle", "end"))]
+
+    result = next(r for r in runner._checks(run, run.config.targets[0]) if r.id == "context")
+    assert miss.score is False and result.status == "fail"
+    assert "wrong value" in result.summary
+    report = f"{result.summary}\n{result.detail or ''}"
+    assert f'Expected: "{spec.expected}"' in report and f'"{output}"' in report
+    assert "Kept going past the expected answer" not in report
+    assert "Kept going past the expected answer" not in miss.score_message
+    assert miss.answer_diff is not None and not miss.answer_diff.summary

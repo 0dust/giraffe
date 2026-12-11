@@ -446,3 +446,38 @@ def test_cancellation_worked_only_when_server_stop_verified():
     assert head.startswith("Cancellation worked; the model refused short.copy.v2")
     head, _ = answer_verdict("cancellation", "model", failures, records, {}, Limits(), PASSED, [])
     assert head.startswith("Cancellation checks passed; the model refused short.copy.v2")
+
+
+@pytest.mark.parametrize(("output", "kind"), [
+    ("123456. extra", "format failure: right value with extra text"),
+    ("The box label is 123456.", "format failure: right value with extra text"),
+    ("abc12f", "format failure: right value with extra text"),
+    ("654321", "wrong value"), ("1234567", "wrong value"), ("123456 or 654321", "wrong value"),
+    ("123456, not 654321", "wrong value"), ("I don't know", "wrong answer")])
+def test_context_recall_misses_split_format_from_wrong_value(output, kind):
+    expected = "ABC12F" if output == "abc12f" else "123456"
+    miss = record("a", "context.long.end.v2", output, scenario="context", expected=expected)
+    assert miss_kind(miss) == kind
+
+
+@pytest.mark.parametrize(("output", "kind"), [
+    ("CC17C4 or DEAFED", "wrong value"),
+    ("DEAFED", "wrong value"),
+    ("1. CC17C4", "format failure: right value with extra text"),
+    ("CC17C4 (from paragraph 3)", "format failure: right value with extra text"),
+])
+def test_context_recall_distinguishes_hex_labels_from_prose_numbers(output, kind):
+    miss = record("a", "context.long.beginning.v2", output, scenario="context", expected="CC17C4")
+    assert miss_kind(miss) == kind
+
+
+def test_context_recall_miss_text_and_non_context_kept_going():
+    def ctx(name, output, score=False):
+        return record(name, "context.long.end.v2", output, scenario="context", expected="123456", score=score)
+    assert misses_text(misses([ctx("a", "123456. extra")])) == \
+        "context.long.end.v2 format failure: right value with extra text in 1 of 1"
+    assert misses_text(misses([ctx("a", "654321")])) == "context.long.end.v2 wrong value in 1 of 1"
+    assert misses_text(misses([ctx("a", "123456. extra"), ctx("b", "1234567"), ctx("c", "123456", True)])) == \
+        "context.long.end.v2 wrong in 2 of 3 (format failure: right value with extra text ×1, wrong value ×1)"
+    assert miss_kind(record("b", "short.copy.v2", "123456 extra", expected="123456")) == \
+        "kept going past the expected answer"
