@@ -652,6 +652,10 @@ class _Run:
             self.exempt_counts[target][exempt_reason] += 1
         self._publish_request_counts()
 
+    def sent_total(self, *, charged: bool = False) -> int:
+        """Run-wide requests that reached transport; ``charged`` leaves out budget-exempt ones."""
+        return sum((self.charged_sent_counts if charged else self.sent_counts).values())
+
     def request_counts(self, *, saved_counts=None) -> dict:
         """Snapshot charged offers, actual dispatches, and retained measurements."""
         saved = (Counter(record.target for record in self.records
@@ -670,7 +674,7 @@ class _Run:
                 "saved_observations": saved[target.name],
                 "budget_exempt_by_reason": dict(exempt),
             }
-        return {"sent": sum(self.sent_counts.values()), "budget_counted": self.budget_used,
+        return {"sent": self.sent_total(), "budget_counted": self.budget_used,
                 "budget_counted_unsent": sum(self.budget_unsent_counts.values()), "complete": True, "available": True,
                 "budget_exempt": sum(reasons.values()), "saved_observations": sum(saved.values()),
                 "budget_exempt_by_reason": dict(reasons), "targets": targets}
@@ -3296,8 +3300,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             check.summary = (f"Stopped by you after {len(run.records)} of {max(planned, len(run.records))} planned requests."
                              if planned is not None else
                              f"Stopped by you after {len(run.records)} requests. This duration-based workload has no fixed request count.")
-            check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=len(run.records), planned=max(planned, len(run.records)))
-                                    if planned is not None else rc.reason("run_stopped_by_user", sent=len(run.records)),
+            # The sentence counts retained records; the reason counts charged sends, the plan's unit.
+            sent = run.sent_total(charged=True)
+            check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=sent, planned=max(planned, sent))
+                                    if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
                                     check.reasons)
             continue
         if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:

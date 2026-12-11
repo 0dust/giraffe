@@ -173,6 +173,10 @@ POLICY_WINDOW_STATES = frozenset({"unknown", "isolated_fresh", "isolated_fresh_s
 # allows blocked: a blocked load check leads with the cause group that explains the most conditions.
 VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Cross-cutting overlays after the ladder (runner._checks, runner._run_suite).
+    # run_stopped_by_user: sent = the run's own test requests that were sent, run-wide: the published request_counts
+    # sent minus budget_exempt (preflight and restart-readiness probes), not the published sent itself, so it is in
+    # the unit of planned = the planned charged total (else max_requests), raised to sent. The sentence counts
+    # retained records instead, so it can differ from both.
     "run_stopped_by_user": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"sent": "int", "planned": "int"}),
     "budget_limited": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}),
                                  optional={"minimum": "int", "observed": "int", "planned": "int"}),
