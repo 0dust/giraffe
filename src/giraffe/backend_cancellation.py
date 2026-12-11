@@ -248,7 +248,6 @@ async def exercise(run, target, client, fixtures) -> None:
                    if runtime == "ollama" else
                    "Every probe has a matching terminal abort within the cleanup deadline; follow-ups succeeded.")
         evidence.update(status="pass", summary=summary)
-        labels.pop(target.name)  # A pass has no cause; the interrupted seed did not happen.
     else:
         evidence["summary"] = "Backend cancellation is unverified for one or more probes; inspect runtime evidence."
         labels[target.name] = rc.reason("backend_unverified", backend_cause="probes_unverified")

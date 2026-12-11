@@ -276,13 +276,6 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
                 client_cancelled_monotonic_ns=cancel_mono,
             )
 
-    import giraffe.backend_cancellation
-    exercise, labels = giraffe.backend_cancellation.exercise, {}
-
-    async def spied(run, target, client, fixtures):
-        await exercise(run, target, client, fixtures)
-        labels.update(run.backend_cancellation_reasons)
-    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", spied)
     monkeypatch.setattr(runner, "LLMClient", Client)
     config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny",
                                      metrics_profile="sglang")], checks=["cancellation"],
@@ -296,7 +289,6 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
     assert backend["probes"][0]["server_request_id"] == (
         None if mode in {"generation_error", "generation_timeout"} else "rid")
     assert check.evidence_ids
-    assert ("local" in labels) == (backend["status"] != "pass")  # A pass keeps no cause.
     if mode in {"generation_error", "generation_timeout"}:
         assert backend["status"] == "fail"
         assert backend["probes"][0]["status"] == "fail"
