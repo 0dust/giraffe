@@ -1,5 +1,6 @@
 """Sustained dispatch and terminal records at cancellation boundaries."""
 import asyncio
+import json
 import uuid
 
 import httpx
@@ -7,6 +8,7 @@ import pytest
 
 from giraffe import runner
 from giraffe.models import RequestRecord, RequestSpec
+from tests.reasons import assert_reasons
 from tests.test_runner import client as client, config, judged_pack_config
 from tests.virtual_clock import run_virtual
 
@@ -133,6 +135,60 @@ async def test_expected_setup_errors_remain_setup_failures(monkeypatch, caplog, 
     result = next(check for check in report.checks if check.id == "serving")
     assert result.summary.startswith("Client setup failed (")
     assert not any(record.exc_info for record in caplog.records)
+
+
+def _blocked_by(monkeypatch, error):
+    class Broken:
+        def __init__(self, *args, **kwargs):
+            raise error
+    monkeypatch.setattr(runner, "LLMClient", Broken)
+    return run_virtual(monkeypatch, runner.run_suite(config(checks=["serving", "prefix"])))
+
+
+def _tokenizer_unavailable():
+    from giraffe.local_tokenizer import TokenizerUnavailable
+    return TokenizerUnavailable("tokenizer missing")
+
+
+E6_CASES = [
+    (KeyError("boom"), "internal_error", {}),
+    (_header_setup_error(api_key_env="GIRAFFE_TEST_UNSET_KEY_ENV"), "client_setup_failed",
+     {"setup_cause": "credential_env_missing"}),
+    (httpx.ConnectError("endpoint unavailable"), "client_setup_failed", {"setup_cause": "http_client_error"}),
+    (OSError("no such file"), "client_setup_failed", {"setup_cause": "local_os_error"}),
+    (_tokenizer_unavailable(), "client_setup_failed", {"setup_cause": "tokenizer_unavailable"}),
+]
+
+
+@pytest.mark.parametrize(("error", "code", "params"), E6_CASES)
+def test_setup_failure_and_internal_error_differ_only_by_reason(monkeypatch, error, code, params):
+    """E6: both block every selected check with zero requests; only the reason tells them apart."""
+    report = _blocked_by(monkeypatch, error)
+    assert report.overall == "blocked" and report.requests == []
+    assert {check.id: check.status for check in report.checks if check.id in {"serving", "prefix"}} == {
+        "serving": "blocked", "prefix": "blocked"}
+    # The ladder head (serving) is labelled with the ladder; the override labels the rest.
+    check = next(check for check in report.checks if check.id == "prefix")
+    sentence = ("Internal error in Giraffe (KeyError)" if code == "internal_error" else "Client setup failed (")
+    assert_reasons(check, code, sentence=sentence, **params)
+    assert check.reasons[0].params == params
+
+
+def test_setup_failure_and_internal_error_are_otherwise_identical(monkeypatch):
+    """E6 (plan section 10): same statuses, overall, exit code and request counts; only reasons[0] differs.
+
+    run_suite does not return an exit code; the CLI derives it from ``overall`` via states.EXIT_CODES.
+    """
+    from giraffe import states
+    outcomes, codes = set(), []
+    for error, code, _ in E6_CASES:
+        report = _blocked_by(monkeypatch, error)
+        outcomes.add((tuple((check.id, check.status) for check in report.checks), report.overall,
+                      states.EXIT_CODES[report.overall], len(report.requests),
+                      json.dumps(report.observations.get("request_counts"), sort_keys=True)))
+        codes.append(next(check for check in report.checks if check.id == "prefix").reasons[0].code)
+    assert len(outcomes) == 1
+    assert codes == [code for _, code, _ in E6_CASES] and len(set(codes)) == 2
 
 
 async def test_stop_event_closes_inflight_requests_within_one_second(monkeypatch):

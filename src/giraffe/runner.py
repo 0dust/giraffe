@@ -444,6 +444,10 @@ class _Run:
         self.memory_sampling_done = False
         self.rss_at_start_bytes = None
         self.memory_interrupted_checks = set()
+        # Verdict reasons the post-ladder overlays copy, set where each cause is decided.
+        self.memory_limit_reason = None
+        self.endpoint_abort_reasons = {}
+        self.client_error_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks
@@ -637,6 +641,10 @@ class _Run:
             self.exempt_counts[target][exempt_reason] += 1
         self._publish_request_counts()
 
+    def sent_total(self, *, charged: bool = False) -> int:
+        """Run-wide requests that reached transport; ``charged`` leaves out budget-exempt ones."""
+        return sum((self.charged_sent_counts if charged else self.sent_counts).values())
+
     def request_counts(self, *, saved_counts=None) -> dict:
         """Snapshot charged offers, actual dispatches, and retained measurements."""
         saved = (Counter(record.target for record in self.records
@@ -655,7 +663,7 @@ class _Run:
                 "saved_observations": saved[target.name],
                 "budget_exempt_by_reason": dict(exempt),
             }
-        return {"sent": sum(self.sent_counts.values()), "budget_counted": self.budget_used,
+        return {"sent": self.sent_total(), "budget_counted": self.budget_used,
                 "budget_counted_unsent": sum(self.budget_unsent_counts.values()), "complete": True, "available": True,
                 "budget_exempt": sum(reasons.values()), "saved_observations": sum(saved.values()),
                 "budget_exempt_by_reason": dict(reasons), "targets": targets}
@@ -805,6 +813,8 @@ class _Run:
         if not self.memory_interrupted_checks:
             return
         self.stop_reason()
+        self.memory_limit_reason = rc.reason("memory_limit_reached", growth_mib=math.ceil(growth / 1024**2),
+                                             limit_mib=self.config.max_memory_mb)
         self._latch_stop(states.STOP_KIND_MEMORY,
             f"memory limit reached: RAM grew by {math.ceil(growth / 1024**2):,} MiB, "
             f"over the {self.config.max_memory_mb:,} MiB limit")
@@ -844,6 +854,28 @@ class _Run:
             self.emit("run_stopping", **stopping_fields(self.stop_cause))
         return (self.endpoint_health[target]["abort_reason"] if target else None) or self.reason
 
+    def stop_cause_reason(self, target: str):
+        """The verdict reason for the latched stop cause, whose text (``self.reason``) a check's sentence states.
+
+        None when no cause is latched or its reason was not recorded; ``rc.lead`` reports that.
+        """
+        kind = self.stop_cause.kind if self.stop_cause is not None else None
+        if kind == states.STOP_KIND_MEMORY:
+            return self.memory_limit_reason
+        if kind == states.STOP_KIND_ENDPOINTS_UNRESPONSIVE:
+            return self.endpoint_abort_reasons.get(target)
+        if kind == states.STOP_KIND_USER:
+            return rc.reason("run_stopped_by_user")
+        if kind == states.STOP_KIND_DURATION:
+            return rc.reason("time_limited")
+        if kind == states.STOP_KIND_REQUEST_BUDGET:
+            return rc.reason("budget_limited")
+        if kind == states.STOP_KIND_ERROR_THRESHOLD:
+            return rc.reason("error_threshold_reached", max_errors=self.config.stop_after_errors)
+        if kind in {states.STOP_KIND_CANCELLED, states.STOP_KIND_RATE_LIMIT}:
+            return rc.reason("run_stopped", stop_kind=kind)
+        return None
+
     def _check_endpoint_watchdog(self, target):
         health = self.endpoint_health[target]
         if (target in self._retired_endpoint_watchdogs or health["abort_reason"]
@@ -856,6 +888,9 @@ class _Run:
         if silence >= self.config.unresponsive_for_seconds:
             health["abort_reason"] = (f"Endpoint {target} unresponsive: no response for {silence:.3g}s "
                 f"after {health['consecutive_failures']} consecutive failed requests")
+            self.endpoint_abort_reasons[target] = rc.reason(
+                "endpoint_unresponsive", silence_seconds=float(silence),
+                consecutive_failures=health["consecutive_failures"])
             self.unfinished[target].update(self.config.checks)
             self.emit("target_stopping", target, abort_reason=health["abort_reason"])
 
@@ -1850,21 +1885,30 @@ async def _context_fixtures(run, target, client, fixtures, source=None):
 
 
 def _expected_setup_error(exc):
+    """The client-setup cause (``client_setup_failed.setup_cause``), or None for a likely bug."""
     # Transport/TLS, missing local credentials/files, and explicit tokenizer setup
     # failures are operational. Arbitrary ValueError/RuntimeError can be bugs.
-    if isinstance(exc, (httpx.HTTPError, httpx.InvalidURL, OSError, TokenizerUnavailable)):
-        return True
-    return isinstance(exc, ValueError) and getattr(exc, "code", None) in rc.CLIENT_SETUP_ERROR_CODES
+    if isinstance(exc, (httpx.HTTPError, httpx.InvalidURL)):
+        return "http_client_error"
+    if isinstance(exc, OSError):
+        return "local_os_error"
+    if isinstance(exc, TokenizerUnavailable):
+        return "tokenizer_unavailable"
+    if isinstance(exc, ValueError) and getattr(exc, "code", None) in rc.CLIENT_SETUP_ERROR_CODES:
+        return "credential_env_missing"
+    return None
 
 
 def _target_error(run, target, enabled, exc):
-    if _expected_setup_error(exc):
+    if setup_cause := _expected_setup_error(exc):
         detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         run.observations[target.name]["client_error"] = f"Client setup failed ({detail})"
+        run.client_error_reasons[target.name] = rc.reason("client_setup_failed", setup_cause=setup_cause)
     else:
         logging.getLogger(__name__).exception("Internal error in Giraffe (%s)", type(exc).__name__)
         run.observations[target.name]["client_error"] = (
             f"Internal error in Giraffe ({type(exc).__name__}); see the Giraffe log.")
+        run.client_error_reasons[target.name] = rc.reason("internal_error")
     run.unfinished[target.name].update(enabled)
 
 
@@ -3103,7 +3147,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             reasons = dict.fromkeys(reason for row in check.metrics["logprobs"]["conditions"] for reason in row["coverage_reasons"])
             check.summary += "".join(" " + reason[:1].upper() + reason[1:].rstrip(".") + "."
                                      for reason in reasons if reason.lower().rstrip(".") not in check.summary.lower())
-    from .reporting import connection_summary
+    from .reporting import connection_error_classes, connection_summary
     budget = getattr(run, "verdict_budget_guidance", None) or _budget_guidance(run.config)
     disconnected = connection_summary(all_records, target.url)
     stop_kind = states.STOP_REASON_KIND.get(getattr(run, "reason", None))
@@ -3129,22 +3173,31 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             check.summary = (f"Stopped by you after {len(run.records)} of {max(planned, len(run.records))} planned requests."
                              if planned is not None else
                              f"Stopped by you after {len(run.records)} requests. This duration-based workload has no fixed request count.")
+            # The sentence counts retained records; the reason counts charged sends, the plan's unit.
+            sent = run.sent_total(charged=True)
+            check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=sent, planned=max(planned, sent))
+                                    if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
+                                    check.reasons)
             continue
         if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:
             check.finding_summary = "Request budget reached before this check finished."
             check.remediation = _budget_remediation(run.config, check.id)
             check.summary = check.finding_summary + " " + budget
+            check.reasons = rc.lead(rc.reason("budget_limited", minimum=check.remediation["minimum"]), check.reasons)
             continue
         if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_DURATION and check.id not in {"load", "recovery"}:
             if check.id != "gateway_attribution" or check.metrics.get("reason_code") != "time_limited":
                 check.finding_summary = "Run deadline reached before this check finished."
             check.remediation = _deadline_remediation(run.config)
             check.summary = check.finding_summary + " " + _deadline_guidance(run.config)
+            check.reasons = rc.lead(rc.reason("time_limited", minimum_seconds=check.remediation["minimum"])
+                                    if "minimum" in check.remediation else rc.reason("time_limited"), check.reasons)
             continue
         if check.status == "inconclusive" and check.id in run.unfinished[target.name] and stop_kind == states.STOP_KIND_ERROR_THRESHOLD:
             check.finding_summary = "Run stopped after the configured number of request errors before this check finished."
             check.summary = (check.finding_summary + " Inspect the failed requests, fix the error cause, "
                              "then rerun the unfinished checks.")
+            check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
         elif check.id != "load":
             check.summary = _verdict_summary(check, config, records, budget, remedy_engine(run, target))
         if disconnected:
@@ -3157,6 +3210,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         elif disconnected:
             check.summary = (f"{disconnected}. {check.summary} "
                              "Start the server and verify the target URL, port, proxy and TLS settings, then rerun.")
+        if disconnected:
+            check.reasons = rc.lead(rc.reason("endpoint_unavailable", error_classes=connection_error_classes(all_records)),
+                                    check.reasons)
     # Apply this after verdict wording and across delegated/early check branches.
     # Check membership also covers local failures filtered out of timing evidence.
     for check in result + workload_results:
@@ -3170,6 +3226,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             check.status = "inconclusive"
             check.summary = check.finding_summary = preparation_reason
             check.metrics["reason_code"] = "not_dispatched"
+            check.reasons = rc.lead(rc.reason("not_dispatched"), check.reasons)
+    for check in result + workload_results:
+        rc.check_reasons(check)
     return result + workload_results
 
 
@@ -3778,7 +3837,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     for check in checks:
         error = run.observations[check.target].get("client_error")
         if error and check.id in config.checks and check.status not in {"fail", "blocked"}:
-            check.status, check.summary = "blocked", error
+            check.status, check.summary, check.reasons = (
+                "blocked", error, rc.lead(run.client_error_reasons.get(check.target), check.reasons))
     sampler.close()
     consume_samples()
     sampler.detach()
@@ -3789,9 +3849,14 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if (check.target, check.id) in run.memory_interrupted_checks and check.status == "pass":
             check.status = "inconclusive"
             check.summary = run.reason + ". This check was interrupted."
+            # The latched stop leads, as in the sentence; the exceeded memory limit follows when it is another cause.
+            context = (check.reasons if run.stop_cause.kind == states.STOP_KIND_MEMORY
+                       else rc.lead(run.memory_limit_reason, check.reasons))
+            check.reasons = rc.lead(run.stop_cause_reason(check.target), context)
         if check.target in target_abort_reasons and check.status == "pass":
             check.status = "inconclusive"
             check.summary = target_abort_reasons[check.target] + ". This check was interrupted."
+            check.reasons = rc.lead(run.endpoint_abort_reasons.get(check.target), check.reasons)
     gateway_conditions = []
     for check in checks:
         if check.id in SHARED_BASELINE_EXCLUDED_WORKLOADS:
@@ -3931,6 +3996,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         verdict_reason = None
     if outer_cancellation is not None and verdict_reason is None:
         verdict_reason = run.reason
+    for check in checks:
+        rc.check_reasons(check)
     report = RunReport(run_id=run_id, suite_version=__version__,
                      started_at=started_at, finished_at=_now(),
                      overall=overall_status(checks, verdict_reason or next(iter(target_abort_reasons.values()), None),
