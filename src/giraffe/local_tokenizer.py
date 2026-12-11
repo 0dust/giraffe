@@ -274,7 +274,7 @@ def _progress(run, target, scenario, status, **metadata):
 
 
 async def prepare_messages(run, target, scenario, build_messages, target_tokens, *, tolerance=.1, content_only=False,
-                           accepted_token_range=None):
+                           accepted_token_range=None, allowance: str | None = None):
     """Size a message builder accepting a filler-character count, without inference.
 
     Returns the messages actually counted, local token count, provenance and the
@@ -303,9 +303,11 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
     started = clock.monotonic()
     budgets = getattr(run, "_tokenizer_preparation_seconds", {})
     run._tokenizer_preparation_seconds = budgets
-    remaining = TARGET_PREPARATION_TIMEOUT_SECONDS - budgets.get(target.name, 0)
+    # A named allowance (prefill) is its own pool, so it never consumes the other checks' budget.
+    pool, budget_name = (target.name, "target") if allowance is None else ((target.name, allowance), f"{allowance} preparation")
+    remaining = TARGET_PREPARATION_TIMEOUT_SECONDS - budgets.get(pool, 0)
     if remaining <= 0:
-        result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s target budget; no inference calibration was sent."
+        result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s {budget_name} budget; no inference calibration was sent."
         _progress(run, target, scenario, "unavailable", reason=result["reason"])
         return result
     run_deadline = getattr(run, "deadline", float("inf"))
@@ -379,7 +381,7 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             result["reason"] = (f"Local prompt preparation stopped: {reason or states.STOP_MAX_DURATION}; "
                                 "no inference calibration was sent.")
         elif deadline == target_deadline:
-            result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s target budget; no inference calibration was sent."
+            result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s {budget_name} budget; no inference calibration was sent."
         else:
             result["reason"] = f"Local tokenizer preparation exceeded {PREPARATION_TIMEOUT_SECONDS:g}s; no inference calibration was sent."
             failures[tokenizer] = result["reason"]
@@ -391,7 +393,7 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             if process.returncode is None:
                 process.kill()
             await process.wait()
-        budgets[target.name] = budgets.get(target.name, 0) + clock.monotonic() - started
+        budgets[pool] = budgets.get(pool, 0) + clock.monotonic() - started
     result["elapsed_seconds"] = round(clock.monotonic() - started, 3)
     if builtin and result["status"] == "calibrated":
         result["reason"] = BUILTIN_NOTICE + (" " + result["reason"] if result["reason"] else "")

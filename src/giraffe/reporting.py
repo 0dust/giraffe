@@ -16,6 +16,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import statistics
 import tempfile
 from typing import Any
 from urllib.parse import SplitResult
@@ -1795,7 +1796,7 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
     Cache-hit, server-wide and latest-request rows are shown in each run, never compared.
     Error rate covers every planned unique prompt at a length, failed ones included.
     """
-    from .prefill import COLD
+    from .prefill import COLD, INPUT_TOKEN_TOLERANCE
 
     checks = [next((check for check in run.checks if check.id == "prefill" and check.target == target), None)
               for run in (report, baseline)]
@@ -1817,6 +1818,17 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
 
     def rate(record):
         return record.prefill.processed_tokens / (record.prefill.duration_ms / 1000)
+
+    def input_work_changed(current, old):
+        """Median input and newly processed tokens must agree within the prefill tolerance, independent of speed."""
+        if not current or not old:
+            return False  # No cold samples on one side: the rate row is already inconclusive for that.
+        for count in (lambda r: r.input_tokens, lambda r: r.prefill.processed_tokens):
+            medians = [statistics.median(values) if (values := [count(r) for r in records]) and None not in values else None
+                       for records in (current, old)]
+            if None in medians or not medians[1] or abs(medians[0] - medians[1]) > INPUT_TOKEN_TOLERANCE * medians[1]:
+                return True
+        return False
 
     rows = []
     lengths = sorted({entry["requested_input_tokens"] for summary in summaries for entry in summary.get("lengths", [])})
@@ -1855,9 +1867,10 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 if definition_changed:
                     warnings.append({"code": "measurement_definition_changed", "message": (
                         "The prefill definition, source, scope or cold-sample availability differs between the runs.")})
-                if _input_work_changed(*cold, threshold):
-                    warnings.append({"code": "input_work_changed",
-                                     "message": "Engine-reported input tokens differ; timing is not like-for-like."})
+                if input_work_changed(*cold):
+                    warnings.append({"code": "input_work_changed", "message": (
+                        f"Engine-reported input or newly processed tokens differ by more than {INPUT_TOKEN_TOLERANCE:.0%}; "
+                        "timing is not like-for-like.")})
                 if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
                     warnings.append({"code": "timing_version",
                                      "message": "Client timing measurement boundaries differ; rerun the baseline."})
