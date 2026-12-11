@@ -176,6 +176,9 @@ async def test_restart_readiness_deadline_bounds_backoff_and_inflight_request(mo
     await runner._target(run, cfg.targets[0], builtin_fixtures(cfg))
     assert run.observations["t"]["restart"]["status"] == "blocked"
     assert run.errors == 0 and clock.monotonic()-run.start < 10
+    from tests.reasons import assert_reasons
+    result = next(c for c in runner._checks(run, cfg.targets[0]) if c.id == "access")
+    assert_reasons(result, "restart_not_ready", sentence="No successful inference within readiness budget")
 
 
 def test_healthy_capacity_retains_all_offers_and_following_serial_overlap(monkeypatch, local_tokenizer):

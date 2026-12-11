@@ -1,0 +1,751 @@
+"""Verdict reasons of the runner ladder (``runner._checks``): each branch through the production ladder."""
+from __future__ import annotations
+
+import pytest
+
+from giraffe import reason_codes as rc, runner
+from giraffe.models import Limits, RequestRecord, Target
+from tests.reasons import assert_reasons
+from tests.test_runner import client as client, config
+
+
+def record(index, check="serving", scenario="warm", **fields):
+    values = dict(id=f"r{index}", target="service", fixture_id="f", scenario=scenario, check_ids=[check],
+                  started_at="now", status="completed", valid=True, elapsed_ms=10.0)
+    return RequestRecord(**(values | fields))
+
+
+def failed(index, check="serving", **fields):
+    return record(index, check, status="failed", valid=False, error="request failed",
+                  error_code="request_failed", **fields)
+
+
+def budget_spent(index, check="serving", scenario="warm", **fields):
+    return record(index, check, scenario, valid=False, finish_reason="length", output="",
+                  error_code="reasoning_budget_exhausted", **fields)
+
+
+def ladder(check_id, records=(), *, run_setup=None, **settings):
+    """The check ``_checks`` returns for ``records`` (the overlays after the ladder included)."""
+    run = runner._Run(config(checks=[check_id], **settings), None, None)
+    run.records = list(records)
+    if run_setup:
+        run_setup(run)
+    return next(check for check in runner._checks(run, run.config.targets[0]) if check.id == check_id)
+
+
+# --- Ladder head --------------------------------------------------------------------------------
+
+def test_unselected_checks_are_labelled():
+    check = ladder("serving")
+    run = runner._Run(config(checks=["serving"]), None, None)
+    results = {item.id: item for item in runner._checks(run, run.config.targets[0])}
+    assert_reasons(results["access"], "not_selected", sentence="Not selected for this run.")
+    assert_reasons(results["load"], "not_selected", sentence="Not selected.")
+    assert check.status == "inconclusive"
+
+
+def _restart_blocked(monkeypatch, *, status=0, spend=False, start_error=None, seconds=0):
+    """``_restart`` with its hook on the test's clock, then the access check ``_checks`` returns."""
+    from tests.test_gateway_attribution_review import restart_hook
+    from tests.virtual_clock import run_virtual
+    command = restart_hook(monkeypatch, seconds=seconds, status=status)
+    if start_error:
+        async def cannot_start(*command, **kwargs):
+            raise start_error
+        monkeypatch.setattr("asyncio.create_subprocess_exec", cannot_start)
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    restart_command=None if status is None else command)
+    run = runner._Run(config(targets=[target], checks=["access"], restart_target="service"), None, None)
+    if spend:
+        run.budget_used = run.config.max_requests
+    assert not run_virtual(monkeypatch, runner._restart(run, target))
+    return next(check for check in runner._checks(run, target) if check.id == "access")
+
+
+def test_restart_without_a_command_blocks_with_its_code(monkeypatch):
+    assert_reasons(_restart_blocked(monkeypatch, status=None), "restart_command_missing",
+                   sentence="Explicit restart requires a configured restart_command")
+
+
+def test_restart_without_budget_blocks_with_the_budget_code(monkeypatch):
+    check = _restart_blocked(monkeypatch, spend=True)
+    assert check.status == "blocked"
+    assert_reasons(check, "budget_limited", sentence="No remaining run budget for restart and readiness")
+
+
+def test_restart_hook_exit_status_is_its_param(monkeypatch):
+    assert_reasons(_restart_blocked(monkeypatch, status=3), "restart_hook_failed",
+                   sentence="Restart hook exited with status 3", exit_status=3)
+
+
+def test_restart_hook_that_cannot_start_is_a_hook_failure_without_status(monkeypatch):
+    check = _restart_blocked(monkeypatch, start_error=FileNotFoundError("missing-hook"))
+    assert_reasons(check, "restart_hook_failed", sentence="Restart hook did not complete (FileNotFoundError)")
+    assert check.reasons[0].params == {}
+
+
+def test_restart_hook_that_outlives_its_timeout_is_a_hook_failure(monkeypatch):
+    check = _restart_blocked(monkeypatch, seconds=60)
+    assert_reasons(check, "restart_hook_failed", sentence="Restart hook did not complete (TimeoutError)")
+    assert check.reasons[0].params == {}
+
+
+def test_blocked_restart_with_a_cause_but_no_label_is_reported(monkeypatch):
+    """A restart sentence without its label surfaces as a labelling gap, not a default code."""
+    from giraffe import states
+    def setup(run):
+        run.observations["service"]["restart"] = {"status": "blocked", "reason": "Some new restart cause"}
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
+    with pytest.raises(AssertionError, match="reason missing"):
+        ladder("serving", run_setup=setup)
+
+
+def test_blocked_restart_without_a_recorded_cause_is_not_ready():
+    def setup(run):
+        run.observations["service"]["restart"] = {"status": "blocked"}
+    check = ladder("serving", run_setup=setup)
+    assert_reasons(check, "restart_not_ready", sentence="Restart readiness unavailable")
+
+
+# --- No records, access -------------------------------------------------------------------------
+
+def test_no_records_outside_and_inside_the_unfinished_set():
+    assert_reasons(ladder("serving"), "no_applicable_requests_completed",
+                   sentence="No applicable requests completed within the run budget.")
+    check = ladder("serving", run_setup=lambda run: run.unfinished["service"].add("serving"),
+                   max_requests=None, max_duration_seconds=5)
+    assert check.status == "inconclusive"
+    # The stop overlays need a stop kind; with none latched the ladder's own code stays.
+    assert check.metrics["reason_code"] == "unfinished"
+    assert_reasons(check, "unfinished", sentence="No applicable requests completed within the run budget.")
+
+
+@pytest.mark.parametrize(("records", "status", "failed_causes", "denied", "disconnected"), [
+    ([failed(1, "access", http_status=401), failed(2, "access", http_status=403)], "blocked", ["auth_denied"], 2, 0),
+    ([record(1, "access"), failed(2, "access", exception_class="httpx.ConnectError")], "fail",
+     ["transport_failed"], 0, 1),
+])
+def test_access_auth_or_transport_failure_names_what_failed(records, status, failed_causes, denied, disconnected):
+    check = ladder("access", records)
+    assert check.status == status
+    assert_reasons(check, "auth_or_transport_failed",
+                   sentence="Authentication or transport continuity failed on the configured route.",
+                   failed=failed_causes, denied=denied, disconnected=disconnected)
+
+
+def test_access_without_a_valid_response():
+    check = ladder("access", [record(1, "access", status="timeout", valid=False)])
+    assert_reasons(check, "no_valid_access_response",
+                   sentence="No valid access response; timeout or inference failure observed.")
+
+
+# --- Serving ------------------------------------------------------------------------------------
+
+def test_serving_error_rate_with_and_without_rate_limits():
+    check = ladder("serving", [failed(1, http_status=500), failed(2, http_status=500)])
+    assert_reasons(check, "error_rate_exceeded",
+                   sentence="Invalid completions, errors or timeouts exceeded the configured allowance.",
+                   error_rate=1.0, rate_limited=0)
+    check = ladder("serving", [failed(1, http_status=500), failed(2, http_status=429)])
+    assert_reasons(check, "error_rate_exceeded", sentence="1 requests were also rate limited (HTTP 429).",
+                   error_rate=1.0, rate_limited=1)
+
+
+def test_serving_rate_limited():
+    check = ladder("serving", [record(1), failed(2, http_status=429), failed(3, http_status=429)])
+    assert check.metrics["reason_code"] == "rate_limited"
+    assert_reasons(check, "rate_limited", sentence="2 requests were rate limited (HTTP 429).", rate_limited=2)
+
+
+def test_serving_reasoning_budget():
+    check = ladder("serving", [record(1), budget_spent(2)])
+    assert_reasons(check, "reasoning_budget_exhausted",
+                   sentence="Reasoning exhausted the output budget before an answer.", count=1)
+
+
+def test_serving_nothing_evaluated():
+    check = ladder("serving", [record(1, status="cancelled", valid=False)])
+    assert_reasons(check, "no_evaluated_requests",
+                   sentence="No request reached an evaluated outcome; every request was stopped or not sent.")
+
+
+def test_a_passing_check_left_unfinished_is_labelled():
+    check = ladder("serving", [record(1), record(2)], run_setup=lambda run: run.unfinished["service"].add("serving"))
+    assert_reasons(check, "unfinished",
+                   sentence="This check was unfinished when a run budget or stop condition was reached.")
+
+
+# --- first_output, generation -------------------------------------------------------------------
+
+@pytest.fixture
+def timing(local_tokenizer):
+    from tests.test_timing_evidence_classification import answer, assess
+    return answer, assess
+
+
+def test_first_output_qualified_violation_and_client_delay():
+    from tests.test_first_output_p95 import assess
+    assert_reasons(assess(2, 0), "timing_limit_exceeded",
+                   sentence="Observed request timing exceeded a configured limit without overlapping client scheduling delay.",
+                   violations=2, qualified=True)
+    assert_reasons(assess(1, 1), "client_delayed",
+                   sentence="Client scheduling delay prevents attributing observed timing violations to the endpoint.",
+                   request_ids=["19", "20"])
+
+
+def test_timing_without_an_acceptance_limit(timing):
+    answer, assess = timing
+    check = assess("first_output", [answer(str(index), "first_output") for index in range(2)], first_output_ms=None)
+    assert check.metrics["reason_code"] == "missing_acceptance_limit"
+    assert_reasons(check, "missing_acceptance_limit", sentence="no acceptance limit configured.")
+
+
+def test_timing_violations_without_valid_replies_are_unqualified():
+    """Invalid replies still time out the first answer; the violations are not qualified by valid ones."""
+    from giraffe.models import Limits, RunConfig
+    from giraffe.timing import TimingHealth
+    from tests.test_check_intent_round2_core import record as timed
+    configured = RunConfig(targets=[dict(name="t", url="http://local", model="m")], checks=["first_output"],
+                           limits=Limits(first_output_ms=1000))
+    run = runner._Run(configured, None, None)
+    run.timing_health = TimingHealth(0)
+    run.records = [timed(str(index), check_ids=["first_output"], valid=False, timing_start_ms=index * 30000,
+                         completed_ms=index * 30000 + 3000, elapsed_ms=3000, first_output_ms=2000,
+                         last_output_ms=2001, stream_end_ms=3000) for index in range(3)]
+    check = next(check for check in runner._checks(run, configured.targets[0]) if check.id == "first_output")
+    assert check.status == "fail"
+    assert_reasons(check, "timing_limit_exceeded", sentence="Observed request timing exceeded a configured limit.",
+                   violations=3, qualified=False)
+
+
+def test_timing_with_too_few_samples_or_client_delay(timing, monkeypatch):
+    answer, assess = timing
+    check = assess("first_output", [answer("1", "first_output")], first_output_ms=100)
+    assert check.metrics["reason_code"] == "insufficient_timing_samples"
+    assert_reasons(check, "too_few_samples",
+                   sentence="Timing has too few successful samples or overlapping client scheduling delay.",
+                   completed=1, required=2)
+    monkeypatch.setattr(runner, "run_quality", lambda *args: {"status": "client_delayed", "affected_metrics": {}})
+    check = assess("first_output", [answer(str(index), "first_output") for index in range(2)], first_output_ms=100)
+    assert check.metrics["reason_code"] == "client_delayed"
+    assert_reasons(check, "client_delayed",
+                   sentence="Timing has too few successful samples or overlapping client scheduling delay.")
+    assert check.reasons[0].params == {}
+
+
+@pytest.mark.parametrize("check_id", ["first_output", "generation"])
+def test_timing_reasoning_budget(timing, check_id):
+    answer, assess = timing
+    records = [answer(str(index), check_id) for index in range(2)] + [answer(
+        "spent", check_id, valid=False, output="", output_chars=0, answer_chars=0, reasoning="reasoning only",
+        finish_reason="length", error_code="reasoning_budget_exhausted")]
+    assert_reasons(assess(check_id, records, first_output_ms=100, latency_ms=100), "reasoning_budget_exhausted",
+                   sentence="Reasoning exhausted the output budget before an answer.", count=1)
+
+
+def test_missing_first_output_and_generation_timing(timing):
+    answer, assess = timing
+    check = assess("first_output", [answer("1", "first_output"), answer("2", "first_output", first_output_ms=None)],
+                   first_output_ms=100)
+    assert_reasons(check, "missing_timing", sentence="Useful first-output timing unavailable for some responses.")
+    check = assess("generation", [answer(str(index), "generation", max_stream_gap_ms=None, answer_reads=1)
+                                  for index in range(2)], stream_gap_ms=500)
+    assert_reasons(check, "missing_timing", missing_metrics=["stream_gap_ms"],
+                   sentence="Configured generation limits cannot be checked with available stream or token measurements.")
+
+
+def test_unseparated_reasoning_tokens_rewrites_the_sentence_and_its_reason(timing):
+    answer, assess = timing
+    records = [answer(str(index), "generation", reasoning="thinking", output_tokens=None, completion_tokens=11)
+               for index in range(2)]
+    check = assess("generation", records, min_output_tokens_per_second=1)
+    assert_reasons(check, "unseparated_reasoning_tokens", missing_metrics=["generation_tokens_per_second"],
+                   sentence="Reasoning output has no usable reasoning-token usage breakdown; "
+                            "answer generation pace cannot be measured.")
+    assert len(check.reasons) == 1
+
+
+def test_too_few_streamed_samples_names_the_measure(timing):
+    answer, assess = timing
+    records = [answer("measured", "generation", first_read_output_tokens=1, last_read_output_tokens=4),
+               answer("single", "generation", output="a", output_chars=1, answer_chars=1, output_tokens=1,
+                      completion_tokens=1, answer_reads=1, answer_chunks=1, first_read_answer_chars=1)]
+    assert_reasons(assess("generation", records, min_output_tokens_per_second=1), "too_few_streamed_samples",
+                   sentence="Too few measurable streamed answers to assess generation pace.",
+                   measure="generation_rate", samples=1, min_samples=2)
+    records = [answer("streamed", "generation", max_stream_gap_ms=5),
+               answer("one-read", "generation", answer_reads=1, output_tokens=1, completion_tokens=1)]
+    assert_reasons(assess("generation", records, stream_gap_ms=500), "too_few_streamed_samples",
+                   sentence="Too few answers streamed over separate network reads to assess pauses.",
+                   measure="stream_gaps", samples=1, min_samples=2)
+
+
+# --- context, correctness, json -----------------------------------------------------------------
+
+def context(*, limit=1000, tokens=900, wrong=(), reject=(), fail=(), drop=(), **settings):
+    """The context check for the built-in recall fixtures, answered as given."""
+    from giraffe.fixtures import builtin_fixtures, score_response
+    from tests.test_execution_reliability import config as run_config
+    from tests.test_fixtures import record as answered
+    configured = run_config(checks=["context"], context_limit=limit, **settings)
+    run = runner._Run(configured, None, None)
+    for index, spec in enumerate(builtin_fixtures(configured)["context"]):
+        if index in drop:
+            continue
+        failure = (dict(status="failed", valid=False, http_status=400, error_code="context_length_rejected")
+                   if index in reject else dict(status="failed", valid=False, http_status=500,
+                                                error_code="http_error_status") if index in fail else {})
+        result = answered(spec, "wrong" if index in wrong else spec.expected, target="t", input_tokens=tokens,
+                          workload=spec.workload, **failure)
+        run.records.append(result if failure else score_response(spec, result))
+    return next(check for check in runner._checks(run, configured.targets[0]) if check.id == "context")
+
+
+@pytest.mark.parametrize("preparations,params", [
+    (None, {}),
+    ([{"status": "unavailable", "reason_code": "tokenizer_unavailable"}], {"calibration_code": "tokenizer_unavailable"}),
+    ([{"status": "calibrated", "reason_code": None},
+      {"status": "unavailable", "reason_code": "context_window_exceeded"}], {"calibration_code": "context_window_exceeded"}),
+])
+def test_context_preparation_unavailable(preparations, params):
+    def setup(run):
+        run.observations["service"]["context_calibration"] = {"status": "unavailable", "reason": "no tokenizer"} | (
+            {"preparations": preparations} if preparations is not None else {})
+    check = ladder("context", run_setup=setup)
+    assert_reasons(check, "context_preparation_unavailable", sentence="Context preparation unavailable: no tokenizer",
+                   **params)
+    assert check.reasons[0].params == params
+
+
+def test_context_request_failures():
+    assert_reasons(context(fail=(0,)), "requests_failed", phase="context",
+                   sentence="Context prompts encountered HTTP or protocol failures.")
+
+
+def test_context_rejection_below_and_without_size_evidence():
+    assert_reasons(context(reject=(0,), tokens=100), "context_rejected_below_limit",
+                   sentence="Server rejected a prompt sized at 100 tokens", rejected_tokens=100, context_limit=1000)
+    assert_reasons(context(reject=(0,)), "context_rejection_unverified", rejected=1,
+                   sentence="server rejected a context prompt without calibrated size evidence below the safety margin")
+
+
+def test_context_correctness_and_near_limit_recall():
+    from giraffe.models import Limits
+    assert_reasons(context(wrong=(0,)), "correctness_below_limit", sentence="5 of 6 answers correct",
+                   correct=5, scored=6, min_correctness=1.0)
+    check = context(wrong=(5,), limits=Limits(min_correctness=.5, min_samples=2))
+    assert_reasons(check, "near_limit_recall_missed", positions=["long/0 chars/end"],
+                   sentence="Near-limit recall missed the fact at position(s): long/0 chars/end.")
+
+
+def test_context_coverage_limits():
+    assert_reasons(context(tokens=100, max_output_tokens=300), "context_output_reservation",
+                   sentence="The configured output allowance (300 tokens) leaves 700 input tokens",
+                   max_output_tokens=300, available_input_tokens=700, required_input_tokens=800)
+    assert_reasons(context(limit=128, tokens=120), "reduced_position_coverage",
+                   sentence="reduced fact-position coverage (context_limit too small)")
+    assert_reasons(context(tokens=100), "near_limit_unverified", context_limit=1000, observed_max_input_tokens=100,
+                   sentence="Recall fixtures passed at observed lengths; near-limit token context was not verified.")
+    check = context(drop=(5,))
+    assert_reasons(check, "near_limit_unverified", positions=["long/0 chars/end"], context_limit=1000,
+                   observed_max_input_tokens=900,
+                   sentence="Near-limit recall was not verified at position(s): long/0 chars/end.")
+
+
+@pytest.mark.parametrize("check_id", ["correctness", "json"])
+def test_wrong_answers_below_the_correctness_limit(check_id):
+    records = [record(1, check_id, scenario=check_id, score=False), record(2, check_id, scenario=check_id, score=True)]
+    assert_reasons(ladder(check_id, records), "correctness_below_limit", sentence="1 of 2 answers correct",
+                   correct=1, scored=2, min_correctness=1.0)
+
+
+def test_repeat_labels_are_the_request_pack_names():
+    from giraffe.pack_results import repeat_pass_label
+    assert rc.REPEAT_LABELS == {repeat_pass_label(concurrency) for concurrency in (None, 1, 2)}
+
+
+@pytest.mark.parametrize("check_id", ["correctness", "json"])
+def test_unscored_or_cancelled_answers(check_id):
+    unscored = [record(1, check_id, scenario=check_id, score=None), record(2, check_id, scenario=check_id, score=True)]
+    assert_reasons(ladder(check_id, unscored), "missing_judgments",
+                   sentence="Some fixtures have no complete, locally scored answer.", scored=1, attempted=2, completed=2)
+    cancelled = [record(1, check_id, scenario=check_id, status="cancelled", valid=False),
+                 record(2, check_id, scenario=check_id, score=True)]
+    check = ladder(check_id, cancelled)
+    assert check.metrics["reason_code"] == "cancelled"
+    assert_reasons(check, "cancelled", sentence="Some fixtures have no complete, locally scored answer.", cancelled=1)
+
+
+# --- Request-pack overrides (correctness) -------------------------------------------------------
+
+def _pack(monkeypatch, client=None, wrong_scenario=None, **settings):
+    from tests.test_runner import _pack_config, check
+    from tests.virtual_clock import run_virtual
+    if wrong_scenario:
+        execute = client.execute
+
+        async def wrong(self, spec, **kwargs):
+            result = await execute(self, spec, **kwargs)
+            if spec.scenario == wrong_scenario:
+                result.output = "wrong"
+            return result
+        monkeypatch.setattr(client, "execute", wrong)
+    return check(run_virtual(monkeypatch, runner.run_suite(_pack_config(**settings))), "correctness")
+
+
+def test_pack_serial_coverage_incomplete(monkeypatch, client):
+    check = _pack(monkeypatch, client, checks=["correctness"], concurrency=1, max_requests=1)
+    assert_reasons(check, "pack_coverage_incomplete", phase="serial",
+                   sentence="One request at a time: request-pack coverage is incomplete or includes unscored cases.")
+
+
+def test_pack_repeat_coverage_incomplete(monkeypatch, client):
+    check = _pack(monkeypatch, client, checks=["correctness"], concurrency=1, max_requests=3)
+    assert_reasons(check, "pack_coverage_incomplete", phase="repeat",
+                   sentence="some cases lack complete scored evidence.")
+
+
+def test_pack_repeat_answers_failed(monkeypatch, client):
+    check = _pack(monkeypatch, client, "pack_loaded", checks=["correctness"], concurrency=1)
+    assert_reasons(check, "correctness_below_limit", phase="pack_repeat",
+                   sentence="answers failed the per-case correctness limit.")
+
+
+# --- cancellation -------------------------------------------------------------------------------
+
+def suite(monkeypatch, client, check_id, change=None, **settings):
+    """``check_id`` from a full virtual-clock run against the fake client, each reply passed through ``change``."""
+    from tests.test_runner import check
+    from tests.virtual_clock import run_virtual
+    execute = getattr(client, "unchanged_execute", None) or client.execute
+    monkeypatch.setattr(client, "unchanged_execute", execute, raising=False)
+
+    async def changed(self, spec, **kwargs):
+        result = await execute(self, spec, **kwargs)
+        if change:
+            change(spec, result)
+        return result
+    monkeypatch.setattr(client, "execute", changed)
+    return check(run_virtual(monkeypatch, runner.run_suite(config(checks=[check_id], **settings))), check_id)
+
+
+def reply(match, **fields):
+    """A ``change`` setting ``fields`` on replies whose scenario or fixture id is ``match``."""
+    def change(spec, result):
+        if match in {spec.scenario, spec.fixture_id}:
+            for name, value in fields.items():
+                setattr(result, name, value)
+    return change
+
+
+def unscored(monkeypatch, scenario):
+    score = runner.score_response
+    monkeypatch.setattr(runner, "score_response", lambda spec, result: (
+        result.model_copy(update={"score": None}) if spec.scenario == scenario else score(spec, result)))
+
+
+FAILED = dict(status="failed", valid=False)
+SPENT = dict(valid=False, output="", finish_reason="length", error_code="reasoning_budget_exhausted",
+             reasoning="reasoning only")
+
+
+@pytest.mark.parametrize("change,code,params,sentence", [
+    (reply("limits.output_cap.v1", output_tokens=9), "output_cap_exceeded", {},
+     "Cancellation failed: the server exceeded the requested output cap."),
+    (reply("limits.stop.v1", output="blue [END] green"), "stop_ignored", {},
+     "Cancellation failed: the server did not stop at the configured stop sequence."),
+    (reply("limits.output_cap.v1", **FAILED), "requests_failed", {"phase": "output_limit"},
+     "Cancellation failed: output-limit requests failed."),
+    (reply("cancellation_probe", **FAILED), "followup_failed", {},
+     "Cancellation failed: follow-up requests failed after client cancellation."),
+    (reply("client_cancel", status="completed", valid=True), "client_disconnect_not_exercised", {},
+     "Client disconnect or follow-up inference could not be exercised."),
+    (reply("cancellation_probe", **SPENT), "reasoning_budget_exhausted", {"fixture": "followup"},
+     "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."),
+    (reply("limits.stop.v1", **SPENT), "reasoning_budget_exhausted", {"fixture": "stop"},
+     "Reasoning exhausted the stop fixture's output budget before an answer; stop enforcement is unverified."),
+    (reply("limits.stop.v1", finish_reason="length"), "stop_unverified", {},
+     "Server stop enforcement lacks a matching full-output control or stop finish reason."),
+    (reply("cancellation_probe", first_output_ms=5000.), "followup_delayed",
+     {"baseline_ms": 2., "followup_ms": 5000., "threshold_ms": 1002.},
+     "follow-up delayed after cancellation; server may still be generating cancelled requests."),
+    (reply("cancellation_baseline", first_output_ms=None), "no_baseline_compare", {},
+     "Follow-up first output could not be compared with a pre-cancellation baseline."),
+])
+def test_cancellation_mechanism_reasons(monkeypatch, client, change, code, params, sentence):
+    assert_reasons(suite(monkeypatch, client, "cancellation", change), code, sentence=sentence, **params)
+
+
+def test_cancellation_usage_missing_names_the_requests(monkeypatch, client):
+    check = suite(monkeypatch, client, "cancellation",
+                  reply("limits.output_cap.v1", completion_tokens=None, output_tokens=None))
+    named = check.reasons[0].params.get("request_ids", [])
+    assert len(named) == 1 and named[0] in check.evidence_ids
+    assert_reasons(check, "usage_missing", request_ids=named,
+                   sentence="Output token usage or a usable token bound is missing; output cap compliance is unverified.")
+
+
+def test_cancellation_without_streaming(monkeypatch, client):
+    assert_reasons(suite(monkeypatch, client, "cancellation", stream=False), "no_stream",
+                   sentence="client cancellation requires streaming")
+
+
+def test_cancellation_unscored_answers(monkeypatch, client):
+    unscored(monkeypatch, "cancellation_probe")
+    assert_reasons(suite(monkeypatch, client, "cancellation"), "missing_judgments", scored=1, attempted=3,
+                   sentence="Some completed answer fixtures could not be scored.")
+
+
+@pytest.mark.parametrize("target,options,status,params,sentence", [
+    ({"metrics_profile": "mlx-lm"}, {}, "inconclusive", {"backend_cause": "runtime_unsupported", "runtime": "mlx-lm"},
+     "Native per-request termination verification is unavailable for mlx-lm"),
+    ({}, {}, "blocked", {"backend_cause": "runtime_unconfirmed"},
+     "Requires unambiguous runtime metadata and a same-host target (shared clock)."),
+    ({"metrics_profile": "sglang", "url": "http://remote:1234"}, {}, "blocked",
+     {"backend_cause": "target_not_same_host", "runtime": "sglang"},
+     "Requires unambiguous runtime metadata and a same-host target (shared clock)."),
+    ({"metrics_profile": "sglang"}, {}, "inconclusive", {"backend_cause": "trace_not_configured"},
+     "Runtime evidence is required; client close alone is insufficient."),
+    ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, "inconclusive",
+     {"backend_cause": "trace_unreadable"}, "Backend evidence is unavailable or its runtime prerequisites were not met."),
+])
+def test_backend_cancellation_unverified_causes(monkeypatch, client, target, options, status, params, sentence):
+    from giraffe.models import Target
+    service = Target(**{"name": "service", "model": "local", "url": "http://localhost:1234"} | target)
+    check = suite(monkeypatch, client, "cancellation", targets=[service], test_options={
+        "cancellation": {"backend_verification": "required"} | options})
+    assert check.status == status
+    assert check.metrics["backend_cancellation"]["summary"].startswith(sentence)
+    assert_reasons(check, "backend_unverified", sentence=sentence, **params)
+
+
+@pytest.mark.parametrize("runtime,verdicts,code,params,sentence", [
+    ("sglang", ["fail"], "server_stop_failed", {},
+     "A matching backend request outlived the cleanup deadline or generated its full output budget"),
+    ("sglang", ["inconclusive"], "backend_unverified", {"backend_cause": "termination_unconfirmed"},
+     "No sufficient per-request termination evidence was recorded."),
+    ("ollama", ["inconclusive"], "backend_unverified", {"backend_cause": "capacity_release_only"},
+     "Ollama slot reuse is capacity-release evidence"),
+])
+def test_server_stop_reasons(monkeypatch, client, runtime, verdicts, code, params, sentence):
+    import giraffe.backend_cancellation
+
+    async def passed_backend(run, target, client, fixtures):
+        run.observations[target.name]["backend_cancellation"] = {
+            "status": "pass", "summary": "Backend evidence passed.", "runtime": runtime, "attempted": 1,
+            "planned": 1, "probes": [{"server_stop": {"status": verdict}} for verdict in verdicts]}
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", passed_backend)
+    check = suite(monkeypatch, client, "cancellation",
+                  test_options={"cancellation": {"backend_verification": "required"}})
+    assert_reasons(check, code, sentence=sentence, **params)
+
+
+def test_backend_verification_interrupted_before_any_branch(monkeypatch, client):
+    """The task cancelled while exercise() awaits: the initial evidence keeps its row-B4 label."""
+    import asyncio
+    import giraffe.backend_cancellation
+    exercise = giraffe.backend_cancellation.exercise
+
+    def cancelled(url):
+        raise asyncio.CancelledError  # as if the run's monitor cancelled the task right after the evidence init
+
+    async def interrupted(run, target, client, fixtures):
+        monkeypatch.setattr(giraffe.backend_cancellation, "urlsplit", cancelled)
+        with pytest.raises(asyncio.CancelledError):
+            await exercise(run, target, client, fixtures)
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", interrupted)
+    service = Target(name="service", model="local", url="http://localhost:1234", metrics_profile="sglang")
+    check = suite(monkeypatch, client, "cancellation", targets=[service],
+                  test_options={"cancellation": {"backend_verification": "required", "trace_file": "/tmp/x"}})
+    assert check.metrics["backend_cancellation"]["summary"] == (
+        "Runtime evidence is required; client close alone is insufficient.")
+    assert_reasons(check, "backend_unverified", backend_cause="trace_not_configured",
+                   sentence="Runtime evidence is required; client close alone is insufficient.")
+
+
+def test_backend_failure(monkeypatch, client):
+    import giraffe.backend_cancellation
+
+    async def failed_backend(run, target, client, fixtures):
+        run.observations[target.name]["backend_cancellation"] = {
+            "status": "fail", "summary": "A follow-up failed.", "attempted": 1, "planned": 1, "probes": []}
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", failed_backend)
+    check = suite(monkeypatch, client, "cancellation",
+                  test_options={"cancellation": {"backend_verification": "required"}})
+    assert_reasons(check, "backend_failed", sentence="Backend cancellation or follow-up inference failed.")
+
+
+# --- recovery -----------------------------------------------------------------------------------
+
+def test_recovery_fact_reasons(monkeypatch, client):
+    assert_reasons(suite(monkeypatch, client, "recovery", reply("recovery_baseline", **FAILED)), "requests_failed",
+                   phase="baseline",
+                   sentence="Recovery after load failed: light-load baseline requests failed before sustained traffic.")
+    assert_reasons(suite(monkeypatch, client, "recovery", reply("recovery", **FAILED)), "requests_failed",
+                   phase="recovery", sentence="Recovery after load failed: recovery requests after sustained traffic failed.")
+    check = suite(monkeypatch, client, "recovery", limits=Limits(latency_ms=.001, min_samples=2))
+    assert_reasons(check, "timing_limit_exceeded", phase="recovery",
+                   sentence="Recovery after load failed: recovery requests after sustained traffic exceeded a timing limit.")
+
+
+def test_recovery_sustained_errors(monkeypatch, client):
+    check = suite(monkeypatch, client, "recovery", reply("sustained", **FAILED))
+    assert_reasons(check, "error_rate_exceeded", phase="sustained",
+                   sentence="sustained traffic had more request errors than allowed")
+
+
+def test_recovery_unverified_reasons(monkeypatch, client):
+    check = suite(monkeypatch, client, "recovery", reply("sustained", **SPENT))
+    assert_reasons(check, "reasoning_budget_exhausted", count=8, phase="recovery",
+                   sentence="Reasoning exhausted the output budget before an answer; recovery is unverified.")
+    check = suite(monkeypatch, client, "recovery", reply("sustained", status="cancelled", valid=False))
+    assert_reasons(check, "cancelled", cancelled=8, phase="recovery",
+                   sentence="Sustained or recovery requests were cancelled by the run deadline or a stop")
+    check = suite(monkeypatch, client, "recovery", reply("recovery", first_output_ms=None),
+                  limits=Limits(first_output_ms=1000, min_samples=2))
+    assert_reasons(check, "missing_timing", missing_metrics=["first_output_ms"], phase="recovery",
+                   sentence="Configured recovery limits cannot be checked with available timing or token measurements.")
+    check = suite(monkeypatch, client, "recovery", reply("recovery", first_output_ms=None),
+                  limits=Limits(recovery_max_ratio=2, min_samples=2))
+    assert_reasons(check, "recovery_ratio_evidence_missing",
+                   sentence="Recovery ratio requires matching latency and first-output baseline evidence.")
+    check = suite(monkeypatch, client, "recovery", limits=Limits(min_samples=50))
+    assert_reasons(check, "sustained_not_fully_observed", sustained_completed=8, min_samples=50,
+                   recovery_completed=2, baseline_completed=2,
+                   sentence="Sustained duration or light-load recovery was not fully observed.")
+
+
+def test_recovery_unscored_answers(monkeypatch, client):
+    unscored(monkeypatch, "sustained")
+    assert_reasons(suite(monkeypatch, client, "recovery"), "missing_judgments", scored=4, unscored=8,
+                   sentence="Some baseline, sustained or recovery answers lack a local correctness score.")
+
+
+def test_recovery_client_delay(monkeypatch, client):
+    monkeypatch.setattr(runner, "run_quality", lambda *args: {"status": "client_delayed", "affected_metrics": {}})
+    check = suite(monkeypatch, client, "recovery", limits=Limits(latency_ms=1000, min_samples=2))
+    assert_reasons(check, "client_delayed", phase="recovery",
+                   sentence="Client scheduling delay prevents attributing sustained and recovery timing to the endpoint.")
+
+
+# --- Wrong answers after cancellation or under load (enum-verdict decision 3) -------------------
+
+def wrong(match):
+    return reply(match, output="Wrong answer")
+
+
+def test_wrong_answers_name_their_cause(monkeypatch, client):
+    check = suite(monkeypatch, client, "recovery", wrong("sustained.copy.v3"))
+    assert_reasons(check, "correctness_below_limit", answer_kind="model", phase="recovery",
+                   sentence="Recovery worked; the model answered sustained.copy.v3 wrong")
+    check = suite(monkeypatch, client, "recovery", wrong("sustained"))
+    assert_reasons(check, "correctness_below_limit", answer_kind="uncontrolled", phase="recovery",
+                   sentence="so the cause (model or sustained traffic) is unknown")
+    check = suite(monkeypatch, client, "cancellation", wrong("cancellation_probe"))
+    assert_reasons(check, "correctness_below_limit", answer_kind="mixed", phase="after_cancellation",
+                   sentence="Cancellation checks passed; answers went wrong with cancellation")
+
+
+def test_failed_mechanism_leads_wrong_answers(monkeypatch, client):
+    def change(spec, result):
+        wrong("short.copy.v2")(spec, result)
+        reply("limits.output_cap.v1", **FAILED)(spec, result)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert_reasons(check, "requests_failed", phase="output_limit",
+                   sentence="Cancellation failed: output-limit requests failed; answers were also wrong")
+    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="after_cancellation")
+
+
+def test_unverified_mechanism_follows_wrong_answers(monkeypatch, client):
+    def change(spec, result):
+        wrong("cancellation_probe")(spec, result)
+        reply("cancellation_baseline", first_output_ms=None)(spec, result)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert_reasons(check, "correctness_below_limit", answer_kind="mechanism", phase="after_cancellation",
+                   sentence="Cancellation inconclusive: follow-up first output could not be compared")
+    assert check.reasons[1:] == [rc.reason("no_baseline_compare")]
+
+
+def test_wrong_answers_after_a_passed_mechanism_name_other_faults_first(monkeypatch, client):
+    seen = []
+
+    def change(spec, result):
+        if spec.scenario == "sustained":
+            seen.append(spec)
+            if len(seen) == 1:
+                result.status, result.valid = "failed", False
+            else:
+                result.output = "Wrong answer"
+    check = suite(monkeypatch, client, "recovery", change, limits=Limits(max_error_rate=.5, min_samples=2))
+    assert_reasons(check, "requests_failed", phase="answers",
+                   sentence="Request or protocol failures were observed; answers were also wrong")
+    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="recovery")
+    client.bad_sustained = True
+    check = suite(monkeypatch, client, "recovery", wrong("sustained.copy.v3"), limits=Limits(latency_ms=100, min_samples=2))
+    assert_reasons(check, "timing_limit_exceeded", phase="recovery",
+                   sentence="Configured timing limits were exceeded; answers were also wrong")
+
+
+# --- gpu ----------------------------------------------------------------------------------------
+
+def gpu(snapshots, *, window=None, gpu_count=None, **settings):
+    """The runner's GPU check over these DCGM scrapes (tests.test_gpu_reliability.snapshot)."""
+    import asyncio
+    from giraffe.models import RunConfig
+    target = Target(name="test", model="model", url="http://localhost:1234",
+                    deployment={"hardware": {"gpu_count": gpu_count}} if gpu_count else {})
+    configured = RunConfig(targets=[target], checks=["gpu"], gpu_min_observation_seconds=0, **settings)
+    run = runner._Run(configured, None, asyncio.Event())
+    run.observations[target.name]["metrics"] = [runner._gpu_snapshot(snap) for snap in snapshots]
+    if window is not None:
+        run.observations[target.name]["gpu_observation_window"] = window
+    return next(check for check in runner._checks(run, target) if check.id == "gpu")
+
+
+def fresh(devices=None, elapsed=0, age=0):
+    import time
+    from tests.test_gpu_reliability import snapshot
+    return snapshot(devices, timestamp=(time.time() - age) * 1000, elapsed=elapsed)
+
+
+HEALTHY = [100, 30, 45, 0, 0]
+
+
+def test_gpu_failures():
+    check = gpu([fresh({"0": HEALTHY, "1": HEALTHY}), fresh({"0": HEALTHY, "1": HEALTHY}, 1), fresh({"0": HEALTHY}, 2)])
+    assert_reasons(check, "gpu_device_disappeared", sentence="GPU device disappeared during the run")
+    check = gpu([fresh(), fresh({"0": [100, 30, 45, 0, 79]}, 1)])
+    assert_reasons(check, "gpu_device_errors", alerts=["device_errors"],
+                   sentence="GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation")
+    hot = {"0": [100, 30, 95, 0, 0]}
+    check = gpu([fresh(hot), fresh(hot, 1), fresh({"0": [100, 30, 95, 0, 79]}, 2)],
+                limits={"gpu_max_temperature_c": 90})
+    assert_reasons(check, "gpu_device_errors", alerts=["device_errors", "temperature"],
+                   sentence="GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation")
+
+
+def test_gpu_unverified_coverage():
+    from tests.test_gpu_reliability import combined_snapshot, snapshot
+    xid = {"0": [100, 30, 45, 0, 31]}
+    assert_reasons(gpu([fresh(xid, age=600), fresh(xid, 1)]), "gpu_xid_history_unknown",
+                   sentence="Initial XID history is unknown; cannot distinguish a historical XID from a new error")
+    snap, _ = combined_snapshot(engines=1, devices=1, limit=1)
+    assert_reasons(gpu([snap]), "gpu_telemetry_truncated",
+                   sentence="GPU telemetry was truncated; retained devices cannot establish complete coverage")
+    assert_reasons(gpu([fresh()], gpu_count=2), "gpu_coverage_short", observed=1, declared=2,
+                   sentence="GPU telemetry covers 1 devices, fewer than the declared 2")
+    assert_reasons(gpu([fresh(age=600)]), "gpu_samples_stale",
+                   sentence="GPU device samples are stale or missing in the first or last successful scrape")
+    assert_reasons(gpu([snapshot(), snapshot(elapsed=1)]), "gpu_coverage_unverified",
+                   sentence="GPU observations lack per-device coverage or freshness evidence")
+
+
+def test_gpu_observation_window_incomplete():
+    check = gpu([fresh()], window={"complete": False, "end_scrape_fresh": False, "elapsed_seconds": 2})
+    assert_reasons(check, "gpu_observation_window_incomplete", end_scrape_fresh=False, window_seconds=2.,
+                   sentence="GPU end scrape did not return fresh device samples; the observation window is incomplete.")
+    check = gpu([fresh()], window={"complete": False, "end_scrape_fresh": True, "elapsed_seconds": 4.5})
+    assert_reasons(check, "gpu_observation_window_incomplete", window_seconds=4.5,
+                   sentence="GPU observation window shorter than exporter refresh.")
+    assert check.reasons[0].params == {"window_seconds": 4.5}

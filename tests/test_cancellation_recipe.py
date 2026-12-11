@@ -117,6 +117,7 @@ async def test_backend_stage_sends_at_most_its_recipe_count(tmp_path):
 
     class Run:
         observations = {"local": {}}
+        backend_cancellation_reasons = {}
         calls = []
         deadline = float("inf")
 

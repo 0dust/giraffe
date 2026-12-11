@@ -24,7 +24,7 @@ def snapshot(devices=None, *, timestamp=None, elapsed=0):
 
 
 def test_gpu_frozen_untimestamped_values_have_unknown_freshness():
-    metrics, status, summary = telemetry.assess_gpu([snapshot(), snapshot(elapsed=1)], 60)
+    metrics, status, summary, _reasons = telemetry.assess_gpu([snapshot(), snapshot(elapsed=1)], 60)
     assert status == "inconclusive"
     assert metrics["devices"][0]["freshness"] == "unknown"
     assert len(metrics["devices"][0]["unknown_freshness_families"]) == 5
@@ -32,14 +32,14 @@ def test_gpu_frozen_untimestamped_values_have_unknown_freshness():
 
 
 def test_gpu_fresh_timestamps_establish_freshness_without_value_changes():
-    metrics, status, summary = telemetry.assess_gpu([snapshot(timestamp=time.time() * 1000)], 60)
+    metrics, status, summary, _reasons = telemetry.assess_gpu([snapshot(timestamp=time.time() * 1000)], 60)
     assert status == "pass"
     assert metrics["devices"][0]["freshness"] == "source timestamps"
     assert "not device health certification" in summary
 
 
 def test_gpu_value_changes_across_scrapes_establish_device_freshness():
-    metrics, status, _ = telemetry.assess_gpu(
+    metrics, status, _, _reasons = telemetry.assess_gpu(
         [snapshot(), snapshot({"0": [101, 30, 45, 0, 0]}, elapsed=1)], 60)
     assert status == "pass"
     assert metrics["devices"][0]["freshness"] == "values changed across scrapes"
@@ -55,7 +55,7 @@ def test_gpu_new_label_series_is_not_a_value_change():
 
 def test_gpu_each_device_requires_all_families():
     snap = snapshot({"0": [100, 30, 45, 0, 0], "1": [100]}, timestamp=time.time() * 1000)
-    metrics, status, _ = telemetry.assess_gpu([snap], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([snap], 60)
     assert status == "inconclusive"
     assert not metrics["devices"][0]["missing_families"]
     assert metrics["devices"][1]["missing_families"] == [
@@ -65,7 +65,7 @@ def test_gpu_each_device_requires_all_families():
 def test_gpu_one_changing_device_cannot_establish_another_devices_freshness():
     first = snapshot({"0": [100, 30, 45, 0, 0], "1": [100, 30, 45, 0, 0]})
     second = snapshot({"0": [101, 30, 45, 0, 0], "1": [100, 30, 45, 0, 0]}, elapsed=1)
-    metrics, status, _ = telemetry.assess_gpu([first, second], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([first, second], 60)
     assert status == "inconclusive"
     assert metrics["devices"][1]["freshness"] == "unknown"
 
@@ -74,7 +74,7 @@ def test_gpu_one_changing_device_cannot_establish_another_devices_freshness():
 def test_gpu_frozen_adverse_values_fail(xid, throttle):
     snap = snapshot({"0": [80000, 0, 99, throttle, xid]})
     before = snapshot({"0": [80000, 0, 99, throttle, 0]})
-    metrics, status, summary = telemetry.assess_gpu([before, snap], 60)
+    metrics, status, summary, _reasons = telemetry.assess_gpu([before, snap], 60)
     assert status == "fail"
     assert metrics["alerts"][0]["value"] == (xid or throttle)
     assert "not device health certification" in summary
@@ -87,7 +87,7 @@ def test_gpu_idle_clock_reason_is_not_thermal_or_power_throttling():
 
 def test_gpu_stale_timestamps_cannot_be_revived_by_value_changes():
     timestamp = (time.time() - 300) * 1000
-    metrics, status, _ = telemetry.assess_gpu(
+    metrics, status, _, _reasons = telemetry.assess_gpu(
         [snapshot(timestamp=timestamp),
          snapshot({"0": [101, 30, 45, 0, 0]}, timestamp=timestamp, elapsed=1)], 60)
     assert status == "inconclusive"
@@ -110,14 +110,14 @@ def test_gpu_unidentified_device_does_not_claim_per_device_coverage():
 @pytest.mark.parametrize("reason", [1, 2, 4, 16, 1 | 2 | 4 | 16])
 def test_gpu_benign_clock_reasons_are_informational(reason):
     snap = snapshot({"0": [100, 30, 45, reason, 0]}, timestamp=time.time()*1000)
-    metrics, status, _ = telemetry.assess_gpu([snap, snap], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([snap, snap], 60)
     assert status == "pass" and not metrics["alerts"]
     assert metrics["informational_clock_events"]
 
 
 def test_gpu_constant_preexisting_xid_is_historical():
     snap = snapshot({"0": [100, 30, 45, 0, 79]}, timestamp=time.time()*1000)
-    metrics, status, _ = telemetry.assess_gpu([snap, snap], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([snap, snap], 60)
     assert status == "pass" and not metrics["alerts"]
     assert metrics["warnings"][0]["historical_xid"] == 79
 

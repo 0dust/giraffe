@@ -5,7 +5,7 @@ import socket
 
 import pytest
 
-from giraffe import runner
+from giraffe import reason_codes as rc, runner
 from giraffe.models import CheckResult, Limits, RequestRecord, RunReport
 from giraffe.reporting import write_report
 from tests.test_runner import client as client, config
@@ -77,9 +77,11 @@ async def test_target_setup_error_does_not_replace_existing_failure_or_specific_
         run.observations[target.name]["client_error"] = "Client setup failed (OSError)"
     def checks(run, target):
         return [CheckResult(id="serving", title="Serving", target=target.name,
-                            status="fail", summary="Observed invalid responses"),
+                            status="fail", summary="Observed invalid responses",
+                            reasons=[rc.reason("error_rate_exceeded")]),
                 CheckResult(id="first_output", title="First output", target=target.name,
-                            status="blocked", summary="Specific check setup unavailable")]
+                            status="blocked", summary="Specific check setup unavailable",
+                            reasons=[rc.reason("internal_error")])]
     monkeypatch.setattr(runner, "_target", target)
     monkeypatch.setattr(runner, "_checks", checks)
     report = await runner.run_suite(config(checks=["serving", "first_output"]))
@@ -170,8 +172,10 @@ def test_override_without_a_recorded_reason_warns_and_keeps_the_verdict(monkeypa
     [check], [expected] = report.checks, labelled.checks
     assert (check.status, check.summary, report.overall) == (expected.status, expected.summary, labelled.overall)
     assert check.reasons == []
+    # serving is labelled, so G1 also reports the reason-less inconclusive check.
     assert [record.message for record in caplog.records if record.name == "giraffe.reason_codes"] == [
-        "Overlay reason missing; reasons left unchanged"]
+        "Overlay reason missing; reasons left unchanged",
+        "Invalid verdict reasons: service/serving (inconclusive): a non-pass check has no reason"]
 
 
 def test_memory_interrupted_check_leads_with_the_user_stop_its_sentence_states(monkeypatch):
