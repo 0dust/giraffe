@@ -547,7 +547,8 @@ prefill:
   max_tokens: 8               # output cap per request
 ```
 
-For each length Giraffe sizes the prompt with the selected tokenizer, sends
+For each length Giraffe sizes the prompt with the selected tokenizer (from its own
+preparation allowance, separate from the other checks'), sends
 `cold_repeats` prompts that differ only in their first line, then one exact repeat
 of the last, one request at a time. The default sends 12 requests. A length whose
 prompt plus output cap exceeds the known context window is not sent. A context-length
@@ -555,7 +556,9 @@ rejection stops that length and the longer ones; it is not counted as a serving 
 
 The rate is the engine's own `timings.prompt_n / (timings.prompt_ms / 1000)` from
 llama.cpp responses. Giraffe never derives it from time to first answer, which is
-reported beside it. Each response is classified once when it arrives, under the
+reported beside it. The timings count only when the target identifies llama.cpp, or,
+with no engine identified, the response's `system_fingerprint` is llama.cpp's own
+`b<build>-<commit>` build marker. Each response is classified once when it arrives, under the
 definition `prefill-v1`:
 
 | Condition | Requirement |

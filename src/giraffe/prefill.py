@@ -9,6 +9,7 @@ arrives; results, comparisons and exports read it and never classify again.
 
 from __future__ import annotations
 
+import re
 import statistics
 import uuid
 from collections import Counter
@@ -29,6 +30,8 @@ PLACEHOLDER_NONCE = "0" * 32
 INPUT_TOKEN_TOLERANCE = .1
 QUALIFYING_OUTCOMES = {"ok", "invalid", "budget_exhausted"}
 QUALIFIED_ENGINES = {"llamacpp"}
+# llama.cpp's own system_fingerprint, b<build>-<commit>: positive evidence when the target names no engine.
+LLAMACPP_BUILD = re.compile(r"^b\d+-[0-9a-f]+$")
 PREFILL_SOURCES = {
     "llamacpp.timings": {
         "engine": "llamacpp", "scope": "per_request",
@@ -113,6 +116,9 @@ def classify(record, engine: str | None) -> tuple[str | None, str | None, str | 
         return None, "no_engine_timing", None
     if engine is not None and engine not in QUALIFIED_ENGINES:
         return None, "unqualified_engine", f"Response carried a timings field; engine identified as {engine}."
+    if engine is None and not LLAMACPP_BUILD.match(evidence.build or ""):
+        return None, "unqualified_engine", ("Response carried a timings field, but neither the target "
+                                            "nor the response identified llama.cpp.")
     processed, cached = evidence.processed_tokens, evidence.cached_tokens
     duration, reported = evidence.duration_ms, evidence.reported_tokens_per_second
     if None in (processed, cached, duration, reported) or processed <= 0 or duration <= 0:
@@ -229,7 +235,8 @@ async def execute(run, target, client):
                 continue
             preparation = await prepare_messages(
                 run, target, f"prefill_preparation_{length}",
-                lambda chars: prompt_messages(chars, PLACEHOLDER_NONCE), length, tolerance=INPUT_TOKEN_TOLERANCE)
+                lambda chars: prompt_messages(chars, PLACEHOLDER_NONCE), length, tolerance=INPUT_TOKEN_TOLERANCE,
+                allowance="prefill")
             entry.update(local_input_tokens=preparation.get("input_tokens"), tokenizer=preparation.get("tokenizer"),
                          token_count_scope=preparation.get("token_count_scope"))
             if preparation["status"] != "calibrated":

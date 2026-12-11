@@ -497,7 +497,7 @@ class FakeEndpoint:
             self.prompt_tokens_total += processed
             self.prompt_seconds_total += milliseconds / 1000
         rate = processed / (milliseconds / 1000) * settings.get("rate_skew", 1)
-        return {"system_fingerprint": settings.get("build", "b9999-fake"),
+        return {"system_fingerprint": settings.get("build", "b9999-0123abc"),
                 "timings": {"cache_n": cached, "prompt_n": processed, "prompt_ms": milliseconds,
                             "prompt_per_token_ms": milliseconds / processed, "prompt_per_second": rate,
                             "predicted_n": 1, "predicted_ms": 1.0, "predicted_per_second": 1000.0}}

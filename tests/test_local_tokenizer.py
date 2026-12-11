@@ -167,6 +167,26 @@ async def test_target_preparation_budget_prevents_additional_workers(monkeypatch
     assert result["status"] == "unavailable" and "target budget" in result["reason"]
 
 
+@pytest.mark.realtime(reason="worker start timeout timer is created, then the fake start fails at once")
+@pytest.mark.parametrize(("exhausted", "open_pool"), [("prefill", None), (None, "prefill")])
+async def test_prefill_preparation_allowance_is_separate_from_the_target_budget(monkeypatch, exhausted, open_pool):
+    class Started(Exception):
+        pass
+    async def start(_):
+        raise Started
+    monkeypatch.setattr(sizing, "_start_worker", start)
+    run, target, _ = run_and_target()
+    target.tokenizer = "explicit/model"
+    pool = target.name if exhausted is None else (target.name, exhausted)
+    run._tokenizer_preparation_seconds = {pool: sizing.TARGET_PREPARATION_TIMEOUT_SECONDS}
+    result = await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=exhausted)
+    name = "target" if exhausted is None else "prefill preparation"
+    assert result["status"] == "unavailable" and f"20s {name} budget" in result["reason"]
+    # The other pool still has its full allowance and starts a worker.
+    with pytest.raises(Started):
+        await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=open_pool)
+
+
 async def test_stop_during_preparation_kills_worker_and_finishes_progress(monkeypatch):
     spawned = asyncio.Event()
     workers = []

@@ -69,11 +69,11 @@ def test_llamacpp_timings_give_a_cold_and_cache_hit_rate_per_length(monkeypatch,
         assert entry["aggregate"]["token_delta"] == sum(
             r.prefill.processed_tokens for r in report.requests if r.scenario == f"prefill_cold_{length}")
     metrics = result.metrics["prefill"]
-    assert metrics["definition"]["id"] == "prefill-v1" and metrics["builds"] == ["b9999-fake"]
+    assert metrics["definition"]["id"] == "prefill-v1" and metrics["builds"] == ["b9999-0123abc"]
     records = [r for r in report.requests if "prefill" in r.check_ids]
     assert len(records) == 8 and {r.workload["prefill_definition"] for r in records} == {"prefill-v1"}
     assert {r.requested_input_tokens for r in records} == {1024, 2048}
-    assert all(r.prefill.build == "b9999-fake" and r.prefill.cached_tokens is not None for r in records)
+    assert all(r.prefill.build == "b9999-0123abc" and r.prefill.cached_tokens is not None for r in records)
     repeat = next(r for r in records if r.scenario == "prefill_cache_hit_1024")
     assert repeat.workload["planned_cache"] == "repeat" and repeat.workload["prefill_condition"] == "cache_hit"
     assert condition_for("prefill_cold_8192")["label"] == "Cold · 8,192 tokens"
@@ -174,6 +174,8 @@ def record(planned="unique", *, processed=1000, cached=0, duration=50., reported
 ])
 def test_prefill_v1_classification(value, expected):
     assert classify(value, "llamacpp")[:2] == expected
+    if value.prefill is not None:
+        value = value.model_copy(update={"prefill": value.prefill.model_copy(update={"build": "b1-17701e48d"})})
     assert classify(value, None)[:2] == expected
 
 
@@ -185,6 +187,25 @@ def test_every_exclusion_has_reason_text():
 
 def test_classification_rejects_other_engines():
     assert classify(record(), "vllm")[:2] == (None, "unqualified_engine")
+
+
+@pytest.mark.parametrize(("build", "expected"), [
+    ("b1-17701e48d", ("cold", None)), (None, (None, "unqualified_engine")),
+    ("fp_ollama", (None, "unqualified_engine")), ("b9999-fake", (None, "unqualified_engine")),
+])
+def test_unidentified_engine_needs_a_llamacpp_build_marker(build, expected):
+    value = record().model_copy(update={"prefill": record().prefill.model_copy(update={"build": build})})
+    assert classify(value, None)[:2] == expected
+    if expected[1]:
+        assert classify(value, None)[2] == ("Response carried a timings field, but neither the target "
+                                            "nor the response identified llama.cpp.")
+
+
+def test_conflicting_engine_declarations_need_a_llamacpp_build_marker(monkeypatch):
+    target = {"metrics_profile": "ollama", "deployment": {"runtime": {"engine": "llamacpp"}}}
+    report, = runs(monkeypatch, plan(timings={**LLAMACPP, "build": "fp_other"}, target=target))
+    assert check(report, "prefill").metrics["prefill"]["engine"] is None
+    assert lengths(report)[1024]["conditions"]["cold"]["excluded"] == {"unqualified_engine": 3}
 
 
 def test_other_engines_without_timings_report_no_engine_timing():
@@ -311,6 +332,24 @@ def test_changed_classification_definition_makes_rate_rows_inconclusive(monkeypa
     assert result.baseline["status"] != "pass"
 
 
+@pytest.mark.parametrize(("processed", "expected"), [(819, "inconclusive"), (980, "pass")])
+def test_prefill_input_work_change_beyond_ten_percent_is_not_comparable(monkeypatch, processed, expected):
+    # Same configured 1,024 tokens and the same rate; the engine counted 1,054 -> 850 input tokens (19.4%, under the 20% speed threshold).
+    baseline, current = runs(monkeypatch, plan(), plan())
+    for index, record in enumerate(current.requests):
+        if record.workload.get("prefill_condition") == "cold" and record.requested_input_tokens == 1024:
+            scale = processed / record.prefill.processed_tokens
+            current.requests[index] = record.model_copy(update={
+                "input_tokens": processed + record.prefill.cached_tokens,
+                "prefill": record.prefill.model_copy(update={
+                    "processed_tokens": processed, "duration_ms": record.prefill.duration_ms * scale})})
+    target = compare_baseline(current, baseline).baseline["targets"][0]
+    rate = next(row for row in target["comparisons"]
+                if row["metric"] == "prefill_tokens_per_second" and row["scenario"] == "prefill_cold_1024")
+    assert rate["status"] == expected
+    assert ("input_work_changed" in {w["code"] for w in rate.get("warnings", [])}) == (expected == "inconclusive")
+
+
 def terminal_lines(report):
     summary = build_run_summary(report)
     section = next(section for section in summary.sections if section.kind == "prefill")
@@ -329,7 +368,7 @@ def test_terminal_rows_match_the_stored_measurements(monkeypatch):
     assert (1, "Engine rate on the repeat: 20,000 tok/s; prompt time 0.1 ms.") in lines
     assert text[3] == ("Server-wide · 1,024 tokens: 20,000 tok/s · llama.cpp /metrics · server-wide; "
                        "includes other traffic; never compared")
-    assert text[-1] == "Definition prefill-v1 · engine not identified · version not reported · build b9999-fake"
+    assert text[-1] == "Definition prefill-v1 · engine not identified · version not reported · build b9999-0123abc"
     _, lines = terminal_lines(missing)
     assert lines[0] == (0, "Cold · 1,024 tokens: Unavailable · no engine timing in 3 of 3")
     assert lines[-1] == (0, "Definition prefill-v1 · engine not identified · version not reported")
