@@ -502,3 +502,35 @@ def test_strict_offer_guard_before_task_creation_releases_slot(monkeypatch):
         assert harness.starts == []
 
     run_virtual(monkeypatch, scenario())
+
+
+def test_strict_traffic_still_reports_unretrieved_dispatch_exception(monkeypatch):
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
+
+    async def scenario():
+        monkeypatch.setattr("tests.test_traffic.time", seam_time())
+        harness = Harness()
+        create_task = asyncio.create_task
+        error = AssertionError("drop callback failed")
+        reported = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: reported.append(context))
+
+        def delayed_task(coroutine):
+            task = create_task(coroutine)
+            asyncio.get_running_loop().now += .02
+            return task
+
+        def broken_drop():
+            raise error
+
+        monkeypatch.setattr(asyncio, "create_task", delayed_task)
+        try:
+            await harness.run(profile(scheduler_lag_tolerance_ms=10),
+                              schedule_override=[(0, "short")], on_drop=broken_drop)
+        finally:
+            loop.set_exception_handler(None)
+        assert [context["exception"] for context in reported] == [error]
+        assert reported[0]["message"] == "Task exception was never retrieved"
+
+    run_virtual(monkeypatch, scenario())

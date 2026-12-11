@@ -391,9 +391,13 @@ async def run_stage(
         release()
         tasks.discard(task)
         # Leave production exceptions unretrieved so asyncio still reports them.
-        if (states.STRICT_TRANSITIONS and not task.cancelled()
-                and isinstance(error := task.exception(), states.OfferTransitionError)):
-            strict_errors.append(error)
+        if states.STRICT_TRANSITIONS and not task.cancelled() and (error := task.exception()) is not None:
+            if isinstance(error, states.OfferTransitionError):
+                strict_errors.append(error)
+            else:
+                # exception() marked it retrieved; restore asyncio's report.
+                task.get_loop().call_exception_handler(
+                    {"message": "Task exception was never retrieved", "exception": error, "future": task})
 
     try:
         if not overflow:

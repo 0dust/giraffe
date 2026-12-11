@@ -546,3 +546,37 @@ async def _strict_offer_transition_error_scenario(monkeypatch):
         await execute(run, target, client, fixtures)
     assert run.slots.qsize() == run.slots.maxsize
     assert run.scale_down_control.status()['phase'] == 'finished'
+
+
+def test_strict_offer_transition_error_escapes_run_suite(monkeypatch, tmp_path):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _strict_offer_transition_error_escapes_run_suite_scenario(monkeypatch, tmp_path))
+
+
+async def _strict_offer_transition_error_escapes_run_suite_scenario(monkeypatch, tmp_path):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
+    import json
+    from giraffe import runner, states, telemetry
+    monkeypatch.setitem(states.OFFER_TRANSITIONS, 'dispatching',
+                        frozenset(states.OFFER_TRANSITIONS['dispatching']) - {'started'})
+    run, target, _, fixtures, _ = make_run()
+    path = tmp_path / 'fixtures.json'
+    path.write_text(json.dumps([spec.model_dump(by_alias=True) | {'check_ids': ['scale_down']}
+                               for spec in fixtures['custom']]))
+    cfg = run.config.model_copy(update={'custom_fixtures': str(path)})
+    class Client(ObservedClient):
+        def __init__(self, target, config, **kwargs):
+            super().__init__(target, long_seconds=.025)
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_):
+            pass
+    async def no_metrics(*args, **kwargs):
+        return {'status': 'unavailable', 'samples': [], 'unavailable': []}
+    monkeypatch.setattr(runner, 'LLMClient', Client)
+    monkeypatch.setattr(runner, '_metrics', no_metrics)
+    monkeypatch.setattr(telemetry, 'scrape', no_metrics)
+    controls = []
+    with pytest.raises(states.OfferTransitionError):
+        await runner.run_suite(cfg, on_scale_down_control=controls.append)
+    assert len(controls) == 1 and controls[0].phase == 'finished'
