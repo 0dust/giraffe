@@ -22,7 +22,7 @@ from urllib.parse import SplitResult
 
 from pydantic import ValidationError
 
-from . import states
+from . import reason_codes as rc, states
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
@@ -2784,9 +2784,20 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             _comparison_reason(target_reasons, target_details, "Automatic scale-down comparison is unsupported: separate external removals are not interchangeable traffic measurements.",
                                "scale_down_unsupported")
         verdict_reasons = access_reasons if access_only and current_access else target_reasons
+        verdict_details = _comparison_reason_details(verdict_reasons, target_details, user_details)
+        reason_codes = list(dict.fromkeys(detail["code"] for detail in verdict_details))
+        # The three "Nothing comparable" branches below; the lists are empty where their sentence names none.
+        nothing_comparable = (rc.reason("baseline_nothing_comparable", reason_codes=reason_codes,
+                                        missing_checks=missing_checks, load_reason_code="no_accepted_baseline")
+                              if (load_tests or {}).get("reason_code") == "no_accepted_baseline" else
+                              rc.reason("baseline_nothing_comparable", reason_codes=reason_codes,
+                                        missing_checks=missing_checks))
         if failures or load_failures:
             status = "fail"
             summary = f"{len(failures)} material metric regression(s) against {baseline.run_id}."
+            baseline_reasons = [rc.reason("baseline_regression", metric_regressions=len(failures),
+                                 load_regressions=len(load_failures), baseline_run_id=baseline.run_id,
+                                 uncompared_reason_codes=reason_codes)]
             if load_failures:
                 summary += f" {len(load_failures)} previously acceptable tested load(s) now fail."
             if verdict_reasons:
@@ -2795,12 +2806,19 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             status = "inconclusive"
             prefix = ("Nothing comparable between the runs. " if not assessed and not point_count
                       else "Baseline comparison is inconclusive: ")
+            baseline_reasons = ([nothing_comparable]
+                       if not assessed and not point_count else
+                       [rc.reason("baseline_partially_comparable", reason_codes=reason_codes,
+                                  missing_checks=missing_checks)])
             summary = prefix + " ".join(verdict_reasons)
             if missing_checks:
                 summary += " No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
         elif missing_checks:
             status = "inconclusive"
             prefix = "Nothing comparable between the runs. " if not assessed and not point_count else ""
+            baseline_reasons = ([nothing_comparable]
+                       if not assessed and not point_count else
+                       [rc.reason("baseline_check_not_covered", missing_checks=missing_checks)])
             summary = prefix + "No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
         elif (load_tests is not None and load_tests["status"] == "inconclusive"
               and load_tests.get("reason_code") != "no_accepted_baseline"):
@@ -2808,11 +2826,18 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             # preservation of a different, previously accepted load level.
             status = "inconclusive"
             summary = load_tests["reason"]
+            acceptance_counts = load_tests.get("summary_counts", {})
+            baseline_reasons = [rc.reason("baseline_load_acceptance_unverified",
+                                 not_established_in_current=acceptance_counts.get(states.LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_CURRENT, 0),
+                                 not_tested_in_current=acceptance_counts.get(states.LOAD_ACCEPTANCE_NOT_TESTED_IN_CURRENT, 0),
+                                 work_changed=acceptance_counts.get(states.LOAD_ACCEPTANCE_WORK_CHANGED, 0))]
         elif not assessed and not point_count:
             status = "inconclusive"
             summary = "Nothing comparable between the runs."
+            baseline_reasons = [nothing_comparable]
         else:
             status = "pass"
+            baseline_reasons = []
             measurements = ([f"{len(assessed)} comparable metric(s)"] if assessed else [])
             if point_count:
                 measurements.append(f"{point_count} comparable acceptance point(s)")
@@ -2831,7 +2856,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         entry = {"target": name, "status": status, "summary": summary, "reasons": verdict_reasons,
                  "load_exclusions": load_exclusions,
                  "observed_outputs": observed_outputs,
-                 "reason_details": _comparison_reason_details(verdict_reasons, target_details, user_details),
+                 "reason_details": verdict_details,
                  "client_delayed_runs": saturated_runs,
                  "generator_saturated_runs": saturated_runs,
                  "identity_changes": identity_changes, "configuration_diff": configuration_diff,
@@ -2854,7 +2879,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                      "baseline_run_id": baseline.run_id},
             evidence_ids=list(dict.fromkeys(rid for row in failures + load_failures
                                             for rid in row["evidence_ids"])),
+            reasons=baseline_reasons,
         ))
+        rc.check_reasons(result.checks[-1])
     baseline_checks = [check for check in result.checks if check.id == "baseline"]
     comparison["status"] = overall_status(baseline_checks)
     comparison["comparability"] = states.worst_baseline_comparability([
@@ -3105,8 +3132,7 @@ def _without_answer_excerpts(text: str) -> str:
 def connection_summary(records: list[RequestRecord], url: str) -> str | None:
     # Connectivity diagnosis uses observed transport failures, not the server-error denominator.
     attempted = [r for r in records if r.status != "cancelled"]
-    classes = ("ConnectError", "ConnectTimeout", "SSLError", "ConnectionError",
-               "ConnectionRefusedError", "ProxyError", "UnsupportedProtocol")
+    classes = rc.CONNECTION_ERROR_CLASSES
     errors = []
     for record in attempted:
         error = next((name for name in classes if name in (record.exception_class or "")), None)
@@ -3116,6 +3142,14 @@ def connection_summary(records: list[RequestRecord], url: str) -> str | None:
     if not errors:
         return None
     return f"Could not connect to {url} ({', '.join(dict.fromkeys(errors))}); no checks could run"
+
+
+def connection_error_classes(records: list[RequestRecord]) -> list[str]:
+    """The transport classes a ``connection_summary`` sentence names, in its order."""
+    return list(dict.fromkeys(name for record in records if record.status != "cancelled"
+                              for name in [next((name for name in rc.CONNECTION_ERROR_CLASSES
+                                                 if name in (record.exception_class or "")), None)]
+                              if name is not None))
 
 
 def _multi_user_scenario_export(window: dict[str, Any]) -> dict[str, Any]:
@@ -3819,7 +3853,9 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
                "checks": [{"id": check.id, "target": check.target, "title": check.title[:MAX_FAILURE_SUMMARY_TITLE_CHARS],
                            "status": check.status, "summary": (
                                text if len(text := _without_answer_excerpts(check.summary)) <= MAX_FAILURE_SUMMARY_CHARS
-                               else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]")}
+                               else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]"),
+                           **({"reasons": [item.model_dump(mode="json") for item in check.reasons]}
+                              if check.reasons else {})}
                           for check in report.checks]}
     try:
         _atomic_write(directory / "summary.json", json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
