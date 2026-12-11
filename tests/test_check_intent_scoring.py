@@ -320,16 +320,16 @@ def test_x2_healthy_near_limit_recall_passes():
 
 @pytest.mark.parametrize("check_id", ["prefix", "sessions"])
 @pytest.mark.parametrize("real_failure", [False, True])
-@pytest.mark.parametrize("status,error", [("failed", "response contained no useful answer output"),
-    ("completed", "reasoning exhausted the output budget before an answer")])
-def test_r1_both_reasoning_budget_record_contracts(check_id, real_failure, status, error):
+@pytest.mark.parametrize("status,error,error_code", [("failed", "response contained no useful answer output", "no_answer_output"),
+    ("completed", "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted")])
+def test_r1_both_reasoning_budget_record_contracts(check_id, real_failure, status, error, error_code):
     from giraffe.fixtures import reasoning_budget
     settings = tool_config(checks=[check_id], prefix={"repeats": 3}, limits={"min_samples": 2})
     run = runner._Run(settings, None, None)
     spec = answer_spec().model_copy(update={"check_ids": [check_id]})
     for kind in ("shared", "independent"):
         for index in range(3):
-            item = record(spec, status=status, valid=False, error=error, finish_reason="length",
+            item = record(spec, status=status, valid=False, error=error, error_code=error_code, finish_reason="length",
                 reasoning="thinking",
                 input_tokens=2100, cached_prompt_tokens=2048 if kind == "shared" else 0,
                 scenario=f"prefix_{kind}", input_chars=8400, workload={"shared_prefix_chars": 8192})

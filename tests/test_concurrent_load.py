@@ -167,7 +167,7 @@ class Client:
         if self.reasoning:
             record.output, record.reasoning, record.reasoning_tokens = "", "thinking", spec.max_tokens
             record.finish_reason, record.valid = "length", False
-            record.error = "reasoning exhausted the output budget before an answer"
+            record.error, record.error_code = "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"
         self.finished.append(time.monotonic())
         return record
 
