@@ -118,8 +118,9 @@ def test_404_and_429_rows():
 
 
 @pytest.mark.parametrize("reason", ["run_duration_limit", "error_threshold", "endpoint_unresponsive", "user_stop"])
-def test_run_imposed_timeout_gets_no_loading_or_timeout_advice(reason):
-    stopped = record(status="timeout", termination_reason=reason, elapsed=300_000.0)
+@pytest.mark.parametrize("http", [None, 429])
+def test_run_imposed_timeout_gets_no_loading_or_timeout_advice(reason, http):
+    stopped = record(status="timeout", http=http, termination_reason=reason, elapsed=300_000.0)
     assert access_failure_cause(stopped) is None
     text = remedy([stopped])
     assert "loading" not in text and "request timeout" not in text and "credentials" not in text
@@ -156,6 +157,37 @@ def test_end_to_end_500_after_61_seconds(monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("http_status,advice", [
+    (404, "check the target URL path and the model name"),
+    (429, "verify the endpoint or gateway request quota"),
+])
+@pytest.mark.parametrize("stall_body", [True, False], ids=["timeout", "drop"])
+def test_access_preserves_rejection_when_error_body_read_fails(monkeypatch, http_status, advice, stall_body):
+    class ErrorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if not stall_body:
+                raise httpx.RemoteProtocolError("incomplete error body")
+            await asyncio.sleep(3)
+            yield b"{}"
+
+    async def scenario():
+        async def handler(request):
+            return httpx.Response(http_status, stream=ErrorBody())
+
+        mock_inference_transport(monkeypatch, handler)
+        report = await runner.run_suite(config(checks=["access"], stream=False, request_timeout_seconds=2))
+        (request,) = [request for request in report.requests if "access" in request.check_ids]
+        assert request.http_status == http_status
+        if stall_body:
+            assert (request.status, request.termination_reason) == ("timeout", "request_timeout")
+        else:
+            assert (request.status, request.exception_class) == ("failed", "RemoteProtocolError")
+        check = next(check for check in report.checks if check.id == "access")
+        assert check.summary == f"{SUMMARY} To conclude, {advice}, then rerun."
+
+    run_virtual(monkeypatch, scenario())
+
+
 @pytest.mark.parametrize("status,expected", [
     (500, "The server returned HTTP 500. Check the model server's logs: it returned an internal error."),
     (502, "The server returned HTTP 502. Check that the model server behind the gateway is running, then check "
@@ -164,6 +196,8 @@ def test_end_to_end_500_after_61_seconds(monkeypatch):
           "The model may still have been loading, so wait until it is ready, then try again."),
     (504, "The server returned HTTP 504. Check that the model server behind the gateway is running, then check "
           "its logs and the gateway's upstream timeout."),
+    (599, "The server returned HTTP 599. Check the model server's logs: it returned an internal error."),
+    (600, "The server returned HTTP 600. Check the logs for the model server and any gateway."),
     (429, "The server returned HTTP 429. Verify the endpoint or gateway request quota, then try again."),
 ])
 def test_preflight_status_messages(monkeypatch, status, expected):
@@ -174,6 +208,7 @@ def test_preflight_status_messages(monkeypatch, status, expected):
             await check_target(target, RunConfig(targets=[target]))
         assert str(error.value) == expected
         assert "model name" not in str(error.value) and not error.value.blocking
+        assert error.value.inference_requests_sent == 1
     run_virtual(monkeypatch, scenario())
 
 

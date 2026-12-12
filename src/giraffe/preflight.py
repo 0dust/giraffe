@@ -359,7 +359,8 @@ async def _check_target(target: Target, config: RunConfig, *,
                            "the OpenAI-compatible endpoint and request_options "
                            f"({option_names}).")
             elif record.http_status >= 500 or record.http_status == 429:
-                advice = FAILURE_ADVICE[access_failure_cause(record)]
+                cause = access_failure_cause(record)
+                advice = FAILURE_ADVICE.get(cause, "check the logs for the model server and any gateway")
                 message = f"The server returned HTTP {record.http_status}. {advice[:1].upper()}{advice[1:]}" + (
                     f". {LOADING_ADVICE[:1].upper()}{LOADING_ADVICE[1:]}, then try again." if may_be_loading(record)
                     else ", then try again." if record.http_status == 429 else ".")

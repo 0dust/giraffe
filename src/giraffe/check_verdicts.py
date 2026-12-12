@@ -613,22 +613,31 @@ def access_failure_cause(record) -> str | None:
     """Why the server answered an access request without a usable reply, or None when no status-specific
     advice applies (success, stops, 401/403 and transport failures keep the access wording)."""
     outcome = request_outcome(record)
-    if outcome == "timeout":
-        return "timeout" if record.termination_reason in REQUEST_TIMEOUT_REASONS else None
-    # Without a status no response started (TLS-only server on http://, proxy reset): access wording applies.
-    if outcome == "failed" and record.http_status is not None and record.exception_class in {
-            "ReadError", "RemoteProtocolError", "WriteError", "CloseError"}:
-        return "dropped"
-    if outcome in {"ok", "cancelled", "not_dispatched", "intentional_stop"} or record.http_status is None:
+    if outcome in {"ok", "cancelled", "not_dispatched", "intentional_stop"}:
+        return None
+    if outcome == "timeout" and record.termination_reason not in REQUEST_TIMEOUT_REASONS:
         return None
     status = record.http_status
+    # These rejections are actionable even if reading the error body fails.
+    if status == 404:
+        return "not_found"
+    if status == 429:
+        return "rate_limited"
+    if outcome == "timeout":
+        return "timeout"
+    # Without a status no response started (TLS-only server on http://, proxy reset): access wording applies.
+    if status is None:
+        return None
+    if outcome == "failed" and record.exception_class in {
+            "ReadError", "RemoteProtocolError", "WriteError", "CloseError"}:
+        return "dropped"
     if status in {502, 504}:
         return "gateway_error"
     if status == 503:
         return "unavailable"
     if 500 <= status < 600:
         return "server_error"
-    return {404: "not_found", 429: "rate_limited"}.get(status)
+    return None
 
 
 def may_be_loading(record) -> bool:
