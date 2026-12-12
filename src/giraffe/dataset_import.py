@@ -108,6 +108,10 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
         for number, row in enumerate(rows, 1):
             if not isinstance(row, dict):
                 error("row", "Each JSON row must be an object", number)
+            elif "must_not_contain" in row:
+                # Row import maps only a question and an expected answer; never drop an answer check silently.
+                error("must_not_contain", 'Row import does not support must_not_contain. Import a request-pack JSON '
+                      '({"version": 1, "cases": [...]}) to use must_not_contain.', number)
         if result["needs_mapping"] or result["errors"]:
             return result
         cases = []

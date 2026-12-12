@@ -116,3 +116,21 @@ def test_try_example_does_not_collect_host_telemetry():
     selected = try_example_config(draft, draft.request_pack.cases[0].fixture_id, draft.targets[0].name)
     assert selected.targets[0].host_metrics_url is None
     assert draft.targets[0].host_metrics_url == "http://host/metrics"
+
+
+@pytest.mark.parametrize("text,format", [
+    ('question,answer,must_not_contain\nHello,Bonjour,PWNED\n', "csv"),
+    (json.dumps([{"question": "Hello", "answer": "Bonjour"},
+                 {"question": "Hi", "answer": "Salut", "must_not_contain": ["PWNED"]}]), "json"),
+])
+def test_row_import_rejects_must_not_contain_instead_of_dropping_it(text, format):
+    for mapping in ({}, {"input_field": "question", "expected_field": "answer"}):
+        result = preview_dataset(text, format, **mapping)
+        assert result["request_pack"] is None
+        error, = result["errors"]
+        assert error["field"] == "must_not_contain" and error["row"] == (1 if format == "csv" else 2)
+        assert "request-pack JSON" in error["message"] and '{"version": 1, "cases": [...]}' in error["message"]
+    pack = {"version": 1, "cases": [{"fixture_id": "a", "messages": [{"role": "user", "content": "Hi"}],
+                                     "scorer": "contains", "expected": "Salut", "must_not_contain": ["PWNED"]}]}
+    imported = preview_dataset(json.dumps(pack), "json")
+    assert not imported["errors"] and imported["request_pack"]["cases"][0]["must_not_contain"] == ["PWNED"]
