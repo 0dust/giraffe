@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from copy import deepcopy
@@ -124,6 +125,11 @@ def parser() -> argparse.ArgumentParser:
     app.add_argument("--version", action="version", version=__version__)
     commands = app.add_subparsers(dest="command", required=True)
     commands.add_parser("describe", help="Print checks, defaults and the full configuration schema as JSON")
+    score = commands.add_parser("score-reply", help="Measure token score drift for a fixed reply on vLLM",
+                                description="Replay a fixed continuation on a baseline and optional candidate vLLM target.")
+    score.add_argument("--config", required=True, type=Path,
+                       help="YAML/JSON with prompt, continuation, repeats, baseline and optional candidate (- reads stdin)")
+    score.add_argument("--output-format", choices=["text", "json"], default="text")
     marker = commands.add_parser("mark-scale-down", help="Mark an external replica removal in an active run")
     marker.add_argument("run_dir", type=Path)
     marker.add_argument("--event-id", required=True)
@@ -394,10 +400,18 @@ def saved_run_configuration(path: Path, *, opened: dict[str, Path] | None = None
     return deepcopy(config)
 
 
-def load_configuration(path: Path) -> dict:
+def load_configuration(path: Path, *, preserve_json_text: bool = False) -> dict:
     if path != Path("-") and not path.exists():
         raise ValueError(f"config file not found: {path}")
-    values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_bytes())
+    raw = sys.stdin.read() if path == Path("-") else path.read_bytes()
+    if preserve_json_text:
+        # YAML folds literal U+0085 and splits JSON surrogate pairs, changing fixed text.
+        try:
+            values = json.loads(raw)
+        except json.JSONDecodeError:
+            values = yaml.safe_load(raw)
+    else:
+        values = yaml.safe_load(raw)
     if not isinstance(values, dict):
         raise ValueError("Configuration must be a YAML/JSON object")
     return values
