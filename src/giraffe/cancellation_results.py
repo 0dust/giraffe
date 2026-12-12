@@ -6,7 +6,8 @@ section can never contradict the overall verdict.
 """
 from __future__ import annotations
 
-from .backend_cancellation import PROBE_PRECEDENCE, REPLY_FINISHED, followup_failures, followup_state, reply_finished
+from .backend_cancellation import (PROBE_PRECEDENCE, REPLY_FINISHED, followup_failures, followup_sent,
+                                   followup_state, reply_finished)
 from .check_verdicts import cancellation_pass
 from .request_outcome import request_outcome
 from . import states
@@ -79,27 +80,30 @@ def output_limits(*, caps: list, bad_caps: list, unverified_caps: list, failed_l
     return result | {"status": "pass", "reason": "held", "summary": "The server honoured the output cap and the stop sequence."}
 
 
-def followup(*, probes: list, budget: set, baseline, delayed: bool, compared: bool, backend: dict) -> dict:
+def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool, compared: bool, backend: dict) -> dict:
     """Requests after cancellation completed, on time against the pre-cancellation baseline.
 
     Server-stop probes count here too: their uncancelled reference, their own generation and
     their follow-up are inference health, not server stop. A probe whose follow-up the run ended
     or never sent leaves follow-up inference after it unverified (``followup_state``).
     """
-    probe_errors = [r for r in probes if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
+    outcomes = [request_outcome(r) for r in probes if followup_sent(r)]
+    probe_errors = any(outcome in states.REQUEST_OUTCOME_ERRORS for outcome in outcomes)
+    missing = max(0, planned - len(outcomes))
     backend_failed = followup_failures(backend)
     backend_followups = [probe for probe in backend.get("probes", []) if probe.get("followup_id")]
     unfollowed = [probe for probe in backend.get("probes", []) if followup_state(probe) == "not_run"]
     spent = any(followup_state(probe) == "budget" for probe in backend.get("probes", []))
     result = {"title": "Cancellation — verify follow-up",
-              "completed": sum(request_outcome(r) == "ok" for r in probes) + sum(bool(p.get("followup_valid")) for p in backend_followups),
-              "attempted": len(probes) + len(backend_followups), "not_run": len(unfollowed)}
+              "completed": outcomes.count("ok") + sum(bool(p.get("followup_valid")) for p in backend_followups),
+              "attempted": len(outcomes) + len(backend_followups),
+              "not_run": missing + sum(not p.get("followup_id") for p in unfollowed)}
     if probe_errors or backend_failed:
         text = ("follow-up requests failed after client cancellation" if probe_errors else
                 "a server-stop probe, its reference or its follow-up request failed")
         return result | {"status": "fail", "reason": "followup_failed", "facts": [("followup_failed", text)],
                          "summary": _cap(text) + "."}
-    if not probes:
+    if not outcomes:
         return result | {"status": "inconclusive", "reason": "not_run", "summary": "No follow-up request ran after cancellation."}
     if unfollowed:
         cause = next((probe["interrupted_by"] for probe in unfollowed if probe.get("interrupted_by")), None)
@@ -110,6 +114,9 @@ def followup(*, probes: list, budget: set, baseline, delayed: bool, compared: bo
     if spent or any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
         return result | {"status": "inconclusive", "reason": "reasoning_budget",
                          "summary": "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."}
+    if missing or any(outcome != "ok" for outcome in outcomes):
+        return result | {"status": "inconclusive", "reason": "followup_not_run",
+                         "summary": "The run ended before all planned follow-ups after client cancellation completed."}
     if delayed:
         return result | {"status": "inconclusive", "reason": "followup_delayed",
                          "summary": "follow-up delayed after cancellation; server may still be generating cancelled requests."}

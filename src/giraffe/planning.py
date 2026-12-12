@@ -12,7 +12,7 @@ import heapq
 import random
 from typing import Any
 
-from giraffe.cancellation_recipe import BACKEND_STEP, any_server_probes, cancellation_recipe, server_probes
+from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe, probe_runtime, server_request_bound
 from giraffe.caps import MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
 from giraffe.fixtures import builtin_fixtures
 from giraffe.gateway_access import (configured_probe_count as configured_access_probe_count,
@@ -1332,35 +1332,31 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         count = max(config.effective_check("json")["samples"], len(fixtures["json"]))
         add("json", count, f"{count} generated structured-answer requests.")
 
+    server_counts = {}
     if "cancellation" in selected:
-        recipe = {step.scenario: step for step in cancellation_recipe(
-            config.effective_check("cancellation"), fixtures["limits"],
-            probes_server=any_server_probes(config))}
+        options = config.effective_check("cancellation")
+        recipe = {step.scenario: step for step in cancellation_recipe(options, fixtures["limits"])}
         add("limits.stop_control", recipe["stop_control"].count, "One full-output control for stop-sequence enforcement.")
-        count = sum(step.count for step in recipe.values()
-                    if step.kind == "exact" and step.scenario != "stop_control")
+        count = sum(step.count for step in recipe.values() if step.scenario != "stop_control")
         add("cancellation", count, "Output/stop controls, a pre-cancellation baseline, a client cancellation, a client deadline self-test and follow-up health requests.")
-        if BACKEND_STEP in recipe:
-            bound = recipe[BACKEND_STEP].count
-            add("backend_cancellation", bound,
-                f"Runtime and local evidence availability determine whether up to {bound} additional verification requests run.",
+        server_counts = {target.name: server_request_bound(options["samples"], probe_runtime(config, target))
+                         for target in config.targets}
+        if bound := max(server_counts.values()):
+            add(BACKEND_STEP, bound,
+                "Each probe sends a cancellation and a follow-up. Only Ollama also sends an uncancelled reference.",
                 kind="bounded", title="Backend cancellation verification")
-            # Per target, the run's own eligibility: an eligible target is sent up to the recipe's
-            # bound; an ineligible one is sent no server-stop probe, an exact zero.
-            counts = {target.name: bound if server_probes(config, target) else 0 for target in config.targets}
-            if 0 in counts.values():
-                rows[-1].update(target_request_counts=counts,
-                                target_kinds={name: "bounded" if count else "exact" for name, count in counts.items()})
+            if len(set(server_counts.values())) > 1:
+                rows[-1].update(target_request_counts=server_counts,
+                                target_kinds={name: "bounded" if count else "exact" for name, count in server_counts.items()})
     if "recovery" in selected:
         options = config.effective_check("recovery")
         later_reserves = recovery_later_reserves(config)
         minimum_recovery = 2 * options["samples"] + max(options["limits"]["min_samples"], options["concurrency"] * 2)
         # The server-stop row is an upper bound decided at run time; like main's unplanned row it does not
         # reduce warm-up eligibility, only makes the warm-up kind uncertain for targets it may reach.
-        eligible = {target: int(quota is None or quota - sum(_target_count(row, target) or 0 for row in rows
-                                                             if row["id"] != BACKEND_STEP)
-                                > later_reserves[target][0] + minimum_recovery)
-                    for target, quota in quotas.items()}
+        warmup_threshold = {target: later_reserves[target][0] + minimum_recovery + sum(
+            _target_count(row, target) or 0 for row in rows if row["id"] != BACKEND_STEP) for target in quotas}
+        eligible = {target: int(quota is None or quota > warmup_threshold[target]) for target, quota in quotas.items()}
         different_eligibility = len(set(eligible.values())) > 1
         # Per target: only earlier rows that may send it an unknown number of requests make its warm-up uncertain.
         kinds = {target: "bounded" if any(eligible.values()) and config.max_requests is not None and (different_eligibility or any(
@@ -1649,12 +1645,17 @@ def _count_state(config: RunConfig | ConfigDraft, *,
 
     exact_limit = required_cap(planned_counts) if kind == "exact" else None
     coverage_counts = planned_counts if exact_limit is not None else known_counts
-    if load_plan:
-        # Calibration has a finite attempt allowance. A suggested budget must
-        # cover that allowance as well as scheduled work.
+    if load_plan or any(server_counts.values()):
+        # A suggested budget must include finite probe and calibration allowances, even when
+        # adaptive traffic elsewhere in the run makes the full request count unknown.
         calibration = sum(row["requests_per_target"] or 0 for row in rows if row["id"] == "load_calibration")
-        coverage_counts = {target: math.ceil(planned_counts[target] if planned_counts else count + calibration)
+        coverage_counts = {target: math.ceil(planned_counts.get(target, count + calibration + server_counts.get(target, 0)))
                            for target, count in known_counts.items()}
+        if planned_counts and "recovery" in selected:
+            # Raising the quota to cover the probes may enable a previously omitted warm-up.
+            for target, bound in server_counts.items():
+                if bound and not eligible[target] and coverage_counts[target] > warmup_threshold[target]:
+                    coverage_counts[target] += 1
     required = required_cap(coverage_counts)
 
     compatibility_quotas, compatibility_attempts = {}, {}
@@ -1688,7 +1689,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         if quota is None:
             continue
         compatibility_risk = compatibility_quotas.get(target, 0) > quota
-        if known_counts[target] > quota or planned_counts.get(target, 0) > quota or compatibility_risk:
+        if known_counts[target] + server_counts.get(target, 0) > quota or planned_counts.get(target, 0) > quota or compatibility_risk:
             elapsed, cut, fixed_cut = 0, [], False
             affected_targets.append((target, quota))
             for row in rows:
@@ -1722,9 +1723,10 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 "actions": [{"label": f"Use {required:,} total requests", "field": "max_requests", "value": required},
                             *edits]})
             warnings.append(message)
-        # Only rows this target sends requests for make its budget open-ended.
+        # Server probes and the warm-up they can displace have finite allowances.
+        finite = {BACKEND_STEP, "recovery_prime"} if server_counts.get(target) else set()
         target_open = any(_target_count(row, target) != 0 and (_target_count(row, target) is None or _target_kind(row, target) != "exact")
-                          for row in rows)
+                          for row in rows if row["id"] not in finite)
         if target_open and config.max_requests < 20 * estimated_total:
             message = f"{target}: duration-based or adaptive traffic can exhaust the request budget and leave checks unfinished."
             request_warnings.append({"kind": "adaptive_risk", "fields": ["max_requests"], "msg": message})

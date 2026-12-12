@@ -5,7 +5,7 @@ from collections import Counter
 import pytest
 
 from giraffe import planning
-from giraffe.cancellation_recipe import BACKEND_STEP, RecipeStep, cancellation_recipe, server_probes
+from giraffe.cancellation_recipe import BACKEND_STEP, RecipeStep, cancellation_recipe, probe_runtime
 from giraffe.conditions import planned_conditions
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
@@ -37,7 +37,7 @@ def run_cancellation(monkeypatch, **settings):
 def recipe_for(configuration):
     return cancellation_recipe(configuration.effective_check("cancellation"),
                                builtin_fixtures(configuration)["limits"],
-                               probes_server=server_probes(configuration, configuration.targets[0]))
+                               runtime=probe_runtime(configuration, configuration.targets[0]))
 
 
 def cancellation_conditions(configuration):
@@ -78,9 +78,11 @@ def test_recipe_literal():
     assert recipe(samples=1) == steps(1, 2)
     # Server-stop probes are planned only when the run would send them: a same-host declared
     # engine with its own trace or log.
-    for engine, evidence in (("vllm-v1", {"trace_file": "traces.jsonl"}), ("ollama", {"server_log": "server.log"})):
+    for engine, evidence, bound in (("vllm-v1", {"trace_file": "traces.jsonl"}, 8),
+                                    ("sglang", {"trace_file": "traces.jsonl"}, 8),
+                                    ("ollama", {"server_log": "server.log"}, 12)):
         assert recipe(engine, samples=4, **evidence) == steps(4, 4) + (
-            RecipeStep("backend_cancellation", 12, "upper_bound"),)
+            RecipeStep("backend_cancellation", bound, "upper_bound"),)
         assert recipe(samples=4, **evidence) == steps(4, 4)  # Engine undeclared.
         assert recipe(engine, url="http://gpu-box:8000/v1", samples=4, **evidence) == steps(4, 4)  # Remote.
     assert recipe("ollama", samples=4, trace_file="traces.jsonl") == steps(4, 4)  # Ollama reads server_log.
@@ -96,6 +98,9 @@ def test_tight_budget_cuts_cancellation_at_the_same_request(monkeypatch):
         ("client_cancel", "limits.client_cancel.v1"), ("cancellation_probe", "short.code.v2")]
     check = next(check for check in report.checks if check.id == "cancellation")
     assert (check.status, check.metrics.get("reason_code")) == ("inconclusive", "unfinished")
+
+    followup = check.metrics["cancellation_results"]["followup"]
+    assert (followup["status"], followup["attempted"], followup["completed"], followup["not_run"]) == ("inconclusive", 1, 1, 1)
 
     from giraffe.concurrent_load import later_reservation
     configuration = RunConfig(targets=[Target(name="service", model="local", url="http://localhost:1234")],
@@ -114,6 +119,55 @@ def backend_config(**changes):
                     deployment={"serving": {"parallelism": 1, "exclusive": True}})
     return RunConfig(targets=[target], checks=["cancellation"],
                      test_options={"cancellation": {"samples": 2} | changes})
+
+
+def test_trace_budget_suggestion_covers_both_probes_and_followups(tmp_path, monkeypatch):
+    from giraffe import runner
+    from tests.test_sglang_cancellation import trace_client
+
+    path = tmp_path / "trace.jsonl"
+    path.touch()
+    monkeypatch.setattr(runner, "LLMClient", trace_client(path, "abort"))
+    config = RunConfig(targets=[Target(name="local", model="tiny", url="http://localhost:8000/v1", metrics_profile="sglang")],
+                       checks=["cancellation"], max_requests=11, max_duration_seconds=30,
+                       test_options={"cancellation": {"samples": 2, "trace_file": str(path), "trace_wait_seconds": .02}})
+    warning, = planning.request_plan(config)["request_warnings"]
+    assert warning["cut_checks"] == [BACKEND_STEP]
+    action = warning["actions"][0]
+    assert action["field"] == "max_requests" and action["value"] == 12
+    config.max_requests = action["value"]
+    plan = planning.request_plan(config)
+    assert not plan["request_warnings"]
+    report = run_virtual(monkeypatch, run_suite(config))
+    assert plan["planned_total"] == len(report.requests) == 12
+    assert report.overall == "pass"
+
+
+@pytest.mark.parametrize("ollama_first,required", [(True, 27), (False, 28)])
+def test_mixed_engine_budget_covers_each_target_quota(ollama_first, required):
+    ollama = backend_config().targets[0]
+    vllm = Target(name="vllm", model="tiny", url="http://localhost:8000/v1", metrics_profile="vllm-v1")
+    config = RunConfig(targets=[ollama, vllm] if ollama_first else [vllm, ollama],
+                       checks=["cancellation"], max_requests=required - 1,
+                       test_options={"cancellation": {"samples": 2, "trace_file": "t.jsonl", "server_log": "o.log"}})
+    plan = planning.request_plan(config)
+    assert plan["planned_target_counts"] == {"local": 14, "vllm": 12}
+    warning, = plan["request_warnings"]
+    assert warning["actions"][0]["value"] == required
+    assert not planning.request_plan(config.model_copy(update={"max_requests": required}))["request_warnings"]
+
+
+@pytest.mark.parametrize("samples,required", [(2, 16), (10, 49)])
+def test_budget_includes_recovery_warmup_if_the_suggestion_enables_it(samples, required):
+    vllm = Target(name="vllm", model="tiny", url="http://localhost:8000/v1", metrics_profile="vllm-v1")
+    config = RunConfig(targets=[vllm], checks=["cancellation", "recovery"], max_requests=2,
+                       test_options={"cancellation": {"samples": samples, "trace_file": "t.jsonl"},
+                                     "recovery": {"samples": 2, "sustained_seconds": 0}})
+    warning, = planning.request_plan(config)["request_warnings"]
+    assert warning["actions"][0]["value"] == required
+    corrected = planning.request_plan(config.model_copy(update={"max_requests": required}))
+    assert corrected["planned_total"] == required
+    assert not corrected["request_warnings"]
 
 
 async def test_backend_stage_sends_at_most_its_recipe_count(tmp_path):

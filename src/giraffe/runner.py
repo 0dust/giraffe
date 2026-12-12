@@ -2171,9 +2171,9 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 effective = _check_config(config, "cancellation")
                 options = config.effective_check("cancellation")
                 cancellation_fixtures = builtin_fixtures(effective)
-                from .cancellation_recipe import cancellation_recipe, server_probes
+                from .cancellation_recipe import cancellation_recipe, probe_runtime
                 planned = {step.scenario: step.count for step in cancellation_recipe(
-                    options, cancellation_fixtures["limits"], probes_server=server_probes(run.config, target))}
+                    options, cancellation_fixtures["limits"], runtime=probe_runtime(run.config, target))}
                 normal = [spec.model_copy(update={"scorer": "none", "options": deterministic_options(config, spec.options)})
                                  if spec.fixture_id.startswith("limits.stop.") else spec
                                  for spec in cancellation_fixtures["limits"] if spec.cancel_after_ms is None
@@ -2952,7 +2952,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                     caps=[r.id for r in caps], bad_caps=bad_caps, unverified_caps=unverified_caps, failed_limits=failed_limits,
                     stop_status=metrics["stop_enforcement"]["status"],
                     stop_spent=any(r.id in budget for r in [*stops, *controls])),
-                "followup": sections_of.followup(probes=probes, budget=budget, baseline=baseline, delayed=delayed,
+                "followup": sections_of.followup(probes=probes, planned=config.samples, budget=budget,
+                                                 baseline=baseline, delayed=delayed,
                                                  compared=threshold is not None and after is not None,
                                                  backend=metrics["backend_cancellation"]),
                 "server_stopped": server_stop_result(metrics["backend_cancellation"]),
@@ -2965,6 +2966,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             status, summary, cause = sections_of.cancellation_verdict(sections, metrics, config.stream)
             answers_wrong = sections["answer"]["status"] == "fail"
             metrics["mechanism_cause"] = cause
+            if cause == "followup_not_run" and check_id in run.unfinished[target.name]:
+                # Use the run's actual stop cause for user, duration and request-budget guidance.
+                metrics["reason_code"] = "unfinished"
             if answers_wrong and status != "fail" and config.stream:
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
                 status, summary = "fail", "Answers after client cancellation failed their fixtures."

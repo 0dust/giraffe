@@ -364,8 +364,13 @@ class _StreamGeneration:
     """Classify complete text while retaining a possible split inline delimiter."""
 
     def __init__(self):
-        self.pending: list[tuple[str, float, bool, bool]] = []
+        self.pending: list[tuple[str, float, int, bool, bool]] = []
         self.stack: list[str] = []
+        self.start_read(0)
+
+    def start_read(self, read_id: int) -> None:
+        self.read_id = read_id
+        self.read_chunks = 0
 
     def receive(self, at: float, answer: str = "", reasoning: str = "", *,
                 final: bool = False) -> tuple[int, int, float | None, bool]:
@@ -373,11 +378,13 @@ class _StreamGeneration:
         counted = bool(reasoning.strip())
         if not self.pending and "<" not in answer:
             useful = bool(answer.strip())
-            return (int(counted or useful), int(useful and not self.stack),
+            chunks = int(counted or useful)
+            self.read_chunks += chunks
+            return (chunks, int(useful and not self.stack),
                     at if answer or reasoning else None, False)
 
-        parts = [*self.pending, (answer, at, counted, False)]
-        text = "".join(part for part, _, _, _ in parts)
+        parts = [*self.pending, (answer, at, self.read_id, counted, False)]
+        text = "".join(part[0] for part in parts)
         end = len(text)
         if not final:
             start = text.rfind("<", max(0, end - _MAX_REASONING_TAG_PREFIX))
@@ -399,13 +406,17 @@ class _StreamGeneration:
         answer_text = "".join(visible)
 
         count, answers, offset = int(counted), 0, 0
+        self.read_chunks += count
         self.pending = []
-        for part, received_at, already_counted, already_answered in parts:
+        for part, received_at, read_id, already_counted, already_answered in parts:
             next_offset = offset + len(part)
             if offset <= token_offset < min(next_offset, end):
                 token_at = received_at
             if not already_counted and generated[offset:next_offset].strip():
                 count += 1
+                # A literal may only become distinguishable from a tag in a later read.
+                if read_id == self.read_id:
+                    self.read_chunks += 1
                 already_counted = True
             if answer_reset:
                 already_answered = False
@@ -413,7 +424,7 @@ class _StreamGeneration:
                 answers += 1
                 already_answered = True
             if next_offset > max(end, offset):
-                self.pending.append((part[max(0, end - offset):], received_at, already_counted, already_answered))
+                self.pending.append((part[max(0, end - offset):], received_at, read_id, already_counted, already_answered))
             offset = next_offset
         return count, answers, token_at, answer_reset
 
@@ -806,7 +817,6 @@ class LLMClient:
         previous_completion = previous_reasoning = previous_output = None
         reads_truncated = False
         read_id = 0
-        read_start_chunks = 0
         finish_read_id = None
         reasoning_read_ids: set[int] = set()
         content_event_spans: list[tuple[dict[str, Any], int, int]] = []
@@ -880,14 +890,14 @@ class LLMClient:
         def settle_finish_read():
             # The read that carried finish_reason is complete: record how many generation chunks it held.
             if finish_read_id == read_id and record.final_read_generation_chunks is None:
-                record.final_read_generation_chunks = record.generation_chunks - read_start_chunks
+                record.final_read_generation_chunks = generation.read_chunks
 
         def stream_body_received(size):
-            nonlocal read_id, read_start_chunks
+            nonlocal read_id
             if not record.stream_terminated:
                 settle_finish_read()
                 read_id += 1
-                read_start_chunks = record.generation_chunks
+                generation.start_read(read_id)
                 body_received(size)
 
         def first_token(at: float, *, notify=True):

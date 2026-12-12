@@ -398,7 +398,7 @@ _CAUSE_STEPS = {
         "reasoning_budget": "raise the output cap or configure the model to answer without long reasoning",
         "stop_unverified": "check that the server returns finish_reason stop and honours the stop parameter",
         "usage_missing": "enable completion token usage reporting (stream_options.include_usage)",
-        "followup_not_run": "give the run enough request budget and time for each server-stop probe's follow-up request",
+        "followup_not_run": "check why the run ended before the follow-up requests completed",
         "cap_not_run": "give the run enough request budget for the output-cap request",
         "followup_delayed": "check whether the server keeps generating cancelled requests (cancellation support, slot release)",
         "no_baseline_compare": "let both the pre-cancellation baseline and the follow-up request complete",

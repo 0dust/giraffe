@@ -533,9 +533,11 @@ def test_plan_probes_only_the_eligible_target():
     probed = {(item["id"], item.get("target")) for item in plan["time_components"] + plan["unknown_time_components"]
               if item["id"] in {"backend_cancellation", "cancellation_wait"}}
     assert probed == {("backend_cancellation", "here"), ("cancellation_wait", "here")}
-    # Only the eligible target's budget is open-ended, so only it gets the adaptive-budget warning.
-    tight = planning.request_plan(settings.model_copy(update={"max_requests": 30}))
-    assert any(warning.startswith("here: duration-based") for warning in tight["warnings"])
+    # The eligible target needs four more requests. Neither target has adaptive traffic.
+    tight = planning.request_plan(settings.model_copy(update={"max_requests": 22}))
+    warning, = tight["request_warnings"]
+    assert warning["msg"].startswith("here: incomplete coverage")
+    assert warning["actions"][0]["value"] == 23
     assert not any("there:" in warning for warning in tight["warnings"]), tight["warnings"]
 
 
@@ -546,14 +548,12 @@ def test_mixed_targets_bound_the_eligible_server_stop_count():
     import json
 
     from giraffe import planning
-    from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe
     from tests.test_ux_catalogue import browser_logic
     settings = RunConfig(targets=[Target(name="here", model="m", url="http://localhost:8000/v1", metrics_profile="vllm-v1"),
                                   Target(name="there", model="m", url="http://gpu-box:8000/v1", metrics_profile="vllm-v1")],
                          checks=["cancellation"], max_requests=100,
                          test_options={"cancellation": {"samples": 2, "trace_file": "t.jsonl"}})
-    bound, = [step.count for step in cancellation_recipe(settings.effective_check("cancellation"),
-              runner.builtin_fixtures(settings)["limits"], probes_server=True) if step.scenario == BACKEND_STEP]
+    bound = 4  # Two vLLM probe/follow-up pairs.
     plan = planning.request_plan(settings)
     backend, = [row for row in plan["rows"] if row["id"] == "backend_cancellation"]
     assert backend["target_request_counts"] == {"here": bound, "there": 0}
@@ -808,7 +808,7 @@ def _check_cell(evidence, genuine):
     from giraffe.cancellation_results import followup
     regular = _scripted("ok", "cancellation_probe")
     stopped = server_stop_result(evidence)
-    after = followup(probes=[regular], budget=set(), baseline=None, delayed=False, compared=True, backend=evidence)
+    after = followup(probes=[regular], planned=1, budget=set(), baseline=None, delayed=False, compared=True, backend=evidence)
     summary = backend_summary(evidence)
     assert (after["status"] == "fail") == genuine, after
     assert stopped["status"] != "fail" and summary["status"] != "fail"
@@ -845,7 +845,7 @@ def test_a_run_end_at_any_server_stop_stage_is_never_fail_or_pass(monkeypatch, r
     if stage in {"probe", "followup"} or runtime == "sglang" and stage.startswith("wait"):
         # The follow-up never completed: inconclusive, naming why the run ended.
         assert (after["status"], after["reason"]) == ("inconclusive", "followup_not_run"), after
-        assert mechanism_remedy("cancellation", after["reason"], []).startswith("give the run enough request budget")
+        assert "why the run ended" in mechanism_remedy("cancellation", after["reason"], [])
         assert _SIGNALS[signal].rstrip(".") in after["summary"] and _SIGNALS[signal].rstrip(".") in summary["followup_summary"]
     if stage.startswith("wait"):
         wait = probe["trace_wait"]
@@ -918,6 +918,74 @@ def test_a_natural_trace_wait_expiry_is_labelled_expired(monkeypatch, runtime):
     assert after["status"] == "pass"
 
 
+@pytest.mark.parametrize("raised", [True, False])
+def test_retained_undispatched_followup_does_not_count_as_attempted(monkeypatch, raised):
+    original = _ScriptedRun.request
+
+    async def request(self, target, client, spec):
+        if spec.scenario != "backend_cancel_followup":
+            return await original(self, target, client, spec)
+        record = _scripted("interrupted", spec.scenario, sent=False)
+        if raised:
+            exc = asyncio.CancelledError()
+            exc.giraffe_record = record
+            raise exc
+        return record
+
+    monkeypatch.setattr(_ScriptedRun, "request", request)
+    _, ended, evidence = _scripted_exercise(monkeypatch, "sglang")
+    assert ended == ("raised" if raised else "returned")
+    assert evidence["probes"][0]["followup_id"] is None
+    _, after, _ = _check_cell(evidence, genuine=False)
+    assert (after["status"], after["attempted"], after["not_run"]) == ("inconclusive", 1, 1)
+
+
+@pytest.mark.parametrize("runtime", ["sglang", "vllm-v1"])
+@pytest.mark.parametrize("receipt_ms", [10, 20, 21])
+def test_final_poll_respects_the_trace_window_even_when_the_loop_wakes_late(monkeypatch, tmp_path, runtime, receipt_ms):
+    import json
+
+    from tests.test_sglang_cancellation import trace, trace_client
+
+    path = tmp_path / "trace.jsonl"
+    path.touch()
+
+    class Client(trace_client(path, "missing")):
+        async def execute(self, spec, **kwargs):
+            started = clock.time_ns()
+            record = await super().execute(spec, **kwargs)
+            if spec.scenario == "backend_cancel":
+                record.client_cancelled_at_ns = clock.time_ns()
+                record.client_cancelled_monotonic_ns = clock.monotonic_ns()
+                delay = receipt_ms * 1_000_000
+                row = trace(started_at_ns=started, finished_at_ns=clock.time_ns(),
+                            received_at_ns=clock.time_ns() + delay,
+                            received_monotonic_ns=clock.monotonic_ns() + delay)
+                if runtime == "vllm-v1":
+                    row["source"] = "vllm::scheduler"
+                    del row["received_monotonic_ns"]
+                loop = asyncio.get_running_loop()
+
+                def publish():
+                    # A stalled reader wakes at 25 ms, after the writer publishes its row.
+                    loop.now += (receipt_ms - 10) / 1000
+                    path.write_text(json.dumps(row) + "\n")
+                    loop.now += (25 - receipt_ms) / 1000
+
+                loop.call_later(.01, publish)
+            return record
+
+    monkeypatch.setattr(runner, "LLMClient", Client)
+    settings = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny", metrics_profile=runtime)],
+                         checks=["cancellation"], test_options={"cancellation": {
+                             "samples": 1, "trace_file": str(path), "trace_wait_seconds": .02}})
+    result = check(run_virtual(monkeypatch, runner.run_suite(settings)), "cancellation", "local")
+    probe, = result.metrics["backend_cancellation"]["probes"]
+    assert probe["trace_wait"]["seconds"] >= .02
+    assert probe["trace_wait"]["ended"] == ("matched" if receipt_ms <= 20 else "expired")
+    assert probe["server_stop"]["reason"] == ("stopped" if receipt_ms <= 20 else "no_matching_trace")
+
+
 def _sweep_run(monkeypatch, tmp_path, *, max_requests=None, stop_at=None, deadline_at=None):
     """The whole cancellation recipe on a fake same-host SGLang that writes matching aborts."""
     import re
@@ -971,6 +1039,45 @@ def _sweep_run(monkeypatch, tmp_path, *, max_requests=None, stop_at=None, deadli
         if "trace_wait" in probe and (cut := re.search(r"after ([\d.]+) s", probe["server_stop"]["summary"])):
             assert float(cut[1]) <= probe["trace_wait"]["seconds"]
     return result, sent
+
+
+@pytest.mark.parametrize("scenario", ["cancellation_probe", "backend_cancel_followup"])
+@pytest.mark.parametrize("user_stop", [True, False])
+def test_interrupted_followup_counts_every_sent_request(monkeypatch, tmp_path, scenario, user_stop):
+    from tests.test_sglang_cancellation import trace_client
+
+    path = tmp_path / "trace.jsonl"
+    path.touch()
+    stop = asyncio.Event()
+
+    class Client(trace_client(path, "abort")):
+        ordinary = 0
+
+        async def execute(self, spec, **kwargs):
+            self.ordinary += spec.scenario == "cancellation_probe"
+            if spec.scenario == scenario and (scenario == "backend_cancel_followup" or self.ordinary == 2):
+                if user_stop:
+                    stop.set()
+                await asyncio.sleep(10)
+            return await super().execute(spec, **kwargs)
+
+    monkeypatch.setattr(runner, "LLMClient", Client)
+    settings = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny", metrics_profile="sglang")],
+                         checks=["cancellation"], max_duration_seconds=1, test_options={"cancellation": {
+                             "samples": 2 if scenario == "cancellation_probe" else 1, "trace_file": str(path)}})
+    report = run_virtual(monkeypatch, runner.run_suite(settings, stop_event=stop))
+    result = check(report, "cancellation", "local")
+    requests = [r for r in report.requests if r.scenario in {"cancellation_probe", "backend_cancel_followup"}]
+    assert [r.status for r in requests if r.sent] == ["completed", "cancelled"]
+    sections = result.metrics["cancellation_results"]
+    followup = sections["followup"]
+    assert followup["status"] == result.status == "inconclusive"
+    assert (followup["completed"], followup["attempted"], followup["not_run"]) == (1, 2, 0)
+    if scenario == "backend_cancel_followup":
+        assert result.metrics["backend_cancellation"]["probes"][0]["followup_id"] == requests[-1].id
+        assert sections["server_stopped"]["status"] == "pass"
+    assert ("Stopped by you" if user_stop else "Run deadline reached") in result.summary
+    assert "request budget" not in result.summary
 
 
 def _panel_agrees(results):

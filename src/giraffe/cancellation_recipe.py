@@ -15,15 +15,23 @@ from typing import Any, Literal
 BACKEND_STEP = "backend_cancellation"
 
 
-def server_probes(config: Any, target: Any) -> bool:
-    """Whether server-stop probes are sent to ``target``: the run's own eligibility rule, shared by the plan."""
+def probe_runtime(config: Any, target: Any) -> str | None:
+    """The runtime that will be probed, or None if the run sends no server-stop requests."""
     from .backend_cancellation import server_stop_blocker
-    return server_stop_blocker(config, target)[0] is None
+    reason, runtime = server_stop_blocker(config, target)
+    return runtime if reason is None else None
+
+
+def server_request_bound(samples: int, runtime: str | None) -> int:
+    """Each probe has a follow-up. Only Ollama also needs an uncancelled reference."""
+    if runtime is None:
+        return 0
+    return samples * (3 if runtime == "ollama" else 2)
 
 
 def any_server_probes(config: Any) -> bool:
     """Whether any target is sent server-stop probes, so their fixtures are built."""
-    return any(server_probes(config, target) for target in config.targets)
+    return any(probe_runtime(config, target) for target in config.targets)
 
 
 @dataclass(frozen=True)
@@ -34,14 +42,14 @@ class RecipeStep:
 
 
 def cancellation_recipe(options: Mapping[str, Any], limits_fixtures: Sequence[Any], *,
-                        probes_server: bool) -> tuple[RecipeStep, ...]:
+                        runtime: str | None = None) -> tuple[RecipeStep, ...]:
     """The requests the cancellation check sends to one target, in send order.
 
     ``options`` is ``config.effective_check("cancellation")`` and
     ``limits_fixtures`` is the caller's built-in ``limits`` fixture list. Every
     step except ``BACKEND_STEP`` is an executor scenario with an exact count per
-    target. ``BACKEND_STEP`` is present only when ``probes_server`` (``server_probes``
-    for the target) and is identified by its plan row id, not by an executor scenario; its count is an upper bound for the whole stage, because
+    target. ``BACKEND_STEP`` is present only for a probe-eligible runtime, identified
+    by its plan row id. Its count is an upper bound for the whole stage because
     ``backend_cancellation.py`` runs its own loop and decides at run time which
     requests it sends.
     """
@@ -57,6 +65,6 @@ def cancellation_recipe(options: Mapping[str, Any], limits_fixtures: Sequence[An
     steps.append(RecipeStep("cancellation_probe", samples, "exact"))
     if cancelled:
         steps.append(RecipeStep("client_deadline", 1, "exact"))
-    if probes_server:
-        steps.append(RecipeStep(BACKEND_STEP, 3 * samples, "upper_bound"))
+    if runtime is not None:
+        steps.append(RecipeStep(BACKEND_STEP, server_request_bound(samples, runtime), "upper_bound"))
     return tuple(steps)

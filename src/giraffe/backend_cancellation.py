@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import math
 from giraffe import clock
+from giraffe.cancellation_recipe import server_request_bound
 from giraffe.models import RequestRecord
 from giraffe.ollama_cancellation import ISOLATION_PREREQUISITE, isolation_declared
 from giraffe.request_outcome import request_outcome
@@ -217,6 +218,11 @@ def _probe_stop(record: RequestRecord, chunks: int) -> dict:
     return {"status": "inconclusive", "reason": "incomplete", "summary": "Generation was not observably cancelled after answer chunks."}
 
 
+def followup_sent(record: RequestRecord | None) -> bool:
+    """A cancellation can leave a retained request record even before transport entry."""
+    return record is not None and not record.not_dispatched and record.sent is not False
+
+
 def _health(record: RequestRecord | None) -> str:
     """Inference health of a reference, probe generation or follow-up request, from ``request_outcome``.
 
@@ -234,6 +240,16 @@ def _health(record: RequestRecord | None) -> str:
     if outcome == "not_dispatched" or (outcome in {"cancelled", "intentional_stop"} and not record.client_cancelled_at_ns):
         return "interrupted"  # Only a probe's own cut after the trigger chunks records a client cancel time.
     return "ok"
+
+
+def _within_window(row: dict, runtime: str, monotonic_end_ns: int, wall_end_ns: int) -> bool:
+    """Bound a late poll by the timestamp the evidence source records locally."""
+    if runtime == "sglang" and row.get("received_monotonic_ns") is not None:
+        received = row["received_monotonic_ns"]
+        return type(received) is int and received <= monotonic_end_ns
+    # SGLang rows without monotonic timing can only give an inconclusive diagnosis.
+    received = row.get("admitted_at_ns" if runtime == "ollama" else "received_at_ns")
+    return type(received) is int and received <= wall_end_ns
 
 
 def _wait_text(wait: dict, configured: float, cause: str | None) -> str:
@@ -279,7 +295,7 @@ async def exercise(run, target, client, fixtures) -> None:
         evidence["reason"] = reason
         return
     spec, followup_spec = fixtures["backend_cancellation"]
-    run.emit("scenario_started", target.name, "backend_cancel", planned_requests=options["samples"] * (3 if runtime == "ollama" else 2))
+    run.emit("scenario_started", target.name, "backend_cancel", planned_requests=server_request_bound(options["samples"], runtime))
     for _ in range(options["samples"]):
         control = None
         if runtime == "ollama":
@@ -331,11 +347,16 @@ async def exercise(run, target, client, fixtures) -> None:
             """Send the probe's follow-up; False when the run ended it."""
             try:
                 followup = await run.request(target, client, followup_spec)
-            except asyncio.CancelledError:  # The run ended this task: say why, then let the cancel propagate.
+            except asyncio.CancelledError as exc:
+                # The runner retains the terminal record before propagating task cancellation.
+                followup = getattr(exc, "giraffe_record", None)
+                if followup_sent(followup):
+                    probe["followup_id"] = followup.id
                 probe["interrupted_by"] = run.stop_reason(target.name)
                 raise
-            probe["followup_id"] = followup.id if followup else None
-            followup_health = _health(followup)
+            if followup_sent(followup):
+                probe["followup_id"] = followup.id
+            followup_health = _health(followup) if probe["followup_id"] else "interrupted"
             probe["followup_valid"] = followup_health == "ok"
             if followup_health == "failure":
                 probe["failure"] = probe.get("failure", "followup")
@@ -366,9 +387,10 @@ async def exercise(run, target, client, fixtures) -> None:
         if traced:
             probe["client_cancelled_at_ns"] = record.client_cancelled_at_ns
             waiting = clock.monotonic()
-            # Which bound ends the wait is decided here, where it is computed.
-            run_bound = run.deadline < waiting + options["trace_wait_seconds"]
-            deadline = min(run.deadline, waiting + options["trace_wait_seconds"])
+            trace_end = waiting + options["trace_wait_seconds"]
+            trace_end_ns = round(trace_end * 1e9)
+            wall_end_ns = clock.time_ns() + round(options["trace_wait_seconds"] * 1e9)
+            deadline = min(run.deadline, trace_end)
             ended, polled = None, False
             native_rows = []
             try:
@@ -376,8 +398,8 @@ async def exercise(run, target, client, fixtures) -> None:
                     if run.stop.is_set():
                         ended = "stopped"
                         break
-                    if clock.monotonic() >= deadline:
-                        ended = "run_deadline" if run_bound else "expired"
+                    if clock.monotonic() >= run.deadline:
+                        ended = "run_deadline"
                         break
                     polled = True
                     try:
@@ -387,6 +409,15 @@ async def exercise(run, target, client, fixtures) -> None:
                         probe["reason"] = "Trace evidence became unavailable or invalid."
                         probe["server_stop"] = {"status": "inconclusive", "reason": "trace_unavailable", "summary": probe["reason"]}
                         break
+                    # Poll once through expiry. A late wake or a slow read must not extend the
+                    # observation window, even if the trace contains a matching request ID.
+                    now = clock.monotonic()
+                    if now >= run.deadline:
+                        ended = "run_deadline"
+                        break
+                    expired = now >= trace_end
+                    if expired:
+                        rows = [row for row in rows if _within_window(row, runtime, trace_end_ns, wall_end_ns)]
                     match = None
                     if runtime == "ollama":
                         from giraffe.ollama_cancellation import evaluate_slot_reuse
@@ -421,6 +452,9 @@ async def exercise(run, target, client, fixtures) -> None:
                         else:
                             probe["server_stop"] = {"status": match["status"], "reason": match["code"], "summary": match["reason"]}
                         evidence["completed"] += 1
+                        break
+                    if expired:
+                        ended = "expired"
                         break
                     await asyncio.sleep(min(.1, max(0, deadline - clock.monotonic())))
             finally:  # Also when this task is cancelled: the wait records how it ended, then the cancel propagates.
