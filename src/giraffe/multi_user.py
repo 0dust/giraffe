@@ -71,8 +71,12 @@ def _matched_work_sha256(spec, *, nonce=None):
         "scorer": spec.scorer, "expected": spec.expected}, sort_keys=True).encode()).hexdigest()
 
 
+def simulated_user_id(index):
+    return f"user-{index + 1:02d}"
+
+
 # Every id population_plan can assign (one per user up to the level cap): the closed vocabulary of user ids in reasons.
-SIMULATED_USER_IDS = frozenset(f"user-{index + 1:02d}" for index in range(MAX_SIMULATED_USERS))
+SIMULATED_USER_IDS = frozenset(simulated_user_id(index) for index in range(MAX_SIMULATED_USERS))
 
 
 def population_plan(settings):
@@ -85,7 +89,7 @@ def population_plan(settings):
              if settings.conversations and settings.conversations.profile == "performance" else [])
     task_weights = [task.weight for task in tasks]
     for index in range(max(settings.levels)):
-        user_id = f"user-{index + 1:02d}"
+        user_id = simulated_user_id(index)
         task = None
         if settings.conversations:
             task = (random.Random(f"{settings.seed}:conversation-task:{index}").choices(
