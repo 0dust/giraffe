@@ -9,7 +9,7 @@ from .availability import CAUSES
 logger = logging.getLogger(__name__)
 # Tests turn this on so undeclared lifecycle states and comparison reasons fail instead of logging.
 STRICT_TRANSITIONS = False
-# Undeclared offer, policy, access and multi-user writes seen under STRICT_TRANSITIONS; the test fixture fails on them.
+# Undeclared offer, policy, access and multi-user writes seen under STRICT_TRANSITIONS; tests fail on them at teardown.
 STRICT_VIOLATIONS: list[str] = []
 
 

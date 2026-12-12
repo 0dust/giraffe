@@ -287,6 +287,11 @@ against the multi-user subset. Counts preserve `planned = offered + not_offered`
 `offered = dispatched + dropped_local + dropped_late + unissued`. Traffic's `dispatching`
 folding is deliberately not used for multi-user accounting.
 
+Any `dropped_local`, `dropped_late`, `unissued` or `not_offered` offer in a measurement
+window marks that user's coverage `partial` (or `unexercised` with no attempts) and makes
+the user `inconclusive` unless it already failed, which makes the window `inconclusive`
+unless it failed. Fairness and recovery comparisons report the schedule as not delivered.
+
 The gateway policy, gateway access, traffic and multi-user guards always log a warning.
 Under `STRICT_TRANSITIONS` in tests they also record the violation, and the test fails
 when it ends; the run itself behaves as in production. These guards run inside workload
