@@ -1005,6 +1005,12 @@ assert.match(previewMarkup,/Pack requests per target: 12/);
 assert.doesNotMatch(previewMarkup,/Known selected-check subtotal/);
 assert.equal((previewMarkup.match(/warmed workload/g)||[]).length,1);
 assert.match(previewMarkup,/Other selected checks/);
+// must_not_contain from pack_preview shows in the case details; none+list reads as an answer check.
+const forbiddenCases=[{fixture_id:'only',scorer:'none',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null,must_not_contain:['PWNED','<b>']},{fixture_id:'plain',scorer:'none',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null}];
+state.requestPreview={...state.requestPreview,data:{...state.requestPreview.data,cases:forbiddenCases}};
+renderRequestPreview();const forbiddenMarkup=nodes['#request-pack-preview'].innerHTML;
+assert(forbiddenMarkup.includes('weight 1 · Must not contain only</p>'));assert(forbiddenMarkup.includes('weight 1 · none</p>'));
+assert(forbiddenMarkup.includes('&quot;must_not_contain&quot;: ['));assert(forbiddenMarkup.includes('&quot;PWNED&quot;'));assert(forbiddenMarkup.includes('&quot;&lt;b&gt;&quot;'));assert(!forbiddenMarkup.includes('<b>'));
 
 })()
 `);
