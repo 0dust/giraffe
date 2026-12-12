@@ -634,16 +634,17 @@ difference and nothing else is compared. Otherwise more timeouts or context-leng
 rejections than in the baseline fail the Baseline check in a "Failed prompts" row,
 whether or not that length still has cold samples; timeouts count only when the current
 request timeout is at least the baseline's. HTTP and connection errors count only through
-the error rate, which is compared at every length both runs sent. HTTP 429 is never a
-failure or an error, and it cannot hide one: a fail must hold even if every baseline 429
-had been a failure and every current 429 had been answered; otherwise the row is
+the error rate, which is compared at every length both runs sent. Observed error rates
+and sample counts exclude HTTP 429 responses. When either run was rate limited, a
+separate calculation checks whether the increase would still fail if every baseline
+429 had been an error and every current 429 had been answered. Otherwise the row is
 inconclusive. With a shorter current request timeout, timeouts are left out of both
 runs' error rates.
 
 When the baseline measured a length and this run did not, a "Prompt length supported"
 row replaces the rate and first-answer rows. A local window skip fails this row only
-if both windows were fresh when checked and the smaller current window cannot hold
-the baseline's median engine input plus the same output cap. The prepared character
+if both windows were fresh when checked and the baseline's median engine input plus
+the same output cap fit the old window but exceed the new one. The prepared character
 count, local token count, tokenizer and counting scope must also match. Otherwise the
 row is inconclusive. A collector must supply a timezone-aware `collected_at` timestamp
 less than an hour old for its window to count as fresh. The saved comparison uses

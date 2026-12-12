@@ -1913,6 +1913,9 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 elif measured_size + cap <= window:
                     reason += (f" The baseline's median of {measured_size:,} input tokens plus the "
                                f"{cap}-token output cap still fits the reported window.")
+                elif measured_size + cap > old_window:
+                    reason += (f" The baseline's median of {measured_size:,} input tokens plus the "
+                               f"{cap}-token output cap already exceeded its reported window.")
                 else:
                     return outcome_row("prefill_length_supported", "fail", (
                         f"The server now reports a {window:,}-token context window, smaller than the baseline's "
@@ -1952,36 +1955,48 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                               or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
         # Rate limits are never errors; with a shorter current request timeout, timeouts count on neither side.
         timeouts = shorter_timeout(*cohorts)
-        attempted = [[r for r in cohort if not rate_limited(r) and not (timeouts and request_outcome(r) == "timeout")]
+        evaluated = states.REQUEST_OUTCOME_ERRORS | {"ok"}
+        if timeouts:
+            evaluated = evaluated - {"timeout"}
+        attempted = [[r for r in cohort if not rate_limited(r) and request_outcome(r) in evaluated]
                      for cohort in cohorts]
-        # A fail must hold whatever the 429s hid: answered in this run, errors in the baseline.
         limited = [sum(map(rate_limited, cohort)) for cohort in cohorts]
         values = {
             "prefill_tokens_per_second": [[rate(r) for r in records] for records in cold],
             "first_output_ms": [[r.first_output_ms for r in records] for records in answered],
-            "error_rate": [_metric_values(records, check="prefill")["error_rate"] + [bound] * count
-                           for records, bound, count in zip(attempted, (0.0, 1.0), limited)],
+            "error_rate": [_metric_values(records, check="prefill")["error_rate"] for records in attempted],
         }
         if lost:
             # No current cold samples: only the error rate is compared beside the coverage row.
             values = {"error_rate": values["error_rate"]}
         rate_status = None
         for metric, (current, old) in values.items():
-            if not current and not old:
+            has_limits = metric == "error_rate" and any(limited)
+            if not current and not old and not has_limits:
                 continue
             row = _compare_metric(metric, current, old, minimum, threshold, rate_threshold=rate_threshold)
             warnings = []
             initial_uncertainty = row["reason"] if row["status"] == "inconclusive" else None
+            if has_limits:
+                # Test the least favorable interpretation of the increase separately. Hypothetical
+                # answers and errors must never enter observed rates, sample counts or intervals.
+                bound = _compare_metric(metric, current + [0.0] * limited[0], old + [1.0] * limited[1],
+                                        minimum, threshold, rate_threshold=rate_threshold)
+                if bound["status"] == "fail":
+                    row.update(status="fail", worsening=row["observed_change"], reason=(
+                        "The observed error rates exclude HTTP 429 responses. Even treating them as answers "
+                        "in this run and errors in the baseline, the increase holds either way."))
+                else:
+                    row["status"] = "inconclusive"
+                    warnings.append({"code": "rate_limited", "message": (
+                        "Requests at this length were rate limited (HTTP 429). The observed rates exclude "
+                        "these requests and the error rate comparison is inconclusive.")})
             if (metric != "prefill_tokens_per_second" and rate_status not in {"pass", "fail"}
                     and not (metric == "error_rate" and row["status"] == "fail")):
                 # Errors and first answers alone do not establish a passing prompt processing comparison;
                 # a higher error rate fails on its own, since failed prompts are what remove the rate samples.
                 warnings.append({"code": "prefill_rate_not_comparable",
                                  "message": "No comparable prefill rate at this length; this row does not count toward the comparison."})
-            if metric == "error_rate" and any(limited) and row["status"] != "fail":
-                warnings.append({"code": "rate_limited", "message": (
-                    "Requests at this length were rate limited (HTTP 429); rate limits are not errors, and the "
-                    "error rate is not comparable.")})
             if metric != "error_rate":
                 if definition_changed:
                     warnings.append({"code": "measurement_definition_changed", "message": (
@@ -2005,9 +2020,6 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 row["reason"] = " ".join(warning["message"] for warning in warnings)
             if metric == "prefill_tokens_per_second":
                 rate_status = row["status"]  # final status, after definition and input-work warnings
-            if metric == "error_rate" and row["status"] == "fail" and any(limited):
-                row["reason"] = (f"{row.get('reason') or ''} Rate-limited requests (HTTP 429) count as answered in this run and "
-                                 "as errors in the baseline; the increase holds either way.")
             if metric == "error_rate" and timeouts:
                 row["reason"] = (f"{row['reason']} Timeouts are left out of both runs: the current request timeout "
                                  f"{timeouts[0]:g} s is shorter than the baseline's {timeouts[1]:g} s.")

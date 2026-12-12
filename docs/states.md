@@ -515,7 +515,7 @@ Each length records the context window that can skip it (`window`, in tokens) an
 | `declared` | The target's `deployment.serving.context_limit` read directly, when no deployment discovery was recorded. |
 | `null` | No window is known. |
 
-Any known window skips a length that does not fit. A skipped length can fail the baseline only if both windows are `reported` and the smaller current window excludes the baseline's median engine input plus the same output cap. Prompt characters, local token count, tokenizer and counting scope must match. Missing evidence makes this comparison inconclusive.
+Any known window skips a length that does not fit. A skipped length can fail the baseline only if both windows are `reported` and the baseline's median engine input plus the same output cap fit the old window but exceed the new one. Prompt characters, local token count, tokenizer and counting scope must match. Missing evidence makes this comparison inconclusive.
 
 A request that is not a cold or cache-hit sample records one exclusion in `workload.prefill_exclusion`:
 

@@ -671,7 +671,8 @@ def test_a_reported_window_fails_only_the_length_it_really_skipped_end_to_end(mo
 
 
 @pytest.mark.parametrize("case", [
-    "shrink", "changed_tokenizer", "changed_sizing", "still_fits", "missing", "invalid", "future", "stale",
+    "shrink", "exact_fit", "contradiction", "changed_tokenizer", "changed_sizing", "still_fits",
+    "missing", "invalid", "future", "stale",
 ])
 def test_skipped_length_needs_matching_preparation_and_fresh_collector(monkeypatch, case):
     from datetime import datetime, timedelta, timezone
@@ -685,9 +686,11 @@ def test_skipped_length_needs_matching_preparation_and_fresh_collector(monkeypat
         now = datetime.now(timezone.utc)
         timestamps = {"invalid": "unknown", "future": (now + timedelta(days=1)).isoformat(),
                       "stale": (now - timedelta(days=1)).isoformat()}
+        # Local count + cap is 1,032. The baseline engine actually needs 1,054 + 8.
+        old_window = {"contradiction": 1040, "exact_fit": 1062}.get(case, 8192)
         for index, window in enumerate((8192, 900)):
             with SimEndpoint(timings={**LLAMACPP, "context": window, "chars_per_token": width}) as endpoint:
-                endpoint.discovery_export = {"serving": {"context_limit": window}}
+                endpoint.discovery_export = {"serving": {"context_limit": window if index else old_window}}
                 if not index or case != "missing":
                     stamp = timestamps.get(case, now.isoformat()) if index else now.isoformat()
                     endpoint.discovery_export["collected_at"] = stamp
@@ -706,14 +709,16 @@ def test_skipped_length_needs_matching_preparation_and_fresh_collector(monkeypat
     assert lengths(current)[1024]["conditions"]["cold"]["excluded"] == {"window_exceeded": 5}
     result = compare_baseline(current, baseline)
     row = prefill_rows(result)[("prefill_cold_1024", "prefill_length_supported")]
-    expected = "fail" if case == "shrink" else "inconclusive"
+    expected = "fail" if case in {"shrink", "exact_fit"} else "inconclusive"
     assert row["status"] == expected, row["reason"]
     assert result.baseline["status"] == expected
     if case in {"changed_tokenizer", "changed_sizing"}:
         assert "Prompt size or tokenizer" in row["reason"]
     elif case == "still_fits":
         assert "still fits" in row["reason"]
-    elif case != "shrink":
+    elif case == "contradiction":
+        assert "already exceeded" in row["reason"]
+    elif expected != "fail":
         assert lengths(current)[1024]["window_source"] == ("stale" if case == "stale" else "unverified")
 
 
@@ -907,7 +912,50 @@ def test_one_rate_limited_prompt_never_hides_failed_prompts_end_to_end(monkeypat
     result = compare_baseline(current, baseline)
     row = prefill_rows(result)[("prefill_cold_2048", "error_rate")]
     assert row["status"] == "fail" and "the increase holds either way" in row["reason"]
+    assert (row["current"], row["current_samples"], row["observed_change"]) == (1, 4, 100)
+    assert len(row["evidence_ids"]) == 4
     assert result.baseline["status"] == "fail" and result.overall == "fail"
+
+
+@pytest.mark.parametrize("limited", [1, 5])
+def test_identical_rate_limits_never_appear_as_an_error_rate_change(monkeypatch, limited):
+    async def scenario():
+        reports = []
+        for _ in range(2):
+            with FailingLongPrompts(lambda n: "rate_limited" if n <= limited else None, timings=LLAMACPP) as endpoint:
+                report = await run_suite(config(endpoint, checks=["prefill"], prefill={"input_tokens": [2048]},
+                                                limits={"min_samples": 5}))
+                reports.append(type(report).model_validate_json(report.model_dump_json()))
+        return reports
+
+    baseline, current = run_virtual(monkeypatch, scenario(), exporter=True)
+    result = compare_baseline(current, baseline)
+    row = prefill_rows(result)[("prefill_cold_2048", "error_rate")]
+    assert row["status"] == "inconclusive"
+    assert row["baseline_samples"] == row["current_samples"] == len(row["evidence_ids"]) == 5 - limited
+    assert row["baseline"] == row["current"] == (0 if limited == 1 else None)
+    assert row.get("observed_change") == (0 if limited == 1 else None)
+    assert "rate_limited" in {warning["code"] for warning in row["warnings"]}
+    summary = next(r for r in comparison_summary(result)["rows"] if r["metric"] == "error_rate")
+    assert summary["baseline"] == summary["current"] == ("0.0%" if limited == 1 else "Not recorded")
+
+
+def test_baseline_rate_limits_can_make_an_observed_error_increase_inconclusive(monkeypatch):
+    async def scenario():
+        reports = []
+        for fail in (lambda n: "rate_limited" if n <= 3 else None, lambda n: "http_error"):
+            with FailingLongPrompts(fail, timings=LLAMACPP) as endpoint:
+                reports.append(await run_suite(config(endpoint, checks=["prefill"], prefill={"input_tokens": [2048]},
+                                                      limits={"min_samples": 2})))
+        return reports
+
+    baseline, current = run_virtual(monkeypatch, scenario(), exporter=True)
+    result = compare_baseline(current, baseline)
+    row = prefill_rows(result)[("prefill_cold_2048", "error_rate")]
+    assert (row["baseline"], row["current"], row["observed_change"]) == (0, 1, 100)
+    assert (row["baseline_samples"], row["current_samples"]) == (2, 5)
+    assert row["status"] == result.baseline["status"] == "inconclusive"
+    assert "rate_limited" in {warning["code"] for warning in row["warnings"]}
 
 
 @pytest.mark.parametrize(("current", "old", "baseline_limited", "expected"), [
