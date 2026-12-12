@@ -1342,10 +1342,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
             add("backend_cancellation", None,
                 f"Runtime and local evidence availability determine whether up to {recipe[BACKEND_STEP].count} additional verification requests run.",
                 kind="bounded", title="Backend cancellation verification")
-            # Per target, the run's own eligibility: an ineligible target is sent no server-stop probe.
-            ineligible = {target.name: 0 for target in config.targets if not server_probes(config, target)}
-            if ineligible:
-                rows[-1]["target_request_counts"] = ineligible
+            # Per target, the run's own eligibility: an ineligible target is sent no server-stop probe;
+            # an eligible one stays adaptive (None), never zero.
+            counts = {target.name: None if server_probes(config, target) else 0 for target in config.targets}
+            if 0 in counts.values():
+                rows[-1]["target_request_counts"] = counts
     if "recovery" in selected:
         options = config.effective_check("recovery")
         later_reserves = recovery_later_reserves(config)

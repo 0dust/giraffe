@@ -1426,8 +1426,10 @@ assert.ok(sections[3].includes('3 / 3 native aborts verified'));
 assert.ok(sections[4].includes('2 / 3 answers correct'));
 // No probe ran, so there is no backend evidence panel or notice to show.
 assert.doesNotMatch(markup,/Backend evidence|Physical device memory reclamation/);
-const probed=renderCheck({{...check,metrics:{{...check.metrics,backend_cancellation:{{status:'pass',attempted:1,runtime:'vllm',probes:[{{status:'pass'}}],cleanup_seconds:5,summary:'Every probe aborted.'}}}}}},report);
-assert.match(probed,/Backend evidence/);assert.match(probed,/Every probe aborted\. Physical device memory reclamation/);
+const probed=renderCheck({{...check,metrics:{{...check.metrics,backend_cancellation:{{status:'pass',attempted:1,verified:1,runtime:'vllm',probes:[{{status:'pass'}}],cleanup_seconds:5,summary:'Every probe aborted.',followup_summary:'Follow-up did not fit.'}}}}}},report);
+assert.match(probed,/Backend evidence/);assert.match(probed,/vllm · 1 \\/ 1 probes verified/);
+// Server stop wording first; the unsent follow-up is its own sentence (PR 332 round 2).
+assert.match(probed,/Every probe aborted\\. Follow-up did not fit\\. Physical device memory reclamation/);
 assert.ok(keyMetric(check).includes('Server stopped:'));
 assert.ok(keyMetric(check).includes('Answer:'));
 assert.match(renderCancellationResults({{}}),/older report/);

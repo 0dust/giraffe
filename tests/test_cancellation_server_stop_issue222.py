@@ -73,7 +73,8 @@ def _client(kind):
             record.finish_reason = "length" if kind == "reply_finished_at_cap" else "stop"
             # Coalescing evidence: every chunk arrived in one read, past the trigger, before the client could cut.
             record.answer_chunks = record.generation_chunks = 100 if kind == "reply_finished_unstreamed" else 3
-            record.completion_tokens = 100 if kind == "reply_finished_unstreamed" else 3
+            # Multi-token events (8 tokens in 3 chunks) are normal streaming: usage is no buffering evidence.
+            record.completion_tokens = 100 if kind == "reply_finished_unstreamed" else 8
     return change
 
 
@@ -303,6 +304,27 @@ async def test_unmet_ollama_prerequisite_is_named_and_sends_no_requests(tmp_path
     assert evidence["prerequisite"] and evidence["prerequisite"].rstrip(".") in evidence["summary"]
 
 
+# PR 332 review round 2: a valid native log cannot stand in for the config's isolation declarations;
+# the shared blocker stops the run (and its plan) before any request or log read.
+async def test_undeclared_ollama_isolation_is_a_config_prerequisite(tmp_path):
+    from giraffe import planning
+    from giraffe.ollama_cancellation import ISOLATION_PREREQUISITE
+    path = tmp_path / "server.log"
+    path.write_text('Listening on 127.0.0.1:11435\nmsg=load request="{Operation:commit Parallel:1 KvSize:1024}"\n')
+    settings = RunConfig(targets=[{"name": "local", "url": "http://127.0.0.1:11435/v1", "model": "tiny",
+                                   "metrics_profile": "ollama"}], checks=["cancellation"], max_requests=100,
+                         test_options={"cancellation": {"server_log": str(path)}})
+    run = _NoRequests(settings)
+    run.observations = {"local": {}}
+    await exercise(run, settings.targets[0], None, {})
+    evidence = run.observations["local"]["backend_cancellation"]
+    assert (evidence["reason"], evidence["prerequisite"], evidence["attempted"]) == (
+        "trace_prerequisite", ISOLATION_PREREQUISITE, 0)
+    plan = planning.request_plan(settings)
+    assert "backend_cancellation" not in {row["id"] for row in plan["rows"]}
+    assert "cancellation_wait" not in {item["id"] for item in plan["time_components"] + plan["unknown_time_components"]}
+
+
 @pytest.mark.parametrize("make", [
     lambda: CheckOptions(backend_verification="off"),
     lambda: RunConfig(targets=[{"name": "t", "url": "http://localhost", "model": "m"}],
@@ -437,10 +459,11 @@ def test_one_request_budget_leaves_output_limits_unverified(monkeypatch):
 # Issue #222 review: buffering advice only with evidence of coalescing.
 @pytest.mark.parametrize("finish,tokens,chunks,reason", [
     ("length", 3, 3, "reply_finished_at_cap"),
-    ("stop", 40, 1, "reply_finished_unstreamed"),   # Server counted 40 tokens, Giraffe saw one chunk.
     ("stop", 100, 100, "reply_finished_unstreamed"),  # A buffering proxy delivered every chunk in one read.
     ("stop", None, 5, "reply_finished_unstreamed"),   # The trigger count arrived, yet the reply had already ended.
     ("stop", 4, 4, "reply_finished_early"),         # A short reply streamed in four chunks.
+    ("stop", 8, 4, "reply_finished_early"),         # Four multi-token events are normal streaming, not buffering.
+    ("stop", 40, 1, "reply_finished_early"),        # Usage alone is no stream evidence.
     ("stop", None, 4, "reply_finished_early"),      # No usage: no evidence of buffering.
 ])
 def test_reply_finished_before_the_trigger_names_buffering_only_with_coalescing(finish, tokens, chunks, reason):
@@ -473,12 +496,16 @@ def test_missing_request_id_is_its_own_reason():
     ("http://localhost:8000/v1", "tgi", {"trace_file": "t.jsonl"}, False),       # Unsupported engine.
     ("http://localhost:8000/v1", "ollama", {"trace_file": "t.jsonl"}, False),    # Ollama reads server_log.
     ("http://localhost:11434/v1", "ollama", {"server_log": "o.log"}, True),
+    # Ollama without its exclusive single-slot declarations: the run raises a prerequisite before any probe.
+    ("http://localhost:11434/v1", "ollama-undeclared", {"server_log": "o.log"}, False),
     ("http://localhost:8000/v1", "vllm-v1", {}, False),
 ])
 def test_plan_sends_server_stop_probes_only_where_the_run_would(url, engine, evidence, probed):
     from giraffe import planning
     from giraffe.backend_cancellation import server_stop_blocker
-    settings = RunConfig(targets=[Target(name="local", model="m", url=url, metrics_profile=engine)],
+    isolated = {"deployment": {"serving": {"parallelism": 1, "exclusive": True}}} if engine == "ollama" else {}
+    engine = engine.removesuffix("-undeclared")
+    settings = RunConfig(targets=[Target(name="local", model="m", url=url, metrics_profile=engine, **isolated)],
                          checks=["cancellation"], max_requests=100,
                          test_options={"cancellation": {"samples": 2} | evidence})
     assert (server_stop_blocker(settings, settings.targets[0])[0] is None) == probed
@@ -505,3 +532,36 @@ def test_plan_probes_only_the_eligible_target():
     tight = planning.request_plan(settings.model_copy(update={"max_requests": 30}))
     assert any(warning.startswith("here: duration-based") for warning in tight["warnings"])
     assert not any("there:" in warning for warning in tight["warnings"]), tight["warnings"]
+
+
+# PR 332 review round 2: an eligible target's server-stop count is adaptive (None), never zero, in every consumer.
+@pytest.mark.realtime(reason="Renders the plan summary in a Node subprocess")
+def test_mixed_targets_keep_the_eligible_server_stop_count_adaptive():
+    import json
+
+    from giraffe import planning
+    from tests.test_ux_catalogue import browser_logic
+    settings = RunConfig(targets=[Target(name="here", model="m", url="http://localhost:8000/v1", metrics_profile="vllm-v1"),
+                                  Target(name="there", model="m", url="http://gpu-box:8000/v1", metrics_profile="vllm-v1")],
+                         checks=["cancellation"], max_requests=100,
+                         test_options={"cancellation": {"samples": 2, "trace_file": "t.jsonl"}})
+    plan = planning.request_plan(settings)
+    backend, = [row for row in plan["rows"] if row["id"] == "backend_cancellation"]
+    assert backend["target_request_counts"] == {"here": None, "there": 0}
+    assert planning._target_count(backend, "here") is None and planning._target_count(backend, "there") == 0
+    browser_logic('const plan=' + json.dumps(plan) + r''';
+const group=selectedCheckPlan(config,plan).find(group=>group.id==='cancellation');
+assert.equal(checkPlanCount(group,config,plan),'Request count is adaptive per endpoint');
+assert.equal(planRowCount(group.rows.find(row=>row.id==='backend_cancellation')),'here: adaptive · there: 0 requests');
+''', settings)
+
+
+# PR 332 review round 2: the documented exception to "any failing part fails the verdict".
+def test_without_streaming_a_wrong_answer_leaves_the_verdict_inconclusive_as_documented(monkeypatch):
+    from pathlib import Path
+    _, result = run_cancellation(monkeypatch, settings=config(checks=["cancellation"], stream=False), change=_wrong)
+    assert result.metrics["cancellation_results"]["answer"]["status"] == "fail"
+    assert (result.status, result.metrics["mechanism_cause"]) == ("inconclusive", "no_stream")
+    docs = " ".join((Path(__file__).parents[1] / "docs" / "workloads.md").read_text().split())
+    assert ("without streaming (`stream: false` or `--no-stream`) nothing can be cancelled, so a failed "
+            "answer part leaves the overall verdict inconclusive") in docs

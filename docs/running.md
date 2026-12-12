@@ -97,7 +97,8 @@ engine (`metrics_profile` or deployment runtime) and that engine's evidence:
   SGLang exporting OTLP traces to `127.0.0.1:4318`; set `test_options.cancellation.trace_file`
   to `FILE`.
 - **Ollama:** `test_options.cancellation.server_log` shows capacity release only, not a
-  native abort, so server stop stays inconclusive.
+  native abort, so server stop stays inconclusive. It also needs the target to declare
+  `deployment.serving` `parallelism: 1` and `exclusive: true`; without them no probe is sent.
 
 Other engines report no per-request termination. Without this evidence no extra request is
 sent, server stop is **inconclusive** with the reason, and so is the Cancellation verdict;

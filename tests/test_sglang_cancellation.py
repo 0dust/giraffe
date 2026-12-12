@@ -300,6 +300,14 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         followup = check.metrics["cancellation_results"]["followup"]
         assert (followup["status"], followup["reason"]) == ("inconclusive", "followup_not_run")
         assert check.metrics["mechanism_cause"] == "followup_not_run"
+        # PR 332 round 2: the backend panel agrees with server stop; the unsent follow-up is its own line.
+        backend = check.metrics["backend_cancellation"]
+        stopped = check.metrics["cancellation_results"]["server_stopped"]
+        assert (backend["status"], backend["verified"]) == (
+            ("pass", 1) if mode == "budget" else ("inconclusive", 0)), backend
+        assert (stopped["status"], stopped["verified"]) == (("pass", 1) if mode == "budget" else ("inconclusive", 0))
+        assert "did not fit within the run budget" in backend["followup_summary"]
+        assert "follow-up" not in backend["summary"].lower()
     elif expected == "inconclusive" and server != "stopped":
         assert check.metrics["mechanism_cause"] == "server_" + server
     backend = check.metrics["backend_cancellation"]
@@ -311,8 +319,10 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert check.metrics["cancellation_results"]["followup"]["status"] == "fail"
         assert check.metrics["mechanism_cause"] == "followup_failed"
     if mode in {"generation_error", "generation_timeout"}:
-        assert backend["status"] == "fail"
-        assert backend["probes"][0]["status"] == "fail"
+        # A failed generation is inference health (follow-up), never server-stop evidence.
+        assert backend["status"] == "inconclusive" and backend["verified"] == 0
+        assert (backend["probes"][0]["status"], backend["probes"][0]["failure"]) == ("inconclusive", "generation")
+        assert "failed" in backend["followup_summary"]
         assert backend["probes"][0]["followup_valid"]
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
         assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
@@ -323,6 +333,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert "protocol failures" not in check.summary
     if mode == "followup_error":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+        assert (backend["status"], backend["verified"], backend["probes"][0]["status"]) == ("pass", 1, "pass")
         assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
     if mode == "late":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
@@ -401,3 +412,23 @@ async def test_unavailable_backend_evidence_never_passes_or_dispatches_requests(
     assert check.status != "pass"
     assert not any(r.scenario.startswith("backend_cancel") for r in report.requests)
     assert "cancellation" not in DEFAULT_CHECKS
+
+
+def test_trace_wait_cut_by_the_run_deadline_reports_the_observed_wait(monkeypatch, tmp_path):
+    # PR 332 round 2: the run's 2 s limit ends a 10 s trace wait early; the summary names the
+    # observed wait and why it ended, never "within 10 s".
+    from tests.virtual_clock import run_virtual
+    path = tmp_path / "traces.jsonl"
+    path.touch()
+    monkeypatch.setattr(runner, "LLMClient", trace_client(path, "missing"))
+    config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny", metrics_profile="sglang")],
+                       checks=["cancellation"], max_requests=20, max_duration_seconds=2,
+                       test_options={"cancellation": {"samples": 1, "trace_file": str(path), "trace_wait_seconds": 10}})
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    check = next(c for c in report.checks if c.id == "cancellation")
+    stopped = check.metrics["cancellation_results"]["server_stopped"]
+    assert (stopped["status"], stopped["reason"]) == ("inconclusive", "no_matching_trace")
+    assert "within 10 s" not in stopped["summary"] and "within 10 s" not in check.summary
+    assert "time limit or stop ended the wait" in stopped["summary"] and "of the configured 10 s" in stopped["summary"]
+    waited = check.metrics["backend_cancellation"]["trace_wait_cut_seconds"]
+    assert 0 < waited < 2

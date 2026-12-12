@@ -28,6 +28,7 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
 from .report_inputs import input_ref as _input_ref
+from .backend_cancellation import server_stop_blocker
 from .request_outcome import request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
@@ -155,6 +156,11 @@ def _comparison_manifest(manifest: dict) -> dict:
         if checks.intersection(resolved.checks):
             settings = getattr(resolved, field)
             config[field] = settings.model_dump(mode="json") if hasattr(settings, "model_dump") else settings
+    if "cancellation" in resolved.checks:
+        # The engines whose server-stop evidence this run read: the run's own per-target eligibility.
+        value["server_stop_runtimes"] = sorted({runtime for target in resolved.targets
+                                                for reason, runtime in [server_stop_blocker(resolved, target)]
+                                                if reason is None})
     effective = {name: resolved.effective_check(name) for name in resolved.checks}
     if "effective_checks" not in value:
         value["effective_checks"] = effective
@@ -455,14 +461,20 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                 # The runner schedules every client disconnect by useful chunks;
                 # the legacy millisecond option never reaches an executed request.
                 inactive = {"cancel_after_ms"}
-                # Without a trace or log no server-stop probe runs, so these settings send nothing.
-                if not (cancellation.get("trace_file") or cancellation.get("server_log")):
-                    inactive.update({"trace_file", "server_log", "trace_wait_seconds"})
+                # An evidence setting counts only where some probed target reads it: trace_file for
+                # SGLang/vLLM, server_log for Ollama, the wait and cleanup limits for any probed target.
+                runtimes = manifest.get("server_stop_runtimes")
+                if runtimes is not None and not {"sglang", "vllm"} & set(runtimes):
+                    inactive.add("trace_file")
+                if runtimes is not None and "ollama" not in runtimes:
+                    inactive.add("server_log")
+                if runtimes == []:
+                    inactive.add("trace_wait_seconds")
                     if "recovery" not in manifest.get("config", {}).get("checks", []):
                         inactive.add("cleanup_seconds")
                     elif isinstance(cancellation.get("cleanup_seconds"), (int, float)):
                         # Recovery waits at most five seconds. Server-stop probes, when a
-                        # trace or log is configured, also use the unbounded value as a verdict limit.
+                        # target is probed, also use the unbounded value as a verdict limit.
                         cancellation = {**cancellation, "cleanup_seconds": min(5, cancellation["cleanup_seconds"])}
                 value = {**value, "cancellation": {
                     name: setting for name, setting in cancellation.items() if name not in inactive

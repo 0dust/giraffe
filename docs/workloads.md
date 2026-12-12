@@ -435,7 +435,9 @@ Results report five parts, each pass, fail or inconclusive with a reason: client
 cancelled, output cap and stop sequence, follow-up, server stopped, and answer.
 The overall verdict fails when any part fails. Otherwise it is inconclusive when any part
 is, including server stopped alone; the next step names what would let server stop be
-confirmed.
+confirmed. One exception: without streaming (`stream: false` or `--no-stream`) nothing can
+be cancelled, so a failed answer part leaves the overall verdict inconclusive; a failed
+output limit or follow-up still fails it.
 
 Built-in correctness and JSON with effective check concurrency above one require
 observed overlap of at least two scored requests; otherwise they are inconclusive

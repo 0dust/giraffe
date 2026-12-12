@@ -283,7 +283,8 @@ def test_ollama_full_reference_cache_growth_after_cancel_fails(growth, status):
 
 async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkeypatch):
     from giraffe import ollama_cancellation
-    target = Target(name="local", url="http://localhost", model="tiny", metrics_profile="ollama")
+    target = Target(name="local", url="http://localhost", model="tiny", metrics_profile="ollama",
+                    deployment={"serving": {"parallelism": 1, "exclusive": True}})
     cfg = config(targets=[target], checks=["cancellation"], test_options={"cancellation": {
         "server_log": "unused", "samples": 1}})
     rows = []

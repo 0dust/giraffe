@@ -188,6 +188,7 @@ async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tm
     await exercise(run, target, None, builtin_fixtures(config))
     assert len(run.calls) == 1 and run.calls[0].cancel_after_chunks is None
     evidence = run.observations["local"]["backend_cancellation"]
-    assert evidence["status"] == "fail" and evidence["probes"][0]["stage"] == "reference"
-    assert evidence["probes"][0]["failure"] == "reference"
+    # The failed reference is inference health (the follow-up section fails on it), not server-stop evidence.
+    assert evidence["status"] == "inconclusive" and evidence["probes"][0]["stage"] == "reference"
+    assert evidence["probes"][0]["failure"] == "reference" and "failed" in evidence["followup_summary"]
     assert server_stop_result(evidence)["status"] == "inconclusive"

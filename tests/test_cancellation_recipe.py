@@ -63,7 +63,9 @@ def test_preview_counts_equal_requests_sent_on_fake_endpoint(monkeypatch, sample
 
 def test_recipe_literal():
     def recipe(engine="unknown", url="http://localhost:11434/v1", **options):
-        configuration = RunConfig(targets=[Target(name="local", model="test", url=url, metrics_profile=engine)],
+        # Ollama is probed only with its isolation declarations (a config prerequisite).
+        isolated = {"deployment": {"serving": {"parallelism": 1, "exclusive": True}}} if engine == "ollama" else {}
+        configuration = RunConfig(targets=[Target(name="local", model="test", url=url, metrics_profile=engine, **isolated)],
                                   checks=["cancellation"], test_options={"cancellation": options})
         return recipe_for(configuration)
 

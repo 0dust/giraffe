@@ -57,6 +57,9 @@ CATEGORIES = {
         "resolved_settings",
         "configuration",
         "instrumentation",
+        # Declared single-slot isolation: Ollama server-stop eligibility reads it from saved reports too.
+        "parallelism",
+        "exclusive",
     },
     "backend": {"attention", "kernel", "graphs", "compilation"},
     "hardware": {
