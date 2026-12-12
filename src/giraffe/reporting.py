@@ -654,6 +654,32 @@ def _prompt_cache_reuse(record: RequestRecord) -> str | None:
     return "cached" if record.cached_prompt_tokens > 0 else "uncached"
 
 
+def _cache_split_evidence(check, current, old, current_timing, old_timing):
+    """Missing clocks can hide a change in the reported hit share or create one in the timed sample."""
+    unknown = {}
+    measured_shares, reported_shares = [], []
+    for label, records, timing in (("current", current, current_timing), ("baseline", old, old_timing)):
+        hits = len(timing["first_output_cached_ms"])
+        classified = hits + len(timing["first_output_uncached_ms"])
+        unknown[label] = len(timing["first_output_ms"]) - classified
+        if classified:
+            measured_shares.append(Fraction(hits, classified))
+        if len(timing["first_output_ms"]) != len(records):
+            counts = Counter(_prompt_cache_reuse(r) for r in records if _valid_completion(r, check))
+            hits = counts["cached"]
+            classified = hits + counts["uncached"]
+        if classified:
+            reported_shares.append(Fraction(hits, classified))
+
+    for population, shares in (("measured first answers", measured_shares), ("valid completions", reported_shares)):
+        if len(shares) == 2 and abs(shares[0] - shares[1]) > Fraction(1, 10):
+            warning = (f"The cache-hit share among {population} with known cache evidence changed from "
+                       f"{float(shares[1]):.0%} to {float(shares[0]):.0%}. "
+                       "Cached and uncached requests represent different populations across runs.")
+            return True, unknown, warning
+    return any(reported_shares), unknown, None
+
+
 def _metric_values(records: list[RequestRecord], *, check: str | None = None,
                    timing_records: dict[str, list[RequestRecord]] | None = None) -> dict[str, list[float]]:
     valid = [_valid_completion(record, check) for record in records]
@@ -908,12 +934,14 @@ def _load_work_comparison(current, old, *, compare_stream_options=True):
     return _stream_options_reason(current, old) if compare_stream_options else None, mix_changed
 
 
-def _input_work_changed(current, old, threshold, *, include_tail=False):
+def _input_work_changed(current, old, threshold, *, include_tail=False, compare_zero_baseline=False):
     cohorts = [[r.input_tokens for r in records if request_outcome(r) == "ok" and r.input_tokens is not None]
                for records in (current, old)]
     quantiles = (.5, .95) if include_tail else (.5,)
     for quantile in quantiles:
         current_input, old_input = (percentile(values, quantile) for values in cohorts)
+        if compare_zero_baseline and old_input == 0 and current_input is not None and current_input > 0:
+            return True
         if (current_input is not None and old_input is not None and old_input > 0
                 and abs(current_input - old_input)*100/old_input > threshold):
             return True
@@ -937,14 +965,15 @@ def _uncached_input_work_changed(current, old, threshold):
     return _measured_token_work_changed(current, old, threshold, _uncached_input_tokens)
 
 
-def _split_live_histories_unmatched(current, old):
-    """A live history can change cache cohorts even when the pooled requests match."""
+def _split_live_histories_unmatched(current, old, check):
+    """Multi-user matching uses logical turns. Standalone live sessions require the same histories."""
     live = [r for cohort in (current, old) for r in cohort if r.workload.get("mode") == "live"]
     if not live:
         return False
     if any(not (r.request_hash or "").strip() for r in live):
         return True
-    return Counter(r.request_hash for r in current) != Counter(r.request_hash for r in old)
+    return (check != "multi_user"
+            and Counter(r.request_hash for r in current) != Counter(r.request_hash for r in old))
 
 
 def _live_position(record):
@@ -2533,17 +2562,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                           and Counter(r.request_hash for r in current_records)
                                           != Counter(r.request_hash for r in old_records))
                 input_work_changed = _input_work_changed(*record_cohorts, threshold)
-                # A reported hit can lack a first-output clock. Show both cohorts even when one has no timings.
-                cache_split = any(_prompt_cache_reuse(r) == "cached" and _valid_completion(r, check)
-                                  for cohort in record_cohorts for r in cohort)
-                cache_unknown, cache_shares = {}, []
-                for label, timing in (("current", current_timing), ("baseline", old_timing)):
-                    cached = len(timing["first_output_cached_ms"])
-                    classified = cached + len(timing["first_output_uncached_ms"])
-                    cache_unknown[label] = len(timing["first_output_ms"]) - classified
-                    if classified:
-                        cache_shares.append(Fraction(cached, classified))
-                cache_share_changed = len(cache_shares) == 2 and abs(cache_shares[0] - cache_shares[1]) > Fraction(1, 10)
+                cache_split, cache_unknown, cache_share_warning = _cache_split_evidence(
+                    check, current_records, old_records, current_timing, old_timing)
                 for metric, values in current_metrics.items():
                     split = metric in _CACHE_SPLIT_METRICS
                     if split and not cache_split:
@@ -2587,18 +2607,20 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                             current_output, old_output, threshold) or (
                             is_tail and _output_tail_shifted(current_samples, old_samples, threshold, check=check))
                     empty_split = split and (not current_samples or not old_samples)
-                    if empty_split:
-                        metric_live_inputs = metric_live_output = False
-                    elif measured_conversation or (split and check == "multi_user"):
-                        metric_live_inputs = _live_input_work_changed(current_samples, old_samples, threshold)
+                    if split and check != "load":
+                        metric_live_inputs = not empty_split and _split_live_histories_unmatched(
+                            current_samples, old_samples, check)
+                        metric_live_output = False
+                    if not empty_split and (measured_conversation or (split and check == "multi_user")):
+                        metric_live_inputs = metric_live_inputs or _live_input_work_changed(
+                            current_samples, old_samples, threshold)
                         metric_live_output = (not metric_live_inputs and _live_input_work_changed(
                             current_samples, old_samples, threshold, compare_output=True))
-                    elif split and check != "load":
-                        metric_live_inputs = _split_live_histories_unmatched(current_samples, old_samples)
                     if measured_conversation:
                         metric_fixed_output = _fixed_generation_work_changed(current_samples, old_samples, threshold)
                     if measured_conversation or split:
-                        metric_input_changed = _input_work_changed(current_samples, old_samples, threshold)
+                        metric_input_changed = _input_work_changed(
+                            current_samples, old_samples, threshold, compare_zero_baseline=split)
                     if split:
                         # The point-level shape mix still qualifies each cohort, as it does tail rows.
                         metric_mix_changed |= mix_changed
@@ -2627,7 +2649,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                         warnings.append({"code": code, "message": message})
                         if not preserve_failure or row["status"] != "fail":
                             row["status"] = "inconclusive"
-                    if split and metric_live_inputs and check not in {"load", "multi_user"}:
+                    if split and metric_live_inputs and check != "load":
                         warn("input_work_changed", "Live request histories differ or are missing; timing is not like-for-like.")
                     elif (metric_input_changed or metric_live_inputs) and timing_metric in TIMING_METRICS:
                         warn("input_work_changed", "Observed input work differs or lacks evidence; timing requires comparable input work."
@@ -2669,8 +2691,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                         detail = point.get("concurrency_reason") or point.get("reason") or "Client occupancy or stream concurrency evidence is insufficient."
                                         message = f"{label} requested concurrency was not delivered or evidenced; {detail} Server queueing is not established."
                                     warn("load_not_delivered", message, preserve_failure=label == "Current")
-                        quality = {"Current": _timing_quality(report, name, current_samples, (timing_metric,)),
-                                   "Baseline": _timing_quality(baseline, name, old_samples, (timing_metric,))}
+                        quality = {label: _timing_quality(run, name, samples, (timing_metric,))
+                                   for label, run, samples in (("Current", report, current_samples),
+                                                               ("Baseline", baseline, old_samples))
+                                   if not split or samples}
                         delayed_runs = [label for label, item in quality.items() if item["status"] == "client_delayed"]
                         row["timing_quality"] = quality
                         if delayed_runs:
@@ -2706,11 +2730,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                  f"{cache_unknown['current']} current and {cache_unknown['baseline']} baseline first-answer "
                                  "samples lacked usable prompt-cache evidence and are excluded from cached and uncached rows.",
                                  preserve_failure=True)
-                        if cache_share_changed:
-                            warn("cache_share_changed",
-                                 f"The share of first answers with cached prompt tokens changed from "
-                                 f"{float(cache_shares[1]):.0%} to {float(cache_shares[0]):.0%}; cached and uncached "
-                                 "requests are different populations between the runs, so this row is not like-for-like.")
+                        if cache_share_warning:
+                            warn("cache_share_changed", cache_share_warning)
                     if warnings:
                         if initial_uncertainty:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})

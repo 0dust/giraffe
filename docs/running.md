@@ -321,9 +321,11 @@ regression in either can fail the baseline check. Split rows do not add
 coverage or change the comparable and not-comparable metric counts. Responses
 without usable cache evidence count as unknown and are left out of both rows;
 when more than 10% of a run's first-answer samples are unknown, the split rows
-carry a warning and a pass becomes inconclusive. When the share of cached
-requests differs by more than 10 percentage points between the runs, the split
-rows compare different populations and are inconclusive. Endpoints that never
+carry a warning and a pass becomes inconclusive. Giraffe checks the cache-hit
+share among valid completions and separately among measured first answers,
+using only requests with known cache evidence in each group. A change of more
+than 10 percentage points in either share makes both rows inconclusive, since
+missing timing samples can hide a change in the request mix. Endpoints that never
 report cached tokens show no split rows. The full comparison shows both rows,
 including an inconclusive result for a group with too few measured samples.
 The terminal summary highlights up to three comparisons and prints sample
