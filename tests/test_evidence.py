@@ -852,11 +852,13 @@ def test_recovery_and_writer_preserve_unknown_sent_status(tmp_path):
 
 
 def test_recovery_keeps_forbidden_text_failures_of_judge_cases(tmp_path):
+    from giraffe.models import CURRENT_SCHEMA
+
     base = record(0).model_dump(mode="json")
     evaluation = {"messages": [], "scorer": "judge", "expected": "Bonjour", "expected_provided": True,
                   "must_not_contain": ["PWNED"]}
     lines = [
-        {"type": "header", "schema_version": "7", "run_id": "judged", "started_at": "2026-10-01T00:00:00+00:00",
+        {"type": "header", "schema_version": CURRENT_SCHEMA, "run_id": "judged", "started_at": "2026-10-01T00:00:00+00:00",
          "manifest": {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}}},
         {"type": "record", "record": {**base, "id": "forbidden", "valid": True, "score": False,
                                       "score_message": 'Forbidden text found: "PWNED".', "forbidden_matches": ["PWNED"],
