@@ -389,3 +389,67 @@ def test_first_answer_rejects_duplicate_id_outside_timing_cohort(saved_run, targ
     initial.id = first_answer_check(saved).evidence_ids[0]
     with pytest.raises(ValueError, match="evidence membership"):
         recheck(saved, 900, "service")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("first_output_ms", True), ("elapsed_ms", "5.0"), ("valid", 1), ("http_status", "200"),
+    ("intentional", 0), ("not_dispatched", "false"), ("scheduled_ms", None),
+])
+def test_first_answer_rejects_coerced_or_missing_source_fields(saved_run, field, value):
+    _, _, path = saved_run(first_output=lambda *_: 1.0)
+    raw = json.loads(path.read_bytes())
+    row = next(r for r in raw["requests"] if r["scenario"] == "warm")
+    if value is None:
+        assert row.pop(field) is None
+    else:
+        row[field] = value
+    path.write_text(json.dumps(raw))
+    saved = load_report(path)
+    with pytest.raises(ValueError, match="measurements"):
+        recheck(saved, 500)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("first_output_p95_ms", True), ("completed", 2.0), ("affected_requests", False),
+    ("phase_affected", 0), ("raw_samples_retained", 1),
+])
+def test_first_answer_rejects_wrong_metric_types(saved_run, field, value):
+    _, _, path = saved_run(first_output=lambda *_: 1.0)
+    raw = json.loads(path.read_bytes())
+    metrics = next(c["metrics"] for c in raw["checks"] if c["id"] == "first_output")
+    container = metrics if field in metrics else metrics["timing_quality"]
+    assert container[field] == value and type(container[field]) is not type(value)
+    container[field] = value
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="does not reproduce"):
+        recheck(load_report(path), 500)
+
+
+def test_first_answer_source_checks_are_scoped_and_keep_zero_timings(saved_run):
+    from giraffe.answer_evaluation import recheck_correctness
+
+    _, saved, path = saved_run(first_output=lambda *_: 0, checks=["first_output", "correctness"],
+                              targets=targets("service", "other"), concurrency=1)
+    assert recheck(saved, 500, "service")["original"]["p95_ms"] == 0
+    raw = json.loads(path.read_bytes())
+    row = next(r for r in raw["requests"] if r["scenario"] == "warm" and r["target"] == "service")
+    check = next(c for c in raw["checks"] if c["id"] == "first_output" and c["target"] == "other")
+    check["metrics"]["first_output_p95_ms"] = 0
+    row["elapsed_ms"] = str(row["elapsed_ms"])
+    path.write_text(json.dumps(raw))
+    saved = load_report(path)
+    with pytest.raises(ValueError, match="measurements"):
+        recheck(saved, 500, "service")
+    assert recheck(saved, 500, "other")["revised"]["status"] == "pass"
+    assert recheck_correctness(saved, target="service", min_correctness=0)["revised"]["status"] == "pass"
+
+
+def test_first_answer_requires_raw_preparation_flag_outside_timing_cohort(saved_run):
+    _, _, path = saved_run()
+    raw = json.loads(path.read_bytes())
+    initial = next(r for r in raw["requests"] if r["scenario"] == "initial")
+    assert "first_output" in initial["check_ids"]
+    initial["not_dispatched"] = 0
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="measurements"):
+        recheck(load_report(path), 500)

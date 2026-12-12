@@ -171,6 +171,38 @@ def test_experiment_invalid_sides_keep_later_pairs(tmp_path, failure):
     assert all(secret not in response.text for secret in ("PROMPT_QUOTE", "ANSWER_QUOTE", "TEST_SENTINEL", str(tmp_path)))
 
 
+@pytest.mark.parametrize("failure", ["object", "list", "bad-status", "excerpt"])
+def test_cut_short_load_validates_issues_before_labeling_the_side(tmp_path, failure):
+    for index, name in enumerate("abcd"):
+        report, path = _saved_load(tmp_path, name, index)
+        if name != "b":
+            continue
+        point = report.checks[0].metrics["points"][0]
+        private = {"prompt": "PRIVATE_PROMPT", "answer": "PRIVATE_ANSWER", "evidence_ids": ["r-47"]}
+        point.update(cut_short=True, window_reason=private)
+        if failure == "list":
+            point["window_reason"] = [private]
+        elif failure == "bad-status":
+            point.update(status={}, window_reason="PRIVATE_REASON")
+        elif failure == "excerpt":
+            point["window_reason"] = "Expected: PRIVATE_PROMPT\nReceived: PRIVATE_ANSWER\nRun stopped."
+        path.write_text(report.model_dump_json())
+
+    response = _experiment(_browser(tmp_path), _pair("a", "b"), _pair("c", "d"))
+    assert response.status_code == 200, response.text
+    broken, intact = response.json()["pairs"]
+    assert broken["status"] == "invalid" and broken["deltas"] is None
+    assert intact["status"] == "matched"
+    assert "PRIVATE_" not in response.text and "r-47" not in response.text
+    if failure == "excerpt":
+        assert broken["reasons"] == ["B: Run stopped."]
+        assert broken["b"]["observation"]["delivery"]["reason"] == "Run stopped."
+        assert "issues" not in broken["b"]["observation"]
+    else:
+        assert broken["reasons"] == ["B: Saved Load observations are invalid."]
+        assert broken["b"]["observation"] is None
+
+
 @pytest.mark.parametrize("metadata", [{"state": {}}, {"state": "completed", "events": [None]}])
 def test_malformed_lifecycle_keeps_later_pairs_and_returns_recheck_unavailable(tmp_path, metadata):
     for index, name in enumerate("abcd"):

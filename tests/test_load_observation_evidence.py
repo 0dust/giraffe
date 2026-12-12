@@ -104,3 +104,35 @@ def test_fallback_attributes_only_delays_supported_by_metric_evidence():
     result = observe(report)
     assert result["timing"]["qualified"] == {"first_answer": True, "completion": False, "generation": False}
     assert result["timing"]["generation_status"] == "unknown"
+
+
+@pytest.mark.parametrize("pattern", ["concurrent", "constant"])
+@pytest.mark.parametrize("status", ["timeout", "failed"])
+def test_terminal_request_must_fit_inside_window_but_is_not_a_completion(tmp_path, pattern, status):
+    ended = {"status": status, "valid": False, "score": None, "output_tokens": None,
+             "dispatch_ms": 20, "elapsed_ms": 1480, "completed_ms": 1500}
+    a = _report("a", 0, pattern=pattern, work=[{}, ended], drain=.5)
+    b = _report("b", 1, pattern=pattern, work=[{}, ended])
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    valid = pair["a"]["observation"]
+    assert valid["issues"] == []
+    assert valid["window"]["completed_during_sending"] == 1
+    assert valid["window"]["completed_during_drain"] == 0
+    assert valid["rates"]["completed_requests_per_second"] == pytest.approx(1 / 1.5)
+    assert not pair["b"]["observation"]["window"]["consistent"]
+    assert pair["status"] == "invalid"
+    assert pair["deltas"] is pair["group_deltas"] is None
+
+
+@pytest.mark.parametrize("intentional", [False, True])
+def test_missing_point_cancellation_count_cannot_hide_a_cancelled_request(tmp_path, intentional):
+    failure = {"status": "failed", "valid": False, "score": None}
+    a = _report("a", 0, work=[{}, failure])
+    b = _report("b", 1, work=[{}, {**failure, "status": "cancelled", "intentional": intentional}])
+    point, = b.checks[0].metrics["points"]
+    del point["cancelled"]
+    assert point["groups"][0]["cancelled"] == 1
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["b"]["observation"]["delivery"]["state"] == "incomplete"
+    assert pair["status"] == "invalid"
+    assert pair["deltas"] is pair["group_deltas"] is None

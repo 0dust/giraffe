@@ -2759,7 +2759,7 @@ class RunReport(PersistedModel):
         return CURRENT_SCHEMA
 
     @cached_property
-    def _invalid_correctness_record_targets(self) -> set[str]:
+    def _invalid_reassessment_inputs(self) -> set[tuple[str, str]]:
         return set()
 
     schema_version: str = CURRENT_SCHEMA
@@ -2786,8 +2786,8 @@ class RunReport(PersistedModel):
         report = handler(value)
         if isinstance(value, dict):
             report._source_schema = value.get("schema_version")
-            from .answer_evaluation import invalid_reassessment_record_targets
-            report._invalid_correctness_record_targets = invalid_reassessment_record_targets(value, report)
+            from .answer_evaluation import invalid_reassessment_inputs
+            report._invalid_reassessment_inputs = invalid_reassessment_inputs(value, report)
         return report
 
     @model_validator(mode="after")

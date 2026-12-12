@@ -56,7 +56,7 @@ def _members_match(ids, rows):
     return len(ids) == len(rows) == len(row_ids) and set(ids) == row_ids
 
 
-def _timestamps_consistent(start, end, sending, observation, completed):
+def _timestamps_consistent(start, end, sending, observation, rows):
     # The writer stores run-relative timestamps in ms and durations in seconds.
     tolerance_ms = 1e-3
     if start is None:
@@ -69,11 +69,11 @@ def _timestamps_consistent(start, end, sending, observation, completed):
         return False
     return all(
         start - tolerance_ms <= row.completed_ms <= start + observation * 1000 + tolerance_ms
-        for row in completed or () if row.completed_ms is not None
+        for row in rows or () if row.completed_ms is not None
     )
 
 
-def _window(point, completed):
+def _window(point, rows):
     sending = _number(point.get("delivered_window_seconds"))
     observation = _number(point.get("observation_seconds"))
     recorded_drain = _number(point.get("drain_seconds"))
@@ -88,8 +88,10 @@ def _window(point, completed):
              or recorded_drain is not None and math.isclose(drain, recorded_drain, abs_tol=1e-6))
         and (point.get("sending_start_ms") is None or start is not None)
         and (point.get("sending_end_ms") is None or end is not None)
-        and _timestamps_consistent(start, end, sending, observation, completed)
+        and _timestamps_consistent(start, end, sending, observation, rows)
     )
+    # All terminal requests take time, but only completed transports count toward throughput.
+    completed = [row for row in rows if row.status == "completed"] if rows is not None else None
     finish = _completed_after(completed, end) if consistent else None
     during_sending = len(completed) - finish if finish is not None else None
     return {
@@ -113,7 +115,7 @@ def _completed_after(rows, end):
     return sum(time > end for time in times) if all(time is not None for time in times) else None
 
 
-def _delivery(point, counts):
+def _delivery(point, counts, rows):
     fields = ("not_run", "cut_short", "schedule_overflow", "local_drops", "late_arrivals",
               "not_sent", "cancelled", "not_dispatched", "load_qualified", "client_mean_inflight",
               "client_peak_inflight", "server_evidenced_concurrency", "delivery_cause", "window_reason",
@@ -124,6 +126,7 @@ def _delivery(point, counts):
     if point.get("not_run") or point.get("cut_short"):
         result.update(state="incomplete", reason=point.get("window_reason") or "Load point did not finish.")
     elif (any(point.get(name) for name in ("schedule_overflow", "not_sent", "cancelled", "not_dispatched"))
+          or any(row.status == "cancelled" or row.not_dispatched for row in rows)
           or point.get("reason_code") == "load_not_delivered"
           or (point.get("pattern") == "concurrent" and point.get("load_qualified") is False)
           or sent == 0 or (sent is not None and sent != counts["recorded"])
@@ -374,8 +377,7 @@ def observe_load(report: RunReport, *, target: str, point_id: str) -> dict:
                         for group in groups))
     if not complete:
         issues.append("Saved Load point and group membership does not match the available request records.")
-    completed = [row for row in rows if row.status == "completed"] if complete and supported else None
-    window = _window(point, completed)
+    window = _window(point, rows if complete and supported else None)
     if not window["consistent"]:
         issues.append("A consistent, positive Load observation window is unavailable.")
     seconds = window["observation_seconds"] if supported and window["consistent"] else None
@@ -384,7 +386,7 @@ def observe_load(report: RunReport, *, target: str, point_id: str) -> dict:
     cohort = _cohort(rows, arrival=arrival, groups=groups, saved_timing=saved_timing,
                      complete=complete and supported, scheduled=scheduled, seconds=seconds,
                      sending_end=point.get("sending_end_ms"))
-    delivery = _delivery(point, cohort["counts"])
+    delivery = _delivery(point, cohort["counts"], rows)
     if delivery["state"] != "delivered":
         issues.append(delivery["reason"])
 

@@ -9,7 +9,8 @@ from typing import TypedDict
 
 from . import states
 from .check_verdicts import correctness_sentence
-from .first_answer import (TIMING_MEASUREMENT_VERSION, FirstAnswerRunFacts, passing_blocker,
+from .first_answer import (FIRST_ANSWER_TIMINGS, REASSESSMENT_KEY, TIMING_MEASUREMENT_VERSION,
+                           FirstAnswerRunFacts, passing_blocker,
                            reassessment_health, recheck_user_stop, unique_evidence_ids)
 from .fixtures import without_answer_excerpts
 from .models import CURRENT_SCHEMA, Limits, RequestRecord, RunReport
@@ -202,26 +203,45 @@ def builtin_evidence(records: list[RequestRecord]) -> bool:
                and (r.evaluation is None or r.evaluation.scorer == "exact") for r in records)
 
 
-def invalid_reassessment_record_targets(raw: dict, report: RunReport) -> set[str]:
-    """For recheck only, detect absent or coerced values in the source evidence."""
-    evidence = {check.target: set(check.evidence_ids) for check in report.checks
-                if check.id == "correctness" and CORRECTNESS_REASSESSMENT_KEY in check.metrics}
-    invalid = set()
+def _valid_timings(row: dict, fields: tuple[str, ...]) -> bool:
+    return all(key in row and (row[key] is None or
+               type(row[key]) in (int, float) and -float_info.max <= row[key] <= float_info.max)
+               for key in fields)
+
+
+def _valid_outcome_fields(row: dict) -> bool:
+    return ("http_status" in row and (row["http_status"] is None or type(row["http_status"]) is int)
+            and all(type(row.get(key)) is bool for key in ("valid", "intentional")))
+
+
+def invalid_reassessment_inputs(raw: dict, report: RunReport) -> set[tuple[str, str]]:
+    """Remember coercions per target and check without preventing ordinary report reads."""
+    keys = {"first_output": REASSESSMENT_KEY, "correctness": CORRECTNESS_REASSESSMENT_KEY}
+    evidence = {(c.target, c.id): set(c.evidence_ids) for c in report.checks
+                if c.id in keys and keys[c.id] in c.metrics}
     if not evidence:
-        return invalid
+        return set()
+    invalid = {(c["target"], c["id"]) for c in raw.get("checks", []) if isinstance(c, dict)
+               and (c["target"], c["id"]) in evidence and c.get("required") is not True}
     for row in raw.get("requests", []):
-        if not isinstance(row, dict) or not isinstance(target := row.get("target"), str) or target not in evidence:
+        if not isinstance(row, dict):
             continue
-        timings = ("timing_start_ms", "first_output_ms", "stream_end_ms")
-        if (type(row.get("stream")) is not bool or any(key not in row or (
-                row[key] is not None and (type(row[key]) not in (int, float) or not -float_info.max <= row[key] <= float_info.max))
-                for key in timings)):
-            invalid.add(target)
-        if row["id"] in evidence[target] and (
-                "score" not in row or row["score"] is not None and type(row["score"]) is not bool
-                or "http_status" not in row or row["http_status"] is not None and type(row["http_status"]) is not int
-                or any(type(row.get(key)) is not bool for key in ("valid", "intentional", "not_dispatched"))):
-            invalid.add(target)
+        first, correctness = (row["target"], "first_output"), (row["target"], "correctness")
+        # A tagged preparation failure can block a pass outside the measured cohort.
+        if type(row.get("not_dispatched")) is not bool:
+            invalid.update(key for key in (first, correctness) if key in evidence and key[1] in row["check_ids"])
+        if first in evidence and row["id"] in evidence[first]:
+            if not _valid_timings(row, FIRST_ANSWER_TIMINGS) or not _valid_outcome_fields(row):
+                invalid.add(first)
+        if correctness in evidence:
+            # Any request on this target can provide overlap, only selected answers supply scores.
+            if type(row.get("stream")) is not bool or not _valid_timings(
+                    row, ("timing_start_ms", "first_output_ms", "stream_end_ms")):
+                invalid.add(correctness)
+            if row["id"] in evidence[correctness] and (
+                    "score" not in row or row["score"] is not None and type(row["score"]) is not bool
+                    or not _valid_outcome_fields(row)):
+                invalid.add(correctness)
     return invalid
 
 
@@ -323,8 +343,10 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
         target = targets[0]
     if targets.count(target) != 1:
         raise ValueError(f"Target {target!r} is missing or ambiguous.")
+    selected = config.get("checks")
     checks = [c for c in report.checks if c.target == target and c.id == "correctness"]
-    if len(checks) != 1 or not checks[0].required or checks[0].status == "skipped":
+    if (not isinstance(selected, list) or selected.count("correctness") != 1
+            or len(checks) != 1 or not checks[0].required or checks[0].status == "skipped"):
         raise ValueError(f"No unique selected Answer correctness check for target {target!r}.")
     check = checks[0]
     if config.get("custom_fixtures") or config.get("request_source") != "builtin" or manifest.get("request_pack"):
@@ -354,8 +376,8 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
     ids = [r.id for r in records]
     if ids != check.evidence_ids or not unique_evidence_ids(target_records, report.requests):
         raise ValueError("Recorded Answer correctness evidence membership is missing or incompatible.")
-    if target in report._invalid_correctness_record_targets or not _counts_consistent(records):
-        raise ValueError("Recorded Answer correctness measurements or scores are missing or incompatible.")
+    if (target, check.id) in report._invalid_reassessment_inputs or not _counts_consistent(records):
+        raise ValueError("Recorded Answer correctness selection, measurements or scores are missing or incompatible.")
     if correctness_preparation_failure(target_records) != facts["preparation_failure"]:
         raise ValueError("Required preparation evidence is missing or incompatible.")
     effective = manifest.get("effective_checks")

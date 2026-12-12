@@ -177,6 +177,8 @@ class Window(BaseModel):
 
 
 class Observation(Cohort):
+    # Pair reasons carry these once, after validating the entire observation.
+    issues: list[PublicReason] = Field(exclude=True)
     window: Window
     delivery: Delivery
     groups: list[Group]
@@ -406,10 +408,13 @@ def validate_experiment_side(side: dict) -> list[str]:
         if side[field] is None:
             continue
         try:
-            model.model_validate(side[field])
+            validated = model.model_validate(side[field])
         except ValidationError:
             side[field] = None
             issues.append(reason)
+        else:
+            if isinstance(validated, Observation):
+                issues.extend(validated.issues)
     return issues
 
 

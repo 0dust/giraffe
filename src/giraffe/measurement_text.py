@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from .launch_settings import setting_change_text
+from .models import SHAPES, load_shape_label
 from .performance import SPEC_DECODE_ROWS
 
 
@@ -61,8 +62,7 @@ def _delta(value: float | None) -> str:
     return "unavailable" if value is None else f"{value:+.6g}"
 
 
-def _generation_heading(observation: dict) -> str:
-    heading = "Generation pace (tokens/s)"
+def _generation_heading(observation: dict, heading: str = "Generation pace (tokens/s)") -> str:
     count = observation["generation"]["count"]
     reasons = []
     if count != observation["counts"]["valid"]:
@@ -156,6 +156,50 @@ def _deployment_lines(diff: dict) -> Iterator[str]:
         yield f"  Unknown deployment fields: {len(unknown)} (listed in --json)."
 
 
+def _difference_lines(deltas: dict, *, group: bool = False) -> Iterator[str]:
+    rates = (
+        ("correct_work_per_second", "correct, timely answers/s"),
+        ("completed_requests_per_second", "completed requests/s"),
+        ("aggregate_output_tokens_per_second", "output tokens/s"),
+    )
+    performance = (
+        ("first_answer_p95_ms", "first answer p95 (ms)"),
+        ("completion_p95_ms", "completion p95 (ms)"),
+        ("generation_p50_tokens_per_second", "median generation pace (tokens/s)"),
+        ("correct_fraction", "correct fraction"), ("error_rate", "error rate"),
+    )
+
+    def differences(fields):
+        return ", ".join(f"{label} {_delta(deltas.get(key))}" for key, label in fields)
+
+    if group:
+        yield "      Rates: " + differences(rates)
+        yield "      Performance: " + differences(performance)
+        yield "      Other percentiles: " + differences((
+            ("first_answer_p50_ms", "first answer p50 (ms)"),
+            ("completion_p50_ms", "completion p50 (ms)"),
+            ("generation_p95_tokens_per_second", "generation p95 (tokens/s)"),
+        ))
+    else:
+        yield "  Observed rate differences (B minus A): " + differences(rates)
+        yield "  Other performance differences (positive favors B): " + differences(performance)
+
+
+def _group_lines(pair: dict) -> Iterator[str]:
+    sides = {side: {group["shape"]: group for group in pair[side]["observation"]["groups"]}
+             for side in ("a", "b")}
+    for shape, deltas in pair["group_deltas"].items():
+        yield f"    {load_shape_label(shape) if shape in SHAPES else shape}"
+        for side, groups in sides.items():
+            group = groups[shape]
+            counts = group["counts"]
+            goodput = group["goodput"]["state"].replace("_", " ")
+            samples = f"{group['generation']['count']}/{counts['valid']} generation samples"
+            yield (f"      {side.upper()}: {counts['valid']} valid, {counts['scored']} scored, goodput {goodput}, "
+                   f"{_generation_heading(group, samples)}")
+        yield from _difference_lines(deltas, group=True)
+
+
 def experiment_lines(result: dict) -> list[str]:
     summary = result["summary"]
     lines = [
@@ -171,21 +215,10 @@ def experiment_lines(result: dict) -> list[str]:
         lines.extend(f"  {reason}" for reason in pair["reasons"])
         deltas = pair["deltas"]
         if deltas is not None:
-            lines.append("  Observed rate differences (B minus A): " + ", ".join(
-                f"{label} {_delta(deltas.get(key))}" for key, label in (
-                    ("correct_work_per_second", "correct, timely answers/s"),
-                    ("completed_requests_per_second", "completed requests/s"),
-                    ("aggregate_output_tokens_per_second", "output tokens/s"),
-                )
-            ))
-            lines.append("  Other performance differences (positive favors B): " + ", ".join(
-                f"{label} {_delta(deltas.get(key))}" for key, label in (
-                    ("first_answer_p95_ms", "first answer p95 (ms)"),
-                    ("completion_p95_ms", "completion p95 (ms)"),
-                    ("generation_p50_tokens_per_second", "median generation pace (tokens/s)"),
-                    ("correct_fraction", "correct fraction"), ("error_rate", "error rate"),
-                )
-            ))
+            lines.extend(_difference_lines(deltas))
+            if len(pair["group_deltas"]) > 1:
+                lines.append(f"  Differences by Load group. {result['delta_direction']}")
+                lines.extend(_group_lines(pair))
         lines.extend(f"  {warning}" for warning in pair.get("warnings", []))
         if pair.get("identity_changes"):
             lines.append("  Observed identity changes: " + ", ".join(pair["identity_changes"]))

@@ -1,6 +1,6 @@
 """Compare independent saved Load pairs without promoting a configuration."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from datetime import datetime
 import json
@@ -14,7 +14,7 @@ from .analysis_wire import validate_experiment_side
 from .cli_parser import load_report
 from .deployment import deployment_diff, sanitize
 from .load_observations import observe_load
-from .models import RunReport, known_request_counts
+from .models import SHAPES, RunReport, known_request_counts, load_shape_label
 from .performance import SPEC_DECODE_ROWS
 from .reporting import (
     _LOAD_POINT_FIELDS, _acceptance_status, _load_work_comparison, _recorded_url, compare_baseline,
@@ -96,8 +96,6 @@ def _assess_side(source, reader, target, point_id):
         issues.append(str(error))
     except (AttributeError, KeyError, OverflowError, TypeError):
         issues.append("Saved Load metadata is invalid.")
-    else:
-        issues.extend(side["observation"]["issues"])
     issues.extend(validate_experiment_side(side))
     return side, report, issues
 
@@ -235,26 +233,64 @@ def _repeatability(a, b):
     }
 
 
+_WORK_WARNINGS = {
+    "input_work_changed": "Observed input work differs",
+    "output_work_changed": "Generated output lengths differ",
+    "requested_work_changed": "The measured requests differ",
+    "request_mix_changed": "The mix of measured requests differs",
+    "stream_options_changed": "Streaming options differ",
+}
+_WORK_METRICS = {
+    "latency_ms": "completion p50", "latency_p95_ms": "completion p95",
+    "first_output_ms": "first answer p50", "first_output_p95_ms": "first answer p95",
+    "generation_tokens_per_second": "generation pace", "output_tokens_per_second": "per-request output rate",
+}
+
+
+def _work_warnings(entry, point_id, shapes):
+    # Acceptance can still pass when the baseline cannot compare timing for
+    # equivalent work. Use known codes, never arbitrary text from the report.
+    affected = defaultdict(set)
+    for row in entry["comparisons"]:
+        point = row.get("load_point") or {}
+        shape, metric = point.get("shape"), row.get("metric")
+        if (row.get("check") != "load" or point.get("point_id") != point_id
+                or shape not in shapes or metric not in _WORK_METRICS):
+            continue
+        for warning in row.get("warnings", []):
+            code = warning.get("code")
+            if code in _WORK_WARNINGS:
+                affected[shape, code].add(metric)
+    for (shape, code), metrics in affected.items():
+        scope = f" for {load_shape_label(shape)}" if len(shapes) > 1 and shape in SHAPES else ""
+        labels = ", ".join(label for key, label in _WORK_METRICS.items() if key in metrics)
+        yield (f"{_WORK_WARNINGS[code]}{scope}. The baseline comparison is inconclusive for {labels}. "
+               "Delivery rates may also reflect this difference.")
+
+
 def _comparison(a, b, target, point_id):
     compared = compare_baseline(b, a).baseline
     entry = next((item for item in compared["targets"] if item["target"] == target), None)
     if entry is None:
-        return None, {}, ["The target has no baseline comparison."]
+        return None, {}, ["The target has no baseline comparison."], []
     load = entry.get("load_test") or {}
     point = next((row for row in load.get("points", [])
                   if all((row.get(side) or {}).get("id") == point_id for side in ("baseline", "current"))), None)
     baseline = {"status": entry["status"], "reason": entry["summary"], "point": point}
+    warnings = []
     if point is None:
         reasons = list(entry["reasons"]) or ["The selected Load point did not match in the baseline comparison."]
     elif point["acceptance_change"] == states.LOAD_ACCEPTANCE_WORK_CHANGED:
         reasons = [point["reason"]]
     else:
-        work_reason, mix_changed = _load_work_comparison(
-            _load_records(b, target, point_id), _load_records(a, target, point_id))
+        current = _load_records(b, target, point_id)
+        work_reason, mix_changed = _load_work_comparison(current, _load_records(a, target, point_id))
         reasons = [work_reason] if work_reason else []
         if mix_changed:
             reasons.append("The request mix differs by more than 10 percentage points.")
-    return sanitize(baseline, bounded=False), sanitize(entry["identity_changes"], bounded=False), reasons
+        if not reasons:
+            warnings.extend(_work_warnings(entry, point_id, {row.load_point.get("shape") for row in current}))
+    return sanitize(baseline, bounded=False), sanitize(entry["identity_changes"], bounded=False), reasons, warnings
 
 
 def _compare_pair(order, a, b, target, point_id):
@@ -322,12 +358,13 @@ def _compare_pair(order, a, b, target, point_id):
     if (a_obs is not None and b_obs is not None and a_report.run_id != b_report.run_id
             and not any(run.observations.get("interrupted") for run in (a_report, b_report))):
         try:
-            pair["baseline"], pair["identity_changes"], compatibility = _comparison(
+            pair["baseline"], pair["identity_changes"], compatibility, work_warnings = _comparison(
                 a_report, b_report, target, point_id)
-        except (KeyError, TypeError, AttributeError, ValueError):
+        except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
             reasons.append("Saved report metadata is invalid for the baseline comparison.")
         else:
             reasons.extend(compatibility)
+            warnings.extend(work_warnings)
             if pair["identity_changes"]:
                 warnings.append("Recorded target identity fields differ.")
     if reasons:

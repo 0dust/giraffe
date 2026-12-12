@@ -423,3 +423,71 @@ def test_unverifiable_preparation_has_no_delta(tmp_path, missing):
     assert pair["status"] == "invalid"
     assert pair["deltas"] is None
     assert any("could not be established" in reason for reason in pair["reasons"])
+
+
+def test_saved_experiment_preserves_input_work_warning_alongside_deltas(tmp_path):
+    from giraffe.analysis_wire import public_experiment
+    from giraffe.measurement_text import experiment_lines
+
+    a, b = (
+        _report(name, minute, sending=2, work=[
+            dict(input_tokens=tokens, elapsed_ms=ms, first_output_ms=.7 * ms,
+                 dispatch_ms=i * ms, completed_ms=(i + 1) * ms)
+            for i in range(2000 // ms)
+        ])
+        for minute, (name, ms, tokens) in enumerate((("a", 100, 128), ("b", 50, 200)))
+    )
+    result = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))
+    pair, = result["pairs"]
+    assert pair["status"] == "matched"
+    assert pair["baseline"]["point"]["status"] == "pass"
+    assert pair["deltas"]["first_answer_p95_ms"] == 35
+    assert pair["deltas"]["completion_p95_ms"] == 50
+    assert pair["deltas"]["correct_work_per_second"] == 10
+    warning, = [item for item in pair["warnings"] if "Observed input work" in item]
+    assert "first answer p95" in warning and "completion p95" in warning
+    assert "\n".join(experiment_lines(result)).count(warning) == 1
+    assert public_experiment(result).pairs[0].warnings.count(warning) == 1
+
+
+def test_work_warning_scopes_to_the_affected_load_group_and_metrics(tmp_path):
+    a, b = (_report(name, i, mixed=True, work=[{}, dict(output_tokens=10 + 10 * i)])
+            for i, name in enumerate("ab"))
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched"
+    warning, = [item for item in pair["warnings"] if "output lengths" in item]
+    assert "Medium input" in warning and "Short input" not in warning
+    assert "completion" in warning and "first answer" not in warning
+    assert not any("sample" in item.lower() for item in pair["warnings"])
+
+
+def test_work_warning_from_later_load_point_does_not_affect_selected_pair(tmp_path):
+    a, b = _report("a", 0), _report("b", 1)
+    for i, run in enumerate((a, b)):
+        other = _report("other", i, point_id="later", level=2)
+        point, = other.checks[0].metrics["points"]
+        point.update(sending_start_ms=1200, sending_end_ms=2200)
+        for row in other.requests:
+            row.dispatch_ms += 1200
+            row.completed_ms += 1200
+            row.input_tokens = 200 if i else 128
+        run.checks[0].metrics["points"].append(point)
+        run.requests.extend(other.requests)
+    target, = compare_baseline(b, a).baseline["targets"]
+    assert any(w["code"] == "input_work_changed" for row in target["comparisons"]
+               if row["load_point"]["point_id"] == "later" for w in row["warnings"])
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched"
+    assert not any("input work" in item for item in pair["warnings"])
+
+
+def test_overflowing_baseline_limit_does_not_hide_later_pairs(tmp_path):
+    a, b, c, d = [_report(name, i) for i, name in enumerate("abcd")]
+    b.manifest["config"]["limits"]["min_samples"] = "overflow"
+    bad = tmp_path / "bad.json"
+    bad.write_text(b.model_dump_json().replace('"overflow"', '1e999'))
+    broken, healthy = _compare(("AB", _save(tmp_path, a), str(bad)),
+                               ("AB", _save(tmp_path, c), _save(tmp_path, d)))["pairs"]
+    assert broken["status"] == "invalid" and broken["deltas"] is None
+    assert "Saved report metadata is invalid for the baseline comparison." in broken["reasons"]
+    assert healthy["status"] == "matched"

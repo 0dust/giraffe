@@ -19,6 +19,8 @@ REASSESSMENT_KEY = "first_answer_reassessment"
 _LEGACY_REASSESSMENT_VERSION = 1
 REASSESSMENT_VERSION = 2
 METRIC = "first_output_ms"
+FIRST_ANSWER_TIMINGS = (METRIC, "elapsed_ms", "timing_start_ms", "dispatch_ms",
+                        "completed_ms", "scheduled_ms", "dispatch_lag_ms")
 
 
 class FirstAnswerRunFacts(TypedDict):
@@ -152,8 +154,7 @@ def first_answer_inputs(records: list[RequestRecord], facts: FirstAnswerRunFacts
                         published_reason: str, *, version: int, run_id: str, target: str) -> str:
     """Bind adjudication inputs even when a change would leave the original verdict unchanged."""
     measurements = [(r.id, r.scenario, request_outcome(r), r.status, r.valid, r.http_status, [
-        None if value is None else float(value) for value in (r.first_output_ms, r.elapsed_ms,
-            r.timing_start_ms, r.dispatch_ms, r.completed_ms, r.scheduled_ms, r.dispatch_lag_ms)
+        None if (value := getattr(r, field)) is None else float(value) for field in FIRST_ANSWER_TIMINGS
     ]) for r in records]
     payload = (measurements, facts, None if limit is None else float(limit), min_samples, reassessment_health(health),
                float(threshold), published_reason)
@@ -166,6 +167,12 @@ def first_answer_inputs(records: list[RequestRecord], facts: FirstAnswerRunFacts
 
 def _valid_limit(limit: object) -> bool:
     return type(limit) in {int, float} and 0 < limit <= float_info.max
+
+
+def _same_metric(measured: object, saved: object) -> bool:
+    # A duration can be written as an integer. Counts and flags must retain their types.
+    return measured == saved and (type(measured) is type(saved) or
+                                  type(measured) is float and type(saved) is int)
 
 
 def _unavailable(reason: str) -> ValueError:
@@ -198,8 +205,10 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
         target = targets[0]
     if targets.count(target) != 1:
         raise _unavailable(f"target {target!r} is missing or ambiguous")
-    checks = [c for c in report.checks if c.target == target and c.id == "first_output" and c.required]
-    if len(checks) != 1 or checks[0].status == "skipped":
+    selected = config.get("checks")
+    checks = [c for c in report.checks if c.target == target and c.id == "first_output"]
+    if (not isinstance(selected, list) or selected.count("first_output") != 1
+            or len(checks) != 1 or not checks[0].required or checks[0].status == "skipped"):
         raise _unavailable(f"no unique selected First answer check for target {target!r}")
     check = checks[0]
     saved = check.metrics.get(REASSESSMENT_KEY)
@@ -217,6 +226,8 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
     ids = [r.id for r in records]
     if ids != check.evidence_ids or not unique_evidence_ids(records, report.requests):
         raise _unavailable("recorded First answer evidence membership is missing or incompatible")
+    if (target, check.id) in report._invalid_reassessment_inputs:
+        raise _unavailable("recorded First answer selection or measurements are missing or incompatible")
     if first_answer_preparation_failure(target_records) != facts["preparation_failure"]:
         raise _unavailable("required preparation evidence is missing or incompatible")
     effective = manifest.get("effective_checks")
@@ -258,9 +269,11 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
                 "status": status, "reason": reason, "evidence_ids": list(ids)}, metrics, quality
 
     old, old_metrics, old_quality = evaluate(original["first_output_ms"])
-    if (old_quality.get("scope") != "request_intervals" or old_quality != saved_quality
+    if (old_quality.get("scope") != "request_intervals" or old_quality.keys() != saved_quality.keys()
+            or any(not _same_metric(value, saved_quality[key]) for key, value in old_quality.items())
             or old["status"] != check.status or old["reason"] != saved.get("reason")
-            or any(old_metrics.get(key) != check.metrics.get(key) for key in
+            or "first_output_p95_ms" not in check.metrics
+            or any(not _same_metric(old_metrics.get(key), check.metrics.get(key)) for key in
                    ("first_output_p95_ms", "completed", "reason_code", "violations", "unattributed_timing_violations"))):
         raise _unavailable("saved evidence does not reproduce the original First answer result")
     published_reason = recheck_user_stop(check, facts, len(report.requests)) or published_reason

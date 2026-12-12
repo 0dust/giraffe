@@ -97,3 +97,29 @@ async def test_web_created_run_supports_both_rechecks(tmp_path, client, capsys):
             response = await http.post(f"/api/runs/{identifier}/recheck", json={"target": "local", field: limit})
             assert response.status_code == 422
             assert "evaluation inputs" in response.text
+
+
+@pytest.mark.parametrize(("check_id", "field", "limit"), [
+    ("first_output", "first_output_ms", 500), ("correctness", "min_correctness", .9),
+])
+@pytest.mark.parametrize("damage", ["missing_required", "coerced_required", "not_selected"])
+def test_recheck_requires_explicit_saved_selection(saved_run, no_endpoint, tmp_path,
+                                                   check_id, field, limit, damage):
+    _, _, path = saved_run(checks=["first_output", "correctness"])
+    report = json.loads(path.read_bytes())
+    selected = next(c for c in report["checks"] if c["id"] == check_id)
+    if damage == "missing_required":
+        del selected["required"]
+    elif damage == "coerced_required":
+        selected["required"] = 1
+    else:
+        report["manifest"]["config"]["checks"].remove(check_id)
+    folder = tmp_path / "history"
+    folder.mkdir()
+    (folder / "report.json").write_text(json.dumps(report))
+    no_endpoint()
+    http = _browser(tmp_path)
+    assert http.get("/api/runs/history").status_code == 200
+    response = http.post("/api/runs/history/recheck", json={"target": "service", field: limit})
+    assert response.status_code == 422, response.text
+    assert main(["recheck", str(folder), "--" + field.replace("_", "-"), str(limit)]) == 4

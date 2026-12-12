@@ -75,6 +75,7 @@ def test_experiment_cli_preserves_orders_deltas_and_invalid_attempts(tmp_path, c
     assert "Pair 1 (A then B): matched" in text
     assert "Pair 2 (B then A): matched" in text
     assert "Pair 3 (A then B): invalid" in text
+    assert "Differences by Load group" not in text
     assert "Positive performance differences favor B" in text
     assert "Total completed output tokens: 20" in text
     assert "drain seconds 0.25" in text and "observation seconds 1.25" in text
@@ -144,3 +145,39 @@ def test_experiment_cli_distinguishes_delayed_generation_from_missing_samples(tm
     text = " ".join(capsys.readouterr().out.split())
     assert "0/1 samples" in text and "missing samples" in text
     assert "client scheduling delay" not in text
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_experiment_cli_shows_opposing_mixed_group_deltas(tmp_path, capsys, delayed):
+    def mixed(name, minute, phases):
+        rows = []
+        start = 150
+        for elapsed, first in phases * 11:
+            rows.append({"dispatch_ms": start, "completed_ms": start + elapsed,
+                         "elapsed_ms": elapsed, "first_output_ms": first})
+            start += elapsed
+        run = _report(name, minute, mixed=True, work=rows, sending=1.2)
+        run.observations["client_timing_health"] = {"schema_version": 1, "windows": []}
+        return run
+
+    a = mixed("a", 1, [(30, 20), (60, 40)])
+    b = mixed("b", 0, [(60, 40), (30, 20)])
+    if delayed:
+        b.observations["client_timing_health"]["windows"].append({"start_ms": 0, "end_ms": 200, "lag_ms": 150})
+    assert main(["experiment", "--target", "local", "--point", "point", "--pair", "BA",
+                 _save(tmp_path, a), _save(tmp_path, b)]) == 0
+    text = " ".join(capsys.readouterr().out.split())
+    overall, groups = text.split("Differences by Load group")
+    assert "B then A" in overall
+    assert "B minus A for rates" in groups and "A minus B for latency and error rate" in groups
+    short, medium = groups.split("Medium input → Short output")
+    assert "Short input → Short output" in short
+    assert "A: 11 valid, 11 scored" in short and "B: 11 valid, 11 scored" in short
+    assert "first answer p95 (ms) +20" in medium and "completion p95 (ms) +30" in medium
+    if delayed:
+        assert "completion p95 (ms) unavailable" in short
+        assert "client scheduling delay" in short
+        assert "correct, timely answers/s unavailable" in short
+    else:
+        assert "completion p95 (ms) +0" in overall
+        assert "first answer p95 (ms) -20" in short and "completion p95 (ms) -30" in short
