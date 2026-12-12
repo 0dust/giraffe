@@ -1848,6 +1848,10 @@ def _dcgm_device(gpu, state, n, *, clock=None):
     labels = f'gpu="{gpu}",UUID="GPU-{gpu}",hostname="h"'
     if state == "placeholder":
         return [f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000"}} 0']
+    if state == "labeled":
+        # A GPU off the bus: dcgm-exporter 4.10 keeps its windowed rolling counts for up to W.
+        return [f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000",clock_event="{event}"}} {count}'
+                for event, count in (("gpu_idle", 280 - n), ("power_cap", 40 + n))]
     if state == "absent":
         return []
     stamp = f" {int((time.time() - 600) * 1000)}" if state == "stale" else ""
@@ -1865,8 +1869,8 @@ def _dcgm_body(devices, *, clock=None):
 
 
 @pytest.mark.parametrize("order", [("0", "1"), ("1", "0")])
-@pytest.mark.parametrize("final,verdict", [("placeholder", "inconclusive"), ("stale", "inconclusive"),
-                                           ("absent", "fail")])
+@pytest.mark.parametrize("final,verdict", [("placeholder", "inconclusive"), ("labeled", "inconclusive"),
+                                           ("stale", "inconclusive"), ("absent", "fail")])
 def test_gpu_final_placeholder_keeps_the_device_listed(monkeypatch, order, final, verdict):
     # Review 4897166061 (F1): GPU 0 has only the unlabeled clock-event zero in the final scrape.
     start = _dcgm_body([(gpu, "fresh") for gpu in order])
@@ -1880,6 +1884,22 @@ def test_gpu_final_placeholder_keeps_the_device_listed(monkeypatch, order, final
     assert rows["1"]["disappeared_at_snapshot"] is None
     if verdict == "inconclusive":
         assert result.summary.startswith("GPU device samples are stale or missing in the first or last")
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_gpu_end_scrape_with_only_labeled_counts_is_not_fresh(monkeypatch, devices):
+    # Review V4-1: every GPU lost at the end while the exporter keeps its labeled rolling counts.
+    gpus = [str(gpu) for gpu in range(devices)]
+    start = _dcgm_body([(gpu, "fresh") for gpu in gpus], clock=("gpu_idle", 280))
+    end = _dcgm_body([(gpu, "labeled") for gpu in gpus])
+    window, result = _gpu_listing_run(monkeypatch, [start, end])
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.status == "inconclusive", result.summary
+    assert result.summary.startswith("GPU end scrape did not return fresh device samples")
+    assert all(row["disappeared_at_snapshot"] is None and not row["fresh_in_first_and_last_snapshot"]
+               for row in result.metrics["devices"])
+    assert result.metrics["completed"] == 1
+    assert all("throttling" not in snap["unavailable"] for snap in result.metrics["snapshots"])
 
 
 def test_gpu_constant_rolling_clock_count_is_not_coverage(monkeypatch):
@@ -1908,6 +1928,27 @@ def test_gpu_incomplete_window_override_still_applies_with_samples(monkeypatch):
     assert window["complete"] is False and result.metrics["gpu_samples_seen"] is True
     assert result.status == "inconclusive"
     assert result.summary.startswith("GPU observation window shorter than exporter refresh.")
+
+
+def test_gpu_snapshot_view_marks_clock_counts_as_rolling(monkeypatch):
+    import json
+    import subprocess
+    from pathlib import Path
+
+    body = _dcgm_body([("0", "fresh"), ("1", "placeholder")], clock=("hw_slowdown", 2))
+    _, result = _gpu_listing_run(monkeypatch, [body])
+    snapshots = result.metrics["snapshots"]
+    assert all("throttling" not in snap["unavailable"] for snap in snapshots)
+    module = (Path(__file__).parents[1] / "src/giraffe/static/run-view.mjs").as_uri()
+    script = (f"import {{renderGpuSnapshots}} from {json.dumps(module)}; "
+              f"console.log(renderGpuSnapshots({json.dumps(snapshots[-1:])}))")
+    html = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True,
+                          check=True).stdout
+    assert "Unavailable: " not in html and "DCGM_FI_DEV_FB_USED_BYTES" in html
+    assert html.count("Rolling count over 300s") == 2
+    assert "No clock events reported in window" in html
+    row = next(part for part in html.split("<tr>") if "Rolling count" in part and "No clock events" not in part)
+    assert '<td class="mono">2</td>' in row
 
 
 def _dcgm_4_10_body(*, drop_measurements=()):
@@ -1941,9 +1982,10 @@ def test_gpu_dcgm_exporter_4_10_clock_event_rows_through_the_runner(monkeypatch,
     assert result.status == verdict, result.summary
     assert result.metrics["clock_events_published"] is True and len(result.metrics["devices"]) == 2
     assert all(row["disappeared_at_snapshot"] is None for row in result.metrics["devices"])
-    listed = result.metrics["snapshots"][0]["gpu_listed_only"]
+    listed = [row["labels"] for row in result.metrics["snapshots"][0]["gpu_clock_counts"]]
     assert [entry["gpu"] for entry in listed] == ["0", "1"]
     assert set(listed[0]) == {"gpu", "UUID", "pci_bus_id", "device", "modelName", "hostname", "window_size_in_ms"}
+    assert all("throttling" not in snap["unavailable"] for snap in result.metrics["snapshots"])
     assert all(not sample["stale"] and sample["sample_timestamp_ms"] is None
                for snap in result.metrics["snapshots"] for sample in snap["samples"])
 

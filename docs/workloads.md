@@ -1087,16 +1087,19 @@ no repeated in-run adverse clock events were observed, or, for devices without t
 series, that slowdown is not monitored (`clock_events_published`: `true`, `false`
 or `"partial"`).
 
-The exporter writes one unlabeled zero row both when no clock events occurred and
-when it had no usable samples. Giraffe treats that row as a listing, not a
-measurement: it names the device, so the device is not absent and gets a report
-row, and a scrape with only such rows still counts for absence and as the last GPU
-scrape. It never makes a device fresh, never starts the observation window or a
-device's first scrape, and adds no clock-event count. A device listed only by that
-row in the last GPU scrape is inconclusive, not "disappeared"; one missing from it
-entirely fails. A GPU that leaves the bus keeps emitting this row (the exporter's
-watch list is fixed at start), so with clock events enabled it reads as
-inconclusive, not "disappeared". If every scrape has only such rows, the check is
+Every `DCGM_EXP_CLOCK_EVENTS_COUNT` row is a rolling count, not a measurement. The
+exporter also writes one unlabeled zero row both when no clock events occurred and
+when it had no usable samples; that row carries no count. A clock-event row names
+the device, so the device is not absent and gets a report row, and a scrape with
+only such rows still counts for absence and as the last GPU scrape. It never makes
+a device fresh, never starts the observation window or a device's first scrape, and
+does not count as a scraped snapshot in `completed`. A device with only clock-event
+rows in the last GPU scrape is inconclusive, not "disappeared"; one missing from it
+entirely fails. A GPU that leaves the bus keeps emitting these rows (the exporter's
+watch list is fixed at start, and labeled counts last up to one window), so with
+clock events enabled it reads as inconclusive, not "disappeared". The server
+`throttling` metric is the largest adverse rolling count and may include time
+before the run. If every scrape has only such rows, the check is
 inconclusive and says the exporter lists devices but publishes no GPU
 measurements. If `targets[].deployment.hardware.gpu_count` declares more devices
 than observed, coverage is inconclusive.

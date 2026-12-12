@@ -1766,6 +1766,9 @@ _GPU_FAMILIES = {"memory", "utilization", "temperature", "throttling", "device_e
 def _gpu_snapshot(snapshot):
     samples = [s for s in snapshot.get("samples", []) if s["family"] in _GPU_FAMILIES]
     families = {s["family"] for s in samples if not s["stale"]}
+    # Clock-event rows are rolling counts kept outside samples; publishing them makes throttling available.
+    if snapshot.get("gpu_clock_counts"):
+        families.add("throttling")
     return {**snapshot, "samples": samples, "unavailable": sorted(set(_GPU_FAMILIES)-families)}
 
 

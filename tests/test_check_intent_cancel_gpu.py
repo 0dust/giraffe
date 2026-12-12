@@ -166,7 +166,7 @@ def test_gpu_device_transient_absence_warns():
 
 def test_gpu_successful_scrape_without_gpu_families_is_ignored():
     first = snapshot(timestamp=time.time()*1000)
-    empty = first | {"status": "available", "samples": []}
+    empty = first | {"status": "available", "samples": [], "gpu_clock_counts": []}
     metrics, status, summary = telemetry.assess_gpu([first, empty], 60)
     assert status == "pass"
     assert metrics["completed"] == 1
@@ -236,7 +236,8 @@ def test_gpu_identity_does_not_merge_hosts_or_borrow_freshness(uuid):
     snaps = [snapshot(), snapshot({"0": [101, 30, 45, 0, 0]})]
     for snap in snaps:
         other = snapshot()["samples"]
-        for samples, instance in ((snap["samples"], "nodeA"), (other, "nodeB")):
+        # Clock-event rolling counts carry the same device labels as the samples.
+        for samples, instance in ((snap["samples"] + snap["gpu_clock_counts"], "nodeA"), (other, "nodeB")):
             for sample in samples:
                 sample["labels"].update(instance="shared" if uuid else instance, hostname="shared")
                 if uuid:
@@ -251,7 +252,7 @@ def test_gpu_identity_does_not_merge_hosts_or_borrow_freshness(uuid):
 def test_gpu_uuid_is_stable_across_instance_label_changes():
     snaps = [snapshot(timestamp=time.time()*1000), snapshot(timestamp=time.time()*1000)]
     for snap, instance in zip(snaps, ("before", "after")):
-        for sample in snap["samples"]:
+        for sample in snap["samples"] + snap["gpu_clock_counts"]:
             sample["labels"].update(UUID="GPU-stable", instance=instance)
     metrics, status, _ = telemetry.assess_gpu(snaps, 60)
     assert status == "pass"
