@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 
 import httpx
@@ -14,6 +15,7 @@ from giraffe.client import LLMClient
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import DEFAULT_CHECKS, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.backend_cancellation import evaluate
+from giraffe.request_outcome import request_outcome
 from giraffe.sglang_traces import TraceTail, terminal_spans
 
 
@@ -204,6 +206,10 @@ async def test_real_client_closes_after_answer_chunks_and_keeps_exact_server_id(
     ("wrong_id", "inconclusive"), ("budget", "inconclusive"), ("late_budget", "inconclusive"),
     ("answer_mismatch", "fail"), ("clock_skew", "pass"),
     ("generation_error", "fail"), ("generation_timeout", "fail"),
+    pytest.param("followup_budget", "inconclusive",
+                 marks=pytest.mark.realtime(reason="tails a real SGLang trace file, like the baselined modes")),
+    pytest.param("budget_copy_miss", "inconclusive",
+                 marks=pytest.mark.realtime(reason="tails a real SGLang trace file, like the baselined modes")),
 ])
 async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
     path = tmp_path / "traces.jsonl"
@@ -227,7 +233,9 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
                           else str(spec.expected or "answer") if spec.scorer != "none" else "1 2")
                 if mode == "answer_mismatch" and spec.scenario == "cancellation_probe":
                     output = "Wrong follow-up answer"
-                return RequestRecord(id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                if mode == "budget_copy_miss" and spec.scenario in {"cancellation_baseline", "cancellation_probe"}:
+                    output = "Wrong answer before and after cancellation"  # The model's miss, not cancellation's.
+                return RequestRecord(id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
                     check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
                     status=status, valid=status == "completed", output=output, output_tokens=1,
                     first_output_ms=1, elapsed_ms=2, client_cancelled_ms=2 if status == "cancelled" else None,
@@ -239,7 +247,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
             if spec.cancel_after_chunks:
                 if mode in {"generation_error", "generation_timeout"}:
                     return RequestRecord(
-                        id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                        id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
                         check_ids=spec.check_ids, target="local",
                         started_at=datetime.now(timezone.utc).isoformat(),
                         status="failed" if mode == "generation_error" else "timeout",
@@ -266,8 +274,16 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
             else:
                 status = "failed" if mode == "followup_error" else "completed"
                 output, timestamp = "Okay", None
+                if mode == "followup_budget":  # A reasoning model spent the follow-up's whole output budget.
+                    record = RequestRecord(
+                        id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                        check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
+                        status="completed", valid=False, output="", finish_reason="length", observed_model="tiny",
+                        error_code="reasoning_budget_exhausted", http_status=200)
+                    assert request_outcome(record) == "budget_exhausted"
+                    return record
             return RequestRecord(
-                id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
                 check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
                 status=status, valid=status == "completed", output=output, observed_model="tiny",
                 server_request_id="rid", client_cancelled_at_ns=timestamp, http_status=200,
@@ -277,7 +293,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
     monkeypatch.setattr(runner, "LLMClient", Client)
     config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny",
                                      metrics_profile="sglang")], checks=["cancellation"],
-                       max_requests=8 if mode in {"budget", "late_budget"} else 20, max_duration_seconds=2,
+                       max_requests=8 if mode in {"budget", "budget_copy_miss", "late_budget"} else 20, max_duration_seconds=2,
                        test_options={"cancellation": {"backend_verification": "required", "samples": 1, "trace_file": str(path),
                            "cleanup_seconds": .001 if mode in {"late", "late_budget"} else 1, "trace_wait_seconds": .02}})
     report = await runner.run_suite(config)
@@ -292,18 +308,45 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert backend["probes"][0]["status"] == "fail"
         assert backend["probes"][0]["followup_valid"]
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
-        assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
+        assert check.metrics["cancellation_results"]["followup"]["status"] == "pass"
     if mode == "answer_mismatch":
         assert backend["status"] == "pass"
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
-        assert check.metrics["cancellation_results"]["answer"]["status"] == "fail"
+        # The only probe is short.code.v2, right in the baseline before cancellation: cancellation caused the miss.
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "fail" and followup["copy_cause"] == "condition"
+        assert followup["label"] == "Reply received, copy score failed"
         assert "protocol failures" not in check.summary
     if mode == "followup_error":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
-        assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed, copy score passed"
+        assert followup["summary"] == "1 of 1 backend follow-up requests failed."
+        assert check.metrics["mechanism_cause"] == "backend_failed"
+    if mode == "budget":  # The run budget ran out after the verified abort, before the backend follow-up.
+        assert backend["probes"][0]["followup_unsent"]
+        assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "inconclusive"
+        assert followup["label"] == "Some follow-ups not completed, copy score passed"
+        assert followup["summary"] == "1 backend follow-up was not sent; inference after cancellation is unverified."
+    if mode == "budget_copy_miss":  # Review round 3: the unsent follow-up and the model's miss are both shown.
+        assert backend["probes"][0]["followup_unsent"]
+        assert check.metrics["mechanism_cause"] == "backend_unverified"
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "inconclusive" and followup["copy_cause"] == "model"
+        assert followup["label"] == "Some follow-ups not completed, copy score failed"
+        assert followup["summary"].startswith("1 backend follow-up was not sent; inference after cancellation is "
+                                              "unverified; the model answered short.code.v2 wrong")
+    if mode == "followup_budget":
+        assert backend["status"] == "inconclusive" and check.metrics["mechanism_cause"] == "reasoning_budget"
+        assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "inconclusive" and followup["label"] == "Reply without an answer, copy score passed"
+        assert followup["summary"] == "1 backend follow-up ran out of output budget before an answer."
     if mode == "late":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
-        assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
+        assert check.metrics["cancellation_results"]["followup"]["status"] == "pass"
     if expected == "pass":
         assert backend["probes"][0]["trace"]["finish_reasons"] == ["abort"]
         assert backend["probes"][0]["followup_valid"]

@@ -517,11 +517,11 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                            current, old)
     if any(config.get("test_options", {}).get("cancellation", {}).get("backend_verification") == "required"
            for config in (current_config, old_config)):
-        cancellation_grading = [{check.target: "cancellation_results" in check.metrics
+        cancellation_grading = [{check.target: "followup" in check.metrics.get("cancellation_results", {})
                                  for check in item.checks if check.id == "cancellation"}
                                 for item in (report, baseline)]
         if cancellation_grading[0] != cancellation_grading[1]:
-            setting_reason("Cancellation verdict definitions differ; rerun the baseline with separate server-stop and answer grading.", "cancellation_grading_differs")
+            setting_reason("Cancellation verdict definitions differ; rerun the baseline with separate server-stop and follow-up grading.", "cancellation_grading_differs")
     key = "test_options"
     # Saved drafts and explicit defaults do not change executed work.
     if not ("effective_checks" in current_manifest and "effective_checks" in old_manifest) and (

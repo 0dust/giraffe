@@ -1223,16 +1223,22 @@ def test_answer_failure_summary_identifies_fixture_and_warmup_failure(client, mo
             latency_ms=100, min_samples=2,
         )))
         result = check(report, check_id)
+        if check_id == "cancellation":
+            # short.copy.v2 runs only after cancellation: nothing shows cancellation caused the miss, so it
+            # stays on the follow-up row and in the detail instead of failing the check.
+            followup = result.metrics["cancellation_results"]["followup"]
+            assert result.status != "fail" and "answer_verdict" not in result.metrics
+            assert followup["copy_cause"] == "uncontrolled" and followup["status"] == "pass"
+            assert failed_fixture in followup["summary"] and failed_fixture in result.detail
+            return
         assert result.status == "fail"
         assert failed_fixture in result.summary
         failure = next(f for f in result.metrics["answer_failures"]
                        if f["fixture_id"] == failed_fixture)
         assert failure["failed"] > 0
-        # short.copy.v2 runs only after cancellation, so nothing shows the model alone is at fault;
         # sustained.copy.v3 is equally wrong in the baseline before any sustained traffic.
-        expected = {"cancellation": "uncontrolled", "recovery": "model"}[check_id]
-        assert result.metrics["answer_verdict"]["kind"] == expected
-        assert ("the model answered" in result.summary) == (expected == "model")
+        assert result.metrics["answer_verdict"]["kind"] == "model"
+        assert "the model answered" in result.summary
 
     run_virtual(monkeypatch, scenario())
 
@@ -1251,6 +1257,10 @@ def test_misses_confined_to_the_baseline_never_blame_the_model_regardless_of_the
         monkeypatch.setattr(client, "execute", wrong_baseline)
         report = await runner.run_suite(config(checks=[check_id]))
         result = check(report, check_id)
+        if check_id == "cancellation":  # Misses only before cancellation never fail it.
+            assert result.status != "fail" and "answer_verdict" not in result.metrics
+            assert result.metrics["cancellation_results"]["followup"]["copy_cause"] is None
+            return
         assert result.status == "fail"
         assert result.metrics["answer_verdict"]["kind"] == "baseline"
         assert "regardless" not in result.summary and "about as often" not in result.summary
@@ -1409,6 +1419,8 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
         assert "but right before it" in result.summary
         assert "reuses state from cancelled requests" in result.summary
         assert "model" not in result.summary.lower()
+        followup = result.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "fail" and followup["copy_cause"] == "condition"
 
     run_virtual(monkeypatch, scenario())
 
@@ -1489,26 +1501,32 @@ def test_fixture_wrong_with_and_without_load_blames_the_model(client, monkeypatc
     run_virtual(monkeypatch, scenario())
 
 
-def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch):
+@pytest.mark.parametrize("wrong", ["short.code.v2", "short.copy.v2"])
+def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch, wrong):
     async def scenario():
         original = client.execute
 
-        async def unproven_stop_and_wrong_copy(self, spec, **kwargs):
+        async def unproven_stop_and_wrong_probe(self, spec, **kwargs):
             result = await original(self, spec, **kwargs)
             if spec.fixture_id == "limits.stop_control.v1":
                 result.output = "unrelated"
-            if spec.fixture_id == "short.copy.v2":
+            if spec.scenario == "cancellation_probe" and spec.fixture_id == wrong:
                 result.output = "Wrong answer"
             return result
 
-        monkeypatch.setattr(client, "execute", unproven_stop_and_wrong_copy)
+        monkeypatch.setattr(client, "execute", unproven_stop_and_wrong_probe)
         report = await runner.run_suite(config(checks=["cancellation"]))
         result = check(report, "cancellation")
+        if wrong == "short.copy.v2":  # Never ran without cancellation: the miss cannot fail the check.
+            assert result.status == "inconclusive" and "answer_verdict" not in result.metrics
+            assert result.metrics["cancellation_results"]["followup"]["copy_cause"] == "uncontrolled"
+            return
+        # short.code.v2 was right in the baseline before cancellation, so cancellation caused the miss.
         assert result.status == "fail"
         verdict = result.metrics["answer_verdict"]
         assert verdict["kind"] == "mechanism" and verdict["mechanism"]["status"] == "inconclusive"
         assert result.summary.startswith("Cancellation inconclusive: server stop enforcement")
-        assert "answers were also wrong: short.copy.v2" in result.summary
+        assert "answers were also wrong: short.code.v2" in result.summary
         assert "honours the stop parameter" in result.summary
         assert "worked" not in result.summary + result.detail
 
@@ -1542,6 +1560,391 @@ def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
         assert result.summary.startswith("Backend cancellation or follow-up inference failed; answers were also wrong:")
         assert "aborts cancelled requests" in result.summary
         assert "model" not in result.summary.lower()
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followup_row(client, monkeypatch):
+    """Issue #221: a valid but wrong short.copy reply, wrong in warm-up too, is the model's, not cancellation's."""
+    async def scenario():
+        original = client.execute
+
+        async def paraphrased_copy(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.fixture_id == "short.copy.v2":
+                result.output = "The fox jumped over a lazy dog."
+            return result
+
+        async def verified_backend(run, target, client, fixtures):
+            run.observations[target.name]["backend_cancellation"] = {
+                "status": "pass", "summary": "Every cancelled request was aborted.", "attempted": 1,
+                "planned": 1, "probes": [{"server_stop": {"status": "pass"}}]}
+
+        import giraffe.backend_cancellation
+        monkeypatch.setattr(giraffe.backend_cancellation, "exercise", verified_backend)
+        monkeypatch.setattr(client, "execute", paraphrased_copy)
+        report = await runner.run_suite(config(
+            checks=["serving", "cancellation"], test_options={"cancellation": {"backend_verification": "required"}}))
+        assert any(r.scenario == "warm" and r.fixture_id == "short.copy.v2" for r in report.requests)
+        result = check(report, "cancellation")
+        outcomes = result.metrics["cancellation_results"]
+        followup = outcomes["followup"]
+        assert result.status == "pass" and outcomes["server_stopped"]["status"] == "pass"
+        assert followup["label"] == "Reply received, copy score failed"
+        assert followup["copy_cause"] == "model" and followup["status"] == "pass"
+        assert followup["replies_received"] == followup["replies_attempted"] > 0
+        assert followup["copy_correct"] < followup["copy_scored"]
+        assert result.summary.startswith("Server stopped: pass; follow-up answer: reply received, copy score failed.")
+        assert "short.copy.v2" in result.detail and "also before any cancellation" in result.detail
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_warmup_sent_with_another_output_cap_is_no_control_for_the_followups(client, monkeypatch):
+    """A 1-token warm-up miss must not excuse a follow-up miss whose same-cap baseline was right."""
+    async def scenario():
+        original = client.execute
+
+        async def short_warmup_and_wrong_followup(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if (spec.scenario == "warm" or spec.scenario == "cancellation_probe") and spec.fixture_id == "short.code.v2":
+                result.output = "Wrong answer"
+            return result
+
+        monkeypatch.setattr(client, "execute", short_warmup_and_wrong_followup)
+        report = await runner.run_suite(config(checks=["serving", "cancellation"], test_options={
+            "serving": {"max_output_tokens": 1}, "cancellation": {"max_output_tokens": 128}}))
+        caps = {r.scenario: r.requested_max_tokens for r in report.requests if r.fixture_id == "short.code.v2"}
+        assert caps["warm"] != caps["cancellation_probe"] == caps["cancellation_baseline"]
+        result = check(report, "cancellation")
+        row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
+        assert row["control_scored"] and not row["control_failed"]
+        assert result.status == "fail" and result.metrics["answer_verdict"]["kind"] == "condition"
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("fault", ["timeout", "invalid"])
+def test_followup_request_failure_fails_cancellation(client, monkeypatch, fault):
+    async def scenario():
+        original = client.execute
+
+        async def broken_followup(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario == "cancellation_probe":
+                result.valid = False
+                if fault == "timeout":
+                    result.status = "timeout"
+            return result
+
+        monkeypatch.setattr(client, "execute", broken_followup)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        followup = result.metrics["cancellation_results"]["followup"]
+        assert result.status == "fail" and result.metrics["mechanism_cause"] == "followup_failed"
+        assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed, no scored answer"
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_reasoning_budget_followup_is_a_reply_without_a_scored_answer(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def reasoning_only_probe(self, spec, **kwargs):
+            record = await original(self, spec, **kwargs)
+            if spec.scenario != "cancellation_probe":
+                return record
+            return record.model_copy(update={"output": "", "reasoning": "still thinking",
+                "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
+                "valid": False, "finish_reason": "length",
+                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
+
+        monkeypatch.setattr(client, "execute", reasoning_only_probe)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        followup = result.metrics["cancellation_results"]["followup"]
+        assert result.status == "inconclusive"
+        assert followup["label"] == "Reply received, no scored answer" and followup["status"] == "inconclusive"
+        assert followup["replies_received"] == followup["replies_attempted"] > 0 and followup["copy_scored"] == 0
+        attempted = followup["replies_attempted"]
+        assert followup["summary"] == f"{attempted} of {attempted} follow-ups ran out of output budget before an answer."
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_budget_exhausted_followup_never_hides_a_cancellation_caused_miss(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def wrong_code_and_reasoning_only_copy(self, spec, **kwargs):
+            record = await original(self, spec, **kwargs)
+            if spec.scenario != "cancellation_probe":
+                return record
+            if spec.fixture_id == "short.code.v2":  # Right in the baseline before cancellation.
+                record.output = "Wrong answer"
+                return record
+            return record.model_copy(update={"output": "", "reasoning": "still thinking",
+                "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
+                "valid": False, "finish_reason": "length",
+                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
+
+        monkeypatch.setattr(client, "execute", wrong_code_and_reasoning_only_copy)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        followup = result.metrics["cancellation_results"]["followup"]
+        assert any(r.scenario == "cancellation_probe" and r.outcome == "budget_exhausted" for r in report.requests)
+        assert result.status == "fail"
+        assert followup["label"] == "Reply received, copy score failed" and followup["status"] == "fail"
+        assert followup["copy_cause"] == "condition"
+
+    run_virtual(monkeypatch, scenario())
+
+
+def _reasoning_only(record):
+    return record.model_copy(update={"output": "", "reasoning": "still thinking", "valid": False, "score": None,
+        "finish_reason": "length", "status": "completed", "error_code": "reasoning_budget_exhausted",
+        "error": "reasoning exhausted the output budget before an answer"})
+
+
+# Every Follow-up answer fact: its row contribution, a phrase its summary clause must contain, and how to make it
+# present in a healthy run. Client probes alternate short.code.v2 (also the pre-cancellation baseline's fixture)
+# and short.copy.v2; each fact owns its own probe or backend follow-up so any two can be present at once.
+FOLLOWUP_FACTS = {
+    "client_error": ("fail", "failed after client cancellation"),
+    "backend_error": ("fail", "backend follow-up requests failed"),
+    "cancel_caused_miss": ("fail", "but right before it"),
+    "client_unsent": ("inconclusive", "client follow-ups were not sent"),
+    "backend_unsent": ("inconclusive", "backend follow-up was not sent"),
+    "incomplete": ("inconclusive", "follow-up requests did not complete"),
+    "probe_budget": ("inconclusive", "follow-ups ran out of output budget"),
+    "backend_budget": ("inconclusive", "backend follow-up ran out of output budget"),
+    "unscored": ("inconclusive", "answers could not be scored"),
+    "delayed": ("inconclusive", "delayed after cancellation"),
+    "no_compare": ("inconclusive", "could not be compared with a pre-cancellation baseline"),
+    "baseline_budget": ("inconclusive", "pre-cancellation baseline's output budget"),
+    "other_miss": (None, "never ran without cancellation"),
+    "no_stream": (None, "client cancellation requires streaming"),
+}
+# Pairs that cannot co-occur: a delay needs both first outputs, which no_compare and a budget-spent baseline lack;
+# a cancellation-caused miss needs the baseline's scored answer as its control, which a budget-spent baseline lacks.
+IMPOSSIBLE = {frozenset(pair) for pair in [("delayed", "no_compare"), ("delayed", "baseline_budget"),
+                                           ("cancel_caused_miss", "baseline_budget")]}
+
+
+def _apply_fact(state, fact):
+    records, backend = state.records, state.observations["service"]["backend_cancellation"]
+    probes = [r for r in records if r.scenario == "cancellation_probe"]
+    sent = [r for r in records if r.scenario == "backend_cancel_followup"]
+    baseline = next(r for r in records if r.scenario == "cancellation_baseline")
+    replace = {}
+    if fact == "client_error":
+        replace[probes[3].id] = probes[3].model_copy(update={"status": "timeout", "valid": False, "score": None})
+    elif fact == "incomplete":
+        replace[probes[4].id] = probes[4].model_copy(update={"status": "cancelled", "valid": False, "score": None,
+                                                             "finish_reason": None})
+    elif fact == "probe_budget":
+        replace[probes[5].id] = _reasoning_only(probes[5])
+    elif fact == "unscored":
+        replace[probes[6].id] = probes[6].model_copy(update={"score": None})
+    elif fact == "delayed":
+        replace[probes[0].id] = probes[0].model_copy(update={"first_output_ms": 5000})
+    elif fact == "cancel_caused_miss":  # short.code.v2, right in the baseline before cancellation.
+        replace[probes[2].id] = probes[2].model_copy(update={"output": "Wrong answer", "score": False})
+    elif fact == "other_miss":  # short.copy.v2 never ran without cancellation.
+        replace[probes[1].id] = probes[1].model_copy(update={"output": "Wrong answer", "score": False})
+    elif fact == "client_unsent":  # The run budget stopped the last probe.
+        replace[probes[9].id] = None
+        state.unfinished["service"].add("cancellation")
+    elif fact == "no_compare":
+        replace[baseline.id] = baseline.model_copy(update={"first_output_ms": None})
+    elif fact == "baseline_budget":
+        replace[baseline.id] = _reasoning_only(baseline)
+    elif fact == "backend_error":
+        replace[sent[0].id] = sent[0].model_copy(update={"status": "failed", "valid": False})
+        backend["probes"][0].update(status="fail")
+    elif fact == "backend_budget":
+        replace[sent[1].id] = _reasoning_only(sent[1])
+        backend["probes"][1].update(status="inconclusive")
+    elif fact == "backend_unsent":
+        replace[sent[2].id] = None
+        backend["probes"][2].update(status="inconclusive", followup_unsent=True, followup_id=None)
+    elif fact == "no_stream":
+        state.config = state.config.model_copy(update={"stream": False})
+    state.records = [replace.get(r.id, r) for r in records if replace.get(r.id, r) is not None]
+    statuses = [probe["status"] for probe in backend["probes"]]
+    backend["status"] = "fail" if "fail" in statuses else "pass" if set(statuses) == {"pass"} else "inconclusive"
+
+
+def _expected_cancellation(present):
+    """The check's cause and status, by the cause-ownership table's precedence."""
+    cause = ("followup_failed" if "client_error" in present else
+             "reasoning_budget" if present & {"probe_budget", "baseline_budget"} else
+             "followup_delayed" if "delayed" in present else
+             "no_baseline_compare" if "no_compare" in present else None)
+    if "no_stream" in present:
+        cause = "no_stream"
+    if "backend_error" in present:
+        cause = "backend_failed"
+    elif cause is None and "backend_budget" in present:
+        cause = "reasoning_budget"
+    elif cause is None and "backend_unsent" in present:
+        cause = "backend_unverified"
+    if cause is None and present & {"incomplete", "unscored"} and "cancel_caused_miss" not in present:
+        cause = "unscored_answers"
+    status = ("fail" if cause in {"followup_failed", "backend_failed"} or
+              ("cancel_caused_miss" in present and "no_stream" not in present) else
+              "inconclusive" if cause or "client_unsent" in present else "pass")
+    return cause, status
+
+
+def test_followup_row_and_check_agree_for_every_fact_and_pair(client, monkeypatch):
+    """One producer: the row names every present fact, and the check never passes on a fact the row owns."""
+    import copy
+    import itertools
+
+    async def scenario():
+        async def three_backend_followups(run, target, client, fixtures):
+            followups = [await run.request(target, client, fixtures["backend_cancellation"][1]) for _ in range(3)]
+            run.observations[target.name]["backend_cancellation"] = {
+                "status": "pass", "summary": "Every cancelled request was aborted.", "attempted": 3, "planned": 3,
+                "probes": [{"status": "pass", "server_stop": {"status": "pass"}, "followup_id": r.id} for r in followups]}
+
+        captured = []
+        original_checks = runner._checks
+        monkeypatch.setattr(runner, "_checks", lambda run, target: captured.append(run) or original_checks(run, target))
+        import giraffe.backend_cancellation
+        monkeypatch.setattr(giraffe.backend_cancellation, "exercise", three_backend_followups)
+        await runner.run_suite(config(checks=["cancellation"], test_options={
+            "cancellation": {"samples": 10, "backend_verification": "required"}}))
+        return captured[0]
+
+    run = run_virtual(monkeypatch, scenario())
+    target = run.config.targets[0]
+    pristine = copy.deepcopy((run.records, run.observations, run.unfinished, run.config))
+    cases = [frozenset([fact]) for fact in FOLLOWUP_FACTS] + [
+        frozenset(pair) for pair in itertools.combinations(FOLLOWUP_FACTS, 2) if frozenset(pair) not in IMPOSSIBLE]
+    problems = []
+    for case in [frozenset(), *cases]:
+        run.records, run.observations, run.unfinished, run.config = copy.deepcopy(pristine)
+        for fact in sorted(case):
+            _apply_fact(run, fact)
+        result = next(c for c in runner._checks(run, target) if c.id == "cancellation")
+        row = result.metrics["cancellation_results"]["followup"]
+        present = case | ({"no_compare"} if "baseline_budget" in case else set())
+        contributions = {FOLLOWUP_FACTS[fact][0] for fact in present}
+        status = "fail" if "fail" in contributions else "inconclusive" if "inconclusive" in contributions else "pass"
+        if status == "fail" and "no_stream" in present:
+            status = "inconclusive"
+        probes = [r for r in run.records if r.scenario == "cancellation_probe"]
+        scored = [r for r in probes if r.score is not None]
+        copy_part = ("copy score failed" if any(r.score is False for r in scored) else
+                     "copy score passed" if len(scored) == len(probes) else
+                     "copy score incomplete" if scored else "no scored answer")
+        reply = ("Follow-up request failed" if present & {"client_error", "backend_error"} else
+                 "Some follow-ups not completed" if present & {"client_unsent", "backend_unsent", "incomplete"} else
+                 "Reply without an answer" if "backend_budget" in present else
+                 "Reply delayed" if "delayed" in present else "Reply received")
+        # no_compare's clause is left out when the budget-spent baseline already explains it.
+        shown = present - ({"no_compare"} if "baseline_budget" in present else set())
+        positions = [row["summary"].find(FOLLOWUP_FACTS[fact][1]) for fact in sorted(shown, key=lambda fact: (
+            ["fail", "inconclusive", None].index(FOLLOWUP_FACTS[fact][0]), list(FOLLOWUP_FACTS).index(fact)))]
+        cause, check_status = _expected_cancellation(present)
+        checks = {
+            "facts": set(row["facts"]) == present,
+            "(a) status": row["status"] == status,
+            "(b) row fail => check fail": row["status"] != "fail" or result.status == "fail",
+            # Only follow-up facts are injected, so every non-pass check is driven by one the row owns.
+            "(c) owned cause => row not pass": (result.status == "pass" or row["status"] != "pass"
+                                                or result.metrics["mechanism_cause"] == "no_stream"),
+            "(d) every fact once": all(row["summary"].count(FOLLOWUP_FACTS[fact][1]) == 1 for fact in shown),
+            "(d) most severe first": positions == sorted(positions),
+            "(e) label": row["label"] == f"{reply}, {copy_part}" and ". " not in row["label"],
+            "(f) cause": result.metrics["mechanism_cause"] == cause,
+            "(f) baseline wording": ("pre-cancellation baseline's output budget" in result.summary) == (
+                cause == "reasoning_budget" and present & {"probe_budget", "baseline_budget"} == {"baseline_budget"}
+                and check_status != "fail"),
+            "(f) status": result.status == check_status,
+            # A cancellation-caused miss leads over unscored answers with the condition verdict, as on main.
+            "(f) condition verdict": ("Cancellation worked; answers went wrong" in result.summary) == (
+                "cancel_caused_miss" in present and cause is None and "no_stream" not in present),
+            "(g) hint": row["replies_attempted"] == len([r for r in run.records if r.scenario in {
+                "cancellation_probe", "backend_cancel_followup"}]) + len(present & {"client_unsent", "backend_unsent"}),
+            # Fixture ids are never capitalised; a leading sentence word is.
+            "(g) casing": row["summary"].startswith("short.") or row["summary"][:1] == row["summary"][:1].upper(),
+            "(f) unfinished": (result.metrics.get("reason_code") == "unfinished") == (
+                check_status == "inconclusive" and cause is None),
+        }
+        if failed := [name for name, ok in checks.items() if not ok]:
+            problems.append((sorted(case), failed, row["status"], row["label"], row["summary"], result.status,
+                             result.metrics["mechanism_cause"], result.summary))
+    assert not problems, "\n".join(map(str, problems))
+
+
+@pytest.mark.parametrize("fault", ["partial_budget", "probes_timeout", "baseline_budget", "stop_budget",
+                                   "cond_miss_truncated", "baseline_wrong", "no_probe_sent", "probe_unsent"])
+def test_followup_row_names_each_fault_once_and_only_its_own(client, monkeypatch, fault):
+    async def scenario():
+        original = client.execute
+
+        async def faulty(self, spec, **kwargs):
+            record = await original(self, spec, **kwargs)
+            if fault == "partial_budget" and spec.scenario == "cancellation_probe" and spec.fixture_id == "short.copy.v2":
+                return _reasoning_only(record)
+            if fault == "probes_timeout" and spec.scenario == "cancellation_probe":
+                return record.model_copy(update={"status": "timeout", "valid": False, "output": ""})
+            if (fault == "baseline_budget" and spec.scenario == "cancellation_baseline"
+                    or fault == "stop_budget" and spec.fixture_id.startswith("limits.stop.")):
+                return _reasoning_only(record)
+            if fault == "cond_miss_truncated" and spec.scenario == "cancellation_probe":
+                update = ({"output": "Wrong answer"} if spec.fixture_id == "short.code.v2" else
+                          {"output": "The quick", "finish_reason": "length"})
+                return record.model_copy(update=update)
+            if fault == "baseline_wrong" and spec.scenario == "cancellation_baseline":
+                return record.model_copy(update={"output": "Wrong answer"})
+            return record
+
+        monkeypatch.setattr(client, "execute", faulty)
+        # Five requests run everything before the follow-ups; the sixth sends only the first of two.
+        cap = {"no_probe_sent": 5, "probe_unsent": 6}.get(fault, 100)
+        result = check(await runner.run_suite(config(checks=["cancellation"], max_requests=cap)), "cancellation")
+        row = result.metrics["cancellation_results"]["followup"]
+        if fault == "partial_budget":  # One probe right, the other spent its budget: the copy score is incomplete.
+            assert row["label"] == "Reply received, copy score incomplete" and row["status"] == "inconclusive"
+            assert (row["copy_correct"], row["copy_scored"]) == (1, 1)
+            assert row["summary"] == "1 of 2 follow-ups ran out of output budget before an answer."
+        if fault == "probes_timeout":  # The failed first probe already explains the missing delay comparison.
+            assert row["label"] == "Follow-up request failed, no scored answer" and row["status"] == "fail"
+            assert "no_compare" in row["facts"]
+            assert row["summary"] == "2 of 2 follow-up requests failed after client cancellation."
+            assert result.status == "fail" and result.metrics["mechanism_cause"] == "followup_failed"
+        if fault == "baseline_budget":
+            assert row["status"] == "inconclusive" and row["label"] == "Reply received, copy score passed"
+            assert row["summary"] == ("Reasoning exhausted the pre-cancellation baseline's output budget before an answer; "
+                                      "follow-up delay cannot be compared.")
+            assert result.metrics["mechanism_cause"] == "reasoning_budget" and row["summary"] in result.summary
+        if fault == "cond_miss_truncated":  # The cancellation-caused miss leads over the unscored answer, as on main.
+            assert result.status == "fail" and result.metrics["answer_verdict"]["kind"] == "condition"
+            assert "answers went wrong only with cancellation" in result.summary
+            assert row["status"] == "fail" and row["facts"] == ["cancel_caused_miss", "unscored"]
+            assert row["summary"].startswith("short.code.v2 wrong in 1 of 1, but right before it")  # Never capitalised.
+        if fault == "baseline_wrong":  # Wrong only before cancellation: named, status unchanged.
+            assert row["status"] == "pass" and row["copy_cause"] is None and row["facts"] == ["other_miss"]
+            assert row["label"] == "Reply received, copy score passed"
+            assert row["summary"] == ("Follow-up replies received; short.code.v2 wrong 1 of 1 only before any "
+                                      "cancellation, right with it (1 of 1).")
+        if fault == "no_probe_sent":  # No follow-up left the client: the missing comparison needs no clause.
+            assert row["label"] == "No follow-up sent" and row["facts"] == ["client_unsent", "no_compare"]
+            assert row["summary"] == "2 of 2 client follow-ups were not sent."
+            assert (row["replies_received"], row["replies_attempted"]) == (0, 2)
+        if fault == "probe_unsent":  # The hint counts the unsent follow-up next to its label.
+            assert row["label"] == "Some follow-ups not completed, copy score passed"
+            assert (row["replies_received"], row["replies_attempted"]) == (1, 2)
+            assert result.metrics["reason_code"] == "unfinished"
+        if fault == "stop_budget":  # The stop fixture's budget is the check's own limit, not a follow-up fact.
+            assert row["status"] == "pass" and row["facts"] == []
+            assert result.status == "inconclusive" and result.metrics["mechanism_cause"] == "reasoning_budget"
+            assert "stop fixture's output budget" in result.summary
 
     run_virtual(monkeypatch, scenario())
 

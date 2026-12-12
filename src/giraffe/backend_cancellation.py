@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from giraffe import clock
 from giraffe.models import RequestRecord
+from giraffe.request_outcome import request_outcome
+from giraffe.states import REQUEST_OUTCOME_ERRORS
 from giraffe.sglang_traces import TraceTail
 
 CHECK = "cancellation"
@@ -15,7 +17,7 @@ CHECK = "cancellation"
 def server_stop_result(backend: dict) -> dict:
     """Keep termination evidence independent of answers and follow-up health."""
     status = backend.get("status", "unverified")
-    result = {"title": "Cancellation — verify server stopped", "status": "inconclusive",
+    result = {"title": "Server stopped", "status": "inconclusive",
               "summary": "No sufficient per-request termination evidence was recorded.",
               "verified": 0, "attempted": backend.get("attempted", 0)}
     if status in {"unverified", "blocked"}:
@@ -213,9 +215,15 @@ async def exercise(run, target, client, fixtures) -> None:
             followup = await run.request(target, client, followup_spec)
         probe["followup_id"] = followup.id if followup else None
         probe["followup_valid"] = bool(followup and followup.valid)
-        if followup and not probe["followup_valid"]:
+        outcome = followup and request_outcome(followup)
+        if outcome in REQUEST_OUTCOME_ERRORS:
             probe.update(status="fail", reason="Follow-up inference failed after cancellation.")
+        elif outcome and outcome != "ok" and probe["status"] != "fail":
+            # Budget exhaustion or an unfinished follow-up leaves inference unverified, as on the client path.
+            probe.update(status="inconclusive", reason="Reasoning exhausted the follow-up output budget before an answer."
+                         if outcome == "budget_exhausted" else "Follow-up did not complete.")
         if followup is None:
+            probe["followup_unsent"] = True
             if probe["status"] != "fail":
                 probe.update(status="inconclusive", reason="Follow-up did not fit within the run budget.")
             break

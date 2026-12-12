@@ -728,11 +728,15 @@ def test_legacy_cancellation_grading_cannot_claim_a_server_stop_regression(verif
         report.manifest["config"]["test_options"] = {"cancellation": {"backend_verification": verification}}
         report.checks.append(CheckResult(id="cancellation", target="local",
             title="Limits and cancellation", status="pass", summary="Recorded evidence"))
-    current.checks[-1].metrics["cancellation_results"] = {"server_stopped": {"status": "inconclusive"}}
+    # The baseline graded answers into the check (no follow-up row); the current run grades them separately.
+    previous.checks[-1].metrics["cancellation_results"] = {"server_stopped": {"status": "pass"}, "answer": {"status": "pass"}}
+    current.checks[-1].metrics["cancellation_results"] = {"server_stopped": {"status": "inconclusive"},
+                                                          "followup": {"status": "pass"}}
     result = compare_baseline(current, previous)
     assert baseline_check(result).status == expected
     reasons = result.baseline["targets"][0]["reasons"]
-    assert any("Cancellation verdict definitions differ" in reason for reason in reasons) == (verification == "required")
+    assert any("Cancellation verdict definitions differ" in reason and "follow-up grading" in reason
+               for reason in reasons) == (verification == "required")
 
 
 @pytest.mark.parametrize("change,expected", [

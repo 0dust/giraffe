@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import platform
+import re
 import socket
 import ssl
 import uuid
@@ -34,7 +35,7 @@ from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, l
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
 from .check_verdicts import (CONTROL_SCENARIOS, access_remedy, answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
-                             correctness_sentence, remedy_engine, load_pass, mechanism_remedy, miss_kind, misses, misses_text, parallel_remedy,
+                             correctness_sentence, fixture_attribution, followup_misses, remedy_engine, load_pass, mechanism_remedy, miss_kind, misses, misses_text, parallel_remedy,
                              recovery_pass, serving_pass, timing_pass)
 from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows, solo_flags
 from .pack_results import (CACHE_NOTE, LOAD_PASS, describe_pack_passes, observed_pack_traffic,
@@ -2507,6 +2508,136 @@ def _answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) ->
             for fixture in sorted(failed)]
 
 
+def _answered_failures(records: list[RequestRecord], warm: list[RequestRecord]) -> tuple[list[RequestRecord], list[dict]]:
+    """Every answer but the interrupted cancellation requests, and its per-fixture misses against the controls."""
+    answered = [r for r in records if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}]
+    # Warm-up and the check's own baseline ran before any cancellation or sustained traffic. A control counts only
+    # when sent like the answers it is compared with: per-check overrides can give warm-up another output cap.
+    keys = defaultdict(set)
+    for r in answered:
+        if r.scenario not in CONTROL_SCENARIOS:
+            keys[r.fixture_id].add((r.requested_max_tokens, r.stream))
+    control = [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS
+               and keys.get(r.fixture_id, {(r.requested_max_tokens, r.stream)}) == {(r.requested_max_tokens, r.stream)}]
+    return answered, _answer_failures(answered, control)
+
+
+_FOLLOWUP_BUDGET = "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."
+# A clause: the row joins it with other facts, the check ends it as its own sentence.
+_BASELINE_BUDGET = ("reasoning exhausted the pre-cancellation baseline's output budget before an answer; "
+                    "follow-up delay cannot be compared")
+# Label reply part: the first group with a present fact names it.
+_REPLY_PARTS = ((("client_error", "backend_error"), "Follow-up request failed"),
+                (("client_unsent", "backend_unsent", "incomplete"), "Some follow-ups not completed"),
+                (("backend_budget",), "Reply without an answer"),
+                (("delayed",), "Reply delayed"))
+_SEVERITY = {"fail": 0, "inconclusive": 1, None: 2}
+
+
+def _sentence(clauses: str) -> str:
+    """End joined clauses as a sentence, capitalising a leading word but never an identifier such as a fixture id."""
+    return (clauses[:1].upper() + clauses[1:] if re.match(r"[a-z][a-z-]* ", clauses) else clauses) + "."
+
+
+def _followup_facts(records: list[RequestRecord], failures: list[dict], backend: dict, planned: int,
+                    stream: bool) -> dict:
+    """Every fact about the post-cancellation follow-ups, derived once for the Follow-up answer row and the check.
+
+    ``facts`` maps each present fact's code, most severe first, to its contribution to the row (``fail``,
+    ``inconclusive`` or None: shown, never changing the status) and its summary clause (None when another fact
+    already explains it). ``planned`` is the recipe's client probe count; ``delay`` compares the first probe's
+    first output with the same-fixture baseline's.
+    """
+    followups = [r for r in records if r.scenario in {"cancellation_probe", "backend_cancel_followup"}]
+    probes = [r for r in followups if r.scenario == "cancellation_probe"]
+    sent = [r for r in followups if r.scenario == "backend_cancel_followup"]
+    outcomes = {r.id: request_outcome(r) for r in followups}
+
+    def count(items, matching):
+        return sum(outcomes[r.id] in matching for r in items)
+
+    # Follow-up delay against a same-fixture baseline exposes leaked generation on shared slots.
+    baseline = next((r for r in records if r.scenario == "cancellation_baseline"), None)
+    first = next((r for r in probes if baseline and r.fixture_id == baseline.fixture_id), None)
+    before = baseline.first_output_ms if baseline and request_outcome(baseline) == "ok" else None
+    after = first.first_output_ms if first and outcomes[first.id] == "ok" else None
+    threshold = max(3 * before, before + 1000) if before is not None else None
+    delayed = threshold is not None and after is not None and after > threshold
+    baseline_budget = bool(baseline and reasoning_budget(baseline))
+    # A missing comparison needs its own clause only when no other fact covers the baseline or first probe record.
+    explained = ((before is not None or baseline_budget)
+                 and (after is not None or (outcomes[first.id] != "ok" if first else planned > len(probes))))
+    wrong = {r.fixture_id for r in probes if r.score is False}
+    rows = [row for row in failures if row["fixture_id"] in wrong]
+    caused = [row for row in rows if fixture_attribution(row) == "condition"]
+    # Misses that do not change the status are still named, including ones only before cancellation.
+    other = [row for row in failures if fixture_attribution(row) != "condition"
+             and (row in rows or fixture_attribution(row) == "baseline")]
+    unsent = sum(bool(probe.get("followup_unsent")) for probe in backend.get("probes", []))
+    errors, sent_errors = count(probes, states.REQUEST_OUTCOME_ERRORS), count(sent, states.REQUEST_OUTCOME_ERRORS)
+    incomplete = count(followups, {"cancelled", "not_dispatched", "intentional_stop"})
+    budget, sent_budget = count(probes, {"budget_exhausted"}), count(sent, {"budget_exhausted"})
+    unscored = sum(outcomes[r.id] == "ok" and r.score is None for r in probes)
+    candidates = (
+        ("client_error", errors, "fail", f"{errors} of {len(probes)} follow-up requests failed after client cancellation"),
+        ("backend_error", sent_errors, "fail", f"{sent_errors} of {len(sent)} backend follow-up requests failed"),
+        ("cancel_caused_miss", caused, "fail", caused and followup_misses(caused, probes)),
+        ("client_unsent", planned > len(probes), "inconclusive",
+         f"{planned - len(probes)} of {planned} client follow-ups were not sent"),
+        ("backend_unsent", unsent, "inconclusive", f"{unsent} backend follow-up{'s were' if unsent > 1 else ' was'} "
+                                                   "not sent; inference after cancellation is unverified"),
+        ("incomplete", incomplete, "inconclusive", f"{incomplete} of {len(followups)} follow-up requests did not complete"),
+        ("probe_budget", budget, "inconclusive", f"{budget} of {len(probes)} follow-ups ran out of output budget before an answer"),
+        ("backend_budget", sent_budget, "inconclusive",
+         f"{sent_budget} backend follow-up{'s' if sent_budget > 1 else ''} ran out of output budget before an answer"),
+        ("unscored", unscored, "inconclusive", f"{unscored} of {len(probes)} answers could not be scored"),
+        ("delayed", delayed, "inconclusive",
+         "follow-up first output was delayed after cancellation; the server may still be generating cancelled requests"),
+        ("baseline_budget", baseline_budget, "inconclusive", _BASELINE_BUDGET),
+        ("no_compare", threshold is None or after is None, "inconclusive",
+         None if explained else "follow-up first output could not be compared with a pre-cancellation baseline"),
+        ("other_miss", other, None, other and followup_misses(other, probes)),
+        ("no_stream", not stream, None, "client cancellation requires streaming"),
+    )
+    kinds = {fixture_attribution(row) for row in rows}
+    present = sorted((fact for fact in candidates if fact[1]), key=lambda fact: _SEVERITY[fact[2]])
+    return {"facts": {code: (contribution, text) for code, _, contribution, text in present},
+            "delay": {"baseline_first_output_ms": before, "followup_first_output_ms": after,
+                      "threshold_ms": threshold, "delayed": delayed},
+            "replies_received": sum(outcome in {"ok", "budget_exhausted"} for outcome in outcomes.values()),
+            # The hint counts unsent follow-ups as attempted; the label and the pass default go by those sent.
+            "replies_sent": len(followups), "replies_attempted": len(followups) + max(planned - len(probes), 0) + unsent,
+            "copy_attempted": len(probes),
+            "copy_correct": sum(r.score is True for r in probes), "copy_scored": sum(r.score is not None for r in probes),
+            "copy_cause": (next(iter(kinds)) if len(kinds) == 1 else "mixed") if kinds else None,
+            "evidence_ids": [r.id for r in followups]}
+
+
+def _followup_result(found: dict) -> dict:
+    """The Follow-up answer row, formatted from ``_followup_facts``: its status is this row's contribution to the check.
+
+    Status is the worst fact (capped at inconclusive without streaming); the label names the reply and the copy
+    score; the summary names every present fact once, most severe first.
+    """
+    facts, sent = found["facts"], found["replies_sent"]
+    worst = min((contribution for contribution, _ in facts.values()), key=_SEVERITY.get, default=None)
+    status = ("inconclusive" if worst == "fail" and "no_stream" in facts else
+              worst or ("pass" if sent else "inconclusive"))
+    correct, scored, probes = found["copy_correct"], found["copy_scored"], found["copy_attempted"]
+    reply = next((text for codes, text in _REPLY_PARTS if facts.keys() & set(codes)), "Reply received")
+    copy = ("copy score failed" if scored > correct else "copy score passed" if scored == probes > 0 else
+            "copy score incomplete" if scored else "no scored answer")
+    clauses = [text for _, text in facts.values() if text]
+    if status == "pass":
+        clauses = ["follow-up replies received", *(clauses or [f"{correct} of {scored} answers correct"])]
+    summary = "; ".join(clauses) or "no follow-up request was sent after cancellation"
+    return {"title": "Follow-up answer", "status": status,
+            "label": f"{reply}, {copy}" if sent else "No follow-up sent",
+            "summary": _sentence(summary), "facts": list(facts),
+            **{key: found[key] for key in ("replies_received", "replies_attempted", "copy_correct", "copy_scored",
+                                           "copy_cause", "evidence_ids")}}
+
+
 def _concurrency_role(run, metrics: dict, records: list, warm: list, all_records: list) -> str:
     """Whether concurrency could explain wrong answers, from overlap evidence; returns the detail lines.
 
@@ -2889,11 +3020,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 metrics["concurrency_evidence"] = "not observed — server concurrency is unverified"
                 caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target))
         elif check_id == "cancellation":
-            import re as _re
             cancelled = [r for r in all_records if r.scenario == "client_cancel"]
             deadlines = [r for r in all_records if r.scenario == "client_deadline"]
             probes = [r for r in records if r.scenario == "cancellation_probe"]
-            baseline = next((r for r in records if r.scenario == "cancellation_baseline"), None)
             # Reasoning spent the whole output budget: the cap held, but there is no answer to judge.
             budget = {r.id for r in records if reasoning_budget(r)}
             # Raw transport statuses verify the designed disconnect/timer self-tests.
@@ -2908,7 +3037,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             cap_usage = {r.id: r.completion_tokens if r.completion_tokens is not None else r.output_tokens for r in records}
             caps = [r for r in records if r.fixture_id.startswith("limits.output_cap")]
             # Without usage, each streamed answer chunk and each fixture number is at least one token.
-            cap_bound = {r.id: max(r.answer_chunks or 0, len(_re.findall(r"\d+", r.output or ""))) for r in caps}
+            cap_bound = {r.id: max(r.answer_chunks or 0, len(re.findall(r"\d+", r.output or ""))) for r in caps}
             bad_caps = [r.id for r in caps if r.requested_max_tokens and (
                 cap_bound[r.id] > r.requested_max_tokens if cap_usage[r.id] is None else
                 cap_usage[r.id] > r.requested_max_tokens or (r.finish_reason == "length"
@@ -2928,26 +3057,26 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                                      "requested_max_tokens": r.requested_max_tokens} for r in caps]
             failed_limits = [r.id for r in records if r.scenario == "limits"
                              and request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
-            # Follow-up delay against a same-fixture baseline exposes leaked generation on shared slots.
-            first_probe = next((r for r in probes if baseline and r.fixture_id == baseline.fixture_id), None)
-            before = baseline.first_output_ms if baseline and request_outcome(baseline) == "ok" else None
-            after = first_probe.first_output_ms if first_probe and request_outcome(first_probe) == "ok" else None
-            threshold = max(3 * before, before + 1000) if before is not None else None
-            delayed = threshold is not None and after is not None and after > threshold
-            metrics["followup_delay"] = {"baseline_first_output_ms": before, "followup_first_output_ms": after,
-                                         "threshold_ms": threshold, "delayed": delayed}
+            # Every follow-up-driven cause below reads these facts, the same ones the Follow-up answer row shows.
+            from .cancellation_recipe import cancellation_recipe
+            planned = next(step.count for step in cancellation_recipe(run.config.effective_check("cancellation"),
+                                                                      builtin_fixtures(config)["limits"])
+                           if step.scenario == "cancellation_probe")
+            _, answer_failures = _answered_failures(records, warm)
+            backend = metrics["backend_cancellation"]
+            found = _followup_facts(records, answer_failures, backend, planned, config.stream)
+            facts = found["facts"]
+            metrics["followup_delay"] = found["delay"]
             # Judge the cancellation mechanism without the answers; wrong answers are attributed separately.
-            answers_wrong = any(r.score is False for r in records if r.scenario != "client_deadline" and r.id not in budget)
-            probe_errors = any(request_outcome(r) in states.REQUEST_OUTCOME_ERRORS for r in probes)
             cause = None  # The mechanism's own result, as a code its next step is chosen from.
-            if bad_caps or failed_limits or stop_failed or probe_errors:
-                facts = [(code, text) for present, code, text in (
+            if bad_caps or failed_limits or stop_failed or "client_error" in facts:
+                faults = [(code, text) for present, code, text in (
                     (bad_caps, "output_cap", "the server exceeded the requested output cap"),
                     (stop_failed, "stop_ignored", "the server did not stop at the configured stop sequence"),
                     (failed_limits, "limit_requests_failed", "output-limit requests failed"),
-                    (probe_errors, "followup_failed", "follow-up requests failed after client cancellation")) if present]
-                cause = facts[0][0]
-                status, summary = "fail", "Cancellation failed: " + "; ".join(text for _, text in facts) + "."
+                    ("client_error" in facts, "followup_failed", "follow-up requests failed after client cancellation")) if present]
+                cause = faults[0][0]
+                status, summary = "fail", "Cancellation failed: " + "; ".join(text for _, text in faults) + "."
                 metrics["output_cap_violations"] = bad_caps
                 metrics["failed_limit_requests"] = failed_limits
             elif not cancelled or not all(r.status == "cancelled" and any(
@@ -2957,8 +3086,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                               and r.client_cancelled_at_ns is not None and r.finish_reason is None
                                               and (r.generation_chunks or r.answer_chunks) >= run.config.effective_check("cancellation")["cancel_after_chunks"] for r in cancelled) or not probes:
                 status, summary, cause = "inconclusive", "Client disconnect or follow-up inference could not be exercised.", "not_exercised"
-            elif any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
-                status, summary, cause = "inconclusive", "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified.", "reasoning_budget"
+            elif "probe_budget" in facts or "baseline_budget" in facts:
+                status, cause = "inconclusive", "reasoning_budget"
+                summary = _FOLLOWUP_BUDGET if "probe_budget" in facts else _sentence(_BASELINE_BUDGET)
             elif not stop_observed:
                 spent = any(r.id in budget for r in [*stops, *controls])
                 status, summary = "inconclusive", ("Reasoning exhausted the stop fixture's output budget before an answer; stop enforcement is unverified."
@@ -2967,42 +3097,34 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 cause = "reasoning_budget" if spent else "stop_unverified"
             elif unverified_caps:
                 status, summary, cause = "inconclusive", "Output token usage or a usable token bound is missing; output cap compliance is unverified.", "usage_missing"
-            elif delayed:
+            elif "delayed" in facts:
                 status, summary, cause = "inconclusive", "follow-up delayed after cancellation; server may still be generating cancelled requests.", "followup_delayed"
-            elif threshold is None or after is None:
+            elif "no_compare" in facts:
                 status, summary, cause = "inconclusive", "Follow-up first output could not be compared with a pre-cancellation baseline.", "no_baseline_compare"
             else:
                 summary = cancellation_pass(metrics, "unverified")
             if not config.stream:
                 status, summary, cause = "inconclusive", "client cancellation requires streaming", "no_stream"
-            backend = metrics["backend_cancellation"]
             from giraffe.backend_cancellation import server_stop_result
             server_stop = server_stop_result(backend)
-            answers = [r for r in records
-                       if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
-                       and (r.scenario == "cancellation_probe" or r.score is not None)]
-            scored = [r for r in answers if r.score is not None]
-            answer_status = "fail" if any(r.score is False for r in scored) else (
-                "pass" if scored and len(scored) == len(answers) else "inconclusive")
-            metrics["cancellation_results"] = {
-                "server_stopped": server_stop,
-                "answer": {"title": "Cancellation — verify answer", "status": answer_status,
-                    "summary": "Completed stop/follow-up answers are scored separately; interrupted partial outputs are not graded.",
-                    "correct": sum(r.score is True for r in scored), "scored": len(scored),
-                    "attempted": len(answers), "evidence_ids": [r.id for r in answers]},
-            }
+            metrics["cancellation_results"] = {"server_stopped": server_stop, "followup": _followup_result(found)}
             if backend["status"] == "fail":
                 status, summary, cause = "fail", "Backend cancellation or follow-up inference failed.", "backend_failed"
+            elif status == "pass" and backend["status"] == "inconclusive" and "backend_budget" in facts:
+                status, summary, cause = "inconclusive", _FOLLOWUP_BUDGET, "reasoning_budget"
             elif status == "pass" and backend["status"] in {"inconclusive", "blocked"}:
                 status, summary, cause = backend["status"], backend["summary"], "backend_unverified"
             elif status == "pass" and backend["status"] == "pass":
                 summary = cancellation_pass(metrics, "pass")
                 if server_stop["status"] != "pass":
                     status, summary, cause = server_stop["status"], server_stop["summary"], "backend_unverified"
-            if status == "pass" and answer_status == "inconclusive":
+            # Errors and budget already decided the status: a probe still without a score did not finish or was unscorable.
+            # A cancellation-caused miss leads instead: it fails the check below.
+            if status == "pass" and facts.keys() & {"incomplete", "unscored"} and "cancel_caused_miss" not in facts:
                 status, summary, cause = "inconclusive", "Some completed answer fixtures could not be scored.", "unscored_answers"
             metrics["mechanism_cause"] = cause
-            if answers_wrong and status != "fail" and config.stream:
+            # Wrong answers fail the check only when cancellation caused them: right before it, wrong after.
+            if config.stream and status != "fail" and "cancel_caused_miss" in facts:
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
                 status, summary = "fail", "Answers after client cancellation failed their fixtures."
         elif check_id == "recovery":
@@ -3105,10 +3227,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             summary += observed_pack_traffic(pack)
         if status == "fail" and check_id in {"cancellation", "recovery"}:
             # Interrupted cancellation requests are never graded; every other answer counts.
-            answered = [r for r in records if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}]
-            # Warm-up and the check's own baseline ran before any cancellation or sustained traffic.
-            control = [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS]
-            answer_failures = _answer_failures(answered, control)
+            answered, answer_failures = _answered_failures(records, warm)
             if check_id == "recovery" and metrics["accuracy"] is not None and metrics["accuracy"] >= limits.min_correctness:
                 answer_failures = []
             mechanism = metrics.pop("mechanism", None) or {"status": "fail", "summary": summary,
@@ -3129,8 +3248,11 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 detail = "\n".join(parts)
         if check_id == "cancellation" and "cancellation_results" in metrics and "answer_verdict" not in metrics:
             outcomes = metrics["cancellation_results"]
+            followup = outcomes["followup"]
             summary = (f"Server stopped: {outcomes['server_stopped']['status']}; "
-                       f"answer check: {outcomes['answer']['status']}. {summary}")
+                       f"follow-up answer: {followup['label'][:1].lower() + followup['label'][1:]}. {summary}")
+            if followup["copy_cause"]:  # A miss that did not fail the check is named in the detail layer.
+                detail = followup["summary"]
         if status == "pass" and check_id in run.unfinished[target.name]:
             status, summary = "inconclusive", "This check was unfinished when a run budget or stop condition was reached."
             metrics["reason_code"] = "unfinished"
@@ -3352,7 +3474,9 @@ def _verdict_summary(check, config, records, budget, engine=None):
         return summary
     answer_failed = False
     reason = metrics.get("reason_code")
-    text = summary.lower() if check.status != "fail" else ""
+    # The cancellation prefix carries its sub-results' labels ("copy score ..."), not this verdict's own cause.
+    own = summary.split(". ", 1)[1] if check.id == "cancellation" and summary.startswith("Server stopped: ") else summary
+    text = own.lower() if check.status != "fail" else ""
     if check.status == "fail":
         details = []
         if check.id == "gpu":
