@@ -56,23 +56,24 @@ def test_multi_user_per_record_error_rate_retains_wrong_answer_error():
     assert _metric_values([record], check="multi_user")["error_rate"] == [1.0]
 
 
-@pytest.mark.parametrize("status,error", [
-    ("completed", "reasoning exhausted the output budget before an answer"),
-    ("failed", "response contained no useful answer output"),
+@pytest.mark.parametrize("status,error,error_code", [
+    ("completed", "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"),
+    ("failed", "response contained no useful answer output", "no_answer_output"),
 ])
-def test_retention_none_preserves_reasoning_budget_outcome(status, error, tmp_path):
+def test_retention_none_preserves_reasoning_budget_outcome(status, error, error_code, tmp_path):
     from giraffe.cli import load_report
 
     report = make_report(count=1)
     report.manifest["config"]["retention"] = "none"
     record = report.requests[0]
-    record.status, record.error, record.valid = status, error, False
+    record.status, record.error, record.error_code, record.valid = status, error, error_code, False
     record.output, record.reasoning, record.reasoning_tokens = "", "private reasoning", None
     record.finish_reason = "length"
     json_path = write_report(report, tmp_path)
     raw = json.loads(json_path.read_text())["requests"][0]
     saved = load_report(json_path).requests[0]
     assert raw["outcome"] == saved.outcome == record.outcome == "budget_exhausted"
+    assert raw["error_code"] == saved.error_code == error_code
     assert saved.reasoning == "" and saved.reasoning_stripped
     assert record.reasoning_stripped is False
 
@@ -172,7 +173,7 @@ def test_comparison_summary_deduplicates_scopes_and_prefers_recorded_values():
             "scenario": scope, "status": "inconclusive"} for scope in ("warm", "cold", "other")],
     }]}
     summary = comparison_summary(report)
-    assert summary["total_rows"] == 4 and summary["omitted_rows"] == 2
+    assert summary["total_rows"] == 4 and summary["omitted_rows"] == 0
     assert len(summary["rows"]) == 2
     assert summary["rows"][0]["metric"] == "latency_ms"
     assert summary["rows"][0]["other_scopes"] == 2
@@ -185,6 +186,21 @@ def test_comparison_summary_deduplicates_scopes_and_prefers_recorded_values():
         "metric": "correctness_rate", "status": "inconclusive",
     })
     assert comparison_summary(report)["rows"][0]["metric"] == "latency_ms"
+
+
+def test_comparison_summary_merges_checks_that_reuse_one_sample():
+    from giraffe.reporting import comparison_summary
+
+    report = make_report()
+    shared = {"metric": "latency_ms", "aggregation": "median", "baseline": 165.3, "current": 450.1,
+              "scenario": "correctness_c4", "evidence_ids": ["correctness_c4"], "status": "fail"}
+    report.baseline = {"run_id": "old", "status": "fail", "targets": [{
+        "target": "local", "comparisons": [{**shared, "check": "correctness"}, {**shared, "check": "access"}],
+    }]}
+    summary = comparison_summary(report)
+    assert len(summary["rows"]) == 1 and summary["rows"][0]["other_scopes"] == 1
+    assert summary["rows"][0]["check"] in {"correctness", "access"}
+    assert summary["total_rows"] == 2 and summary["omitted_rows"] == 0
 
 
 @pytest.mark.parametrize("qualification", [None, "unverified"])
@@ -598,7 +614,8 @@ def dead_endpoint_report():
         metrics={"points": []})]
     for record in report.requests:
         record.status, record.valid, record.http_status = "failed", False, None
-        record.error, record.score = "request failed (ConnectError)", None
+        record.error, record.error_code, record.exception_class, record.score = (
+            "request failed (ConnectError)", "request_failed", "ConnectError", None)
         record.output, record.reasoning = "", ""
         record.evaluation = EvaluationEvidence(messages=[{"role": "user", "content": "context <notes> " * 2000}],
             scorer="exact", expected="42", expected_provided=True)
@@ -1497,12 +1514,13 @@ def test_written_request_counts_are_explicit_and_match_cli_summaries(tmp_path, c
     expected = f"Requests: {count} sent · {count} counted toward the limit · 0 exempt · {count} saved observation"
     if count != 1:
         expected += "s"
-    assert expected in live and expected in replay
+    # Quiet output keeps every count for machines; the summary leads with the one number and explains the rest.
+    assert expected in live and f"      Requests: {count} sent\n" in replay
     assert f"{count} {'request' if count == 1 else 'requests'} sent" in live
     from giraffe.report_html import write_report_html
     from tests.test_report_export import rendered_text
     assert write_report_html(tmp_path).status == "written"
-    assert expected in rendered_text(tmp_path, checks=False)
+    assert f"Requests: {count} sent" in rendered_text(tmp_path, checks=False)
 
 
 def test_unavailable_recovered_counts_render_without_inventing_totals(tmp_path, capsys):
@@ -1568,3 +1586,15 @@ def test_comparison_scope_names_each_part_once_and_the_target_only_with_several_
     multi = comparison_summary(compared(["alpha", "beta"], "Warm-up"))
     assert {row["scope"] for row in multi["rows"]} <= {"alpha · Answer correctness · Warm-up", "beta · Answer correctness · Warm-up"}
     assert multi["rows"][0].get("other_scopes") == 1
+
+
+def test_retention_none_strips_answer_excerpts_from_the_detail_layer():
+    # Verdict evidence (CheckResult.detail) can carry the same Expected/received excerpt as a summary.
+    from giraffe.reporting import _retained
+
+    source = make_report()
+    source.manifest["config"]["retention"] = "none"
+    source.checks[0].detail = 'Cancellation itself worked. Answer differs from the fixture. Expected: "B"; received: "Mip".'
+    retained = _retained(source)
+    assert retained.checks[0].detail == "Cancellation itself worked. Answer differs from the fixture."
+    assert "Mip" in source.checks[0].detail

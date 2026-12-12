@@ -69,10 +69,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "6"
+CURRENT_SCHEMA = "7"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -1980,10 +1980,6 @@ class RunConfig(Model):
         if "load" in self.checks:
             from giraffe.load_test import validate_config
             validate_config(self)
-            from giraffe.planning import request_plan
-            errors = request_plan(self)["errors"]
-            if errors:
-                load_validation_error(errors[0]["fields"], errors[0]["msg"])
         from giraffe.deployment import sanitize
         if self.request_source != "request_pack":
             self.request_options = sanitize(self.request_options)
@@ -2278,6 +2274,30 @@ def _persisted_model_input(model, value):
     return result
 
 
+class AnswerDiffSide(PersistedModel):
+    """UTF-16 offsets (JavaScript string indexes) into one saved text, on grapheme boundaries."""
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    context_start: int = Field(ge=0)
+    context_end: int = Field(ge=0)
+    length: int = Field(ge=0)
+    more_before: bool = False  # compared text exists before context_start
+    more_after: bool = False  # compared text exists after context_end
+
+
+class AnswerDiff(PersistedModel):
+    """Where a failed exact answer departs from the expected one, as the scorer compared them."""
+    # expected indexes evaluation.expected; received indexes output. summary holds counts only,
+    # never answer text, so it survives every retention policy.
+    kind: Literal["stopped", "continued", "changed", "empty"]
+    position: int = Field(ge=1)
+    summary: str
+    expected: AnswerDiffSide
+    received: AnswerDiffSide
+    # UTF-16 ranges of output that the scorer compared (reasoning blocks excluded).
+    received_spans: list[tuple[int, int]] = Field(default_factory=list)
+
+
 class EvaluationEvidence(PersistedModel):
     """The actual input and answer check used for one request; never credentials."""
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False, populate_by_name=True, serialize_by_alias=True)
@@ -2325,7 +2345,8 @@ class RequestRecord(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
-        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage"):
+        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
+                     "error_code", "exception_class"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2335,6 +2356,9 @@ class RequestRecord(PersistedModel):
     _budget_request_slot: int | None = PrivateAttr(default=None)
     _timeout_fixture: dict | None = PrivateAttr(default=None)
     _timing_started_monotonic: float | None = PrivateAttr(default=None)
+    # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
+    # used to name the engine in load-test advice; never persisted.
+    _system_fingerprint: str | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
     _gateway_terminal_usage: bool = PrivateAttr(default=False)
     _gateway_access_routing_issue: str | None = PrivateAttr(default=None)
@@ -2360,6 +2384,11 @@ class RequestRecord(PersistedModel):
     )
     response_body_bytes: int = Field(default=0, ge=0)
     error: str | None = None
+    # Machine-readable label of ``error`` (reason_codes.REQUEST_ERROR_CODES); readers
+    # use it, never the sentence. ``exception_class`` names the exception where the
+    # sentence states one.
+    error_code: str | None = None
+    exception_class: str | None = None
     request_timeout_seconds: float | None = None
     deadline_source: Literal["run", "check", "load"] = "run"
     timeout_check: str | None = None
@@ -2410,6 +2439,7 @@ class RequestRecord(PersistedModel):
     valid: bool = False
     score: bool | None = None
     score_message: str | None = None
+    answer_diff: AnswerDiff | None = None
     refused: bool = False
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
@@ -2597,6 +2627,15 @@ class RequestRecord(PersistedModel):
         return (self.last_read_output_tokens - self.first_read_output_tokens) * 1000 / (self.last_output_ms - self.first_output_ms)
 
 
+class Reason(PersistedModel):
+    # One machine-readable cause of a check verdict (reason_codes.VERDICT_REASONS). A comment,
+    # not a docstring: a docstring becomes this model's description in the public report schema.
+    # No validator on purpose: saved reports must load, and verdict overlays write
+    # CheckResult.reasons in place; reason_codes.check_reasons checks it.
+    code: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class CheckResult(PersistedModel):
     id: str
     target: str
@@ -2607,15 +2646,23 @@ class CheckResult(PersistedModel):
     # UI findings and actions are separate from CLI guidance retained in summary.
     finding_summary: str | None = None
     remediation: dict[str, Any] | None = None
+    # A limitation of a pass/fail verdict, kept out of the verdict sentence: {label, text, next_step}.
+    caveat: dict[str, str] | None = None
+    # Evidence behind a short verdict (mechanism result, controls, Expected/received); shown on request.
+    detail: str | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)
     evidence_ids: list[str] = Field(default_factory=list)
+    # reasons[0] is the cause the summary states; later entries are context. Pass checks carry none.
+    reasons: list[Reason] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
     def serialize_finding_metadata(self, handler):
         value = handler(self)
-        for name in ("finding_summary", "remediation"):
+        for name in ("finding_summary", "remediation", "caveat", "detail"):
             if getattr(self, name) is None:
                 value.pop(name, None)
+        if not self.reasons:
+            value.pop("reasons", None)
         return value
 
     @model_validator(mode="before")

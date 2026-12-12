@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from giraffe import __version__, states
+from giraffe import __version__, reason_codes as rc, states
 from giraffe.models import CHECK_NAMES, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
@@ -312,6 +312,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
+    report.add_argument("--verbose", action="store_true", help="Also print the evidence behind each check's verdict")
     report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <file name>.report.html beside any other report file; never the input or a non-Giraffe file)")
     export = commands.add_parser("export", help="Print a sanitized reproduction snapshot as JSON")
     export.add_argument("report", type=Path)
@@ -561,7 +562,7 @@ def discover_model(args: argparse.Namespace, values: dict | None = None, target:
         discovered = asyncio.run(discover_models(body, allow_manual=True))
     except PreflightError as error:
         message = str(error).rstrip(". ")
-        if "environment variable" in message and "is not set" in message:
+        if error.code == rc.API_KEY_ENV_NOT_SET:
             raise ModelSelectionError(message) from None
         raise ModelSelectionError(f"{message}. Provide --model to select the served model.") from None
     models = discovered["models"]

@@ -94,7 +94,7 @@ def litellm_key_fingerprint(headers, *, auth_header: str | None = None):
 def discard_identity_response(record):
     """Gateway probes retain counts/timing, never arbitrary credential echoes."""
     record.output = record.reasoning = ""
-    record.observed_model = record.backend_id = record.server_request_id = None
+    record.observed_model = record.backend_id = record.server_request_id = record._system_fingerprint = None
     record.answer_hash = record.assistant_message = record.logprob_evidence = None
     record.tool_calls = []
     if record.finish_reason not in {"stop", "length", "tool_calls", "function_call", "content_filter", "error", None}:

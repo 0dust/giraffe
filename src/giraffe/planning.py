@@ -12,6 +12,7 @@ import heapq
 import random
 from typing import Any
 
+from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe
 from giraffe.caps import MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
 from giraffe.fixtures import builtin_fixtures
 from giraffe.gateway_access import (configured_probe_count as configured_access_probe_count,
@@ -59,7 +60,7 @@ def recovery_later_reserves(config, *, runtime_counts_by_target=None):
              if (name not in CORE_CHECKS or name == "load") and name != "gateway_attribution"]
     if not later:
         return {target.name: (0, False) for target in config.targets}
-    plan = request_plan(config.model_copy(update={"checks": later, "restart_target": None}))
+    plan = count_plan(config.model_copy(update={"checks": later, "restart_target": None}))
     runtime_counts_by_target = runtime_counts_by_target or {}
     default_known = plan["known_per_target"]
     load_reserve = plan["minimum_reserved_per_target"] - default_known
@@ -1029,49 +1030,68 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
             else:
                 warnings.append(notice)
         if budget_high > budget or risk_over_budget:
-            reasons = []
-            if has_complete_time_estimate and high > budget:
-                reasons.append("The estimated traffic duration may exceed the time limit, leaving checks unfinished.")
-            elif schedule_exceeds_limit:
-                reasons.append("The configured test schedule already exceeds the time limit, leaving checks unfinished.")
+            # One short sentence on what may happen and what to change; each check's allowance is in details.
+            # Allowances longer than the limit are possibilities (a request reaching its timeout), never forecasts.
+            details, timeouts = [], set()
+            limit = f"{budget:,g} s limit"
             risk_components = [item for item in timeline if item["kind"] in {"setup", "unknown"}
                                and (item["high_seconds"] is None or item["high_seconds"] > 0)]
             for item in (item for item in risk_components if item["kind"] == "setup"):
-                if item["id"] == "initial":
-                    title = CHECK_NAMES["access"] if "access" in selected else "Initial connection"
-                    reasons.append(f"{title} for {item['target']} may wait up to {item['high_seconds']:,g} s "
-                                   "if the server is slow to respond; this allowance shares the time limit and is excluded from the estimated duration.")
-                else:
-                    reasons.append(f"{item['title']} for {item['target']} may take up to {item['high_seconds']:,g} s; "
-                                   "this allowance shares the time limit and is excluded from the estimated duration.")
+                title = ((CHECK_NAMES["access"] if "access" in selected else "Initial connection") if item["id"] == "initial"
+                         else item["title"])
+                what = "the first request" if item["id"] == "initial" else "this step"
+                timeouts.add(item["high_seconds"])
+                details.append(f"{title} for {item['target']}: {what} may wait up to {item['high_seconds']:,g} s if the server is slow to respond."
+                               if item["high_seconds"] <= budget else
+                               f"{title} for {item['target']}: {what} alone could use the whole {limit} if the server is slow to respond "
+                               f"(its timeout is {item['high_seconds']:,g} s).")
             unknown_checks = {(timing_check(item["id"]), item["target"]) for item in unknowns}
+            unmeasured = False
             for group in check_time_summaries:
                 if (group["check_id"], group["target"]) not in unknown_checks:
                     continue
+                unmeasured = True
                 label = f"{group['target']} · {group['title']}"
+                group_timeouts = {item["request_timeout_seconds"] for item in group["phases"] if item["kind"] == "requests"}
+                timeouts.update(group_timeouts)
                 if group["unbounded"]:
-                    reasons.append(f"{label} has an unknown workload size and request speed; "
+                    details.append(f"{label} has an unknown workload size and request speed; "
                                    "its completion time cannot be bounded.")
                 elif group["configured_seconds"] or any(phase["kind"] == "wait" for phase in group["phases"]):
-                    reasons.append(f"{label} has a {group['configured_seconds']:,g} s configured schedule plus up to "
+                    details.append(f"{label}: {group['configured_seconds']:,g} s configured schedule plus up to "
                                    f"{group['allowance_seconds']:,g} s of request and wait allowances "
-                                   f"({group['total_seconds']:,g} s in total).")
+                                   f"({group['total_seconds']:,g} s in total)." if group["total_seconds"] <= budget else
+                                   f"{label}: {group['configured_seconds']:,g} s configured schedule; its request and wait "
+                                   f"allowances could take it past the {limit} only if the server is slow.")
                 else:
-                    timeouts = {item["request_timeout_seconds"] for item in group["phases"] if item["kind"] == "requests"}
-                    ending = (f"if each reaches its {next(iter(timeouts)):,g} s timeout."
-                              if len(timeouts) == 1 else "across its request and wait allowances.")
-                    reasons.append(f"{label} has no comparable timing measurements; "
-                                   f"its requests may take up to {group['total_seconds']:,g} s in total {ending}")
-            if not reasons:
-                reasons.append("The configured schedule fits within the time limit, but request timeout and drain "
-                               "allowances may leave checks unfinished.")
+                    deadline = (f"{next(iter(group_timeouts)):,g} s timeout" if len(group_timeouts) == 1
+                                else "request and wait allowances")
+                    details.append(f"{label}: no timing measurements yet; up to {group['total_seconds']:,g} s "
+                                   f"if every request reaches its {deadline}." if group["total_seconds"] <= budget else
+                                   f"{label}: no timing measurements yet; it could run past the {limit} "
+                                   f"only if its requests reach their {deadline}.")
+            if has_complete_time_estimate and high > budget:
+                message = (f"The estimated traffic duration may exceed Maximum duration ({budget:,g} s), leaving checks unfinished. "
+                           "Raise Maximum duration or select fewer checks.")
+            elif schedule_exceeds_limit:
+                message = (f"The configured test schedule already exceeds Maximum duration ({budget:,g} s), leaving checks unfinished. "
+                           "Raise Maximum duration or shorten the test schedules.")
+            else:
+                timeouts.discard(None)
+                # Never quote an allowance longer than the run's own limit as a wait that will happen.
+                wait = ("the request timeout is longer than the whole run limit" if timeouts and max(timeouts) > budget
+                        else f"a request may wait up to its {max(timeouts):,g} s timeout" if timeouts
+                        else "request timeout and drain allowances add time")
+                message = (f"If the server is slow, some checks may not finish within Maximum duration ({budget:,g} s): {wait}"
+                           + ("; Giraffe has no timing measurements for some checks yet" if unmeasured else "")
+                           + ". Raise Maximum duration or lower the request timeout if that matters.")
             warnings.append({"kind": "estimate_risk",
                              "fields": list(dict.fromkeys(["max_duration_seconds", *(item["field"] for item in risk_components)])),
                              "components": risk_components, "check_time_summaries": check_time_summaries,
                              "setup_time_summaries": setup_time_summaries,
                              "schedule_exceeds_limit": schedule_exceeds_limit,
                              "could_exceed_limit": not schedule_exceeds_limit,
-                             "msg": " ".join(reasons)})
+                             "msg": message, "details": details})
     reasons = [f"{item['target']} · {item['title']}: " + (item["reason"] if "reason" in item else
                (("up to " if item.get("upper_bound") else "") + f"{item['requests']:,} requests at unknown speed (up to {item['timeout_bound_seconds']:g} s if every request hits its {item['request_timeout_seconds']:g} s timeout)"
                 if item["requests"] is not None else "workload size and request speed are unknown")) for item in unknowns]
@@ -1169,8 +1189,8 @@ def _context_window_article(value):
     return "an" if leading.startswith("8") or leading in {"11", "18"} else "a"
 
 
-def request_plan(config: RunConfig | ConfigDraft, *,
-                 pack_details: dict[str, Any] | None = None, observations=None,
+def _count_state(config: RunConfig | ConfigDraft, *,
+                 pack_details: dict[str, Any] | None = None,
                  context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
     """Count complete fixed work before hard caps; leave adaptive totals unknown.
 
@@ -1311,16 +1331,14 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         add("json", count, f"{count} generated structured-answer requests.")
 
     if "cancellation" in selected:
-        options = config.effective_check("cancellation")
-        normal = sum(spec.cancel_after_ms is None and not spec.fixture_id.startswith("limits.stop_control")
-                     for spec in fixtures["limits"])
-        cancelled = sum(spec.cancel_after_ms is not None for spec in fixtures["limits"])
-        add("limits.stop_control", 1, "One full-output control for stop-sequence enforcement.")
-        count = max(options["samples"], normal) + cancelled + 2 * bool(cancelled) + options["samples"]
+        recipe = {step.scenario: step for step in cancellation_recipe(config.effective_check("cancellation"), fixtures["limits"])}
+        add("limits.stop_control", recipe["stop_control"].count, "One full-output control for stop-sequence enforcement.")
+        count = sum(step.count for step in recipe.values()
+                    if step.kind == "exact" and step.scenario != "stop_control")
         add("cancellation", count, "Output/stop controls, a pre-cancellation baseline, a client cancellation, a client deadline self-test and follow-up health requests.")
-        if options["backend_verification"] == "required":
+        if BACKEND_STEP in recipe:
             add("backend_cancellation", None,
-                f"Runtime and local evidence availability determine whether up to {3 * options['samples']} additional verification requests run.",
+                f"Runtime and local evidence availability determine whether up to {recipe[BACKEND_STEP].count} additional verification requests run.",
                 kind="bounded", title="Backend cancellation verification")
     if "recovery" in selected:
         options = config.effective_check("recovery")
@@ -1711,6 +1729,46 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         warnings = [item for item in warnings if item not in {notice["msg"] for notice in notices}]
         warnings.append(combined["msg"])
     request_warnings = grouped
+    return {"rows": rows, "warnings": warnings, "load_plan": load_plan, "load_warnings": load_warnings,
+            "concurrency_warnings": concurrency_warnings, "request_warnings": request_warnings,
+            "effective_windows": effective_windows, "kind": kind, "planned": planned,
+            "planned_total": planned_total, "planned_counts": planned_counts, "known_counts": known_counts,
+            "known": known, "known_total": known_total, "estimated_total": estimated_total,
+            "adaptive_estimates": adaptive_estimates, "exact_limit": exact_limit,
+            "attribution_limit": attribution_limit, "quotas": quotas, "evaluator": evaluator,
+            "request_count_label": request_count_label, "pack_selected": pack_selected,
+            "minimum_reserved": known + (minimum_reservation(config.load_test) if load_plan else 0)}
+
+
+def count_plan(config: RunConfig | ConfigDraft, *,
+               pack_details: dict[str, Any] | None = None,
+               context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
+    """Request counts and budget reserves, without the duration estimator."""
+    state = _count_state(config, pack_details=pack_details, context_windows=context_windows)
+    known_counts, attribution_limit = state["known_counts"], state["attribution_limit"]
+    return {"rows": state["rows"], "planned_total": state["planned_total"],
+            "known_per_target": state["known"], "known_total": state["known_total"],
+            **({"known_target_counts": known_counts} if len(set(known_counts.values())) > 1 else {}),
+            "minimum_reserved_per_target": state["minimum_reserved"],
+            "required_request_limit": state["exact_limit"],
+            "conservative_requests_per_target": state["estimated_total"],
+            "adaptive_estimates": state["adaptive_estimates"],
+            **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {})}
+
+
+def request_plan(config: RunConfig | ConfigDraft, *,
+                 pack_details: dict[str, Any] | None = None, observations=None,
+                 context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
+    """Full preview plan: request counts plus duration estimates, warnings and settings."""
+    state = _count_state(config, pack_details=pack_details, context_windows=context_windows)
+    (rows, warnings, load_plan, load_warnings, concurrency_warnings, request_warnings, effective_windows,
+     kind, planned, planned_total, planned_counts, known_counts, known, known_total, estimated_total,
+     adaptive_estimates, exact_limit, attribution_limit, quotas, evaluator, request_count_label,
+     pack_selected, minimum_reserved) = (state[key] for key in (
+        "rows", "warnings", "load_plan", "load_warnings", "concurrency_warnings", "request_warnings",
+        "effective_windows", "kind", "planned", "planned_total", "planned_counts", "known_counts", "known",
+        "known_total", "estimated_total", "adaptive_estimates", "exact_limit", "attribution_limit", "quotas",
+        "evaluator", "request_count_label", "pack_selected", "minimum_reserved"))
     timing = _time_plan(config, rows, observations)
     predicted_extensions = timing.pop("load_sending_extensions")
     allowance_kind = timing.pop("load_upper_allowance_kind")
@@ -1771,7 +1829,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             "configured_load_seconds": load_plan.get("configured_load_seconds", 0),
             "load_warnings": load_warnings, "concurrency_warnings": concurrency_warnings,
             "required_concurrency": required_concurrency(config),
-            "minimum_reserved_per_target": known + (minimum_reservation(config.load_test) if load_plan else 0),
+            "minimum_reserved_per_target": minimum_reserved,
             "known_per_target": known, "known_total": known_total,
             "request_warnings": request_warnings, "request_limit": config.max_requests, "memory_limit_bytes": config.max_memory_mb * 1024**2,
             "memory_limit_label": "Maximum memory (RAM growth during this run)",

@@ -131,7 +131,7 @@ def test_outcomes_use_existing_reasoning_and_cancellation_accounting():
     c.status="cancelled"
     c.valid=False
     d = record("d", first_reasoning_ms=30, reasoning="thinking",finish_reason="length",completion_tokens=10,reasoning_tokens=10,output_tokens=0,
-        error="reasoning exhausted the output budget before an answer")
+        error="reasoning exhausted the output budget before an answer", error_code="reasoning_budget_exhausted")
     d.valid=False
     e = record("e",first_output_ms=40)
     e.status="failed"
@@ -176,7 +176,7 @@ def test_error_rate_sample_metadata_counts_only_evaluated_outcomes():
     values[5].valid = False
     values[5].finish_reason = "length"
     values[5].reasoning = "private reasoning"
-    values[5].error = "reasoning exhausted the output budget before an answer"
+    values[5].error, values[5].error_code = "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"
 
     metric = summary(report(values))["metrics"]["error_rate"]
     assert metric["value"] == .5
@@ -252,7 +252,7 @@ def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     assert "private thought" not in json.dumps(saved.performance)
     assert all(row["value"] is None or row["state"] in {"measured", "estimated"} for row in summary(saved)["metrics"].values())
     entry, = default_window_summaries(saved)
-    assert ("Request throughput", "1 req/s") in entry.rows
+    assert ("Completed request throughput", "1 req/s") in entry.rows
     assert entry.unavailable and all(group.state and group.metrics and group.reason for group in entry.unavailable)
     # The standalone report renders the same KPI as a card, with its unit in
     # separate markup, rather than the Phase A placeholder's CLI-style line.

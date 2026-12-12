@@ -1283,7 +1283,10 @@ async def test_bootstrap_round_trip_keeps_serial_correctness_intent(tmp_path, mo
             assert result['status'] == ('inconclusive' if explicit else 'pass')
             assert detail['report']['overall'] == ('inconclusive' if explicit else 'pass')
             assert result['metrics']['evidenced_overlap'] < 2
-            assert 'server concurrency is unverified' in result['summary'].lower()
+            if explicit:
+                assert 'server concurrency is unverified' in result['summary'].lower()
+            else:
+                assert result['caveat']['label'] == 'Concurrency not tested'
             values = detail['report']['manifest']['config']
 
 
@@ -1462,7 +1465,7 @@ async def test_journal_replay_preserves_unknown_sent_without_fabricating_false(t
         "targets": [{"name": "local", "model": "tiny", "url": "http://localhost/v1"}],
     })
     lines = [
-        {"type": "header", "manifest": {"config": configuration.model_dump(mode="json")}},
+        {"type": "header", "schema_version": "7", "manifest": {"config": configuration.model_dump(mode="json")}},
         {"type": "record", "budget_request_slot": 0, "record": {**base, "id": "legacy-journal"}},
         {"type": "record", "budget_request_slot": 1, "sent": None, "record": {**base, "id": "null-journal", "sent": None}},
         {"type": "record", "budget_request_slot": 2, "sent": False, "record": {**base, "id": "unsent-journal", "status": "failed", "valid": False, "sent": False}},

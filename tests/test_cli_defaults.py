@@ -134,9 +134,10 @@ def test_final_block_starts_with_verdict_collapses_unselected_and_gates_ram(outc
     _print_result(value, Path("runs/run/report.json"), Path("runs/run/report.html"), {}, verbose=verbose)
     output = capsys.readouterr().out
     lines = output.splitlines()
-    assert lines[0] == {"pass": "PASS  Selected acceptance checks passed", "fail": "FAIL  First answer failed",
-                        "inconclusive": "INCONCLUSIVE  First answer is inconclusive"}[outcome]
-    assert lines[1].endswith("2 targets") and lines[2].endswith("Requests: not recorded for this report")
+    assert lines[0] == {"pass": "PASS  Selected acceptance checks passed", "fail": "FAIL  local · First answer failed",
+                        "inconclusive": "INCONCLUSIVE  local · First answer is inconclusive"}[outcome]
+    where = next(index for index, line in enumerate(lines) if line.endswith("2 targets"))
+    assert lines[where + 1].endswith("Requests: not recorded for this report")
     assert output.count("\nNot selected\n") == 1
     assert "JSON correctness (json), Cancellation & timeouts (cancellation)" in output
     assert "skipped — Not selected" not in output
@@ -165,7 +166,8 @@ def test_final_block_prints_compact_baseline_comparison(with_baseline, tmp_path,
         assert "Regression detected · current acceptance: pass · reference acceptance: not recorded" in " ".join(output.split())
         text = " ".join(output.split())
         assert "Full response time (Answer correctness · Warm-up · same result in 2 other scopes): 200.0 ms -> 260.0 ms (+30%); Regression detected" in text
-        assert "2 more comparisons in the full report." in text
+        # The shown row already stands for the other two scopes, so nothing is left to point to.
+        assert "more comparisons in the full report" not in text
     else:
         assert "Baseline comparison vs" not in output
 

@@ -494,7 +494,8 @@ def test_cli_report_recovers_an_interrupted_run_and_writes_its_html(tmp_path, mo
     assert main(["report", str(directory)]) == 0
     assert (directory / "report.json").is_file() and (directory / "report.html").is_file()
     mount(directory / "report.html", r'''
-assert.match(text(),/Requests: 2 sent · 1 counted toward the limit · 1 exempt · 1 saved observation \(recovered; may be incomplete\)/);
+assert.match(text(),/Requests: 2 sent \(recovered; may be incomplete\)/);
+assert.match(text(),/1\s*counted toward Maximum requests/);
 ''')
 
 

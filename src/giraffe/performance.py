@@ -400,7 +400,7 @@ def _window_summary(report, target, window, records, series, observation):
         ("first_useful_output", "first_useful_output_ms", "First useful output"),
         ("answer_streaming", "answer_streaming_ms", "Answer streaming duration"),
         ("completion_tail", "completion_tail_ms", "Completion time (tail)"),
-        ("client_ttft", "client_ttft_ms", "TTFT (client)"),
+        ("client_ttft", "client_ttft_ms", "TTFT (client-measured)"),
         ("first_reasoning", "first_reasoning_ms", "First reasoning latency")):
         # Receipt timing remains observable on partial responses and designed stops.
         observed_series = selected_series if key in {"client_ttft", "first_reasoning", "first_useful_output"} else valid_series
@@ -424,7 +424,7 @@ def _window_summary(report, target, window, records, series, observation):
     selected_tpot = metrics["tpot_direct"] if metrics["tpot_direct"]["value"] is not None else metrics["tpot_estimate"]
     metrics["tpot"] = {**selected_tpot, "id": "tpot", "label": "Time per output token (TPOT)"}
     metrics["tpot_direct"]["exclusion_reasons"] = dict(Counter(r.tpot_direct_reason for r in good if r.tpot_direct_reason))
-    dist("generation_pace", generation_rates, "Generation pace", "tok/s",
+    dist("generation_pace", generation_rates, "Generation pace (per request)", "tok/s",
          "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads", state="estimated")
     itl = [gap for r in modern for gap in (getattr(r, "itl_ms", None) or [])]
     evidence_states = Counter(r.workload.get("token_evidence", {}).get("logprobs", "not_recorded") for r in good)
@@ -476,7 +476,7 @@ def _window_summary(report, target, window, records, series, observation):
     put("latency_attainment", judgements or None, "Latency-limit attainment", "responses",
         "Existing per-response load criteria; no new acceptance decision", samples=len(judgements))
     put("request_throughput", len(rate_good)/duration if duration else None,
-        "Request throughput", "req/s", "Valid completions with observed completion timestamps in window / window seconds", samples=len(finished),
+        "Completed request throughput", "req/s", "Valid completions with observed completion timestamps in window / window seconds", samples=len(finished),
         partial=window["kind"] == "full" and len(finished) < n)
 
     # Usage fields can overlap: completion includes reasoning, cached is part of
@@ -494,7 +494,7 @@ def _window_summary(report, target, window, records, series, observation):
             rate_values = [getattr(r, field) for r in rate_good if getattr(r, field) is not None]
             put({"answer": "output", "input": "input", "completion": "completion"}[key]+"_throughput",
                 sum(rate_values)/duration if rate_values and duration else None,
-                {"answer": "Output token throughput", "input": "Input throughput", "completion": "Completion throughput"}[key],
+                {"answer": "Output token throughput (all requests)", "input": "Input throughput", "completion": "Completion throughput"}[key],
                 "tok/s", "Known valid-completion usage with observed completion timestamps / matching window seconds; partial totals disclosed", samples=len(rate_values), partial=len(rate_values) < len(good))
     paired = [r.input_tokens + r.completion_tokens for r in good if r.input_tokens is not None and r.completion_tokens is not None]
     total = sum(paired) if paired else None
@@ -770,7 +770,7 @@ def _server_rows(report, target, window, observation, put, metrics):
         derived = {**derived, **{key: fresh[key] for key, _, _ in SPEC_DECODE_ROWS
                                 if key not in derived and key in fresh}}
     mapping = (
-        ("server_ttft", "server_ttft_mean_ms", "Server TTFT", "ms"),
+        ("server_ttft", "server_ttft_mean_ms", "TTFT (server-reported)", "ms"),
         ("gpu_utilization", "utilization", "GPU utilization", "%"),
         ("gpu_memory", "memory", "GPU memory used", "bytes"),
         ("gpu_temperature", "temperature", "GPU temperature", "°C"),
@@ -1090,6 +1090,17 @@ def _saved_commands(row) -> tuple[str, ...]:
     return tuple(action_commands(action, issued))
 
 
+def same_value_as(metrics: dict, key: str) -> str | None:
+    """The short name of the KPI this one is by definition in this window (``sameValueAs`` in run-view.mjs).
+
+    Client TTFT times the first token of any kind and first useful output the first answer or tool token; with no
+    reasoning in the window they time the same token. Values that merely look alike never qualify."""
+    if key != "client_ttft" or (metrics.get("first_reasoning") or {}).get("state") != "not_applicable":
+        return None
+    value, repeated = (metrics.get(key) or {}).get("value"), (metrics.get("first_useful_output") or {}).get("value")
+    return "first useful output" if value is not None and value == repeated else None
+
+
 def default_window_summaries(report) -> list[DefaultWindowSummary]:
     performance = report.performance or build_performance(report)
     entries = []
@@ -1104,7 +1115,10 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
         for key in KPI_IDS:
             row = summary["metrics"][key]
             if row["value"] is not None:
-                rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (" (estimate)" if row["state"] == "estimated" else "")))
+                note = ["estimate"] if row["state"] == "estimated" else []
+                if (same := same_value_as(summary["metrics"], key)) is not None:
+                    note.append(f"same as {same}: no reasoning in this window")
+                rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (f" ({'; '.join(note)})" if note else "")))
             elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
                 shared.append(row)
             else:

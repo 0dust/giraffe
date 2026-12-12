@@ -172,7 +172,11 @@ def test_fully_scored_serial_answers_conclude_only_when_parallelism_inherited(ch
     assert result.status == ('fail' if not all_correct else 'inconclusive' if explicit else 'pass')
     if not explicit:
         assert result.metrics['concurrency_evidence'].startswith('not observed')
-        assert f'{6 if all_correct else 5}/6 correct; overlapping streamed answers were not observed' in result.summary
+        # The untested concurrency is a separate caveat, never part of the pass/fail sentence.
+        assert f'{6 if all_correct else 5} of 6 answers correct' in result.summary
+        assert 'concurren' not in result.summary.lower() and 'overlap' not in result.summary
+        assert result.caveat['label'] == 'Concurrency not tested'
+        assert result.caveat['next_step'] == 'Enable streaming (stream: true, omit --no-stream) and rerun.'
 
 
 @pytest.mark.parametrize('reason', ['cancelled by user', 'maximum request budget reached', 'maximum run duration reached'])
