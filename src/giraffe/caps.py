@@ -58,6 +58,9 @@ MAX_REPORT_TOP_LEVEL_MEMBERS = 64
 MAX_PLANNED_ARRIVALS = 100_000
 MAX_REQUEST_PACK_BYTES = 1024 * 1024
 MAX_REQUEST_PACK_CASES = 1000
+# must_not_contain: forbidden texts per case and characters per text.
+MAX_FORBIDDEN_TEXTS = 32
+MAX_FORBIDDEN_TEXT_CHARS = 1000
 
 
 # Explanations carry policy, not a second copy of schema maxima. Capabilities and

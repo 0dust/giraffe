@@ -15,7 +15,7 @@ from urllib.parse import SplitResult, urlsplit
 from typing_extensions import TypedDict
 
 from pydantic_core import PydanticCustomError
-from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
+from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
 
 
 from . import __version__
@@ -24,6 +24,7 @@ from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SI
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
                    MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
+                   MAX_FORBIDDEN_TEXTS, MAX_FORBIDDEN_TEXT_CHARS,
                    MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS)
 
 
@@ -1434,6 +1435,32 @@ class ToolEvaluation(ToolContractModel):
     content: ToolCheckOutcome
 
 
+def _forbidden_text(value: str) -> str:
+    if not value.strip():
+        raise ValueError("must_not_contain entries must contain text")
+    return value
+
+
+# Texts the final answer must not contain (case-insensitive, ASCII-boundary aware; fixtures.forbidden_matches).
+ForbiddenTexts = Annotated[
+    list[Annotated[str, Field(min_length=1, max_length=MAX_FORBIDDEN_TEXT_CHARS), AfterValidator(_forbidden_text)]],
+    Field(min_length=1, max_length=MAX_FORBIDDEN_TEXTS),
+]
+
+
+def validate_forbidden_texts(scorer: str, expected: Any, must_not_contain: list[str] | None) -> None:
+    """Reject an exact/contains case whose own expected answer contains a forbidden text: it could never pass."""
+    if must_not_contain is None or scorer not in {"exact", "contains"} or not isinstance(expected, str):
+        return
+    from giraffe.fixtures import forbidden_matches
+
+    found = forbidden_matches(expected, must_not_contain)
+    if found:
+        raise ValueError("the expected answer contains must_not_contain text "
+                         + ", ".join(json.dumps(text, ensure_ascii=False) for text in found)
+                         + ", so this case can never pass")
+
+
 class RequestPackCase(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True,
                               serialize_by_alias=True)
@@ -1446,10 +1473,17 @@ class RequestPackCase(Model):
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
     options: dict[str, Any] = Field(default_factory=dict)
+    must_not_contain: ForbiddenTexts | None = None
+
+    @property
+    def answer_checked(self) -> bool:
+        return self.scorer != "none" or self.must_not_contain is not None
 
     @model_serializer(mode="wrap")
     def serialize_case(self, handler):
         value = handler(self)
+        if self.must_not_contain is None:
+            value.pop("must_not_contain", None)
         if "expected" not in self.model_fields_set:
             value.pop("expected", None)
         elif self.expected is None:
@@ -1478,6 +1512,7 @@ class RequestPackCase(Model):
             if self.scorer != "judge" or not self.rubric.strip():
                 raise ValueError("rubric requires a judge scorer and non-empty text")
         validate_pack_options(self.options)
+        validate_forbidden_texts(self.scorer, self.expected, self.must_not_contain)
         return self
 
 
@@ -2232,12 +2267,18 @@ class RequestSpec(Model):
     requested_input_tokens: int | None = None
     requested_output_tokens: int | None = None
     workload: dict[str, Any] = Field(default_factory=dict)
+    must_not_contain: ForbiddenTexts | None = None
+
+    @property
+    def answer_checked(self) -> bool:
+        return self.scorer != "none" or self.must_not_contain is not None
 
     @model_serializer(mode="wrap")
     def serialize_optional_identity(self, handler):
         result = handler(self)
-        if self.identity is None:
-            result.pop("identity", None)
+        for name in ("identity", "must_not_contain"):
+            if getattr(self, name) is None:
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
@@ -2246,6 +2287,9 @@ class RequestSpec(Model):
             raise ValueError("tool_expectation requires the tool scorer")
         if self.scorer == "tool" and (self.expected is not None or self.schema_ is not None or self.rubric is not None):
             raise ValueError("tool scoring requires tool_expectation instead of expected/schema/rubric")
+        if self.must_not_contain is not None and self.scorer in {"tool", "label"}:
+            raise ValueError("must_not_contain is not supported with the tool or label scorer")
+        validate_forbidden_texts(self.scorer, self.expected, self.must_not_contain)
         return self
 
 
@@ -2308,6 +2352,14 @@ class EvaluationEvidence(PersistedModel):
     rubric: str | None = None
     tool_expectation: ToolExpectation | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
+    must_not_contain: ForbiddenTexts | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_forbidden(self, handler):
+        result = handler(self)
+        if self.must_not_contain is None:
+            result.pop("must_not_contain", None)
+        return result
 
     @field_validator("tool_expectation", mode="before")
     @classmethod
@@ -2346,7 +2398,7 @@ class RequestRecord(PersistedModel):
     def serialize_optional_evidence(self, handler):
         result = handler(self)
         for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "error_code", "exception_class"):
+                     "forbidden_matches", "error_code", "exception_class"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2440,6 +2492,8 @@ class RequestRecord(PersistedModel):
     score: bool | None = None
     score_message: str | None = None
     answer_diff: AnswerDiff | None = None
+    # must_not_contain texts found in the final answer: None when not checked, [] when checked clean.
+    forbidden_matches: list[str] | None = None
     refused: bool = False
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
