@@ -29,8 +29,8 @@ from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity,
                            unselected_hint)
 
 # Composed with these glyphs; Terminal.render maps them for streams whose encoding cannot represent them.
-_ASCII_GLYPHS = str.maketrans({"✓": "+", "✗": "x", "–": "-", "—": "-", "·": ".", "→": "->"})
-_NEEDS_ENCODING = "✓✗–·→"
+_ASCII_GLYPHS = str.maketrans({"✓": "+", "✗": "x", "–": "-", "—": "-", "·": ".", "→": "->", "×": "x"})
+_NEEDS_ENCODING = "✓✗–·→×"
 _STATUS_GLYPH = {states.CHECK_PASS: "✓", states.CHECK_FAIL: "✗", states.CHECK_BLOCKED: "!",
                  states.CHECK_INCONCLUSIVE: "!", states.CHECK_SKIPPED: "–"}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")

@@ -455,7 +455,7 @@ def _sections(report: RunReport) -> list[ExtraSection]:
 
 
 def _load_workloads(report: RunReport) -> dict[str, list[dict]]:
-    """Each target's Load test workloads (``load_test.workload_summaries``), when its report recorded them."""
+    """The workload summaries recorded in each target's Load test metrics."""
     return {check.target: check.metrics["workloads"] for check in report.checks
             if check.id == "load" and check.metrics.get("workloads")}
 

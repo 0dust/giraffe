@@ -3126,10 +3126,15 @@ def _comparison_load_label(point):
     from .load_test import LOAD_TITLES, workload_title
 
     shape, pattern = point.get("shape") or point.get("workload"), point.get("pattern")
-    short_during_long = point.get("interference_mode") == "short_during_long"
+    mode = point.get("interference_mode")
+    short_during_long = mode == "short_during_long"
     kind = point.get("type")
-    label = (load_shape_label(shape) if shape in SHAPES else
-             workload_title(kind, point.get("interference_mode")) if kind in LOAD_TITLES else str(shape))
+    if short_during_long:
+        label = workload_title("interference", mode)
+    elif shape in SHAPES:
+        label = load_shape_label(shape)
+    else:
+        label = workload_title(kind) if kind in LOAD_TITLES else str(shape)
     traffic = {"constant": "constant arrivals", "poisson": "Poisson arrivals", "bursts": "bursts",
                "interference": "short-answer comparison"}.get(pattern, str(pattern))
     if pattern == "concurrent":

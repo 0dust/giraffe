@@ -598,7 +598,8 @@ class _Run:
             event = "condition_scoring"
         self.emit(event, row["target"], scenario, condition_summary={**row, "aggregate_status": aggregate["status"],
                   **{key: aggregate[key] for key in ("condition_id", "check_id", "name", "concurrency_description", "not_started", "reasons")}},
-                  **{k: v for k, v in row.items() if k not in {"target", "completed", "sent"}})
+                  **{k: v for k, v in row.items()
+                     if k not in {"target", "completed", "sent", "load_workload_summary"}})
 
     def condition_reason(self, target, fallback=states.CONDITION_STOP_EARLY):
         stop_kind = states.STOP_REASON_KIND.get(getattr(self, "reason", None))
@@ -610,7 +611,8 @@ class _Run:
             return states.CONDITION_STOP_REQUEST_BUDGET
         return fallback
 
-    def finish_condition(self, target, scenario, workload=None, reason=None, load_point_result=None, *, verdict=None):
+    def finish_condition(self, target, scenario, workload=None, reason=None, load_point_result=None, *,
+                         verdict=None, load_workload_summary=None):
         key = (target, condition_for(scenario, workload or {}, self.config)["id"])
         row = self.conditions.get(key)
         if row is None:
@@ -621,6 +623,8 @@ class _Run:
         row["status"] = "finished"
         if load_point_result is not None:
             row["load_point_result"] = dict(load_point_result)
+        if load_workload_summary is not None:
+            row["load_workload_summary"] = load_workload_summary
         if verdict is not None:
             row["condition_verdict"] = verdict
         elif scheduled_multi_user_window(scenario) or scenario in SHARED_BASELINE_EXCLUDED_WORKLOADS:

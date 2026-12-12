@@ -86,20 +86,23 @@ def test_recorded_interference_mode_difference_blocks_stale_manifest_comparison(
                for row in target["load_exclusions"])
 
 
-@pytest.mark.parametrize(("role", "phase", "label"), [
-    ("short_stream", "probe", "During a long answer"),
-    ("short_stream", "baseline", "Short-only control"),
-    ("long_stream", "probe", "Long-answer background"),
+@pytest.mark.realtime(reason="checks comparison label parity in a Node subprocess")
+@pytest.mark.parametrize(("mode", "role", "phase", "shape", "workload", "label"), [
+    ("short_during_long", "short_stream", "probe", "short_short",
+     "Short request during an active long answer", "During a long answer"),
+    ("short_during_long", "short_stream", "baseline", "short_short",
+     "Short request during an active long answer", "Short-only control"),
+    ("short_during_long", "long_stream", "probe", "short_long",
+     "Short request during an active long answer", "Long-answer background"),
+    ("long_input_during_short", "probe", "probe", "long_short",
+     "Long input → Short output", "Long-input probe"),
+    ("long_input_during_short", "short_stream", "baseline", "short_short",
+     "Short input → Short output", "Short-only control"),
 ])
-def test_short_during_long_comparison_labels_follow_recorded_role(role, phase, label):
+def test_interference_comparison_labels_follow_recorded_workload_and_role(mode, role, phase, shape, workload, label):
     point = {"type": "interference", "workload": "interference", "pattern": "interference",
-        "interference_mode": "short_during_long", "role": role, "phase": phase, "level": 2}
-    text = _comparison_load_label(point)
-    assert "Short request during an active long answer" in text
-    assert label in text
-    run_render_checks("const point=" + json.dumps(point) + ",label=" + json.dumps(label) + r''';
-const text=comparisonLoadLabel(point);
-assert.match(text,/Short request during an active long answer/);
-assert(text.includes(label),text);
-assert.doesNotMatch(text,/Long-input probe|During long-input probe/);
-''')
+        "interference_mode": mode, "role": role, "phase": phase, "shape": shape, "level": 2}
+    expected = f"{workload} · short-answer comparison · {label}"
+    assert _comparison_load_label(point) == expected
+    run_render_checks("const point=" + json.dumps(point) + ",expected=" + json.dumps(expected) +
+                      ";assert.equal(comparisonLoadLabel(point),expected);")

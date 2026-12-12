@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from giraffe.conditions import planned_conditions
 from giraffe.models import RunConfig
 from giraffe.planning import request_plan
 from giraffe.web import create_app
@@ -118,28 +119,78 @@ assert.match(renderNew.toString(),/class="run-blueprint" tabindex="0" aria-label
 
 
 def test_new_load_results_keep_keyed_nodes_and_disclosures_during_updates():
-    run_render_checks(r'''
-const point={id:'load_primary_mixed_mixed_poisson_bursts_r10',type:'mixed',workload:'mixed',pattern:'poisson',rate:10,bursts:{size:32},groups:[{id:'shape1',shape:'short_short',status:'inconclusive',reason:'No timing',dispatched:2,scheduled:3,local_drops:1,not_sent:1,valid:2,required:5,lengths:{input_target:128,output_cap:64}}],status:'inconclusive',reason:'Incomplete delivery'};
-const conditions=[{target:'local',condition:{id:point.id,check:'load'},load_point_result:point}];
-const parent=$('#main');patchHTML(parent,renderLiveLoadResults({live_conditions:conditions}));
-const article=$('[data-load-point="'+point.id+'"]'),group=$('[data-live-key="group:shape1"]'),details=$('details',article);details.open=true;
-point.groups[0].dispatched=3;patchHTML(parent,renderLiveLoadResults({live_conditions:[...conditions,...conditions]}));
-assert.equal($('[data-load-point="'+point.id+'"]'),article);assert.equal($('[data-live-key="group:shape1"]'),group);assert.equal($('details',article),details);assert(details.open);assert.equal(article.animationCalls.length,0);assert.equal($$('[data-load-point]').length,1);
-// Mid-run, a second workload's section appears before it and a second condition joins the existing section.
-const section=$('[data-load-workload="mixed"]');assert.equal(article.parentNode,section);assert.equal($('h4',article).textContent,'Poisson + bursts · 10 requests/second');
-const second={...point,id:'load_primary_mixed_mixed_constant_r10',pattern:'constant',bursts:null,status:undefined,groups:[{id:'shape2',shape:'short_short'}]};
-const other={...point,id:'load_primary_combinations_short_short_concurrent_c4',type:'combinations',workload:'short_short',shape:'short_short',pattern:'concurrent',rate:null,level:4,bursts:null,status:undefined,groups:[{id:'shape3',shape:'short_short'}]};
-const more=[{target:'local',condition:{id:other.id,check:'load'},load_point_result:other},...conditions,{target:'local',condition:{id:second.id,check:'load'},load_point_result:second}];
-patchHTML(parent,renderLiveLoadResults({live_conditions:more}));
-assert.deepEqual($$('[data-load-workload]').map(node=>node.getAttribute('data-load-workload')),['combinations','mixed']);
-assert.equal($('[data-load-workload="mixed"]'),section);assert.equal($('[data-load-point="'+point.id+'"]'),article);assert.equal($('[data-live-key="group:shape1"]'),group);assert.equal($('details',article),details);assert(details.open);
-assert.deepEqual($$('[data-load-point]',section).map(node=>node.getAttribute('data-load-point')),[point.id,second.id]);
-assert.equal($('[data-load-point="'+other.id+'"]').parentNode,$('[data-load-workload="combinations"]'));
-assert.equal($('h3',section).textContent,'Mixed traffic');assert.equal($('h3',$('[data-load-workload="combinations"]')).textContent,'Input → output combinations');
-assert.equal($('.status',$('.load-workload-head',section)).getAttribute('data-state'),'running');
-const added=$('[data-load-point="'+second.id+'"]');second.status='pass';patchHTML(parent,renderLiveLoadResults({live_conditions:more}));
-assert.equal($('[data-load-point="'+second.id+'"]'),added);assert.equal($('[data-load-workload="mixed"]'),section);assert.equal($('.status',$('.load-workload-head',section)),null);assert(details.open);
-const html=parent.innerHTML;for(const label of ['Requested / scheduled / dispatched','Local not-sent / late / not offered','Correct work meeting limits','First answer p50 / p95','Generation tokens/sec','Throughput window','Unknown','not reported','Poisson + bursts'])assert(html.includes(label),label);
+    config = RunConfig(
+        targets=[dict(name=name, url='http://unused.test/v1', model='test') for name in ('alpha', 'beta')],
+        checks=['context', 'load'],
+        load_test={
+            'workloads': {
+                'combinations': {'selected': ['short_short']},
+                'mixed': {'enabled': True},
+                'interference': {'enabled': True, 'mode': 'short_during_long'},
+            },
+            'patterns': {'concurrent': {'levels': [2, 4]}, 'constant': {'enabled': False}},
+        },
+    )
+    detail = dict(state='running', config=config.model_dump(mode='json'),
+                  live_conditions=planned_conditions(config))
+    run_render_checks('const liveDetail=' + json.dumps(detail) + r''';
+const parent=$('#main');
+state.detail=liveDetail;
+const render=()=>patchHTML(parent,renderLiveLoadResults(liveDetail));
+const target=name=>$('[data-live-key="load:'+name+'"]');
+const workload=(name,type)=>$('[data-load-workload="'+type+'"]',target(name));
+const status=section=>$('.load-workload-head .status',section)?.getAttribute('data-state');
+const resultNode=(section,id)=>$('[data-load-point="'+id+'"]',section);
+const update=(...checks)=>{mergeRunEvents(liveDetail,{checks});render();};
+render();
+const section=workload('alpha','mixed'),beta=workload('beta','mixed');
+assert.deepEqual($$('[data-load-workload]',target('alpha')).map(node=>node.getAttribute('data-load-workload')),
+  ['combinations','mixed','interference']);
+assert.equal($('h3',workload('alpha','interference')).textContent,'Short request during an active long answer');
+assert.match($('.load-workload-head .status',section).textContent,/Waiting$/);
+assert.equal(status(beta),'waiting');assert.equal($$('[data-load-point]').length,0);
+
+const row=(target,id)=>liveDetail.live_conditions.find(item=>item.target===target&&item.condition.id===id);
+const mixId=level=>'load_primary_mixed_mixed_concurrent_c'+level;
+const point={id:mixId(2),type:'mixed',workload:'mixed',pattern:'concurrent',level:2,
+  status:'pass',reason:'Recorded condition reason',groups:[
+    {id:'shape1',shape:'short_short',status:'pass',dispatched:2,scheduled:3,local_drops:1,valid:2,required:1,
+      lengths:{input_target:128,output_cap:64}}]};
+const finish=(target,id,point)=>({...row(target,id),status:'finished',lifecycle_status:'finished',load_point_result:point});
+update({...row('alpha',point.id),status:'running',lifecycle_status:'running'});
+assert.equal(status(section),'running');assert.equal(resultNode(section,point.id),null);
+update(finish('alpha',point.id,point));
+const article=resultNode(section,point.id),group=$('[data-live-key="group:shape1"]',article),details=$('details',article);
+details.open=true;
+assert.equal(status(section),'running');assert.equal(status(beta),'waiting');
+assert.equal($('h4',article).textContent,'Maintain concurrent requests · 2 concurrent requests');
+
+point.groups[0].dispatched=3;
+const second={...point,id:mixId(4),level:4,groups:[]};
+update(finish('alpha',point.id,point),finish('alpha',second.id,second));
+assert.equal(status(section),'running'); // Completed traffic alone does not establish the workload verdict.
+const summary={id:'mixed',title:'Mixed traffic',status:'pass',reason:'Both conditions passed.',key_results:[
+  {label:'Highest accepted concurrency (tested)',items:[{name:'',value_text:'4'}]}]};
+update({...finish('alpha',second.id,second),load_workload_summary:summary},
+  finish('beta',point.id,point),{...finish('beta',second.id,second),load_workload_summary:summary});
+assert.equal(status(section),'pass');assert.equal($('.load-workload-head > p',section).textContent,summary.reason);
+assert.match($('.load-workload-head',section).textContent,/Highest accepted concurrency \(tested\): 4/);
+const buttons=[section,beta].map(node=>$('.load-workload-head button.field-info',node));
+const ids=buttons.map(button=>button.getAttribute('popovertarget'));assert.notEqual(...ids);
+assert(ids.every(id=>document.getElementById(id)));
+assert.equal(workload('alpha','mixed'),section);assert.equal(resultNode(section,point.id),article);
+assert.equal($('[data-live-key="group:shape1"]',article),group);assert.equal($('details',article),details);assert(details.open);
+assert.equal(article.animationCalls.length,0);
+
+const comparison={id:'load_primary_interference_c2',type:'interference',pattern:'interference',
+  level:2,interference_mode:'short_during_long',status:'inconclusive',groups:[]};
+update(...['baseline','probe'].map(phase=>finish('alpha',comparison.id+'.'+phase,comparison)));
+assert.equal($$('[data-load-point]',workload('alpha','interference')).length,1);
+assert.equal(status(workload('alpha','interference')),'running');
+liveDetail.state='interrupted';render();
+assert.equal(status(section),'pass');
+assert.equal(status(workload('alpha','interference')),undefined);
+assert.equal(workload('alpha','combinations'),null); // No measured article or completed summary.
 ''',dom=True)
 
 

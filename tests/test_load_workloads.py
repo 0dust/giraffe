@@ -119,9 +119,9 @@ def test_short_during_long_conditions_are_named_by_their_own_setup(monkeypatch):
     assert load_test.workload_title("interference") == "Long input during an active short stream"
 
 
-def summary_text(result):
+def summary_text(result, *, encoding="utf-8"):
     summary = build_run_summary(report([check("access", "pass"), result], overall=result.status))
-    term = Terminal(Stream())
+    term = Terminal(Stream(encoding=encoding))
     term.width = 200  # no wrapping: compare whole lines
     return term.render(summary_lines(summary, term)), "\n".join(_md_lines(summary))
 
@@ -164,6 +164,15 @@ def test_terminal_and_ci_show_each_workload_right_after_the_checks(monkeypatch):
         "  - First answer median: alone 120 ms · during a long answer 450 ms · slowdown 3.75×",
         ""]
     assert md[heading + 13].startswith("### Performance")
+
+
+def test_ascii_terminal_shows_interference_slowdown_multipliers(monkeypatch):
+    result = load_check(monkeypatch, combinations=False, mixed=False, rates=(), evidence_by_level={4: evidence()})
+    terminal, _ = summary_text(result, encoding="ascii")
+    workload = terminal.split("Load test workloads\n", 1)[1].split("\n\n", 1)[0]
+
+    assert "slowdown 2.00x . limit 1.5x" in workload
+    assert "slowdown 3.75x" in workload
 
 
 def test_narrow_terminal_wraps_key_results_between_parts_never_inside_one(monkeypatch):
@@ -230,13 +239,9 @@ assert.equal((sections[0][2].match(/class="field-info"/g)||[]).length,1);assert.
 assert.match(sections[0][2],/Highest tested, not an absolute capacity limit/);
 assert.match(sections[2][2],/<h5>Short-only vs long-request comparison<\/h5>/);
 assert.equal(loadPointLabel(metrics.points[0]),'Input → output combinations · '+loadPointResultLabel(metrics.points[0]));
-// A saved report from before workloads were recorded: headings only, no verdict, no pending text.
-const old=renderLoadTestResults({points:metrics.points});
-assert.equal((old.match(/<section class="load-workload"/g)||[]).length,3);
-assert.match(old,/<h3>Mixed traffic<\/h3><\/div><\/div><article/);
-assert.doesNotMatch(old,/<h3>[^<]*<\/h3><span class="status/);assert.doesNotMatch(old,/highest-accepted/);
-// Live: running while a condition has no status, nothing once all have one.
-const live=renderLoadTestResults({points:[{...metrics.points[0],status:undefined},metrics.points[1]]},{live:true});
-assert.match(live,/<h3>Input → output combinations<\/h3><span class="status running"[\s\S]*?Running[\s\S]*?<p>Measurements pending<\/p>/);
-assert.doesNotMatch(renderLoadTestResults({points:metrics.points},{live:true}),/<h3>[^<]*<\/h3><span class="status/);
+assert.equal((html.match(/Highest accepted concurrency \(tested\)/g)||[]).length,2);
+const burst=renderLoadTestResults({points:[],workloads:[{id:'mixed',title:'Mixed traffic',status:'pass',
+  reason:'Burst finished.',key_results:[{label:'Burst requests dispatched / scheduled',items:[{name:'',value_text:'8 / 8'}]}]}]});
+assert.match(burst,/Burst requests dispatched \/ scheduled: <strong>8 \/ 8<\/strong>/);
+assert.doesNotMatch(burst,/class="field-info"/);
 ''')

@@ -41,8 +41,10 @@ load_test:
 
 
 class StreamingClient:
-    def __init__(self, *, queued=False, buffered=False, early=False, missing_usage=False):
+    def __init__(self, *, queued=False, buffered=False, early=False, missing_usage=False,
+                 short_durations=(.005, .005)):
         self.queued, self.buffered, self.early, self.missing_usage = queued, buffered, early, missing_usage
+        self.short_durations = short_durations
         self.calls, self.long_answers, self.dispatch_chunks = [], [], []
 
     async def execute(self, spec, first_output_event=None):
@@ -74,7 +76,7 @@ class StreamingClient:
         else:
             if self.queued and active:
                 await asyncio.gather(*(item["done"].wait() for item in active))
-            await asyncio.sleep(.005)
+            await asyncio.sleep(self.short_durations[phase == "probe"])
             first = (loop.time() - start) * 1000 - 1
         elapsed = (loop.time() - start) * 1000
         result = record().model_copy(update={
@@ -114,7 +116,8 @@ def test_short_dispatch_follows_live_long_output_and_keeps_queued_delay(monkeypa
     async def scenario():
         config = configuration()
         config.load_test.workloads.interference.trigger = trigger
-        run, client = _Run(config, None, None), StreamingClient(queued=queued)
+        events = []
+        run, client = _Run(config, events.append, None), StreamingClient(queued=queued)
         observation = await load_test.execute(run, config.targets[0], client)
         point, = observation["points"]
         evidence = point["interference"]
@@ -133,7 +136,50 @@ def test_short_dispatch_follows_live_long_output_and_keeps_queued_delay(monkeypa
             assert point["status"] == "fail"
         else:
             assert point["status"] == "pass", point["reason"]
+        published = [(event["scenario"], row["load_workload_summary"])
+                     for event in events if "load_workload_summary" in (row := event.get("condition_summary", {}))]
+        check = load_test.result(run, config.targets[0])
+        if queued:
+            assert "completion slowdown exceeded the workload limit" in check.finding_summary
+        [(scenario_id, workload)] = published
+        assert scenario_id == point["id"] + ".probe"
+        assert workload["status"] == point["status"]
+        if queued:
+            assert "completion slowdown exceeded the workload limit" in workload["reason"]
+        assert check.metrics["workloads"] == [workload]
         assert run.slots.qsize() == run.slots.maxsize
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize(("probe_seconds", "limit", "expected_status"), [
+    (.15045, 1.504, "fail"),
+    (.15051, 1.5052, "pass"),
+    (.150000002, 1.50000001, "fail"),
+])
+def test_displayed_completion_slowdown_agrees_with_measured_limit(
+    monkeypatch, probe_seconds, limit, expected_status,
+):
+    async def scenario():
+        config = configuration()
+        config.load_test.workloads.interference.max_slowdown = limit
+        run = _Run(config, None, None)
+        target = config.targets[0]
+        await load_test.execute(run, target, StreamingClient(short_durations=(.1, probe_seconds)))
+        check = load_test.result(run, target)
+
+        point, = check.metrics["points"]
+        assert point["interference"]["baseline"]["completion_median_ms"] == pytest.approx(100)
+        assert point["interference"]["probe"]["completion_median_ms"] == pytest.approx(probe_seconds * 1000)
+        assert point["status"] == expected_status, point["reason"]
+        if expected_status == "fail":
+            assert point["reason_code"] == "interference_slowdown"
+        workload, = check.metrics["workloads"]
+        completion = next(line for line in workload["key_results"] if line["label"] == "Completion median")
+        shown = {item["name"]: item["value_text"] for item in completion["items"]}
+        assert (float(shown["slowdown"].removesuffix("×")) > float(shown["limit"].removesuffix("×"))) == (
+            expected_status == "fail"
+        ), shown
 
     run_virtual(monkeypatch, scenario())
 
@@ -145,6 +191,8 @@ def test_unexercised_long_answer_cannot_pass(monkeypatch, client_options):
         run = _Run(config, None, None)
         point, = (await load_test.execute(run, config.targets[0], StreamingClient(**client_options)))["points"]
         assert point["status"] == "inconclusive", point["reason"]
+        workload, = load_test.result(run, config.targets[0]).metrics["workloads"]
+        assert "slowdown exceeded" not in workload["reason"]
 
     run_virtual(monkeypatch, scenario())
 
