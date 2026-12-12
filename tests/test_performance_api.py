@@ -147,16 +147,17 @@ async def test_live_performance_is_on_demand_debounced_and_discloses_bounded_cov
 
 def test_embedded_performance_is_preserved_on_load(tmp_path):
     from giraffe.cli import load_report
+    from giraffe.performance import PERFORMANCE_SCHEMA
     from giraffe.report_stream import expanded_report_chunks
 
     report = synthetic_report_1000()
     path = write_report(report, tmp_path)
     raw = json.loads(path.read_text())
-    raw['performance'] = {'performance_schema':0, 'obsolete':True}
+    raw['performance'] = {'performance_schema':PERFORMANCE_SCHEMA, 'obsolete':True}
     path.write_text(json.dumps(raw))
     loaded = load_report(path)
     exported = json.loads(''.join(expanded_report_chunks(path)))
-    # AM5: saved summaries are authoritative even when newer code is installed.
+    # AM5: saved summaries of the current performance schema are authoritative.
     assert loaded.performance == raw['performance']
     assert exported['performance'] == loaded.performance
     assert exported['performance']['obsolete'] is True
