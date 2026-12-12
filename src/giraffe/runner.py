@@ -33,7 +33,7 @@ from .deployment import fixture_hash
 from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
-from .check_verdicts import (CONTROL_SCENARIOS, answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
+from .check_verdicts import (CONTROL_SCENARIOS, answer_attribution, forbidden_fixtures, forbidden_sentence, forbidden_step, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
                              correctness_sentence, remedy_engine, load_pass, mechanism_remedy, miss_kind, misses, misses_text, parallel_remedy,
                              recovery_pass, serving_pass, timing_pass)
 from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows, solo_flags
@@ -3427,6 +3427,11 @@ def _verdict_summary(check, config, records, budget, engine=None):
         if failures:
             summary += " Answer checks failed: " + "; ".join(
                 f"{row['fixture_id']} ({row['failed']}/{row['scored']})" for row in failures) + "."
+    forbidden = [r for r in records if r.score is False and r.forbidden_matches]
+    only_forbidden = bool(forbidden) and all(r.forbidden_matches for r in records if r.score is False)
+    if (check.status == "fail" or answer_failed) and forbidden:
+        # Stated in the default summary; the texts themselves are in the detail and request evidence.
+        summary += " " + forbidden_sentence(forbidden)
     if check.status == "fail" or answer_failed:
         mismatch = next((r for r in records if r.score is False and r.evaluation
                          and (r.forbidden_matches or r.evaluation.expected_provided)), None)
@@ -3446,6 +3451,9 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = ("configure a reachable GPU metrics exporter with fresh per-device samples "
                   f"and allow at least {config.gpu_min_observation_seconds:g} seconds for observation; "
                   "inspect reported device errors before rerunning")
+    elif check.status == "fail" and only_forbidden:
+        # Not a format mismatch or a concurrency effect: the model obeyed text it must not produce.
+        remedy = forbidden_step(forbidden_fixtures(forbidden)) + ", then rerun the same cases"
     elif check.status == "fail" and metrics.get("answer_verdict"):
         verdict = metrics["answer_verdict"]
         remedy = (mechanism_remedy(check.id, verdict["mechanism"].get("cause"), verdict["problems"])
@@ -3559,6 +3567,9 @@ def _verdict_summary(check, config, records, budget, engine=None):
             "consistency": "inspect differing answers and token probabilities, verify deterministic serving settings and rerun the same shapes and concurrency levels",
             "tools": "inspect the tool protocol and argument outcomes, enable the server's tool parser and correct the configured tool contract, then rerun",
         }.get(check.id, "inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload")
+    if (forbidden and not only_forbidden and check.status == "fail" and remedy.strip()
+            and "must_not_contain text" not in remedy):  # answer_remedy may already name them
+        remedy = remedy.rstrip(".") + "; also " + forbidden_step(forbidden_fixtures(forbidden))
     return (summary.rstrip(".") + ". To conclude, " + remedy[:1].lower() + remedy[1:].rstrip(".") + "."
             if remedy.strip() else summary)
 

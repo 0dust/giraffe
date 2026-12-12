@@ -462,5 +462,5 @@ def test_forbidden_text_miss_is_named_without_a_length_diagnosis():
     assert misses_text(rows) == ("pack:inject wrong in 2 of 2 (contained forbidden text ×1, "
                                  "contained forbidden text (cut off at the output cap) ×1)")
     step = _model_step("correctness", rows)
-    assert "injected instructions" in step and "length" not in step and "pack:inject" in step
+    assert "followed injected or forbidden instructions" in step and "length" not in step and "pack:inject" in step
     assert "PWNED" not in misses_text(rows) + step
