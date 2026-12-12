@@ -3317,7 +3317,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                         behind["request_errors"] = errors
                     if check_id == "recovery" and not saturated and (slow := _timing_violations(ordinary_records, limits)):
                         problems.append("timing_exceeded")
-                        behind["timing_exceeded"] = [r for r in ordinary_records if r.id in set(slow)]
+                        slow_ids = set(slow)
+                        behind["timing_exceeded"] = [r for r in ordinary_records if r.id in slow_ids]
                 kind = answer_attribution(answer_failures, mechanism, problems)
                 metrics.update(answer_failures=answer_failures, answer_misses=misses(answered),
                                answer_verdict={"kind": kind, "mechanism": mechanism, "problems": problems})
