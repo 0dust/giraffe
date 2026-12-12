@@ -1,6 +1,7 @@
 """Deterministic paired analysis against saved Load reports."""
 
 import json
+import random
 
 import pytest
 
@@ -354,6 +355,9 @@ def test_unqualified_generation_is_visible_without_a_delta(tmp_path):
     ("both", True, True),
     ("only-b", False, True),
     ("only-b", True, False),
+    ("long-peer", True, False),
+    ("long-peer", False, True),
+    ("simultaneous", True, True),
 ])
 def test_earlier_work_on_selected_target_uses_dispatch_order(tmp_path, overlap, reversed_dispatch, matched):
     a, b = _report("a", 0), _report("b", 1)
@@ -369,10 +373,20 @@ def test_earlier_work_on_selected_target_uses_dispatch_order(tmp_path, overlap, 
             start = 100 + slot * 100
             # A slow reply can cross the next scheduled dispatch in one arm.
             duration = 120 if overlap == "both" or (overlap == "only-b" and run is b) else 20
+            if overlap == "simultaneous":
+                start, duration = 100, 0
             prior.append(run.requests[0].model_copy(update={
                 "id": name, "scenario": name, "fixture_id": name,
                 "load_point": {"point_id": name, "shape": "short_short"},
                 "dispatch_ms": start, "completed_ms": start + duration,
+            }))
+        if overlap == "long-peer":
+            config = run.manifest["config"]
+            config["overlap_models"] = True
+            config["targets"].append(dict(config["targets"][0], name="peer"))
+            prior.append(run.requests[0].model_copy(update={
+                "id": "gamma", "target": "peer", "scenario": "gamma", "fixture_id": "gamma",
+                "load_point": None, "dispatch_ms": 50, "completed_ms": 400,
             }))
         # Persistence order alone says nothing about dispatch order.
         run.requests[:0] = prior if run is a else reversed(prior)
@@ -526,3 +540,30 @@ def test_probe_retries_compare_requested_options_and_shared_timeout_policy(tmp_p
     else:
         assert pair["status"] == "invalid"
         assert "Traffic at the selected endpoint differs before or during the Load window." in pair["reasons"]
+
+
+def test_preparation_order_matches_pairwise_serial_constraints():
+    from giraffe.experiments import _traffic_matches
+
+    def reference(rows):
+        # Pair repeated requests by occurrence, independently of persistence order.
+        return {(work, i): interval for work in set(row[2] for row in rows)
+                for i, interval in enumerate(sorted((start, end) for start, end, key in rows if key == work))}
+
+    def preserves_order(a, b):
+        return all(b[x][0] <= b[y][0] for x, (start, end) in a.items() for y, (later, _) in a.items()
+                   if start < later and end <= later)
+
+    rng = random.Random(358)
+    for _ in range(500):
+        work = rng.choices("abcd", k=rng.randrange(12))
+        runs = []
+        for _ in range(2):
+            rows = []
+            for key in work:
+                start = rng.randrange(10)
+                rows.append((start, start + rng.randrange(6), key))
+            runs.append(rows)
+        a, b = map(reference, runs)
+        expected = preserves_order(a, b) and preserves_order(b, a)
+        assert _traffic_matches((runs[0], {}), (runs[1], {})) == expected, runs

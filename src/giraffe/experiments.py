@@ -198,9 +198,33 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
         else:
             overlapping[work] += 1
 
-    # Saved rows can be in completion order.
-    earlier.sort(key=lambda row: row[0])
     return preflights, (earlier, overlapping)
+
+
+def _dispatch_times(rows):
+    # Pair repeated work by dispatch order. Break equal-time ties by completion
+    # so changing the order of saved rows cannot affect the comparison.
+    seen, times = Counter(), {}
+    for start, end, work in sorted(rows, key=lambda row: row[:2]):
+        seen[work] += 1
+        times[work, seen[work]] = (start, end)
+    return times
+
+
+def _preserves_serial_order(times, other):
+    # A long concurrent request must not hide a serial sequence beside it.
+    # Sweep completions once, tracking how late that finished work started
+    # in the other run. Equal dispatch times do not establish an order.
+    finished = sorted((end, start, other[key][0]) for key, (start, end) in times.items())
+    latest = -math.inf
+    i = 0
+    for key, (start, _) in times.items():
+        while i < len(finished) and finished[i][0] <= start and finished[i][1] < start:
+            latest = max(latest, finished[i][2])
+            i += 1
+        if latest > other[key][0]:
+            return False
+    return True
 
 
 def _traffic_matches(a, b):
@@ -208,21 +232,9 @@ def _traffic_matches(a, b):
     earlier_b, during_b = b
     if during_a != during_b or len(earlier_a) != len(earlier_b):
         return False
-
-    # A slower response may cross the next scheduled arrival in only one run.
-    # Preserve serial order in either run, ignoring order within work concurrent in both.
-    batch_a, batch_b = Counter(), Counter()
-    finish_a = finish_b = -math.inf
-    for (start_a, end_a, work_a), (start_b, end_b, work_b) in zip(earlier_a, earlier_b):
-        if start_a >= finish_a or start_b >= finish_b:
-            if batch_a != batch_b:
-                return False
-            batch_a.clear()
-            batch_b.clear()
-        batch_a[work_a] += 1
-        batch_b[work_b] += 1
-        finish_a, finish_b = max(finish_a, end_a), max(finish_b, end_b)
-    return batch_a == batch_b
+    left, right = _dispatch_times(earlier_a), _dispatch_times(earlier_b)
+    return (left.keys() == right.keys() and _preserves_serial_order(left, right)
+            and _preserves_serial_order(right, left))
 
 
 def _delta(a, b):
