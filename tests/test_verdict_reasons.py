@@ -1469,3 +1469,88 @@ def test_failure_summary_passes_reasons_through(tmp_path):
     saved = json.loads((tmp_path / "summary.json").read_text())
     assert "reasons" not in saved["checks"][0]
     assert saved["checks"][1]["reasons"] == [{"code": "internal_error", "params": {}}]
+
+
+# --- A reason cannot grow with the run (the fallback summary copies reasons whole) ---------------
+
+def _delayed_first_output(slow):
+    """The first_output ladder with ``slow`` violations, each inside a client scheduling delay (client_delayed)."""
+    import uuid
+    from giraffe import runner
+    from giraffe.models import Limits, RunConfig
+    from giraffe.timing import TimingHealth
+    from tests.test_check_intent_round2_core import record
+    configured = RunConfig(targets=[dict(name="t", url="http://local", model="m")], checks=["first_output"],
+                           limits=Limits(first_output_ms=10_000))
+    run = runner._Run(configured, None, None)
+    run.timing_health = TimingHealth(0)
+    run.records = [record(uuid.uuid4().hex, check_ids=["first_output"], timing_start_ms=i * 30_000,
+                          completed_ms=i * 30_000 + 21_000, elapsed_ms=21_000, first_output_ms=20_000 if i else 1,
+                          last_output_ms=20_001, stream_end_ms=21_000) for i in range(slow + 1)]
+    run.timing_health.windows.extend(dict(start_ms=i * 30_000 + 1, end_ms=i * 30_000 + 15_000, lag_ms=14_949)
+                                     for i in range(1, slow + 1))
+    checks = runner._checks(run, configured.targets[0])
+    first = next(check for check in checks if check.id == "first_output")
+    assert first.reasons[0].code == "client_delayed" and len(first.metrics["unattributed_timing_violations"]) == slow
+    return checks, run.records
+
+
+def _usage_missing_cancellation(caps):
+    """The cancellation ladder with ``caps`` output-cap replies that carry no usage (usage_missing)."""
+    import uuid
+    from giraffe import runner
+    from tests.test_ladder_reasons import record
+    from tests.test_runner import config
+    common = dict(check="cancellation", target="service")
+    records = [
+        record("cancel", scenario="client_cancel", status="cancelled", valid=False, first_output_ms=1.0,
+               client_cancelled_ms=5.0, client_cancelled_at_ns=1, answer_chunks=5, **common),
+        record("probe", scenario="cancellation_probe", output="ok", score=True, **common),
+        record("control", scenario="limits", fixture_id="limits.stop_control.v1", output="blue [END] green", **common),
+        record("stop", scenario="limits", fixture_id="limits.stop.v1", output="blue", finish_reason="stop", **common),
+        *(record(uuid.uuid4().hex, scenario="limits", fixture_id="limits.output_cap.v1", output="",
+                 finish_reason="stop", requested_max_tokens=8, **common) for _ in range(caps))]
+    run = runner._Run(config(checks=["cancellation"]), None, None)
+    run.records = records
+    checks = runner._checks(run, run.config.targets[0])
+    assert next(check for check in checks if check.id == "cancellation").reasons[0].code == "usage_missing"
+    return checks, records
+
+
+def _failure_summary(checks, records, directory):
+    from giraffe.models import RunReport
+    from giraffe.reporting import save_failure_summary
+    report = RunReport(run_id="r", started_at="now", finished_at="now", overall="inconclusive", manifest={},
+                       checks=checks, requests=records)
+    return save_failure_summary(report, directory, OSError(28, "No space left on device"))
+
+
+def test_failure_summary_of_400_delayed_requests_fits_a_nearly_full_disk(tmp_path, monkeypatch):
+    """Review sequence: 400 violating request ids, and the disk takes no file over 8 KiB; main saved this summary."""
+    import errno
+    from giraffe import reporting, storage
+    checks, records = _delayed_first_output(400)
+    write = reporting._atomic_write_chunks
+
+    def nearly_full(path, chunks):
+        chunks = list(chunks)
+        if path.name == "summary.json" and sum(len(chunk.encode()) for chunk in chunks) > 8 * 1024:
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        return write(path, chunks)
+    monkeypatch.setattr(reporting, "_atomic_write_chunks", nearly_full)
+    message = _failure_summary(checks, records, tmp_path)
+    assert message.endswith("a summary was saved."), message
+    assert storage.read_json_object(tmp_path / "summary.json")["summary_saved"] is True
+
+
+@pytest.mark.parametrize("build", [_delayed_first_output, _usage_missing_cancellation],
+                         ids=["client_delayed", "usage_missing"])
+def test_failure_summary_does_not_grow_with_offending_requests(build, tmp_path):
+    """The fallback summary of 20 and of 2,000 offending requests differ only in their numbers."""
+    encoded = []
+    for count in (20, 2_000):
+        directory = tmp_path / str(count)
+        directory.mkdir()
+        assert _failure_summary(*build(count), directory).endswith("a summary was saved.")
+        encoded.append(re.sub(rb"\d+", b"0", (directory / "summary.json").read_bytes()))
+    assert encoded[0] == encoded[1]

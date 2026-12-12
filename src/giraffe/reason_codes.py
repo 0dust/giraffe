@@ -136,6 +136,8 @@ WINDOW_PHASES = frozenset({"recovery", "continuity", "drain_window", "post_remov
 # Configured timing measurements a check can lack (runner._missing_timing).
 # pack_results.repeat_pass_label: the request pack's repeat-pass names.
 REPEAT_LABELS = frozenset({"Repeat requests", "One request at a time (repeat)", "Concurrent requests"})
+# The recall fact positions of the built-in context fixtures (fixtures._context_request), in fixture order.
+CONTEXT_POSITIONS = ("beginning", "middle", "end")
 TIMING_METRICS = frozenset({"first_output_ms", "stream_gap_ms", "generation_tokens_per_second", "latency_ms"})
 # states.STOP_KINDS, and none where no stop cause is latched.
 STOP_KIND_VALUES = frozenset({"user", "cancelled", "duration", "request_budget", "error_threshold", "rate_limit",
@@ -215,7 +217,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Timing: first_output, generation (and recovery).
     "timing_limit_exceeded": ReasonSpec(frozenset({FAIL, INCONCLUSIVE}), optional={
         "violations": "int", "qualified": "bool", "phase": "str"}, values={"phase": WINDOW_PHASES}),
-    "client_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"request_ids": "list[str]", "phase": "str"},
+    "client_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"violations": "int", "phase": "str"},
                                  values={"phase": WINDOW_PHASES}),
     "missing_acceptance_limit": ReasonSpec(frozenset({INCONCLUSIVE})),
     "too_few_samples": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
@@ -239,7 +241,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                             values={"phase": WINDOW_PHASES}),
     "correctness_below_limit": ReasonSpec(frozenset({FAIL}), optional={
         "correct": "int", "scored": "int", "min_correctness": "float", "phase": "str", "attribution": "str",
-        "answer_kind": "str", "failed_cases": "list[str]"}, values={
+        "answer_kind": "str"}, values={
         "phase": frozenset({"pack_serial", "pack_repeat", "after_cancellation", "recovery"}),
         "attribution": frozenset({"unchecked", "not_load", "open", "overlapped", "queued", "unknown"}),
         "answer_kind": frozenset({"model", "condition", "baseline", "uncertain", "uncontrolled", "mixed", "mechanism"})}),
@@ -251,14 +253,15 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                                                       "context_window_exceeded", "tokenizer_unavailable",
                                                       "input_sizing_unavailable"})}),
     "context_rejected_below_limit": ReasonSpec(frozenset({FAIL}), required={"rejected_tokens": "int", "context_limit": "int"}),
-    "near_limit_recall_missed": ReasonSpec(frozenset({FAIL}), required={"positions": "list[str]"}),
+    "near_limit_recall_missed": ReasonSpec(frozenset({FAIL}), required={"positions": "list[str]"},
+                                           values={"positions": frozenset(CONTEXT_POSITIONS)}),
     "context_rejection_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"rejected": "int"}),
     "scoring_disabled": ReasonSpec(frozenset({INCONCLUSIVE})),
     "context_output_reservation": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "max_output_tokens": "int", "available_input_tokens": "int", "required_input_tokens": "int"}),
     "reduced_position_coverage": ReasonSpec(frozenset({INCONCLUSIVE})),
     "near_limit_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"context_limit": "int"}, optional={
-        "positions": "list[str]", "observed_max_input_tokens": "int"}),
+        "positions": "list[str]", "observed_max_input_tokens": "int"}, values={"positions": frozenset(CONTEXT_POSITIONS)}),
     "pack_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"phase": "str"},
                                            optional={"repeat_label": "str"},
                                            values={"phase": frozenset({"serial", "repeat"}), "repeat_label": REPEAT_LABELS}),
@@ -268,7 +271,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "followup_failed": ReasonSpec(frozenset({FAIL}), optional={"user_id": "str"}),
     "client_disconnect_not_exercised": ReasonSpec(frozenset({INCONCLUSIVE})),
     "stop_unverified": ReasonSpec(frozenset({INCONCLUSIVE})),
-    "usage_missing": ReasonSpec(frozenset({INCONCLUSIVE}), required={"request_ids": "list[str]"}),
+    "usage_missing": ReasonSpec(frozenset({INCONCLUSIVE}), required={"count": "int"}),
     "followup_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "baseline_ms": "float", "followup_ms": "float", "threshold_ms": "float"}),
     "no_baseline_compare": ReasonSpec(frozenset({INCONCLUSIVE})),

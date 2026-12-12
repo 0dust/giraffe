@@ -2477,6 +2477,12 @@ def _timing_violations(records, limits, *, unfinished=False):
     return failures
 
 
+def _position_names(labels):
+    """The fact positions named by near-limit ``size/input/position`` labels, once each, in fixture order."""
+    named = {label.rsplit("/", 1)[-1] for label in labels}
+    return [position for position in rc.CONTEXT_POSITIONS if position in named]
+
+
 def _missing_timing(records, limits):
     missing = set()
     for record in records:
@@ -2778,7 +2784,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 status, summary = "inconclusive", "Client scheduling delay prevents attributing observed timing violations to the endpoint."
                 metrics["reason_code"] = "client_delayed"
                 metrics["unattributed_timing_violations"] = violations
-                why = [rc.reason("client_delayed", request_ids=violations)]
+                why = [rc.reason("client_delayed", violations=len(violations))]
             elif violations:
                 status, summary = "fail", "Observed request timing exceeded a configured limit."
                 metrics["violations"] = violations
@@ -2910,7 +2916,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                  evidenced_overlap=metrics["evidenced_overlap"])]
             elif check_id == "context" and near_missed:
                 status, summary, why = ("fail", f"Near-limit recall missed the fact at position(s): {', '.join(near_missed)}.",
-                                        [rc.reason("near_limit_recall_missed", positions=near_missed)])
+                                        [rc.reason("near_limit_recall_missed", positions=_position_names(near_missed))])
             elif check_id == "context" and rejected:
                 status, summary = "inconclusive", ("server rejected a context prompt without calibrated size evidence below the safety margin "
                                                    "(70% estimated, 85% server-reported); the declared context_limit remains unverified.")
@@ -2947,10 +2953,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                          rc.reason("near_limit_unverified", context_limit=config.context_limit)])
             elif check_id == "context" and near_unverified:
                 status, summary, why = ("inconclusive", f"Near-limit recall was not verified at position(s): {', '.join(near_unverified)}.",
-                                        [rc.reason("near_limit_unverified", positions=near_unverified, context_limit=config.context_limit,
+                                        [rc.reason("near_limit_unverified", positions=_position_names(near_unverified), context_limit=config.context_limit,
                                                    observed_max_input_tokens=metrics["observed_max_input_tokens"])
                                          if metrics["observed_max_input_tokens"] is not None else
-                                         rc.reason("near_limit_unverified", positions=near_unverified,
+                                         rc.reason("near_limit_unverified", positions=_position_names(near_unverified),
                                                    context_limit=config.context_limit)])
             else:
                 summary = correctness_sentence(metrics["correct"], metrics["scored"], limits.min_correctness,
@@ -3046,7 +3052,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 why = [rc.reason("reasoning_budget_exhausted", fixture="stop") if spent else rc.reason("stop_unverified")]
             elif unverified_caps:
                 status, summary, cause = "inconclusive", "Output token usage or a usable token bound is missing; output cap compliance is unverified.", "usage_missing"
-                why = [rc.reason("usage_missing", request_ids=unverified_caps)]
+                why = [rc.reason("usage_missing", count=len(unverified_caps))]
             elif delayed:
                 status, summary, cause = "inconclusive", "follow-up delayed after cancellation; server may still be generating cancelled requests.", "followup_delayed"
                 why = [rc.reason("followup_delayed", baseline_ms=before, followup_ms=after, threshold_ms=threshold)]

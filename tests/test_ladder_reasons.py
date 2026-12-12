@@ -191,7 +191,10 @@ def test_first_output_qualified_violation_and_client_delay():
                    violations=2, qualified=True)
     assert_reasons(assess(1, 1), "client_delayed",
                    sentence="Client scheduling delay prevents attributing observed timing violations to the endpoint.",
-                   request_ids=["19", "20"])
+                   violations=2)
+    delayed = assess(0, 2)
+    assert delayed.reasons[0].params == {"violations": len(delayed.metrics["unattributed_timing_violations"])} == {
+        "violations": 2}
 
 
 def test_timing_without_an_acceptance_limit(timing):
@@ -335,8 +338,23 @@ def test_context_correctness_and_near_limit_recall():
     assert_reasons(context(wrong=(0,)), "correctness_below_limit", sentence="5 of 6 answers correct",
                    correct=5, scored=6, min_correctness=1.0)
     check = context(wrong=(5,), limits=Limits(min_correctness=.5, min_samples=2))
-    assert_reasons(check, "near_limit_recall_missed", positions=["long/0 chars/end"],
+    assert_reasons(check, "near_limit_recall_missed", positions=["end"],
                    sentence="Near-limit recall missed the fact at position(s): long/0 chars/end.")
+    # Two sizes: the reason names each position once, in fixture order; the sentence keeps every label.
+    check = context(wrong=(2, 5), limits=Limits(min_correctness=.5, min_samples=2))
+    assert_reasons(check, "near_limit_recall_missed", positions=["end"],
+                   sentence="Near-limit recall missed the fact at position(s): long/0 chars/end, short/0 chars/end.")
+    check = context(wrong=(5, 0), limits=Limits(min_correctness=.5, min_samples=2))
+    assert_reasons(check, "near_limit_recall_missed", positions=["beginning", "end"],
+                   sentence="Near-limit recall missed the fact at position(s): long/0 chars/end, short/0 chars/beginning.")
+
+
+def test_context_positions_are_the_fixture_positions():
+    from giraffe.fixtures import builtin_fixtures
+    from tests.test_execution_reliability import config as run_config
+    specs = builtin_fixtures(run_config(checks=["context"], context_limit=100_000))["context"]
+    assert {spec.workload["position_coverage"]["positions"] == list(rc.CONTEXT_POSITIONS) for spec in specs} == {True}
+    assert [spec.context_position for spec in specs] == [*rc.CONTEXT_POSITIONS] * 2
 
 
 def test_context_coverage_limits():
@@ -348,9 +366,13 @@ def test_context_coverage_limits():
     assert_reasons(context(tokens=100), "near_limit_unverified", context_limit=1000, observed_max_input_tokens=100,
                    sentence="Recall fixtures passed at observed lengths; near-limit token context was not verified.")
     check = context(drop=(5,))
-    assert_reasons(check, "near_limit_unverified", positions=["long/0 chars/end"], context_limit=1000,
+    assert_reasons(check, "near_limit_unverified", positions=["end"], context_limit=1000,
                    observed_max_input_tokens=900,
                    sentence="Near-limit recall was not verified at position(s): long/0 chars/end.")
+    check = context(drop=(1, 2, 4))
+    assert_reasons(check, "near_limit_unverified", positions=["middle", "end"], context_limit=1000,
+                   observed_max_input_tokens=900, sentence="Near-limit recall was not verified at position(s): "
+                   "long/0 chars/middle, short/0 chars/end, short/0 chars/middle.")
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
@@ -477,13 +499,13 @@ def test_cancellation_mechanism_reasons(monkeypatch, client, change, code, param
     assert_reasons(suite(monkeypatch, client, "cancellation", change), code, sentence=sentence, **params)
 
 
-def test_cancellation_usage_missing_names_the_requests(monkeypatch, client):
+def test_cancellation_usage_missing_counts_the_requests(monkeypatch, client):
     check = suite(monkeypatch, client, "cancellation",
                   reply("limits.output_cap.v1", completion_tokens=None, output_tokens=None))
-    named = check.reasons[0].params.get("request_ids", [])
-    assert len(named) == 1 and named[0] in check.evidence_ids
-    assert_reasons(check, "usage_missing", request_ids=named,
+    assert [row["usage"] for row in check.metrics["output_cap_token_evidence"]] == [None]
+    assert_reasons(check, "usage_missing", count=1,
                    sentence="Output token usage or a usable token bound is missing; output cap compliance is unverified.")
+    assert check.reasons[0].params == {"count": 1}
 
 
 def test_cancellation_without_streaming(monkeypatch, client):
