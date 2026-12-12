@@ -1225,6 +1225,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
     assert snapshot["interference_comparison"][0] == ["blocked", "inconclusive"]  # owner decision 2026-12-10, option a
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
+    # Saved request-pack case ids are user data: the reason counts the uncovered cases (group["case_coverage"]).
+    assert snapshot["missing_case_coverage"] == [["blocked", "inconclusive"], {"count": "int"}, {}, {}]
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES

@@ -1614,7 +1614,7 @@ def score_group(settings, point, group, records, labels=None):
             "missing_case_coverage",
             "An active saved question lacks scored evidence in this result group.",
             rc.reason("missing_case_coverage",
-                      case_ids=[case for case, count in group["case_coverage"].items() if count == 0]),
+                      count=sum(1 for count in group["case_coverage"].values() if count == 0)),
         )
     if group["missing_timing"]:
         return result(

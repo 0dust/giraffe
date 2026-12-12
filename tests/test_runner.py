@@ -2274,7 +2274,7 @@ def test_rare_case_missing_loaded_evidence_blocks_full_pack_claim(monkeypatch, s
         assert check(report, "load").status == "inconclusive"
         assert check(report, "load").metrics["highest_accepted"] == []
         if scorer == "exact":
-            assert_reasons(check(report, "load"), "missing_case_coverage", sentence="unfinished: saved questions lack scored responses.", case_ids=["beta"])
+            assert_reasons(check(report, "load"), "missing_case_coverage", sentence="unfinished: saved questions lack scored responses.", count=1)
 
     run_virtual(monkeypatch, scenario())
 

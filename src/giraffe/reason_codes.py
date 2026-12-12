@@ -410,7 +410,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "input_not_calibrated": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"preparation_code": "str"}, values={
         "preparation_code": frozenset({"tokenizer_unavailable", "input_sizing_unavailable", "preparation_budget",
                                        "stop"})}),
-    "missing_case_coverage": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"case_ids": "list[str]"}),
+    # count: the saved request-pack cases with no scored evidence (the cases stay in group["case_coverage"]).
+    "missing_case_coverage": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"count": "int"}),
     "cached_input": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED})),
     "insufficient_coverage": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"coverage_cause": "str"}, optional={
         "budget": "int", "floor": "int", "covered": "int", "valid": "int"},
