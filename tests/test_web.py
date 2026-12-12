@@ -1465,7 +1465,7 @@ async def test_journal_replay_preserves_unknown_sent_without_fabricating_false(t
         "targets": [{"name": "local", "model": "tiny", "url": "http://localhost/v1"}],
     })
     lines = [
-        {"type": "header", "schema_version": "7", "manifest": {"config": configuration.model_dump(mode="json")}},
+        {"type": "header", "schema_version": "8", "manifest": {"config": configuration.model_dump(mode="json")}},
         {"type": "record", "budget_request_slot": 0, "record": {**base, "id": "legacy-journal"}},
         {"type": "record", "budget_request_slot": 1, "sent": None, "record": {**base, "id": "null-journal", "sent": None}},
         {"type": "record", "budget_request_slot": 2, "sent": False, "record": {**base, "id": "unsent-journal", "status": "failed", "valid": False, "sent": False}},
