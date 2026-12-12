@@ -171,6 +171,49 @@ def test_experiment_invalid_sides_keep_later_pairs(tmp_path, failure):
     assert all(secret not in response.text for secret in ("PROMPT_QUOTE", "ANSWER_QUOTE", "TEST_SENTINEL", str(tmp_path)))
 
 
+@pytest.mark.parametrize("section", ["criteria", "delivery", "deployment", "derived-rate"])
+def test_nonfinite_experiment_side_keeps_later_pairs_in_cli_and_browser(tmp_path, capsys, section):
+    paths = []
+    for index, name in enumerate("abcd"):
+        report, path = _saved_load(tmp_path, name, index)
+        paths.append(str(path))
+        if name != "b":
+            continue
+        metrics = report.checks[0].metrics
+        point = metrics["points"][0]
+        if section == "criteria":
+            metrics["effective_settings"]["pass_criteria"]["max_completion_ms"] = "overflow"
+        elif section == "delivery":
+            point["client_mean_inflight"] = "overflow"
+        elif section == "deployment":
+            report.observations["targets"] = {"local": {"deployment": {"fields": {
+                "serving.max_num_seqs": {"reported": {"value": "overflow", "scope": "PRIVATE_SCOPE"}},
+            }}}}
+        else:
+            # Finite inputs can still overflow when calculating a rate.
+            point.update(sending_end_ms=0, delivered_window_seconds=1e-308, observation_seconds=1e-308)
+            for row in report.requests:
+                row.completed_ms = row.dispatch_ms = row.elapsed_ms = 0
+        path.write_text(report.model_dump_json().replace('"overflow"', '1e999'))
+
+    args = ["experiment", "--target", "local", "--point", "point",
+            "--pair", "AB", *paths[:2], "--pair", "AB", *paths[2:]]
+    assert main([*args, "--json"]) == 0
+    cli = json.loads(capsys.readouterr().out)
+    assert main(args) == 0
+    assert "Pairs: 2 attempted, 1 matched, 1 invalid" in capsys.readouterr().out
+    response = _experiment(_browser(tmp_path), _pair("a", "b"), _pair("c", "d"))
+    assert response.status_code == 200, response.text
+    assert "PRIVATE_SCOPE" not in response.text
+    for result in (cli, response.json()):
+        broken, intact = result["pairs"]
+        assert broken["status"] == "invalid" and broken["deltas"] is None
+        assert broken["b"]["run_id"] == "b" and broken["b"]["observation"] is None
+        assert broken["a"]["observation"] and broken["reasons"]
+        assert intact["status"] == "matched"
+        json.dumps(result, allow_nan=False)
+
+
 @pytest.mark.parametrize("failure", ["object", "list", "bad-status", "excerpt"])
 def test_cut_short_load_validates_issues_before_labeling_the_side(tmp_path, failure):
     for index, name in enumerate("abcd"):

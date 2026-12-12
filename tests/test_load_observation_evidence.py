@@ -108,11 +108,12 @@ def test_fallback_attributes_only_delays_supported_by_metric_evidence():
 
 @pytest.mark.parametrize("pattern", ["concurrent", "constant"])
 @pytest.mark.parametrize("status", ["timeout", "failed"])
-def test_terminal_request_must_fit_inside_window_but_is_not_a_completion(tmp_path, pattern, status):
+@pytest.mark.parametrize("completed_ms", [1500, None])
+def test_terminal_request_must_fit_inside_window_but_is_not_a_completion(tmp_path, pattern, status, completed_ms):
     ended = {"status": status, "valid": False, "score": None, "output_tokens": None,
              "dispatch_ms": 20, "elapsed_ms": 1480, "completed_ms": 1500}
     a = _report("a", 0, pattern=pattern, work=[{}, ended], drain=.5)
-    b = _report("b", 1, pattern=pattern, work=[{}, ended])
+    b = _report("b", 1, pattern=pattern, work=[{}, {**ended, "completed_ms": completed_ms}])
     pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
     valid = pair["a"]["observation"]
     assert valid["issues"] == []
@@ -136,3 +137,31 @@ def test_missing_point_cancellation_count_cannot_hide_a_cancelled_request(tmp_pa
     assert pair["b"]["observation"]["delivery"]["state"] == "incomplete"
     assert pair["status"] == "invalid"
     assert pair["deltas"] is pair["group_deltas"] is None
+
+
+@pytest.mark.parametrize("work", [
+    [{"elapsed_ms": 1001}, {"elapsed_ms": 1200}],
+    [{"elapsed_ms": 1001}, {}],
+])
+def test_retained_completion_does_not_override_impossible_request_duration(work):
+    result = observe(make_report(work=work))
+    assert not result["window"]["consistent"]
+    assert result["rates"]["completed_requests_per_second"] is None
+    assert result["goodput"]["value"] is None
+
+
+@pytest.mark.parametrize(("start", "end", "dispatch", "elapsed", "consistent"), [
+    (500, 1500, 1400, 100.000001, True),
+    (500, None, 1400, 101, False),
+    (None, 1500, 1400, 101, False),
+    (None, None, 1400, 101, True),
+    (None, None, None, 1001, False),
+    (500, 1500, None, 1000, True),
+])
+def test_partial_timestamps_only_bound_elapsed_without_inferring_a_completion(start, end, dispatch, elapsed, consistent):
+    report = make_report(work=[{"dispatch_ms": dispatch, "elapsed_ms": elapsed, "completed_ms": None}])
+    point, = report.checks[0].metrics["points"]
+    point.update(sending_start_ms=start, sending_end_ms=end)
+    window = observe(report)["window"]
+    assert window["consistent"] is consistent
+    assert window["completed_during_drain"] is window["completed_during_sending"] is None

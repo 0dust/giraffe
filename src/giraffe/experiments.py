@@ -13,6 +13,7 @@ from . import states
 from .analysis_wire import validate_experiment_side
 from .cli_parser import load_report
 from .deployment import deployment_diff, sanitize
+from .evidence import _has_non_finite
 from .load_observations import observe_load
 from .models import SHAPES, RunReport, known_request_counts, load_shape_label
 from .performance import SPEC_DECODE_ROWS
@@ -78,6 +79,14 @@ def _assess_side(source, reader, target, point_id):
     side.update(run_id=report.run_id, started_at=report.started_at, finished_at=report.finished_at)
     if not report.finished_at.strip():
         return side, None, ["The saved report does not record a finished run"]
+
+    # These untyped sections feed the full CLI comparison, including values
+    # omitted from the browser projection. Reject an unsafe side before pairing.
+    if (_has_non_finite(report.manifest)
+            or _has_non_finite(_target_observations(report, target).get("deployment"))
+            or any(_has_non_finite(check.metrics) for check in report.checks
+                   if check.id == "load" and check.target == target)):
+        return side, None, ["Saved comparison metadata contains a non-finite number."]
 
     issues = []
     try:
@@ -176,23 +185,44 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
         if dispatch < start and (completion is None or not math.isfinite(completion) or completion < dispatch):
             raise ValueError("Unknown completion time")
         load = json.dumps({field: point.get(field) for field in _LOAD_POINT_FIELDS}, sort_keys=True)
+        timeout, evidence_fields = record.request_timeout_seconds, ()
+        if record.scenario == states.SETUP_PROBE_PERFORMANCE_EVIDENCE:
+            # Compatibility retries share a configured timeout. Each record stores
+            # only the time remaining when that probe was prepared.
+            timeout = config["request_timeout_seconds"]
+            evidence_fields = tuple(record.workload.get("evidence_fields") or ())
         work = (identity, record.scenario, load, record.fixture_id, record.input_chars,
-                record.requested_max_tokens, record.request_timeout_seconds, record.stream)
+                record.requested_max_tokens, timeout, record.stream, evidence_fields)
         if completion is not None and completion <= start:
             earlier.append((dispatch, completion, work))
         else:
             overlapping[work] += 1
 
-    # Reports may store rows in completion order. Preserve serial dispatches
-    # without assigning an order to concurrent requests, or comparing clock values.
-    batches = []
-    finish = -math.inf
-    for dispatch, completion, work in sorted(earlier, key=lambda row: row[0]):
-        if dispatch >= finish:
-            batches.append(Counter())
-        batches[-1][work] += 1
-        finish = max(finish, completion)
-    return preflights, (batches, overlapping)
+    # Saved rows can be in completion order.
+    earlier.sort(key=lambda row: row[0])
+    return preflights, (earlier, overlapping)
+
+
+def _traffic_matches(a, b):
+    earlier_a, during_a = a
+    earlier_b, during_b = b
+    if during_a != during_b or len(earlier_a) != len(earlier_b):
+        return False
+
+    # A slower response may cross the next scheduled arrival in only one run.
+    # Preserve serial order in either run, ignoring order within work concurrent in both.
+    batch_a, batch_b = Counter(), Counter()
+    finish_a = finish_b = -math.inf
+    for (start_a, end_a, work_a), (start_b, end_b, work_b) in zip(earlier_a, earlier_b):
+        if start_a >= finish_a or start_b >= finish_b:
+            if batch_a != batch_b:
+                return False
+            batch_a.clear()
+            batch_b.clear()
+        batch_a[work_a] += 1
+        batch_b[work_b] += 1
+        finish_a, finish_b = max(finish_a, end_a), max(finish_b, end_b)
+    return batch_a == batch_b
 
 
 def _delta(a, b):
@@ -342,10 +372,11 @@ def _compare_pair(order, a, b, target, point_id):
         try:
             probes_a, traffic_a = _same_endpoint_traffic(a_report, config_a, target, point_id, a_obs["window"])
             probes_b, traffic_b = _same_endpoint_traffic(b_report, config_b, target, point_id, b_obs["window"])
+            same_traffic = _traffic_matches(traffic_a, traffic_b)
         except (KeyError, TypeError, ValueError, OverflowError):
             reasons.append("Traffic at the selected endpoint could not be established.")
         else:
-            if traffic_a != traffic_b:
+            if not same_traffic:
                 reasons.append("Traffic at the selected endpoint differs before or during the Load window.")
             elif probes_a is None and probes_b is None:
                 warnings.append("Neither report records inference preflight counts.")

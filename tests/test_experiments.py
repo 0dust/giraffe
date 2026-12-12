@@ -130,6 +130,8 @@ def test_unfinished_report_still_identifies_a_reused_run(tmp_path):
     ("preceding", "different", "added", True),
     ("overlapping", "same", "fixture", False),
     ("overlapping", "same", "schedule", False),
+    ("preceding", "same", "timeout", False),
+    ("preceding", "same", "cross-window", False),
     ("overlapping", "same", None, True),
 ])
 def test_peer_traffic_before_or_during_the_selected_window(
@@ -152,8 +154,10 @@ def test_peer_traffic_before_or_during_the_selected_window(
         config["targets"].append({**target, "name": "peer", "url": peer_url})
         peer = run.requests[0]
         run.requests.append(peer.model_copy(update={
-            "id": "peer-request", "target": "peer", "dispatch_ms": start, "completed_ms": start + 20,
+            "id": "peer-request", "target": "peer", "dispatch_ms": start,
+            "completed_ms": 550 if run is b and changed == "cross-window" else start + 20,
             "fixture_id": "changed fixture" if run is b and changed == "fixture" else peer.fixture_id,
+            "request_timeout_seconds": 29.99 if run is b and changed == "timeout" else 30,
             "load_point": {**peer.load_point, "pattern": "constant",
                            "rate": 4 if run is b and changed == "schedule" else 2},
         }))
@@ -345,9 +349,11 @@ def test_unqualified_generation_is_visible_without_a_delta(tmp_path):
 
 
 @pytest.mark.parametrize(("overlap", "reversed_dispatch", "matched"), [
-    (False, True, False),
-    (False, False, True),
-    (True, True, True),
+    ("neither", True, False),
+    ("neither", False, True),
+    ("both", True, True),
+    ("only-b", False, True),
+    ("only-b", True, False),
 ])
 def test_earlier_work_on_selected_target_uses_dispatch_order(tmp_path, overlap, reversed_dispatch, matched):
     a, b = _report("a", 0), _report("b", 1)
@@ -360,11 +366,13 @@ def test_earlier_work_on_selected_target_uses_dispatch_order(tmp_path, overlap, 
         prior = []
         for index, name in enumerate(("alpha", "beta")):
             slot = 1 - index if reversed_dispatch and run is b else index
-            start = 100 + slot * (10 if overlap else 100)
+            start = 100 + slot * 100
+            # A slow reply can cross the next scheduled dispatch in one arm.
+            duration = 120 if overlap == "both" or (overlap == "only-b" and run is b) else 20
             prior.append(run.requests[0].model_copy(update={
                 "id": name, "scenario": name, "fixture_id": name,
                 "load_point": {"point_id": name, "shape": "short_short"},
-                "dispatch_ms": start, "completed_ms": start + 20,
+                "dispatch_ms": start, "completed_ms": start + duration,
             }))
         # Persistence order alone says nothing about dispatch order.
         run.requests[:0] = prior if run is a else reversed(prior)
@@ -489,5 +497,32 @@ def test_overflowing_baseline_limit_does_not_hide_later_pairs(tmp_path):
     broken, healthy = _compare(("AB", _save(tmp_path, a), str(bad)),
                                ("AB", _save(tmp_path, c), _save(tmp_path, d)))["pairs"]
     assert broken["status"] == "invalid" and broken["deltas"] is None
-    assert "Saved report metadata is invalid for the baseline comparison." in broken["reasons"]
+    assert "B: Saved comparison metadata contains a non-finite number." in broken["reasons"]
     assert healthy["status"] == "matched"
+
+
+@pytest.mark.parametrize("change", ["remaining", "configured", "fields"])
+def test_probe_retries_compare_requested_options_and_shared_timeout_policy(tmp_path, change):
+    a, b = _report("a", 0), _report("b", 1)
+    for run in (a, b):
+        point, = run.checks[0].metrics["points"]
+        point.update(sending_start_ms=500, sending_end_ms=1500)
+        for row in run.requests:
+            row.dispatch_ms += 500
+            row.completed_ms += 500
+        if run is b and change == "configured":
+            run.manifest["config"]["request_timeout_seconds"] = 301
+        retry = ["stream_options"] if run is b and change == "fields" else ["logprobs"]
+        for i, fields in enumerate((["logprobs", "stream_options"], retry)):
+            run.requests.append(run.requests[0].model_copy(update={
+                "id": f"probe-{i}", "scenario": "performance_evidence_probe", "load_point": None,
+                "fixture_id": "performance-evidence", "workload": {"evidence_fields": fields},
+                "dispatch_ms": 100 * i, "completed_ms": 100 * i + 50,
+                "request_timeout_seconds": 299.8 if i and run is b and change == "remaining" else 299.9,
+            }))
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    if change == "remaining":
+        assert pair["status"] == "matched", pair["reasons"]
+    else:
+        assert pair["status"] == "invalid"
+        assert "Traffic at the selected endpoint differs before or during the Load window." in pair["reasons"]

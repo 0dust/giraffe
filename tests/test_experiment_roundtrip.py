@@ -35,8 +35,8 @@ def save_recipe_report(monkeypatch, tmp_path):
             return run_virtual(loop_patch, coroutine, exporter=True)
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(asyncio, "run", simulated_run)
-    def save(name, arm, configure=None, *, skip_preflight=False):
+
+    def save(name, arm, configure=None, *, skip_preflight=False, real_clock=False):
         chunk_delay = .005 if arm == "off" else .020
         with SupportEndpoint(first_token_delay=.010, chunk_delay=chunk_delay) as endpoint:
             config = yaml.safe_load((examples / f"experiments-speculation-{arm}.yaml").read_text())
@@ -49,8 +49,11 @@ def save_recipe_report(monkeypatch, tmp_path):
             config_path = tmp_path / f"{name}.yaml"
             config_path.write_text(yaml.safe_dump(config))
             options = ["--skip-preflight"] if skip_preflight else []
-            assert main(["run", *options, "--config", str(config_path), "--request-pack", str(pack),
-                         "--output", name, "--no-html", "--quiet"]) == 0
+            with monkeypatch.context() as run_patch:
+                if not real_clock:
+                    run_patch.setattr(asyncio, "run", simulated_run)
+                assert main(["run", *options, "--config", str(config_path), "--request-pack", str(pack),
+                             "--output", name, "--no-html", "--quiet"]) == 0
             assert (tmp_path / name / "report.json").is_file()
     return save
 
@@ -176,3 +179,23 @@ def test_scored_recipe_checks_endpoint_preparation(save_recipe_report, capsys, m
         assert any(reason in issue.lower() for issue in pair["reasons"])
         assert pair["deltas"] is pair["group_deltas"] is pair["repeatability"] is None
         assert "api-version" not in json.dumps(pair)
+
+
+@pytest.mark.realtime(reason="The virtual clock hides elapsed setup time in the probe's remaining timeout.")
+def test_scored_recipe_matches_repeated_runs_on_real_clock(save_recipe_report, capsys):
+    def shorten(config):
+        config["load_test"]["schedule"]["duration_seconds"] = 3
+        config["load_test"]["pass_criteria"]["min_valid_responses"] = 4
+
+    for name in ("a", "b"):
+        save_recipe_report(name, "off", shorten, real_clock=True)
+        report = json.loads(Path(name, "report.json").read_text())
+        probe = next(r for r in report["requests"] if r["scenario"] == "performance_evidence_probe")
+        assert 0 < probe["request_timeout_seconds"] <= report["manifest"]["config"]["request_timeout_seconds"]
+    capsys.readouterr()
+    assert main(["experiment", "--target", "vllm", "--point",
+                 "load_primary_combinations_short_short_constant_r2",
+                 "--pair", "AB", "a", "b", "--json"]) == 0
+    pair, = json.loads(capsys.readouterr().out)["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["deltas"]["completed_requests_per_second"] is not None

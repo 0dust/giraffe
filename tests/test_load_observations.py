@@ -158,7 +158,9 @@ def test_undelivered_concurrency_is_independent_of_request_count():
 def test_goodput_unknown_without_limits_or_scores_and_zero_with_late_answers():
     unlimited = observe(make_report(limits=False))
     unscored = observe(make_report(work=[{"score": None}, {"score": None}]))
-    late = observe(make_report(work=[{"elapsed_ms": 1001}, {"elapsed_ms": 1200}]))
+    late = observe(make_report(drain=.2, work=[
+        {"elapsed_ms": 1001, "completed_ms": 1001}, {"elapsed_ms": 1200, "completed_ms": 1200},
+    ]))
     for result in unlimited, unscored:
         assert result["goodput"]["state"] == "unavailable"
         assert result["goodput"]["value"] is None
@@ -262,8 +264,8 @@ def test_required_timing_removed_from_retained_record_withholds_goodput(pattern,
 
 
 def test_recomputed_timely_count_checks_retained_latency_against_limits():
-    report = make_report()
-    report.requests[0] = report.requests[0].model_copy(update={"elapsed_ms": 1001})
+    report = make_report(criteria={"max_completion_ms": 30}, work=[{"completed_ms": 31}, {}])
+    report.requests[0] = report.requests[0].model_copy(update={"elapsed_ms": 31})
     result = observe(report)
     assert result["goodput"]["value"] is None
     assert "do not match the retained request records" in result["goodput"]["reason"]

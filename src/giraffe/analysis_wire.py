@@ -10,6 +10,7 @@ from pydantic import (
 
 from .baselines import valid_identifier
 from .deployment import LAUNCH_DTYPES, REDACTED, sanitize
+from .evidence import _has_non_finite
 from .fixtures import without_answer_excerpts
 from .launch_settings import SPECULATIVE_METHODS
 from .models import Model
@@ -408,8 +409,11 @@ def validate_experiment_side(side: dict) -> list[str]:
         if side[field] is None:
             continue
         try:
+            # Derived rates can overflow even when the saved numbers are finite.
+            if _has_non_finite(side[field]):
+                raise ValueError("Non-finite experiment measurement")
             validated = model.model_validate(side[field])
-        except ValidationError:
+        except ValueError:
             side[field] = None
             issues.append(reason)
         else:

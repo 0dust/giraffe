@@ -59,18 +59,27 @@ def _members_match(ids, rows):
 def _timestamps_consistent(start, end, sending, observation, rows):
     # The writer stores run-relative timestamps in ms and durations in seconds.
     tolerance_ms = 1e-3
-    if start is None:
-        if end is None:
-            return True  # No run-relative anchor was retained.
+    if start is None and end is not None:
         start = end - sending * 1000
         if start < -tolerance_ms:
             return False
-    elif end is not None and not math.isclose(end - start, sending * 1000, rel_tol=0, abs_tol=tolerance_ms):
-        return False
-    return all(
-        start - tolerance_ms <= row.completed_ms <= start + observation * 1000 + tolerance_ms
-        for row in rows or () if row.completed_ms is not None
-    )
+    if start is not None and end is not None:
+        if not math.isclose(end - start, sending * 1000, rel_tol=0, abs_tol=tolerance_ms):
+            return False
+
+    duration_ms = observation * 1000
+    for row in rows or ():
+        if start is not None and row.completed_ms is not None:
+            if not start - tolerance_ms <= row.completed_ms <= start + duration_ms + tolerance_ms:
+                return False
+        # The transport clock starts at or after dispatch. Use its duration
+        # only as a lower bound, without inferring a completion timestamp.
+        dispatch = _number(row.dispatch_ms)
+        offset = max(0, dispatch - start) if dispatch is not None and start is not None else 0
+        elapsed = _number(row.elapsed_ms)
+        if elapsed is not None and offset + elapsed > duration_ms + tolerance_ms:
+            return False
+    return True
 
 
 def _window(point, rows):
