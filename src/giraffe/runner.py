@@ -3573,14 +3573,26 @@ async def run_suite(config: RunConfig, *, progress: Callable[[dict], None] | Non
     from .deployment import preparation_residency
     residency = config._preparation_residency
     config._preparation_residency = {}
+    # Consume CLI evidence once. A second scrape after its inference preflight
+    # could see the model it just loaded and incorrectly block a valid start.
+    starting_memory = config._preflight_gpu_memory
+    config._preflight_gpu_memory = {}
     if not residency:
         residency = await preparation_residency(config, stop=stop_event)
     await ensure_tokenizers(config)
+    if not starting_memory and any(target.starting_gpu_memory for target in config.targets):
+        from .starting_gpu_memory import check_starting_gpu_memory
+
+        # A Python caller can report previous connection probes without a
+        # starting measurement. A later scrape cannot establish that state.
+        unavailable = ("A preflight request was already sent before the GPU memory check."
+                       if preflight_counts and any(preflight_counts.values()) else None)
+        starting_memory = await check_starting_gpu_memory(config, stop_event=stop_event, unavailable_reason=unavailable)
     with PhaseSampler("traffic") as sampler:
         try:
             return await _run_suite(config, progress=progress, stop_event=stop_event,
                                     sampler=sampler, residency=residency, on_scale_down_control=on_scale_down_control,
-                                    preflight_counts=preflight_counts)
+                                    preflight_counts=preflight_counts, starting_memory=starting_memory)
         except Exception:
             logger.exception("Unexpected suite failure")
             raise
@@ -3619,7 +3631,28 @@ async def _stop_judging(evaluation, run):
             "duration_seconds": None, "stop_reason": "cancelled"}
 
 
-async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, on_scale_down_control=None, preflight_counts=None) -> RunReport:
+def _blocked_suite(run: _Run, started_at: str, summary: str) -> RunReport:
+    """Save an unmet prerequisite as a completed, blocked run."""
+    run.emit("run_started")
+    if not run.sent_total():
+        summary += " No test requests were sent."
+    checks = [CheckResult(id=check, title=CHECK_NAMES[check], target=target.name, required=True,
+                          status="blocked", summary=summary, reasons=[rc.reason("run_blocked_before_check")])
+              for target in run.config.targets for check in run.config.checks]
+    for check in checks:
+        rc.check_reasons(check, labelled=True)
+    report = RunReport(run_id=run.run_id, started_at=started_at, finished_at=_now(), overall="blocked",
+                       manifest={"config": run.config.model_dump(mode="json"),
+                                 "invocation": {"source": "python_api", "argv": None},
+                                 "outcome_counting_version": states.OUTCOME_COUNTING_VERSION},
+                       checks=checks, observations={"targets": run.observations, "summary": summary,
+                                                   "request_counts": run.request_counts()})
+    run.emit("run_finished", **finished_fields(None, None), target_abort_reasons={})
+    return report
+
+
+async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, starting_memory,
+                     on_scale_down_control=None, preflight_counts=None) -> RunReport:
     """Run the built-in suite with one shared load budget and preserve partial evidence."""
     outer_cancellation = None
     suite_task = asyncio.current_task()
@@ -3655,6 +3688,16 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         for _ in range(count):
             run.note_sent(target, states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT)
     run.run_id = run_id
+    for name, reading in starting_memory.items():
+        run.observations[name]["starting_gpu_memory"] = reading
+    # A blocked prerequisite applies even to optional checks and must prevent
+    # every target's restart, readiness and deferred traffic.
+    # An explicit Stop during the scrape takes the usual cancellation path.
+    if starting_memory and not run.stop.is_set():
+        from .starting_gpu_memory import starting_gpu_memory_block
+
+        if summary := starting_gpu_memory_block(starting_memory):
+            return _blocked_suite(run, started_at, summary)
     sampler.run = run
     if "scale_down" in config.checks:
         from .scale_down import ScaleDownController

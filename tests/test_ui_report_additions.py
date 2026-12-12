@@ -223,3 +223,36 @@ for(const [record,line] of unsupported){
 ''' % (json.dumps(PLACEMENT_COMPARISON), json.dumps(PLACEMENT_COMPARISON_LINES),
        json.dumps([[PLACEMENTS[e], PLACEMENT_TEXT[e]] for e in UNSUPPORTED_PLACEMENTS]),
        json.dumps(PLACEMENTS["sglang"])), dom=True)
+
+
+@pytest.mark.realtime(reason="renders the shared saved run view in a Node subprocess")
+def test_starting_gpu_memory_shows_verified_and_unverified_measurements():
+    run_render_checks(r"""
+const gate={status:'blocked',max_mib:1024,source:'https://host/metrics?x=<img>',devices:[
+  {device:'0',gpu:'0',status:'pass',used_mib:0,sample_timestamp_ms:1700000000123,metric:'DCGM_FI_DEV_FB_USED'},
+  {device:'GPU-abc',gpu:'1',uuid:'GPU-abc',status:'over_limit',used_mib:1536,sample_timestamp_ms:1700000000124},
+  {device:'2',status:'unverified',used_mib:null,sample_timestamp_ms:null,reason:'Missing <img>'}
+]};
+const saved=report([check('access','blocked')],{overall:'blocked',observations:{targets:{local:{starting_gpu_memory:gate}}}});
+detail(saved);
+assert.equal(document.querySelector('[data-action="show-inconclusive"]').textContent,'Show blocked checks');
+const panel=document.querySelector('.starting-gpu-memory');assert(panel.open);
+assert.equal(panel.querySelector('img'),null);
+assert(panel.textContent.includes('https://host/metrics?x=<img>'));
+assert(panel.textContent.includes('Blocked'));
+assert(panel.textContent.includes(number(1024)+' MiB'));
+const rows=panel.querySelectorAll('tbody tr');
+assert.equal(rows.length,3);
+assert.match(rows[0].textContent,/GPU 0\s*0 MiB\s*Within limit/);
+assert(rows[0].textContent.includes('2023-11-14T22:13:20.123Z'));
+assert(rows[0].textContent.includes('DCGM_FI_DEV_FB_USED'));
+assert(rows[1].textContent.includes('GPU-abc'));
+assert(rows[1].textContent.includes(number(1536)+' MiB'));
+assert(rows[1].textContent.includes('Above limit'));
+assert.match(rows[2].textContent,/Unavailable\s*Unverified\s*Missing <img>/);
+gate.status='pass';gate.devices.length=1;
+detail(report([check('access','pass')],{observations:{targets:{local:{starting_gpu_memory:gate}}}}));
+assert.match(document.querySelector('.starting-gpu-memory').textContent,/Pass/);
+detail(report([check('access','pass')]));
+assert.equal(document.querySelector('.starting-gpu-memory'),null);
+""", dom=True)

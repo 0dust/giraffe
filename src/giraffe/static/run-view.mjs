@@ -637,7 +637,8 @@ export function resultActions(report,{completePass=false,savedBaseline=null}={})
   if(savedBaseline&&completePass)return '<button class="button primary" data-action="compare-run">Compare a new run</button>';
   if(completePass)return '<button class="button primary" data-action="baseline-dialog">Save baseline</button>';
   if(failed.some(c=>checkHasFailingRequests(c,report)))return '<button class="button primary" data-action="show-failing">Show failing requests</button>';
-  if(report.checks.some(c=>c.id!=='baseline'&&['inconclusive','blocked'].includes(c.status)))return '<button class="button primary" data-action="show-inconclusive">Show inconclusive checks</button>';
+  if(failed.some(c=>c.status==='blocked'))return '<button class="button primary" data-action="show-inconclusive">Show blocked checks</button>';
+  if(report.checks.some(c=>c.id!=='baseline'&&c.status==='inconclusive'))return '<button class="button primary" data-action="show-inconclusive">Show inconclusive checks</button>';
   return '';
 }
 export function renderDiagnostics(report,detail) {
@@ -1934,6 +1935,24 @@ function renderAnsweredBy(report,target) {
   const value=parts.length?`${parts.map((part,index)=>`<span class="mono">${index?'· ':''}${escape(part)}</span>`).join(' ')}${row.other_replicas?` <span class="hint">· other replicas ${escape(row.other_replicas)}</span>`:''}`:'<span class="hint">Not reported by the server</span>';
   return `<p class="deployment-answered-by"><strong>Answered by</strong> ${value}</p>`;
 }
+function renderStartingGpuMemory(report) {
+  return Object.entries(report.observations?.targets || {}).map(([name,target])=>{
+    const limit=target?.starting_gpu_memory;
+    if(!Array.isArray(limit?.devices))return '';
+    const rows=limit.devices.map(row=>{
+      const sample=new Date(row.sample_timestamp_ms);
+      const time=row.sample_timestamp_ms!=null&&Number.isFinite(sample.getTime())?sample.toISOString():'Unavailable';
+      const identity=[row.gpu!=null?`GPU ${row.gpu}`:'',row.uuid].filter(Boolean).join(' · ')||row.device;
+      const result=row.status==='pass'?'Within limit':row.status==='over_limit'?'Above limit':'Unverified';
+      return `<tr><th scope="row">${escape(identity)}</th><td class="mono">${row.used_mib==null?'Unavailable':number(row.used_mib,10)+' MiB'}</td>
+        <td>${result}${row.status==='unverified'?`<small>${escape(row.reason)}</small>`:''}</td><td>${time}<small>${escape(row.metric)}</small></td></tr>`;
+    }).join('');
+    return `<details class="report-reference starting-gpu-memory" ${limit.status==='blocked'?'open':''}>
+      <summary>Starting GPU memory · ${escape(name)} · ${number(limit.max_mib)} MiB limit per device · ${escape(human(limit.status))}</summary>
+      <div class="metric-table" tabindex="0" role="region" aria-label="Starting GPU memory for ${escape(name)}">
+      <p class="hint">${escape(limit.source)}</p><table><thead><tr><th>Device</th><th>Used</th><th>Result</th><th>Source sample (UTC)</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  }).join('');
+}
 function renderReport() {
   const d=source.detail,report=d.report;
   const config=reportConfig(report),checks=report.checks.filter(c=>c.id!=='baseline');
@@ -1946,6 +1965,7 @@ function renderReport() {
   const entering=viewState.enteredRun!==d.id;viewState.enteredRun=d.id;
   const compareButton=d.state===RUN.COMPLETED?`<button class="button" data-action="compare-saved">${report.baseline?'Change baseline':'Compare with baseline'}</button>`:'';
   env.patch($('#main'),`<div class="page-heading result-heading ${absolute}${entering?' is-entering':''}"><div><div class="eyebrow">Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(absolute==='error'?'Run could not finish':mainFinding(report))}</h1>${renderGuidance(report,d)}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div><div class="actions">${savedBaseline?`<p class="baseline-saved"><span aria-hidden="true">✓</span> Saved as baseline <strong>${escape(savedBaseline.name)}</strong></p>`:''}${resultActions(report,{completePass,savedBaseline})}<button class="button" data-action="rerun">${icon('repeat')} Run again</button>${compareButton}</div></div>
+  ${renderStartingGpuMemory(report)}
   ${renderBaselineSummary(report,absolute)}
   ${d.error?notice(d.error,d.state===RUN.ERROR?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
   ${renderReportToolbar({preparation:'workload'})}${renderPerformance()}

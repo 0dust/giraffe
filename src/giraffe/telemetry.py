@@ -143,8 +143,9 @@ HOST = {
     "node_memory_MemAvailable_bytes": ("host_ram_available", "gauge", "bytes"),
     "node_uname_info": ("host_identity", "gauge", "info"),
 }
+NUMBER = r"[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?"
 LINE = re.compile(
-    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+([-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?)(?:\s+(\d+(?:\.\d+)?))?\s*$"
+    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+(" + NUMBER + r")(?:\s+(\d+(?:\.\d+)?))?\s*$"
 )
 LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 SPEC_LABEL = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\[\\n"]|[^"\\])*)"\s*')
@@ -340,7 +341,7 @@ def _metrics_headers(target):
     return headers
 
 
-def _spec_labels(raw_labels):
+def strict_labels(raw_labels):
     content = (raw_labels or "{}")[1:-1].strip()
     labels, offset = {}, 0
     while offset < len(content):
@@ -513,7 +514,7 @@ def parse(body, target, config, *, host=False):
                 truncated_families.add(family)
                 continue
             if name in OPTIONAL_SPEC_DECODE:
-                parsed_labels = _spec_labels(raw_labels)
+                parsed_labels = strict_labels(raw_labels)
                 if parsed_labels is None:
                     invalid_families.add(family)
                     continue
@@ -530,9 +531,7 @@ def parse(body, target, config, *, host=False):
                 labels[key] = value[:MAX_METRICS_LABEL_CHARS]
             timestamp = float(raw_time) if raw_time else None
             age = time.time() - timestamp / 1000 if timestamp is not None else None
-            max_age = (config.effective_check("gpu")["metrics_max_age_seconds"]
-                       if family in GPU_FAMILIES and "gpu" in config.checks
-                       else config.metrics_max_age_seconds)
+            max_age = config.gpu_metrics_max_age_seconds() if family in GPU_FAMILIES else config.metrics_max_age_seconds
             stale = age is not None and (age > max_age or age < -5)
             samples.append(
                 {
@@ -609,10 +608,54 @@ def _parse_body(body, target, config, *, host=False):
     return parse(body.decode("utf-8"), target, config, host=host)
 
 
+def runtime_metrics_url(target):
+    # A single same-origin conventional route is safe to discover.
+    return target.metrics_url or str(httpx.URL(target.url).copy_with(path="/metrics", query=None, fragment=None))
+
+
+async def read_runtime_metrics(config, target, url, timeout, parse_body):
+    """Use the same bounded, metrics-only transport for observation and pre-run checks."""
+    result = {}
+    try:
+        async with asyncio.timeout(timeout):
+            client = await asyncio.to_thread(_metrics_client, config, target, timeout)
+            async with client:
+                async with client.stream("GET", url) as response:
+                    result["http_status"] = response.status_code
+                    if response.status_code in {401, 403}:
+                        result.update({
+                            "status": states.TELEMETRY_AUTHENTICATION_DENIED,
+                            "reason": f"Metrics endpoint {redact_url(url)} denied access (HTTP {response.status_code}); inference credentials were not forwarded.",
+                        })
+                        return result
+                    if response.status_code == 404:
+                        result.update({
+                            "status": states.TELEMETRY_ENDPOINT_ABSENT,
+                            "reason": f"Metrics endpoint {redact_url(url)} returned HTTP 404; no runtime exporter was available at that route.",
+                        })
+                        return result
+                    response.raise_for_status()
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > MAX_METRICS_BODY_BYTES:
+                            result.update({
+                                "status": states.TELEMETRY_RESPONSE_LIMIT,
+                                "reason": "Statistics response exceeds 1 MiB.",
+                            })
+                            return result
+                        body.extend(chunk)
+        result.update(await asyncio.to_thread(parse_body, body, target, config))
+    except (httpx.HTTPError, OSError, ValueError, UnicodeError, TimeoutError) as exc:
+        logger.debug("Statistics collection failed", exc_info=True)
+        result.update(
+            status=states.TELEMETRY_CONNECTION_FAILURE,
+            reason=f"Statistics unavailable ({type(exc).__name__}); instrumentation state unknown.",
+        )
+    return result
+
+
 async def _scrape_runtime(run, target, phase, *, force=False):
-    # A single same-origin conventional route is safe to discover. Never scan
-    # ports, follow redirects, or forward inference credentials to an exporter.
-    url = target.metrics_url or str(httpx.URL(target.url).copy_with(path="/metrics", query=None, fragment=None))
+    url = runtime_metrics_url(target)
     result = {
         "phase": phase,
         "collected_at": stamp(),
@@ -630,41 +673,10 @@ async def _scrape_runtime(run, target, phase, *, force=False):
     remaining = min(run.config.metrics_timeout_seconds, run.deadline - clock.monotonic())
     if run.stop.is_set() or remaining <= 0:
         return result | {"status": states.TELEMETRY_RUN_STOPPED, "reason": "Run stopped or deadline reached."}
-    try:
-        async with asyncio.timeout(remaining):
-            client = await asyncio.to_thread(_metrics_client, run.config, target, remaining)
-            async with client:
-                async with client.stream("GET", url) as response:
-                    result["http_status"] = response.status_code
-                    if response.status_code in {401, 403}:
-                        result.update({
-                            "status": states.TELEMETRY_AUTHENTICATION_DENIED,
-                            "reason": f"Metrics endpoint {redact_url(url)} denied access (HTTP {response.status_code}); inference credentials were not forwarded.",
-                        })
-                        return _remember_discovery(run, target, result)
-                    if response.status_code == 404:
-                        result.update({
-                            "status": states.TELEMETRY_ENDPOINT_ABSENT,
-                            "reason": f"Metrics endpoint {redact_url(url)} returned HTTP 404; no runtime exporter was available at that route.",
-                        })
-                        return _remember_discovery(run, target, result)
-                    response.raise_for_status()
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(body) + len(chunk) > MAX_METRICS_BODY_BYTES:
-                            result.update({
-                                "status": states.TELEMETRY_RESPONSE_LIMIT,
-                                "reason": "Statistics response exceeds 1 MiB.",
-                            })
-                            return _remember_discovery(run, target, result)
-                        body.extend(chunk)
-        result.update(await asyncio.to_thread(_parse_body, body, target, run.config))
-    except (httpx.HTTPError, OSError, ValueError, UnicodeError, TimeoutError) as exc:
-        logger.debug("Statistics collection failed", exc_info=True)
-        result.update(
-            status=states.TELEMETRY_CONNECTION_FAILURE,
-            reason=f"Statistics unavailable ({type(exc).__name__}); instrumentation state unknown.",
-        )
+    result.update(await read_runtime_metrics(run.config, target, url, remaining, _parse_body))
+    if result["status"] in {states.TELEMETRY_AUTHENTICATION_DENIED, states.TELEMETRY_ENDPOINT_ABSENT,
+                            states.TELEMETRY_RESPONSE_LIMIT}:
+        return _remember_discovery(run, target, result)
     instrument = (
         (run.observations[target.name].get("deployment") or {})
         .get("fields", {})

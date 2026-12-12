@@ -82,6 +82,63 @@ its follow-up (`limits.backend_cancel`, `limits.backend_cancel.followup`, former
 `max_output_tokens` lets a reasoning model stream before the probe is cancelled. A larger allowance does not force a longer answer
 and still needs room alongside the prompt in the model's context window.
 
+### Limit GPU memory before starting
+
+To keep another workload or a previous run from changing your starting conditions,
+set a maximum for the total memory already in use on **each** serving GPU.
+Include any model you intentionally keep loaded. A reading equal to the limit
+passes. Zero requires zero usage. Leave both settings unset to disable the check
+(the default).
+
+```sh
+giraffe run --url http://serve:8000/v1 --model my-model \
+  --metrics-url http://serve:9400/metrics \
+  --max-starting-gpu-memory-mib 1024 --gpu-devices 0,1
+```
+
+In the local UI, expand **Starting GPU memory limit** under the connection settings
+and enter the maximum in MiB and the serving GPUs. With this limit enabled,
+**Connect** only lists models. The UI fields and CLI flags edit the first target.
+To protect multiple targets, configure each one in YAML or JSON. Use quoted
+indices or exact `GPU-` UUIDs from the exporter, one selector per device.
+
+```yaml
+config_version: 2
+targets:
+  - name: local
+    url: http://serve:8000/v1
+    model: my-model
+    metrics_url: http://serve:9400/metrics
+    starting_gpu_memory:
+      max_mib: 1024
+      devices: ["0", "1"]
+```
+
+Giraffe reads the target's `metrics_url` on the same hostname (another port is
+fine), or `/metrics` on the target origin. Use an exporter that measures the
+serving GPUs directly. The endpoint must publish device-wide
+`DCGM_FI_DEV_FB_USED` (MiB) or `DCGM_FI_DEV_FB_USED_BYTES` (bytes) with the
+original sample time in [Prometheus text format](https://prometheus.io/docs/instrumenting/exposition_formats/#text-format-details).
+The final field below illustrates the Unix timestamp in milliseconds.
+
+```text
+DCGM_FI_DEV_FB_USED{gpu="0"} 512 1797120000000
+DCGM_FI_DEV_FB_USED{gpu="1"} 1536 1797120000000
+```
+
+[DCGM can return cached values](https://docs.nvidia.com/datacenter/dcgm/latest/learn/getting-started-for-application-developers/index.html).
+An exporter without sample timestamps cannot establish freshness. Keep the
+original field timestamp when relaying readings. The maximum age is
+`metrics_max_age_seconds` (default 60 seconds), including the GPU check's override
+when selected. Clocks may differ by up to five seconds into the future.
+
+Giraffe checks every configured limit before the connection probe, restart,
+readiness or warm-up. The limit applies even with `--skip-preflight` and works
+independently of the optional `gpu` check. One over-limit reading, missing or
+stale sample, or ambiguous device blocks the whole run before any inference.
+The saved report records each device's source, sample time, measured MiB,
+limit and outcome under `observations.targets.<name>.starting_gpu_memory`.
+
 ### Reasoning models
 
 YAML `request_options` are defaults for ordinary requests: a fixture or request-pack
@@ -273,7 +330,7 @@ one the UI's **Run again** uses. The targets (endpoint, model and key) come from
 run, so `--url`, `--model` and `--api-key-env` are refused. These flags override the rest;
 `--checks` replaces the checks:
 
-`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
+`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--max-starting-gpu-memory-mib`, `--gpu-devices`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
 
 ```sh
 giraffe run --from runs/before
