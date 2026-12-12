@@ -6,7 +6,7 @@ import pytest
 
 from giraffe.conditions import condition_for
 from giraffe.models import CHECK_NAMES
-from giraffe.performance import _cohort_label, build_performance
+from giraffe.performance import PERFORMANCE_SCHEMA, _cohort_label, build_performance
 from tests.performance_fixture import synthetic_report_1000
 from tests.test_performance import record, report
 
@@ -154,7 +154,7 @@ def archived_performance_names():
                                'request_row_indices': [0, 1, 2, 3, 4, 5]} for window in windows}
     target = dict(target='t', cohorts=cohorts, windows=windows, summaries=summaries,
                   default_cohort='generation', default_window='full:generation', selected_window='full:generation', request_series=[])
-    return dict(performance_schema=1, targets=[target], default_target='t', selected_target='t',
+    return dict(performance_schema=PERFORMANCE_SCHEMA, targets=[target], default_target='t', selected_target='t',
                 available_targets=[{'target': 't'}])
 
 

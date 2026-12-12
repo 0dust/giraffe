@@ -133,6 +133,7 @@ class WindowFacts:
         self.reasoning_unseparated = sum(self.has_reasoning(r) and r.output_tokens is None
                                         and r.completion_tokens is not None for r in self.good)
         self.pace_reasons = Counter(reason[0] for r in self.good if (reason := r.generation_pace_reason))
+        self.token_timing_reasons = Counter(reason[0] for r in self.good if (reason := r.token_timing_reason))
         self.first_token_reasons = Counter(r.first_token_reason for r in self.population if r.first_token_reason)
         self.no_usage = sum(r.completion_tokens is None and r.output_tokens is None for r in self.good)
         self.no_cached = sum(r.cached_prompt_tokens is None for r in self.good)
@@ -377,8 +378,11 @@ def usage(key, row, f):
 
 
 def pace(key, row, f):
+    return pace_reason(key, f, *f.dominant(f.pace_reasons))
+
+
+def pace_reason(key, f, code, count):
     from . import states
-    code, count = f.dominant(f.pace_reasons)
     m = f.n_good
     name = "generation pace" if key == "generation_pace" else "TPOT"
     if code == "not_streamed":
@@ -406,10 +410,6 @@ def pace(key, row, f):
         return Explanation("endpoint_unsupported", f"The endpoint reported only a final token total on {count}/{m} replies; {name} needs token counts at the first and last streamed read.",
             "Use streamed logprobs or set request_options.stream_options.continuous_usage_stats: true on a compatible server.",
             "Giraffe uses streamed logprobs automatically when supported. Enable cumulative completion token usage alongside streamed content; final-only usage cannot establish generation pace (README: Measuring generation pace).")
-    # Direct TPOT additionally needs a proven first event boundary and schema 1.
-    if key == "tpot_direct":
-        return Explanation("data_missing", "No proven first answer-token boundary was recorded for direct TPOT.",
-                           "Rerun with streaming and token evidence; the TPOT estimate remains available when read-boundary counts are known.")
     return Explanation("data_missing", "No usable answer-read token interval was recorded.", "Rerun with streaming and token counts at the first and last answer reads.")
 
 
@@ -441,12 +441,41 @@ def client_ttft(key, row, f):
                        "Open the streamed content-event evidence for these requests.")
 
 
-def itl(key, row, f):
+def token_timing(key, row, f):
+    """ITL and direct TPOT share one per-reply eligibility rule, so they share its explanation.
+
+    An observed exclusion reason explains the gap first; only unproven token counts
+    look to the logprobs probe evidence for why the tokens could not be proven.
+    """
     from . import states
     evidence = f.token_evidence["logprobs"]
+    code, count = f.dominant(f.token_timing_reasons)
+    m = f.n_good
+    if code == "no_timing":
+        return LEGACY_TIMING
+    if code == "not_streamed":
+        return nonstreamed(f)
+    if code == "no_usage":
+        return usage(key, row, f)
+    if code in {"reasoning_unseparated", "short_answer"}:
+        return pace_reason(key, f, code, count)
+    if code == "truncated":
+        return Explanation("data_missing", f"Receipt-event evidence was truncated on {count}/{m} valid replies.", "Collect a shorter response.")
+    if code == "reasoning_inline":
+        return Explanation("data_missing", f"Reasoning appeared inline in the answer on {count}/{m} replies, so answer tokens have no separate arrival times.",
+                           "Use a server reasoning parser that returns reasoning as a separate field.")
+    if code == "single_arrival":
+        return Explanation("data_missing", f"Every answer token arrived in one network read on {count}/{m} replies, so there is no interval to time.",
+                           "Raise the output length; if answers are long and still arrive at once, something is buffering the stream before Giraffe reads it.")
+    if code not in (None, "unproven_tokens"):
+        return Explanation("data_missing", "No answer-arrival interval with proven token counts was recorded.",
+                           "Open the streamed content-event evidence for these requests.")
     if evidence.get(states.TOKEN_EVIDENCE_SUPPORTED):
-        return Explanation("data_missing", f"Streamed logprobs were requested but {evidence[states.TOKEN_EVIDENCE_SUPPORTED]}/{f.n_good} replies lack separate single-token reads with matching answer usage.",
-                           "The server or a proxy is batching tokens; test the endpoint directly. Mean TPOT is still reported when token counts are available.")
+        if code == "unproven_tokens":
+            return Explanation("data_missing", f"Streamed logprobs did not account for every answer token or did not match usage on {count}/{m} valid replies.",
+                               "Check that every streamed answer chunk carries logprobs.content and that usage counts match the streamed tokens.")
+        return Explanation("data_missing", "No answer-arrival interval with proven token counts was recorded.",
+                           "Open the streamed content-event evidence for these requests.")
     if evidence.get(states.TOKEN_EVIDENCE_REJECTED):
         return Explanation("endpoint_unsupported", "The endpoint rejected logprobs, so chunk gaps cannot establish individual token arrival times.")
     if evidence.get(states.TOKEN_EVIDENCE_NOT_RETURNED):
@@ -638,9 +667,9 @@ RULES = {
     "delayed_intervals": lambda k, r, f: Explanation("data_missing", "No client scheduling-health samples were recorded in this run.", "Rerun with a current Giraffe version to record client scheduling health."),
     "timing_quality": request_rate,
     "response_latency": response_latency, "first_useful_output": first_output,
-    "client_ttft": client_ttft, "itl": itl,
+    "client_ttft": client_ttft, "itl": token_timing,
     "first_reasoning": reasoning, "reasoning_tokens": reasoning, "reasoning_length": reasoning, "reasoning_read_gap": reasoning,
-    "tpot": pace, "tpot_estimate": pace, "tpot_direct": pace, "generation_pace": pace,
+    "tpot": pace, "tpot_estimate": pace, "tpot_direct": token_timing, "generation_pace": pace,
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
     "completion_tail": lambda k, r, f: Explanation("data_missing", "No matching last-answer and completion timestamps were recorded.", "Rerun with a current Giraffe version; fix request errors if replies stopped before answer text."),
     "client_preparation": lambda k, r, f: Explanation(
