@@ -398,12 +398,30 @@ def test_cancelled_scrape_still_counts_as_a_due_attempt():
     assert row["reason"] == "Incomplete coverage (baseline 2 of 2, current 1 of 2 readings)"
 
 
+@pytest.mark.parametrize("budget", [2, 128])
+def test_changing_or_truncated_node_set_cannot_produce_cpu_usage(budget):
+    cfg = config(metrics_max_series=budget)
+
+    def snapshot(second_node, elapsed):
+        body = (f'node_cpu_seconds_total{{cpu="0",mode="idle"}} {elapsed + 1}\n'
+                f'node_cpu_seconds_total{{cpu="0",mode="user"}} {elapsed + 1}\n'
+                'node_uname_info{nodename="a"} 1\n'
+                f'node_uname_info{{nodename="{second_node}"}} 1')
+        return _host_snapshot(body, elapsed, cfg=cfg)["host"]
+
+    before = snapshot("b", 0)
+    after = snapshot("c", 1)
+    assert telemetry._derive_host([before, after], True)["host_cpu_percent"]["value"] is None
+    if budget == 128:
+        assert telemetry._derive_host([before, snapshot("b", 1)], True)["host_cpu_percent"]["value"] == 50
+
+
 def test_exporter_host_identity_must_stay_the_same():
     """Round 2: node A then node B is not a growth of 10 GiB."""
     summary = _summary(_scrapes((0, 22, "node-a"), (5, 12, "node-b")))
     assert summary["ram"] == {"state": "not_measured", "reason": "Host identity changed between scrapes."}
     mixed = _host_snapshot(_node_body() + '\nnode_uname_info{nodename="node-b",sysname="Linux"} 1', 1)
-    assert "host_identity" in mixed["host"]["truncated_families"]
+    assert mixed["host"]["reported_host_identities"] == ["gpu-node-1", "node-b"]
     one_good = _scrapes((0, 22, "gpu-node-1"))
     partial = _summary(_telemetry(one_good["snapshots"][0], mixed))
     assert (partial["ram"]["samples"], partial["ram"]["attempted"], partial["ram"]["coverage_complete"]) == (1, 2, False)
@@ -435,7 +453,8 @@ def test_uname_must_agree_with_memory_series_on_shared_labels():
             'node_memory_MemTotal_bytes{instance="b"} 30\nnode_memory_MemAvailable_bytes{instance="b"} 15')
     summary = _summary(_telemetry(_host_snapshot(body, 0)))
     assert summary["ram"]["state"] == "not_measured"
-    assert "reported_node" not in summary["host"]
+    # Uname still identifies the exporting peer, even though its gauges cannot be attributed.
+    assert summary["host"]["reported_node"] == "gpu"
 
 
 def test_only_in_window_reported_node_counts_for_overlap():
@@ -948,6 +967,33 @@ async def test_remote_deferred_requests_after_exporter_stop_preclude_peak_differ
     assert "after host sampling stopped" in host_memory_comparison_lines(comparison)[0]
 
 
+def test_saved_reading_without_capacity_at_peak_keeps_other_metric_available():
+    from giraffe.summary_text import host_memory_comparison_lines
+    baseline = _record(20 * GIB, 2 * GIB)
+    baseline["ram"]["total_bytes"] = baseline["ram"].pop("peak_total_bytes")
+    baseline["ram"]["total_changed"] = True
+    comparison = resources.host_memory_comparison(_record(17 * GIB, 3 * GIB), baseline)
+    assert "comparison unavailable" in host_memory_comparison_lines(comparison)[0]
+    assert comparison["metrics"]["swap"]["difference_bytes"] == GIB
+
+
+@pytest.mark.realtime(reason="the real runner and RSS sampler continue after host reader startup fails")
+async def test_local_reader_thread_unavailable_does_not_abort_requests(monkeypatch, fake_client):
+    import threading
+    start = threading.Thread.start
+
+    def limited(self):
+        if self.name == "giraffe-host-memory":
+            raise RuntimeError("can't start new thread")
+        return start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    report = await runner.run_suite(config())
+    assert report.overall == "pass"
+    ram = report.observations["targets"]["service"]["host_memory"]["ram"]
+    assert ram == {"state": "not_measured", "reason": "The local host memory reader could not start."}
+
+
 def test_saved_early_stop_still_precludes_a_difference():
     old = _record(20 * GIB)
     old["window"]["stopped_early"] = True
@@ -966,10 +1012,32 @@ def test_timed_windows_compare_request_counts_only_when_shortened():
     def work(sent, cut):
         return runner._host_workload({"conditions": [
             {"condition": {"id": "load"}, "sent": sent, "planned_kind": "duration",
-             "load_point_result": {"cut_short": cut}}]})
+             "load_point_result": {"configured_window_seconds": 5, "cut_short": cut}}]}, config())
     assert work(3, False) == work(5, False)
     assert work(3, True) != work(5, True)
     assert work(3, True) != work(3, False)
+
+
+@pytest.mark.parametrize("scenario", ["sustained", "multi_user_2_measurement"])
+def test_other_timed_workloads_must_match_configured_duration(scenario):
+    def work(seconds):
+        window = {"id": "multi_user_2_measurement", "planned_duration_seconds": seconds, "cut_short": False}
+        row = {"condition": {"id": scenario}, "sent": 5, "planned_kind": "upper_bound", "planned": None}
+        return runner._host_workload({"conditions": [row], "multi_user": {"windows": [window]}},
+                                     config(sustained_seconds=seconds))
+    assert work(1) != work(2)
+
+
+@pytest.mark.realtime(reason="load arrivals and host sampler run in real time")
+async def test_different_configured_load_windows_withhold_difference(monkeypatch, fake_client):
+    from tests.test_runner import load_config
+    monkeypatch.setattr(resources, "host_memory", lambda: _reading(30 * GIB))
+    baseline = await runner.run_suite(load_config(rate=5, duration=1))
+    current = await runner.run_suite(load_config(rate=5, duration=2))
+    row = _ram_row(current, baseline)
+    assert row["current"]["coverage_complete"] and row["baseline"]["coverage_complete"]
+    assert row["difference_bytes"] is None
+    assert "different portions" in row["reason"]
 
 
 @pytest.mark.realtime(reason="load arrivals and host sampler run in real time")
@@ -1016,6 +1084,29 @@ async def test_exporter_url_aliases_of_one_node_are_one_host_for_overlap(monkeyp
         assert row["reason"] == "Other targets ran during this target's requests in the current run"
         assert "overlapping_targets" not in baseline.observations["targets"][name]["host_memory"]["window"]
         assert current.observations["targets"][name]["host_memory"]["window"]["overlapping_targets"] is True
+
+
+@pytest.mark.realtime(reason="telemetry sampling runs in real time")
+async def test_peer_with_only_uname_still_contributes_overlap(monkeypatch, fake_client):
+    monkeypatch.setattr(fake_client, "delay", .16)
+    targets = [Target(name="a", model="m", url="http://10.0.0.7:8000", host_metrics_url="http://gpu-node:9100/metrics"),
+               Target(name="b", model="m", url="http://10.0.0.7:8001", host_metrics_url="http://10.0.0.7:9100/metrics")]
+    cfg = config(targets=targets, metrics_interval_seconds=.1)
+    _exporter(monkeypatch, cfg)
+    host = telemetry._scrape_host
+
+    async def scrape(run, target, phase):
+        if target.name == "b":
+            return _host_snapshot('node_uname_info{nodename="gpu-node-1"} 1', 0, cfg=cfg)["host"]
+        return await host(run, target, phase)
+
+    monkeypatch.setattr(telemetry, "_scrape_host", scrape)
+    baseline = await runner.run_suite(cfg)
+    current = await runner.run_suite(config(targets=targets, metrics_interval_seconds=.1, overlap_models=True))
+    row = _ram_row(current, baseline, "a")
+    assert row["difference_bytes"] is None
+    assert "Other targets ran" in row["reason"]
+    assert _ram_row(current, baseline, "b")["current"] is None
 
 
 @pytest.mark.realtime(reason="telemetry sampling runs in real time")

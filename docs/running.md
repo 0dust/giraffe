@@ -385,7 +385,8 @@ limit, raise `metrics_max_samples` or `metrics_interval_seconds`.
 
 Giraffe compares RAM and swap independently. A peak difference requires matching
 sources, definitions, units, windows and intervals. Both runs must cover the
-same portion of the workload without an interrupted request. Every reading due
+same portion of the workload without an interrupted request. Timed windows must
+have the same configured length, even when throughput differs. Every reading due
 must succeed, with one fresh series per gauge from a single host for exporters.
 Other targets on the same host must overlap in both runs or neither. Host
 memory includes all processes on that host. It is separate from Giraffe's own

@@ -375,6 +375,7 @@ class HostMemoryTracker:
         self.spans: dict[str, list[list]] = {}
         self.requests, self.cut = Counter(), Counter()
         self.readings: list[tuple[float, float | None, dict | None]] = []
+        self._start_failed = False
         self._reading_lock = threading.Lock()  # publication and stop only, never held during a host read
         self._open = Counter()
         self._local_open = 0
@@ -405,7 +406,11 @@ class HostMemoryTracker:
                 except Exception:
                     pass
             self._thread = threading.Thread(target=self._poll, name="giraffe-host-memory", daemon=True)
-            self._thread.start()
+            try:
+                self._thread.start()
+            except (RuntimeError, OSError):
+                self._thread = None
+                self._start_failed = True
         return self
 
     def stop(self):
@@ -466,6 +471,8 @@ class HostMemoryTracker:
                              "finished_at": wall(window.last) if window.attempted else None}}
         reason = ("No host reading started while this target's requests were in flight." if not window.attempted
                   else "Not measured on this platform or the measurement failed.")
+        if self._start_failed:
+            reason = "The local host memory reader could not start."
         for metric in HOST_METRICS:
             result[metric] = window.metric(metric, incomplete or reason, incomplete)
         return result
@@ -485,7 +492,11 @@ HOST_MEMORY_CAPACITY_NOTE = "Different hosts or capacity: compare the totals bef
 
 def _measured(record, metric):
     value = record.get(metric) if isinstance(record, dict) else None
-    return value if isinstance(value, dict) and isinstance(value.get("peak_used_bytes"), int) else None
+    # Early saved reports only carried the last capacity, which may differ from capacity at peak.
+    if not isinstance(value, dict) or not value.get("definition") or not value.get("unit"):
+        return None
+    required = ("start_used_bytes", "peak_used_bytes", "peak_total_bytes")
+    return value if all(type(value.get(key)) is int for key in required) else None
 
 
 def _sampling(record):
@@ -509,6 +520,8 @@ def _coverage_reason(old, new):
 def _unmeasured_reason(record, metric):
     """A side's own not-measured reason, without its final period, starting lowercase."""
     row = record.get(metric) if isinstance(record.get(metric), dict) else {}
+    if "peak_used_bytes" in row and "peak_total_bytes" not in row:
+        return "capacity at the peak was not recorded"
     reason = (row.get("reason") or record.get("reason") or "").rstrip(".")
     return reason[:1].lower() + reason[1:]
 

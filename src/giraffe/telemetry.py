@@ -145,10 +145,10 @@ HOST = {
     "node_memory_SwapFree_bytes": ("host_swap_free", "gauge", "bytes"),
     "node_uname_info": ("host_identity", "gauge", "info"),
 }
-# Protect one series per family even when CPU counters fill metrics_max_series. Only RAM needs
-# additional series for the existing single-run sum, and those share the regular series budget.
-HOST_SINGLE_SERIES = {"host_swap_total", "host_swap_free", "host_identity"}
-HOST_RESERVED = HOST_SINGLE_SERIES | {"host_ram_total", "host_ram_available"}
+# Protect one series per family even when CPU counters fill metrics_max_series. Additional RAM
+# and node series share the regular budget for single-run RAM sums and CPU identity checks.
+HOST_SINGLE_SERIES = {"host_swap_total", "host_swap_free"}
+HOST_RESERVED = HOST_SINGLE_SERIES | {"host_ram_total", "host_ram_available", "host_identity"}
 LINE = re.compile(
     r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+([-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?)(?:\s+(\d+(?:\.\d+)?))?\s*$"
 )
@@ -937,7 +937,10 @@ def _counter_intervals(snapshots, families, *, matching=True):
         a, b = _fresh_families(left, families), _fresh_families(right, families)
         identity_changed = (left.get("reported_host_identities") != right.get("reported_host_identities")
                             or left.get("host_identity") != right.get("host_identity"))
-        if identity_changed or elapsed <= 0 or not a or not b or any(a[f].keys() != b[f].keys() for f in families):
+        identity_truncated = "host_cpu_seconds" in families and any(
+            "host_identity" in (snap.get("truncated_families") or []) for snap in (left, right))
+        if (identity_changed or identity_truncated or elapsed <= 0 or not a or not b
+                or any(a[f].keys() != b[f].keys() for f in families)):
             excluded += 1
             continue
         if matching and any(a[f].keys() != a[families[0]].keys() for f in families):
@@ -1438,7 +1441,9 @@ def host_memory_from_snapshots(serving_telemetry, spans):
         late = (f"Sample limit reached after {stopped_at:.0f} s; raise metrics_max_samples or metrics_interval_seconds."
                 if data.get("sample_limit_reached") else "Requests ran after host sampling stopped.")
     window, identities = _HostWindow(), set()
-    reported_node = None
+    # A peer still contributes load when it exposes uname without memory gauges.
+    reported_nodes = {name for host in hosts for name in host.get("reported_host_identities") or []}
+    ambiguous = any("host_identity" in (host.get("truncated_families") or []) for host in hosts)
     for attempt, host in zip(due, hosts):
         reading = {}
         for metric in HOST_METRICS:
@@ -1446,8 +1451,6 @@ def host_memory_from_snapshots(serving_telemetry, spans):
             if value is not None:
                 node, labels, total, used = value
                 identities.add((node, labels))
-                if host.get("reported_host_identities"):
-                    reported_node = node
                 reading[metric] = {"total_bytes": total, "used_bytes": used,
                                    "definition": HOST_MEMORY_FAMILIES[metric][2]}
         window.add(reading, attempt["elapsed_seconds"])
@@ -1461,8 +1464,8 @@ def host_memory_from_snapshots(serving_telemetry, spans):
                          "elapsed_seconds": (window.last - window.first) if window.attempted else None,
                          "started_at": collected[0] if collected else None,
                          "finished_at": collected[-1] if collected else None}}
-    if node and reported_node:
-        result["host"]["reported_node"] = reported_node
+    if not ambiguous and len(reported_nodes) == 1:
+        result["host"]["reported_node"] = next(iter(reported_nodes))
     for metric in HOST_METRICS:
         if len(identities) > 1:
             reason = ("Conflicting host identities in one scrape." if len(due) == 1

@@ -3639,23 +3639,28 @@ async def _stop_judging(evaluation, run):
             "duration_seconds": None, "stop_reason": "cancelled"}
 
 
-def _host_workload(observation):
-    """Record counts for fixed or shortened work. Full timed windows can differ in throughput."""
-    cut_windows = {window["id"] for window in (observation.get("multi_user") or {}).get("windows", [])
-                   if window.get("cut_short")}
+def _host_workload(observation, config):
+    """Match timed windows by planned length. Shortened windows must also match request counts."""
+    windows = {window["id"]: window for window in (observation.get("multi_user") or {}).get("windows", [])}
     workload = {}
     for row in observation["conditions"]:
-        name = row["condition"]["id"]
         if not row["sent"]:
             continue
-        point = row.get("load_point_result") or {}
-        if row["planned_kind"] == "duration":
-            limited = point.get("cut_short") or name in cut_windows
-        elif row["planned_kind"] == "upper_bound":
+        name = row["condition"]["id"]
+        if name in windows:
+            duration = windows[name]["planned_duration_seconds"]
+            limited = windows[name]["cut_short"] or row["planned_kind"] == "exact"
+        elif row["planned_kind"] == "duration":
+            point = row.get("load_point_result") or {}
+            duration = point.get("configured_window_seconds", config.load_test.schedule.duration_seconds)
+            limited = point.get("cut_short", True)
+        elif name == "sustained":
+            duration = config.effective_check("recovery")["sustained_seconds"]
             limited = row["planned"] is not None and row["sent"] >= row["planned"]
         else:
-            limited = True
-        workload[name] = row["sent"] if limited else "duration"
+            workload[name] = row["sent"]
+            continue
+        workload[name] = {"duration_seconds": duration, "requests": row["sent"] if limited else None}
     return workload
 
 
@@ -3981,7 +3986,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if "window" in record:
             hosts[target.name] = _host_identity(target, record)
             record["window"].update(requests=tracker.requests[target.name], cut_requests=tracker.cut[target.name],
-                                    workload=_host_workload(run.observations[target.name]))
+                                    workload=_host_workload(run.observations[target.name], config))
         run.observations[target.name]["host_memory"] = host_records[target.name] = record
     for left, right in combinations(hosts, 2):
         if (_same_host(hosts[left], hosts[right])
